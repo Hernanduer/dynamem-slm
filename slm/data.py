@@ -1,0 +1,97 @@
+"""Packed conversations as tensors: an endless training stream and fixed evaluation sets."""
+import random
+from itertools import accumulate
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, IterableDataset, get_worker_info
+
+from .stories import story_conv
+from .tasks import CUM, boosted, conversation, pack, pack_sheets, unpack
+from .tok import BYTES, PAD
+
+
+class Batches(IterableDataset):
+    """Endless batches. Each has one conversation length, drawn from `lens`, and as many
+    conversations as fit in `tokens`, so every batch costs about the same. With a story corpus,
+    a share `p_story` of the batches hold stories instead of tasks.
+
+    `mix` is the sampling weight of each task, kept in memory that the worker processes share
+    with the trainer: what the trainer writes there, the next batches are drawn with (see
+    train.py --adapt)."""
+
+    def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None):
+        self.seed, self.tokens, self.lens, self.chunk, self.tok = seed, tokens, lens, chunk, tok
+        cum = boosted(boost) if boost else CUM
+        self.mix = torch.tensor([b - a for a, b in zip([0] + cum, cum)], dtype=torch.float64).share_memory_()
+        self.stories, self.p_story = stories, p_story if stories is not None else 0.0
+
+    def __iter__(self):
+        info = get_worker_info()
+        r = random.Random(f"{self.seed}-{info.id if info else 0}")
+        while True:
+            n = r.choice(self.lens)
+            if r.random() < self.p_story:
+                n = min(n, 1024)  # a story is a few hundred tokens; longer rows add nothing
+                convs = [story_conv(r, self.stories, n, self.tok) for _ in range(self.tokens // n)]
+            else:
+                cum = list(accumulate(self.mix.tolist()))
+                convs = [conversation(r, n, self.chunk, self.tok, cum) for _ in range(self.tokens // n)]
+            yield as_tensor(convs, n, self.chunk, most_sheets(n))
+
+
+def most_sheets(max_len):
+    """The most sheets a conversation of this length can load: its world's library has at most
+    this many entries (`slm.tasks.conversation`)."""
+    return max(2, max_len // 256)
+
+
+def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None):
+    """Yields batches as `as_tensor` builds them, encoded in vocabulary `tok`. `boost` replaces the
+    sampling weight of some tasks for this stream, as in {"chain": 24}."""
+    return DataLoader(Batches(seed, tokens, lens, chunk, tok, stories, p_story, boost), batch_size=None, num_workers=workers,
+                      pin_memory=True, prefetch_factor=4, persistent_workers=True)
+
+
+def fixed_convs(n, max_len, chunk, seed="eval", tok=BYTES):
+    """The same n conversations every time; the training stream never uses these seeds."""
+    return [conversation(random.Random(f"{seed}-{i}"), max_len, chunk, tok) for i in range(n)]
+
+
+def chunks_used(sheets, chunk):
+    """How many chunks each fact sheet of a batch fills, as a list in the order `SLM.write_sets`
+    flattens them. Read from the batch while it is still on the CPU, it saves the model asking
+    the GPU, which makes the host wait."""
+    return (((sheets != PAD).sum(-1) + chunk - 1) // chunk).flatten().tolist()
+
+
+def pointed(conv):
+    """(K, 3): batch row, pass and position of every place the thoughts of a packed batch point
+    at, at the position that says it (the one before the token the thought is for). Read from
+    the batch on the CPU, it saves the loss asking the GPU where they are."""
+    return (unpack(conv)[1][:, :, 0, 1:] >= 0).nonzero()
+
+
+def as_tensor(convs, max_len, chunk, sheets=1):
+    """-> three tensors: the conversations, int16 (N, 4 + STEPS * (SLOTS + POINT), max_len) holding tokens, loss mask,
+    task id, turn number, the per-pass thoughts and the places they point at (see `pack`); the fact sheets each one loads, int16 (N, S, n * chunk); and from which
+    position each is in memory, int32 (N, S), -1 where a conversation loads fewer than S.
+    S is the most sheets one of them loads, and at least `sheets`: training gives every batch of
+    one length the same S, so a compiled model sees one shape per length."""
+    S = max(sheets, max(len(c.loads) for c in convs))
+    slots = [(i * S + j, c.sheets[head], pos) for i, c in enumerate(convs) for j, (head, pos) in enumerate(sorted(c.loads.items()))]
+    sheets = pack_sheets([text for _, text, _ in slots], chunk, convs[0].tok)
+    out, at = np.full((len(convs) * S, sheets.shape[-1]), PAD, np.int16), np.full(len(convs) * S, -1, np.int32)
+    if slots:
+        where = [k for k, _, _ in slots]
+        out[where], at[where] = sheets, [pos for _, _, pos in slots]
+    return (torch.from_numpy(np.stack([pack(c, max_len) for c in convs])),
+            torch.from_numpy(out.reshape(len(convs), S, -1)), torch.from_numpy(at.reshape(len(convs), S)))
+
+
+def fixed_stories(corpus, n, max_len, chunk, tok, seed="eval"):
+    """The same n rows of stories every time, as `as_tensor` packs them, and how many characters
+    of story text the model has to produce in them."""
+    convs = [story_conv(random.Random(f"{seed}-{i}"), corpus, max_len, tok) for i in range(n)]
+    chars = sum(len(tok.dec([t for t, m in zip(turn.toks, turn.mask) if m], specials=False)) for c in convs for turn in c.turns)
+    return as_tensor(convs, max_len, chunk), chars

@@ -1,0 +1,220 @@
+"""Train the model on freshly generated conversations.
+
+    python train.py --out runs/v0 --steps 12000
+    python train.py --out runs/v1 --resume runs/v0/model.pt --steps 6000 --lr 1e-3
+    python train.py --out runs/v4 --words slm/words.txt --expand 4096
+    python train.py --out runs/v5 --resume runs/v4/model.pt --expand 4096 --stories data/tinystories/TinyStoriesV2-GPT4-train.txt
+"""
+import argparse
+import math
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+from evaluate import ALL_LOOPS, ONE_LOOP, grouped, teacher_forced, text_loss
+from slm.data import as_tensor, chunks_used, fixed_convs, fixed_stories, loader, pointed
+from slm.model import SLM, Config, load, save
+from slm.stories import Corpus
+from slm.tasks import KINDS, OVERLAY_ONLY, SLOTS, STEPS, TASKS, unpack
+from slm.tok import PAD, Vocab
+
+
+def remix(score, before=None, lo=0.3, hi=5.0):
+    """How to shift the task mix after an evaluation. -> (each task's error rate, each task's
+    weight multiplier): its error over the mean error of the standard mix, within [lo, hi].
+
+    Tasks the model has are shown a third as often and the ones it gets wrong up to five times
+    as often, which is where the examples do something. While everything is still wrong the
+    multipliers are all near one. `before`: the error rates from the last evaluation; the new
+    ones are averaged with them, because a small task has only a hundred held-out turns."""
+    right, n = torch.zeros(len(TASKS), dtype=torch.float64), torch.zeros(len(TASKS), dtype=torch.float64)
+    names = [t[0] for t in TASKS]
+    for (kind, col), count in score.items():
+        if KINDS[kind].split("/")[0] in names:  # "recall/far" counts under "recall"
+            (n if col else right)[names.index(KINDS[kind].split("/")[0])] += count
+    errors = 1 - right / n.clamp(min=1)
+    if before is not None:
+        errors = (errors + before) / 2
+    weight = torch.tensor([float(t[2]) for t in TASKS], dtype=torch.float64)
+    mean = (errors * weight).sum() / weight.sum()
+    return errors, ((errors + 0.01) / (mean + 0.01)).clamp(lo, hi)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default="runs/v0")
+    ap.add_argument("--steps", type=int, default=12000)
+    ap.add_argument("--batch-tokens", type=int, default=32768, help="tokens per batch")
+    ap.add_argument("--lens", type=int, nargs="+", default=[512, 1024, 2048, 4096],
+                    help="conversation lengths in tokens, one drawn per batch; multiples of the chunk size")
+    ap.add_argument("--lr", type=float, default=2e-3)
+    ap.add_argument("--warmup", type=int, default=500)
+    ap.add_argument("--wd", type=float, default=0.05)
+    ap.add_argument("--ctx-weight", type=float, default=0.1, help="loss weight on tokens the model only reads")
+    ap.add_argument("--far-weight", type=float, default=4.0, help="loss weight on answers only the overlay can supply")
+    ap.add_argument("--p-seq", type=float, default=0.5,
+                    help="share of sequences in which every token runs every loop, by the end of training (it starts at 1)")
+    ap.add_argument("--p-think", type=float, default=0.25,
+                    help="in the other sequences, share of thinking positions that run every loop anyway")
+    ap.add_argument("--p-chain", type=float, default=0.0,
+                    help="share of the positions with a chain of thought that run every pass whatever the gate says, on top of the above")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--eval-every", type=int, default=1000)
+    ap.add_argument("--resume", help="checkpoint to continue from (weights, and its vocabulary if it has one)")
+    ap.add_argument("--start-step", type=int, default=0,
+                    help="with --resume: the checkpoint's step, to carry on that run (its learning-rate schedule and curriculum) rather than start a new one")
+    ap.add_argument("--stop-at", type=int, default=0, help="stop after this step, with the schedule still laid out for --steps")
+    ap.add_argument("--expand", type=int, default=0, help="size of the overlay's expanded key space (0 = off)")
+    ap.add_argument("--words", help="word list for a new model, one word per line; without it the model reads bytes only")
+    ap.add_argument("--in-proj", action="store_true", help="new word model: words are read through a projection of their own")
+    ap.add_argument("--head", type=int, default=32, help="new model: width of an attention head (a multiple of 8 keeps 16-bit attention fast)")
+    ap.add_argument("--mlp", type=int, default=504, help="new model: width of the MLPs")
+    ap.add_argument("--bf16", action="store_true", help="train in 16-bit floats (weights stay 32-bit), the memory's products and top-k included")
+    ap.add_argument("--boost", nargs="*", default=[], metavar="TASK=WEIGHT",
+                    help="train on more of some tasks than the standard mix, e.g. chain=24; evaluation keeps the standard mix")
+    ap.add_argument("--adapt", action="store_true",
+                    help="after each evaluation, move the task mix towards the tasks the model still gets wrong")
+    ap.add_argument("--adapt-max", type=float, default=5.0,
+                    help="with --adapt: the most a task's weight is multiplied by. A skill that needs two things learned at once does not start at a few turns in a hundred")
+    ap.add_argument("--stories", help="text corpus of stories to train on next to the tasks")
+    ap.add_argument("--stories-eval", help="held-out stories (default: the corpus path with 'train' replaced by 'valid')")
+    ap.add_argument("--p-story", type=float, default=0.5, help="share of batches that hold stories")
+    ap.add_argument("--lean", action="store_true", help="does nothing now: the loss never keeps its logits (older run scripts pass it)")
+    ap.add_argument("--compile", action="store_true",
+                    help="compile the conversation pass: fewer kernel launches, after about a minute of compiling for each batch length")
+    ap.add_argument("--gpu-gb", type=float, default=11.0,
+                    help="most GPU memory the run may hold; past the card's own memory training slows more than tenfold")
+    ap.add_argument("--no-feed", action="store_true", help="the loop does not read back the thoughts its passes say")
+    ap.add_argument("--slot-weight", type=float, default=1.0, help="loss weight of a thought token in a slot after the first")
+    ap.add_argument("--point", type=int, default=32,
+                    help="width of the key a pass points with at a step that stands in the prompt; 0 = passes do not point")
+    ap.add_argument("--point-weight", type=float, default=1.0, help="loss weight of the place a pass points at, and of the gate that says it points")
+    ap.add_argument("--write-cost", type=float, default=0.0,
+                    help="loss per unit of mean write gate; makes the model store only what later turns need")
+    a = ap.parse_args()
+
+    assert not a.start_step or a.resume, "--start-step continues a checkpoint: give --resume"
+    torch.manual_seed(a.seed + a.start_step)
+    torch.set_float32_matmul_precision("high")
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    if dev == "cuda":  # fail loudly at the cap rather than spill into shared memory and crawl
+        torch.cuda.set_per_process_memory_fraction(min(1.0, a.gpu_gb * 2**30 / torch.cuda.get_device_properties(0).total_memory))
+    old = load(a.resume, dev) if a.resume else None
+    tok = old.tok if old else Vocab(Path(a.words).read_text().split()) if a.words else Vocab()
+    think = dict(max_loops=STEPS + 1, slots=SLOTS, feed=not a.no_feed, point=0 if a.no_feed else a.point)  # how the data lays out a chain of thought
+    cfg = (replace(old.c, expand=a.expand or old.c.expand, **think) if old else
+           Config(expand=a.expand, words=len(tok), in_proj=a.in_proj, head=a.head, mlp=a.mlp, **think))
+    assert not old or old.c.max_loops <= cfg.max_loops
+    model = SLM(cfg).to(dev)
+    model.tok = tok
+    if old:
+        state = old.state_dict()
+        more = cfg.max_loops - old.c.max_loops  # a checkpoint with fewer passes gets the new ones as copies of its last
+        state["passes"] = torch.cat((state["passes"], state["passes"][-1:].expand(more, -1)))
+        # A checkpoint from before the loop said several tokens a pass, or read them back, starts those parts as a new model does.
+        fresh = model.state_dict()
+        for k in ("order", "flip", "fed", "says.weight", "says.bias"):  # with a different number of slots, the ones both have are kept
+            if k in state and k in fresh and state[k].shape != fresh[k].shape:
+                n = min(len(state[k]), len(fresh[k]))
+                state[k] = torch.cat((state[k][:n], fresh[k][n:]))
+        model.load_state_dict({k: state[k] if k in state and state[k].shape == v.shape else v for k, v in fresh.items()})
+    model.mem.half = a.bf16
+    if a.compile:
+        model.compile_conv()
+    assert model.n_params() <= 1_100_000, model.n_params()  # the target is about a million, not a hard cap
+    print(f"{model.n_params():,} base weights, {len(tok):,} word tokens, on {dev}")
+
+    decay = [p for name, p in model.named_parameters() if p.ndim >= 2 and name != "vocab"]
+    rest = [p for name, p in model.named_parameters() if p.ndim < 2 or name == "vocab"]
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": a.wd}, {"params": rest, "weight_decay": 0.0}],
+                            lr=a.lr, betas=(0.9, 0.95), fused=dev == "cuda")
+    held_out = as_tensor(fixed_convs(262144 // max(a.lens), max(a.lens), cfg.chunk, tok=tok), max(a.lens), cfg.chunk)
+    overlay_only = torch.tensor(OVERLAY_ONLY, device=dev)
+    stories = Corpus(a.stories) if a.stories else None
+    if stories:
+        held_stories, story_chars = fixed_stories(Corpus(a.stories_eval or a.stories.replace("train", "valid")), 256, 512, cfg.chunk, tok)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    last = a.stop_at or a.steps
+    kept = Path(a.resume).with_name("optim.pt") if a.start_step else None  # the optimizer's running averages, if that run saved them
+    restored = bool(kept and kept.exists() and torch.load(kept, map_location="cpu")["step"] == a.start_step)
+    if restored:
+        opt.load_state_dict(torch.load(kept, map_location=dev)["opt"])
+
+    t0, seen, lap = time.time(), 0, (time.time(), 0)
+    boost = {name: int(weight) for name, weight in (item.split("=") for item in a.boost)}
+    batches = loader(a.seed + a.start_step, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost)
+    mix, errors = batches.dataset.mix.clone(), None  # the mix the run was given, and each task's error rate so far
+    if a.adapt and old:  # a trained model's mix is set before the first step, not at the first evaluation
+        model.eval()
+        errors, times = remix(teacher_forced(model, held_out)[0], hi=a.adapt_max)
+        model.train()
+        batches.dataset.mix.copy_(mix * times)
+    for step, (conv, sheets, load_at) in enumerate(batches, a.start_step + 1):
+        used, rows = chunks_used(sheets, cfg.chunk), pointed(conv)  # read while the batch is on the CPU; the copies below are queued, not waited for
+        conv, sheets, load_at, rows = (t.to(dev, non_blocking=True) for t in (conv, sheets, load_at, rows))
+        thoughts, points = (t.long() for t in unpack(conv))
+        idx, mask, tid = conv[:, 0].long(), conv[:, 1].float(), conv[:, 2]
+        hard = torch.where(torch.isin(tid, overlay_only), a.far_weight, 1.0)
+        weight = (mask * hard + a.ctx_weight * (1 - mask)) * (idx != PAD)
+        think = F.pad(mask[:, 1:], (0, 1)) > 0  # positions whose next token the model must produce
+        # A run carried on without its optimizer state eases back in over 50 steps.
+        ramp = 1.0 if restored else (step - a.start_step) / (50 if a.start_step else a.warmup)
+        lr = a.lr * min(ramp, 0.1 + 0.45 * (1 + math.cos(math.pi * min(1.0, step / a.steps))))
+        for group in opt.param_groups:
+            group["lr"] = lr
+        # Curriculum, for a fresh model: every token loops for the first 40% of training, so the
+        # loop learns to be useful; then sequences that obey the halt gate are phased in until 70%.
+        fresh = not a.resume or a.start_step  # a run carried on keeps its curriculum; a new run on old weights has none
+        p_seq = 1 - (1 - a.p_seq) * min(1.0, max(0.0, (step / a.steps - 0.4) / 0.3)) if fresh else a.p_seq
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
+            loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
+                                     write_cost=a.write_cost, thoughts=thoughts, p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
+                                     points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        seen += idx.numel()
+
+        if step % 100 == 0:
+            if dev == "cuda":
+                torch.cuda.empty_cache()  # batches differ in shape; unused blocks would otherwise pile up
+            now = time.time()  # the statistics are tensors: reading them here is the print's wait, not every step's
+            print(f"step {step:6d}  loss {stats['tok']:.4f}  halt {stats['halt']:.3f}  says {stats['says']:.4f}  write {stats['write']:.2f}  lr {lr:.1e}  p_seq {p_seq:.2f}  "
+                  f"{seen / (now - t0) / 1e3:.0f}k tok/s, {(seen - lap[1]) / (now - lap[0]) / 1e3:.0f}k over the last 100"
+                  + (f", peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GB" if dev == "cuda" else ""), flush=True)
+            lap = (now, seen)
+        if step % a.eval_every == 0 or step == last:
+            model.eval()
+            score, loops = teacher_forced(model, held_out)
+            blind = grouped(teacher_forced(model, held_out, overlay=False)[0])
+            one, full = (grouped(teacher_forced(model, held_out, thr=t)[0]) for t in (ONE_LOOP, ALL_LOOPS))
+            if stories:
+                nats, n = text_loss(model, held_stories)
+                print(f"  eval stories: {nats / n:.3f} nats/token, {nats / story_chars / math.log(2):.3f} bits/character", flush=True)
+            model.train()
+            print("  eval turns correct: " + "  ".join(f"{k} {v:.1%}" for k, v in grouped(score).items())
+                  + f"  | loops/token {loops:.2f}  | far, no overlay {blind['memory/far']:.1%}\n"
+                  + f"       logic/all with one loop {one['logic']:.1%}/{one['all']:.1%}, with every loop {full['logic']:.1%}/{full['all']:.1%}", flush=True)
+            if a.adapt:
+                errors, times = remix(score, errors, hi=a.adapt_max)
+                batches.dataset.mix.copy_(mix * times)  # the workers read it from shared memory
+                print("  mix: " + "  ".join(f"{TASKS[i][0]} x{times[i]:.1f}" for i in times.argsort(descending=True)[:8].tolist())
+                      + f"  | {int((times < 0.5).sum())} tasks under x0.5", flush=True)
+            save(model, out, step=step)
+            torch.save({"step": step, "opt": opt.state_dict()}, out / "optim.pt")  # lets --start-step carry on exactly
+            if dev == "cuda":
+                torch.cuda.empty_cache()  # evaluation's batch shapes would otherwise stay reserved
+                torch.cuda.reset_peak_memory_stats()  # the peak printed with each step is training's
+            lap = (time.time(), seen)
+        if step >= last:
+            break
+
+
+if __name__ == "__main__":
+    main()

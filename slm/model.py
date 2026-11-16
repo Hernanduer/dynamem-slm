@@ -1,0 +1,863 @@
+"""A looped transformer with a weight-overlay memory, sized under 1M parameters.
+
+Three kinds of state, from most exact to most durable:
+
+  KV window   attention sees the previous chunk and the current one (128-256 tokens), exactly.
+  overlay dM  a per-conversation offset on the memory matrix M, stored (keys, dv). When a chunk
+              fills, its tokens are folded into dM by one delta-rule step, so older context
+              survives as modified weights.
+  weights     everything trained, including M itself.
+
+Thinking: after one prelude block, the same `n_loop` blocks are applied again and again to each
+token (a latent thought chain). After every pass the token reads the memory, then a halt gate
+decides whether it is done. Tokens that stop keep their state while the others carry on, up to
+`max_loops` passes.
+
+Thoughts: a pass before the last can say a thought, one item of a chain: up to `slots` tokens,
+read from the pass's state side by side (slot k reads the state through a fixed reshuffle of its
+units, so several tokens fit in one vector). With `feed`, the tokens a pass said are embedded as
+input tokens are and added to the state the next pass starts from: the loop reads its own
+thoughts back, as it would from a scratchpad, without their taking room in the conversation.
+
+What a token writes to the overlay is fixed by its first pass, before it has read any memory.
+That keeps write keys independent of memory contents, and it is what lets `forward` train on
+whole conversations in parallel. `step` is the same computation one token at a time with caches;
+tests/test_core.py checks the two agree.
+
+Memory sets: `write_set` returns the overlay a blank model writes after reading a text. Overlays
+add, so the harness can load such a set into a running conversation (see harness.py).
+
+Vocabulary: bytes and protocol tokens are embedded by the base weights. Word tokens (`words` > 0)
+get their vectors from `vocab`, a table that is saved apart from the model and does not count
+toward its size; the base weights only hold the projection that reads it.
+"""
+import functools
+import math
+import os
+from dataclasses import asdict, dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .tok import BYTES, PAD, VOCAB, Vocab
+
+
+@dataclass
+class Config:
+    vocab: int = VOCAB
+    d: int = 168
+    n_head: int = 6
+    head: int = 0       # width of one attention head; 0 = d / n_head. 16-bit attention needs a multiple of 8
+    mlp: int = 504
+    n_pre: int = 1      # blocks run once per token
+    n_loop: int = 2     # weight-tied blocks, iterated up to max_loops times
+    max_loops: int = 8
+    chunk: int = 128    # KV window = previous chunk + current chunk
+    dk: int = 256       # overlay key size (roughly how many associations it can hold)
+    dv: int = 64        # overlay value size
+    pass_emb: bool = True  # tell the shared blocks which loop pass they are in
+    expand: int = 0     # overlay key space after a fixed random expansion (0 = use the dk query as is)
+    active: int = 32    # units left on in an expanded key
+    words: int = 0      # word tokens, on top of the base vocabulary
+    dw: int = 64        # size of a word's vector in the vocabulary table
+    in_proj: bool = False  # words are read through a projection of their own, not the one that scores them
+    slots: int = 1      # tokens a pass can say as a thought (one item of a chain of thought)
+    feed: bool = False  # the next pass reads back the thought a pass said
+    point: int = 0      # width of the key a pass points with at a place in its attention window (0 = it cannot point)
+
+    @property
+    def hd(self):
+        return self.head or self.d // self.n_head
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, d):
+        super().__init__()
+        self.w = nn.Parameter(torch.ones(d))
+
+    def forward(self, x):
+        return F.rms_norm(x, x.shape[-1:], self.w, 1e-6)
+
+
+def stop_cut(thr, device):
+    """Stop-probability threshold(s) -> the matching threshold(s) on the gate's logit."""
+    return torch.logit(torch.as_tensor(thr, dtype=torch.float32, device=device))
+
+
+def wide(t):
+    """t in at least 32 bits: a softmax or a gate's loss is not taken in 16."""
+    return t.to(torch.promote_types(t.dtype, torch.float32))
+
+
+def _shift(t):
+    """(B, T, .) -> each position holds what the one before it held; zeros first."""
+    return F.pad(t, (0, 0, 1, 0))[:, :-1]
+
+
+SPAN = 32  # the longest stretch of tokens a pass can point at
+
+_ROPE = {}  # the training pass's rotary tables, by (length, head width, device)
+
+
+def rope(start, n, hd, device):
+    """Rotary phases for positions start..start+n-1, as (cos, sin) pairs (n, 1, 1, hd/2, 2).
+
+    Angles are computed in float64 because positions keep growing over a long conversation.
+    The table from position 0 (a whole conversation, in training) is kept on the device: building
+    it on the CPU and copying it over every step makes the host wait for the GPU.
+    """
+    key = (n, hd, str(device))
+    if start or key not in _ROPE:
+        freq = 1.0 / (10000 ** (torch.arange(0, hd, 2, dtype=torch.float64) / hd))
+        ang = torch.arange(start, start + n, dtype=torch.float64)[:, None] * freq
+        cis = torch.stack((ang.cos(), ang.sin()), -1).float().to(device)[:, None, None]
+        if start:
+            return cis
+        _ROPE[key] = cis
+    return _ROPE[key]
+
+
+class Block(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        self.h, self.hd = c.n_head, c.hd  # heads need not add up to d: attention has its own width
+        self.n1, self.n2 = RMSNorm(c.d), RMSNorm(c.d)
+        self.qkv = nn.Linear(c.d, 3 * self.h * self.hd, bias=False)
+        self.proj = nn.Linear(self.h * self.hd, c.d, bias=False)
+        self.fc = nn.Linear(c.d, c.mlp, bias=False)
+        self.out = nn.Linear(c.mlp, c.d, bias=False)
+
+    def keys(self, x, cis):
+        """-> queries (B, h, n, hd) and the tokens' keys|values (B, h, n, 2*hd)."""
+        B, n, d = x.shape
+        qkv = self.qkv(self.n1(x)).view(B, n, 3, self.h, self.hd)
+        a, b = wide(qkv[:, :, :2].unflatten(-1, (-1, 2))).unbind(-1)  # each pair of units is turned by its position's angle,
+        cos, sin = cis.unbind(-1)                                      # q and k together; in 32 bits even when the rest is in 16
+        qk = torch.stack((a * cos - b * sin, a * sin + b * cos), -1).flatten(-2).to(qkv.dtype)
+        return qk[:, :, 0].transpose(1, 2), torch.cat((qk[:, :, 1], qkv[:, :, 2]), -1).transpose(1, 2)
+
+    def finish(self, x, att):
+        x = x + self.proj(att.transpose(1, 2).flatten(2))
+        return x + self.out(F.gelu(self.fc(self.n2(x))))
+
+    def forward(self, x, cis, mask):
+        """Whole sequence at once: each chunk attends to itself, causally, and to the chunk before."""
+        B, C = x.shape[0], mask.shape[2]
+        n = x.shape[1] // C
+        q, kv = self.keys(x, cis)
+        kv = kv.unflatten(2, (n, C))
+        prev = F.pad(kv, (0, 0, 0, 0, 1, 0))[:, :, :-1]  # each chunk's predecessor; zeros before chunk 0
+        k, v = torch.cat((prev, kv), 3).transpose(1, 2).flatten(0, 1).chunk(2, -1)  # (B*n, h, 2C, hd)
+        q = q.unflatten(2, (n, C)).transpose(1, 2).flatten(0, 1)
+        att = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        return self.finish(x, att.unflatten(0, (B, n)).transpose(1, 2).flatten(2, 3))
+
+    def step(self, x, cis, cache):
+        """One new token per stream; `cache` holds the window's keys|values. -> (x, grown cache)"""
+        q, new = self.keys(x, cis)
+        cache = new if cache is None else torch.cat((cache, new), 2)
+        k, v = cache.chunk(2, -1)
+        return self.finish(x, F.scaled_dot_product_attention(q, k, v)), cache
+
+
+def exact(f):
+    """Run a memory method in full precision even when the caller is in 16-bit autocast, unless
+    the overlay has been told that half precision will do (`half`)."""
+    @functools.wraps(f)
+    def run(self, *args, **kw):
+        if self.half:
+            return f(self, *args, **kw)
+        with torch.autocast("cuda", enabled=False):
+            return f(self, *args, **kw)
+    return run
+
+
+class _Top(torch.autograd.Function):
+    """(q @ R.T).topk(k), with a backward that reads only the k chosen rows of R. The plain one
+    scatters the gradient into a (.., keys) tensor that is nearly all zeros and multiplies it by
+    the whole of R, which was a sixth of a training step's arithmetic."""
+
+    @staticmethod
+    def forward(ctx, q, R, k):
+        top, idx = (q @ R.T).topk(k, dim=-1)
+        ctx.save_for_backward(idx, R)
+        ctx.dtype = q.dtype
+        ctx.mark_non_differentiable(idx)
+        return top, idx
+
+    @staticmethod
+    def backward(ctx, g, _):
+        idx, R = ctx.saved_tensors
+        k = idx.shape[-1]
+        back = F.embedding_bag(idx.reshape(-1, k), R.to(g.dtype), per_sample_weights=g.reshape(-1, k).contiguous(), mode="sum")
+        return back.view(*idx.shape[:-1], R.shape[1]).to(ctx.dtype), None, None
+
+
+class _Head(torch.autograd.Function):
+    """The cross-entropy of rows h (N, d), scored by `table` (V, d), against y and against tgt, and
+    S = sum_i coef_i * CE(tgt_i). -> (S, CE against y; no gradient, it only sets the halt targets).
+
+    The gradient of S is formed here, `block` rows at a time, and kept; backward only scales it.
+    So no (N, vocabulary) tensor outlives its block, and the head is run once: keeping the logits
+    for backward took a third more memory, and computing them again there a second pass."""
+
+    @staticmethod
+    def forward(ctx, h, table, y, tgt, coef, block):
+        kw = {"dtype": torch.promote_types(h.dtype, torch.float32), "device": h.device}  # the softmax is not taken in 16 bits
+        ce, gh, gt, total = torch.empty(len(h), **kw), torch.empty_like(h), torch.zeros(table.shape, **kw), torch.zeros((), **kw)
+        low = None
+        for s in range(0, len(h), block):
+            hb, yb, tb, cb = h[s:s + block], y[s:s + block, None], tgt[s:s + block, None], wide(coef[s:s + block, None])
+            logits = F.linear(hb, table)
+            low = table.to(logits.dtype) if low is None else low
+            lsm = F.log_softmax(wide(logits), -1)
+            ce[s:s + block] = -lsm.gather(1, yb)[:, 0]
+            total -= (lsm.gather(1, tb) * cb).sum()
+            g = lsm.exp_().scatter_add_(1, tb, -torch.ones_like(cb)).to(logits.dtype)  # softmax - target: d CE / d logits, in place
+            gh[s:s + block] = cb * (g @ low)                                            # each row's coefficient goes on the small side
+            gt += wide(g.T @ (hb * cb).to(g.dtype))
+        ctx.save_for_backward(gh, gt.to(table.dtype))
+        ctx.mark_non_differentiable(ce)
+        return total, ce
+
+    @staticmethod
+    def backward(ctx, g, _):
+        gh, gt = ctx.saved_tensors
+        return gh * g, gt * g, None, None, None, None
+
+
+class Overlay(nn.Module):
+    """Associative memory: a trained matrix M plus an overlay dM written during the conversation.
+
+    Read:  r_t = M q_t + dM z_t, added to the residual stream at the end of every loop pass. q is
+           the token's query; z is its key code, which is q itself or, with `expand`, a sparse
+           expansion of q (see `code`). dM is stored transposed, (keys, dv): one row per key unit.
+    Write: at a chunk boundary, each token t of the chunk binds the key of the token before it
+           (taken on that token's first pass) to value v_t. A later position in a similar context
+           then retrieves what followed last time. A learned gate scales each write.
+    """
+
+    half = False  # set by training in bf16: the memory's matrix products and top-k may run in 16 bits
+
+    def __init__(self, c):
+        super().__init__()
+        self.active = c.active
+        if c.expand:  # rebuilt from the seed on every load, so it is neither trained nor stored
+            rows = torch.randn(c.expand, c.dk, generator=torch.Generator().manual_seed(0))
+            self.register_buffer("R", F.normalize(rows, dim=-1), persistent=False)
+        self.norm = RMSNorm(c.d)
+        self.q = nn.Linear(c.d, c.dk, bias=False)
+        self.v = nn.Linear(c.d, c.dv, bias=False)
+        self.o = nn.Linear(c.dv, c.d, bias=False)
+        self.gate = nn.Linear(c.d, 1)
+        self.M = nn.Parameter(torch.zeros(c.dv, c.dk))
+        self.eta = nn.Parameter(torch.zeros(()))  # write step size = 2 * sigmoid(eta)
+        nn.init.constant_(self.gate.bias, -1.0)
+
+    @exact
+    def query(self, x):
+        """-> normalised state h, query q, key code z."""
+        h = self.norm(x.to(self.M.dtype))
+        q = F.normalize(self.q(h), dim=-1)
+        return h, q, self.code(q)
+
+    def code(self, q):
+        """Key code of a query. With `expand`, q is projected through a fixed random matrix and only
+        the `active` strongest units stay on. Similar queries still share units, unrelated ones
+        almost never do, so the overlay gets many more usable key directions at no parameter cost.
+        An expanded code is kept sparse, as (unit indices, unit weights), each (..., active).
+        """
+        if not hasattr(self, "R"):
+            return q
+        top, idx = _Top.apply(q, self.R, self.active + 1)
+        on = top[..., :-1] - top[..., -1:]  # height above the strongest unit left off: continuous in q
+        return idx[..., :-1], F.normalize(on, dim=-1)
+
+    @staticmethod
+    def each(z, f):
+        """Apply a reshaping f to a key code, whichever form it has."""
+        return tuple(f(part) for part in z) if isinstance(z, tuple) else f(z)
+
+    def dense(self, z):
+        """A key code as a vector over the whole key space."""
+        if not isinstance(z, tuple):
+            return z
+        idx, val = z
+        return val.new_zeros(*val.shape[:-1], len(self.R)).scatter(-1, idx, val)
+
+    def recall(self, z, dM):
+        """dM z. z: codes (..., C, .); dM: (..., keys, dv), one overlay per leading index -> (..., C, dv).
+
+        A sparse code only touches its `active` rows of dM, so this is a weighted row lookup: all
+        the overlays are laid end to end as one table and each code indexes into its own.
+        """
+        if not isinstance(z, tuple):
+            return z @ dM
+        idx, val = z
+        keys, dv = dM.shape[-2:]
+        first = torch.arange(dM.numel() // (keys * dv), device=idx.device).view(*dM.shape[:-2], 1, 1) * keys
+        got = F.embedding_bag((idx + first).flatten(0, -2), dM.reshape(-1, dv), per_sample_weights=val.flatten(0, -2), mode="sum")
+        return got.view(*val.shape[:-1], dv)
+
+    @exact
+    def read(self, q, z, dM):
+        return self.o(q @ self.M.T + self.recall(z, dM))
+
+    @exact
+    def record(self, h, valid):
+        """What a token would write: its value, and a gate that is shut on padding."""
+        return self.v(h), torch.sigmoid(self.gate(h)) * valid[..., None]
+
+    @exact
+    def consolidate(self, dM, q, z, v, g):
+        """One preconditioned delta-rule step on sum_t g_t |v_t - (M q_t + dM z_t)|^2, for the write
+        keys (q, z) of one chunk.
+
+        Writing the error rather than the value makes a new binding replace an old one for the same
+        key. `crowd` counts the gated writes sharing a key direction and divides the step between
+        them, which keeps the step from overshooting when keys are correlated.
+
+        Sparse codes are written sparsely: each token only adds to its `active` rows of dM, and
+        the overlaps between codes come from row lookups too. Same result as writing them out in
+        full, about a third faster on long conversations.
+        """
+        err = v - (q @ self.M.T + self.recall(z, dM))
+        if not isinstance(z, tuple):
+            crowd = ((z @ z.transpose(1, 2)).abs() @ g).clamp(min=1.0)
+            return dM + z.transpose(1, 2) @ (2 * torch.sigmoid(self.eta) * g / crowd * err)
+        idx, val = z  # (B, C, active)
+        (B, K, dv), C = dM.shape, idx.shape[1]
+        codes = val.new_zeros(B, K, C).scatter(1, idx.transpose(1, 2), val.transpose(1, 2))  # one column per token
+        crowd = (self.recall(z, codes).abs() @ g).clamp(min=1.0)                             # recall gives z z^T
+        step = 2 * torch.sigmoid(self.eta) * g / crowd * err
+        rows = idx + torch.arange(B, device=idx.device).view(B, 1, 1) * K
+        add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
+        return dM.reshape(B * K, dv).index_add(0, rows.flatten(), add).view(B, K, dv)
+
+    @exact
+    def plan(self, q, z, v, g):
+        """`consolidate` for all the chunks of a conversation, the part that does not depend on
+        the overlay: what each key returns from M, how crowded its direction is, and so how
+        large its step is. Done once for every chunk together, it leaves `write` little to do
+        chunk after chunk, which is where a training step spent a third of its operations.
+        q (B, n, C, dk), z sparse codes (B, n, C, active), v (B, n, C, dv), g (B, n, C, 1)
+        -> for each chunk: its keys' rows and weights, what M returns, the values, the step sizes."""
+        idx, val = z
+        (B, n, C, _), K = idx.shape, len(self.R)
+        one = lambda t: t.flatten(0, 1)  # every chunk a batch entry of its own
+        codes = val.new_zeros(B * n, K, C).scatter(1, one(idx).transpose(1, 2), one(val).transpose(1, 2))
+        crowd = (self.recall((one(idx), one(val)), codes).abs() @ one(g)).clamp(min=1.0)
+        scale = (2 * torch.sigmoid(self.eta) * one(g) / crowd).unflatten(0, (B, n))
+        rows = idx + torch.arange(B, device=idx.device).view(B, 1, 1, 1) * K  # in the overlays laid end to end
+        return list(zip(*(t.unbind(1) for t in (rows, val, q @ self.M.T, v, scale))))
+
+    @exact
+    def write(self, dM, rows, val, slow, v, scale):
+        """One chunk's writes into dM (B, keys, dv), from what `plan` prepared: `consolidate`."""
+        B, K, dv = dM.shape
+        laid = dM.reshape(B * K, dv)
+        back = F.embedding_bag(rows.flatten(0, 1), laid, per_sample_weights=val.flatten(0, 1), mode="sum").view(B, -1, dv)
+        step = scale * (v - (slow + back))
+        add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
+        return laid.index_add(0, rows.flatten(), add).view(B, K, dv)
+
+
+class SLM(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        self.c, self.tok = c, BYTES  # tok: the Vocab whose word list `vocab` holds vectors for
+        self._table = {}             # see table()
+        self.emb = nn.Embedding(c.vocab, c.d)
+        if c.words:
+            self.vocab = nn.Parameter(torch.randn(c.words, c.dw) / math.sqrt(c.dw))  # memory, not base weights
+            self.word = nn.Linear(c.dw, c.d, bias=False)
+            if c.in_proj:
+                self.word_in = nn.Linear(c.dw, c.d, bias=False)
+        self.pre = nn.ModuleList(Block(c) for _ in range(c.n_pre))
+        self.loop = nn.ModuleList(Block(c) for _ in range(c.n_loop))
+        self.mem = Overlay(c)
+        self.norm = RMSNorm(c.d)
+        self.halt = nn.Linear(c.d, 1)
+        self.passes = nn.Parameter(torch.zeros(c.max_loops, c.d))
+        if c.pass_emb:
+            nn.init.normal_(self.passes, std=0.02)
+        if c.slots > 1:  # slot k reads the state with its units reordered and some negated: kept with the weights, never trained
+            seeded = [torch.Generator().manual_seed(k) for k in range(c.slots)]  # a slot is the same however many there are
+            self.register_buffer("order", torch.stack([torch.arange(c.d)] + [torch.randperm(c.d, generator=g) for g in seeded[1:]]))
+            self.register_buffer("flip", torch.stack([torch.ones(c.d)] + [torch.randint(0, 2, (c.d,), generator=g) * 2.0 - 1 for g in seeded[1:]]))
+        if c.feed:
+            self.says = nn.Linear(c.d, c.slots + bool(c.point))  # does slot k of this pass hold a thought? and, last, does the pass point?
+            self.fed = nn.Parameter(torch.zeros(c.slots, c.d))   # how strongly each unit takes a thought read back; starts at nothing
+        if c.point:
+            assert c.feed, "a pass points at a place for the next pass to read"
+            self.aim = nn.Linear(c.d, 2 * c.point, bias=False)  # a pass's queries: for the first and for the last token of what it points at
+            self.spot = nn.Linear(c.d, c.point, bias=False)     # a position's key: what stands there, as the prelude leaves it
+            self.aimed = nn.Parameter(torch.zeros(2, c.d))      # how strongly each unit takes the states at those two tokens; starts at nothing
+        depth = c.n_pre + c.n_loop * c.max_loops
+        for name, p in self.named_parameters():
+            if p.ndim == 2 and name not in ("mem.M", "passes", "vocab", "fed", "aimed"):
+                nn.init.normal_(p, std=0.02 / math.sqrt(2 * depth) if name.endswith(("proj.weight", "out.weight")) else 0.02)
+        nn.init.zeros_(self.halt.weight)
+        nn.init.constant_(self.halt.bias, -2.0)  # start out using every loop; stopping is learned
+        if c.feed:
+            nn.init.zeros_(self.says.weight)
+            nn.init.constant_(self.says.bias, -4.0)  # start out saying no thoughts
+
+    def n_params(self):
+        """Base weights. The vocabulary table is memory and is not counted."""
+        return sum(p.numel() for name, p in self.named_parameters() if name != "vocab")
+
+    def table(self, read=False):
+        """One vector per token id: the table that scores tokens as outputs or, with `read`, the
+        one that embeds them as inputs. They are one table unless words are read through a
+        projection of their own (`in_proj`). Scoring pushes words that can stand in the same
+        places towards each other; a separate projection for reading lets the model still tell
+        them apart when it has to find one of them again in its context.
+
+        Projecting every word vector is too much to redo for each generated token, so outside
+        training the result is kept until one of the weights it is built from changes.
+        """
+        if not self.c.words:
+            return self.emb.weight
+        read = read and self.c.in_proj
+        proj = self.word_in if read else self.word
+        if self.training or torch.is_grad_enabled():
+            return torch.cat((self.emb.weight, proj(self.vocab)))
+        stamp = [(p._version, p.data_ptr(), p.dtype) for p in (self.emb.weight, self.vocab, proj.weight)]
+        if self._table.get(read, (None,))[0] != stamp:
+            self._table[read] = stamp, torch.cat((self.emb.weight, proj(self.vocab)))
+        return self._table[read][1]
+
+    def train(self, mode=True):
+        self._table = {}  # the weights are about to move, or just have
+        return super().train(mode)
+
+    def _open(self, idx, cis=None):
+        """Embed idx (B, T) and run the prelude. -> x, rotary phases, banded attention mask."""
+        (B, T), C, dev = idx.shape, self.c.chunk, idx.device
+        n = T // C
+        assert T == n * C, "length must be a multiple of the chunk size"
+        cis = rope(0, T, self.c.hd, dev) if cis is None else cis
+        i, j = torch.arange(C, device=dev)[:, None], torch.arange(2 * C, device=dev)
+        mask = ((j < C) | (j - C <= i)).repeat(n, 1, 1, 1)
+        mask[0, :, :, :C] = False  # the first chunk has no predecessor
+        mask = mask.repeat(B, 1, 1, 1)  # (B*n, 1, C, 2C): one attention problem per chunk
+        x = F.embedding(idx, self.table(read=True))
+        for blk in self.pre:
+            x = blk(x, cis, mask)
+        return x, cis, mask
+
+    def write_set(self, idx, sweeps=1, spent=None):
+        """The overlay a blank model writes after reading idx (B, n * chunk): a memory set, (B, keys, dv).
+
+        The text is written chunk after chunk into the one overlay, exactly as a conversation is.
+        Only the first loop pass is needed, because that is what fixes a token's write.
+        `sweeps` repeats the write over the whole text. Each repeat corrects what the last one
+        left wrong, so a set holds more (see probe.py); it costs no further pass of the model.
+        `spent`, a list, collects the summed write gates, for the loss.
+        """
+        x, cis, mask = self._open(idx)
+        y = x + self.passes[0]
+        for blk in self.loop:
+            y = blk(y, cis, mask)
+        h, q, z = self.mem.query(y)
+        fold = lambda t: t.unflatten(1, (-1, self.c.chunk))
+        kq, kz = fold(_shift(q)), self.mem.each(z, lambda t: fold(_shift(t)))
+        v, g = map(fold, self.mem.record(h, idx != PAD))
+        if spent is not None:
+            spent.append(g.sum())
+        dM = q.new_zeros(len(idx), self.c.expand or self.c.dk, self.c.dv)
+        for s in list(range(kq.shape[1])) * sweeps:
+            dM = self.mem.consolidate(dM, kq[:, s], self.mem.each(kz, lambda t: t[:, s]), v[:, s], g[:, s])
+        return dM
+
+    def write_sets(self, sheets, sweeps=1, spent=None, used=None):
+        """Memory sets for sheets (B, S, n * chunk), padded to a common length; an all-padding
+        sheet gives an empty set. -> (B, S, keys, dv). Sheets are grouped by how many chunks they
+        fill, so the padding costs nothing.
+        used: the chunks each sheet fills, as a list (`slm.data.chunks_used`). Training reads it
+        from the batch while that is still on the CPU; found here, it makes the host wait for the GPU."""
+        flat, C = sheets.flatten(0, 1), self.c.chunk
+        if used is None:
+            used = (((flat != PAD).sum(1) + C - 1) // C).tolist()
+        out = self.mem.M.new_zeros(len(flat), self.c.expand or self.c.dk, self.c.dv)
+        for n in sorted(set(used) - {0}):
+            rows = [i for i, u in enumerate(used) if u == n]
+            for k in range(0, len(rows), max(1, 32768 // (n * C))):  # bounded work per call
+                at = torch.tensor(rows[k:k + max(1, 32768 // (n * C))])
+                at = (at.pin_memory() if flat.is_cuda else at).to(flat.device, non_blocking=True)
+                out[at] = self.write_set(flat[at, :n * C], sweeps, spent)
+        return out.unflatten(0, sheets.shape[:2])
+
+    def slot(self, h, k):
+        """States (..., d) as slot k reads them: score the result against the token table."""
+        return h if k == 0 else h[..., self.order[k]] * self.flip[k]
+
+    def feeds(self):
+        """A table per slot: each token as the next pass reads it back from that slot, which is its
+        input vector laid where the slot reads and scaled by `fed`."""
+        read = self.table(read=True)
+        out = [read * self.fed[0]]
+        for k in range(1, self.c.slots):  # the reverse of `slot`: unit order[k][i] of the state is what slot k reads as unit i
+            out.append(torch.zeros_like(read).index_copy(1, self.order[k], read * self.flip[k]) * self.fed[k])
+        return out
+
+    def reread(self, h, table, on, given=None, said=None, feeds=None):
+        """What the next pass reads back: the thought this pass said, embedded as input tokens are
+        and laid where its slots read. -> (B, T, d), zero where no thought was said.
+
+        h: the pass's states (B, T, d), normed. on: (B, T), the positions that go on to another pass.
+        given: (B, T, slots) the thoughts the data has for this pass, -1 for none (training).
+        Without it the thoughts are the model's own: slot k holds one where `says` holds that it
+        and every slot before it do, and the token is the one the slot scores highest.
+        said: a list that collects those tokens, (B, T, slots) with -1 for none.
+        feeds: `self.feeds()`, when the caller has it already."""
+        c = self.c
+        if given is None:
+            has = (self.says(h)[..., :c.slots] > 0).cumprod(-1).bool() & on[..., None]
+            given = torch.full(has.shape, -1, device=h.device)
+            if not has.any():
+                if said is not None:
+                    said.append(given)
+                return h.new_zeros(h.shape)
+            for k in range(c.slots):
+                m = has[..., k]
+                if m.any():
+                    given[..., k][m] = F.linear(self.slot(h[m], k), table).argmax(-1)
+        has = (given >= 0) & on[..., None]
+        if said is not None:
+            said.append(torch.where(has, given, -1))
+        feeds = feeds or self.feeds()  # given thoughts take no data-dependent step: training never waits for the GPU here
+        return sum(F.embedding(given[..., k].clamp(min=0), feeds[k]) * has[..., k, None] for k in range(c.slots)).to(h.dtype)
+
+    def aims(self, h, keys, b, t):
+        """How strongly rows (b, t), whose states are h (K, d), point at each position of their
+        attention windows: the chunk before and their own up to themselves. keys: `spot` of every
+        position, (B, T, point). -> scores (K, 2, 2 * chunk) for the first and for the last token
+        of the stretch, -inf after t, and the position each window starts at (K,)."""
+        C = self.c.chunk
+        base = (t // C - 1).clamp(min=0) * C
+        at = base[:, None] + torch.arange(2 * C, device=t.device)
+        mine = keys[b[:, None], at.clamp(max=keys.shape[1] - 1)]  # (K, 2C, point)
+        score = torch.einsum("kap,kwp->kaw", self.aim(h).unflatten(-1, (2, -1)), mine) / math.sqrt(self.c.point)
+        return score.masked_fill((at > t[:, None])[:, None], float("-inf")), base
+
+    def repoint(self, h, place, keys, on, given=None, aimed=None):
+        """What the next pass reads back from the place this pass points at: the states the prelude
+        left at the first and at the last token of the stretch, scaled by `aimed`. -> (B, T, d),
+        zero where the pass points nowhere. The stretch can be any length: the pass names its two
+        ends, and what stands between them is in the window for the next pass to read.
+
+        place: the prelude's states, normed, (B, T, d); keys: `spot` of them.
+        given: (B, 2, T) the positions the data has for this pass, -1 for none (training).
+        Without it the place is the model's own: where `says` holds that the pass has a thought
+        and points, the first token is the position its query scores highest in the window, and
+        the last the best of that position and the SPAN - 1 after it.
+        aimed: a list that collects the positions, (B, T, 2) with -1 for none."""
+        (B, T, d), c = h.shape, self.c
+        if given is None:
+            gate = self.says(h)
+            has = (gate[..., 0] > 0) & (gate[..., -1] > 0) & on
+            given = torch.full((B, 2, T), -1, device=h.device)
+            if has.any():
+                b, t = has.nonzero(as_tuple=True)
+                score, base = self.aims(h[b, t], keys, b, t)
+                first, w = score[:, 0].argmax(-1), torch.arange(score.shape[-1], device=h.device)
+                last = score[:, 1].masked_fill((w < first[:, None]) | (w >= first[:, None] + SPAN), float("-inf")).argmax(-1)
+                given[b, 0, t], given[b, 1, t] = base + first, base + last
+        has = (given[:, 0] >= 0) & on
+        if aimed is not None:
+            aimed.append(torch.where(has[..., None], given.transpose(1, 2), -1))
+        at = given.clamp(min=0)[..., None].expand(-1, -1, -1, d)  # (B, 2, T, d)
+        got = place.gather(1, at[:, 0]) * self.aimed[0] + place.gather(1, at[:, 1]) * self.aimed[1]
+        return (got * has[..., None]).to(h.dtype)
+
+    def forward(self, idx, overlay=True, thr=0.5, explore=None, deep=False, sets=None, load_at=None, spent=None, thoughts=None, said=None,
+                cis=None, points=None, aimed=None):
+        """Teacher-forced pass over whole conversations. idx: (B, T), T a multiple of the chunk size.
+
+        thr      a token halts once the gate's stop probability exceeds this; a float or (B, T).
+        explore  (B, T) bool: positions that ignore the gate and run every pass (training).
+        deep     return per-pass (final states, stop logits, ran) stacked on dim 0, the token
+                 table and, with `point`, each position's key for being pointed at, for the loss.
+        sets     (B, S, keys, dv) memory sets, and load_at (B, S): the position from which each is
+                 part of the overlay, the <end> of the call that loaded it (-1 = never loaded).
+        thoughts (B, max_loops - 1, slots, T): with `feed`, the thoughts read back after each pass
+                 are these (-1 = none), each at the position that says it, not the model's own.
+        said     a list that collects, per pass, the thoughts read back (see `reread`).
+        cis      the rotary table for these positions, when the caller has it (see `rope`).
+        points   (B, max_loops - 1, 2, T): with `point`, the places read back after each pass are
+                 these (first and last position, -1 = none), not the model's own.
+        aimed    a list that collects, per pass, the places read back (see `repoint`).
+        Otherwise returns (logits, {"dM": final overlay, "passes": loop passes spent, "tokens": n}).
+        """
+        c, (B, T), dev = self.c, idx.shape, idx.device
+        C, n, table = c.chunk, idx.shape[1] // c.chunk, self.table()
+        x, cis, mask = self._open(idx, cis)
+        place = F.rms_norm(x, x.shape[-1:]) if c.point else None  # what stands at each position, for a pass to point at
+        keys = self.spot(place) if c.point else None
+        if sets is not None and not overlay:
+            sets = None
+        active, real = torch.ones(B, T, dtype=torch.bool, device=dev), idx != PAD
+        cut, passes, records = stop_cut(thr, dev), 0, []
+        feeds = self.feeds() if c.feed else None
+        fold = lambda t: t.unflatten(1, (n, C))  # (B, T, .) -> (B, chunks, C, .)
+        for r in range(c.max_loops):
+            on = active[..., None]
+            y = x + self.passes[r]
+            for blk in self.loop:
+                y = torch.where(on, blk(y, cis, mask), y)  # stopped tokens stay frozen
+            h, q, z = self.mem.query(y)
+            if r == 0:  # the overlay as each chunk sees it: everything written by the chunks before
+                kq, kz = fold(_shift(q)), self.mem.each(z, lambda t: fold(_shift(t)))  # write keys: the token before
+                v, g = map(fold, self.mem.record(h, real))
+                if spent is not None:
+                    spent.append(g.sum())
+                dM, seen = q.new_zeros(B, c.expand or c.dk, c.dv), []
+                plan = self.mem.plan(kq, kz, v, g) if overlay and c.expand else None
+                for s in range(n):
+                    seen.append(dM)
+                    if sets is not None:  # sets loaded during this chunk join the overlay before it is consolidated
+                        dM = dM + torch.einsum("bs,bskv->bkv", (load_at // C == s).to(sets.dtype), sets)
+                    if plan:
+                        dM = self.mem.write(dM, *plan[s])
+                    elif overlay:
+                        dM = self.mem.consolidate(dM, kq[:, s], kz[:, s], v[:, s], g[:, s])
+                seen = torch.stack(seen, 1)
+            z = self.mem.each(z, fold)
+            got = self.mem.read(fold(q), z, seen)
+            if sets is not None:
+                got = got + self.mem.o(self._loaded(z, sets, load_at, n))
+            x = torch.where(on, y + got.flatten(1, 2), x)
+            h = self.norm(x)
+            stop = self.halt(h).squeeze(-1)
+            if deep:
+                records.append((h, stop, active))
+            passes = passes + (active & real).sum()
+            halt = stop > cut
+            if explore is not None:
+                halt = halt & ~explore
+            active = active & ~halt
+            if c.feed and r < c.max_loops - 1:
+                back = self.reread(h, table, active, None if thoughts is None else thoughts[:, r].transpose(1, 2), said, feeds)
+                if c.point:
+                    back = back + self.repoint(h, place, keys, active, None if points is None else points[:, r], aimed)
+                x = x + back
+        if deep:
+            return [torch.stack(part) for part in zip(*records)] + [table] + [keys] * bool(c.point)
+        return F.linear(self.norm(x), table), {"dM": dM, "passes": passes, "tokens": real.sum()}
+
+    def _loaded(self, z, sets, load_at, n):
+        """What tokens read from a set inside the chunk where it was loaded, from the load onwards.
+        (Later chunks see it through the overlay itself.) z: codes (B, n, C, .) -> (B, n, C, dv)."""
+        (B, S), C, dev = load_at.shape, self.c.chunk, load_at.device
+        rows, chunk = torch.arange(B, device=dev)[:, None], load_at.clamp(min=0) // C
+        got = self.mem.recall(self.mem.each(z, lambda t: t[rows, chunk]), sets)  # (B, S, C, dv)
+        live = (torch.arange(C, device=dev) >= (load_at % C)[..., None]) & (load_at >= 0)[..., None]
+        out = got.new_zeros(B, n, C, got.shape[-1])
+        return out.index_put((rows.expand_as(chunk), chunk), got * live[..., None], accumulate=True)
+
+    conv = None  # set by `compile_conv`: the conversation pass, compiled
+
+    def compile_conv(self, workers=1):
+        """Compile the conversation pass that training runs (`forward` with `deep`): a quarter of
+        the kernel launches, and a quarter more tokens a second on an RTX 4080. Each length of
+        batch compiles once, about two and a half minutes each with one compile worker. The
+        compiler's default is a worker for every core, each a process of its own: on a machine
+        with 15 GB of memory that ended with the kernel killing the run."""
+        import torch._inductor.config as inductor
+        inductor.compile_threads = workers
+        self.conv = torch.compile(self.forward, fullgraph=True)
+
+    def loss(self, idx, weight, think, sheets=None, load_at=None, p_seq=0.5, p_think=0.25, delta=0.1, halt_weight=0.5, write_cost=0.0,
+             thoughts=None, p_chain=0.0, says_weight=0.5, slot_weight=1.0, block=8192, sheets_used=None,
+             points=None, point_rows=None, point_weight=1.0):
+        """Training loss. weight: (B, T) per-target-token weight (0 on padding).
+        think: (B, T) bool, positions whose next token the model must produce (the rest it only reads).
+        sheets: (B, S, n * chunk) fact sheets whose memory sets the conversations load at load_at (B, S).
+        The sets are written here, with gradients, so the model learns to write sets it can read.
+
+        Tokens: cross-entropy at every pass a token actually ran, averaged over those passes, so
+        each pass is pushed to be as right as it can and stopping early is safe.
+        Thoughts: (B, max_loops - 1, slots, T). Where the data gives a token a chain of thought,
+        pass r is scored against the chain's r-th item instead, a token in each slot the item
+        fills (-1 = none: in the first slot, the token itself), and passes after the chain's end
+        against the token. That teaches the loop to take its reasoning a step at a time, a pass
+        for each step, which the answer alone does not. The halt gate below still compares passes
+        on the token itself, so it learns to keep going until the chain is done.
+        With `feed`, each pass reads back the item the data has for the pass before it, and the
+        `says` gate learns which slots of which passes hold a thought: at inference that gate and
+        the slots' own tokens stand in for the data's. `slot_weight`: the loss of a token in a
+        slot after the first, and of the gate that says whether the slot holds one, counts this
+        many times. Few thoughts have one, and a skill is learned by its share of the training
+        signal.
+        Halt gate: some positions explore, running every pass whatever the gate says: all of a
+        random `p_seq` of the sequences, plus a random `p_think` of the thinking positions in the
+        rest. There we can see what more thinking would have bought, and the gate is trained to
+        stop at a pass unless the final pass beats it by more than `delta` nats. Every other
+        position obeys the gate, as at inference. `p_chain` is the same for the positions that
+        have a chain of thought: the few where the gate has most to learn, at almost no cost.
+        Pointing (`point`): points (B, max_loops - 1, 2, T) is where the data has a pass point, the
+        first and last position of the step it says (-1 = nowhere). The pass is scored on naming
+        both among the positions of its attention window, the next pass reads the place back, and
+        the `says` gate learns which passes point. `point_weight` counts as `slot_weight` does.
+        point_rows: (K, 3) batch row, pass and position of every place in `points`, at the position
+        that says it (`slm.data.pointed`), read from the batch on the CPU like `sheets_used`.
+        The head: every pass's tokens are scored in one go (`_Head`), at the positions the loss
+        looks at: where the token ran that pass, or explores. Finding them is the one place a
+        training step waits for the GPU. `block`: rows scored at a time; `sheets_used`: see
+        `write_sets`. The statistics come back as tensors, so printing them is the caller's wait.
+        Writing: `write_cost` times the mean write gate, over the conversation and the sheets. The
+        overlay has room for only so much, so a write has to earn its place: with a cost, gates
+        close on tokens nothing later depends on and stay open on the ones that get asked for.
+        """
+        dev, c = idx.device, self.c
+        explore = (torch.rand(len(idx), 1, device=dev) < p_seq) | (think & (torch.rand(idx.shape, device=dev) < p_think))
+        at = None if thoughts is None else F.pad(thoughts[..., 1:], (0, 1), value=-1)  # the thoughts for the token after position t sit at t + 1
+        if p_chain and at is not None:
+            explore = explore | ((at[:, 0, 0] >= 0) & (torch.rand(idx.shape, device=dev) < p_chain))
+        spent = []
+        sets = None if sheets is None else self.write_sets(sheets, spent=spent, used=sheets_used)
+        given = at if at is not None else torch.full((len(idx), c.max_loops - 1, c.slots, idx.shape[1]), -1, device=dev)
+        aim = None  # where each pass points, at the position that says it, as the thoughts are
+        if c.point:
+            aim = F.pad(points[..., 1:], (0, 1), value=-1) if points is not None else torch.full((len(idx), c.max_loops - 1, 2, idx.shape[1]), -1, device=dev)
+        mine = []  # the pass's own writes, in a list of their own: a compiled pass is compiled again for every length of list it is handed
+        h, stop, ran, table, *keys = (self.conv or self)(idx, explore=explore, deep=True, sets=sets, load_at=load_at, spent=mine, thoughts=given,
+                                                         cis=rope(0, idx.shape[1], c.hd, dev), points=aim)
+        spent += mine
+        tokens = (idx != PAD).sum() + (0 if sheets is None else (sheets != PAD).sum())
+        write = sum(spent) / tokens
+        R, (B, T) = len(h), idx.shape
+        y, w = F.pad(idx[:, 1:], (0, 1), value=PAD), F.pad(weight[:, 1:], (0, 1))  # position t predicts token t + 1; the last predicts nothing
+        real = y != PAD
+        used = (ran & (w > 0)) | (explore & real)  # (R, B, T): where the loss looks
+        share = ran.to(w.dtype)
+        coef = share / share.sum(0) * w / w.sum()  # each pass a token ran counts the same; d tok / d (that pass's loss there)
+        step = given.permute(1, 0, 3, 2)           # (R - 1, B, T, slots): what each pass should say, -1 = the token itself
+        tgt = torch.cat((torch.where(step[..., 0] >= 0, step[..., 0], y), y[None]))
+        N = R * B * T
+        later = [F.pad(((step[..., k] >= 0) & used[:-1]).flatten(), (0, B * T)) for k in range(1, c.slots)]  # a later slot is scored only where it holds something
+        found = torch.cat([used.flatten()] + later).nonzero()[:, 0]  # the one wait: entry k * N + i is slot k of row i
+        rows, slot = found % N, found // N
+        flat = lambda t: t.flatten().index_select(0, rows)
+        hs, ts, cs = h.flatten(0, 2).index_select(0, rows), flat(tgt), flat(coef)
+        for k in range(1, c.slots):
+            hs = torch.where(slot[:, None] == k, self.slot(hs, k), hs)
+            ts = torch.where(slot == k, F.pad(step[..., k].flatten(), (0, B * T)).index_select(0, rows), ts)
+            cs = torch.where(slot == k, slot_weight * cs, cs)
+        tok, ce = _Head.apply(hs, table, flat(y.expand(R, B, T)), ts, cs, block)
+        ce = ce.new_zeros(c.slots * N).index_copy_(0, found, ce)[:N].view(R, B, T)  # for the halt targets: the first slot's rows
+        if c.point and points is not None:  # few rows: the passes that point, each scored on the two ends of its stretch
+            b, r, t = (point_rows if point_rows is not None else (aim[:, :, 0] >= 0).nonzero()).unbind(1)
+            score, base = self.aims(h[r, b, t], keys[0], b, t)
+            miss = F.cross_entropy(wide(score).flatten(0, 1), (aim[b, r, :, t] - base[:, None]).flatten(), reduction="none").view(-1, 2).sum(1)
+            tok = tok + point_weight * (coef[r, b, t] * miss).sum()
+        stop = wide(stop[:-1])
+        target = (ce[:-1] - ce[-1] <= delta).to(stop.dtype)  # 1 = stopping here costs nothing
+        m = (explore & real).to(stop.dtype).expand(R - 1, -1, -1)
+        halt = (F.binary_cross_entropy_with_logits(stop, target, reduction="none") * m).sum() / m.sum().clamp(min=1)
+        says = tok.new_zeros(())
+        if c.feed and at is not None:  # which slots of which passes hold a thought, wherever the loss looks
+            want, m = (step >= 0).to(stop.dtype), used[:-1].to(stop.dtype)
+            if c.point:
+                want = torch.cat((want, (aim[:, :, 0] >= 0).transpose(0, 1)[..., None].to(stop.dtype)), -1)
+            each = F.binary_cross_entropy_with_logits(wide(self.says(h[:-1])), want, reduction="none")
+            late = each[..., 1:] * want[..., :1]  # a later slot, and pointing, are asked about only where there is a thought
+            each = torch.cat((each[..., :1], slot_weight * late[..., :c.slots - 1], point_weight * late[..., c.slots - 1:]), -1)
+            says = (each.sum(-1) * m).sum() / m.sum().clamp(min=1)
+        return (tok + halt_weight * halt + says_weight * says + write_cost * write,
+                {"tok": tok.detach(), "halt": halt.detach(), "says": says.detach(), "write": write.detach()})
+
+    def init_state(self, B, device):
+        c, kw = self.c, {"device": device, "dtype": self.emb.weight.dtype}
+        return {
+            "pos": 0,                                   # tokens consumed
+            "kv": [[None] for _ in self.pre] + [[None] * c.max_loops for _ in self.loop],
+            "dM": torch.zeros(B, c.expand or c.dk, c.dv, **kw),  # the overlay
+            "key": (torch.zeros(B, 1, c.dk, **kw), torch.zeros(B, 1, c.expand or c.dk, **kw)),  # previous token's
+            "buf": [],                                  # this chunk's pending writes: keys, values, gates, per token
+            "passes": 0,                                # loop passes spent on real tokens, for reporting
+            "tokens": 0,                                # real (non-padding) tokens consumed
+        }
+
+    @torch.no_grad()
+    def step(self, tok, st, overlay=True, thr=0.5, said=None, aimed=None):
+        """Inference: feed one token per stream (B,), get next-token logits (B, V). thr: float or (B,).
+        said: a list that collects, per pass, the thoughts read back, (B, 1, slots) with -1 for none.
+        aimed: the same for the places pointed at: (B, 1, 2) first and last position in the conversation."""
+        c, kv, first, table = self.c, st["kv"], len(self.pre), self.table()
+        cis = rope(st["pos"], 1, c.hd, tok.device)
+        x = F.embedding(tok, self.table(read=True))[:, None]
+        for b, blk in enumerate(self.pre):
+            x, kv[b][0] = blk.step(x, cis, kv[b][0])
+        if c.point:  # the window's places, kept like its keys and values
+            here = F.rms_norm(x, x.shape[-1:])
+            st["place"] = place = here if st.get("place") is None else torch.cat((st["place"], here), 1)
+            keys, origin = self.spot(place), st["pos"] - (place.shape[1] - 1)  # the position the window starts at
+        active, real = torch.ones(len(tok), 1, dtype=torch.bool, device=tok.device), (tok != PAD)[:, None]
+        cut = stop_cut(thr, tok.device).reshape(-1, 1)
+        st["tokens"] = st["tokens"] + real.sum()
+        for r in range(c.max_loops):
+            if r and not active.any():
+                # Everyone has stopped. Later passes would only see these frozen states, so fill
+                # their caches directly and skip the attention and MLP work.
+                for r2 in range(r, c.max_loops):
+                    for b, blk in enumerate(self.loop, first):
+                        new = blk.keys(x + self.passes[r2], cis)[1]
+                        kv[b][r2] = new if kv[b][r2] is None else torch.cat((kv[b][r2], new), 2)
+                break
+            on = active[..., None]
+            y = x + self.passes[r]
+            for b, blk in enumerate(self.loop, first):
+                z, kv[b][r] = blk.step(y, cis, kv[b][r])
+                y = torch.where(on, z, y)
+            h, q, code = self.mem.query(y)
+            if r == 0:
+                st["buf"].append((*st["key"], *self.mem.record(h, real)))
+                st["key"] = (q, self.mem.dense(code))
+            x = torch.where(on, y + self.mem.read(q, code, st["dM"]), x)
+            st["passes"] = st["passes"] + (active & real).sum()
+            h = self.norm(x)
+            active = active & ~(self.halt(h).squeeze(-1) > cut)
+            if c.feed and r < c.max_loops - 1:
+                x = x + self.reread(h, table, active, said=said)
+                if c.point:  # the window is the conversation as far as this pass can see: its last position is this token
+                    own = []
+                    x = x + self.repoint(h.expand(-1, place.shape[1], -1), place, keys, F.pad(active, (place.shape[1] - 1, 0), value=False), aimed=own)[:, -1:]
+                    if aimed is not None:
+                        aimed.append(torch.where(own[0][:, -1:] >= 0, own[0][:, -1:] + origin, -1))
+        if said is not None and c.feed:  # passes skipped because every stream had stopped said nothing
+            said += [said[-1].new_full(said[-1].shape, -1)] * (c.max_loops - 1 - r)
+        if aimed is not None and c.point:
+            aimed += [aimed[-1].new_full(aimed[-1].shape, -1)] * (c.max_loops - 1 - r)
+        st["pos"] += 1
+        if st["pos"] % c.chunk == 0:  # chunk full: fold it into the overlay and slide the KV window
+            if overlay:
+                st["dM"] = self.mem.consolidate(st["dM"], *(torch.cat(part, 1) for part in zip(*st["buf"])))
+            st["buf"] = []
+            st["kv"] = [[cache[:, :, -c.chunk:] for cache in per_pass] for per_pass in kv]
+            if c.point:
+                st["place"] = st["place"][:, -c.chunk:]
+        return F.linear(self.norm(x), table)[:, 0]
+
+
+def save(model, folder, **extra):
+    """Write model.pt (base weights) and, for a model with word tokens, vocab.pt (the word list and
+    its vectors) into `folder`."""
+    weights = {k: v for k, v in model.state_dict().items() if k != "vocab"}
+    torch.save({"cfg": asdict(model.c), "model": weights, **extra}, os.path.join(folder, "model.pt"))
+    if model.c.words:
+        torch.save({"words": model.tok.words, "vectors": model.vocab.detach().cpu()}, os.path.join(folder, "vocab.pt"))
+
+
+def load(path, device="cpu"):
+    """Load model.pt, with the vocab.pt beside it if the model has word tokens."""
+    ck = torch.load(path, map_location=device)
+    model = SLM(Config(**ck["cfg"])).to(device)
+    if model.c.words:
+        vocab = torch.load(os.path.join(os.path.dirname(path), "vocab.pt"), map_location=device)
+        ck["model"]["vocab"], model.tok = vocab["vectors"], Vocab(vocab["words"])
+    model.load_state_dict(ck["model"])
+    return model.eval()

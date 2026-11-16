@@ -1,0 +1,299 @@
+"""The harness: file tools, memory sets, the tool-call parser, and the loop that drives the model.
+
+`execute` and `load_set` are the single implementation of the tools. tasks.py records training
+traces through them and `run` calls them at inference, so the model is trained on exactly the
+behaviour it meets.
+
+Wire format of one assistant turn (every <...> is a single token):
+
+    <user>PROMPT<asst> { <op>ARG[<sep>CONTENT]<end> <res|err>TEXT<end> }* ANSWER<eot>
+
+A memory set is the overlay a blank model writes after reading a fact sheet (`ingest`). The model
+asks for one by name with <load>NAME<end>; the harness adds it to that conversation's overlay.
+"""
+import os
+import re
+from collections import deque
+
+import torch
+
+from .tok import APPEND, ASST, BOS, BYTES, CAP, END, EOT, ERR, HARNESS_ONLY, LOAD, LS, OPS, PAD, READ, RES, SEP, USER, VOCAB
+
+NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}\Z")
+MAX_FILE = 4096    # bytes a file may hold
+MAX_RESULT = 200   # characters of tool output shown to the model
+
+
+class ToolError(Exception):
+    pass
+
+
+class MemFS:
+    """In-memory file store, used for training traces and evaluation."""
+
+    def __init__(self, files=None):
+        self.files = dict(files or {})
+
+    def read(self, name):
+        if name not in self.files:
+            raise ToolError("no file")
+        return self.files[name]
+
+    def write(self, name, text):
+        self.files[name] = text
+
+    def ls(self):
+        return sorted(self.files)
+
+
+class DirFS:
+    """A flat directory on disk. `execute` validates names, so nothing outside root is reachable."""
+
+    def __init__(self, root):
+        self.root = os.path.abspath(root)
+        os.makedirs(self.root, exist_ok=True)
+
+    def _path(self, name):
+        path = os.path.join(self.root, name)
+        if os.path.islink(path):
+            raise ToolError("no file")
+        return path
+
+    def read(self, name):
+        path = self._path(name)
+        if not os.path.isfile(path):
+            raise ToolError("no file")
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(MAX_FILE)
+
+    def write(self, name, text):
+        with open(self._path(name), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def ls(self):
+        paths = ((n, os.path.join(self.root, n)) for n in os.listdir(self.root))
+        return sorted(n for n, p in paths if NAME_RE.match(n) and os.path.isfile(p) and not os.path.islink(p))
+
+
+def is_text(toks, tok):
+    """Whether the tokens are plain text in vocabulary `tok`: no protocol tokens among them."""
+    return not any(255 < t < VOCAB and not (t == CAP and len(tok)) for t in toks)
+
+
+def execute(fs, op, args, tok=BYTES):
+    """Run one tool call. `args` are the tokens between the opcode and <end>, in vocabulary `tok`.
+    Returns (ok, text)."""
+    try:
+        cut = args.index(SEP) if SEP in args else None
+        path, body = (args, None) if cut is None else (args[:cut], args[cut + 1:])
+        if not is_text(path + (body or []), tok):
+            raise ToolError("bad args")
+        if op == LS:
+            if args:
+                raise ToolError("bad args")
+            return True, " ".join(fs.ls())[:MAX_RESULT]
+        name = tok.dec(path)
+        if not NAME_RE.match(name):
+            raise ToolError("bad name")
+        if op == READ:
+            if body is not None:
+                raise ToolError("bad args")
+            return True, fs.read(name)[:MAX_RESULT]
+        if body is None:
+            raise ToolError("bad args")
+        text = tok.dec(body)
+        if op == APPEND:  # appends a line
+            try:
+                old = fs.read(name)
+            except ToolError:
+                old = ""
+            text = f"{old}\n{text}" if old else text
+        if len(text.encode("utf-8")) > MAX_FILE:
+            raise ToolError("too big")
+        fs.write(name, text)
+        return True, "ok"
+    except ToolError as e:
+        return False, str(e)
+    except OSError:
+        return False, "io error"
+
+
+def load_set(sets, loaded, args, tok=BYTES):
+    """<load>NAME. -> (ok, text, name if the set was not loaded before, else None)."""
+    if not is_text(args, tok):
+        return False, "bad args", None
+    name = tok.dec(args)
+    if name not in sets:
+        return False, "no set", None
+    new = name not in loaded
+    loaded.add(name)
+    return True, "ok", name if new else None
+
+
+def pack_set(dM):
+    """A memory set as it is stored: only the rows that hold anything, four bits a number.
+    Rounding that hard loses nothing measurable (a set of 400 facts recalls the same), and it
+    makes a full set 128 KB instead of 1 MB."""
+    dM = dM.detach().cpu().float()
+    rows = dM.abs().sum(1).nonzero()[:, 0]
+    scale = max(dM.abs().max().item(), 1e-12) / 7
+    q = ((dM[rows] / scale).round().clamp(-7, 7) + 8).to(torch.uint8)
+    return {"shape": tuple(dM.shape), "rows": rows.to(torch.int32), "scale": scale, "nibbles": q[:, 0::2] << 4 | q[:, 1::2]}
+
+
+def unpack_set(packed):
+    n = packed["nibbles"]
+    out = torch.zeros(packed["shape"])
+    out[packed["rows"].long()] = (torch.stack((n >> 4, n & 15), -1).flatten(1).float() - 8) * packed["scale"]
+    return out
+
+
+class SetDir:
+    """Memory sets kept as NAME.pt files in one directory."""
+
+    def __init__(self, root):
+        self.root = os.path.abspath(root)
+        os.makedirs(self.root, exist_ok=True)
+
+    def _path(self, name):
+        return os.path.join(self.root, name + ".pt")
+
+    def __contains__(self, name):
+        return bool(NAME_RE.match(name)) and os.path.isfile(self._path(name))
+
+    def __getitem__(self, name):
+        return unpack_set(torch.load(self._path(name), map_location="cpu"))
+
+    def __setitem__(self, name, dM):
+        if not NAME_RE.match(name):
+            raise ValueError(f"bad set name: {name!r}")
+        torch.save(pack_set(dM), self._path(name))
+
+    def names(self):
+        return sorted(n[:-3] for n in os.listdir(self.root) if n.endswith(".pt"))
+
+
+@torch.no_grad()
+def ingest(model, text, sweeps=8):
+    """The memory set for a fact sheet: the overlay a blank model writes after reading `text`.
+
+    The text may be any length; it is written a chunk at a time into the one set, `sweeps` times
+    over. A set is a fixed-size matrix, though, so the more it is given the less exactly each
+    fact comes back; probe.py measures how much one holds."""
+    toks = [BOS] + model.tok.enc(text)
+    idx = torch.full((1, -(-len(toks) // model.c.chunk) * model.c.chunk), PAD, device=next(model.parameters()).device)
+    idx[0, :len(toks)] = torch.tensor(toks)
+    return model.write_set(idx, sweeps)[0]
+
+
+class Stream:
+    """One conversation's side of the wire: queues harness tokens, parses what the model emits."""
+
+    def __init__(self, fs, sets=None, tok=BYTES, bos=True, max_gen=200, max_calls=6):
+        self.fs, self.tok, self.max_gen, self.max_calls = fs, tok, max_gen, max_calls
+        self.sets = {} if sets is None else sets  # name -> memory set, for <load>
+        self.loaded, self.pending = set(), []     # names already loaded; sets waiting to be added
+        self.forced = deque([BOS] if bos else [])
+        self.turn_done, self.truncated = True, False
+        self.answer, self.calls, self._call, self._n = [], [], None, 0
+
+    @property
+    def idle(self):
+        return self.turn_done and not self.forced
+
+    def user(self, prompt):
+        self.forced.extend([USER] + self.tok.enc(prompt) + [ASST])
+        self.turn_done, self.truncated = False, False
+        self.answer, self.calls, self._call, self._n = [], [], None, 0
+
+    def next_token(self, guess):
+        """The token to feed the model next: a queued harness token, else the model's own `guess`."""
+        if self.forced:
+            return self.forced.popleft()
+        if self.turn_done:
+            return PAD
+        self._n += 1
+        if self._n > self.max_gen or (guess in OPS and len(self.calls) >= self.max_calls):
+            self.truncated, guess = True, EOT
+        if guess == EOT:
+            self.turn_done = True
+        elif self._call is None:
+            if guess in OPS:
+                self._call = [guess]
+            else:
+                self.answer.append(guess)
+        elif guess == END:
+            op, args = self._call[0], self._call[1:]
+            if op == LOAD:
+                ok, text, new = load_set(self.sets, self.loaded, args, self.tok)
+                if new:
+                    self.pending.append(self.sets[new])
+            else:
+                ok, text = execute(self.fs, op, args, self.tok)
+            self.calls.append((op, args, ok, text))
+            self.forced.extend([RES if ok else ERR] + self.tok.enc(text) + [END])
+            self._call = None
+        else:
+            self._call.append(guess)
+        return guess
+
+
+@torch.no_grad()
+def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, max_steps=100_000, thoughts=None):
+    """Step the model until every stream is idle. Streams advance in lockstep, one token per step.
+
+    on_idle(i, stream) is called whenever stream i has no turn in progress; it may start the next.
+    thr is the halt threshold: a token stops looping once the gate's stop probability exceeds it.
+    temp 0 takes the likeliest token every time; above 0 it samples at that temperature, which
+    suits open-ended text such as stories and hurts exact work such as tool calls.
+    overlay=False switches the overlay off: nothing is written to it and loaded sets are dropped.
+    thoughts: a list per stream that collects the chains of thought the model says on the way (a
+    model that reads its thoughts back, `Config.feed`): for each token it thought about, the
+    tokens each pass said, or, where the pass pointed at a stretch of the conversation
+    (`Config.point`), the tokens that stand there.
+    """
+    dev = next(model.parameters()).device
+    ban = torch.zeros(VOCAB + model.c.words, device=dev)
+    ban[[t for t in range(256, VOCAB) if t in HARNESS_ONLY or t > LOAD and not (t == CAP and model.c.words)]] = float("-inf")
+    guess = [PAD] * len(streams)
+    for _ in range(max_steps):
+        if on_idle:
+            for i, s in enumerate(streams):
+                if s.idle:
+                    on_idle(i, s)
+        if all(s.idle for s in streams):
+            return
+        toks = [s.next_token(g) for s, g in zip(streams, guess)]
+        for i, s in enumerate(streams):  # a set the model just asked for is live from this token on
+            while s.pending:
+                state["dM"][i] += s.pending.pop().to(dev) * overlay
+        said, aimed = (None, None) if thoughts is None else ([], [])
+        recent = state.setdefault("recent", deque(maxlen=2 * model.c.chunk))  # the tokens of the attention window, by position
+        recent.append((state["pos"], toks))
+        logits = model.step(torch.tensor(toks, device=dev), state, overlay, thr, said, aimed) + ban
+        spots = torch.stack(aimed)[:, :, 0].transpose(0, 1).tolist() if aimed else None
+        for i, passes in enumerate(torch.stack(said)[:, :, 0].transpose(0, 1).tolist() if said else ()):
+            chain = [[t for t in item if t >= 0] for item in passes]
+            for r, (first, last) in enumerate(spots[i] if spots else ()):
+                if first >= 0:  # the pass pointed: its thought is what stands there
+                    chain[r] = [row[i] for pos, row in recent if first <= pos <= last]
+            chain = [item for item, was in zip(chain, passes) if was[0] >= 0]
+            if chain:
+                thoughts[i].append(chain)
+        guess = (torch.multinomial(torch.softmax(logits / temp, -1), 1)[:, 0] if temp else logits.argmax(-1)).tolist()
+
+
+class Session:
+    """One live conversation: the tool sandbox plus the model's memory state (KV window + overlay)."""
+
+    def __init__(self, model, fs, sets=None, state=None, thr=0.5, temp=0.0, max_gen=512):
+        self.model, self.fs, self.thr, self.temp = model, fs, thr, temp
+        self.stream = Stream(fs, sets, model.tok, bos=state is None, max_gen=max_gen)
+        self.state = state or model.init_state(1, next(model.parameters()).device)
+
+    def send(self, prompt):
+        """Returns (answer text, [(op, args, ok, result text), ...])."""
+        self.stream.user(prompt)
+        self.thoughts = []  # the chains of thought said during this turn (see `run`)
+        run(self.model, [self.stream], self.state, thr=self.thr, temp=self.temp, thoughts=[self.thoughts])
+        return self.model.tok.dec(self.stream.answer), self.stream.calls
