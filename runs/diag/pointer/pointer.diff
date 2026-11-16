@@ -1,0 +1,931 @@
+--- slm/model.py	2026-11-16 12:28:55.745993773 -0600
++++ slm/model.py	2026-11-16 12:28:55.745993773 -0600
+@@ -64,6 +64,7 @@
+     in_proj: bool = False  # words are read through a projection of their own, not the one that scores them
+     slots: int = 1      # tokens a pass can say as a thought (one item of a chain of thought)
+     feed: bool = False  # the next pass reads back the thought a pass said
++    point: int = 0      # width of the key a pass points with at a place in its attention window (0 = it cannot point)
+ 
+     @property
+     def hd(self):
+@@ -94,6 +95,8 @@
+     return F.pad(t, (0, 0, 1, 0))[:, :-1]
+ 
+ 
++SPAN = 32  # the longest stretch of tokens a pass can point at
++
+ _ROPE = {}  # the training pass's rotary tables, by (length, head width, device)
+ 
+ 
+@@ -384,11 +387,16 @@
+             self.register_buffer("order", torch.stack([torch.arange(c.d)] + [torch.randperm(c.d, generator=g) for g in seeded[1:]]))
+             self.register_buffer("flip", torch.stack([torch.ones(c.d)] + [torch.randint(0, 2, (c.d,), generator=g) * 2.0 - 1 for g in seeded[1:]]))
+         if c.feed:
+-            self.says = nn.Linear(c.d, c.slots)                 # does slot k of this pass hold a thought?
+-            self.fed = nn.Parameter(torch.zeros(c.slots, c.d))  # how strongly each unit takes a thought read back; starts at nothing
++            self.says = nn.Linear(c.d, c.slots + bool(c.point))  # does slot k of this pass hold a thought? and, last, does the pass point?
++            self.fed = nn.Parameter(torch.zeros(c.slots, c.d))   # how strongly each unit takes a thought read back; starts at nothing
++        if c.point:
++            assert c.feed, "a pass points at a place for the next pass to read"
++            self.aim = nn.Linear(c.d, 2 * c.point, bias=False)  # a pass's queries: for the first and for the last token of what it points at
++            self.spot = nn.Linear(c.d, c.point, bias=False)     # a position's key: what stands there, as the prelude leaves it
++            self.aimed = nn.Parameter(torch.zeros(2, c.d))      # how strongly each unit takes the states at those two tokens; starts at nothing
+         depth = c.n_pre + c.n_loop * c.max_loops
+         for name, p in self.named_parameters():
+-            if p.ndim == 2 and name not in ("mem.M", "passes", "vocab", "fed"):
++            if p.ndim == 2 and name not in ("mem.M", "passes", "vocab", "fed", "aimed"):
+                 nn.init.normal_(p, std=0.02 / math.sqrt(2 * depth) if name.endswith(("proj.weight", "out.weight")) else 0.02)
+         nn.init.zeros_(self.halt.weight)
+         nn.init.constant_(self.halt.bias, -2.0)  # start out using every loop; stopping is learned
+@@ -507,7 +515,7 @@
+         feeds: `self.feeds()`, when the caller has it already."""
+         c = self.c
+         if given is None:
+-            has = (self.says(h) > 0).cumprod(-1).bool() & on[..., None]
++            has = (self.says(h)[..., :c.slots] > 0).cumprod(-1).bool() & on[..., None]
+             given = torch.full(has.shape, -1, device=h.device)
+             if not has.any():
+                 if said is not None:
+@@ -523,25 +531,72 @@
+         feeds = feeds or self.feeds()  # given thoughts take no data-dependent step: training never waits for the GPU here
+         return sum(F.embedding(given[..., k].clamp(min=0), feeds[k]) * has[..., k, None] for k in range(c.slots)).to(h.dtype)
+ 
++    def aims(self, h, keys, b, t):
++        """How strongly rows (b, t), whose states are h (K, d), point at each position of their
++        attention windows: the chunk before and their own up to themselves. keys: `spot` of every
++        position, (B, T, point). -> scores (K, 2, 2 * chunk) for the first and for the last token
++        of the stretch, -inf after t, and the position each window starts at (K,)."""
++        C = self.c.chunk
++        base = (t // C - 1).clamp(min=0) * C
++        at = base[:, None] + torch.arange(2 * C, device=t.device)
++        mine = keys[b[:, None], at.clamp(max=keys.shape[1] - 1)]  # (K, 2C, point)
++        score = torch.einsum("kap,kwp->kaw", self.aim(h).unflatten(-1, (2, -1)), mine) / math.sqrt(self.c.point)
++        return score.masked_fill((at > t[:, None])[:, None], float("-inf")), base
++
++    def repoint(self, h, place, keys, on, given=None, aimed=None):
++        """What the next pass reads back from the place this pass points at: the states the prelude
++        left at the first and at the last token of the stretch, scaled by `aimed`. -> (B, T, d),
++        zero where the pass points nowhere. The stretch can be any length: the pass names its two
++        ends, and what stands between them is in the window for the next pass to read.
++
++        place: the prelude's states, normed, (B, T, d); keys: `spot` of them.
++        given: (B, 2, T) the positions the data has for this pass, -1 for none (training).
++        Without it the place is the model's own: where `says` holds that the pass has a thought
++        and points, the first token is the position its query scores highest in the window, and
++        the last the best of that position and the SPAN - 1 after it.
++        aimed: a list that collects the positions, (B, T, 2) with -1 for none."""
++        (B, T, d), c = h.shape, self.c
++        if given is None:
++            gate = self.says(h)
++            has = (gate[..., 0] > 0) & (gate[..., -1] > 0) & on
++            given = torch.full((B, 2, T), -1, device=h.device)
++            if has.any():
++                b, t = has.nonzero(as_tuple=True)
++                score, base = self.aims(h[b, t], keys, b, t)
++                first, w = score[:, 0].argmax(-1), torch.arange(score.shape[-1], device=h.device)
++                last = score[:, 1].masked_fill((w < first[:, None]) | (w >= first[:, None] + SPAN), float("-inf")).argmax(-1)
++                given[b, 0, t], given[b, 1, t] = base + first, base + last
++        has = (given[:, 0] >= 0) & on
++        if aimed is not None:
++            aimed.append(torch.where(has[..., None], given.transpose(1, 2), -1))
++        at = given.clamp(min=0)[..., None].expand(-1, -1, -1, d)  # (B, 2, T, d)
++        got = place.gather(1, at[:, 0]) * self.aimed[0] + place.gather(1, at[:, 1]) * self.aimed[1]
++        return (got * has[..., None]).to(h.dtype)
++
+     def forward(self, idx, overlay=True, thr=0.5, explore=None, deep=False, sets=None, load_at=None, spent=None, thoughts=None, said=None,
+-                cis=None):
++                cis=None, points=None, aimed=None):
+         """Teacher-forced pass over whole conversations. idx: (B, T), T a multiple of the chunk size.
+ 
+         thr      a token halts once the gate's stop probability exceeds this; a float or (B, T).
+         explore  (B, T) bool: positions that ignore the gate and run every pass (training).
+-        deep     return per-pass (final states, stop logits, ran) stacked on dim 0, and the token
+-                 table, for the loss.
++        deep     return per-pass (final states, stop logits, ran) stacked on dim 0, the token
++                 table and, with `point`, each position's key for being pointed at, for the loss.
+         sets     (B, S, keys, dv) memory sets, and load_at (B, S): the position from which each is
+                  part of the overlay, the <end> of the call that loaded it (-1 = never loaded).
+         thoughts (B, max_loops - 1, slots, T): with `feed`, the thoughts read back after each pass
+                  are these (-1 = none), each at the position that says it, not the model's own.
+         said     a list that collects, per pass, the thoughts read back (see `reread`).
+         cis      the rotary table for these positions, when the caller has it (see `rope`).
++        points   (B, max_loops - 1, 2, T): with `point`, the places read back after each pass are
++                 these (first and last position, -1 = none), not the model's own.
++        aimed    a list that collects, per pass, the places read back (see `repoint`).
+         Otherwise returns (logits, {"dM": final overlay, "passes": loop passes spent, "tokens": n}).
+         """
+         c, (B, T), dev = self.c, idx.shape, idx.device
+         C, n, table = c.chunk, idx.shape[1] // c.chunk, self.table()
+         x, cis, mask = self._open(idx, cis)
++        place = F.rms_norm(x, x.shape[-1:]) if c.point else None  # what stands at each position, for a pass to point at
++        keys = self.spot(place) if c.point else None
+         if sets is not None and not overlay:
+             sets = None
+         active, real = torch.ones(B, T, dtype=torch.bool, device=dev), idx != PAD
+@@ -585,9 +640,12 @@
+                 halt = halt & ~explore
+             active = active & ~halt
+             if c.feed and r < c.max_loops - 1:
+-                x = x + self.reread(h, table, active, None if thoughts is None else thoughts[:, r].transpose(1, 2), said, feeds)
++                back = self.reread(h, table, active, None if thoughts is None else thoughts[:, r].transpose(1, 2), said, feeds)
++                if c.point:
++                    back = back + self.repoint(h, place, keys, active, None if points is None else points[:, r], aimed)
++                x = x + back
+         if deep:
+-            return [torch.stack(part) for part in zip(*records)] + [table]
++            return [torch.stack(part) for part in zip(*records)] + [table] + [keys] * bool(c.point)
+         return F.linear(self.norm(x), table), {"dM": dM, "passes": passes, "tokens": real.sum()}
+ 
+     def _loaded(self, z, sets, load_at, n):
+@@ -613,7 +671,8 @@
+         self.conv = torch.compile(self.forward, fullgraph=True)
+ 
+     def loss(self, idx, weight, think, sheets=None, load_at=None, p_seq=0.5, p_think=0.25, delta=0.1, halt_weight=0.5, write_cost=0.0,
+-             thoughts=None, p_chain=0.0, says_weight=0.5, slot_weight=1.0, block=8192, sheets_used=None):
++             thoughts=None, p_chain=0.0, says_weight=0.5, slot_weight=1.0, block=8192, sheets_used=None,
++             points=None, point_rows=None, point_weight=1.0):
+         """Training loss. weight: (B, T) per-target-token weight (0 on padding).
+         think: (B, T) bool, positions whose next token the model must produce (the rest it only reads).
+         sheets: (B, S, n * chunk) fact sheets whose memory sets the conversations load at load_at (B, S).
+@@ -639,6 +698,12 @@
+         stop at a pass unless the final pass beats it by more than `delta` nats. Every other
+         position obeys the gate, as at inference. `p_chain` is the same for the positions that
+         have a chain of thought: the few where the gate has most to learn, at almost no cost.
++        Pointing (`point`): points (B, max_loops - 1, 2, T) is where the data has a pass point, the
++        first and last position of the step it says (-1 = nowhere). The pass is scored on naming
++        both among the positions of its attention window, the next pass reads the place back, and
++        the `says` gate learns which passes point. `point_weight` counts as `slot_weight` does.
++        point_rows: (K, 3) batch row, pass and position of every place in `points`, at the position
++        that says it (`slm.data.pointed`), read from the batch on the CPU like `sheets_used`.
+         The head: every pass's tokens are scored in one go (`_Head`), at the positions the loss
+         looks at: where the token ran that pass, or explores. Finding them is the one place a
+         training step waits for the GPU. `block`: rows scored at a time; `sheets_used`: see
+@@ -655,9 +720,12 @@
+         spent = []
+         sets = None if sheets is None else self.write_sets(sheets, spent=spent, used=sheets_used)
+         given = at if at is not None else torch.full((len(idx), c.max_loops - 1, c.slots, idx.shape[1]), -1, device=dev)
++        aim = None  # where each pass points, at the position that says it, as the thoughts are
++        if c.point:
++            aim = F.pad(points[..., 1:], (0, 1), value=-1) if points is not None else torch.full((len(idx), c.max_loops - 1, 2, idx.shape[1]), -1, device=dev)
+         mine = []  # the pass's own writes, in a list of their own: a compiled pass is compiled again for every length of list it is handed
+-        h, stop, ran, table = (self.conv or self)(idx, explore=explore, deep=True, sets=sets, load_at=load_at, spent=mine, thoughts=given,
+-                                                  cis=rope(0, idx.shape[1], c.hd, dev))
++        h, stop, ran, table, *keys = (self.conv or self)(idx, explore=explore, deep=True, sets=sets, load_at=load_at, spent=mine, thoughts=given,
++                                                         cis=rope(0, idx.shape[1], c.hd, dev), points=aim)
+         spent += mine
+         tokens = (idx != PAD).sum() + (0 if sheets is None else (sheets != PAD).sum())
+         write = sum(spent) / tokens
+@@ -681,6 +749,11 @@
+             cs = torch.where(slot == k, slot_weight * cs, cs)
+         tok, ce = _Head.apply(hs, table, flat(y.expand(R, B, T)), ts, cs, block)
+         ce = ce.new_zeros(c.slots * N).index_copy_(0, found, ce)[:N].view(R, B, T)  # for the halt targets: the first slot's rows
++        if c.point and points is not None:  # few rows: the passes that point, each scored on the two ends of its stretch
++            b, r, t = (point_rows if point_rows is not None else (aim[:, :, 0] >= 0).nonzero()).unbind(1)
++            score, base = self.aims(h[r, b, t], keys[0], b, t)
++            miss = F.cross_entropy(wide(score).flatten(0, 1), (aim[b, r, :, t] - base[:, None]).flatten(), reduction="none").view(-1, 2).sum(1)
++            tok = tok + point_weight * (coef[r, b, t] * miss).sum()
+         stop = wide(stop[:-1])
+         target = (ce[:-1] - ce[-1] <= delta).to(stop.dtype)  # 1 = stopping here costs nothing
+         m = (explore & real).to(stop.dtype).expand(R - 1, -1, -1)
+@@ -688,8 +761,11 @@
+         says = tok.new_zeros(())
+         if c.feed and at is not None:  # which slots of which passes hold a thought, wherever the loss looks
+             want, m = (step >= 0).to(stop.dtype), used[:-1].to(stop.dtype)
++            if c.point:
++                want = torch.cat((want, (aim[:, :, 0] >= 0).transpose(0, 1)[..., None].to(stop.dtype)), -1)
+             each = F.binary_cross_entropy_with_logits(wide(self.says(h[:-1])), want, reduction="none")
+-            each = torch.cat((each[..., :1], slot_weight * each[..., 1:] * want[..., :1]), -1)  # a later slot is asked about only where there is a thought
++            late = each[..., 1:] * want[..., :1]  # a later slot, and pointing, are asked about only where there is a thought
++            each = torch.cat((each[..., :1], slot_weight * late[..., :c.slots - 1], point_weight * late[..., c.slots - 1:]), -1)
+             says = (each.sum(-1) * m).sum() / m.sum().clamp(min=1)
+         return (tok + halt_weight * halt + says_weight * says + write_cost * write,
+                 {"tok": tok.detach(), "halt": halt.detach(), "says": says.detach(), "write": write.detach()})
+@@ -707,14 +783,19 @@
+         }
+ 
+     @torch.no_grad()
+-    def step(self, tok, st, overlay=True, thr=0.5, said=None):
++    def step(self, tok, st, overlay=True, thr=0.5, said=None, aimed=None):
+         """Inference: feed one token per stream (B,), get next-token logits (B, V). thr: float or (B,).
+-        said: a list that collects, per pass, the thoughts read back, (B, 1, slots) with -1 for none."""
++        said: a list that collects, per pass, the thoughts read back, (B, 1, slots) with -1 for none.
++        aimed: the same for the places pointed at: (B, 1, 2) first and last position in the conversation."""
+         c, kv, first, table = self.c, st["kv"], len(self.pre), self.table()
+         cis = rope(st["pos"], 1, c.hd, tok.device)
+         x = F.embedding(tok, self.table(read=True))[:, None]
+         for b, blk in enumerate(self.pre):
+             x, kv[b][0] = blk.step(x, cis, kv[b][0])
++        if c.point:  # the window's places, kept like its keys and values
++            here = F.rms_norm(x, x.shape[-1:])
++            st["place"] = place = here if st.get("place") is None else torch.cat((st["place"], here), 1)
++            keys, origin = self.spot(place), st["pos"] - (place.shape[1] - 1)  # the position the window starts at
+         active, real = torch.ones(len(tok), 1, dtype=torch.bool, device=tok.device), (tok != PAD)[:, None]
+         cut = stop_cut(thr, tok.device).reshape(-1, 1)
+         st["tokens"] = st["tokens"] + real.sum()
+@@ -742,14 +823,23 @@
+             active = active & ~(self.halt(h).squeeze(-1) > cut)
+             if c.feed and r < c.max_loops - 1:
+                 x = x + self.reread(h, table, active, said=said)
++                if c.point:  # the window is the conversation as far as this pass can see: its last position is this token
++                    own = []
++                    x = x + self.repoint(h.expand(-1, place.shape[1], -1), place, keys, F.pad(active, (place.shape[1] - 1, 0), value=False), aimed=own)[:, -1:]
++                    if aimed is not None:
++                        aimed.append(torch.where(own[0][:, -1:] >= 0, own[0][:, -1:] + origin, -1))
+         if said is not None and c.feed:  # passes skipped because every stream had stopped said nothing
+             said += [said[-1].new_full(said[-1].shape, -1)] * (c.max_loops - 1 - r)
++        if aimed is not None and c.point:
++            aimed += [aimed[-1].new_full(aimed[-1].shape, -1)] * (c.max_loops - 1 - r)
+         st["pos"] += 1
+         if st["pos"] % c.chunk == 0:  # chunk full: fold it into the overlay and slide the KV window
+             if overlay:
+                 st["dM"] = self.mem.consolidate(st["dM"], *(torch.cat(part, 1) for part in zip(*st["buf"])))
+             st["buf"] = []
+             st["kv"] = [[cache[:, :, -c.chunk:] for cache in per_pass] for per_pass in kv]
++            if c.point:
++                st["place"] = st["place"][:, -c.chunk:]
+         return F.linear(self.norm(x), table)[:, 0]
+ 
+ 
+--- slm/tasks.py	2026-11-16 10:33:09.030527209 -0600
++++ slm/tasks.py	2026-11-16 12:16:02.722054296 -0600
+@@ -44,6 +44,7 @@
+          "by the pond", "in the barn", "by the river", "on the hill", "in the room", "under the table")
+ STEPS = 7      # items a chain of thought can have: the loop's passes before its last (Config.max_loops - 1)
+ SLOTS = 2      # tokens one pass can say (Config.slots): as many as the loop has blocks, each fetching one (see `said`)
++POINT = 2      # positions one pass can point at: the first and last token of a step that stands in the prompt (see `think`)
+ MAX_TEXT = 48  # files stay this small so a whole turn fits inside the attention window
+ ROOM = 120     # and a question about links is at most this many tokens, for the same reason
+ HARD = 0.85    # share of a chain question's easy "no"s that are redrawn (see `chain`)
+@@ -76,10 +77,12 @@
+     return path
+ 
+ 
+-def said(w, steps):
++def said(w, steps, spots=None):
+     """A chain of thought as the loop says it: a pass for each step, holding the step's tokens
+     (a word, two words). A step of more than SLOTS tokens (a string spelled in bytes) runs on
+-    into further passes, SLOTS tokens in each.
++    into further passes, SLOTS tokens in each, unless the chain is pointed (`spots`): then a
++    step is one pass whatever its length, which says its first SLOTS tokens and points at the
++    whole of it.
+ 
+     Two tokens a pass is what a loop of two blocks learns: the first block finds the step's
+     first token, the second the token after it. With four slots the third and fourth stayed at
+@@ -87,22 +90,39 @@
+     out = []
+     for s in steps:
+         toks = w.tok.enc(str(s))
+-        out += [tuple(toks[i:i + SLOTS]) for i in range(0, len(toks), SLOTS)]
++        out += [tuple(toks[:SLOTS])] if spots else [tuple(toks[i:i + SLOTS]) for i in range(0, len(toks), SLOTS)]
+     return tuple(out)
+ 
+ 
+-def cost(w, steps):
++def cost(w, steps, pointed=False):
+     """The passes a chain of thought takes."""
+-    return len(said(w, steps))
++    return len(steps) if pointed else len(said(w, steps))
+ 
+ 
+-def think(w, steps, at=0):
++def place(w, prompt, at, step):
++    """Where a step stands in the prompt: (first, last) token of `enc(prompt)` for the mention of
++    `step` that starts at character `at`. None if the tokens there are not the step's own (a
++    word that is spelled out because of what stands before it)."""
++    toks, mine = w.tok.enc(prompt), w.tok.enc(str(step))
++    n = len(w.tok.enc(prompt[:at]))
++    for j in (n, n - 1):  # a word token takes the space before it with it
++        if j >= 0 and toks[j:j + len(mine)] == mine:
++            return j, j + len(mine) - 1
++    return None
++
++
++def think(w, steps, at=0, spots=None):
+     """Give the turn being built a chain of thought: what the loop passes before a token of the
+     answer should say, a step each (`said`). The whole chain has to fit in STEPS passes. `at`
+     is the token of the answer the chain leads up to: its first, where the answer is decided,
+-    unless a later token is the one that takes working out."""
+-    if 0 < cost(w, steps) <= STEPS:
+-        w.trace[at] = said(w, steps)
++    unless a later token is the one that takes working out.
++    spots: for each step, where it stands in the prompt (`place`). The pass then points at it as
++    well: a step of any length is one pass."""
++    spots = spots if spots and all(spots) else None
++    if 0 < cost(w, steps, spots) <= STEPS:
++        w.trace[at] = said(w, steps, spots)
++        if spots:
++            w.spots[at] = tuple(spots)
+ 
+ 
+ class World:
+@@ -115,6 +135,7 @@
+         self.touch = None  # fact key the turn being built mentions
+         self.kind = None   # set by a task to file the turn under a more specific name
+         self.trace = {}    # set by a task through `think`: token of the answer -> its chain of thought, the tokens of each pass
++        self.spots = {}    # and, for a chain that points, the (first, last) token of the prompt each pass points at
+         self.library, self.loaded = {}, set()
+         self.given = {}    # attribute -> values facts have given it so far
+         for _ in range(entries):
+@@ -141,13 +162,24 @@
+ 
+     def things(self, n, short):
+         """n different names for the things a question about links is about. Each is `short()`
+-        (one token), a pair of pool words (two), or a string that is no word (spelled in bytes).
+-        Two names may start alike, so the first token does not always tell them apart."""
+-        out = {}
++        (one token), a pair of pool words (two), or a string that is no word (spelled in bytes);
++        one in seven is long (three words, or five to eight bytes).
++        Two names may start alike, so the first token does not always tell them apart; and half
++        the long ones start as an earlier name does for two tokens, so that the two tokens a pass
++        can say do not tell them apart either: only where the name stands does (`think`)."""
++        r, out, ok = self.r, {}, lambda s: s not in ("if", "is", "then", "true")
+         while len(out) < n:
+-            k = self.r.random()
+-            out[short() if k < 0.35 else " ".join(self.r.sample(WORDS, 2)) if k < 0.65
+-                else self.plain(2, 4, lambda s: s not in ("if", "is", "then", "true"))] = None
++            k, like = r.random(), [x for x in out if len(self.tok.enc(x)) > 1]
++            if k < 0.85:
++                name = short() if k < 0.35 else " ".join(r.sample(WORDS, 2)) if k < 0.6 else self.plain(2, 4, ok)
++            elif like and r.random() < 0.5:  # long, and like an earlier name for its first two tokens
++                was = r.choice(like)
++                name = " ".join(was.split()[:2] + [r.choice(WORDS)]) if " " in was else was[:2] + self.plain(3, 6, ok)
++                if name in self.tok or len(self.tok.enc(name)) < 3:
++                    continue
++            else:
++                name = " ".join(r.sample(WORDS, 3)) if k < 0.92 else self.plain(5, 8, ok)
++            out[name] = None
+         return list(out)
+ 
+     def attr(self, wide=False):
+@@ -302,7 +334,7 @@
+ 
+ def chain(w, multi=False):
+     """The rules of an implication chain and of a second, unrelated one, shuffled together, then a
+-    question. -> (prompt, answer, kind of question, path).
++    question. -> (prompt, answer, kind of question, path, the stated atom).
+ 
+     "yes" needs every link from the stated atom to the asked one, so the number of hops is the
+     number of steps of reasoning. The "no" questions are asked backwards along a chain, or
+@@ -343,19 +375,31 @@
+             if not yes and not hard and r.random() < HARD:
+                 continue
+             path = follow(nxt, a, b)
+-            if cost(w, path) <= STEPS:
++            if cost(w, path, multi) <= STEPS:
+                 break
+         else:
+             continue
+         kind += ", hard" * hard
+         prompt = f"{'. '.join(rules)}. {a} is true. is {b} true?"
+         if len(w.tok.enc(prompt)) <= ROOM:
+-            return prompt, yn(kind.startswith("yes")), kind, path
++            return prompt, yn(kind.startswith("yes")), kind, path, a
++
++
++def links(w, prompt, start, path, rule):
++    """Where each step of a path stands in the prompt: its mention in the statement that leads
++    to it from the step before, which is where it is read off. `rule(a, b)` is that statement."""
++    out, text = [], ". " + prompt
++    for a, b in zip([start] + path, path):
++        whole = f". {rule(a, b)}."
++        out.append(place(w, prompt, text.index(whole) + len(whole) - 1 - len(str(b)) - 2, b) if whole in text else None)
++    return out
+ 
+ 
+ def t_chain(w, multi=False):
+-    prompt, answer, _, path = chain(w, multi)
+-    think(w, path)
++    """With `multi` the chain points: each pass says where its step stands, in the rule that
++    leads to it, so a name of any length is one pass."""
++    prompt, answer, _, path, a = chain(w, multi)
++    think(w, path, spots=links(w, prompt, a, path, lambda a, b: f"if {a} then {b}") if multi else None)
+     return prompt, say(answer)
+ 
+ 
+@@ -443,7 +487,7 @@
+ 
+ def deref(w, multi=False, alike=False):
+     """Variables set to numbers or to earlier variables, then one of them asked for.
+-    -> (prompt, answer, how many variables the answer has to be followed through, path).
++    -> (prompt, answer, how many variables the answer has to be followed through, path, the variable asked for).
+ 
+     The path is the variables the asked one leads to, in order, ending at the one that holds the
+     number. They have to fit in STEPS, a pass each: that is as far as the loop can go.
+@@ -469,21 +513,22 @@
+                 val[v], hops[v], ref[v] = val[u], hops[u] + 1, u
+                 stmts.append(f"{v}={u}")
+         rival = lambda v: len(val[v]) == 2 and any(x != val[v] and x[0] == val[v][0] for x in val.values())
+-        near = [v for v in names if cost(w, follow(ref, v)) <= STEPS and (rival(v) or not alike)]
++        near = [v for v in names if cost(w, follow(ref, v), multi) <= STEPS and (rival(v) or not alike)]
+         if not near:
+             continue
+         q = max(near, key=hops.get) if r.random() < 0.5 else r.choice(near)
+         prompt = f"{'. '.join(stmts)}. {q}?"
+         if len(w.tok.enc(prompt)) <= ROOM:
+-            return prompt, val[q], f"{hops[q]:2d} hops", follow(ref, q)
++            return prompt, val[q], f"{hops[q]:2d} hops", follow(ref, q), q
+ 
+ 
+ def t_deref(w, multi=False, alike=False):
+     """Each digit of the number is found through the chain, so each has the chain as its thoughts:
+     the second digit of a number is not what follows its first digit somewhere in the prompt."""
+-    prompt, answer, _, path = deref(w, multi, alike)
++    prompt, answer, _, path, q = deref(w, multi, alike)
++    spots = links(w, prompt, q, path, lambda a, b: f"{a}={b}") if multi else None  # with `multi` the chain points, as in `t_chain`
+     for at in range(len(w.tok.enc(answer))):
+-        think(w, path, at)
++        think(w, path, at, spots)
+     return prompt, say(answer)
+ 
+ 
+@@ -883,6 +928,7 @@
+     fs_after: dict    # files once the expert has finished
+     loads: list       # (entry, offset into toks of the <end> from which it is in memory)
+     trace: dict = field(default_factory=dict)  # token of the answer -> its chain of thought: what the passes before it is said should say
++    spots: dict = field(default_factory=dict)  # token of the answer -> the (first, last) token of the turn each pass points at
+ 
+ 
+ @dataclass
+@@ -896,7 +942,7 @@
+ def build_turn(w, i, pos, chunk):
+     name, fn, _ = TASKS[i]
+     w.touch = w.kind = None
+-    w.trace = {}
++    w.trace, w.spots = {}, {}
+     w.tidy()
+     out = fn(w)
+     if out is None:
+@@ -913,7 +959,8 @@
+         w.seen[w.touch] = pos + len(head) + len(env.toks) + len(tail) - 1
+     return Turn(KINDS.index(w.kind or name), prompt, answer, head + env.toks + tail,
+                 [0] * len(head) + env.mask + [1] * len(tail), before, dict(w.fs.files),
+-                [(entry, len(head) + at) for entry, at in env.loads], {} if env.toks else w.trace)
++                [(entry, len(head) + at) for entry, at in env.loads], {} if env.toks else w.trace,
++                {} if env.toks else {at: tuple((i + 1, j + 1) for i, j in spots) for at, spots in w.spots.items()})  # the prompt starts after <user>
+ 
+ 
+ def conversation(r, max_len, chunk, tok=BYTES, cum=CUM):
+@@ -939,26 +986,37 @@
+ 
+ 
+ def pack(conv, max_len):
+-    """-> int16 array (4 + STEPS * SLOTS, max_len): tokens, loss mask, task id, turn number (0 =
+-    <bos>/padding), then SLOTS rows per loop pass before the last: the thought that pass should
+-    say for the token at that position, a token per slot, -1 where there is none (in the first
+-    slot: where the pass should just say the token)."""
++    """-> int16 array (4 + STEPS * (SLOTS + POINT), max_len): tokens, loss mask, task id, turn
++    number (0 = <bos>/padding), then SLOTS rows per loop pass before the last: the thought that
++    pass should say for the token at that position, a token per slot, -1 where there is none (in
++    the first slot: where the pass should just say the token); then POINT rows per pass: the
++    positions of the first and last token the pass should point at, -1 where it points nowhere."""
+     rows, thoughts = [[BOS], [0], [0], [0]], np.full((STEPS, SLOTS, max_len), -1, np.int16)
++    points = np.full((STEPS, POINT, max_len), -1, np.int16)
+     for j, t in enumerate(conv.turns, 1):
+         for at, chain in t.trace.items():  # a chain belongs to one token of the answer, counted from its first
+             for r, item in enumerate(chain):
+                 thoughts[r, :len(item), len(rows[0]) + t.mask.index(1) + at] = item
++        for at, spots in t.spots.items():
++            for r, (i, k) in enumerate(spots):
++                points[r, :, len(rows[0]) + t.mask.index(1) + at] = len(rows[0]) + i, len(rows[0]) + k
+         rows[0] += t.toks
+         rows[1] += t.mask
+         rows[2] += [t.tid] * len(t.toks)
+         rows[3] += [j] * len(t.toks)
+-    out = np.zeros((4 + STEPS * SLOTS, max_len), np.int16)
++    out = np.zeros((4 + STEPS * (SLOTS + POINT), max_len), np.int16)
+     out[0] = PAD
+     out[:4, :len(rows[0])] = rows
+-    out[4:] = thoughts.reshape(-1, max_len)
++    out[4:4 + STEPS * SLOTS], out[4 + STEPS * SLOTS:] = thoughts.reshape(-1, max_len), points.reshape(-1, max_len)
+     return out
+ 
+ 
++def unpack(conv):
++    """The thoughts of a packed batch (N, rows, T) -> (N, STEPS, SLOTS, T) tokens, (N, STEPS, POINT, T) positions."""
++    k = 4 + STEPS * SLOTS
++    return conv[:, 4:k].unflatten(1, (STEPS, SLOTS)), conv[:, k:].unflatten(1, (STEPS, POINT))
++
++
+ def pack_sheets(texts, chunk, tok=BYTES):
+     """Fact sheets as the model reads them: <bos>, the text, then padding to a whole number of
+     chunks, the same for all. -> int16 (len(texts), n * chunk)."""
+--- slm/data.py	2026-11-16 12:19:29.710039289 -0600
++++ slm/data.py	2026-11-16 12:09:53.454082312 -0600
+@@ -7,7 +7,7 @@
+ from torch.utils.data import DataLoader, IterableDataset, get_worker_info
+ 
+ from .stories import story_conv
+-from .tasks import CUM, boosted, conversation, pack, pack_sheets
++from .tasks import CUM, boosted, conversation, pack, pack_sheets, unpack
+ from .tok import BYTES, PAD
+ 
+ 
+@@ -65,9 +65,16 @@
+     return (((sheets != PAD).sum(-1) + chunk - 1) // chunk).flatten().tolist()
+ 
+ 
++def pointed(conv):
++    """(K, 3): batch row, pass and position of every place the thoughts of a packed batch point
++    at, at the position that says it (the one before the token the thought is for). Read from
++    the batch on the CPU, it saves the loss asking the GPU where they are."""
++    return (unpack(conv)[1][:, :, 0, 1:] >= 0).nonzero()
++
++
+ def as_tensor(convs, max_len, chunk, sheets=1):
+-    """-> three tensors: the conversations, int16 (N, 4 + STEPS * SLOTS, max_len) holding tokens, loss mask,
+-    task id, turn number and the per-pass thoughts (see `pack`); the fact sheets each one loads, int16 (N, S, n * chunk); and from which
++    """-> three tensors: the conversations, int16 (N, 4 + STEPS * (SLOTS + POINT), max_len) holding tokens, loss mask,
++    task id, turn number, the per-pass thoughts and the places they point at (see `pack`); the fact sheets each one loads, int16 (N, S, n * chunk); and from which
+     position each is in memory, int32 (N, S), -1 where a conversation loads fewer than S.
+     S is the most sheets one of them loads, and at least `sheets`: training gives every batch of
+     one length the same S, so a compiled model sees one shape per length."""
+--- slm/harness.py	2026-11-16 10:33:09.034527210 -0600
++++ slm/harness.py	2026-11-16 12:14:43.382060529 -0600
+@@ -249,7 +249,8 @@
+     overlay=False switches the overlay off: nothing is written to it and loaded sets are dropped.
+     thoughts: a list per stream that collects the chains of thought the model says on the way (a
+     model that reads its thoughts back, `Config.feed`): for each token it thought about, the
+-    tokens each pass said.
++    tokens each pass said, or, where the pass pointed at a stretch of the conversation
++    (`Config.point`), the tokens that stand there.
+     """
+     dev = next(model.parameters()).device
+     ban = torch.zeros(VOCAB + model.c.words, device=dev)
+@@ -266,10 +267,17 @@
+         for i, s in enumerate(streams):  # a set the model just asked for is live from this token on
+             while s.pending:
+                 state["dM"][i] += s.pending.pop().to(dev) * overlay
+-        said = None if thoughts is None else []
+-        logits = model.step(torch.tensor(toks, device=dev), state, overlay, thr, said) + ban
++        said, aimed = (None, None) if thoughts is None else ([], [])
++        recent = state.setdefault("recent", deque(maxlen=2 * model.c.chunk))  # the tokens of the attention window, by position
++        recent.append((state["pos"], toks))
++        logits = model.step(torch.tensor(toks, device=dev), state, overlay, thr, said, aimed) + ban
++        spots = torch.stack(aimed)[:, :, 0].transpose(0, 1).tolist() if aimed else None
+         for i, passes in enumerate(torch.stack(said)[:, :, 0].transpose(0, 1).tolist() if said else ()):
+-            chain = [[t for t in item if t >= 0] for item in passes if item[0] >= 0]
++            chain = [[t for t in item if t >= 0] for item in passes]
++            for r, (first, last) in enumerate(spots[i] if spots else ()):
++                if first >= 0:  # the pass pointed: its thought is what stands there
++                    chain[r] = [row[i] for pos, row in recent if first <= pos <= last]
++            chain = [item for item, was in zip(chain, passes) if was[0] >= 0]
+             if chain:
+                 thoughts[i].append(chain)
+         guess = (torch.multinomial(torch.softmax(logits / temp, -1), 1)[:, 0] if temp else logits.argmax(-1)).tolist()
+--- train.py	2026-11-16 12:19:29.714039287 -0600
++++ train.py	2026-11-16 12:14:43.382060529 -0600
+@@ -15,10 +15,10 @@
+ import torch.nn.functional as F
+ 
+ from evaluate import ALL_LOOPS, ONE_LOOP, grouped, teacher_forced, text_loss
+-from slm.data import as_tensor, chunks_used, fixed_convs, fixed_stories, loader
++from slm.data import as_tensor, chunks_used, fixed_convs, fixed_stories, loader, pointed
+ from slm.model import SLM, Config, load, save
+ from slm.stories import Corpus
+-from slm.tasks import KINDS, OVERLAY_ONLY, SLOTS, STEPS, TASKS
++from slm.tasks import KINDS, OVERLAY_ONLY, SLOTS, STEPS, TASKS, unpack
+ from slm.tok import PAD, Vocab
+ 
+ 
+@@ -90,6 +90,9 @@
+                     help="most GPU memory the run may hold; past the card's own memory training slows more than tenfold")
+     ap.add_argument("--no-feed", action="store_true", help="the loop does not read back the thoughts its passes say")
+     ap.add_argument("--slot-weight", type=float, default=1.0, help="loss weight of a thought token in a slot after the first")
++    ap.add_argument("--point", type=int, default=32,
++                    help="width of the key a pass points with at a step that stands in the prompt; 0 = passes do not point")
++    ap.add_argument("--point-weight", type=float, default=1.0, help="loss weight of the place a pass points at, and of the gate that says it points")
+     ap.add_argument("--write-cost", type=float, default=0.0,
+                     help="loss per unit of mean write gate; makes the model store only what later turns need")
+     a = ap.parse_args()
+@@ -102,7 +105,7 @@
+         torch.cuda.set_per_process_memory_fraction(min(1.0, a.gpu_gb * 2**30 / torch.cuda.get_device_properties(0).total_memory))
+     old = load(a.resume, dev) if a.resume else None
+     tok = old.tok if old else Vocab(Path(a.words).read_text().split()) if a.words else Vocab()
+-    think = dict(max_loops=STEPS + 1, slots=SLOTS, feed=not a.no_feed)  # how the data lays out a chain of thought
++    think = dict(max_loops=STEPS + 1, slots=SLOTS, feed=not a.no_feed, point=0 if a.no_feed else a.point)  # how the data lays out a chain of thought
+     cfg = (replace(old.c, expand=a.expand or old.c.expand, **think) if old else
+            Config(expand=a.expand, words=len(tok), in_proj=a.in_proj, head=a.head, mlp=a.mlp, **think))
+     assert not old or old.c.max_loops <= cfg.max_loops
+@@ -152,8 +155,9 @@
+         model.train()
+         batches.dataset.mix.copy_(mix * times)
+     for step, (conv, sheets, load_at) in enumerate(batches, a.start_step + 1):
+-        used = chunks_used(sheets, cfg.chunk)  # read while the batch is on the CPU; the copies below are queued, not waited for
+-        conv, sheets, load_at = (t.to(dev, non_blocking=True) for t in (conv, sheets, load_at))
++        used, rows = chunks_used(sheets, cfg.chunk), pointed(conv)  # read while the batch is on the CPU; the copies below are queued, not waited for
++        conv, sheets, load_at, rows = (t.to(dev, non_blocking=True) for t in (conv, sheets, load_at, rows))
++        thoughts, points = (t.long() for t in unpack(conv))
+         idx, mask, tid = conv[:, 0].long(), conv[:, 1].float(), conv[:, 2]
+         hard = torch.where(torch.isin(tid, overlay_only), a.far_weight, 1.0)
+         weight = (mask * hard + a.ctx_weight * (1 - mask)) * (idx != PAD)
+@@ -169,8 +173,8 @@
+         p_seq = 1 - (1 - a.p_seq) * min(1.0, max(0.0, (step / a.steps - 0.4) / 0.3)) if fresh else a.p_seq
+         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
+             loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
+-                                     write_cost=a.write_cost, thoughts=conv[:, 4:].long().unflatten(1, (STEPS, SLOTS)), p_chain=a.p_chain,
+-                                     slot_weight=a.slot_weight, sheets_used=used)
++                                     write_cost=a.write_cost, thoughts=thoughts, p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
++                                     points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight)
+         opt.zero_grad(set_to_none=True)
+         loss.backward()
+         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+--- hops.py	2026-11-16 10:33:09.042527209 -0600
++++ hops.py	2026-11-16 12:58:43.801856701 -0600
+@@ -32,7 +32,7 @@
+     for i in range(n_convs):
+         s, row = Script(random.Random(f"hops-{name}-{i}"), model.c.chunk, tok), []
+         while True:
+-            prompt, answer, label, _ = make(s.w, multi)
++            prompt, answer, label, *_ = make(s.w, multi)
+             if s.n + len(tok.enc(prompt)) + len(tok.enc(str(answer))) + 3 > length:
+                 break
+             s.turn(name, prompt, say(str(answer)))
+@@ -51,8 +51,8 @@
+     for s in range(0, len(conv), batch):
+         idx, mask, _, turn = conv[s:s + batch, :4].to(dev).long().unbind(1)
+         told = mask[:, 1:] > 0  # positions whose next token the model has to produce
+-        forced, _, _, table = model(idx, thr=1.0, deep=True)
+-        gated, _, ran, _ = model(idx, thr=thr, deep=True)
++        forced, _, _, table, *_ = model(idx, thr=1.0, deep=True)
++        gated, _, ran, *_ = model(idx, thr=thr, deep=True)
+         wrong = [(F.linear(h[:, :-1], table).argmax(-1) != idx[:, 1:]) & told for h in (*forced, gated[-1])]
+         spent = ran[:, :, :-1].sum(0)
+         for b in range(len(idx)):
+--- tests/test_core.py	2026-11-16 12:19:29.714039287 -0600
++++ tests/test_core.py	2026-11-16 12:13:39.066066297 -0600
+@@ -1,3 +1,4 @@
++import math
+ import random
+ import re
+ from pathlib import Path
+@@ -7,7 +8,7 @@
+ 
+ from slm.harness import DirFS, MemFS, SetDir, Stream, execute, ingest
+ from slm.model import SLM, Config, Overlay, load, save
+-from slm.tasks import SLOTS, STEPS, World, chain, conversation, pack, t_color, t_deref, t_deref_alike, t_passage, t_where, t_who, task_name
++from slm.tasks import POINT, SLOTS, STEPS, World, chain, conversation, pack, t_color, t_deref, t_deref_alike, t_passage, t_where, t_who, task_name
+ from slm.tok import APPEND, BOS, CAP, EOT, LS, PAD, READ, SEP, VOCAB, WRITE, Vocab, enc
+ 
+ 
+@@ -34,9 +35,23 @@
+         m.says.weight.normal_(std=0.5)
+         m.says.bias.fill_(-0.3)
+         m.fed.normal_(std=0.5)
++        if cfg.point:
++            m.aimed.normal_(std=0.5)
+     return m
+ 
+ 
++def places(B, R, T, C, share=0.15):
++    """Random places for passes to point at, as the data packs them: (B, R, 2, T), the first and
++    last position, for the token at each position, inside the window of the position before it."""
++    out = torch.full((B, R, 2, T), -1)
++    for b, r, p in (torch.rand(B, R, T) < share).nonzero().tolist():
++        if p >= 2:
++            lo = max((p - 1) // C - 1, 0) * C
++            first = random.Random(b * 1000 + r * 100 + p).randint(lo, p - 1)
++            out[b, r, :, p] = torch.tensor([first, random.Random(p).randint(first, p - 1)])
++    return out
++
++
+ WORDS = Vocab(Path(__file__).parent.parent.joinpath("slm/words.txt").read_text().split())
+ 
+ 
+@@ -83,25 +98,42 @@
+     assert not torch.allclose(chunked[:, 16:], blind[:, 16:], atol=1e-3)  # the overlay changes outputs
+ 
+ 
+-@pytest.mark.parametrize("slots", [1, 3])
+-def test_thoughts_read_back_agree_between_training_and_inference(slots):
++@pytest.mark.parametrize("slots, point, seed", [(1, 0, 4), (3, 0, 4), (2, 16, 2)])  # draws in which part of the tokens go on looping and part of the gates open
++def test_thoughts_read_back_agree_between_training_and_inference(slots, point, seed):
+     """With `feed`, a pass's own thoughts (the slots its gate opens, the token each scores highest)
+     are added to what the next pass starts from. Whole conversations at once and a token per call
+-    must say the same thoughts and give the same outputs; given thoughts take the place of its own."""
+-    torch.manual_seed(4)  # a draw in which part of the tokens go on looping and part of the gates open
+-    m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=slots, feed=True))
++    must say the same thoughts and give the same outputs; given thoughts take the place of its own.
++    With `point` the same holds for the place a pass points at: the same two positions, inside
++    the window, the last not before the first."""
++    torch.manual_seed(seed)
++    m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=slots, feed=True, point=point))
++    if point:
++        with torch.no_grad():
++            m.says.bias[-1] = 1.0  # most passes that say a thought point as well
+     idx = torch.randint(0, 256, (3, 64))
+-    said, heard = [], []
++    said, heard, aimed, pointed = [], [], [], []
+     with torch.no_grad():
+-        chunked, st_c = m(idx, said=said)
++        chunked, st_c = m(idx, said=said, aimed=aimed)
+         m.fed.mul_(-1)
+         other = m(idx)[0]
+         m.fed.mul_(-1)
+         none = torch.full((3, m.c.max_loops - 1, slots, 64), -1)
+         quiet = m(idx, thoughts=none)[0]
+     st = m.init_state(3, "cpu")
+-    stepped = torch.stack([m.step(idx[:, t], st, said=heard) for t in range(idx.shape[1])], 1)
++    stepped = torch.stack([m.step(idx[:, t], st, said=heard, aimed=pointed) for t in range(idx.shape[1])], 1)
+     assert torch.allclose(chunked, stepped, atol=1e-9) and st_c["passes"] == st["passes"]
++    if point:
++        aimed = torch.stack(aimed)                              # (passes - 1, B, T, 2)
++        pointed = torch.cat([torch.stack(pointed[t * len(aimed):(t + 1) * len(aimed)]) for t in range(64)], 2)
++        assert torch.equal(aimed, pointed)
++        on, t = aimed[..., 0] >= 0, torch.arange(64)
++        assert on.sum() > 5 and (~on).sum() > 5
++        assert (aimed[..., 0] <= aimed[..., 1])[on].all() and (aimed[..., 1] <= t)[on].all()
++        assert (aimed[..., 0] >= (t // 16 - 1).clamp(min=0) * 16)[on].all()
++        with torch.no_grad():
++            m.aimed.mul_(-1)
++            assert not torch.allclose(chunked, m(idx)[0], atol=1e-3)  # the place read back matters
++            m.aimed.mul_(-1)
+     said = torch.stack(said)                                    # (passes - 1, B, T, slots)
+     heard = torch.cat([torch.stack(heard[t * len(said):(t + 1) * len(said)]) for t in range(64)], 2)
+     assert torch.equal(said, heard)
+@@ -124,15 +156,24 @@
+         new.says.bias.fill_(3.0)  # even if every slot of every pass were taken for a thought
+         assert torch.equal(old(idx)[0], new(idx)[0])
+     assert new.n_params() - old.n_params() == 3 * (48 + 1) + 3 * 48
++    aims = SLM(small(expand=256, active=8, words=50, in_proj=True, slots=3, feed=True, point=16)).double().eval()
++    state = aims.state_dict()
++    aims.load_state_dict({k: v if k.startswith("says") else new.state_dict().get(k, v) for k, v in state.items()})
++    with torch.no_grad():
++        aims.says.bias.fill_(3.0)  # and if every pass pointed somewhere
++        assert torch.equal(old(idx)[0], aims(idx)[0])
++    assert aims.n_params() - new.n_params() == (48 + 1) + 2 * 16 * 48 + 16 * 48 + 2 * 48
+ 
+ 
+-def plain_loss(m, idx, weight, think, p_seq, thoughts, slot_weight, sheets=None, load_at=None):
++def plain_loss(m, idx, weight, think, p_seq, thoughts, slot_weight, sheets=None, load_at=None, points=None, point_weight=1.0):
+     """`SLM.loss` written out the obvious way: every pass's logits kept, autograd doing the rest."""
+     explore = (torch.rand(len(idx), 1) < p_seq) | (think & (torch.rand(idx.shape) < 0.25))
+     at = torch.nn.functional.pad(thoughts[..., 1:], (0, 1), value=-1)
++    aim = None if points is None else torch.nn.functional.pad(points[..., 1:], (0, 1), value=-1)
+     spent = []
+     sets = None if sheets is None else m.write_sets(sheets, spent=spent)
+-    h, stop, ran, table = m(idx, explore=explore, deep=True, sets=sets, load_at=load_at, spent=spent, thoughts=at)
++    h, stop, ran, table, *keys = m(idx, explore=explore, deep=True, sets=sets, load_at=load_at, spent=spent, thoughts=at, points=aim)
++    whole = h
+     y, w, R = idx[:, 1:], weight[:, 1:], len(h)
+     lsm = torch.log_softmax(h[:, :, :-1] @ table.T, -1)                      # (R, B, T - 1, V)
+     ce = -lsm.gather(-1, y.expand(R, -1, -1)[..., None])[..., 0]
+@@ -144,6 +185,12 @@
+     ran, real = ran[:, :, :-1], y != PAD
+     used = (ran & (w > 0)) | (explore[:, :-1] & real)
+     tok = ((said * used * ran).sum(0) / ran.sum(0) * w).sum() / w.sum()
++    if points is not None:  # a pass that points: both ends of the stretch, among the positions of its window
++        for b, r, t in (aim[:, :, 0] >= 0).nonzero().tolist():
++            lo = max(t // m.c.chunk - 1, 0) * m.c.chunk
++            score = torch.log_softmax(m.aim(whole[r, b, t]).view(2, -1) @ keys[0][b, lo:t + 1].T / math.sqrt(m.c.point), -1)
++            miss = -score[0, aim[b, r, 0, t] - lo] - score[1, aim[b, r, 1, t] - lo]
++            tok = tok + point_weight * miss * ran[r, b, t] / ran[:, b, t].sum() * w[b, t] / w.sum()
+     target = ((ce * used)[:-1] - (ce * used)[-1] <= 0.1).double()
+     gate = (explore[:, :-1] & real).double().expand(R - 1, -1, -1)
+     bce = torch.nn.functional.binary_cross_entropy_with_logits
+@@ -151,23 +198,27 @@
+     out = tok + 0.5 * halt
+     if m.c.feed:
+         want = (step >= 0).double()
++        if points is not None:
++            want = torch.cat((want, (aim[:, :, 0, :-1] >= 0).transpose(0, 1)[..., None].double()), -1)
+         each = bce(m.says(h[:-1, :, :-1]), want, reduction="none")
+-        each = torch.cat((each[..., :1], slot_weight * each[..., 1:] * want[..., :1]), -1)
++        late = each[..., 1:] * want[..., :1]
++        each = torch.cat((each[..., :1], slot_weight * late[..., :m.c.slots - 1], point_weight * late[..., m.c.slots - 1:]), -1)
+         out = out + 0.5 * (each.sum(-1) * used[:-1]).sum() / used[:-1].sum().clamp(min=1)
+     if sheets is not None:
+         out = out + 0.3 * sum(spent) / ((idx != PAD).sum() + (sheets != PAD).sum())
+     return out
+ 
+ 
+-@pytest.mark.parametrize("slots, p_seq", [(1, 1.0), (1, 0.5), (2, 0.5), (3, 0.0)])
+-def test_the_loss_is_the_plain_computation(slots, p_seq):
++@pytest.mark.parametrize("slots, p_seq, point", [(1, 1.0, 0), (1, 0.5, 0), (2, 0.5, 0), (3, 0.0, 0), (2, 0.5, 16), (1, 1.0, 8)])
++def test_the_loss_is_the_plain_computation(slots, p_seq, point):
+     """The training loss scores every pass in one head that forms its own gradient block by block
+     and keeps no logits, and the key expansion's top-k has a backward of its own. In 64 bits the
+     loss and every gradient must be those of the same loss written out plainly."""
+     torch.manual_seed(0)
+-    m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=slots, feed=True))
++    m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=slots, feed=True, point=point))
+     with torch.no_grad():
+         m.fed.normal_(std=0.5)
++    points = places(3, m.c.max_loops - 1, 64, 16) if point else None
+     idx = torch.randint(0, 256 + 50, (3, 64))
+     idx[idx >= 256] += VOCAB - 256
+     idx[2, 40:] = PAD
+@@ -176,8 +227,9 @@
+     weight, think = torch.rand(3, 64, dtype=torch.double) * (idx != PAD), torch.rand(3, 64) < 0.3
+     thoughts = torch.where(torch.rand(3, m.c.max_loops - 1, slots, 64) < 0.15, torch.randint(0, 256, (3, m.c.max_loops - 1, slots, 64)), -1)
+     got = []
+-    for loss in (lambda: m.loss(idx, weight, think, sheets, load_at, p_seq, thoughts=thoughts, slot_weight=3.0, write_cost=0.3, block=50)[0],
+-                 lambda: plain_loss(m, idx, weight, think, p_seq, thoughts, 3.0, sheets, load_at)):
++    for loss in (lambda: m.loss(idx, weight, think, sheets, load_at, p_seq, thoughts=thoughts, slot_weight=3.0, write_cost=0.3, block=50,
++                                points=points, point_weight=5.0)[0],
++                 lambda: plain_loss(m, idx, weight, think, p_seq, thoughts, 3.0, sheets, load_at, points, 5.0)):
+         m.zero_grad()
+         torch.manual_seed(1)  # the same positions explore both times
+         out = loss()
+@@ -349,11 +401,11 @@
+     that takes several tokens is thought of in full, SLOTS tokens to a pass, a token in each slot,
+     and the question still fits the window. Some chains are longer than the three links a four-pass loop
+     could follow."""
+-    chains, several, deep, spelled = 0, 0, 0, 0
++    chains, several, deep, spelled, longest = 0, 0, 0, 0, 0
+     for seed in range(40):
+         conv = conversation(random.Random(seed), 1024, 128, WORDS)
+         packed, n = pack(conv, 1024), 1
+-        thoughts = packed[4:].reshape(STEPS, SLOTS, -1)
++        thoughts, points = packed[4:4 + STEPS * SLOTS].reshape(STEPS, SLOTS, -1), packed[4 + STEPS * SLOTS:].reshape(STEPS, POINT, -1)
+         for t in conv.turns:
+             first = n + t.mask.index(1)
+             for at, chain in t.trace.items():  # each chain sits on its token of the answer, a pass for each item
+@@ -361,16 +413,28 @@
+                 mine = thoughts[:, :, first + at]
+                 assert all(tuple(mine[r, :len(item)]) == item for r, item in enumerate(chain))
+                 assert (mine >= 0).sum() == sum(map(len, chain))
++                assert (points[:, 0, first + at] >= 0).sum() == len(t.spots.get(at, ()))
++                for r, (i, j) in enumerate(t.spots.get(at, ())):  # a pass that points names its step's first and last token, in the window
++                    assert tuple(points[r, :, first + at]) == (n + i, n + j) and tuple(t.toks[i:i + SLOTS][:j - i + 1]) == chain[r]
++                    assert ((first + at - 1) // 128 - 1) * 128 <= n + i <= n + j < first
++                    longest = max(longest, j - i + 1)
+                 assert packed[0, first + at] == WORDS.enc(t.answer)[at] and WORDS.dec(t.toks[t.mask.index(1):-1]) == t.answer
+             if task_name(t.tid) in ("chain", "chain_multi"):
+                 *rules, stated, asked = t.prompt.rstrip("?").split(". ")
+                 nxt, at, trace = dict(rule[3:].split(" then ") for rule in rules), stated.split(" is ")[0], list(t.trace.get(0, ()))
++                multi, spots = task_name(t.tid) == "chain_multi", list(t.spots.get(0, ()))
++                assert bool(spots) == (multi and bool(trace))  # chains through names of several tokens point; a pass a step
+                 while trace:
+-                    at = nxt[at]
++                    was, at = at, nxt[at]
+                     name = WORDS.enc(at)
+-                    while name:  # every token of the atom, in order, SLOTS to a pass
++                    if multi:  # the step's first tokens, and where it stands in the rule that leads to it
++                        i, j = spots.pop(0)
++                        assert trace.pop(0) == tuple(name[:SLOTS]) and t.toks[i:j + 1] == name
++                        assert WORDS.dec(t.toks[1:j + 1]).endswith(f"if {was} then {at}")
++                        spelled += len(name) > 1
++                    while name and not multi:  # every token of the atom, in order, SLOTS to a pass
+                         assert trace.pop(0) == tuple(name[:SLOTS])
+-                        name, spelled = name[SLOTS:], spelled + (len(name) > 1)
++                        name = name[SLOTS:]
+                 deep += len(t.trace.get(0, ())) > 3
+                 goal = asked[3:-5]
+                 assert (at == goal) == (t.answer == "yes") and (at == goal or at not in nxt)  # stopped only where it must
+@@ -379,18 +443,18 @@
+                 several += any(len(WORDS.enc(x)) > 1 for x in nxt)
+             if task_name(t.tid) == "deref_multi":
+                 *stmts, asked = t.prompt.rstrip("?").split(". ")
+-                ref, at, trace = dict(st.split("=") for st in stmts), asked, list(t.trace.get(0, ()))
++                ref, at, trace, spots = dict(st.split("=") for st in stmts), asked, list(t.trace.get(0, ())), list(t.spots.get(0, ()))
++                assert len(spots) == len(trace)
+                 while trace:
+-                    at = ref[at]
+-                    name = WORDS.enc(at)
+-                    while name:
+-                        assert trace.pop(0) == tuple(name[:SLOTS])
+-                        name = name[SLOTS:]
++                    was, at = at, ref[at]
++                    i, j = spots.pop(0)
++                    assert trace.pop(0) == tuple(WORDS.enc(at)[:SLOTS]) and t.toks[i:j + 1] == WORDS.enc(at)
++                    assert WORDS.dec(t.toks[1:j + 1]).endswith(f"{was}={at}")
+                 assert ref[at] == t.answer and len(t.toks) <= 128
+                 several += 1
+             n += len(t.toks)
+-        assert (packed[4:] >= 0).sum() == sum(len(item) for t in conv.turns for chain in t.trace.values() for item in chain)
+-    assert chains > 50 and several > 30 and deep > 8 and spelled > 15
++        assert (thoughts >= 0).sum() == sum(len(item) for t in conv.turns for chain in t.trace.values() for item in chain)
++    assert chains > 50 and several > 30 and deep > 8 and spelled > 15 and longest > 4
+ 
+ 
+ def test_chain_questions_cannot_be_answered_from_their_two_ends():
+@@ -400,7 +464,7 @@
+     w = World(r, 0, WORDS)
+     for multi in (False, True):
+         for _ in range(400):
+-            prompt, answer, kind, _ = chain(w, multi)
++            prompt, answer, kind, _, _ = chain(w, multi)
+             *rules, stated, asked = prompt.rstrip("?").split(". ")
+             nxt = dict(rule[3:].split(" then ") for rule in rules)
+             looks = stated[:-8] in nxt and asked[3:-5] in nxt.values()
+@@ -437,7 +501,7 @@
+     only for a two-digit number that another number in the prompt starts like."""
+     w = World(random.Random(0), 0, WORDS)
+     for task in (t_deref, t_deref_alike) * 150:
+-        w.trace = {}
++        w.trace, w.spots = {}, {}
+         prompt, policy = task(w)
+         answer = policy(None)
+         *stmts, asked = prompt.rstrip("?").split(". ")
+@@ -446,9 +510,10 @@
+         while not ref[at].isdigit():
+             at = ref[at]
+             name = WORDS.enc(at)
+-            path += [tuple(name[i:i + SLOTS]) for i in range(0, len(name), SLOTS)]
++            path += [tuple(name[:SLOTS])] if w.spots else [tuple(name[i:i + SLOTS]) for i in range(0, len(name), SLOTS)]
+         assert ref[at] == answer
+         assert w.trace == ({i: tuple(path) for i in range(len(WORDS.enc(answer)))} if path else {})
++        assert not w.spots or w.spots.keys() == w.trace.keys()
+         if task is t_deref_alike:
+             assert len(answer) == 2 and any(v != answer and v[0] == answer[0] for v in ref.values() if v.isdigit())
+ 

@@ -1,0 +1,12 @@
+facts stated, then recalled from outside the attention window
+    100  (  2304 tokens in the conversation)   76.8% of 1178 turns
+    400  (  5760 tokens in the conversation)   28.4% of 1196 turns
+   1600  ( 24064 tokens in the conversation)    2.3% of 1198 turns
+sets of 3 facts loaded, then the rest of their facts asked
+      8  (   384 tokens in the conversation)   99.0% of 192 turns
+     32  (  1280 tokens in the conversation)   85.3% of 768 turns
+     64  (  2560 tokens in the conversation)   61.6% of 1536 turns
+one set written from a sheet of N facts, then its facts asked
+    100  (  1152 tokens in the conversation)   97.8% of 1188 turns
+    400  (  1152 tokens in the conversation)   83.8% of 1200 turns
+   1600  (  1408 tokens in the conversation)    5.8% of 1200 turns

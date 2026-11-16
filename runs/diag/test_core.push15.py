@@ -1,0 +1,350 @@
+import random
+import re
+from pathlib import Path
+
+import pytest
+import torch
+
+from slm.harness import DirFS, MemFS, SetDir, Stream, execute, ingest
+from slm.model import SLM, Config, Overlay, load, save
+from slm.tasks import STEPS, World, chain, conversation, pack, t_passage, t_who, task_name
+from slm.tok import APPEND, BOS, CAP, EOT, LS, PAD, READ, SEP, VOCAB, WRITE, Vocab, enc
+
+
+def small(**kw):
+    return Config(d=48, n_head=4, mlp=96, chunk=16, dk=32, dv=16, max_loops=3, **kw)
+
+
+def lively(cfg):
+    """A small model in which the halt gate, the overlay and its slow weights all matter."""
+    m = SLM(cfg).double().eval()
+    with torch.no_grad():
+        m.halt.weight.normal_(std=0.5)
+        m.halt.bias.zero_()
+        m.mem.M.normal_(std=0.1)
+        m.mem.o.weight.mul_(20)
+        m.passes.normal_(std=0.03)
+    return m
+
+
+WORDS = Vocab(Path(__file__).parent.parent.joinpath("slm/words.txt").read_text().split())
+
+
+def test_model_stays_close_to_a_million_base_weights():
+    """The target is about a million base weights, not a hard cap. The vocabulary table is memory:
+    it is saved apart from the base weights and not counted."""
+    assert SLM(Config()).n_params() <= 1_000_000
+    for kw, most in (({}, 1_000_000), ({"in_proj": True}, 1_000_000), ({"in_proj": True, "head": 32}, 1_050_000)):  # the last is what train.py builds
+        m = SLM(Config(expand=4096, words=len(WORDS), **kw))
+        assert m.n_params() <= most and m.n_params() + m.vocab.numel() == sum(p.numel() for p in m.parameters())
+
+
+def test_save_and_load_keep_the_vocabulary_apart(tmp_path):
+    m = SLM(small(words=3))
+    m.tok = Vocab(["sun", "is", "yellow"])
+    save(m, tmp_path)
+    assert "vocab" not in torch.load(tmp_path / "model.pt")["model"]
+    back = load(tmp_path / "model.pt")
+    assert back.tok.words == m.tok.words and torch.equal(back.vocab, m.vocab)
+    idx = torch.tensor([back.tok.enc("sun is yellow") + [PAD] * 13])
+    assert torch.equal(back(idx)[0], m.eval()(idx)[0])
+
+
+@pytest.mark.parametrize("expand, words, in_proj, head", [(0, 0, False, 0), (256, 0, False, 0), (256, 50, False, 0), (256, 50, True, 0),
+                                                         (256, 50, True, 16)])
+def test_chunked_and_token_by_token_agree(expand, words, in_proj, head):
+    """Training (whole conversations at once) and inference (a token per call) must compute the same
+    thing, including which tokens stop looping early and what gets written to the overlay."""
+    torch.manual_seed(0)
+    m = lively(small(expand=expand, active=8, words=words, in_proj=in_proj, head=head))
+    idx = torch.randint(0, 256 + words, (3, 64))
+    idx[idx >= 256] += VOCAB - 256  # word ids start after the base vocabulary
+    with torch.no_grad():
+        chunked, st_c = m(idx)
+        blind, _ = m(idx, overlay=False)
+    st = m.init_state(3, "cpu")
+    stepped = torch.stack([m.step(idx[:, t], st) for t in range(idx.shape[1])], 1)
+
+    assert torch.allclose(chunked, stepped, atol=1e-9)
+    assert torch.allclose(st_c["dM"], st["dM"], atol=1e-9)
+    assert st_c["passes"] == st["passes"]
+    loops = st["passes"].item() / idx.numel()
+    assert 1.2 < loops < 2.8, loops                      # some tokens stopped early, some did not
+    assert not torch.allclose(chunked[:, 16:], blind[:, 16:], atol=1e-3)  # the overlay changes outputs
+
+
+def test_lean_loss_is_the_same_loss():
+    """`lean` computes the logits again in the backward pass instead of keeping them: less memory,
+    and the loss and every gradient must come out the same."""
+    torch.manual_seed(0)
+    m = lively(small(expand=256, active=8, words=50, in_proj=True))
+    idx = torch.randint(0, 256, (3, 64))
+    think = torch.rand(3, 64) < 0.3
+    thoughts = torch.where(torch.rand(3, m.c.max_loops - 1, 64) < 0.1, torch.randint(0, 256, (3, m.c.max_loops - 1, 64)), -1)
+    got = []
+    for lean in (False, True):
+        m.lean = lean
+        m.zero_grad()
+        torch.manual_seed(1)  # the same positions explore both times
+        loss, _ = m.loss(idx, torch.ones(3, 64, dtype=torch.double), think, p_seq=0.5, thoughts=thoughts)
+        loss.backward()
+        got.append((loss.item(), torch.cat([p.grad.flatten() for p in m.parameters() if p.grad is not None])))
+    assert got[0][0] == pytest.approx(got[1][0], abs=1e-12) and torch.allclose(got[0][1], got[1][1], atol=1e-12)
+    assert got[0][1].abs().sum() > 0
+
+
+def test_loading_a_set_matches_between_training_and_inference():
+    """Training adds a loaded memory set from a given token on; the harness adds it to the live
+    overlay just before feeding that token. Both must give the same model outputs."""
+    torch.manual_seed(1)
+    m = lively(small(expand=256, active=8))
+    idx = torch.randint(0, 256, (3, 64))
+    load_at = torch.tensor([[5, 9], [20, -1], [37, 5]])  # two in one chunk; one never loaded; two chunks
+    with torch.no_grad():
+        sheets = torch.randint(0, 256, (3, 2, 48))  # three chunks each, written one after another
+        sheets[0, 1, 20:], sheets[1, 1] = PAD, PAD  # one is shorter, one is an empty slot
+        sets = m.write_sets(sheets)
+        assert torch.equal(sets[2, 0], m.write_set(sheets[2, :1])[0]) and torch.equal(sets[2, 0], m(sheets[2, :1])[1]["dM"][0])
+        assert torch.equal(sets[0, 1], m.write_set(sheets[0, 1:, :32])[0]) and not sets[1, 1].any()
+        chunked, info = m(idx, sets=sets, load_at=load_at)
+        plain, _ = m(idx)
+    st = m.init_state(3, "cpu")
+    stepped = []
+    for t in range(idx.shape[1]):
+        for b, s in (load_at == t).nonzero().tolist():
+            st["dM"][b] += sets[b, s]
+        stepped.append(m.step(idx[:, t], st))
+
+    assert torch.allclose(chunked, torch.stack(stepped, 1), atol=1e-9)
+    assert torch.allclose(info["dM"], st["dM"], atol=1e-9)
+    assert torch.allclose(chunked[1, :20], plain[1, :20], atol=1e-9)        # nothing changes before a load
+    assert not torch.allclose(chunked[1, 20:32], plain[1, 20:32], atol=1e-3)  # and it does from the load on
+
+
+def test_overlay_stores_and_overwrites():
+    torch.manual_seed(0)
+    c = small()
+    mem = Overlay(c)
+    k = torch.linalg.qr(torch.randn(c.dk, c.dk))[0][None, :8]  # 8 orthonormal keys
+    g = torch.ones(1, 8, 1)
+    v1, v2 = torch.randn(1, 8, c.dv), torch.randn(1, 8, c.dv)
+    with torch.no_grad():
+        dM = mem.consolidate(torch.zeros(1, c.dk, c.dv), k, k, v1, g)
+        assert torch.allclose(k @ dM, v1, atol=1e-5)
+        dM = mem.consolidate(dM, k, k, v2, g)  # same keys, new values: the old binding is replaced
+        assert torch.allclose(k @ dM, v2, atol=1e-5)
+        dup = k[:, :1].expand(1, 4, -1)        # four writes to one key settle on their mean
+        dM = mem.consolidate(torch.zeros(1, c.dk, c.dv), dup, dup, v1[:, :4], g[:, :4])
+        assert torch.allclose(dup[:, :1] @ dM, v1[:, :4].mean(1, keepdim=True), atol=1e-5)
+
+
+def test_sparse_recall_matches_dense():
+    """Expanded key codes are read as a weighted row lookup; values and gradients must equal the
+    plain matrix product on the same codes written out in full."""
+    torch.manual_seed(0)
+    mem = Overlay(small(expand=256, active=8))
+    q = torch.nn.functional.normalize(torch.randn(2, 3, 5, mem.q.out_features), dim=-1).requires_grad_()
+    dM = torch.randn(2, 3, 256, mem.v.out_features, requires_grad=True)
+    z = mem.code(q)
+    assert z[0].shape == (2, 3, 5, 8) and torch.allclose(z[1].norm(dim=-1), torch.ones(2, 3, 5))
+    weight = torch.randn(2, 3, 5, dM.shape[-1])
+    sparse = torch.autograd.grad((mem.recall(z, dM) * weight).sum(), (q, dM), retain_graph=True)
+    full = torch.autograd.grad(((mem.dense(z) @ dM) * weight).sum(), (q, dM))
+    assert torch.allclose(mem.recall(z, dM), mem.dense(z) @ dM, atol=1e-6)
+    assert all(torch.allclose(a, b, atol=1e-6) for a, b in zip(sparse, full))
+
+
+@pytest.mark.parametrize("vocab", [Vocab(), WORDS], ids=["bytes", "words"])
+def test_stream_replays_expert_traces(vocab):
+    """The inference-side parser, fed the expert's own tokens, reproduces every recorded tool result."""
+    for seed in range(30):
+        conv = conversation(random.Random(seed), 1024, 128, vocab)
+        s = Stream(MemFS(), dict.fromkeys(conv.sheets), vocab)
+        assert s.next_token(PAD) == BOS
+        for t in conv.turns:
+            s.fs.files = dict(t.fs_before)
+            s.user(t.prompt)
+            assert [s.next_token(tok) for tok in t.toks] == t.toks
+            assert s.idle and not s.truncated
+            assert vocab.dec(s.answer) == t.answer and s.fs.files == t.fs_after
+
+
+def test_tools_stay_inside_the_sandbox(tmp_path):
+    fs = DirFS(tmp_path / "box")
+    (tmp_path / "secret.txt").write_text("s")
+    (tmp_path / "box" / "link.txt").symlink_to(tmp_path / "secret.txt")
+    for bad in ("../secret.txt", "/etc/passwd", "a/b", ".hidden", ""):
+        assert execute(fs, READ, enc(bad)) == (False, "bad name")
+        assert execute(fs, WRITE, enc(bad) + [SEP] + enc("x")) == (False, "bad name")
+    assert execute(fs, READ, enc("link.txt")) == (False, "no file")
+    assert execute(fs, WRITE, enc("link.txt") + [SEP] + enc("x")) == (False, "no file")
+    assert (tmp_path / "secret.txt").read_text() == "s"
+
+    assert execute(fs, WRITE, enc("a.txt") + [SEP] + enc("hi")) == (True, "ok")
+    assert execute(fs, APPEND, enc("a.txt") + [SEP] + enc("yo")) == (True, "ok")
+    assert execute(fs, READ, enc("a.txt")) == (True, "hi\nyo")
+    assert execute(fs, LS, []) == (True, "a.txt")
+    assert execute(fs, READ, enc("nope.txt")) == (False, "no file")
+    assert execute(fs, WRITE, enc("a.txt")) == (False, "bad args")
+
+
+def test_word_tokens_round_trip():
+    v = Vocab("the cat sat a i s t said notes to".split())
+    the, cat, sat, a, i, s, t, said, notes, to = range(VOCAB, VOCAB + 10)
+    assert v.enc("The cat sat.") == [CAP, the, cat, sat, ord(".")]
+    assert v.enc('I said, "the cat\'s" to the dog') == [CAP, i, said, ord(","), 32, ord('"'), the, cat, ord("'"), s,
+                                                         ord('"'), 32, to, the, 32, *b"dog"]
+    assert v.enc("notes2.txt") == [notes, *b"2.txt"] and v.enc("a.txt")[0] == a
+    assert v.enc("x2cat THE") == list(b"x2cat THE")          # glued to a digit; all capitals
+    assert Vocab().enc("the cat") == list(b"the cat")
+    r = random.Random(0)
+    alphabet = ["the", "cat", "The", "Cat", "I", "s", "t", "dog", "A", "CAT", " ", " ", " ", "\n", '"', "'", ".", ",", "(", ")", "2", "-", "é", "x"]
+    for _ in range(3000):
+        text = "".join(r.choice(alphabet) for _ in range(r.randint(0, 12)))
+        assert v.dec(v.enc(text)) == text
+    assert v.dec([BOS] + v.enc("the cat") + [EOT] + v.enc("the")) == "<bos>the cat<eot>the"
+
+
+def test_sets_are_stored_small_and_sheets_can_be_long(tmp_path):
+    torch.manual_seed(0)
+    m = lively(small(expand=256, active=8)).float()
+    short, long = ingest(m, "sun color is yellow"), ingest(m, "sun color is yellow\n" * 9, sweeps=2)  # 20 and 181 tokens
+    assert short.shape == long.shape == (256, 16) and not torch.allclose(short, long)
+    sets = SetDir(tmp_path)
+    sets["sun"] = short
+    back = sets["sun"]
+    assert (back - short).abs().max() <= short.abs().max() / 14 + 1e-6      # within half a step of 4 bits
+    assert (tmp_path / "sun.pt").stat().st_size < short.numel() * 4 / 4     # well under a quarter of float32
+    assert "sun" in sets and sets.names() == ["sun"]
+
+
+def test_token_table_is_kept_only_while_its_weights_stand_still():
+    m = SLM(small(words=5)).eval()
+    with torch.no_grad():
+        first = m.table()
+        assert m.table() is first
+        m.vocab.mul_(2)                                   # an edit in place is noticed
+        second = m.table()
+        assert not torch.equal(first, second) and torch.equal(second[VOCAB:], m.word(m.vocab))
+        assert m.double().table().dtype == torch.float64  # so is a change of type
+    assert m.table().requires_grad                        # with gradients on it is always rebuilt
+    m.train()
+    with torch.no_grad():
+        assert m.table() is not m.table()                 # and never kept while training
+
+
+def test_thoughts_follow_the_links_and_sit_on_the_answer():
+    """A chain question's thoughts are what follows from the stated atom, one rule at a time, as
+    far as the loop has passes for; they are packed onto the first token of the answer. An atom
+    that takes several tokens is thought of in full, a pass for each, and the question still fits
+    the window. Some chains are longer than the three links a four-pass loop could follow."""
+    chains, several, deep, spelled = 0, 0, 0, 0
+    for seed in range(40):
+        conv = conversation(random.Random(seed), 1024, 128, WORDS)
+        packed, n = pack(conv, 1024), 1
+        for t in conv.turns:
+            first = n + t.mask.index(1)
+            for at, chain in t.trace.items():  # each chain sits on its token of the answer
+                assert 0 < len(chain) <= STEPS and tuple(packed[4:4 + len(chain), first + at]) == chain
+                assert packed[0, first + at] == WORDS.enc(t.answer)[at] and WORDS.dec(t.toks[t.mask.index(1):-1]) == t.answer
+            if task_name(t.tid) in ("chain", "chain_multi"):
+                *rules, stated, asked = t.prompt.rstrip("?").split(". ")
+                nxt, at, trace = dict(rule[3:].split(" then ") for rule in rules), stated.split(" is ")[0], list(t.trace.get(0, ()))
+                while trace:
+                    at = nxt[at]
+                    name = WORDS.enc(at)
+                    assert trace[:len(name)] == name  # every token of the atom, in order
+                    trace, spelled = trace[len(name):], spelled + (len(name) > 1)
+                deep += len(t.trace.get(0, ())) > 3
+                goal = asked[3:-5]
+                assert (at == goal) == (t.answer == "yes") and (at == goal or at not in nxt)  # stopped only where it must
+                assert len(t.toks) <= 128
+                chains += 1
+                several += any(len(WORDS.enc(x)) > 1 for x in nxt)
+            if task_name(t.tid) == "deref_multi":
+                *stmts, asked = t.prompt.rstrip("?").split(". ")
+                ref, at, trace = dict(st.split("=") for st in stmts), asked, list(t.trace.get(0, ()))
+                while trace:
+                    at = ref[at]
+                    assert trace[:len(WORDS.enc(at))] == WORDS.enc(at)
+                    trace = trace[len(WORDS.enc(at)):]
+                assert ref[at] == t.answer and len(t.toks) <= 128
+                several += 1
+            n += len(t.toks)
+        assert (packed[4:] >= 0).sum() == sum(len(chain) for t in conv.turns for chain in t.trace.values())
+    assert chains > 50 and several > 30 and deep > 15 and spelled > 15
+
+
+def test_chain_questions_cannot_be_answered_from_their_two_ends():
+    """Saying yes whenever the stated atom leads somewhere and the asked atom follows from
+    something must be little better than a coin: most "no" questions look like that too."""
+    r, right, n, hard = random.Random(0), 0, 0, 0
+    w = World(r, 0, WORDS)
+    for multi in (False, True):
+        for _ in range(400):
+            prompt, answer, kind, _ = chain(w, multi)
+            *rules, stated, asked = prompt.rstrip("?").split(". ")
+            nxt = dict(rule[3:].split(" then ") for rule in rules)
+            looks = stated[:-8] in nxt and asked[3:-5] in nxt.values()
+            assert kind.endswith(", hard") == (answer == "no" and looks)
+            right, n, hard = right + ((answer == "yes") == looks), n + 1, hard + kind.endswith(", hard")
+    assert right / n < 0.62 and hard / n > 0.35
+
+
+def test_passages_use_listed_words_and_hold_their_answers():
+    """Plain-English questions are made of words on the list (nothing is spelled out), the answer
+    to a who / what / where question stands in the passage, and yes and no are as common."""
+    r, yes, no = random.Random(0), 0, 0
+    w = World(r, 0, WORDS)
+    for _ in range(600):
+        w.trace = {}
+        prompt, policy = t_passage(w)
+        answer = policy(None)
+        if answer in ("yes", "no"):  # its thoughts are words of the passage: what it says about the thing asked
+            assert 1 <= len(w.trace[0]) <= STEPS and all(WORDS.dec([t]).strip() in prompt[:prompt.rindex(". ") + 1].lower() for t in w.trace[0])
+        assert all(word.lower() in WORDS for word in re.findall("[A-Za-z]+", prompt)) and len(WORDS.enc(prompt)) <= 64
+        passage = prompt[:prompt.rindex(". ") + 1]
+        yes, no = yes + (answer == "yes"), no + (answer == "no")
+        assert answer in ("yes", "no") or answer in passage
+        if " gave the " in prompt and "have the" in prompt.lower():  # asked of a thing that changed hands
+            giver, thing, taker = re.search(r"(\w+) gave the (\w+) to (\w+)\.", prompt).groups()
+            asked = re.search(r"oes (\w+) have the (\w+)\?", prompt).groups()
+            if asked[1] == thing and asked[0] in (giver, taker):
+                assert answer == ("yes" if asked[0] == taker else "no")
+    assert 80 < yes < 160 and 80 < no < 160 and abs(yes - no) < 50  # two questions in five are yes / no
+
+
+def test_who_among_several_is_a_task_of_its_own():
+    """`who` asks who has or who likes something where the passage says it of several people, and
+    thinks the thing asked about and then the name; `passage` leaves those questions to it."""
+    w = World(random.Random(0), 0, WORDS)
+    several = lambda prompt, q: sum((" likes " if "likes" in q else " has a") in s for s in prompt.split(". ")[:-1])
+    for _ in range(300):
+        w.trace = {}
+        prompt, policy = t_who(w)
+        answer, q = policy(None), prompt[prompt.rindex(". ") + 2:].lower()
+        thoughts = [WORDS.dec([t]).strip() for t in w.trace[0]]
+        assert q.startswith("who") and several(prompt, q) >= 2 and len(WORDS.enc(prompt)) <= 64
+        assert thoughts[0] == q.split()[-1].rstrip("?") and thoughts[-1] == answer.lower() and answer in prompt
+        w.trace = {}
+        prompt, policy = t_passage(w)
+        q = prompt[prompt.rindex(". ") + 2:].lower()
+        assert not q.startswith("who") or several(prompt, q) == 1
+        if q.startswith("does") and " have the " in q:  # the owner is found as in "who has": from the thing
+            assert WORDS.dec([w.trace[0][0]]).strip() == q.split()[-1].rstrip("?")
+
+
+def test_a_pass_is_scored_against_its_thought():
+    torch.manual_seed(0)
+    m = SLM(small())
+    idx, ones = torch.randint(0, 256, (2, 32)), torch.ones(2, 32)
+    none = torch.full((2, 2, 32), -1)
+    plain = m.loss(idx, ones, ones.bool(), p_seq=1.0)[0]
+    assert torch.allclose(plain, m.loss(idx, ones, ones.bool(), p_seq=1.0, thoughts=none)[0])  # no thoughts, no change
+    with torch.no_grad():
+        h, _, _, table = m(idx, explore=ones.bool(), deep=True)
+    said = torch.log_softmax(h[0, 0, 4] @ table.T, -1)  # the first pass, predicting the token at position 5
+    one = none.clone()
+    one[0, 0, 5] = 7  # that pass should say token 7 there instead
+    moved = m.loss(idx, ones, ones.bool(), p_seq=1.0, thoughts=one)[0]
+    assert torch.allclose(moved - plain, (said[idx[0, 5]] - said[7]) / 3 / 62, atol=1e-6)  # 3 passes, 62 scored tokens

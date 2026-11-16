@@ -1,0 +1,202 @@
+--- slm/model.py	2026-11-16 12:28:55.745993773 -0600
++++ slm/model.py	2026-11-16 13:05:53.525825212 -0600
+@@ -59,6 +59,7 @@
+     pass_emb: bool = True  # tell the shared blocks which loop pass they are in
+     expand: int = 0     # overlay key space after a fixed random expansion (0 = use the dk query as is)
+     active: int = 32    # units left on in an expanded key
++    product: int = 0    # the key space is the product of two small ones, one for each half of the key; this many units of each stay on (see `Overlay.code`)
+     words: int = 0      # word tokens, on top of the base vocabulary
+     dw: int = 64        # size of a word's vector in the vocabulary table
+     in_proj: bool = False  # words are read through a projection of their own, not the one that scores them
+@@ -239,10 +240,16 @@
+ 
+     def __init__(self, c):
+         super().__init__()
+-        self.active = c.active
+-        if c.expand:  # rebuilt from the seed on every load, so it is neither trained nor stored
+-            rows = torch.randn(c.expand, c.dk, generator=torch.Generator().manual_seed(0))
+-            self.register_buffer("R", F.normalize(rows, dim=-1), persistent=False)
++        self.active, self.keys = c.active, c.expand
++        seeded = torch.Generator().manual_seed(0)  # the projections are rebuilt from the seed on every load, so they are neither trained nor stored
++        if c.expand and c.product:
++            n = math.isqrt(c.expand)
++            assert n * n == c.expand and c.dk % 2 == 0 and c.product < n, "product keys: a square key space, an even key, fewer units on than its side"
++            self.side = c.product
++            for name in ("R1", "R2"):
++                self.register_buffer(name, F.normalize(torch.randn(n, c.dk // 2, generator=seeded), dim=-1), persistent=False)
++        elif c.expand:
++            self.register_buffer("R", F.normalize(torch.randn(c.expand, c.dk, generator=seeded), dim=-1), persistent=False)
+         self.norm = RMSNorm(c.d)
+         self.q = nn.Linear(c.d, c.dk, bias=False)
+         self.v = nn.Linear(c.d, c.dv, bias=False)
+@@ -264,9 +271,22 @@
+         the `active` strongest units stay on. Similar queries still share units, unrelated ones
+         almost never do, so the overlay gets many more usable key directions at no parameter cost.
+         An expanded code is kept sparse, as (unit indices, unit weights), each (..., active).
++
++        With `product` the key space is a grid, n by n. Each half of q is projected onto n
++        directions of its own and keeps its `product` strongest; the units on are their pairs,
++        unit (i, j) for direction i of the first half and j of the second, weighted by the sum of
++        the two heights. That takes 2n projections of half a key where the plain code takes n * n
++        of a whole one (at 4,096 units a sixty-fourth of the arithmetic) and top-k's over n
++        numbers, not n * n. Two keys share a unit only where both their halves agree.
+         """
+-        if not hasattr(self, "R"):
++        if not self.keys:
+             return q
++        if hasattr(self, "side"):
++            first, second = q.chunk(2, -1)
++            (t1, i1), (t2, i2) = (first @ self.R1.T).topk(self.side + 1), (second @ self.R2.T).topk(self.side + 1)
++            h1, h2 = t1[..., :-1] - t1[..., -1:], t2[..., :-1] - t2[..., -1:]  # heights above the strongest direction left off
++            idx = (i1[..., :-1, None] * len(self.R1) + i2[..., None, :-1]).flatten(-2)
++            return idx, F.normalize((h1[..., :, None] + h2[..., None, :]).flatten(-2), dim=-1)
+         top, idx = _Top.apply(q, self.R, self.active + 1)
+         on = top[..., :-1] - top[..., -1:]  # height above the strongest unit left off: continuous in q
+         return idx[..., :-1], F.normalize(on, dim=-1)
+@@ -281,7 +301,7 @@
+         if not isinstance(z, tuple):
+             return z
+         idx, val = z
+-        return val.new_zeros(*val.shape[:-1], len(self.R)).scatter(-1, idx, val)
++        return val.new_zeros(*val.shape[:-1], self.keys).scatter(-1, idx, val)
+ 
+     def recall(self, z, dM):
+         """dM z. z: codes (..., C, .); dM: (..., keys, dv), one overlay per leading index -> (..., C, dv).
+@@ -341,7 +361,7 @@
+         q (B, n, C, dk), z sparse codes (B, n, C, active), v (B, n, C, dv), g (B, n, C, 1)
+         -> for each chunk: its keys' rows and weights, what M returns, the values, the step sizes."""
+         idx, val = z
+-        (B, n, C, _), K = idx.shape, len(self.R)
++        (B, n, C, _), K = idx.shape, self.keys
+         one = lambda t: t.flatten(0, 1)  # every chunk a batch entry of its own
+         codes = val.new_zeros(B * n, K, C).scatter(1, one(idx).transpose(1, 2), one(val).transpose(1, 2))
+         crowd = (self.recall((one(idx), one(val)), codes).abs() @ one(g)).clamp(min=1.0)
+--- train.py	2026-11-16 12:19:29.714039287 -0600
++++ train.py	2026-11-16 13:05:53.525825212 -0600
+@@ -89,6 +89,9 @@
+     ap.add_argument("--gpu-gb", type=float, default=11.0,
+                     help="most GPU memory the run may hold; past the card's own memory training slows more than tenfold")
+     ap.add_argument("--no-feed", action="store_true", help="the loop does not read back the thoughts its passes say")
++    ap.add_argument("--product", type=int, default=0,
++                    help="the overlay's key space is the product of two small ones, with this many units of each on (6: 36 units): "
++                         "far less arithmetic to code a key. Memory sets written without it do not fit")
+     ap.add_argument("--slot-weight", type=float, default=1.0, help="loss weight of a thought token in a slot after the first")
+     ap.add_argument("--write-cost", type=float, default=0.0,
+                     help="loss per unit of mean write gate; makes the model store only what later turns need")
+@@ -103,8 +106,8 @@
+     old = load(a.resume, dev) if a.resume else None
+     tok = old.tok if old else Vocab(Path(a.words).read_text().split()) if a.words else Vocab()
+     think = dict(max_loops=STEPS + 1, slots=SLOTS, feed=not a.no_feed)  # how the data lays out a chain of thought
+-    cfg = (replace(old.c, expand=a.expand or old.c.expand, **think) if old else
+-           Config(expand=a.expand, words=len(tok), in_proj=a.in_proj, head=a.head, mlp=a.mlp, **think))
++    cfg = (replace(old.c, expand=a.expand or old.c.expand, product=a.product or old.c.product, **think) if old else
++           Config(expand=a.expand, product=a.product, words=len(tok), in_proj=a.in_proj, head=a.head, mlp=a.mlp, **think))
+     assert not old or old.c.max_loops <= cfg.max_loops
+     model = SLM(cfg).to(dev)
+     model.tok = tok
+--- tests/test_core.py	2026-11-16 12:19:29.714039287 -0600
++++ tests/test_core.py	2026-11-16 13:05:53.525825212 -0600
+@@ -60,13 +60,13 @@
+     assert torch.equal(back(idx)[0], m.eval()(idx)[0])
+ 
+ 
+-@pytest.mark.parametrize("expand, words, in_proj, head", [(0, 0, False, 0), (256, 0, False, 0), (256, 50, False, 0), (256, 50, True, 0),
+-                                                         (256, 50, True, 16)])
+-def test_chunked_and_token_by_token_agree(expand, words, in_proj, head):
++@pytest.mark.parametrize("expand, words, in_proj, head, product", [(0, 0, False, 0, 0), (256, 0, False, 0, 0), (256, 50, False, 0, 0),
++                                                                  (256, 50, True, 0, 0), (256, 50, True, 16, 0), (256, 50, True, 0, 3)])
++def test_chunked_and_token_by_token_agree(expand, words, in_proj, head, product):
+     """Training (whole conversations at once) and inference (a token per call) must compute the same
+     thing, including which tokens stop looping early and what gets written to the overlay."""
+     torch.manual_seed(0)
+-    m = lively(small(expand=expand, active=8, words=words, in_proj=in_proj, head=head))
++    m = lively(small(expand=expand, active=8, words=words, in_proj=in_proj, head=head, product=product))
+     idx = torch.randint(0, 256 + words, (3, 64))
+     idx[idx >= 256] += VOCAB - 256  # word ids start after the base vocabulary
+     with torch.no_grad():
+@@ -159,13 +159,13 @@
+     return out
+ 
+ 
+-@pytest.mark.parametrize("slots, p_seq", [(1, 1.0), (1, 0.5), (2, 0.5), (3, 0.0)])
+-def test_the_loss_is_the_plain_computation(slots, p_seq):
++@pytest.mark.parametrize("slots, p_seq, product", [(1, 1.0, 0), (1, 0.5, 0), (2, 0.5, 0), (3, 0.0, 0), (2, 0.5, 3)])
++def test_the_loss_is_the_plain_computation(slots, p_seq, product):
+     """The training loss scores every pass in one head that forms its own gradient block by block
+     and keeps no logits, and the key expansion's top-k has a backward of its own. In 64 bits the
+     loss and every gradient must be those of the same loss written out plainly."""
+     torch.manual_seed(0)
+-    m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=slots, feed=True))
++    m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=slots, feed=True, product=product))
+     with torch.no_grad():
+         m.fed.normal_(std=0.5)
+     idx = torch.randint(0, 256 + 50, (3, 64))
+@@ -203,11 +203,36 @@
+     assert torch.equal(idx, at[..., :-1]) and torch.allclose(q.grad, plain, atol=1e-13)
+ 
+ 
+-def test_loading_a_set_matches_between_training_and_inference():
++def test_product_keys_pair_the_strongest_directions_of_each_half():
++    """With `product`, each half of the key keeps its strongest directions and the units on are
++    their pairs, each weighted by its two heights added. The code and its gradient must be those
++    of the whole n by n grid written out."""
++    torch.manual_seed(0)
++    mem = Overlay(small(expand=256, active=8, product=3)).double()
++    q = torch.nn.functional.normalize(torch.randn(3, 50, 32, dtype=torch.double), dim=-1).requires_grad_()
++    idx, val = mem.code(q)
++    assert idx.shape == (3, 50, 9) and idx.max() < 256
++    weight = torch.randn(3, 50, 256, dtype=torch.double)
++    (mem.dense((idx, val)) * weight).sum().backward()
++
++    def height(score):  # above the fourth strongest, zero for the directions left off
++        return (score - score.sort(-1, descending=True)[0][..., 3:4]).clamp(min=0)
++    h1, h2 = height(q[..., :16] @ mem.R1.T), height(q[..., 16:] @ mem.R2.T)
++    grid = ((h1[..., :, None] + h2[..., None, :]) * ((h1 > 0)[..., :, None] & (h2 > 0)[..., None, :])).flatten(-2)
++    plain = torch.nn.functional.normalize(grid, dim=-1)
++    assert torch.allclose(mem.dense((idx, val)), plain, atol=1e-13)
++    assert torch.allclose(q.grad, torch.autograd.grad((plain * weight).sum(), q)[0], atol=1e-11)
++    near = torch.nn.functional.normalize(q.detach() + 0.05 * torch.randn_like(q), dim=-1)
++    shared = lambda a, b: (mem.dense(mem.code(a)) * mem.dense(mem.code(b))).sum(-1).mean()
++    assert shared(q.detach(), near) > 0.6 and shared(q.detach(), q.detach().flip(1)).abs() < 0.1  # like keys share units, unlike ones hardly any
++
++
++@pytest.mark.parametrize("product", [0, 3])
++def test_loading_a_set_matches_between_training_and_inference(product):
+     """Training adds a loaded memory set from a given token on; the harness adds it to the live
+     overlay just before feeding that token. Both must give the same model outputs."""
+     torch.manual_seed(1)
+-    m = lively(small(expand=256, active=8))
++    m = lively(small(expand=256, active=8, product=product))
+     idx = torch.randint(0, 256, (3, 64))
+     load_at = torch.tensor([[5, 9], [20, -1], [37, 5]])  # two in one chunk; one never loaded; two chunks
+     with torch.no_grad():
+@@ -248,20 +273,21 @@
+         assert torch.allclose(dup[:, :1] @ dM, v1[:, :4].mean(1, keepdim=True), atol=1e-5)
+ 
+ 
+-def test_sparse_recall_matches_dense():
++@pytest.mark.parametrize("product", [0, 3])
++def test_sparse_recall_matches_dense(product):
+     """Expanded key codes are read as a weighted row lookup; values and gradients must equal the
+     plain matrix product on the same codes written out in full."""
+     torch.manual_seed(0)
+-    mem = Overlay(small(expand=256, active=8))
+-    q = torch.nn.functional.normalize(torch.randn(2, 3, 5, mem.q.out_features), dim=-1).requires_grad_()
+-    dM = torch.randn(2, 3, 256, mem.v.out_features, requires_grad=True)
++    mem = Overlay(small(expand=256, active=8, product=product)).double()
++    q = torch.nn.functional.normalize(torch.randn(2, 3, 5, mem.q.out_features, dtype=torch.double), dim=-1).requires_grad_()
++    dM = torch.randn(2, 3, 256, mem.v.out_features, dtype=torch.double, requires_grad=True)
+     z = mem.code(q)
+-    assert z[0].shape == (2, 3, 5, 8) and torch.allclose(z[1].norm(dim=-1), torch.ones(2, 3, 5))
+-    weight = torch.randn(2, 3, 5, dM.shape[-1])
++    assert z[0].shape == (2, 3, 5, 9 if product else 8) and torch.allclose(z[1].norm(dim=-1), torch.ones(2, 3, 5, dtype=torch.double))
++    weight = torch.randn(2, 3, 5, dM.shape[-1], dtype=torch.double)
+     sparse = torch.autograd.grad((mem.recall(z, dM) * weight).sum(), (q, dM), retain_graph=True)
+     full = torch.autograd.grad(((mem.dense(z) @ dM) * weight).sum(), (q, dM))
+-    assert torch.allclose(mem.recall(z, dM), mem.dense(z) @ dM, atol=1e-6)
+-    assert all(torch.allclose(a, b, atol=1e-6) for a, b in zip(sparse, full))
++    assert torch.allclose(mem.recall(z, dM), mem.dense(z) @ dM, atol=1e-12)
++    assert all(torch.allclose(a, b, atol=1e-11) for a, b in zip(sparse, full))
+ 
+ 
+ @pytest.mark.parametrize("vocab", [Vocab(), WORDS], ids=["bytes", "words"])
