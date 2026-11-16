@@ -11,7 +11,7 @@ The plan, tasks, decisions, the user's standing rules, notes, experiments, backg
 - Record as you go, because sessions end without warning: a task on each launch, report and pause; a decision when it is made; each training or test run as an `exp` with the path of its results; each background process you keep as a `proc`; in the `plan` document the phase and the exact resume steps.
 - Whose decision it is matters. A decision of the user's is `--by user`, dated, with their words verbatim; one of yours is `--by main` (or your agent name). Keep "my reading" labels, and never turn a paraphrase into a quote. Never silently contradict an accepted decision: add a new one with `--supersedes` or `--amends`.
 - Run `tools/pm.sh backup` at every milestone. It commits `.pm-records` and nothing else. There is no remote, so the records exist only on this disk.
-- Until 2026-11-16 15:00 the records were `STATE.md` and the auto-memory files; their content was imported then (`tools/pm.sh show user-words` lists what the user said, with times). Record new state with `tools/pm.sh`, not in `STATE.md`, which stays as it is until the user decides what happens to it.
+- Until 2026-11-16 15:00 the records were `STATE.md` and the auto-memory files; their content was imported then (`tools/pm.sh show user-words` lists what the user said, with times). Record new state with `tools/pm.sh`. `STATE.md` was retired on the user's word (2026-11-16, 15:56): it is kept unchanged as `docs/archive/STATE-2026-11-16.md`, for reference only.
 
 ## Commands
 
@@ -43,7 +43,7 @@ The main session may delegate when appropriate and authorized. Workers do their 
 
 ## Git and commit messages
 
-The repository is local, with no remote. Committed so far: the project-base tooling (`tools/`, `tests/base/`), these instructions, `docs/`, `agent-base.json` and `.pm-records`. The project's own code, `README.md`, `STATE.md`, `pyproject.toml` and `.gitignore` are not committed: whether to commit them is the user's decision. `.gitignore` is the project's own; further excludes (`runs/`, `data/`, `sets/`, `sandbox/`, `*.pt`, `build/` and more) are in `.git/info/exclude`.
+The repository is local, with no remote. Committed so far: the project-base tooling (`tools/`, `tests/base/`), these instructions, `docs/`, `agent-base.json` and `.pm-records`. The project's own code, tests, `README.md`, `pyproject.toml` and `.gitignore` are committed too (the user, 2026-11-16, 15:56: "Commit files"). Under `runs/`, which is ignored, the run scripts (`runs/*.sh`), the diagnostics (`runs/diag/*.py`) and the result summaries and patches of the tests (`runs/diag/chain-and/`, `runs/diag/pointer/`, `runs/speed/product/`, `runs/speed/push21/`) are tracked by name: add a new one with `git add -f PATH`. Checkpoints, logs and data are never committed. `.gitignore` is the project's own; further excludes (`runs/`, `data/`, `sets/`, `sandbox/`, `*.pt`, `build/` and more) are in `.git/info/exclude`.
 
 Stage named paths only: never `git add -A` or `git add .`. Do not add `Claude-Session` URLs, AI `Co-authored-by` trailers, or generated-by taglines to commit messages. Use a normal summary and relevant body.
 
