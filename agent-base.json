@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "project": "slm",
+  "base_branch": "main",
+  "max_worktrees": 3,
+  "required_tools": [],
+  "code_graph": {"project": null, "required": false},
+  "checks": {
+    "quick": [
+      {"name": "slm tests (CPU)", "argv": ["env", "OMP_NUM_THREADS=4", "CUDA_VISIBLE_DEVICES=", ".venv/bin/python", "-m", "pytest", "-q", "tests"]}
+    ],
+    "full": []
+  }
+}
