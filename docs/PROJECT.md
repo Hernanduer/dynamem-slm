@@ -24,7 +24,7 @@ slm is a language model with about 1M base weights that takes text prompts, reas
 
 ## Invariants
 
-- Only base weights count toward the budget; overlays, memory sets and the vocabulary table are memory. The tree builds 1,063,534 base weights with `--point 32` (push 22).
+- Only base weights count toward the budget; overlays, memory sets and the vocabulary table are memory. The tree builds 1,074,318 base weights (17 November: the pointer's keys hold what follows a place, and it has a place for "nowhere"; 1,063,534 before, push 22).
 - `forward` (whole conversations, banded attention) and `step` (token by token with a KV cache) are tested equal.
 - One word in eight of every long list (`slm.tasks.held`, a hash of the word) is never drawn by a task in training; `runs/diag/held_words.py` asks with those words alone. Changing `held`, or drawing held-out words in a new task, ends the comparison with every model trained before (from `v22` on).
 - `model.pt`, `vocab.pt` and `optim.pt` of one checkpoint belong together. Old checkpoints rely on config defaults, so a new `Config` field must default to the old behaviour.

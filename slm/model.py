@@ -34,7 +34,7 @@ toward its size; the base weights only hold the projection that reads it.
 import functools
 import math
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 import torch
 import torch.nn as nn
@@ -67,6 +67,8 @@ class Config:
     slots: int = 1      # tokens a pass can say as a thought (one item of a chain of thought)
     feed: bool = False  # the next pass reads back the thought a pass said
     point: int = 0      # width of the key a pass points with at a place in its attention window (0 = it cannot point)
+    ahead: bool = False  # a place's key for being pointed at also holds what stands one and two places after it (see `SLM.spots`)
+    nowhere: bool = False  # the pointer has a place of its own for "nowhere", which a pass can be taught to choose (see `SLM.nulls`)
 
     @property
     def hd(self):
@@ -415,12 +417,18 @@ class SLM(nn.Module):
             assert c.feed, "a pass points at a place for the next pass to read"
             self.aim = nn.Linear(c.d, 2 * c.point, bias=False)  # a pass's queries: for the first and for the last token of what it points at
             self.spot = nn.Linear(c.d, c.point, bias=False)     # a position's key: what stands there, as the prelude leaves it
+            if c.ahead:  # and what stands one and two places after it: starts at nothing (below)
+                self.after = nn.Linear(c.d, 2 * c.point, bias=False)
+            if c.nowhere:  # the key of no place: what a pass's query has to beat to point anywhere; starts at nothing (a score of 0)
+                self.none = nn.Parameter(torch.zeros(c.point))
             self.aimed = nn.Parameter(torch.zeros(2, c.d))      # how strongly each unit takes the states at those two tokens; starts at nothing
         depth = c.n_pre + c.n_loop * c.max_loops
         for name, p in self.named_parameters():
             if p.ndim == 2 and name not in ("mem.M", "passes", "vocab", "fed", "aimed"):
                 nn.init.normal_(p, std=0.02 / math.sqrt(2 * depth) if name.endswith(("proj.weight", "out.weight")) else 0.02)
         nn.init.zeros_(self.halt.weight)
+        if c.point and c.ahead:
+            nn.init.zeros_(self.after.weight)
         nn.init.constant_(self.halt.bias, -2.0)  # start out using every loop; stopping is learned
         if c.feed:
             nn.init.zeros_(self.says.weight)
@@ -548,6 +556,24 @@ class SLM(nn.Module):
         feeds = feeds or self.feeds()  # given thoughts take no data-dependent step: training never waits for the GPU here
         return sum(F.embedding(given[..., k].clamp(min=0), feeds[k]) * has[..., k, None] for k in range(c.slots)).to(h.dtype)
 
+    def spots(self, place):
+        """Every position's key for being pointed at: `spot` of what the prelude left there and,
+        with `ahead`, beside it what the positions one and two places on would add to it
+        (`after`), for `aims` to add where they do not come after the pass that points.
+        place (..., d) -> (..., point), or (..., 3 * point).
+
+        Why. A pass finds a place by its key, and a place's own state is made causally: it
+        holds what stands before it. So a pass could point at the word AFTER a word it knows
+        (`if x then y`: y's place knows that `x then` precedes it) and never at the word BEFORE
+        one (`if p and x then y`: nothing at p says that x follows). But every token of the
+        prompt is already there when a pass points, so the key of a place can hold what
+        follows it without any state looking ahead. With this, a chain can point at what its
+        next step is, whichever side of the known word it stands on, and the next pass reads
+        the word itself back from that place (`repoint`): the lookup of a word before a key,
+        which attention did 0 times in 471 at a chain's later passes on 16 November, is not
+        asked of attention any more. Proposed by a review of that night."""
+        return torch.cat((self.spot(place), self.after(place)), -1) if self.c.ahead else self.spot(place)
+
     def aims(self, h, keys, b, t):
         """How strongly rows (b, t), whose states are h (K, d), point at each position of their
         attention windows: the chunk before and their own up to themselves. keys: `spot` of every
@@ -557,8 +583,34 @@ class SLM(nn.Module):
         base = (t // C - 1).clamp(min=0) * C
         at = base[:, None] + torch.arange(2 * C, device=t.device)
         mine = keys[b[:, None], at.clamp(max=keys.shape[1] - 1)]  # (K, 2C, point)
+        if self.c.ahead:  # a place, then what the one and the two places after it add, where those are not after the pass that points
+            P, mine = self.c.point, mine[..., :self.c.point]
+            for j in (1, 2):
+                on = at + j
+                more = keys[b[:, None], on.clamp(max=keys.shape[1] - 1)][..., j * P:(j + 1) * P]
+                mine = mine + more * (on <= t[:, None])[..., None]
         score = torch.einsum("kap,kwp->kaw", self.aim(h).unflatten(-1, (2, -1)), mine) / math.sqrt(self.c.point)
         return score.masked_fill((at > t[:, None])[:, None], float("-inf")), base
+
+    def nulls(self, h):
+        """The score of pointing nowhere, for the first and for the last token of a stretch:
+        the pass's two queries against `none`, the key of no place. h (K, d) -> (K, 2).
+
+        Why. Whether a pass points was read off its state alone (`says`), and the state does
+        not know what the pointer will find: a pass that should point at what a thing follows
+        from, where nothing gives it, pointed anyway (three times in four after 3,000 steps,
+        17 November), and the word it read back was taken for the answer ("what gives x?",
+        where no rule ends in x: 17% right). The scores of the places do not say it either: a
+        place's score is a sum (its own key, and what the places after it add), so one
+        followed by `then` and another word scores nearly as high as the one that matches,
+        and the cross-entropy only ever asked that the right place wins. With a place of its
+        own for "nowhere" the passes that should point at nothing are scored like the others:
+        they have to rank every place below it (`loss`), and a pass points only where a place
+        beats it (`repoint`). The `says` gate is then taught that such a pass points like any
+        other of its chain: it is not asked to know what the pointer will find. Giving the
+        gate the best score as it stood did not do this (`found`, tried the same night: no
+        gain)."""
+        return self.aim(h).unflatten(-1, (2, -1)) @ self.none / math.sqrt(self.c.point)
 
     def repoint(self, h, place, keys, on, given=None, aimed=None, here=None):
         """What the next pass reads back from the place this pass points at: the states the prelude
@@ -582,6 +634,9 @@ class SLM(nn.Module):
             if has.any():
                 b, t = has.nonzero(as_tuple=True)
                 score, base = self.aims(h[b, t], keys, b, t if here is None else torch.full_like(t, here))
+                if c.nowhere:  # ... and only where a place beats the pointer's own "nowhere"
+                    keep = score[:, 0].max(-1).values.float() > self.nulls(h[b, t])[:, 0].float()
+                    b, t, score, base = b[keep], t[keep], score[keep], base[keep]
                 first, w = score[:, 0].argmax(-1), torch.arange(score.shape[-1], device=h.device)
                 last = score[:, 1].masked_fill((w < first[:, None]) | (w >= first[:, None] + SPAN), float("-inf")).argmax(-1)
                 given[b, 0, t], given[b, 1, t] = base + first, base + last
@@ -619,7 +674,7 @@ class SLM(nn.Module):
         C, n, table = c.chunk, idx.shape[1] // c.chunk, self.table()
         x, cis = self._open(idx, cis)
         place = F.rms_norm(x, x.shape[-1:]) if c.point else None  # what stands at each position, for a pass to point at
-        keys = self.spot(place) if c.point else None
+        keys = self.spots(place) if c.point else None
         if sets is not None and not overlay:
             sets = None
         active, real = torch.ones(B, T, dtype=torch.bool, device=dev), idx != PAD
@@ -741,6 +796,12 @@ class SLM(nn.Module):
         slot after the first, and of the gate that says whether the slot holds one, counts this
         many times. Few thoughts have one, and a skill is learned by its share of the training
         signal.
+        A pass that says a step of a chain counts in full, by its token's weight; the passes that
+        say the token itself share one weight between them. (Until 17 November every pass a
+        token ran counted the same, so a step of a long chain weighed a seventh or an eighth of
+        the one pass of a token that needs no thought, and the later steps of chains were not
+        learned: a word standing before its key was read at a later pass 0% of the time, and
+        82% after 3,000 steps with the steps counted in full. Two reviews of 16 November.)
         Halt gate: some positions explore, running every pass whatever the gate says: all of a
         random `p_seq` of the sequences, plus a random `p_think` of the thinking positions in the
         rest. There we can see what more thinking would have bought, and the gate is trained to
@@ -800,9 +861,10 @@ class SLM(nn.Module):
         y, w = F.pad(idx[:, 1:], (0, 1), value=PAD), F.pad(weight[:, 1:], (0, 1))  # position t predicts token t + 1; the last predicts nothing
         real = y != PAD
         used = (ran & (w > 0)) | (explore & real)  # (R, B, T): where the loss looks
-        share = ran.to(w.dtype)
-        coef = share / share.sum(0) * w / w.sum()  # each pass a token ran counts the same; d tok / d (that pass's loss there)
         step = given.permute(1, 0, 3, 2)           # (R - 1, B, T, slots): what each pass should say, -1 = the token itself
+        steps = F.pad(step[..., 0] >= 0, (0, 0, 0, 0, 0, 1)) & ran  # (R, B, T): the passes that say a step of a chain
+        token = ran.to(w.dtype) * ~steps           # ... and the passes that say the token itself, which share one weight
+        coef = torch.where(steps, 1.0, token / token.sum(0).clamp(min=1)) * w / w.sum()  # d tok / d (that pass's loss there)
         tgt = torch.cat((torch.where(step[..., 0] >= 0, step[..., 0], y), y[None]))
         N = R * B * T
         later = [F.pad(((step[..., k] >= 0) & used[:-1]).flatten(), (0, B * T)) for k in range(1, c.slots)]  # a later slot is scored only where it holds something
@@ -817,9 +879,15 @@ class SLM(nn.Module):
         tok, ce = _Head.apply(hs, table, flat(y.expand(R, B, T)), ts, cs, block)
         ce = ce.new_zeros(c.slots * N).index_copy_(0, found, ce)[:N].view(R, B, T)  # for the halt targets: the first slot's rows
         if c.point and points is not None:  # few rows: the passes that point, each scored on the two ends of its stretch
-            b, r, t = (point_rows if point_rows is not None else (aim[:, :, 0] >= 0).nonzero()).unbind(1)
+            b, r, t = (point_rows if point_rows is not None else (aim[:, :, 0] != -1).nonzero()).unbind(1)
             score, base = self.aims(h[r, b, t], keys[0], b, t)
-            miss = F.cross_entropy(wide(score).flatten(0, 1), (aim[b, r, :, t] - base[:, None]).flatten(), reduction="none").view(-1, 2).sum(1)
+            where = aim[b, r, :, t]  # (K, 2); -2: a pass of a chain that points, which should point at nothing here
+            if c.nowhere:  # ... and is scored on it: "nowhere" is one more place, after the window's
+                score = torch.cat((wide(score), wide(self.nulls(h[r, b, t]))[..., None]), -1)
+                goal = torch.where(where == -2, score.shape[-1] - 1, where - base[:, None])
+            else:
+                goal = torch.where(where == -2, -100, where - base[:, None])  # not scored
+            miss = F.cross_entropy(wide(score).flatten(0, 1), goal.flatten(), reduction="none").view(-1, 2).sum(1)
             tok = tok + point_weight * (coef[r, b, t] * miss).sum()
         stop = wide(stop[:-1])
         gain = ce[:-1] - ce[-1]                   # what the passes after this one buy, in nats
@@ -833,7 +901,11 @@ class SLM(nn.Module):
         if c.feed and at is not None:  # which slots of which passes hold a thought, wherever the loss looks
             want, m = (step >= 0).to(stop.dtype), used[:-1].to(stop.dtype)
             if c.point:
-                want = torch.cat((want, (aim[:, :, 0] >= 0).transpose(0, 1)[..., None].to(stop.dtype)), -1)
+                # With a place for "nowhere" a pass that should point at nothing still POINTS, as far as this gate goes: whether
+                # there is a place is the pointer's to say (`nulls`). Left to the gate, which reads the pass's state alone, a listed
+                # file was found 51% of the time although the pointer had its place above "nowhere" every time (17 November).
+                aims_at = aim[:, :, 0] != -1 if c.nowhere else aim[:, :, 0] >= 0
+                want = torch.cat((want, aims_at.transpose(0, 1)[..., None].to(stop.dtype)), -1)
             each = F.binary_cross_entropy_with_logits(wide(self.says(h[:-1])), want, reduction="none")
             late = each[..., 1:] * want[..., :1]  # a later slot, and pointing, are asked about only where there is a thought
             each = torch.cat((each[..., :1], slot_weight * late[..., :c.slots - 1], point_weight * late[..., c.slots - 1:]), -1)
@@ -891,7 +963,7 @@ class SLM(nn.Module):
             x = blk.step(x, cis, held(b, 0))
         if c.point:  # only the new token is projected: the rest of the window was, when it was new
             here = F.rms_norm(x, x.shape[-1:])
-            place, keys, origin = kept("place", here), kept("spot", self.spot(here)), st["pos"] - n  # the position the window starts at
+            place, keys, origin = kept("place", here), kept("spot", self.spots(here)), st["pos"] - n  # the position the window starts at
         active, real = torch.ones(len(tok), 1, dtype=torch.bool, device=tok.device), (tok != PAD)[:, None]
         cut = stop_cut(thr, tok.device).reshape(-1, 1)
         st["tokens"] = st["tokens"] + real.sum()
@@ -942,6 +1014,35 @@ class SLM(nn.Module):
         return F.linear(self.norm(x), table)[:, 0] if head else None
 
 
+def grow(model, words, like=512, noise=0.5):
+    """`model` with the words of `words` that its vocabulary lacks added after its own. A word's
+    token is its place in the list, so the words it has keep their tokens and their vectors, and
+    text without the new words encodes as before. The table is memory, not base weights.
+
+    The output scores a token by a plain product with its vector, with no bias: a new vector near
+    zero scores 0 everywhere, which is more than a trained model gives most words in most places,
+    and thousands of them take a share of every prediction. So a new word starts as the model's
+    rare words are: the mean vector of the last `like` words of the list (the list is in order of
+    how common a word is), with noise to tell the new ones apart: `noise` times the spread of
+    those words, unit by unit.
+
+    How much noise, measured on `v22` taking 4,096 words with nothing trained (20 conversations,
+    12 stories): with 0.1 the new words are nearly one vector, and questions asked with them were
+    78% right (logic 59%); 2,000 steps mended that for the words training draws (94%) and not
+    for those held out of it (79%), which only stories move. With 0.5 the same questions were
+    93% right at once, for 0.009 bits a character on stories (0.582 against 0.573). With 1.0,
+    the rare words' own spread, random vectors score high somewhere in every context: stories
+    1.35 bits a character and 58% of the questions with the words it had."""
+    more = [w for w in dict.fromkeys(words) if w not in model.tok]
+    out = SLM(replace(model.c, words=len(model.tok) + len(more))).to(model.vocab.device)
+    state, had = model.state_dict(), model.vocab.detach()
+    rare = had[-like:]
+    state["vocab"] = torch.cat((had, rare.mean(0) + noise * rare.std(0) * torch.randn(len(more), had.shape[1], device=had.device)))
+    out.load_state_dict(state)
+    out.tok, out.mem.half = Vocab(model.tok.words + more), model.mem.half
+    return out.train(model.training)
+
+
 def save(model, folder, **extra):
     """Write model.pt (base weights) and, for a model with word tokens, vocab.pt (the word list and
     its vectors) into `folder`."""
@@ -954,7 +1055,9 @@ def save(model, folder, **extra):
 def load(path, device="cpu"):
     """Load model.pt, with the vocab.pt beside it if the model has word tokens."""
     ck = torch.load(path, map_location=device)
-    model = SLM(Config(**ck["cfg"])).to(device)
+    gone = {k: v for k, v in ck["cfg"].items() if k not in Config.__dataclass_fields__}  # options that were tried and taken out again
+    assert not any(gone.values()), f"{path} uses {sorted(k for k, v in gone.items() if v)}, which this code no longer has: load it with the code it was trained with"
+    model = SLM(Config(**{k: v for k, v in ck["cfg"].items() if k not in gone})).to(device)
     if model.c.words:
         vocab = torch.load(os.path.join(os.path.dirname(path), "vocab.pt"), map_location=device)
         ck["model"]["vocab"], model.tok = vocab["vectors"], Vocab(vocab["words"])

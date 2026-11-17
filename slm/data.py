@@ -69,7 +69,7 @@ def pointed(conv):
     """(K, 3): batch row, pass and position of every place the thoughts of a packed batch point
     at, at the position that says it (the one before the token the thought is for). Read from
     the batch on the CPU, it saves the loss asking the GPU where they are."""
-    return (unpack(conv)[1][:, :, 0, 1:] >= 0).nonzero()
+    return (unpack(conv)[1][:, :, 0, 1:] != -1).nonzero()  # -2: a pass that should point at nothing (`slm.tasks.pack`)
 
 
 def as_tensor(convs, max_len, chunk, sheets=1):

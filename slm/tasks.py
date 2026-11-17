@@ -52,12 +52,13 @@ POINT = 2      # positions one pass can point at: the first and last token of a 
 MAX_TEXT = 48  # files stay this small so a whole turn fits inside the attention window
 ROOM = 120     # and a question about links is at most this many tokens, for the same reason
 HARD = 0.85    # share of a chain question's easy "no"s that are redrawn (see `chain`)
+DERIVED = 0.35 # share of the second things of `both` that are not said outright: they follow from something that is
 WIDE = 0.5     # how often a question takes its words from a long list and not from its own short one (see `World.open`)
-STOP = frozenset("if then is true and or not yes no false".split())  # the words rules and their answers are written with
+STOP = frozenset("if then is true and or not yes no false nothing".split())  # the words rules, their answers and their thoughts are written with
 SPLIT = "train"  # for tests of a model: "short" = the short lists alone, "long" = the long ones alone, "held" = their held-out words alone (see `held`)
+SPAN = (0, None)  # for tests of a model whose vocabulary has grown: the part of its word list the long lists of words are taken from
 MANY = dict((kind, tuple(ws.split())) for kind, ws in (line.split(maxsplit=1) for line in Path(__file__).with_name("pools.txt").read_text().splitlines()))
 PREPS = ("in", "on", "under", "by")  # a place is one of these, "the", and a thing
-LIST_THINKS = False  # `exists` thinks about the listing (see `t_exists`): tested, not adopted
 MAX_FILES = 8  # and the world stays this small however long the conversation runs
 
 
@@ -121,6 +122,9 @@ def place(w, prompt, at, step):
     return None
 
 
+NOWHERE = (-1, -1)  # in a chain that points: this pass points at nothing
+
+
 def think(w, steps, at=0, spots=None):
     """Give the turn being built a chain of thought: what the loop passes before a token of the
     answer should say, a step each (`said`). The whole chain has to fit in STEPS passes. `at`
@@ -143,7 +147,7 @@ def held(word):
     return zlib.crc32(word.encode()) % 8 == 0
 
 
-_open = {}  # (id of a vocabulary, kind of list, SPLIT) -> (the vocabulary, the words)
+_open = {}  # (id of a vocabulary, kind of list, SPLIT, SPAN) -> (the vocabulary, the words)
 
 
 class World:
@@ -198,9 +202,9 @@ class World:
         "held" the long ones' held-out words alone."""
         if not len(self.tok) or SPLIT == "short" or (SPLIT == "train" and self.r.random() >= WIDE):
             return short
-        key = id(self.tok), kind, SPLIT
+        key = id(self.tok), kind, SPLIT, SPAN
         if key not in _open:
-            many = self.tok.words if kind == "word" else [x for x in MANY[kind] if x in self.tok]
+            many = self.tok.words[slice(*SPAN)] if kind == "word" else [x for x in MANY[kind] if x in self.tok]
             _open[key] = self.tok, tuple(x for x in many if len(x) > 1 and x not in STOP and held(x) == (SPLIT == "held"))
         return _open[key][1]
 
@@ -302,6 +306,12 @@ class Rec:
         text, start = self.result
         found = place(self.w, text, at, step)
         return found and (start + found[0], start + found[1])
+
+    def asked(self, prompt, at, step):
+        """Where `step` stands in the turn's prompt, for its mention that starts at character
+        `at`: the (first, last) token of the turn, which begins <user>, then the prompt."""
+        found = place(self.w, prompt, at, step)
+        return found and (1 + found[0], 1 + found[1])
 
     def think(self, steps, at=0, spots=None):
         """A chain of thought for token `at` of the answer that follows the calls, as `think` gives
@@ -490,6 +500,28 @@ def both(w):
     stops at the asked atom, at the end of its run, or at such a name. As in `chain`, only
     questions whose path the loop has passes for are asked.
 
+    A second thing can also be worked out (DERIVED): nothing says `p is true`, but a rule gives
+    it, `if d then p`, and `d is true` is said or is not. Whenever p is not said outright, the
+    pass after its name answers "what gives p?": it says `d p`, what p follows from and p kept
+    beside it (two tokens, one pass), or `nothing p` where no rule ends in p. After `d p` the
+    next pass reads both back and takes the rule if the prompt says d is true; where it does
+    not, and after `nothing p`, the chain has ended and the answer is no.
+
+    Two layouts came before. The first had three passes (d; p again; the rule) and asked for two
+    different things after the same thought (p read back: once "look for what gives it", once
+    "take the rule"), which only the state carried over could tell apart. The second said `d p`
+    where a rule gives p and ended the chain at p's name where none does: after 3,000 steps a
+    model that answered "what gives p?" 72% right as a question said `no p` at that pass, every
+    time (0 of 611): the name not being said had always meant "no" there, and that habit kept
+    the first slot. Now it never does: a name that is not said is always looked up.
+
+    Two of these lookups read a word that stands BEFORE the word looked up: d from p (`if d
+    then p`), and p from x where the rule is written `if p and x then y`. Every other lookup
+    of the tasks reads the word after. On 16 November `v22` named a second thing written after
+    the first 90% of the time and one written before it 0.6% (of 174), and a model trained
+    2,000 steps on worked-out second things named none of 553. `before` asks for these lookups
+    alone.
+
     The name has a pass of its own because a pass does one lookup well. With the check inside
     the pass that takes the rule (find the rule, then see whether its other half is said), a
     model learned to take such rules and hardly checked them: after 4,000 steps it stopped at
@@ -503,8 +535,10 @@ def both(w):
     easy ones mostly redrawn (HARD).
 
     what the path met: {"two": rules with a second thing it took, "after": how many of their
-    second things are said after the rule, "blocked": it ends at a second thing nothing says is
-    true, "steps": what each step of the path takes, "end": why the path ends where it does}.
+    second things (or what those follow from) are said after the rule, "derived": how many were
+    worked out, "blocked": it ends at a name nothing says is true, "steps": what each step of
+    the path takes, "where": for each step the statement it is read off and which word of it
+    (None for `nothing p`: it stands nowhere), "end": why the path ends where it does}.
     """
     r = w.r
     while True:
@@ -536,27 +570,35 @@ def both(w):
                     stmts.append(f"if {x} then {y}")
                     continue
                 p, said = next(fresh), x != stop and (x in way[:way.index(stop) if stop else None] or r.random() < 0.65)
-                second[x], rule[x] = (p, said), r.choice((f"if {x} and {p} then {y}", f"if {p} and {x} then {y}"))
-                stmts += [rule[x]] + [f"{p} is true"] * said
+                d = next(fresh) if len(w.tok) and r.random() < DERIVED else None  # p is not said: it follows from d, which is said or is not
+                second[x], rule[x] = (p, said, d), r.choice((f"if {x} and {p} then {y}", f"if {p} and {x} then {y}"))
+                stmts += [rule[x]] + [f"if {d} then {p}"] * (d is not None) + [f"{d or p} is true"] * said
             r.shuffle(stmts)
-            path, at, met = [], a, {"two": 0, "after": 0, "blocked": False, "steps": []}
+            path, at, met = [], a, {"two": 0, "after": 0, "derived": 0, "blocked": False, "steps": [], "where": [], "start": a}
             while at in nxt and at != b:
                 if at in second:
-                    p, said = second[at]
+                    p, said, d = second[at]
                     path.append(p)
-                    met["steps"].append("the second thing of the next rule, named")
+                    met["where"].append((rule[at], rule[at].split().index(p)))
+                    met["steps"].append("the second thing of the next rule, named: it stands " + ("after" if f"{at} and {p}" in rule[at] else "before") + " the first")
+                    if len(w.tok) and (d is not None or not said):  # p is not said outright: what gives it?
+                        path.append(f"{d or 'nothing'} {p}")
+                        met["steps"].append("what the second thing follows from, named" if d else "nothing gives the second thing, said")
+                        met["where"].append((f"if {d} then {p}", 1) if d else None)
                     if not said:
                         met["blocked"] = True
                         break
-                    after = stmts.index(rule[at]) < stmts.index(f"{p} is true")
-                    met["two"], met["after"] = met["two"] + 1, met["after"] + after
-                    met["steps"].append("a rule whose second thing was just named, and is said " + ("after it" if after else "before it"))
+                    after = stmts.index(rule[at]) < stmts.index(f"{d or p} is true")
+                    met["two"], met["after"], met["derived"] = met["two"] + 1, met["after"] + after, met["derived"] + (d is not None)
+                    met["steps"].append("a rule whose second thing " + ("was worked out" if d is not None else "was just named, and is said " + ("after it" if after else "before it")))
                 else:
                     met["steps"].append("a plain rule")
+                met["where"].append((rule[at], 5) if at in second else (f"if {at} then {nxt[at]}", 3))
                 at = nxt[at]
                 path.append(at)
-            met["end"] = "yes: the asked thing is reached" if at == b else "no: the thing just named is nowhere said" if met["blocked"] else "no: no rule goes on from here"
-            if cost(w, path) <= STEPS:
+            met["end"] = ("yes: the asked thing is reached" if at == b else "no: no rule goes on from here" if not met["blocked"] else
+                          "no: nothing gives the second thing" if str(path[-1]).startswith("nothing ") else "no: the thing just named is nowhere said")
+            if cost(w, path) <= STEPS - 1:  # the chain has a pass before its first step (`laid`)
                 break
         else:
             continue
@@ -566,9 +608,124 @@ def both(w):
             return prompt, yn(want == "yes"), kind, path, met
 
 
+def pointed(w, prompt, met):
+    """Where each pass of a chain of `both` points: at the word its NEXT step says, in the
+    statement that step is read off (`if p and x then y` for p named from x and for y; `if d
+    then p` for d). The last pass points nowhere, and so does the pass before `nothing p`.
+    The first place is the first step's own, for the pass before it (`laid`).
+    -> a place a pass (`place`, or NOWHERE), or None where a word is not tokens of its own.
+
+    Why the next step and not its own, as `links` has it. A pass that says a step has to find
+    it, and attention finds the word AFTER a word it knows, not the word before one (`both`).
+    A pass can point either way (`SLM.spots`), and what it points at comes back to the next
+    pass as the word itself. So here no step after the first is looked up by attention: the
+    pass before points at it and the pass says what it reads back. The first step is still
+    looked up: its key is a word of the question, where the lookup works both ways (86-92%
+    for the word before, 16 November)."""
+    text, out = ". " + prompt, []
+    for step in met["where"] + [None]:
+        if step is None:
+            out.append(NOWHERE)
+            continue
+        stmt, k = step
+        words = stmt.split()
+        out.append(place(w, prompt, text.index(f". {stmt}.") + sum(len(x) + 1 for x in words[:k]), words[k]))
+    return out if all(out) else None
+
+
+def laid(w, prompt, path, met):
+    """The chain of thought of a `both` question as its passes have it: -> (what each pass says,
+    where each points, what each pass has to do). The places are None where the chain does not
+    point: it has no step, or a word of it is not tokens of its own (a model that reads bytes).
+
+    The chain starts with a pass of its own: it says the thing the question gives (`a is true`)
+    and points at the first step; from there every pass says what it reads back and points at
+    the next. Without that pass the first one had to look its own step up AND point at the
+    next: after 3,000 steps (`exp-v22-point`, 17 November) its place was right 57-82% of the
+    time where a later pass's was 94-97%, and a wrong place hands the next pass a wrong word.
+    Now no step of the chain is looked up by attention at all."""
+    spots = pointed(w, prompt, met) if path else None
+    if spots:
+        return [met["start"]] + path, spots, ["the thing the question gives, said"] + met["steps"]
+    return path, spots, met["steps"]
+
+
 def t_chain_and(w):
-    prompt, answer, _, path, _ = both(w)
-    think(w, path)
+    prompt, answer, _, path, met = both(w)
+    steps, spots, _ = laid(w, prompt, path, met)
+    think(w, steps, spots=spots)
+    return prompt, say(answer)
+
+
+def before(w, form):
+    """One lookup in the statements of `both`, of the kinds its chains need and nothing else
+    asked for until 16 November: half of them read the word that stands before the word looked
+    up. -> (prompt, answer, kind of question).
+
+        form "gives"   what gives p?       the first thing of the rule that ends in p: `if d then
+                                           p` -> d. "nothing" where no rule ends in p
+        form "with"    what goes with x?   the other thing of the rule that needs two: `if p and
+                                           x then y` -> p for x (it stands before) and x for p
+                                           (it stands after). "nothing" where x is in no such rule
+
+    A thing that follows from a rule with two things is not asked for with "gives" (two things
+    give it). Three questions in ten are answered "nothing", so the rule has to be found: a
+    thing asked for stands somewhere in the statements either way."""
+    r = w.r
+    while True:
+        prompt = both(w)[0]
+        body = prompt[:prompt.rindex(". is ")]  # the statements, and which thing is true
+        rules = [(st[3:].split(" then ")[0].split(" and "), st.split(" then ")[1]) for st in body.split(". ") if st.startswith("if ")]
+        things, ends = list(dict.fromkeys(x for need, y in rules for x in (*need, y))), {y for _, y in rules}
+        none = r.random() < 0.3
+        if form == "gives":
+            found = [(y, need[0], "a rule ends in it") for need, y in rules if len(need) == 1]
+            lost = [(x, "nothing", "no rule ends in it") for x in things if x not in ends]
+        else:
+            found = [(need[i], need[1 - i], f"the other thing stands {('after', 'before')[i]} it") for need, _ in rules if len(need) == 2 for i in (0, 1)]
+            lost = [(x, "nothing", "it is in no rule with two things") for x in things if not any(x in need for need, _ in rules if len(need) == 2)]
+        if lost if none else found:
+            x, answer, kind = r.choice(lost if none else found)
+            return f"{body}. what {'gives' if form == 'gives' else 'goes with'} {x}?", answer, kind
+
+
+def answered(w, prompt, answer, form):
+    """The pass of thought of a `before` question: it says the thing asked
+    about and points at where the answer stands in the statements, or NOWHERE where the answer
+    is "nothing"; the answer is then the word read back.
+
+    Why. These two questions read a word BEFORE the word they look up, which attention learns
+    last and worst: from scratch 6% and 18% after 12,000 steps (`exp-fresh-a2`); "what gives
+    p?" is right 3-7% of the time at the first pass and 65-87% at the second in a model
+    fine-tuned on it, and fell from 88% to 62-68% when the steps of a chain got their full
+    weight (17 November). A place's key holds what follows it (`SLM.spots`), so the pointer
+    finds d by the `then p` after it, as a chain of `both` now does (`pointed`).
+    -> (steps, spots) for `think`, or None where the answer is not tokens of its own."""
+    body, ask = prompt.rsplit(". what ", 1)
+    x = ask.rstrip("?").split()[-1]
+    if answer == "nothing":
+        return [x], [NOWHERE]
+    if form == "gives":
+        stmt = f"if {answer} then {x}"
+    else:
+        stmt = next(st for st in body.split(". ") if st.startswith((f"if {answer} and {x} then ", f"if {x} and {answer} then ")))
+    words = stmt.split()
+    k = 1 if words[1] == answer else 3
+    spot = place(w, prompt, (". " + prompt).index(". " + stmt + ".") + sum(len(v) + 1 for v in words[:k]), answer)
+    return ([x], [spot]) if spot else None
+
+
+def t_gives(w):
+    prompt, answer, _ = before(w, "gives")
+    if got := answered(w, prompt, answer, "gives"):
+        think(w, got[0], spots=got[1])
+    return prompt, say(answer)
+
+
+def t_with(w):
+    prompt, answer, _ = before(w, "with")
+    if got := answered(w, prompt, answer, "with"):
+        think(w, got[0], spots=got[1])
     return prompt, say(answer)
 
 
@@ -640,19 +797,71 @@ def asked(r, q):
     return r.choice((f"what is {q}?", f"{q} = ?", q))
 
 
+def columns(w, prompt, a, b, op):
+    """Give a sum or a difference its chains of thought and return the answer.
+
+    The sum is worked from the right as on paper. A pass does two things: it says the digit of
+    the column it has just read and what that column carries (or borrows), 0 or 1, and it
+    points at the two digits of the next column in the prompt: the first number's, then the
+    second's. Where a number has no digit in that column, its end of the stretch rests on the
+    sign between the two numbers. (With both ends on the one digit there is, 205 - 3 read back
+    at its hundreds exactly as 205 - 203 does: the second layout had that, found by the review
+    of 16 November.) The next pass reads all of it back: the carry and the two digits are
+    then in its hands, and what it has to say is worked out from them alone. The first pass has
+    read nothing: it says the carry the sum starts with, 0, and points at the last digits. A
+    difference that comes out negative is the larger number less the smaller, after the sign.
+
+    A first layout (16 November, 2,000 steps on `v22`) had a pass say the digit of the column
+    it pointed at in that same pass. The place was right 84-90% of the time and the digit 42%:
+    what is pointed at comes back a pass later, so the pass had to find the two digits for
+    itself as well, and answers fell from 85% to 50% on sums of three digits.
+
+    The answer is written from the left, so each of its digits has a chain of its own: the
+    columns from the right up to its own, whose digit is the last thing said. The first digit
+    has to know how long the answer is, so its chain goes through every column; a sum that
+    carries out of the last one gets a pass more that says the 1 (`10`); and where the top
+    columns come to nothing (102 - 59) the chain steps back down, saying each digit again and
+    pointing at its column, to the first one that is written. Whatever the case, the token is
+    the digit of the last pass.
+
+    An earlier chain (push 6: each digit thinking the digits after it, a token a pass, nothing
+    read back) did nothing for arithmetic and was taken out."""
+    sa, sb, at = str(a), str(b), prompt.index(f"{a} {op} {b}")
+    x, y = (b, a) if op == "-" and a < b else (a, b)
+    sign = place(w, prompt, at + len(sa) + 1, op)
+    here = lambda s, start, j: place(w, prompt, start + len(s) - 1 - j, s[len(s) - 1 - j]) if j < len(s) else sign
+    says, aims, digits, c = ["0"], [], [], 0  # pass i says says[i] and points at aims[i]; the digit of column j is said by pass j + 1
+    for j in range(max(len(sa), len(sb))):
+        t = x // 10 ** j % 10 + (-1 if op == "-" else 1) * (y // 10 ** j % 10 + c)
+        d, c = t % 10, int(not 0 <= t <= 9)
+        pa, pb = here(sa, at, j), here(sb, at + len(sa) + 3, j)
+        says, aims, digits = says + [f"{d}{c}"], aims + [pa and pb and (pa[0], pb[1])], digits + [d]
+    aims = aims + aims[-1:]  # the pass that has read the last column has no column left to point at, and stays on it
+    if c:  # a sum can carry out of its last column
+        says, aims, digits = says + ["10"], aims + aims[-1:], digits + [1]
+    answer = str(a - b if op == "-" else a + b)
+    written = len(answer.lstrip("-"))
+    for q in range(written):
+        down = range(len(digits) - 2, q - 1, -1) if q == written - 1 else ()  # the first digit: every column, then back down past the empty ones
+        chain, where = (says + [f"{digits[j]}0" for j in down], aims + [aims[j] for j in down]) if down else (says[:q + 2], aims[:q + 2])
+        think(w, chain, len(answer) - 1 - q, where)
+    return answer
+
+
 def t_add(w):
     """Sums, differences and products are tasks of their own (until 16 November they were three
     of the six kinds of `arith`): they are where arithmetic misses, and under one name with
-    even / odd and comparisons the adaptive mix could not tell.
-    No chain of thought. One was tried (each digit thinking the digits after it, as sums are
-    done on paper) and did nothing: what arithmetic lacked was examples."""
+    even / odd and comparisons the adaptive mix could not tell. Sums and differences think
+    (`columns`); products do not."""
     a, b = operands(w.r)
-    return asked(w.r, f"{a} + {b}"), say(str(a + b))
+    prompt = asked(w.r, f"{a} + {b}")
+    return prompt, say(columns(w, prompt, a, b, "+"))
 
 
 def t_sub(w):
     a, b = operands(w.r)
-    return asked(w.r, f"{a} - {b}"), say(str(a - b))
+    prompt = asked(w.r, f"{a} - {b}")
+    return prompt, say(columns(w, prompt, a, b, "-"))
 
 
 def t_mul(w):
@@ -943,12 +1152,25 @@ def t_exists(w):
     """Half the files asked for are missing, and most of those are named like one that is there
     (notes1.txt beside notes.txt), so the whole name has to match, not its first word.
 
-    With LIST_THINKS it thinks, after the listing has come back: every listed file that starts
-    as the asked one does, in the listing's order, a pass each. A pass says the name's first word
-    and what follows it (a digit, or the dot) and points at those two tokens in the listing; the
-    answer is whether one of them is the asked name. None starts so: no thought, and "no".
-    Off: in two tests of 2,000 steps models said half of these chains whole and answered 60%
-    and 44% of the questions that a model without them answered 76%.
+    It thinks after the listing has come back, in two lookups. The first pass says the asked
+    name's first word and what follows it (a digit, or the dot) and points at those two tokens
+    in the question. The second, with both read back, looks for exactly them in the listing:
+    it says them again and points at them where they are, and at nothing where the name is not
+    listed. The answer is then whether the pointer found a place: no judgement of a pass's
+    state (is exactly this name listed?), which models did not learn, but a match the pointer
+    makes or does not, against its place for "nowhere" (`SLM.nulls`). From scratch after
+    14,000 steps: 100% of 82 turns, look-alikes listed or not (`exp-fresh-all-g0`, 17 November).
+
+    What came before. Without thoughts the turn has one pass for both lookups, and `v22`
+    matched the first word alone: a missing file with a look-alike listed was answered 58%
+    right (chance), every other kind 77-100% (`runs/v22/exists-why.txt`), and 2,000 steps or
+    every pass forced did not move it. A pass for every listed file that starts as the asked
+    one does, in the listing's order: 60% and 44% of the questions that a model without it
+    answered 76%, since finding the next look-alike in order is no single lookup and the asked
+    name was never in hand to compare with. The two lookups with the second pass left out
+    where the name is not listed, or with a pointer that had no "nowhere": 70% against 81%,
+    and then 100% of the missing files with 51-54% of the listed ones, until the gate that
+    says whether a pass points left that to the pointer (`SLM.loss`).
 
     Four times in ten another file named like the asked one is there as well, as if the user had
     just made it: otherwise a listed file that starts as the asked one does is the asked one
@@ -962,16 +1184,13 @@ def t_exists(w):
         w.fs.files[r.choice(kin)] = w.content()
 
     def policy(env):
-        names, steps, spots, at = env.ls(), [], [], 0
-        for name in names:
-            if stem(name) == stem(f):
-                steps.append(name[:len(stem(name)) + 1])
-                spots.append(env.spot(at, steps[-1]))
-            at += len(name) + 1
-        if LIST_THINKS:
-            env.think(steps, spots=spots)
+        names = env.ls()
+        head, there = f[:len(stem(f)) + 1], " ".join(names)
+        found = env.spot(f" {there} ".index(f" {f} "), head) if f in names else NOWHERE  # the pass that looks for the name is there either way
+        env.think([head, head], spots=[env.asked(prompt, len(prompt) - len(f) - 1, head), found])
         return yn(f in names)
-    return f"is there a file {f}?", policy
+    prompt = f"is there a file {f}?"
+    return prompt, policy
 
 
 def t_copy(w):
@@ -1144,7 +1363,7 @@ TASKS = [  # (name, generator, sampling weight)
     ("bool", t_bool, 4), ("chain", t_chain, 8), ("order", t_order, 2), ("bigger", t_bigger, 3), ("arith", t_arith, 2),
     ("add", t_add, 1), ("sub", t_sub, 1), ("mul", t_mul, 1), ("str", t_str, 4), ("sort", t_sort, 1),
     ("deref", t_deref, 6), ("if", t_if, 2), ("chain_multi", t_chain_multi, 4), ("deref_multi", t_deref_multi, 3), ("deref_alike", t_deref_alike, 4),
-    ("chain_and", t_chain_and, 6),
+    ("chain_and", t_chain_and, 6), ("gives", t_gives, 3), ("with", t_with, 3),
     ("passage", t_passage, 10), ("who", t_who, 8), ("color", t_color, 6), ("where", t_where, 6),
     ("write", t_write, 6), ("read", t_read, 6), ("append", t_append, 4), ("ls", t_ls, 2),
     ("exists", t_exists, 2), ("copy", t_copy, 4), ("xform", t_xform, 4), ("fileq", t_fileq, 5),
@@ -1154,6 +1373,10 @@ TASKS = [  # (name, generator, sampling weight)
     ("lookup", t_lookup, 14),
 ]
 CUM = list(accumulate(t[2] for t in TASKS))
+# What training draws more of than the weights above (`train.py`, where --boost adds to these or changes one). The evaluation
+# sets keep the weights above, so scores stay comparable from model to model. These are the chains: a model learns to say a
+# chain whole only where it sees enough of them, and by their answers alone they look learned long before they are.
+BOOST = {"chain_multi": 12, "deref_multi": 9, "chain_and": 24, "gives": 6, "with": 6}
 
 
 def boosted(weights):
@@ -1209,7 +1432,7 @@ def build_turn(w, i, pos, chunk):
     before, env = dict(w.fs.files), Rec(w, len(head))
     answer = policy(env)
     tail, start = w.tok.enc(answer) + [EOT], len(head) + len(env.toks)
-    spots = {at: tuple((i + 1, j + 1) for i, j in spots) for at, spots in w.spots.items()}  # the prompt starts after <user>
+    spots = {at: tuple((i + 1, j + 1) if i >= 0 else NOWHERE for i, j in spots) for at, spots in w.spots.items()}  # the prompt starts after <user>
     for at, chain in env.trace.items():  # thoughts made after the calls; a pass can only point inside its attention window
         if at not in env.spots or start + at - min(i for i, _ in env.spots[at]) <= ROOM:
             w.trace[at] = chain
@@ -1252,7 +1475,8 @@ def pack(conv, max_len):
     number (0 = <bos>/padding), then SLOTS rows per loop pass before the last: the thought that
     pass should say for the token at that position, a token per slot, -1 where there is none (in
     the first slot: where the pass should just say the token); then POINT rows per pass: the
-    positions of the first and last token the pass should point at, -1 where it points nowhere."""
+    positions of the first and last token the pass should point at, -1 where it does not point,
+    -2 where a pass of a chain that points should point at nothing (NOWHERE)."""
     rows, thoughts = [[BOS], [0], [0], [0]], np.full((STEPS, SLOTS, max_len), -1, np.int16)
     points = np.full((STEPS, POINT, max_len), -1, np.int16)
     for j, t in enumerate(conv.turns, 1):
@@ -1261,7 +1485,10 @@ def pack(conv, max_len):
                 thoughts[r, :len(item), len(rows[0]) + (t.start or t.mask.index(1)) + at] = item
         for at, spots in t.spots.items():
             for r, (i, k) in enumerate(spots):
-                points[r, :, len(rows[0]) + (t.start or t.mask.index(1)) + at] = len(rows[0]) + i, len(rows[0]) + k
+                if i >= 0:
+                    points[r, :, len(rows[0]) + (t.start or t.mask.index(1)) + at] = len(rows[0]) + i, len(rows[0]) + k
+                else:  # NOWHERE: the pass says its step and points at nothing, which a pointer with a place for it is scored on
+                    points[r, :, len(rows[0]) + (t.start or t.mask.index(1)) + at] = -2
         rows[0] += t.toks
         rows[1] += t.mask
         rows[2] += [t.tid] * len(t.toks)
