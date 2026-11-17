@@ -1,0 +1,25 @@
+/home/lucas/agents/slm/runs/v21/model.pt: 512 conversations of 1,024 tokens, teacher-forced
+task    kind of question                              gate  every pass  turns
+arith   a * b, the longer has 1 digit               100.0%      100.0%      6
+arith   a * b, the longer has 2 digits               97.5%       93.8%     80
+arith   a + b, the longer has 1 digit               100.0%      100.0%      6
+arith   a + b, the longer has 2 digits              100.0%      100.0%     19
+arith   a + b, the longer has 3 digits               87.9%       84.8%     66
+arith   a - b, the longer has 1 digit                80.0%       80.0%      5
+arith   a - b, the longer has 2 digits               65.0%       65.0%     20
+arith   a - b, the longer has 3 digits               56.5%       54.3%     46
+arith   even / odd                                  100.0%      100.0%     83
+arith   is a < b                                     98.8%      100.0%     82
+arith   min / max of a list                          96.7%       97.8%     90
+order   is a > b (2 statements)                      96.3%      100.0%     54
+order   is a > b (3 statements)                      91.7%       91.7%     60
+order   is a > b (4 statements)                      74.6%       78.0%     59
+order   who is biggest / smallest                    93.3%       98.7%    238
+str     count                                        96.7%       98.9%     91
+str     first                                       100.0%      100.0%     32
+str     join                                         98.5%      100.0%     65
+str     last                                        100.0%      100.0%     37
+str     length                                      100.0%      100.0%     66
+str     reverse                                     100.0%      100.0%     65
+str     sort                                         59.0%       62.3%     61
+str     upper                                       100.0%      100.0%     78

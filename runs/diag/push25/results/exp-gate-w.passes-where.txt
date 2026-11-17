@@ -1,0 +1,41 @@
+/home/lucas/agents/slm/runs/exp-gate-w/model.pt: 64 conversations of 1,024 tokens, gate deciding: 1.068 passes a token
+positions                                      tokens  passes a token  share of all passes  passes over one
+fed (prompts, tool results)                     51220            1.05                77.9%            61.9%
+said (the tokens the model has to produce)      13642            1.12                22.1%            38.1%
+  said, xform                                    1041            1.00                 1.5%             0.0%
+  said, read                                     1017            1.00                 1.5%             0.0%
+  said, write                                     954            1.00                 1.4%             0.0%
+  said, concat                                    855            1.00                 1.2%             0.0%
+  said, copy                                      836            1.00                 1.2%             0.0%
+  said, fileq                                     746            1.00                 1.1%             0.1%
+  said, who                                       366            1.72                 0.9%             5.9%
+  said, append                                    623            1.00                 0.9%             0.0%
+  said, sum                                       598            1.04                 0.9%             0.5%
+  said, cond                                      559            1.03                 0.8%             0.4%
+  said, lookup                                    541            1.01                 0.8%             0.1%
+  said, deref                                     241            1.96                 0.7%             5.2%
+  said, chain_and                                 168            2.76                 0.7%             6.7%
+  said, chain                                     194            2.24                 0.6%             5.4%
+  said, passage                                   307            1.37                 0.6%             2.6%
+  said, evalto                                    419            1.00                 0.6%             0.0%
+  said, remember                                  404            1.00                 0.6%             0.0%
+  said, str                                       355            1.05                 0.5%             0.4%
+  said, solve                                     362            1.00                 0.5%             0.0%
+  said, ls                                        361            1.00                 0.5%             0.0%
+  said, recall                                    325            1.02                 0.5%             0.2%
+  said, numq                                      312            1.00                 0.5%             0.0%
+  said, recall_write                              246            1.02                 0.4%             0.1%
+  said, color                                     154            1.50                 0.3%             1.7%
+  said, deref_alike                               129            1.67                 0.3%             2.0%
+  said, arith                                     164            1.30                 0.3%             1.1%
+  said, lookup/again                              208            1.00                 0.3%             0.0%
+  said, where                                     208            1.00                 0.3%             0.0%
+  said, deref_multi                                88            2.33                 0.3%             2.6%
+  said, recall_write/far                          167            1.00                 0.2%             0.0%
+  said, lookup/miss                               154            1.01                 0.2%             0.0%
+  said, order                                      88            1.70                 0.2%             1.4%
+  said, recall/far                                134            1.01                 0.2%             0.0%
+  said, chain_multi                                60            2.13                 0.2%             1.5%
+  said, exists                                    116            1.00                 0.2%             0.0%
+  said, bool                                       98            1.03                 0.1%             0.1%
+  said, if                                         44            1.00                 0.1%             0.0%

@@ -1,0 +1,6 @@
+p_seq 0.5  explicit mask (before)               98.3k tokens/s  peak  6.4 GB  first loss 0.4694  (first pass over the batches 6 s)
+p_seq 0.5  no mask tensor (split)              101.6k tokens/s  peak  6.7 GB  first loss 0.4700  (first pass over the batches 5 s)
+p_seq 0.5  explicit mask (before)               99.5k tokens/s  peak  6.4 GB  first loss 0.4696  (first pass over the batches 5 s)
+p_seq 0.5  no mask tensor (split)              101.3k tokens/s  peak  6.7 GB  first loss 0.4700  (first pass over the batches 5 s)
+p_seq 0.5  explicit mask (before)               98.9k tokens/s  peak  6.4 GB  first loss 0.4694  (first pass over the batches 5 s)
+p_seq 0.5  no mask tensor (split)              102.0k tokens/s  peak  6.7 GB  first loss 0.4700  (first pass over the batches 5 s)

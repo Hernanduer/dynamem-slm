@@ -1,0 +1,46 @@
+--- tests/test_core.py	2026-11-16 18:27:47.636324876 -0600
++++ runs/diag/code-v22-exists/test_core.py	2026-11-16 18:35:00.228293933 -0600
+@@ -522,13 +522,13 @@
+     import slm.tasks as T
+     from slm.tok import END, RES
+     stem, seen = lambda name: name[:-4].rstrip("123"), Counter()
+-    assert not T.LIST_THINKS and not any(t.trace for t in conversation(random.Random(0), 2048, 128, WORDS).turns if task_name(t.tid) == "exists")
++    assert not T.LIST_THINKS and T.LOOK == "read"
+     for seed in range(150):
+-        T.LIST_THINKS = True  # tested and left off: the code that lets a tool turn think stays
++        T.LIST_THINKS, T.LOOK = True, "ls"  # tested and left off: the code that lets a tool turn think stays
+         try:
+             conv = conversation(random.Random(seed), 1024, 128, WORDS)
+         finally:
+-            T.LIST_THINKS = False
++            T.LIST_THINKS, T.LOOK = False, "read"
+         for t in conv.turns:
+             if task_name(t.tid) != "exists":
+                 continue
+@@ -580,6 +580,26 @@
+     assert fooled["no", True] / looks_yes > 0.4  # judging by the two ends is right little more than half the time
+ 
+ 
++def test_whether_a_file_exists_is_asked_of_the_harness():
++    """`exists` reads the file: the turn is one read call for the asked name, and the answer is
++    "yes" exactly when the harness returned the file and "no" when it returned an error. Both
++    happen, and a missing file is often named like one that is there."""
++    from slm.tok import END, ERR, RES
++    seen = Counter()
++    for seed in range(150):
++        for t in conversation(random.Random(seed), 1024, 128, WORDS).turns:
++            if task_name(t.tid) != "exists":
++                continue
++            asked = t.prompt[len("is there a file "):-1]
++            call = t.toks.index(READ)
++            done = t.toks.index(END, call)
++            assert t.toks[call + 1:done] == WORDS.enc(asked) and not t.trace and LS not in t.toks
++            result = t.toks[done + 1]
++            assert result in (RES, ERR) and t.answer == ("yes" if result == RES else "no") and sum(x in (RES, ERR) for x in t.toks) == 1
++            seen[t.answer] += 1
++    assert min(seen["yes"], seen["no"]) >= 15, seen
++
++
+ def test_questions_take_their_words_from_long_lists_and_one_word_in_eight_is_held_out():
+     """With a word vocabulary, half the time: implication atoms from any word no rule is written
+     with, passages' people and things from the names and things of the story corpus. A held-out

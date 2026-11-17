@@ -1,0 +1,32 @@
+--- from step 0 at 18:28:41, tasks.py 4ac589b9 ---
+1,063,534 base weights, 4,096 word tokens, on cuda
+  eval stories: 1.513 nats/token, 0.627 bits/character
+  eval turns correct: logic 87.3%  english 92.8%  tools 93.4%  memory 96.1%  memory/far 91.9%  lookup 88.1%  all 91.3%  | loops/token 1.09  | far, no overlay 0.2%
+  mix: sub x3.9  sort x3.8  bigger x3.1  order x2.9  chain_and x2.8  exists x2.6  add x2.4  mul x1.8  | 12 tasks under x0.5
+  eval stories: 1.482 nats/token, 0.614 bits/character
+  eval turns correct: logic 88.5%  english 93.1%  tools 95.4%  memory 97.3%  memory/far 94.9%  lookup 89.1%  all 92.6%  | loops/token 1.12  | far, no overlay 0.0%
+  mix: sub x5.0  sort x4.1  bigger x3.1  add x3.1  chain_and x2.9  exists x2.9  order x2.4  sum x1.7  | 8 tasks under x0.5
+  eval stories: 1.473 nats/token, 0.610 bits/character
+  eval turns correct: logic 90.2%  english 93.1%  tools 94.9%  memory 97.6%  memory/far 94.9%  lookup 93.1%  all 93.4%  | loops/token 1.13  | far, no overlay 0.0%
+  mix: sub x4.9  sort x4.3  add x3.6  exists x3.2  bigger x3.2  chain_and x2.8  sum x2.3  mul x2.3  | 8 tasks under x0.5
+  eval stories: 1.469 nats/token, 0.609 bits/character
+  eval turns correct: logic 91.0%  english 92.9%  tools 95.4%  memory 97.2%  memory/far 95.7%  lookup 93.6%  all 93.7%  | loops/token 1.10  | far, no overlay 0.0%
+  mix: sub x5.0  sort x4.7  exists x3.5  bigger x3.5  add x3.0  chain_and x2.9  mul x2.5  sum x2.2  | 7 tasks under x0.5
+  eval stories: 1.462 nats/token, 0.606 bits/character
+  eval turns correct: logic 91.7%  english 94.0%  tools 95.8%  memory 97.3%  memory/far 94.7%  lookup 95.5%  all 94.3%  | loops/token 1.10  | far, no overlay 0.0%
+  mix: sub x5.0  sort x4.9  exists x3.9  bigger x3.5  add x3.3  chain_and x2.9  mul x2.3  sum x2.1  | 8 tasks under x0.5
+  eval stories: 1.455 nats/token, 0.603 bits/character
+  eval turns correct: logic 92.5%  english 94.8%  tools 96.4%  memory 98.3%  memory/far 95.5%  lookup 95.8%  all 95.1%  | loops/token 1.09  | far, no overlay 0.0%
+  mix: sub x5.0  exists x4.5  sort x4.4  bigger x3.6  add x3.3  chain_and x3.0  sum x1.9  mul x1.9  | 10 tasks under x0.5
+  eval stories: 1.452 nats/token, 0.601 bits/character
+  eval turns correct: logic 93.5%  english 95.3%  tools 96.3%  memory 98.2%  memory/far 95.1%  lookup 96.3%  all 95.4%  | loops/token 1.09  | far, no overlay 0.0%
+  mix: sub x5.0  exists x4.7  sort x4.5  bigger x3.8  add x3.8  chain_and x2.7  sum x2.0  order x1.8  | 11 tasks under x0.5
+  eval stories: 1.445 nats/token, 0.599 bits/character
+  eval turns correct: logic 94.5%  english 95.4%  tools 96.6%  memory 98.4%  memory/far 95.9%  lookup 96.1%  all 95.9%  | loops/token 1.10  | far, no overlay 0.0%
+  mix: sub x5.0  exists x5.0  sort x4.7  bigger x4.0  add x3.5  chain_and x2.4  sum x2.1  order x1.7  | 11 tasks under x0.5
+  eval stories: 1.441 nats/token, 0.597 bits/character
+  eval turns correct: logic 94.0%  english 95.6%  tools 96.5%  memory 98.4%  memory/far 96.6%  lookup 96.6%  all 95.8%  | loops/token 1.10  | far, no overlay 0.0%
+  mix: exists x5.0  sub x5.0  sort x4.8  bigger x4.1  add x3.3  chain_and x2.4  sum x2.4  order x1.6  | 11 tasks under x0.5
+  eval stories: 1.440 nats/token, 0.597 bits/character
+  eval turns correct: logic 94.0%  english 94.9%  tools 96.5%  memory 98.3%  memory/far 95.7%  lookup 96.0%  all 95.6%  | loops/token 1.09  | far, no overlay 0.0%
+  mix: sub x5.0  exists x5.0  sort x4.8  bigger x4.4  add x2.9  chain_and x2.3  sum x2.2  order x1.7  | 12 tasks under x0.5

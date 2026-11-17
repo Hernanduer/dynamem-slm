@@ -1,0 +1,3 @@
+/home/lucas/agents/slm/runs/exp-gate/model.pt
+  gate deciding      0.589 bits a character, 1.18 passes a token; tokens by passes taken: 1: 85.1%  2: 12.7%  3: 1.8%  4: 0.3%  5: 0.1%  6: 0.0%
+  every pass forced  0.615 bits a character, 8.00 passes a token; tokens by passes taken: 8: 100.0%

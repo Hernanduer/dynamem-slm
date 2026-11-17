@@ -1,0 +1,72 @@
+--- slm/tasks.py	2026-11-16 18:19:23.320366618 -0600
++++ runs/diag/code-v22-derived/slm/tasks.py	2026-11-16 18:30:25.516316439 -0600
+@@ -52,6 +52,7 @@
+ MAX_TEXT = 48  # files stay this small so a whole turn fits inside the attention window
+ ROOM = 120     # and a question about links is at most this many tokens, for the same reason
+ HARD = 0.85    # share of a chain question's easy "no"s that are redrawn (see `chain`)
++DERIVED = 0.35 # share of the second things of `both` that are not said outright: they follow from something that is
+ WIDE = 0.5     # how often a question takes its words from a long list and not from its own short one (see `World.open`)
+ STOP = frozenset("if then is true and or not yes no false".split())  # the words rules and their answers are written with
+ SPLIT = "train"  # for tests of a model: "short" = the short lists alone, "long" = the long ones alone, "held" = their held-out words alone (see `held`)
+@@ -490,6 +491,13 @@
+     stops at the asked atom, at the end of its run, or at such a name. As in `chain`, only
+     questions whose path the loop has passes for are asked.
+ 
++    A second thing can also be worked out (DERIVED): nothing says `p is true`, but a rule gives
++    it, `if d then p`, and `d is true` is said or is not. The chain then goes into that rule and
++    comes back, a lookup a pass still: the pass after p's name names d, what p follows from; the
++    next, reading d back, says p again if the prompt says d is true (the step of a plain rule
++    from a thing that is true); and the next, reading p back for the second time, takes the
++    rule. Where d is not said the chain ends at its name.
++
+     The name has a pass of its own because a pass does one lookup well. With the check inside
+     the pass that takes the rule (find the rule, then see whether its other half is said), a
+     model learned to take such rules and hardly checked them: after 4,000 steps it stopped at
+@@ -503,8 +511,9 @@
+     easy ones mostly redrawn (HARD).
+ 
+     what the path met: {"two": rules with a second thing it took, "after": how many of their
+-    second things are said after the rule, "blocked": it ends at a second thing nothing says is
+-    true, "steps": what each step of the path takes, "end": why the path ends where it does}.
++    second things (or what those follow from) are said after the rule, "derived": how many were
++    worked out, "blocked": it ends at a name nothing says is true, "steps": what each step of
++    the path takes, "end": why the path ends where it does}.
+     """
+     r = w.r
+     while True:
+@@ -536,21 +545,28 @@
+                     stmts.append(f"if {x} then {y}")
+                     continue
+                 p, said = next(fresh), x != stop and (x in way[:way.index(stop) if stop else None] or r.random() < 0.65)
+-                second[x], rule[x] = (p, said), r.choice((f"if {x} and {p} then {y}", f"if {p} and {x} then {y}"))
+-                stmts += [rule[x]] + [f"{p} is true"] * said
++                d = next(fresh) if r.random() < DERIVED else None  # p is not said: it follows from d, which is said or is not
++                second[x], rule[x] = (p, said, d), r.choice((f"if {x} and {p} then {y}", f"if {p} and {x} then {y}"))
++                stmts += [rule[x]] + [f"if {d} then {p}"] * (d is not None) + [f"{d or p} is true"] * said
+             r.shuffle(stmts)
+-            path, at, met = [], a, {"two": 0, "after": 0, "blocked": False, "steps": []}
++            path, at, met = [], a, {"two": 0, "after": 0, "derived": 0, "blocked": False, "steps": []}
+             while at in nxt and at != b:
+                 if at in second:
+-                    p, said = second[at]
++                    p, said, d = second[at]
+                     path.append(p)
+                     met["steps"].append("the second thing of the next rule, named")
++                    if d is not None:
++                        path.append(d)
++                        met["steps"].append("what the second thing follows from, named")
+                     if not said:
+                         met["blocked"] = True
+                         break
+-                    after = stmts.index(rule[at]) < stmts.index(f"{p} is true")
+-                    met["two"], met["after"] = met["two"] + 1, met["after"] + after
+-                    met["steps"].append("a rule whose second thing was just named, and is said " + ("after it" if after else "before it"))
++                    if d is not None:
++                        path.append(p)
++                        met["steps"].append("the second thing again: what it follows from is said")
++                    after = stmts.index(rule[at]) < stmts.index(f"{d or p} is true")
++                    met["two"], met["after"], met["derived"] = met["two"] + 1, met["after"] + after, met["derived"] + (d is not None)
++                    met["steps"].append("a rule whose second thing " + ("was worked out" if d is not None else "was just named, and is said " + ("after it" if after else "before it")))
+                 else:
+                     met["steps"].append("a plain rule")
+                 at = nxt[at]

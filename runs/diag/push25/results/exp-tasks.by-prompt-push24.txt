@@ -1,0 +1,39 @@
+/home/lucas/agents/slm/runs/exp-tasks/model.pt: 512 conversations of 1,024 tokens, teacher-forced
+task    kind of question                                        gate  every pass  turns
+add     a + b, the longer has 1 digit                         100.0%      100.0%      7
+add     a + b, the longer has 2 digits                         92.9%       89.3%     28
+add     a + b, the longer has 3 digits                         85.3%       93.3%     75
+arith   even / odd                                            100.0%      100.0%     71
+arith   is a < b                                               96.1%       96.1%     77
+arith   min / max of a list                                    96.7%       95.0%     60
+bigger  is a > b: no , 3-4 statements, 0-2 steps              100.0%      100.0%     18
+bigger  is a > b: no , 5-7 statements, 0-2 steps              100.0%      100.0%     54
+bigger  is a > b: no , 5-7 statements, 3-7 steps               72.7%       81.8%     11
+bigger  is a > b: no , 8 or more statements, 0-2 steps        100.0%      100.0%     32
+bigger  is a > b: no , 8 or more statements, 3-7 steps         70.4%       81.5%     27
+bigger  is a > b: yes, 3-4 statements, 0-2 steps               62.5%       75.0%      8
+bigger  is a > b: yes, 3-4 statements, 3-7 steps              100.0%      100.0%     17
+bigger  is a > b: yes, 5-7 statements, 0-2 steps               33.3%       50.0%     12
+bigger  is a > b: yes, 5-7 statements, 3-7 steps               98.0%       95.9%     49
+bigger  is a > b: yes, 8 or more statements, 0-2 steps         60.0%       40.0%      5
+bigger  is a > b: yes, 8 or more statements, 3-7 steps         95.7%       95.7%     47
+exists  no , 0 listed files named alike (a pass of thought each)   77.3%       77.3%     22
+exists  no , 1 listed files named alike (a pass of thought each)   66.7%       80.6%     36
+exists  no , 2 listed files named alike (a pass of thought each)   39.1%       60.9%     23
+exists  yes, 1 listed files named alike (a pass of thought each)   69.7%       57.6%     33
+exists  yes, 2 listed files named alike (a pass of thought each)   57.5%       57.5%     40
+exists  yes, 3 listed files named alike (a pass of thought each)   40.0%       40.0%      5
+mul     a * b, the longer has 1 digit                         100.0%      100.0%     14
+mul     a * b, the longer has 2 digits                         92.6%       93.8%     81
+order   who is biggest / smallest                              94.7%       98.4%    190
+sort    sort                                                   58.9%       65.6%     90
+str     count                                                  94.0%       95.5%     67
+str     first                                                 100.0%       96.9%     32
+str     join                                                   98.5%       98.5%     65
+str     last                                                  100.0%      100.0%     32
+str     length                                                100.0%      100.0%     51
+str     reverse                                               100.0%       98.0%     51
+str     upper                                                  96.7%       98.4%     61
+sub     a - b, the longer has 1 digit                         100.0%       75.0%      4
+sub     a - b, the longer has 2 digits                         83.3%       83.3%     18
+sub     a - b, the longer has 3 digits                         66.7%       66.7%     60

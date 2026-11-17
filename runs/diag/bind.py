@@ -26,8 +26,8 @@ for c in range(n_convs):
     conv = as_tensor([s.conv()], 1024, model.c.chunk)[0][:, :4].long()
     idx, mask, _, turn = conv.unbind(1)
     with torch.no_grad():
-        x, cis, amask = model._open(idx)
-        pre, mid = x[0], model.loop[0](x + model.passes[0], cis, amask)[0]   # into the loop, and between its two blocks on the first pass
+        x, cis = model._open(idx)
+        pre, mid = x[0], model.loop[0](x + model.passes[0], cis, model.c.chunk)[0]   # into the loop, and between its two blocks on the first pass
         hs, _, ran, table = model(idx, deep=True)
         h, ran = hs[-1, 0], ran[:, 0].sum(0)
     ids = idx[0].tolist()

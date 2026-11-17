@@ -1,0 +1,14 @@
+task            chains   whole   items   right    gate  1st wrong  pointed   place
+bigger             134   17.2%     400   22.2%   67.2%      44.0%        0       -
+chain              340  100.0%     855  100.0%  100.0%       0.0%        0       -
+chain_and          243   53.9%     651   74.3%   92.9%      18.9%        0       -
+chain_multi        196   94.9%     478   97.1%   99.2%       0.0%      478   97.7%
+color              288  100.0%     288  100.0%  100.0%       0.0%        0       -
+deref              399   99.2%     887   99.7%   99.9%       0.5%        0       -
+deref_alike        248   96.8%     466   97.6%   98.3%       3.2%      130   93.8%
+deref_multi        185   97.3%     390   98.2%   99.0%       1.6%      390   97.9%
+exists              65    0.0%     100    0.0%    0.0%     100.0%      100    0.0%
+passage            315   97.8%     498   98.6%  100.0%       0.3%        0       -
+who                367   95.1%     758   97.6%   99.7%       0.0%        0       -
+all               2780   87.8%    5771   88.9%   94.9%       6.6%     1098   88.4%
+thoughts said where the data has none, per 1,000 tokens the model produces: after a chain's end 2.84, where there is no chain 1.02  (54837 tokens)

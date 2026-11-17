@@ -1,0 +1,58 @@
+--- tests/test_core.py	2026-11-16 18:27:47.636324876 -0600
++++ runs/diag/code-v22-sums/test_core.py	2026-11-16 18:30:25.536316439 -0600
+@@ -421,7 +421,8 @@
+                 assert (mine >= 0).sum() == sum(map(len, chain))
+                 assert (points[:, 0, first + at] >= 0).sum() == len(t.spots.get(at, ()))
+                 for r, (i, j) in enumerate(t.spots.get(at, ())):  # a pass that points names its step's first and last token, in the window
+-                    assert tuple(points[r, :, first + at]) == (n + i, n + j) and tuple(t.toks[i:i + SLOTS][:j - i + 1]) == chain[r]
++                    assert tuple(points[r, :, first + at]) == (n + i, n + j)
++                    assert tuple(t.toks[i:i + SLOTS][:j - i + 1]) == chain[r] or task_name(t.tid) in ("add", "sub")  # a column's pass says what it works out
+                     assert ((first + at - 1) // 128 - 1) * 128 <= n + i <= n + j < first
+                     longest = max(longest, j - i + 1)
+                 assert packed[0, first + at] == WORDS.enc(t.answer)[at] and WORDS.dec(t.toks[t.start:-1]) == t.answer
+@@ -618,6 +619,45 @@
+     assert seen["train"] > 200 and seen["held"] > 250, seen
+ 
+ 
++def test_sums_are_thought_out_a_column_a_pass():
++    """A sum or a difference has a chain for every digit of its answer. Worked out here from the
++    places the passes point at alone: a pass points at the digits of one column (or at the one
++    digit there is), the columns come from the right, and what a pass says is that column's digit
++    and carry given the carry said before it. The chain of the first digit goes through every
++    column, says the carried-out 1 in a pass of its own, and steps back down over columns that
++    come to nothing; the digit of a chain's last pass is the token it sits on."""
++    r, seen = random.Random(0), Counter()
++    for _ in range(600):
++        w = World(r, tok=WORDS)
++        op, task = r.choice((("+", t_add), ("-", t_sub)))
++        prompt, policy = task(w)
++        a, b = map(int, re.search(rf"(\d+) \{op} (\d+)", prompt).groups())
++        answer, toks = policy(None), WORDS.enc(prompt)
++        digit = lambda i: int(WORDS.dec([toks[i]]))
++        assert answer == str(a + b if op == "+" else a - b) and set(w.trace) == set(w.spots) == set(range(answer.startswith("-"), len(answer)))
++        for at, chain in w.trace.items():
++            carry, column, cols = 0, [], max(len(str(a)), len(str(b)))
++            for k, (said, (i, j)) in enumerate(zip(chain, w.spots[at])):
++                d, c = (int(WORDS.dec([t])) for t in said)
++                if k < cols:  # a column from the right: the digits at the places, with the carry of the pass before
++                    up, low = (digit(i), digit(j) if j != i else 0) if len(str(a)) > k else (0, digit(i))  # a's digit, b's digit
++                    assert (i == j) == (min(len(str(a)), len(str(b))) <= k) and toks[i] in WORDS.enc(str(a))[len(str(a)) - 1 - k:][:1] + WORDS.enc(str(b))[len(str(b)) - 1 - k:][:1]
++                    if op == "-" and a < b:
++                        up, low = low, up
++                    total = up + low + carry if op == "+" else up - low - carry
++                    assert (d, c) == (total % 10, int(not 0 <= total <= 9))
++                    carry, column = c, column + [(i, j, d)]
++                elif op == "+" and k == cols and carry:  # the sum carried out of its last column
++                    assert (d, c, (i, j)) == (1, 0, w.spots[at][k - 1])
++                    carry, column = 0, column + [(i, j, 1)]
++                else:  # stepping back down: a column that came to nothing is behind, this one's digit is said again
++                    assert column[-1][2] == 0 and c == 0 and (i, j, d) == column[2 * len(column) - 2 - k]
++            assert str(d) == answer[at]
++            seen["carried out" if op == "+" and len(chain) > cols else "stepped down" if len(chain) > cols else "a later digit" if at > answer.startswith("-") else "first digit"] += 1
++        seen["negative"] += answer.startswith("-")
++    assert all(seen[k] > 20 for k in ("carried out", "stepped down", "a later digit", "first digit", "negative")), seen
++
++
+ def test_sums_and_sorting_are_tasks_of_their_own():
+     r = random.Random(0)
+     for _ in range(200):

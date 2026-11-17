@@ -1,0 +1,66 @@
+--- slm/tasks.py	2026-11-16 18:19:23.320366618 -0600
++++ runs/diag/code-v22-sums/slm/tasks.py	2026-11-16 18:30:25.532316439 -0600
+@@ -640,19 +640,58 @@
+     return r.choice((f"what is {q}?", f"{q} = ?", q))
+ 
+ 
++def columns(w, prompt, a, b, op):
++    """Give a sum or a difference its chains of thought and return the answer.
++
++    The sum is worked from the right as on paper, a column a pass. A pass says the column's
++    digit and what it carries (or borrows), 0 or 1, and points at the two digits of the column
++    in the prompt: at the one digit where only one number is that long. The next pass reads
++    both back, which is how the carry reaches the next column. A difference that comes out
++    negative is the larger number less the smaller, after the sign.
++
++    The answer is written from the left, so each of its digits has a chain of its own: the
++    columns from the right up to its own, whose digit is the last thing said. The first digit
++    has to know how long the answer is, so its chain goes through every column; a sum that
++    carries out of the last one gets a pass more that says the 1 (`10`); and where the top
++    columns come to nothing (102 - 59) the chain steps back down, saying each digit again, to
++    the first one that is written. Whatever the case, the token is the digit of the last pass.
++
++    An earlier chain (push 6: each digit thinking the digits after it, a token a pass, nothing
++    read back) did nothing for arithmetic and was taken out."""
++    sa, sb, at = str(a), str(b), prompt.index(f"{a} {op} {b}")
++    x, y = (b, a) if op == "-" and a < b else (a, b)
++    here = lambda s, start, j: place(w, prompt, start + len(s) - 1 - j, s[len(s) - 1 - j]) if j < len(s) else None
++    steps, spots, digits, c = [], [], [], 0
++    for j in range(max(len(sa), len(sb))):
++        t = x // 10 ** j % 10 + (-1 if op == "-" else 1) * (y // 10 ** j % 10 + c)
++        d, c = t % 10, int(not 0 <= t <= 9)
++        pa, pb = here(sa, at, j), here(sb, at + len(sa) + 3, j)
++        steps, spots, digits = steps + [f"{d}{c}"], spots + [(pa or pb) and ((pa or pb)[0], (pb or pa)[1])], digits + [d]
++    if c:  # a sum can carry out of its last column
++        steps, spots, digits = steps + ["10"], spots + spots[-1:], digits + [1]
++    answer = str(a - b if op == "-" else a + b)
++    written = len(answer.lstrip("-"))
++    for q in range(written):
++        down = range(len(digits) - 2, q - 1, -1) if q == written - 1 else ()  # the first digit: every column, then back down past the empty ones
++        chain, where = (steps + [f"{digits[j]}0" for j in down], spots + [spots[j] for j in down]) if down else (steps[:q + 1], spots[:q + 1])
++        think(w, chain, len(answer) - 1 - q, where)
++    return answer
++
++
+ def t_add(w):
+     """Sums, differences and products are tasks of their own (until 16 November they were three
+     of the six kinds of `arith`): they are where arithmetic misses, and under one name with
+-    even / odd and comparisons the adaptive mix could not tell.
+-    No chain of thought. One was tried (each digit thinking the digits after it, as sums are
+-    done on paper) and did nothing: what arithmetic lacked was examples."""
++    even / odd and comparisons the adaptive mix could not tell. Sums and differences think
++    (`columns`); products do not."""
+     a, b = operands(w.r)
+-    return asked(w.r, f"{a} + {b}"), say(str(a + b))
++    prompt = asked(w.r, f"{a} + {b}")
++    return prompt, say(columns(w, prompt, a, b, "+"))
+ 
+ 
+ def t_sub(w):
+     a, b = operands(w.r)
+-    return asked(w.r, f"{a} - {b}"), say(str(a - b))
++    prompt = asked(w.r, f"{a} - {b}")
++    return prompt, say(columns(w, prompt, a, b, "-"))
+ 
+ 
+ def t_mul(w):

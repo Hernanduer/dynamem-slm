@@ -1,0 +1,33 @@
+--- slm/tasks.py	2026-11-16 18:19:23.320366618 -0600
++++ runs/diag/code-v22-exists/slm/tasks.py	2026-11-16 18:35:00.224293933 -0600
+@@ -58,6 +58,7 @@
+ MANY = dict((kind, tuple(ws.split())) for kind, ws in (line.split(maxsplit=1) for line in Path(__file__).with_name("pools.txt").read_text().splitlines()))
+ PREPS = ("in", "on", "under", "by")  # a place is one of these, "the", and a thing
+ LIST_THINKS = False  # `exists` thinks about the listing (see `t_exists`): tested, not adopted
++LOOK = "read"        # how `exists` finds out: it reads the file and sees whether that works, or ("ls") lists the files and looks
+ MAX_FILES = 8  # and the world stays this small however long the conversation runs
+ 
+ 
+@@ -943,6 +944,13 @@
+     """Half the files asked for are missing, and most of those are named like one that is there
+     (notes1.txt beside notes.txt), so the whole name has to match, not its first word.
+ 
++    The model finds out by reading the file (LOOK): the harness matches the name, and what comes
++    back is the file or an error. Until 16 November it listed the files and looked through the
++    listing itself ("ls"), and that was the weakest task there was: 75-78% over many runs,
++    wrong at the yes / no in every miss, 81-91% with one to three files listed and 56% with four
++    to eight, whatever the names. Finding a name of two or three tokens among eight is a search
++    the model does badly in one pass; a file system does it exactly.
++
+     With LIST_THINKS it thinks, after the listing has come back: every listed file that starts
+     as the asked one does, in the listing's order, a pass each. A pass says the name's first word
+     and what follows it (a digit, or the dot) and points at those two tokens in the listing; the
+@@ -962,6 +970,8 @@
+         w.fs.files[r.choice(kin)] = w.content()
+ 
+     def policy(env):
++        if LOOK == "read":  # the harness does the matching: the result is the file or an error
++            return yn(env.read(f) is not None)
+         names, steps, spots, at = env.ls(), [], [], 0
+         for name in names:
+             if stem(name) == stem(f):

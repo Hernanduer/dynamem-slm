@@ -1,0 +1,18 @@
+--- started 17:23:51
+--- early end timed 17:28:49
+STEP exp-gate-ctl start 17:28:49
+STEP exp-gate-ctl trained 17:36:32
+STEP exp-gate-ctl scored 17:37:38
+STEP exp-gate start 17:37:38
+STEP exp-gate trained 17:44:19
+STEP exp-gate scored 17:45:46
+STEP exp-gate-chain start 17:45:46
+LOW MEMORY 124 MB at 17:48:53: stopping
+Terminated
+STEP exp-gate-chain FAILED at 17:48:54
+step    400  loss 1.4948  halt 0.000  says 0.0000  write 0.06  lr 2.7e-04  p_seq 0.50  100k tok/s, 112k over the last 100, peak 6.8 GB
+step    500  loss 1.4505  halt 0.000  says 0.0000  write 0.07  lr 2.6e-04  p_seq 0.50  106k tok/s, 135k over the last 100, peak 6.8 GB
+step    600  loss 0.4846  halt 0.124  says 0.0024  write 0.15  lr 2.4e-04  p_seq 0.50  109k tok/s, 126k over the last 100, peak 6.8 GB
+step    700  loss 0.4615  halt 0.089  says 0.0033  write 0.15  lr 2.3e-04  p_seq 0.50  111k tok/s, 131k over the last 100, peak 6.8 GB
+step    800  loss 1.5001  halt 0.000  says 0.0000  write 0.08  lr 2.1e-04  p_seq 0.50  114k tok/s, 132k over the last 100, peak 6.8 GB
+--- ended 17:48:54

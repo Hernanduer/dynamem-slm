@@ -1,0 +1,13 @@
+1,063,534 base weights, 4,096 word tokens, on cuda
+step    100  loss 1.5096  halt 0.000  says 0.0000  write 0.07  lr 7.8e-06  p_seq 0.50  71k tok/s, 71k over the last 100, peak 6.8 GB
+  eval stories: 1.456 nats/token, 0.603 bits/character
+  eval turns correct: logic 92.7%  english 97.2%  tools 96.7%  memory 96.2%  memory/far 97.1%  lookup 97.7%  all 95.7%  | loops/token 1.04  | far, no overlay 0.0%
+       logic/all with one loop 42.9%/69.9%, with every loop 92.2%/95.9%
+step    200  loss 0.3648  halt 0.175  says 0.0015  write 0.19  lr 3.3e-06  p_seq 0.50  83k tok/s, 127k over the last 100, peak 6.8 GB
+  eval stories: 1.456 nats/token, 0.603 bits/character
+  eval turns correct: logic 92.7%  english 97.3%  tools 96.7%  memory 96.2%  memory/far 97.1%  lookup 97.7%  all 95.7%  | loops/token 1.04  | far, no overlay 0.0%
+       logic/all with one loop 42.8%/69.9%, with every loop 91.7%/95.7%
+step    300  loss 1.4462  halt 0.000  says 0.0000  write 0.07  lr 1.0e-06  p_seq 0.50  89k tok/s, 129k over the last 100, peak 6.9 GB
+  eval stories: 1.456 nats/token, 0.603 bits/character
+  eval turns correct: logic 92.7%  english 97.5%  tools 96.6%  memory 96.2%  memory/far 97.3%  lookup 97.7%  all 95.7%  | loops/token 1.04  | far, no overlay 0.0%
+       logic/all with one loop 42.7%/69.9%, with every loop 91.8%/95.8%

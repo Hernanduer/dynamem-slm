@@ -1,0 +1,42 @@
+--- tests/test_core.py	2026-11-16 18:27:47.636324876 -0600
++++ runs/diag/code-v22-derived/test_core.py	2026-11-16 18:30:25.520316439 -0600
+@@ -776,7 +776,7 @@
+     from where it stands, with a rule's second thing named first and the walk ending at that
+     name where the prompt does not say it is true. Neither the two ends of the question nor its
+     links without their second things tell the answer."""
+-    r, n, ends, links, kinds, deep = random.Random(0), 1500, 0, 0, Counter(), 0
++    r, n, ends, links, kinds, deep, worked = random.Random(0), 1500, 0, 0, Counter(), 0, 0
+     w = World(r, 0, WORDS)
+     for _ in range(n):
+         prompt, answer, kind, path, met = both(w)
+@@ -795,14 +795,19 @@
+         assert (b in closure(said | {a})) == (answer == "yes")
+         walk, at, steps = [], a, 0
+         while at != b:
+-            mine = [(need, y) for need, y in rules if at in need and y not in said]  # a second thing leads nowhere on its own
++            mine = [(need, y) for need, y in rules if at in need]
+             if not mine:
+                 break
+             (need, y), = mine
+             other = [x for x in need if x != at]
+             walk += other
+-            if other and other[0] not in said:
+-                break
++            if other and other[0] not in said:  # not said outright: is there a rule that gives it, and is what it asks for said?
++                source = [need[0] for need, got in rules if got == other[0]]
++                walk += source
++                if not source or source[0] not in said:
++                    break
++                walk += other
++                worked += 1
+             walk.append(y)
+             at = y
+         assert path == walk and len(path) <= STEPS and len(path) == len(met["steps"])
+@@ -816,6 +821,7 @@
+         deep += len(path) >= 4
+     assert ends / n < 0.62 and 0.68 < links / n < 0.8, (ends / n, links / n)
+     assert kinds["no blocked"] / n > 0.2 and 0.4 < kinds["yes"] / n < 0.5 and deep > 200, (kinds, deep)
++    assert worked > 150, worked  # second things that follow from something said are common
+ 
+ 
+ def test_passages_use_listed_words_and_hold_their_answers():

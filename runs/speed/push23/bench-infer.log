@@ -1,0 +1,54 @@
+before items 5-7
+  teacher-forced, gate deciding    4.00 s   right 7829/8162, 1.04 passes a token
+  teacher-forced, no overlay       3.82 s   right 6639/8162, 1.05 passes a token
+  teacher-forced, one pass only    4.05 s   right 5733/8162, 1.00 passes a token
+  teacher-forced, every pass       4.18 s   right 7871/8162, 8.00 passes a token
+  stories                          1.75 s   0.6049 bits a character
+  one evaluation of train.py      17.79 s
+  closed loop, 32 in lockstep     24.47 s   right 983/1031, 1.04 passes a token, 1033 steps, 23.69 ms a step
+  closed loop, one at a time      24.69 s   right 58/60, 1488 tokens, 16.59 ms a token
+after items 5-7
+  teacher-forced, gate deciding    4.34 s   right 7829/8162, 1.04 passes a token
+  teacher-forced, no overlay       3.71 s   right 6639/8162, 1.05 passes a token
+  teacher-forced, one pass only    1.17 s   right 5733/8162, 1.00 passes a token
+  teacher-forced, every pass       4.12 s   right 7871/8162, 8.00 passes a token
+  stories                          0.83 s   0.6049 bits a character
+  one evaluation of train.py      14.17 s
+  closed loop, 32 in lockstep      9.59 s   right 983/1031, 1.04 passes a token, 1033 steps, 9.28 ms a step
+  closed loop, one at a time       7.31 s   right 58/60, 1488 tokens, 4.91 ms a token
+after items 5-7 (bf16)
+  teacher-forced, gate deciding    1.73 s   right 7825/8162, 1.04 passes a token
+  teacher-forced, no overlay       1.31 s   right 6637/8162, 1.05 passes a token
+  teacher-forced, one pass only    0.51 s   right 5727/8162, 1.00 passes a token
+  teacher-forced, every pass       1.47 s   right 7873/8162, 8.00 passes a token
+  stories                          0.28 s   0.6050 bits a character
+  one evaluation of train.py       5.30 s
+  closed loop, 32 in lockstep     19.19 s   right 982/1031, 1.04 passes a token, 1033 steps, 18.58 ms a step
+  closed loop, one at a time      17.22 s   right 58/60, 1488 tokens, 11.57 ms a token
+before items 5-7
+  teacher-forced, gate deciding    4.20 s   right 7829/8162, 1.04 passes a token
+  teacher-forced, no overlay       3.77 s   right 6639/8162, 1.05 passes a token
+  teacher-forced, one pass only    4.19 s   right 5733/8162, 1.00 passes a token
+  teacher-forced, every pass       4.13 s   right 7871/8162, 8.00 passes a token
+  stories                          1.70 s   0.6049 bits a character
+  one evaluation of train.py      17.99 s
+  closed loop, 32 in lockstep     20.28 s   right 983/1031, 1.04 passes a token, 1033 steps, 19.63 ms a step
+  closed loop, one at a time      12.96 s   right 58/60, 1488 tokens, 8.71 ms a token
+after items 5-7
+  teacher-forced, gate deciding    1.72 s   right 7829/8162, 1.04 passes a token
+  teacher-forced, no overlay       1.56 s   right 6639/8162, 1.05 passes a token
+  teacher-forced, one pass only    0.66 s   right 5733/8162, 1.00 passes a token
+  teacher-forced, every pass       1.68 s   right 7871/8162, 8.00 passes a token
+  stories                          0.35 s   0.6049 bits a character
+  one evaluation of train.py       5.97 s
+  closed loop, 32 in lockstep      8.82 s   right 983/1031, 1.04 passes a token, 1033 steps, 8.54 ms a step
+  closed loop, one at a time       9.08 s   right 58/60, 1488 tokens, 6.10 ms a token
+after items 5-7 (bf16)
+  teacher-forced, gate deciding    3.56 s   right 7825/8162, 1.04 passes a token
+  teacher-forced, no overlay       3.10 s   right 6637/8162, 1.05 passes a token
+  teacher-forced, one pass only    1.10 s   right 5727/8162, 1.00 passes a token
+  teacher-forced, every pass       3.72 s   right 7872/8162, 8.00 passes a token
+  stories                          0.70 s   0.6050 bits a character
+  one evaluation of train.py      12.17 s
+  closed loop, 32 in lockstep     19.54 s   right 982/1031, 1.04 passes a token, 1033 steps, 18.91 ms a step
+  closed loop, one at a time      16.85 s   right 58/60, 1488 tokens, 11.32 ms a token

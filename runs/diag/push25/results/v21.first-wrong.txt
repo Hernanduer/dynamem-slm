@@ -1,0 +1,52 @@
+runs/v21/model.pt: 256 conversations of 1,024 tokens, teacher-forced
+
+the gate deciding
+task                turns  wrong   first wrong token:   1st    2nd    3rd  later  <eot>
+bool                  171      3                            3      0      0      0      0
+order                 190     18                           18      0      0      0      0
+arith                 254     19                            8      9      2      0      0
+str                   261     14                            3      5      1      5      0
+deref                 298      4                            0      2      0      0      2
+chain_multi           173      6                            6      0      0      0      0
+deref_multi           128      3                            1      0      0      0      2
+chain_and             291     95                           95      0      0      0      0
+passage               515     27                           27      0      0      0      0
+who                   425     14                            0     14      0      0      0
+color                 278      9                            9      0      0      0      0
+write                 272      4                            0      0      0      4      0
+exists                 99     25                            0      0     25      0      0
+fileq                 247      7                            0      0      0      7      0
+sum                    89     10                            0      0      0     10      0
+concat                 94      4                            0      0      0      4      0
+evalto                137      4                            0      0      0      4      0
+recall                340     49                           47      0      0      2      0
+recall_write           62      5                            0      0      0      5      0
+lookup                309      7                            5      0      0      2      0
+recall/far            147      5                            4      0      0      1      0
+lookup/again          196      3                            1      0      0      0      2
+
+every pass forced
+task                turns  wrong   first wrong token:   1st    2nd    3rd  later  <eot>
+bool                  171      3                            3      0      0      0      0
+order                 190      7                            7      0      0      0      0
+arith                 254     25                            9     13      3      0      0
+str                   261     12                            1      4      1      6      0
+deref                 298      5                            0      1      0      0      4
+chain_multi           173      4                            4      0      0      0      0
+deref_multi           128      3                            1      0      0      0      2
+chain_and             291     96                           96      0      0      0      0
+passage               515     24                           24      0      0      0      0
+who                   425      7                            0      7      0      0      0
+color                 278      7                            7      0      0      0      0
+write                 272      4                            0      0      0      4      0
+read                  321      3                            0      0      0      2      1
+exists                 99     21                            0      0     21      0      0
+xform                 200      3                            0      0      0      3      0
+fileq                 247      7                            0      0      0      7      0
+sum                    89      3                            0      0      0      3      0
+concat                 94      6                            0      0      0      6      0
+recall                340     18                           17      0      0      1      0
+recall_write           62      3                            0      0      0      3      0
+lookup                309      5                            4      0      0      1      0
+recall/far            147      4                            4      0      0      0      0
+lookup/again          196      3                            1      0      0      0      2
