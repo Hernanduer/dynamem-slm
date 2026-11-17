@@ -1,0 +1,52 @@
+/home/lucas/agents/slm/runs/exp-fresh-all/model.pt: 2130 questions, every pass says its step in 81.5%
+  what the pass has to say                                                                      passes    said
+  a plain rule                                                                                    1940   98.0%
+  a plain rule, at a later pass                                                                   1940   98.0%
+  a rule whose second thing was just named, and is said after it                                   393   98.0%
+  a rule whose second thing was just named, and is said after it, at a later pass                  393   98.0%
+  a rule whose second thing was just named, and is said before it                                  380   96.8%
+  a rule whose second thing was just named, and is said before it, at a later pass                 380   96.8%
+  a rule whose second thing was worked out                                                         364   95.6%
+  a rule whose second thing was worked out, at a later pass                                        364   95.6%
+  the second thing of the next rule, named: it stands after the first                              933   98.4%
+  the second thing of the next rule, named: it stands after the first, at a later pass             933   98.4%
+  the second thing of the next rule, named: it stands before the first                             888   97.2%
+  the second thing of the next rule, named: it stands before the first, at a later pass            888   97.2%
+  the thing the question gives, said                                                              2024   96.9%
+  the thing the question gives, said, at the first pass                                           2024   96.9%
+  what the second thing follows from, named                                                        608   77.5%
+  what the second thing follows from, named, at a later pass                                       608   77.5%
+  no: no rule goes on from here                                                                    503   79.5%
+  no: no rule goes on from here, at a later pass                                                   397   99.0%
+  no: no rule goes on from here, at the first pass                                                 106    6.6%
+  no: nothing gives the second thing                                                               440   99.5%
+  no: nothing gives the second thing, at a later pass                                              440   99.5%
+  no: the thing just named is nowhere said                                                         244   98.4%
+  no: the thing just named is nowhere said, at a later pass                                        244   98.4%
+  nothing gives the second thing, said                                                             440   98.6%
+  nothing gives the second thing, said, at a later pass                                            440   98.6%
+  yes: the asked thing is reached                                                                  943   99.9%
+  yes: the asked thing is reached, at a later pass                                                 943   99.9%
+  where the pass has to point: at the next step                                                 passes   place
+  then: a plain rule                                                                              1940   96.0%
+  then: a plain rule, at a later pass                                                              948   98.5%
+  then: a plain rule, at the first pass                                                            992   93.6%
+  then: a rule whose second thing was just named, and is said after it                             393   99.0%
+  then: a rule whose second thing was just named, and is said after it, at a later pass            393   99.0%
+  then: a rule whose second thing was just named, and is said before it                            380   98.2%
+  then: a rule whose second thing was just named, and is said before it, at a later pass           380   98.2%
+  then: a rule whose second thing was worked out                                                   364   93.1%
+  then: a rule whose second thing was worked out, at a later pass                                  364   93.1%
+  then: the second thing of the next rule, named: it stands after the first                        933   97.1%
+  then: the second thing of the next rule, named: it stands after the first, at a later pass       399   95.5%
+  then: the second thing of the next rule, named: it stands after the first, at the first pass     534   98.3%
+  then: the second thing of the next rule, named: it stands before the first                       888   99.5%
+  then: the second thing of the next rule, named: it stands before the first, at a later pass      390   99.7%
+  then: the second thing of the next rule, named: it stands before the first, at the first pass     498   99.4%
+  then: what the second thing follows from, named                                                  608   93.8%
+  then: what the second thing follows from, named, at a later pass                                 608   93.8%
+  where the pass has to point at nothing                                                        passes nowhere
+  then: nothing gives the second thing, said                                                       440   91.4%
+  then: nothing gives the second thing, said, at a later pass                                      440   91.4%
+  then: the chain has ended                                                                       2024   99.5%
+  then: the chain has ended, at a later pass                                                      2024   99.5%

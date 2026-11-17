@@ -1,0 +1,30 @@
+/home/lucas/agents/slm/runs/exp-fresh-all/model.pt: 2130 questions, every pass right in 2.2%
+  what the pass has to do                                                                   passes   right  first miss of its question   first token of two
+  a plain rule                                                                                1940    5.9%                         944
+  a plain rule, at a later pass                                                                948    6.9%                            
+  a plain rule, at the first pass                                                              992    5.0%                            
+  a rule whose second thing was just named, and is said after it                               393    0.0%                           0
+  a rule whose second thing was just named, and is said after it, at a later pass              393    0.0%                            
+  a rule whose second thing was just named, and is said before it                              380    0.0%                           0
+  a rule whose second thing was just named, and is said before it, at a later pass             380    0.0%                            
+  a rule whose second thing was worked out                                                     364    0.0%                           0
+  a rule whose second thing was worked out, at a later pass                                    364    0.0%                            
+  the second thing of the next rule, named: it stands after the first                          933    0.0%                         534
+  the second thing of the next rule, named: it stands after the first, at a later pass         399    0.0%                            
+  the second thing of the next rule, named: it stands after the first, at the first pass       534    0.0%                            
+  the second thing of the next rule, named: it stands before the first                         888    0.0%                         498
+  the second thing of the next rule, named: it stands before the first, at a later pass        390    0.0%                            
+  the second thing of the next rule, named: it stands before the first, at the first pass      498    0.0%                            
+  what the second thing follows from, named                                                    608    0.0%                           0                 0.0%
+  what the second thing follows from, named, at a later pass                                   608    0.0%                                             0.0%
+  no: no rule goes on from here                                                                503   76.5%                         102
+  no: no rule goes on from here, at a later pass                                               397   95.2%                            
+  no: no rule goes on from here, at the first pass                                             106    6.6%                            
+  no: nothing gives the second thing                                                           440   95.7%                           0
+  no: nothing gives the second thing, at a later pass                                          440   95.7%                            
+  no: the thing just named is nowhere said                                                     244   93.4%                           0
+  no: the thing just named is nowhere said, at a later pass                                    244   93.4%                            
+  nothing gives the second thing, said                                                         440    0.0%                           0                 0.5%
+  nothing gives the second thing, said, at a later pass                                        440    0.0%                                             0.5%
+  yes: the asked thing is reached                                                              943    4.8%                           6
+  yes: the asked thing is reached, at a later pass                                             943    4.8%                            

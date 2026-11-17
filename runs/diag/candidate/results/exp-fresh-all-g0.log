@@ -1,0 +1,29 @@
+1,074,318 base weights, 4,096 word tokens, on cuda
+step    100  loss 1.6891  halt 0.000  says 0.0000  write 0.13  lr 3.0e-04  p_seq 0.50  79k tok/s, 79k over the last 100, peak 6.6 GB
+step    200  loss 1.1378  halt 0.184  says 0.0027  write 0.17  lr 2.9e-04  p_seq 0.50  98k tok/s, 128k over the last 100, peak 6.7 GB
+step    300  loss 1.6385  halt 0.000  says 0.0000  write 0.13  lr 2.9e-04  p_seq 0.50  106k tok/s, 128k over the last 100, peak 6.7 GB
+step    400  loss 0.9313  halt 0.182  says 0.0014  write 0.17  lr 2.7e-04  p_seq 0.50  111k tok/s, 129k over the last 100, peak 6.7 GB
+step    500  loss 1.0157  halt 0.183  says 0.0031  write 0.18  lr 2.6e-04  p_seq 0.50  114k tok/s, 129k over the last 100, peak 6.7 GB
+step    600  loss 1.6237  halt 0.000  says 0.0000  write 0.12  lr 2.4e-04  p_seq 0.50  117k tok/s, 131k over the last 100, peak 6.7 GB
+step    700  loss 0.9994  halt 0.200  says 0.0024  write 0.17  lr 2.3e-04  p_seq 0.50  118k tok/s, 130k over the last 100, peak 6.7 GB
+step    800  loss 1.5814  halt 0.000  says 0.0000  write 0.12  lr 2.1e-04  p_seq 0.50  120k tok/s, 131k over the last 100, peak 6.7 GB
+step    900  loss 0.9285  halt 0.164  says 0.0031  write 0.18  lr 1.9e-04  p_seq 0.50  121k tok/s, 131k over the last 100, peak 6.7 GB
+step   1000  loss 0.9701  halt 0.180  says 0.0045  write 0.18  lr 1.6e-04  p_seq 0.50  122k tok/s, 130k over the last 100, peak 6.7 GB
+  eval stories: 1.644 nats/token, 0.681 bits/character
+  eval turns correct: logic 84.1%  english 83.0%  tools 80.3%  memory 95.1%  memory/far 91.0%  lookup 86.0%  all 84.9%  | loops/token 1.35  | far, no overlay 0.0%
+       logic/all with one loop 22.7%/55.6%, with every loop 84.8%/85.5%, with held-out words 75.3%/78.0%
+  mix: with2 x3.7  gives2 x3.7  mul x3.7  sub x3.6  add x3.6  sum x3.3  sort x3.0  solve x2.1  | 8 tasks under x0.5
+step   1100  loss 1.6218  halt 0.000  says 0.0000  write 0.13  lr 1.4e-04  p_seq 0.50  119k tok/s, 130k over the last 100, peak 6.7 GB
+step   1200  loss 1.7165  halt 0.000  says 0.0000  write 0.12  lr 1.2e-04  p_seq 0.50  120k tok/s, 131k over the last 100, peak 6.7 GB
+step   1300  loss 1.6417  halt 0.000  says 0.0000  write 0.12  lr 1.0e-04  p_seq 0.50  121k tok/s, 133k over the last 100, peak 6.7 GB
+step   1400  loss 0.8007  halt 0.271  says 0.0017  write 0.18  lr 8.6e-05  p_seq 0.50  121k tok/s, 133k over the last 100, peak 6.7 GB
+step   1500  loss 0.8534  halt 0.159  says 0.0032  write 0.18  lr 7.0e-05  p_seq 0.50  122k tok/s, 131k over the last 100, peak 6.7 GB
+step   1600  loss 0.7727  halt 0.134  says 0.0033  write 0.18  lr 5.6e-05  p_seq 0.50  122k tok/s, 126k over the last 100, peak 6.7 GB
+step   1700  loss 1.6597  halt 0.000  says 0.0000  write 0.13  lr 4.5e-05  p_seq 0.50  122k tok/s, 121k over the last 100, peak 6.7 GB
+step   1800  loss 0.7880  halt 0.157  says 0.0021  write 0.18  lr 3.7e-05  p_seq 0.50  122k tok/s, 126k over the last 100, peak 6.7 GB
+step   1900  loss 0.8478  halt 0.158  says 0.0022  write 0.18  lr 3.2e-05  p_seq 0.50  123k tok/s, 127k over the last 100, peak 6.7 GB
+step   2000  loss 1.6115  halt 0.000  says 0.0000  write 0.12  lr 3.0e-05  p_seq 0.50  123k tok/s, 128k over the last 100, peak 6.7 GB
+  eval stories: 1.634 nats/token, 0.677 bits/character
+  eval turns correct: logic 84.9%  english 83.6%  tools 81.9%  memory 95.5%  memory/far 92.1%  lookup 88.1%  all 85.9%  | loops/token 1.30  | far, no overlay 0.0%
+       logic/all with one loop 23.4%/56.6%, with every loop 85.7%/86.6%, with held-out words 76.1%/79.3%
+  mix: with2 x4.6  gives2 x4.6  mul x4.6  sub x4.5  add x4.4  sum x4.1  sort x3.4  solve x2.5  | 8 tasks under x0.5

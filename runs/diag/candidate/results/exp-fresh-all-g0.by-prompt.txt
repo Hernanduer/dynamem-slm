@@ -1,0 +1,34 @@
+/home/lucas/agents/slm/runs/exp-fresh-all-g0/model.pt: 512 conversations of 1,024 tokens, teacher-forced
+task    kind of question                                        gate  every pass  turns
+add     a + b, the longer has 1 digit                          50.0%        0.0%      2
+add     a + b, the longer has 2 digits                         24.0%       36.0%     25
+add     a + b, the longer has 3 digits                         11.2%        3.8%     80
+arith   even / odd                                             66.1%       50.8%     59
+arith   is a < b                                               86.2%       75.9%     58
+arith   min / max of a list                                    66.1%       67.7%     62
+bigger  is a > b: no , 3-4 statements, 0-2 steps              100.0%      100.0%     27
+bigger  is a > b: no , 5-7 statements, 0-2 steps              100.0%      100.0%     29
+bigger  is a > b: no , 5-7 statements, 3-7 steps               96.2%      100.0%     26
+bigger  is a > b: no , 8 or more statements, 0-2 steps        100.0%      100.0%      8
+bigger  is a > b: no , 8 or more statements, 3-7 steps         89.8%       95.9%     49
+bigger  is a > b: yes, 3-4 statements, 0-2 steps               88.2%      100.0%     17
+bigger  is a > b: yes, 5-7 statements, 0-2 steps               89.3%       96.4%     28
+bigger  is a > b: yes, 5-7 statements, 3-7 steps              100.0%      100.0%     24
+bigger  is a > b: yes, 8 or more statements, 0-2 steps        100.0%      100.0%     10
+bigger  is a > b: yes, 8 or more statements, 3-7 steps         98.0%       96.0%     50
+exists  no , 2 listed files named alike (a pass of thought each)   99.1%      100.0%    106
+exists  yes, 2 listed files named alike (a pass of thought each)  100.0%      100.0%     82
+mul     a * b, the longer has 1 digit                           0.0%        0.0%     11
+mul     a * b, the longer has 2 digits                          0.0%        1.0%    100
+order   who is biggest / smallest                              59.7%       62.9%    159
+sort    sort                                                   29.7%       29.7%    101
+str     count                                                  26.2%       20.0%     65
+str     first                                                 100.0%      100.0%     32
+str     join                                                   82.5%       90.5%     63
+str     last                                                   96.6%       89.7%     29
+str     length                                                100.0%       98.6%     71
+str     reverse                                                61.7%       70.0%     60
+str     upper                                                  91.2%       92.6%     68
+sub     a - b, the longer has 1 digit                           0.0%       25.0%      4
+sub     a - b, the longer has 2 digits                         16.7%        8.3%     24
+sub     a - b, the longer has 3 digits                          8.3%        5.0%     60

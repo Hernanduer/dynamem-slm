@@ -1,0 +1,32 @@
+/home/lucas/agents/slm/runs/exp-fresh-all/model.pt: 256 conversations, teacher-forced, gate deciding
+  no                                                                                               71.1% of 45
+  yes                                                                                              75.7% of 37
+  no, 0 other listed files named alike                                                             91.7% of 12
+  no, 1 other listed files named alike                                                             72.7% of 22
+  no, 1-3 files listed                                                                             76.0% of 25
+  no, 2 other listed files named alike                                                             45.5% of 11
+  no, 4-8 files listed                                                                             65.0% of 20
+  no, never named before                                                                           71.1% of 45
+  yes, 0 other listed files named alike                                                            81.8% of 22
+  yes, 1 other listed files named alike                                                            66.7% of 12
+  yes, 1-3 files listed                                                                            83.3% of 12
+  yes, 4-8 files listed                                                                            72.0% of 25
+  yes, named before in the conversation                                                            75.0% of 32
+  no, never named before, 0 other listed files named alike                                         91.7% of 12
+  no, never named before, 1 other listed files named alike                                         72.7% of 22
+  no, never named before, 2 other listed files named alike                                         45.5% of 11
+  yes, named before in the conversation, 0 other listed files named alike                          84.2% of 19
+  yes, named before in the conversation, 1 other listed files named alike                          60.0% of 10
+some wrong turns:
+  asked b.txt; listing: a.txt b1.txt b2.txt; right answer no; named before: False
+  asked a2.txt; listing: a.txt data.txt plan2.txt; right answer no; named before: False
+  asked b2.txt; listing: b.txt b2.txt g2.txt y1.txt; right answer yes; named before: True
+  asked a3.txt; listing: a.txt a1.txt d2.txt; right answer no; named before: False
+  asked draft2.txt; listing: b2.txt b3.txt draft3.txt plan.txt x.txt; right answer no; named before: False
+  asked list3.txt; listing: draft3.txt list.txt list1.txt; right answer no; named before: False
+  asked b.txt; listing: log.txt memo2.txt notes2.txt todo1.txt; right answer no; named before: False
+  asked res1.txt; listing: c.txt d.txt res.txt res1.txt todo.txt; right answer yes; named before: True
+  asked f3.txt; listing: f1.txt memo1.txt; right answer no; named before: False
+  asked res1.txt; listing: draft.txt res1.txt res2.txt todo.txt; right answer yes; named before: True
+  asked y2.txt; listing: draft3.txt tmp2.txt todo2.txt x1.txt y.txt y2.txt; right answer yes; named before: True
+  asked in3.txt; listing: b.txt in3.txt tmp.txt x3.txt; right answer yes; named before: True

@@ -1,0 +1,23 @@
+/home/lucas/agents/slm/runs/exp-fresh-all-g0/model.pt: 400 sums and differences, one a conversation, every pass alone
+  what the pass has just read                                 passes    both   digit   carry   place
+  the carry a sum starts with       all                         1049   99.0%   99.0%       -  100.0%
+                                    add                          516  100.0%  100.0%       -  100.0%
+                                    sub, result 0 or more        295   96.6%   96.6%       -  100.0%
+                                    sub, result below 0          238   99.6%   99.6%       -  100.0%
+  a column, both digits there       all                         1581   66.4%   66.5%   99.8%  100.0%
+                                    add                          779   74.6%   74.6%   99.9%  100.0%
+                                    sub, result 0 or more        436   62.4%   62.6%   99.5%  100.0%
+                                    sub, result below 0          366   53.8%   53.8%  100.0%  100.0%
+  a column, one digit there         all                          391   67.5%   67.5%   99.0%  100.0%
+                                    add                          199   68.3%   68.3%   98.5%  100.0%
+                                    sub, result 0 or more        109   61.5%   61.5%   99.1%  100.0%
+                                    sub, result below 0           83   73.5%   73.5%  100.0%  100.0%
+  the 1 carried out                 all                           42   97.6%   97.6%  100.0%  100.0%
+                                    add                           42   97.6%   97.6%  100.0%  100.0%
+  a digit said again                all                           23    8.7%    8.7%  100.0%  100.0%
+                                    sub, result 0 or more         12    8.3%    8.3%  100.0%  100.0%
+                                    sub, result below 0           11    9.1%    9.1%  100.0%  100.0%
+  the digit written                 all                         1049   43.4%   43.4%       -       -
+                                    add                          516   48.4%   48.4%       -       -
+                                    sub, result 0 or more        295   36.3%   36.3%       -       -
+                                    sub, result below 0          238   41.2%   41.2%       -       -

@@ -1,0 +1,22 @@
+/home/lucas/agents/slm/runs/exp-fresh-all-g0/model.pt: what the first slot says, the data's thoughts read back (20 conversations; every position runs every pass: 8.00 passes a token)
+  name the second thing, written after the first, first pass: 71 passes
+      the key itself                                             71  100.0%
+  name the second thing, written after the first, later pass: 68 passes
+      yes / no                                                   66   97.1%
+      nothing                                                     2    2.9%
+  name the second thing, written before the first, first pass: 78 passes
+      the key itself                                             78  100.0%
+  name the second thing, written before the first, later pass: 57 passes
+      yes / no                                                   55   96.5%
+      nothing                                                     2    3.5%
+  name what the second thing follows from (written before it), later pass: 86 passes
+      yes / no                                                   86  100.0%
+  say that nothing gives the second thing, later pass: 76 passes
+      yes / no                                                   76  100.0%
+the second thing named, by whether the key is also what another rule gives:
+  written after the first, first pass, the key stands in a second rule too (`then x`)                        25    0.0% right
+  written after the first, first pass, the key stands in this rule alone                                     46    0.0% right
+  written after the first, later pass, the key stands in a second rule too (`then x`)                        68    0.0% right
+  written before the first, first pass, the key stands in a second rule too (`then x`)                       17    0.0% right
+  written before the first, first pass, the key stands in this rule alone                                    61    0.0% right
+  written before the first, later pass, the key stands in a second rule too (`then x`)                       57    0.0% right

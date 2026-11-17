@@ -1,0 +1,7 @@
+/home/lucas/agents/slm/runs/exp-fresh-all-g0/model.pt: 1583 questions, the gate deciding
+  what gives it? a rule ends in it                               99.0% of  583
+  what gives it? no rule ends in it                              98.3% of  231
+  what goes with it? it is in no rule with two things            97.8% of  231
+  what goes with it? the other thing stands after it             99.3% of  275
+  what goes with it? the other thing stands before it            99.6% of  263
+  every question                                                 98.9% of 1583
