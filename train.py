@@ -59,6 +59,8 @@ def main():
                     help="share of sequences in which every token runs every loop, by the end of training (it starts at 1)")
     ap.add_argument("--p-think", type=float, default=0.25,
                     help="in the other sequences, share of thinking positions that run every loop anyway")
+    ap.add_argument("--halt-regret", type=float, default=0.0,
+                    help="the stop gate's loss counts a stop that costs by 1 + this * the weighted nats it costs, and a position by its loss weight (0 = every explored position alike)")
     ap.add_argument("--p-chain", type=float, default=0.0,
                     help="share of the positions with a chain of thought that run every pass whatever the gate says, on top of the above")
     ap.add_argument("--seed", type=int, default=0)
@@ -72,8 +74,14 @@ def main():
     ap.add_argument("--words", help="word list for a new model, one word per line; without it the model reads bytes only")
     ap.add_argument("--in-proj", action="store_true", help="new word model: words are read through a projection of their own")
     ap.add_argument("--head", type=int, default=32, help="new model: width of an attention head (a multiple of 8 keeps 16-bit attention fast)")
+    ap.add_argument("--kv-heads", type=int, default=0,
+                    help="new model: heads of keys and values shared by the 6 query heads (2 or 3; 0 = one each). 2 saves 129,024 base weights")
     ap.add_argument("--mlp", type=int, default=504, help="new model: width of the MLPs")
     ap.add_argument("--bf16", action="store_true", help="train in 16-bit floats (weights stay 32-bit), the memory's products and top-k included")
+    ap.add_argument("--explore", nargs="*", default=["story=0"], metavar="TASK=SHARE",
+                    help="share of the forced passes (--p-seq, --p-think) a task's tokens keep: 1 = all, 0 = they always obey the stop "
+                         "gate, in training as in use. Default story=0: story text stops after 1.08 passes a token, and forcing every "
+                         "pass on it bought 1%% for most of a story batch's time. Give the option with no value to force every task alike")
     ap.add_argument("--boost", nargs="*", default=[], metavar="TASK=WEIGHT",
                     help="train on more of some tasks than the standard mix, e.g. chain=24; evaluation keeps the standard mix")
     ap.add_argument("--adapt", action="store_true",
@@ -84,8 +92,10 @@ def main():
     ap.add_argument("--stories-eval", help="held-out stories (default: the corpus path with 'train' replaced by 'valid')")
     ap.add_argument("--p-story", type=float, default=0.5, help="share of batches that hold stories")
     ap.add_argument("--lean", action="store_true", help="does nothing now: the loss never keeps its logits (older run scripts pass it)")
-    ap.add_argument("--compile", action="store_true",
-                    help="compile the conversation pass: fewer kernel launches, after about a minute of compiling for each batch length")
+    ap.add_argument("--compile", nargs="?", const="pass", default="pass", choices=("pass", "whole", "off"),
+                    help="what torch.compile compiles on a GPU. `pass` (the default): one loop pass's blocks, about 50 s of compiling (15 s once "
+                         "cached) for about a seventh more tokens a second. `whole`: the whole conversation pass, about ten minutes for a quarter more")
+    ap.add_argument("--no-compile", dest="compile", action="store_const", const="off", help="compile nothing (on a CPU nothing is compiled anyway)")
     ap.add_argument("--gpu-gb", type=float, default=11.0,
                     help="most GPU memory the run may hold; past the card's own memory training slows more than tenfold")
     ap.add_argument("--no-feed", action="store_true", help="the loop does not read back the thoughts its passes say")
@@ -107,7 +117,7 @@ def main():
     tok = old.tok if old else Vocab(Path(a.words).read_text().split()) if a.words else Vocab()
     think = dict(max_loops=STEPS + 1, slots=SLOTS, feed=not a.no_feed, point=0 if a.no_feed else a.point)  # how the data lays out a chain of thought
     cfg = (replace(old.c, expand=a.expand or old.c.expand, **think) if old else
-           Config(expand=a.expand, words=len(tok), in_proj=a.in_proj, head=a.head, mlp=a.mlp, **think))
+           Config(expand=a.expand, words=len(tok), in_proj=a.in_proj, head=a.head, kv_heads=a.kv_heads, mlp=a.mlp, **think))
     assert not old or old.c.max_loops <= cfg.max_loops
     model = SLM(cfg).to(dev)
     model.tok = tok
@@ -123,8 +133,8 @@ def main():
                 state[k] = torch.cat((state[k][:n], fresh[k][n:]))
         model.load_state_dict({k: state[k] if k in state and state[k].shape == v.shape else v for k, v in fresh.items()})
     model.mem.half = a.bf16
-    if a.compile:
-        model.compile_conv()
+    if a.compile != "off" and dev == "cuda":
+        model.compile_conv(whole=a.compile == "whole")
     assert model.n_params() <= 1_100_000, model.n_params()  # the target is about a million, not a hard cap
     print(f"{model.n_params():,} base weights, {len(tok):,} word tokens, on {dev}")
 
@@ -147,6 +157,10 @@ def main():
 
     t0, seen, lap = time.time(), 0, (time.time(), 0)
     boost = {name: int(weight) for name, weight in (item.split("=") for item in a.boost)}
+    keep = torch.ones(len(KINDS), device=dev)  # per task: the share of its forced passes it keeps
+    for name, share in (item.split("=") for item in a.explore):
+        keep[KINDS.index(name)] = float(share)
+    unforced = [KINDS.index("story")] if keep[KINDS.index("story")] == 0 else []  # whole batches are of this kind: see `rest` below
     batches = loader(a.seed + a.start_step, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost)
     mix, errors = batches.dataset.mix.clone(), None  # the mix the run was given, and each task's error rate so far
     if a.adapt and old:  # a trained model's mix is set before the first step, not at the first evaluation
@@ -156,12 +170,16 @@ def main():
         batches.dataset.mix.copy_(mix * times)
     for step, (conv, sheets, load_at) in enumerate(batches, a.start_step + 1):
         used, rows = chunks_used(sheets, cfg.chunk), pointed(conv)  # read while the batch is on the CPU; the copies below are queued, not waited for
+        rest = bool(unforced) and bool(((conv[:, 2] == unforced[0]) | (conv[:, 3] == 0)).all())  # a batch of stories, none forced (turn 0: <bos>, padding)
         conv, sheets, load_at, rows = (t.to(dev, non_blocking=True) for t in (conv, sheets, load_at, rows))
         thoughts, points = (t.long() for t in unpack(conv))
         idx, mask, tid = conv[:, 0].long(), conv[:, 1].float(), conv[:, 2]
         hard = torch.where(torch.isin(tid, overlay_only), a.far_weight, 1.0)
         weight = (mask * hard + a.ctx_weight * (1 - mask)) * (idx != PAD)
         think = F.pad(mask[:, 1:], (0, 1)) > 0  # positions whose next token the model must produce
+        calm = torch.rand(tid.shape, device=dev) >= keep[tid.long()] if a.explore else None  # these obey the gate whatever is drawn
+        if rest:  # and so does the <bos> that starts each row of such a batch: one forced token would keep every pass running
+            calm = torch.ones_like(calm)
         # A run carried on without its optimizer state eases back in over 50 steps.
         ramp = 1.0 if restored else (step - a.start_step) / (50 if a.start_step else a.warmup)
         lr = a.lr * min(ramp, 0.1 + 0.45 * (1 + math.cos(math.pi * min(1.0, step / a.steps))))
@@ -174,7 +192,8 @@ def main():
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
             loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
                                      write_cost=a.write_cost, thoughts=thoughts, p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
-                                     points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight)
+                                     points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
+                                     regret=a.halt_regret, rest=rest)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)

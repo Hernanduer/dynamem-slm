@@ -39,6 +39,7 @@ from dataclasses import asdict, dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.attention.bias import causal_lower_right
 
 from .tok import BYTES, PAD, VOCAB, Vocab
 
@@ -49,6 +50,7 @@ class Config:
     d: int = 168
     n_head: int = 6
     head: int = 0       # width of one attention head; 0 = d / n_head. 16-bit attention needs a multiple of 8
+    kv_heads: int = 0   # heads of keys and values; 0 = one for each query head. Fewer are shared by groups of query heads (see `Block`)
     mlp: int = 504
     n_pre: int = 1      # blocks run once per token
     n_loop: int = 2     # weight-tied blocks, iterated up to max_loops times
@@ -122,43 +124,63 @@ class Block(nn.Module):
     def __init__(self, c):
         super().__init__()
         self.h, self.hd = c.n_head, c.hd  # heads need not add up to d: attention has its own width
+        # Grouped keys and values (`kv_heads`): g heads of them serve h query heads, query head i reading head i // (h / g).
+        # A token then carries g keys and values, not h: less to project, to copy and to keep in the window at inference.
+        self.g = c.kv_heads or c.n_head
+        assert self.h % self.g == 0, "the query heads must divide evenly among the heads of keys and values"
         self.n1, self.n2 = RMSNorm(c.d), RMSNorm(c.d)
-        self.qkv = nn.Linear(c.d, 3 * self.h * self.hd, bias=False)
+        self.qkv = nn.Linear(c.d, (self.h + 2 * self.g) * self.hd, bias=False)  # queries, then keys, then values
         self.proj = nn.Linear(self.h * self.hd, c.d, bias=False)
         self.fc = nn.Linear(c.d, c.mlp, bias=False)
         self.out = nn.Linear(c.mlp, c.d, bias=False)
 
     def keys(self, x, cis):
-        """-> queries (B, h, n, hd) and the tokens' keys|values (B, h, n, 2*hd)."""
-        B, n, d = x.shape
-        qkv = self.qkv(self.n1(x)).view(B, n, 3, self.h, self.hd)
-        a, b = wide(qkv[:, :, :2].unflatten(-1, (-1, 2))).unbind(-1)  # each pair of units is turned by its position's angle,
-        cos, sin = cis.unbind(-1)                                      # q and k together; in 32 bits even when the rest is in 16
-        qk = torch.stack((a * cos - b * sin, a * sin + b * cos), -1).flatten(-2).to(qkv.dtype)
-        return qk[:, :, 0].transpose(1, 2), torch.cat((qk[:, :, 1], qkv[:, :, 2]), -1).transpose(1, 2)
+        """-> queries (B, h, n, hd) and the tokens' keys|values (B, g, n, 2*hd)."""
+        (B, n, d), h, g = x.shape, self.h, self.g
+        qkv = self.qkv(self.n1(x)).view(B, n, 1, h + 2 * g, self.hd)
+        a, b = wide(qkv[..., :h + g, :].unflatten(-1, (-1, 2))).unbind(-1)  # each pair of units is turned by its position's angle,
+        cos, sin = cis.unbind(-1)                                            # q and k together; in 32 bits even when the rest is in 16
+        qk = torch.stack((a * cos - b * sin, a * sin + b * cos), -1).flatten(-2).to(qkv.dtype)[:, :, 0]
+        return qk[:, :, :h].transpose(1, 2), torch.cat((qk[:, :, h:], qkv[:, :, 0, h + g:]), -1).transpose(1, 2)
 
     def finish(self, x, att):
         x = x + self.proj(att.transpose(1, 2).flatten(2))
         return x + self.out(F.gelu(self.fc(self.n2(x))))
 
-    def forward(self, x, cis, mask):
-        """Whole sequence at once: each chunk attends to itself, causally, and to the chunk before."""
-        B, C = x.shape[0], mask.shape[2]
-        n = x.shape[1] // C
-        q, kv = self.keys(x, cis)
-        kv = kv.unflatten(2, (n, C))
-        prev = F.pad(kv, (0, 0, 0, 0, 1, 0))[:, :, :-1]  # each chunk's predecessor; zeros before chunk 0
-        k, v = torch.cat((prev, kv), 3).transpose(1, 2).flatten(0, 1).chunk(2, -1)  # (B*n, h, 2C, hd)
-        q = q.unflatten(2, (n, C)).transpose(1, 2).flatten(0, 1)
-        att = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-        return self.finish(x, att.unflatten(0, (B, n)).transpose(1, 2).flatten(2, 3))
+    def forward(self, x, cis, C):
+        """Whole sequence at once: each chunk of C tokens attends to itself, causally, and to the
+        chunk before.
 
-    def step(self, x, cis, cache):
-        """One new token per stream; `cache` holds the window's keys|values. -> (x, grown cache)"""
+        No mask tensor is built. A sequence's first chunk has no chunk before it and is run on
+        its own, causal over its own C keys. The others attend over 2C keys (the chunk before,
+        then their own) under a causal mask aligned to the lower right: query i sees keys up to
+        C + i. PyTorch's fused attention kernels apply both kinds themselves, where an explicit
+        mask (B * n, 1, C, 2C) takes a slower path: on an RTX 4080 a block's attention at
+        training shapes, forward and backward, took 1.65 ms with the mask and 1.1 ms this way,
+        and 0.55 ms for sheets of one chunk, which no longer attend over C keys of padding.
+        Compiled code (`SLM.compile_conv`) gets the second mask written out as a (C, 2C) table:
+        the compiler cannot trace the object that stands for it."""
+        B, n, shared = x.shape[0], x.shape[1] // C, self.g != self.h
+        q, kv = self.keys(x, cis)
+        q, kv = q.unflatten(2, (n, C)), kv.unflatten(2, (n, C))
+        k, v = kv[:, :, 0].chunk(2, -1)
+        att = F.scaled_dot_product_attention(q[:, :, 0], k, v, is_causal=True, enable_gqa=shared)[:, :, None]  # (B, h, 1, C, hd)
+        if n > 1:
+            k, v = torch.cat((kv[:, :, :-1], kv[:, :, 1:]), 3).transpose(1, 2).flatten(0, 1).chunk(2, -1)  # (B*(n-1), g, 2C, hd)
+            if torch.compiler.is_compiling():
+                bias = torch.arange(2 * C, device=x.device) - C <= torch.arange(C, device=x.device)[:, None]
+            else:
+                bias = causal_lower_right(C, 2 * C)
+            rest = F.scaled_dot_product_attention(q[:, :, 1:].transpose(1, 2).flatten(0, 1), k, v, attn_mask=bias, enable_gqa=shared)
+            att = torch.cat((att, rest.unflatten(0, (B, n - 1)).transpose(1, 2)), 2)
+        return self.finish(x, att.flatten(2, 3))
+
+    def step(self, x, cis, add):
+        """One new token per stream. add: given the token's keys|values (B, g, 1, 2 * hd), files
+        them in the window and returns those of every token it attends to, itself last."""
         q, new = self.keys(x, cis)
-        cache = new if cache is None else torch.cat((cache, new), 2)
-        k, v = cache.chunk(2, -1)
-        return self.finish(x, F.scaled_dot_product_attention(q, k, v)), cache
+        k, v = add(new).chunk(2, -1)
+        return self.finish(x, F.scaled_dot_product_attention(q, k, v, enable_gqa=self.g != self.h))
 
 
 def exact(f):
@@ -434,19 +456,14 @@ class SLM(nn.Module):
         return super().train(mode)
 
     def _open(self, idx, cis=None):
-        """Embed idx (B, T) and run the prelude. -> x, rotary phases, banded attention mask."""
+        """Embed idx (B, T) and run the prelude. -> x, rotary phases."""
         (B, T), C, dev = idx.shape, self.c.chunk, idx.device
-        n = T // C
-        assert T == n * C, "length must be a multiple of the chunk size"
+        assert T % C == 0, "length must be a multiple of the chunk size"
         cis = rope(0, T, self.c.hd, dev) if cis is None else cis
-        i, j = torch.arange(C, device=dev)[:, None], torch.arange(2 * C, device=dev)
-        mask = ((j < C) | (j - C <= i)).repeat(n, 1, 1, 1)
-        mask[0, :, :, :C] = False  # the first chunk has no predecessor
-        mask = mask.repeat(B, 1, 1, 1)  # (B*n, 1, C, 2C): one attention problem per chunk
         x = F.embedding(idx, self.table(read=True))
         for blk in self.pre:
-            x = blk(x, cis, mask)
-        return x, cis, mask
+            x = blk(x, cis, C)
+        return x, cis
 
     def write_set(self, idx, sweeps=1, spent=None):
         """The overlay a blank model writes after reading idx (B, n * chunk): a memory set, (B, keys, dv).
@@ -457,10 +474,10 @@ class SLM(nn.Module):
         left wrong, so a set holds more (see probe.py); it costs no further pass of the model.
         `spent`, a list, collects the summed write gates, for the loss.
         """
-        x, cis, mask = self._open(idx)
+        x, cis = self._open(idx)
         y = x + self.passes[0]
         for blk in self.loop:
-            y = blk(y, cis, mask)
+            y = blk(y, cis, self.c.chunk)
         h, q, z = self.mem.query(y)
         fold = lambda t: t.unflatten(1, (-1, self.c.chunk))
         kq, kz = fold(_shift(q)), self.mem.each(z, lambda t: fold(_shift(t)))
@@ -543,7 +560,7 @@ class SLM(nn.Module):
         score = torch.einsum("kap,kwp->kaw", self.aim(h).unflatten(-1, (2, -1)), mine) / math.sqrt(self.c.point)
         return score.masked_fill((at > t[:, None])[:, None], float("-inf")), base
 
-    def repoint(self, h, place, keys, on, given=None, aimed=None):
+    def repoint(self, h, place, keys, on, given=None, aimed=None, here=None):
         """What the next pass reads back from the place this pass points at: the states the prelude
         left at the first and at the last token of the stretch, scaled by `aimed`. -> (B, T, d),
         zero where the pass points nowhere. The stretch can be any length: the pass names its two
@@ -554,7 +571,9 @@ class SLM(nn.Module):
         Without it the place is the model's own: where `says` holds that the pass has a thought
         and points, the first token is the position its query scores highest in the window, and
         the last the best of that position and the SPAN - 1 after it.
-        aimed: a list that collects the positions, (B, T, 2) with -1 for none."""
+        aimed: a list that collects the positions, (B, T, 2) with -1 for none.
+        here: inference has one state a stream, h (B, 1, d): the newest token's, which stands at
+        position `here` of `place`."""
         (B, T, d), c = h.shape, self.c
         if given is None:
             gate = self.says(h)
@@ -562,7 +581,7 @@ class SLM(nn.Module):
             given = torch.full((B, 2, T), -1, device=h.device)
             if has.any():
                 b, t = has.nonzero(as_tuple=True)
-                score, base = self.aims(h[b, t], keys, b, t)
+                score, base = self.aims(h[b, t], keys, b, t if here is None else torch.full_like(t, here))
                 first, w = score[:, 0].argmax(-1), torch.arange(score.shape[-1], device=h.device)
                 last = score[:, 1].masked_fill((w < first[:, None]) | (w >= first[:, None] + SPAN), float("-inf")).argmax(-1)
                 given[b, 0, t], given[b, 1, t] = base + first, base + last
@@ -574,7 +593,7 @@ class SLM(nn.Module):
         return (got * has[..., None]).to(h.dtype)
 
     def forward(self, idx, overlay=True, thr=0.5, explore=None, deep=False, sets=None, load_at=None, spent=None, thoughts=None, said=None,
-                cis=None, points=None, aimed=None):
+                cis=None, points=None, aimed=None, rest=False):
         """Teacher-forced pass over whole conversations. idx: (B, T), T a multiple of the chunk size.
 
         thr      a token halts once the gate's stop probability exceeds this; a float or (B, T).
@@ -590,11 +609,15 @@ class SLM(nn.Module):
         points   (B, max_loops - 1, 2, T): with `point`, the places read back after each pass are
                  these (first and last position, -1 = none), not the model's own.
         aimed    a list that collects, per pass, the places read back (see `repoint`).
+        rest     with `deep`: look after each pass whether any token is still running, and if none
+                 is, return the passes left as copies of the last (nothing ran in them). The look
+                 makes the host wait for the GPU, so it is for batches where it pays: those in
+                 which nothing is forced (`loss`).
         Otherwise returns (logits, {"dM": final overlay, "passes": loop passes spent, "tokens": n}).
         """
         c, (B, T), dev = self.c, idx.shape, idx.device
         C, n, table = c.chunk, idx.shape[1] // c.chunk, self.table()
-        x, cis, mask = self._open(idx, cis)
+        x, cis = self._open(idx, cis)
         place = F.rms_norm(x, x.shape[-1:]) if c.point else None  # what stands at each position, for a pass to point at
         keys = self.spot(place) if c.point else None
         if sets is not None and not overlay:
@@ -603,12 +626,15 @@ class SLM(nn.Module):
         cut, passes, records = stop_cut(thr, dev), 0, []
         feeds = self.feeds() if c.feed else None
         fold = lambda t: t.unflatten(1, (n, C))  # (B, T, .) -> (B, chunks, C, .)
+        think = self.quick if deep and self.quick else self.think  # compiled for training's shapes only: scoring stays as written
         for r in range(c.max_loops):
+            if r and not deep and not active.any():  # scoring: every token has stopped, and the passes left would change nothing
+                break
+            if r and rest and not (active & real).any():  # padding is never read by a token before it, so only real tokens count
+                records += [(h, stop, torch.zeros_like(active))] * (c.max_loops - r)
+                break
             on = active[..., None]
-            y = x + self.passes[r]
-            for blk in self.loop:
-                y = torch.where(on, blk(y, cis, mask), y)  # stopped tokens stay frozen
-            h, q, z = self.mem.query(y)
+            y, h, q, z = think(x, self.passes[r], on, cis)
             if r == 0:  # the overlay as each chunk sees it: everything written by the chunks before
                 kq, kz = fold(_shift(q)), self.mem.each(z, lambda t: fold(_shift(t)))  # write keys: the token before
                 v, g = map(fold, self.mem.record(h, real))
@@ -646,6 +672,9 @@ class SLM(nn.Module):
                 x = x + back
         if deep:
             return [torch.stack(part) for part in zip(*records)] + [table] + [keys] * bool(c.point)
+        for kept in (said, aimed):  # passes skipped because every token had stopped said nothing
+            if kept:
+                kept += [kept[-1].new_full(kept[-1].shape, -1)] * (c.max_loops - 1 - len(kept))
         return F.linear(self.norm(x), table), {"dM": dM, "passes": passes, "tokens": real.sum()}
 
     def _loaded(self, z, sets, load_at, n):
@@ -658,21 +687,41 @@ class SLM(nn.Module):
         out = got.new_zeros(B, n, C, got.shape[-1])
         return out.index_put((rows.expand_as(chunk), chunk), got * live[..., None], accumulate=True)
 
-    conv = None  # set by `compile_conv`: the conversation pass, compiled
+    def think(self, x, lift, on, cis):
+        """A pass's two blocks, and what the pass asks the memory. x (B, T, d); lift: the pass's own
+        vector; on (B, T, 1): the tokens still running (stopped ones stay frozen).
+        -> the states after the blocks, and `Overlay.query` of them. A function of its own so
+        that it can be compiled alone (`compile_conv`): it is the same graph for every pass."""
+        y = x + lift
+        for blk in self.loop:
+            y = torch.where(on, blk(y, cis, self.c.chunk), y)
+        return (y, *self.mem.query(y))
 
-    def compile_conv(self, workers=1):
-        """Compile the conversation pass that training runs (`forward` with `deep`): a quarter of
-        the kernel launches, and a quarter more tokens a second on an RTX 4080. Each length of
-        batch compiles once, about two and a half minutes each with one compile worker. The
-        compiler's default is a worker for every core, each a process of its own: on a machine
-        with 15 GB of memory that ended with the kernel killing the run."""
+    conv = None   # set by `compile_conv(whole=True)`: the conversation pass, compiled
+    quick = None  # set by `compile_conv()`: `think`, compiled
+
+    def compile_conv(self, workers=1, whole=False):
+        """Compile what training runs most (`torch.compile`).
+
+        By default one pass's blocks (`think`), a small graph that every pass and every batch
+        length shares the shape of: about 50 seconds of compiling the first time and 15 after
+        that (PyTorch keeps compiled graphs in its cache directory between runs), for about a
+        tenth more tokens a second on an RTX 4080.
+        whole: the whole conversation pass (`forward` with `deep`), eight passes and every chunk's
+        write unrolled into one graph per batch length: a quarter of the kernel launches and a
+        quarter more tokens a second, after about ten minutes of compiling. For very long runs.
+        The compiler's default is a worker for every core, each a process of its own: on a
+        machine with 15 GB of memory that ended with the kernel killing the run."""
         import torch._inductor.config as inductor
         inductor.compile_threads = workers
-        self.conv = torch.compile(self.forward, fullgraph=True)
+        if whole:
+            self.conv = torch.compile(self.forward, fullgraph=True)
+        else:
+            self.quick = torch.compile(self.think, fullgraph=True)
 
     def loss(self, idx, weight, think, sheets=None, load_at=None, p_seq=0.5, p_think=0.25, delta=0.1, halt_weight=0.5, write_cost=0.0,
-             thoughts=None, p_chain=0.0, says_weight=0.5, slot_weight=1.0, block=8192, sheets_used=None,
-             points=None, point_rows=None, point_weight=1.0):
+             thoughts=None, p_chain=0.0, says_weight=0.5, slot_weight=1.0, block=8192, sheets_used=None, regret=0.0, rest=False,
+             points=None, point_rows=None, point_weight=1.0, calm=None):
         """Training loss. weight: (B, T) per-target-token weight (0 on padding).
         think: (B, T) bool, positions whose next token the model must produce (the rest it only reads).
         sheets: (B, S, n * chunk) fact sheets whose memory sets the conversations load at load_at (B, S).
@@ -698,6 +747,22 @@ class SLM(nn.Module):
         stop at a pass unless the final pass beats it by more than `delta` nats. Every other
         position obeys the gate, as at inference. `p_chain` is the same for the positions that
         have a chain of thought: the few where the gate has most to learn, at almost no cost.
+        `calm` (B, T) bool: positions that never explore, whatever the above draws. They cost
+        only the passes their gate lets them run, and the gate learns nothing there.
+        `rest`: the caller knows that no real position of the batch explores (a batch of stories,
+        all `calm`): the conversation pass then ends once every token has stopped (`forward`).
+        `regret`: as the gate's loss stands (0), stopping too soon and thinking too long cost the
+        same, and every explored position counts alike, most of them prompt tokens that need no
+        thought. Where one pass is enough for most answers of a kind and the gate cannot tell
+        which, it then learns to stop on all of them (`recall`: 85% with the gate, 94% with every
+        pass). With `regret` a stop that costs counts 1 + regret * what it costs the token loss:
+        the nats beyond `delta` (4 at most) times the token's weight there. And a position counts
+        by that weight, so that the gate is fitted to the tokens the model has to say and not to
+        the nine in ten it is fed. Both halves are needed (three runs of v21 + 2,000 steps, gate
+        deciding / every pass, `recall`, and passes a token; without: 89.7 / 94.4%, 1.04):
+        nats unweighted, positions weighted: 94.4 / 94.1% at 1.28, the extra passes spent on fed
+        tokens whose next token a later pass predicts better; weighted nats, positions alike:
+        90.9 / 95.0% at 1.07; this form: 94.7 / 93.8% at 1.07, and 96.9 / 97.0% over all tasks.
         Pointing (`point`): points (B, max_loops - 1, 2, T) is where the data has a pass point, the
         first and last position of the step it says (-1 = nowhere). The pass is scored on naming
         both among the positions of its attention window, the next pass reads the place back, and
@@ -717,6 +782,8 @@ class SLM(nn.Module):
         at = None if thoughts is None else F.pad(thoughts[..., 1:], (0, 1), value=-1)  # the thoughts for the token after position t sit at t + 1
         if p_chain and at is not None:
             explore = explore | ((at[:, 0, 0] >= 0) & (torch.rand(idx.shape, device=dev) < p_chain))
+        if calm is not None:
+            explore = explore & ~calm
         spent = []
         sets = None if sheets is None else self.write_sets(sheets, spent=spent, used=sheets_used)
         given = at if at is not None else torch.full((len(idx), c.max_loops - 1, c.slots, idx.shape[1]), -1, device=dev)
@@ -725,7 +792,7 @@ class SLM(nn.Module):
             aim = F.pad(points[..., 1:], (0, 1), value=-1) if points is not None else torch.full((len(idx), c.max_loops - 1, 2, idx.shape[1]), -1, device=dev)
         mine = []  # the pass's own writes, in a list of their own: a compiled pass is compiled again for every length of list it is handed
         h, stop, ran, table, *keys = (self.conv or self)(idx, explore=explore, deep=True, sets=sets, load_at=load_at, spent=mine, thoughts=given,
-                                                         cis=rope(0, idx.shape[1], c.hd, dev), points=aim)
+                                                         cis=rope(0, idx.shape[1], c.hd, dev), points=aim, **({"rest": True} if rest and not self.conv else {}))
         spent += mine
         tokens = (idx != PAD).sum() + (0 if sheets is None else (sheets != PAD).sum())
         write = sum(spent) / tokens
@@ -755,9 +822,13 @@ class SLM(nn.Module):
             miss = F.cross_entropy(wide(score).flatten(0, 1), (aim[b, r, :, t] - base[:, None]).flatten(), reduction="none").view(-1, 2).sum(1)
             tok = tok + point_weight * (coef[r, b, t] * miss).sum()
         stop = wide(stop[:-1])
-        target = (ce[:-1] - ce[-1] <= delta).to(stop.dtype)  # 1 = stopping here costs nothing
+        gain = ce[:-1] - ce[-1]                   # what the passes after this one buy, in nats
+        target = (gain <= delta).to(stop.dtype)  # 1 = stopping here costs nothing
         m = (explore & real).to(stop.dtype).expand(R - 1, -1, -1)
-        halt = (F.binary_cross_entropy_with_logits(stop, target, reduction="none") * m).sum() / m.sum().clamp(min=1)
+        each = F.binary_cross_entropy_with_logits(stop, target, reduction="none")
+        if regret:
+            each, m = each * (1 + regret * w * (gain - delta).clamp(0, 4)), m * w
+        halt = (each * m).sum() / m.sum().clamp(min=1e-6 if regret else 1)
         says = tok.new_zeros(())
         if c.feed and at is not None:  # which slots of which passes hold a thought, wherever the loss looks
             want, m = (step >= 0).to(stop.dtype), used[:-1].to(stop.dtype)
@@ -772,51 +843,75 @@ class SLM(nn.Module):
 
     def init_state(self, B, device):
         c, kw = self.c, {"device": device, "dtype": self.emb.weight.dtype}
+        code = (torch.zeros(B, 1, c.active, dtype=torch.long, device=device), torch.zeros(B, 1, c.active, **kw)) if c.expand else torch.zeros(B, 1, c.dk, **kw)
         return {
             "pos": 0,                                   # tokens consumed
-            "kv": [[None] for _ in self.pre] + [[None] * c.max_loops for _ in self.loop],
+            "kv": [None] * (len(self.pre) + len(self.loop)),  # each block's keys|values of the window's tokens: see `step`
             "dM": torch.zeros(B, c.expand or c.dk, c.dv, **kw),  # the overlay
-            "key": (torch.zeros(B, 1, c.dk, **kw), torch.zeros(B, 1, c.expand or c.dk, **kw)),  # previous token's
+            "key": (torch.zeros(B, 1, c.dk, **kw), code),  # previous token's query and key code, in the form `Overlay.code` gives
             "buf": [],                                  # this chunk's pending writes: keys, values, gates, per token
             "passes": 0,                                # loop passes spent on real tokens, for reporting
             "tokens": 0,                                # real (non-padding) tokens consumed
         }
 
     @torch.no_grad()
-    def step(self, tok, st, overlay=True, thr=0.5, said=None, aimed=None):
+    def step(self, tok, st, overlay=True, thr=0.5, said=None, aimed=None, head=True):
         """Inference: feed one token per stream (B,), get next-token logits (B, V). thr: float or (B,).
         said: a list that collects, per pass, the thoughts read back, (B, 1, slots) with -1 for none.
-        aimed: the same for the places pointed at: (B, 1, 2) first and last position in the conversation."""
+        aimed: the same for the places pointed at: (B, 1, 2) first and last position in the conversation.
+        head: False when the caller needs no logits (it already has every stream's next token): -> None.
+
+        What a token leaves for later ones to attend to or point at is computed once and kept in
+        the state: each block's keys|values, (B, passes, g, 2 * chunk, 2 * hd), and with `point`
+        the prelude's state and its key for being pointed at, (B, 2 * chunk, .). Each is one
+        tensor, made at the first token and filled in place, a token a slot: the chunk before in
+        the first half, the chunk being read in the second. When a chunk ends, the second half
+        moves to the first."""
         c, kv, first, table = self.c, st["kv"], len(self.pre), self.table()
+        B, C = len(tok), c.chunk
+        n = st["pos"] % C + C * (st["pos"] >= C)  # the slot of this token: after the n the window holds
+
+        def held(b, r):  # for `Block.step`: block b's window on pass r, with this token filed in it
+            def add(new):
+                if kv[b] is None:
+                    kv[b] = new.new_zeros(B, 1 if b < first else c.max_loops, new.shape[1], 2 * C, new.shape[-1])
+                kv[b][:, r, :, n] = new[:, :, 0]
+                return kv[b][:, r, :, :n + 1].to(new.dtype)
+            return add
+
+        def kept(name, new):  # the same for one vector a token, (B, 1, .): -> the window's, (B, n + 1, .)
+            if st.get(name) is None:
+                st[name] = new.new_zeros(B, 2 * C, new.shape[-1])
+            st[name][:, n] = new[:, 0]
+            return st[name][:, :n + 1]
+
         cis = rope(st["pos"], 1, c.hd, tok.device)
         x = F.embedding(tok, self.table(read=True))[:, None]
         for b, blk in enumerate(self.pre):
-            x, kv[b][0] = blk.step(x, cis, kv[b][0])
-        if c.point:  # the window's places, kept like its keys and values
+            x = blk.step(x, cis, held(b, 0))
+        if c.point:  # only the new token is projected: the rest of the window was, when it was new
             here = F.rms_norm(x, x.shape[-1:])
-            st["place"] = place = here if st.get("place") is None else torch.cat((st["place"], here), 1)
-            keys, origin = self.spot(place), st["pos"] - (place.shape[1] - 1)  # the position the window starts at
+            place, keys, origin = kept("place", here), kept("spot", self.spot(here)), st["pos"] - n  # the position the window starts at
         active, real = torch.ones(len(tok), 1, dtype=torch.bool, device=tok.device), (tok != PAD)[:, None]
         cut = stop_cut(thr, tok.device).reshape(-1, 1)
         st["tokens"] = st["tokens"] + real.sum()
         for r in range(c.max_loops):
             if r and not active.any():
-                # Everyone has stopped. Later passes would only see these frozen states, so fill
-                # their caches directly and skip the attention and MLP work.
-                for r2 in range(r, c.max_loops):
-                    for b, blk in enumerate(self.loop, first):
-                        new = blk.keys(x + self.passes[r2], cis)[1]
-                        kv[b][r2] = new if kv[b][r2] is None else torch.cat((kv[b][r2], new), 2)
+                # Everyone has stopped. Later passes would only see these frozen states, so their
+                # keys|values are filed directly, without the attention and MLP work: the passes
+                # left as one batch, a call a block.
+                rest = (x[:, None] + self.passes[r:, None]).flatten(0, 1)  # (B * passes left, 1, d)
+                for b, blk in enumerate(self.loop, first):
+                    kv[b][:, r:, :, n] = blk.keys(rest, cis)[1].unflatten(0, (B, -1))[:, :, :, 0]
                 break
             on = active[..., None]
             y = x + self.passes[r]
             for b, blk in enumerate(self.loop, first):
-                z, kv[b][r] = blk.step(y, cis, kv[b][r])
-                y = torch.where(on, z, y)
+                y = torch.where(on, blk.step(y, cis, held(b, r)), y)
             h, q, code = self.mem.query(y)
             if r == 0:
                 st["buf"].append((*st["key"], *self.mem.record(h, real)))
-                st["key"] = (q, self.mem.dense(code))
+                st["key"] = (q, code)  # a sparse code stays sparse: the chunk's write then touches its few rows only
             x = torch.where(on, y + self.mem.read(q, code, st["dM"]), x)
             st["passes"] = st["passes"] + (active & real).sum()
             h = self.norm(x)
@@ -825,22 +920,26 @@ class SLM(nn.Module):
                 x = x + self.reread(h, table, active, said=said)
                 if c.point:  # the window is the conversation as far as this pass can see: its last position is this token
                     own = []
-                    x = x + self.repoint(h.expand(-1, place.shape[1], -1), place, keys, F.pad(active, (place.shape[1] - 1, 0), value=False), aimed=own)[:, -1:]
+                    x = x + self.repoint(h, place, keys, active, aimed=own, here=n)
                     if aimed is not None:
-                        aimed.append(torch.where(own[0][:, -1:] >= 0, own[0][:, -1:] + origin, -1))
+                        aimed.append(torch.where(own[0] >= 0, own[0] + origin, -1))
         if said is not None and c.feed:  # passes skipped because every stream had stopped said nothing
             said += [said[-1].new_full(said[-1].shape, -1)] * (c.max_loops - 1 - r)
         if aimed is not None and c.point:
             aimed += [aimed[-1].new_full(aimed[-1].shape, -1)] * (c.max_loops - 1 - r)
         st["pos"] += 1
-        if st["pos"] % c.chunk == 0:  # chunk full: fold it into the overlay and slide the KV window
+        if st["pos"] % C == 0:  # chunk full: fold it into the overlay and slide the windows
             if overlay:
-                st["dM"] = self.mem.consolidate(st["dM"], *(torch.cat(part, 1) for part in zip(*st["buf"])))
+                join = lambda parts: torch.cat(parts, 1)
+                kq, kz, v, g = zip(*st["buf"])
+                kz = tuple(map(join, zip(*kz))) if isinstance(kz[0], tuple) else join(kz)
+                st["dM"] = self.mem.consolidate(st["dM"], join(kq), kz, join(v), join(g))
             st["buf"] = []
-            st["kv"] = [[cache[:, :, -c.chunk:] for cache in per_pass] for per_pass in kv]
-            if c.point:
-                st["place"] = st["place"][:, -c.chunk:]
-        return F.linear(self.norm(x), table)[:, 0]
+            if n + 1 == 2 * C:  # both halves full: the chunk just read is the chunk before from here on
+                for w in (*kv, st.get("place"), st.get("spot")):
+                    if w is not None:
+                        w[..., :C, :] = w[..., C:, :]
+        return F.linear(self.norm(x), table)[:, 0] if head else None
 
 
 def save(model, folder, **extra):

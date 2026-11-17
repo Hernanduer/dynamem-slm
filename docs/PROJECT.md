@@ -17,14 +17,16 @@ slm is a language model with about 1M base weights that takes text prompts, reas
 | `slm/data.py`, `slm/stories.py` | Streaming of generated conversations and TinyStories into training; fixed evaluation sets |
 | `slm/harness.py` | File tools, memory sets, the tool-call parser, and the loop that drives the model |
 | `slm/tok.py`, `slm/words.txt` | Bytes, protocol tokens and word tokens; the 4,096-word list |
+| `slm/pools.txt` | The long lists of names and things the tasks draw from; one word in eight is held out of training (`slm.tasks.held`) |
 | `train.py`, `evaluate.py`, `chat.py` | Training, scoring, an interactive session |
-| `hops.py`, `probe.py`, `tell.py`, `make_words.py` | Chains by number of steps, memory capacity, sampled stories, the word list |
+| `hops.py`, `probe.py`, `tell.py`, `make_words.py`, `make_pools.py` | Chains by number of steps, memory capacity, sampled stories, the word list, the long lists |
 | `tests/test_core.py` | The project's tests (parallel training equals token-by-token inference, chains cannot be answered from their two ends, and more) |
 
 ## Invariants
 
 - Only base weights count toward the budget; overlays, memory sets and the vocabulary table are memory. The tree builds 1,063,534 base weights with `--point 32` (push 22).
 - `forward` (whole conversations, banded attention) and `step` (token by token with a KV cache) are tested equal.
+- One word in eight of every long list (`slm.tasks.held`, a hash of the word) is never drawn by a task in training; `runs/diag/held_words.py` asks with those words alone. Changing `held`, or drawing held-out words in a new task, ends the comparison with every model trained before (from `v22` on).
 - `model.pt`, `vocab.pt` and `optim.pt` of one checkpoint belong together. Old checkpoints rely on config defaults, so a new `Config` field must default to the old behaviour.
 - The task generator changes with each code push, so scores compare only on one version of the questions; result files name the version they were scored on (`eval-1024-push22.txt`). A memory set belongs to the model and vocabulary that wrote it.
 

@@ -57,6 +57,9 @@ def main():
             torch.save({**sess.state, "loaded": sorted(sess.stream.loaded)}, arg)
         elif cmd == "/load" and arg:
             state = torch.load(arg, map_location=dev)
+            if any(isinstance(kv, list) for kv in state["kv"]):  # the state's layout changed on 2026-11-16 (see `SLM.step`)
+                print("error: that session was saved by an older version of the code and cannot be carried on")
+                continue
             loaded = set(state.pop("loaded", ()))
             sess = Session(model, fs, sets, state, a.thr, a.temp)
             sess.stream.loaded = loaded

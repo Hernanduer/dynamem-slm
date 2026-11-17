@@ -9,6 +9,8 @@ A task can also give its answer a chain of thought (`think`): what the model's l
 at pass by pass before it says the answer. Questions about links (`chain`, `deref`) do, one link
 a pass; see the loss in model.py. Their `_multi` variants ask the same of things that take
 several tokens to name, so that following a link does not depend on a name being one token.
+`chain_and` has rules that need two things (`if a and p then b`): the chain names the second
+thing in a pass of its own, and goes on only where the prompt says it is true.
 
     python -m slm.tasks --n 2            # print sample conversations
     python -m slm.tasks --dump out.jsonl --n 1000
@@ -16,8 +18,10 @@ several tokens to name, so that following a link does not depend on a name being
 import argparse
 import json
 import random
+import zlib
 from dataclasses import dataclass, field
 from itertools import accumulate
+from pathlib import Path
 
 import numpy as np
 
@@ -48,6 +52,12 @@ POINT = 2      # positions one pass can point at: the first and last token of a 
 MAX_TEXT = 48  # files stay this small so a whole turn fits inside the attention window
 ROOM = 120     # and a question about links is at most this many tokens, for the same reason
 HARD = 0.85    # share of a chain question's easy "no"s that are redrawn (see `chain`)
+WIDE = 0.5     # how often a question takes its words from a long list and not from its own short one (see `World.open`)
+STOP = frozenset("if then is true and or not yes no false".split())  # the words rules and their answers are written with
+SPLIT = "train"  # for tests of a model: "short" = the short lists alone, "long" = the long ones alone, "held" = their held-out words alone (see `held`)
+MANY = dict((kind, tuple(ws.split())) for kind, ws in (line.split(maxsplit=1) for line in Path(__file__).with_name("pools.txt").read_text().splitlines()))
+PREPS = ("in", "on", "under", "by")  # a place is one of these, "the", and a thing
+LIST_THINKS = False  # `exists` thinks about the listing (see `t_exists`): tested, not adopted
 MAX_FILES = 8  # and the world stays this small however long the conversation runs
 
 
@@ -125,6 +135,17 @@ def think(w, steps, at=0, spots=None):
             w.spots[at] = tuple(spots)
 
 
+def held(word):
+    """One word in eight of every long list is never drawn in training (`World.open`). It still
+    stands in stories and in files. Questions asked with these words alone (SPLIT = "held") tell
+    whether a model has learned a rule or the words it was taught with
+    (`runs/diag/held_words.py`)."""
+    return zlib.crc32(word.encode()) % 8 == 0
+
+
+_open = {}  # (id of a vocabulary, kind of list, SPLIT) -> (the vocabulary, the words)
+
+
 class World:
     """What a conversation's turns share: the files, the facts the user has stated, and a library
     of entries (headword -> {attribute: value}) that the harness can load into memory on request."""
@@ -139,7 +160,7 @@ class World:
         self.library, self.loaded = {}, set()
         self.given = {}    # attribute -> values facts have given it so far
         for _ in range(entries):
-            head = r.choice(NAMES) if r.random() < 0.4 else self.word()
+            head = r.choice(self.open("name", NAMES)) if r.random() < 0.4 else self.word()
             many = r.random() < 0.2  # a long sheet, which takes several chunks to write
             attrs = dict.fromkeys(self.attr(many) for _ in range(r.randint(10, 40) if many else r.randint(2, 4)))
             self.library.setdefault(head, {a: self.value(a) for a in attrs})
@@ -160,10 +181,33 @@ class World:
             return self.r.choice(self.tok.words if k > 0.6 and len(self.tok) else WORDS)
         return self.plain(2, 6)
 
-    def things(self, n, short):
+    def open(self, kind, short):
+        """The words a question takes its names, things or symbols from: `short`, the task's own
+        small list, or, WIDE of the time and with a word vocabulary, the long list of its kind:
+
+            "word"   every word of the vocabulary that no rule is written with: the atoms of
+                     implications, what an order ranks, the variables of a chain
+            "name"   the names of the story corpus (`slm/pools.txt`, built by `make_pools.py`)
+            "thing"  its things
+
+        less the words held out (`held`). Until 16 November every task had its short list alone
+        (48 atoms, 22 and 28 names, 30 things, 19 animals, 20 places), and a model that answered
+        95-100% answered 14-48% of the same questions asked with other words of its vocabulary
+        (`who` 14%, `color` 18%, `where` 29%, `order` 43%, `chain` 48%): it had learned the lists.
+        SPLIT sets what a test draws: "short" the short lists alone, "long" the long ones alone,
+        "held" the long ones' held-out words alone."""
+        if not len(self.tok) or SPLIT == "short" or (SPLIT == "train" and self.r.random() >= WIDE):
+            return short
+        key = id(self.tok), kind, SPLIT
+        if key not in _open:
+            many = self.tok.words if kind == "word" else [x for x in MANY[kind] if x in self.tok]
+            _open[key] = self.tok, tuple(x for x in many if len(x) > 1 and x not in STOP and held(x) == (SPLIT == "held"))
+        return _open[key][1]
+
+    def things(self, n, short, pool=WORDS):
         """n different names for the things a question about links is about. Each is `short()`
-        (one token), a pair of pool words (two), or a string that is no word (spelled in bytes);
-        one in seven is long (three words, or five to eight bytes).
+        (one token), a pair of words of `pool` (two), or a string that is no word (spelled in
+        bytes); one in seven is long (three words, or five to eight bytes).
         Two names may start alike, so the first token does not always tell them apart; and half
         the long ones start as an earlier name does for two tokens, so that the two tokens a pass
         can say do not tell them apart either: only where the name stands does (`think`)."""
@@ -171,14 +215,14 @@ class World:
         while len(out) < n:
             k, like = r.random(), [x for x in out if len(self.tok.enc(x)) > 1]
             if k < 0.85:
-                name = short() if k < 0.35 else " ".join(r.sample(WORDS, 2)) if k < 0.6 else self.plain(2, 4, ok)
+                name = short() if k < 0.35 else " ".join(r.sample(pool, 2)) if k < 0.6 else self.plain(2, 4, ok)
             elif like and r.random() < 0.5:  # long, and like an earlier name for its first two tokens
                 was = r.choice(like)
-                name = " ".join(was.split()[:2] + [r.choice(WORDS)]) if " " in was else was[:2] + self.plain(3, 6, ok)
+                name = " ".join(was.split()[:2] + [r.choice(pool)]) if " " in was else was[:2] + self.plain(3, 6, ok)
                 if name in self.tok or len(self.tok.enc(name)) < 3:
                     continue
             else:
-                name = " ".join(r.sample(WORDS, 3)) if k < 0.92 else self.plain(5, 8, ok)
+                name = " ".join(r.sample(pool, 3)) if k < 0.92 else self.plain(5, 8, ok)
             out[name] = None
         return list(out)
 
@@ -245,12 +289,33 @@ class World:
 class Rec:
     """Runs an expert policy's tool calls through the harness and records the token trace."""
 
-    def __init__(self, w):
+    def __init__(self, w, base=0):
         self.w, self.fs, self.toks, self.mask = w, w.fs, [], []
         self.loads = []  # (entry, offset of the <end> from which it is in memory)
+        self.base = base       # tokens of the turn before the first call: <user>, the prompt, <asst>
+        self.result = ("", 0)  # the text of the last result, and the token of the turn at which it starts
+        self.trace, self.spots = {}, {}  # a chain of thought for the answer that follows the calls (`think`)
+
+    def spot(self, at, step):
+        """Where `step` stands in the last result, for its mention that starts at character `at`
+        of the result's text: the (first, last) token of the turn, or None (see `place`)."""
+        text, start = self.result
+        found = place(self.w, text, at, step)
+        return found and (start + found[0], start + found[1])
+
+    def think(self, steps, at=0, spots=None):
+        """A chain of thought for token `at` of the answer that follows the calls, as `think` gives
+        a turn without calls. What the answer depends on is in the results, so the chain is made
+        by the policy, after it has read them. spots: where each step stands (`spot`)."""
+        spots = spots if spots and all(spots) else None
+        if 0 < cost(self.w, steps, spots) <= STEPS:
+            self.trace[at] = said(self.w, steps, spots)
+            if spots:
+                self.spots[at] = tuple(spots)
 
     def _record(self, op, args, ok, text):
         result = [RES if ok else ERR] + self.w.tok.enc(text) + [END]
+        self.result = (text, self.base + len(self.toks) + len(args) + 3)  # after the op, its arguments, <end> and <res>
         self.toks += [op] + args + [END] + result
         self.mask += [1] * (len(args) + 2) + [0] * len(result)  # the model writes the call, not the result
 
@@ -349,14 +414,15 @@ def chain(w, multi=False):
     of its run. Only questions whose path the loop has passes for are asked: a pass for each
     atom on it, STEPS in all (`cost`).
 
-    An atom is one pool word; with `multi` it can also be two words or a string spelled in bytes
-    (`World.things`), and the prompt is redrawn until it fits in ROOM tokens.
+    An atom is one word (`World.open`: of the 48, or of the whole vocabulary); with `multi` it
+    can also be two words or a string spelled in bytes (`World.things`), and the prompt is
+    redrawn until it fits in ROOM tokens.
     """
-    r = w.r
+    r, pool = w.r, w.open("word", WORDS)
     while True:
         n = r.randint(3, 10 if len(w.tok) else 4)
         extra = r.randint(2, 4 if len(w.tok) else 2)
-        atoms = w.things(n + extra, lambda: r.choice(WORDS)) if multi else r.sample(WORDS, n + extra)
+        atoms = w.things(n + extra, lambda: r.choice(pool), pool) if multi else r.sample(pool, n + extra)
         cut = r.randrange(2, n - 1) if n > 3 and r.random() < 0.4 else n  # the link into atoms[cut] is left out
         runs = [run for run in (atoms[:cut], atoms[cut:n], atoms[n:]) if run]  # atoms linked end to end, 2 or more
         rules = [f"if {a} then {b}" for run in runs for a, b in zip(run, run[1:])]
@@ -407,60 +473,213 @@ def t_chain_multi(w):
     return t_chain(w, True)
 
 
-def t_order(w):
-    """Who is bigger, from a shuffled list of neighbours. "is a > b" is a question about links,
-    like `chain`: its thoughts follow a down the order, as far as b or the smallest. Half are
-    "no", and where the order is long enough most of those have ends that look like a "yes"
-    (a is bigger than someone, b smaller than someone)."""
+def both(w):
+    """An implication chain some of whose rules need two things: `if a and p then b` gives b only
+    where p is true as well. -> (prompt, answer, kind of question, path, what the path met).
+
+    The atoms, the runs and the question are those of `chain` (one-token atoms; a second,
+    unrelated chain mixed in; `a is true. is b true?` at the end). Nearly half the rules get a
+    second thing they need, written before or after the first (`if a and p then b`, `if p and a
+    then b`). Where it is true the prompt says so among the rules, in any order (`p is true`);
+    where it is not, nothing does.
+
+    The path is the chain of thought, a lookup a pass. A plain rule is one step: what follows
+    from where the chain stands. A rule with a second thing is two: a pass names the second
+    thing, and the next pass, reading the name back, says what follows if the prompt says that
+    thing is true. If it does not, the chain ends at the name and the answer is no. The path
+    stops at the asked atom, at the end of its run, or at such a name. As in `chain`, only
+    questions whose path the loop has passes for are asked.
+
+    The name has a pass of its own because a pass does one lookup well. With the check inside
+    the pass that takes the rule (find the rule, then see whether its other half is said), a
+    model learned to take such rules and hardly checked them: after 4,000 steps it stopped at
+    a missing second thing 49% of the time, 12,000 steps did not mend it, and it answered 86%
+    of these questions. With the name in a pass of its own: 92%, and 97.5%.
+
+    "yes" needs every rule on the way to hold. Half the "no"s are blocked: the rules link a to b
+    and one on the way lacks its second thing, so from its two ends and from its links the
+    question is a "yes", and only checking the second thing tells: following the links alone is
+    right three times in four, and gets none of these. The others are the "no"s of `chain`, the
+    easy ones mostly redrawn (HARD).
+
+    what the path met: {"two": rules with a second thing it took, "after": how many of their
+    second things are said after the rule, "blocked": it ends at a second thing nothing says is
+    true, "steps": what each step of the path takes, "end": why the path ends where it does}.
+    """
     r = w.r
-    names = r.sample(NAMES, r.randint(3, 5))  # names[0] > names[1] > ...
+    while True:
+        n, extra = r.randint(3, 9 if len(w.tok) else 4), r.randint(2, 3 if len(w.tok) else 2)
+        pool = r.sample(w.open("word", WORDS), len(WORDS))
+        atoms, spare = pool[:n + extra], pool[n + extra:]
+        cut = r.randrange(2, n - 1) if n > 3 and r.random() < 0.4 else n  # the link into atoms[cut] is left out
+        runs = [run for run in (atoms[:cut], atoms[cut:n], atoms[n:]) if run]
+        nxt = {x: y for run in runs for x, y in zip(run, run[1:])}
+        follows, k = set(nxt.values()), r.random()
+        for _ in range(40):  # look for a question the loop has passes for; if these rules have none, draw others
+            want = "yes" if k < 0.45 else "blocked" if k < 0.72 else "backwards" if r.random() < 0.36 else "apart"
+            if want == "apart":
+                (a, b), kind = map(r.choice, r.sample(runs, 2)), "no, not linked"
+            else:  # along one run: forwards or backwards
+                run = r.choices(runs, weights=[len(run) - 1 for run in runs])[0]
+                hops = max(r.randint(1, len(run) - 1) for _ in range(2))  # the deeper of two draws: long walks are the rare ones
+                s = r.randrange(len(run) - hops)
+                a, b = (run[s + hops], run[s]) if want == "backwards" else (run[s], run[s + hops])
+                kind = {"yes": f"yes, {hops:2d} hops", "blocked": "no, a rule lacks its second thing", "backwards": "no, asked backwards"}[want]
+            hard = want in ("backwards", "apart") and a in nxt and b in follows
+            if want in ("backwards", "apart") and not hard and r.random() < HARD:
+                continue
+            way = [a] + follow(nxt, a, b)[:-1] if want in ("yes", "blocked") else []  # the first thing of every rule from a to b
+            stop = way[max(r.randrange(len(way)) for _ in range(2))] if want == "blocked" else None  # this rule lacks its second thing
+            fresh, second, rule, stmts = iter(spare), {}, {}, []
+            for x, y in nxt.items():
+                if x != stop and r.random() > 0.45:
+                    stmts.append(f"if {x} then {y}")
+                    continue
+                p, said = next(fresh), x != stop and (x in way[:way.index(stop) if stop else None] or r.random() < 0.65)
+                second[x], rule[x] = (p, said), r.choice((f"if {x} and {p} then {y}", f"if {p} and {x} then {y}"))
+                stmts += [rule[x]] + [f"{p} is true"] * said
+            r.shuffle(stmts)
+            path, at, met = [], a, {"two": 0, "after": 0, "blocked": False, "steps": []}
+            while at in nxt and at != b:
+                if at in second:
+                    p, said = second[at]
+                    path.append(p)
+                    met["steps"].append("the second thing of the next rule, named")
+                    if not said:
+                        met["blocked"] = True
+                        break
+                    after = stmts.index(rule[at]) < stmts.index(f"{p} is true")
+                    met["two"], met["after"] = met["two"] + 1, met["after"] + after
+                    met["steps"].append("a rule whose second thing was just named, and is said " + ("after it" if after else "before it"))
+                else:
+                    met["steps"].append("a plain rule")
+                at = nxt[at]
+                path.append(at)
+            met["end"] = "yes: the asked thing is reached" if at == b else "no: the thing just named is nowhere said" if met["blocked"] else "no: no rule goes on from here"
+            if cost(w, path) <= STEPS:
+                break
+        else:
+            continue
+        kind += ", hard" * hard
+        prompt = f"{'. '.join(stmts)}. {a} is true. is {b} true?"
+        if len(w.tok.enc(prompt)) <= ROOM:
+            return prompt, yn(want == "yes"), kind, path, met
+
+
+def t_chain_and(w):
+    prompt, answer, _, path, _ = both(w)
+    think(w, path)
+    return prompt, say(answer)
+
+
+def t_order(w):
+    """Who is biggest or smallest, from a shuffled list of neighbours."""
+    r = w.r
+    names = r.sample(w.open("word", NAMES), r.randint(3, 5))  # names[0] > names[1] > ...
     rel = [f"{a} > {b}" for a, b in zip(names, names[1:])]
     r.shuffle(rel)
-    k = r.random()
-    if k < 0.3:
-        q, a = "who is biggest?", names[0]
-    elif k < 0.6:
-        q, a = "who is smallest?", names[-1]
-    else:
-        n, yes = len(names), r.random() < 0.5
-        pairs = [(i, j) for i in range(n) for j in range(n) if (i < j) == yes and i != j and (not yes or j - i <= STEPS)]
-        hard = [(i, j) for i, j in pairs if not yes and i < n - 1 and j > 0]
-        i, j = r.choice(hard if hard and r.random() < HARD else pairs)
-        think(w, follow(dict(zip(names, names[1:])), names[i], names[j]))
-        q, a = f"is {names[i]} > {names[j]}?", yn(yes)
+    q, a = ("who is biggest?", names[0]) if r.random() < 0.5 else ("who is smallest?", names[-1])
     return f"{'. '.join(rel)}. {q}", say(a)
 
 
+def bigger(w):
+    """"is a > b?" from the shuffled neighbours of an order of 4 to 10 names, with those of a second,
+    unrelated order among them. -> (prompt, answer, kind of question, path).
+
+    It is a question about links, like `chain`: the path follows a down its order, name by name,
+    as far as b ("yes") or the smallest ("no": b was never met). A "no" is asked backwards, b
+    above a in the same order. Most are hard: a is bigger than someone and b smaller than
+    someone, so from its two ends the question looks like a "yes" and only following the
+    order tells; the easy ones are mostly redrawn (HARD).
+
+    Until 16 November the order had 3 to 5 names, which left almost no hard "no": none with 3
+    names, with 4 only the pair whose statement stands in the prompt the other way round. Models
+    answered 96% of them and said the steps of half.
+
+    A "yes" and a "no" take the same number of steps: the walk is 1 to n - 3 names long either
+    way (the deeper of two draws), down to b or down to the smallest. In the first version a
+    "yes" was a long walk and a "no" a short one (10% of the one-step questions were a "yes",
+    87% of the five-step ones), and after 2,000 steps a model said the steps of 95% of the
+    walks and answered 48% of the short "yes"s: it went by the length.
+
+    Two names of different orders are never asked about: nothing says which is bigger, and "no"
+    would be a guess."""
+    r, pool = w.r, w.open("word", NAMES)
+    while True:
+        n, other = r.randint(4, 10), r.choice((0, 0, 2, 3, 4))
+        names = r.sample(pool, n + other)
+        runs = [run for run in (names[:n], names[n:]) if run]  # each: biggest first
+        rel = [f"{a} > {b}" for run in runs for a, b in zip(run, run[1:])]
+        r.shuffle(rel)
+        nxt, run, yes = {a: b for run in runs for a, b in zip(run, run[1:])}, names[:n], r.random() < 0.5
+        deep = min(STEPS, max(r.randint(1, n - 3) for _ in range(2)))  # steps of the walk, the deeper of two draws: long ones are the rare ones
+        if yes:
+            i = r.randrange(n - deep)
+            j = i + deep
+        else:  # b above a, and a `deep` names above the smallest; hard where b is not the biggest
+            i = n - 1 - deep
+            j = r.randrange(1, i) if r.random() < HARD else 0
+        kind = f"yes, {j - i} steps" if yes else "no, hard" if 0 < j and i < n - 1 else "no"
+        return f"{'. '.join(rel)}. is {run[i]} > {run[j]}?", yn(yes), kind, follow(nxt, run[i], run[j])
+
+
+def t_bigger(w):
+    prompt, answer, _, path = bigger(w)
+    think(w, path)
+    return prompt, say(answer)
+
+
+DIGITS = (1, 2, 2, 3, 3, 3)  # small numbers are asked about too, but half the operands still have three digits
+
+
+def operands(r):
+    return r.randint(0, 10 ** r.choice(DIGITS) - 1), r.randint(0, 10 ** r.choice(DIGITS) - 1)
+
+
+def asked(r, q):
+    return r.choice((f"what is {q}?", f"{q} = ?", q))
+
+
+def t_add(w):
+    """Sums, differences and products are tasks of their own (until 16 November they were three
+    of the six kinds of `arith`): they are where arithmetic misses, and under one name with
+    even / odd and comparisons the adaptive mix could not tell.
+    No chain of thought. One was tried (each digit thinking the digits after it, as sums are
+    done on paper) and did nothing: what arithmetic lacked was examples."""
+    a, b = operands(w.r)
+    return asked(w.r, f"{a} + {b}"), say(str(a + b))
+
+
+def t_sub(w):
+    a, b = operands(w.r)
+    return asked(w.r, f"{a} - {b}"), say(str(a - b))
+
+
+def t_mul(w):
+    a, b = w.r.randint(2, 99), w.r.randint(2, 9)
+    return asked(w.r, f"{a} * {b}"), say(str(a * b))
+
+
 def t_arith(w):
-    """No chain of thought here. One was tried (each digit thinking the digits after it, as sums
-    are done on paper) and did nothing: what arithmetic lacked was examples."""
+    """What is asked of numbers without working a sum out: the largest or smallest of a list,
+    even or odd, which of two is bigger."""
     r = w.r
-    digits = (1, 2, 2, 3, 3, 3)  # small sums are asked too, but half the operands still have three digits
-    k, a, b = r.randrange(6), r.randint(0, 10 ** r.choice(digits) - 1), r.randint(0, 10 ** r.choice(digits) - 1)
+    k, (a, b) = r.randrange(3), operands(r)
     if k == 0:
-        q, ans = f"{a} + {b}", a + b
-    elif k == 1:
-        q, ans = f"{a} - {b}", a - b
-    elif k == 2:
-        a, b = r.randint(2, 99), r.randint(2, 9)
-        q, ans = f"{a} * {b}", a * b
-    elif k == 3:
         xs, f = [r.randint(0, 99) for _ in range(r.randint(3, 5))], r.choice((max, min))
         return f"{f.__name__} of {' '.join(map(str, xs))}", say(str(f(xs)))
-    elif k == 4:
+    if k == 1:
         p = r.choice(("even", "odd"))
         return f"is {a} {p}?", say(yn((a % 2 == 0) == (p == "even")))
-    else:
-        op = r.choice("<>")
-        return f"is {a} {op} {b}?", say(yn(a < b if op == "<" else a > b))
-    return r.choice((f"what is {q}?", f"{q} = ?", q)), say(str(ans))
+    op = r.choice("<>")
+    return f"is {a} {op} {b}?", say(yn(a < b if op == "<" else a > b))
 
 
 def t_str(w):
     """Letter-level work is done on strings that are no vocabulary words, in and out: a word is
     one token and the model is not asked to know how it is spelled."""
     r = w.r
-    k = r.randrange(7)
+    k = r.randrange(6)
     if k == 0:
         s = w.plain(3, 8, lambda s: s[::-1] not in w.tok)
         return f"reverse {s}", say(s[::-1])
@@ -473,16 +692,21 @@ def t_str(w):
     if k == 3:
         s, c = "".join(r.choice("123") for _ in range(r.randint(3, 9))), r.choice("123")
         return f"count {c} in {s}", say(str(s.count(c)))
-    n = r.randint(3, 5)
-    if k == 4:  # alphabetical order is only asked of the pool words
-        ws = [r.choice(WORDS) if r.random() < 0.75 else w.plain(2, 6) for _ in range(n)]
-        return f"sort {' '.join(ws)}", say(" ".join(sorted(ws)))
-    if k == 5:
-        ws, end = [w.word() for _ in range(n)], r.choice(("first", "last"))
+    if k == 4:
+        ws, end = [w.word() for _ in range(r.randint(3, 5))], r.choice(("first", "last"))
         return f"{end} of {' '.join(ws)}", say(ws[0] if end == "first" else ws[-1])
     a = w.plain(2, 5)
     b = w.plain(2, 5, lambda b: a + b not in w.tok)
     return f"join {a} and {b}", say(a + b)
+
+
+def t_sort(w):
+    """Alphabetical order, a task of its own (until 16 November one of the kinds of `str`). It is
+    asked of pool words and of strings spelled in bytes: of a word the model has to know the
+    spelling, which nothing else teaches it."""
+    r = w.r
+    ws = [r.choice(WORDS) if r.random() < 0.75 else w.plain(2, 6) for _ in range(r.randint(3, 5))]
+    return f"sort {' '.join(ws)}", say(" ".join(sorted(ws)))
 
 
 def deref(w, multi=False, alike=False):
@@ -492,16 +716,17 @@ def deref(w, multi=False, alike=False):
     The path is the variables the asked one leads to, in order, ending at the one that holds the
     number. They have to fit in STEPS, a pass each: that is as far as the loop can go.
 
-    A variable is one letter; with `multi` it can also be two words or a string spelled in bytes
-    (`World.things`), and the prompt is redrawn until it fits in ROOM tokens.
+    A variable is one letter or one word (`World.open`); with `multi` it can also be two words
+    or a string spelled in bytes (`World.things`), and the prompt is redrawn until it fits in
+    ROOM tokens.
 
     With `alike` the number asked for has two digits and another number in the prompt starts
     with the same one (h=51 and l=56). Models said the first digit and went on with the second
     of either: every miss of theirs on these questions was that."""
-    r = w.r
+    r, short, pool = w.r, w.open("word", LETTERS), w.open("word", WORDS)
     while True:
         n = r.randint(3, 10 if len(w.tok) else 6)
-        names, val, hops, stmts, ref = w.things(n, lambda: r.choice(LETTERS)) if multi else r.sample(LETTERS, n), {}, {}, [], {}
+        names, val, hops, stmts, ref = w.things(n, lambda: r.choice(short), pool) if multi else r.sample(short, n), {}, {}, [], {}
         for i, v in enumerate(names):
             if i == 0 or r.random() < 0.3:
                 val[v], hops[v] = num(r, 99), 0
@@ -543,7 +768,7 @@ def t_deref_multi(w):
 def t_if(w):
     r = w.r
     a, b, op = r.randint(0, 99), r.randint(0, 99), r.choice("<>")
-    x, y = r.sample(WORDS, 2)
+    x, y = r.sample(w.open("word", WORDS), 2)
     return f"if {a} {op} {b} say {x} else say {y}", say(x if (a < b if op == "<" else a > b) else y)
 
 
@@ -603,8 +828,13 @@ def passage(w, apart=None):
     every colour question (the question does not tell which way its sentence runs)."""
     r = w.r
     n = r.randint(2, 5)
-    people, things, animals = r.sample(PEOPLE, n + 1), r.sample(THINGS, n), r.sample(ANIMALS, n)
-    colors, spots, foods = r.sample(COLORS, n), r.sample(SPOTS, n), r.sample(FOODS, n)
+    people = r.sample(w.open("name", PEOPLE) if r.random() < 0.75 else w.open("word", PEOPLE), n + 1)  # a name can be any word: 185 names are a list to learn
+    things = r.sample(w.open("thing", THINGS), n)
+    animals = [x for x in r.sample(w.open("thing", ANIMALS), 2 * n) if x not in things][:n]  # what is somewhere: an animal, or any thing
+    far = w.open("thing", ())  # places: the task's own 20, or a preposition and any thing
+    near = [x for x in r.sample(far, min(len(far), 3 * n)) if x not in things + animals][:n]
+    colors, foods = r.sample(COLORS, n), r.sample(FOODS, n)
+    spots = [f"{r.choice(PREPS)} the {x}" for x in near] if len(near) == n else r.sample(SPOTS, n)
     said, lean = [], {"who": r.choice((0, 2)), "color": 0, "where": 1}.get(apart, r.randrange(4))  # the kind of sentence it needs
     color, owner, where, likes = {}, {}, {}, {}  # what the passage says, by kind of fact
     gone = {}                                    # thing -> who gave it away
@@ -645,8 +875,8 @@ def passage(w, apart=None):
                 break
     else:  # yes or no: half are true; a false one borrows what is said of another where it can
         facts, ask, pool = r.choice([(d, ask, pool) for d, ask, pool in (
-            (color, "is the {0} {1}?", COLORS), (owner, "does {1} have the {0}?", [cap(x) for x in PEOPLE]),
-            (where, "is the {0} {1}?", SPOTS), (likes, "does {0} like {1}?", FOODS)) if d])
+            (color, "is the {0} {1}?", COLORS), (owner, "does {1} have the {0}?", [cap(x) for x in people]),
+            (where, "is the {0} {1}?", spots), (likes, "does {0} like {1}?", FOODS)) if d])
         key = r.choice(sorted(facts))
         others = sorted(set(facts.values()) - {facts[key]}) or sorted(set(pool) - {facts[key]})
         if facts is owner and key in gone and r.random() < 0.7:
@@ -711,13 +941,37 @@ def t_ls(w):
 
 def t_exists(w):
     """Half the files asked for are missing, and most of those are named like one that is there
-    (notes1.txt beside notes.txt), so the whole name has to match, not its first word."""
-    r, f = w.r, w.some(0.5)
+    (notes1.txt beside notes.txt), so the whole name has to match, not its first word.
+
+    With LIST_THINKS it thinks, after the listing has come back: every listed file that starts
+    as the asked one does, in the listing's order, a pass each. A pass says the name's first word
+    and what follows it (a digit, or the dot) and points at those two tokens in the listing; the
+    answer is whether one of them is the asked name. None starts so: no thought, and "no".
+    Off: in two tests of 2,000 steps models said half of these chains whole and answered 60%
+    and 44% of the questions that a model without them answered 76%.
+
+    Four times in ten another file named like the asked one is there as well, as if the user had
+    just made it: otherwise a listed file that starts as the asked one does is the asked one
+    two times in three, and that is all a model need look for."""
+    r, f, stem = w.r, w.some(0.5), lambda name: name[:-4].rstrip("123")
     if f not in w.fs.files and w.fs.files and r.random() < 0.7:
-        stem = r.choice(sorted(w.fs.files))[:-4].rstrip("123")
-        near = [stem + d + ".txt" for d in ("", "1", "2", "3") if stem + d + ".txt" not in w.fs.files]
+        near = [stem(g) + d + ".txt" for g in [r.choice(sorted(w.fs.files))] for d in ("", "1", "2", "3") if stem(g) + d + ".txt" not in w.fs.files]
         f = r.choice(near) if near else f
-    return f"is there a file {f}?", lambda env: yn(f in env.ls())
+    kin = [stem(f) + d + ".txt" for d in ("", "1", "2", "3") if stem(f) + d + ".txt" not in (*w.fs.files, f)]
+    if kin and r.random() < 0.4:
+        w.fs.files[r.choice(kin)] = w.content()
+
+    def policy(env):
+        names, steps, spots, at = env.ls(), [], [], 0
+        for name in names:
+            if stem(name) == stem(f):
+                steps.append(name[:len(stem(name)) + 1])
+                spots.append(env.spot(at, steps[-1]))
+            at += len(name) + 1
+        if LIST_THINKS:
+            env.think(steps, spots=spots)
+        return yn(f in names)
+    return f"is there a file {f}?", policy
 
 
 def t_copy(w):
@@ -776,7 +1030,7 @@ def t_cond(w):
     if f is None:
         return None
     wd = r.choice(w.fs.files[f].split()) if r.random() < 0.5 else w.word()
-    (x, y), g = r.sample(WORDS, 2), w.fresh()
+    (x, y), g = r.sample(w.open("word", WORDS), 2), w.fresh()
 
     def policy(env):
         env.write(g, x if wd in env.read(f).split() else y)
@@ -817,7 +1071,7 @@ def t_evalto(w):
 # ---- memory --------------------------------------------------------------------------------
 
 def fact_key(w):
-    return f"{w.r.choice(NAMES)} {w.attr()}"
+    return f"{w.r.choice(w.open('name', NAMES))} {w.attr()}"
 
 
 def lookup(w, key):
@@ -887,8 +1141,10 @@ def t_recall_write(w):
 
 
 TASKS = [  # (name, generator, sampling weight)
-    ("bool", t_bool, 4), ("chain", t_chain, 8), ("order", t_order, 4), ("arith", t_arith, 5),
-    ("str", t_str, 5), ("deref", t_deref, 6), ("if", t_if, 2), ("chain_multi", t_chain_multi, 4), ("deref_multi", t_deref_multi, 3), ("deref_alike", t_deref_alike, 4),
+    ("bool", t_bool, 4), ("chain", t_chain, 8), ("order", t_order, 2), ("bigger", t_bigger, 3), ("arith", t_arith, 2),
+    ("add", t_add, 1), ("sub", t_sub, 1), ("mul", t_mul, 1), ("str", t_str, 4), ("sort", t_sort, 1),
+    ("deref", t_deref, 6), ("if", t_if, 2), ("chain_multi", t_chain_multi, 4), ("deref_multi", t_deref_multi, 3), ("deref_alike", t_deref_alike, 4),
+    ("chain_and", t_chain_and, 6),
     ("passage", t_passage, 10), ("who", t_who, 8), ("color", t_color, 6), ("where", t_where, 6),
     ("write", t_write, 6), ("read", t_read, 6), ("append", t_append, 4), ("ls", t_ls, 2),
     ("exists", t_exists, 2), ("copy", t_copy, 4), ("xform", t_xform, 4), ("fileq", t_fileq, 5),
@@ -929,6 +1185,7 @@ class Turn:
     loads: list       # (entry, offset into toks of the <end> from which it is in memory)
     trace: dict = field(default_factory=dict)  # token of the answer -> its chain of thought: what the passes before it is said should say
     spots: dict = field(default_factory=dict)  # token of the answer -> the (first, last) token of the turn each pass points at
+    start: int = 0    # where the answer starts in toks: after the prompt and, in a turn with tool calls, after the last result
 
 
 @dataclass
@@ -948,9 +1205,15 @@ def build_turn(w, i, pos, chunk):
     if out is None:
         return None
     prompt, policy = out
-    before, env = dict(w.fs.files), Rec(w)
+    head = [USER] + w.tok.enc(prompt) + [ASST]
+    before, env = dict(w.fs.files), Rec(w, len(head))
     answer = policy(env)
-    head, tail = [USER] + w.tok.enc(prompt) + [ASST], w.tok.enc(answer) + [EOT]
+    tail, start = w.tok.enc(answer) + [EOT], len(head) + len(env.toks)
+    spots = {at: tuple((i + 1, j + 1) for i, j in spots) for at, spots in w.spots.items()}  # the prompt starts after <user>
+    for at, chain in env.trace.items():  # thoughts made after the calls; a pass can only point inside its attention window
+        if at not in env.spots or start + at - min(i for i, _ in env.spots[at]) <= ROOM:
+            w.trace[at] = chain
+            spots.update({at: env.spots[at]} if at in env.spots else {})
     if w.touch is not None:
         if name.startswith("recall") and w.touch in w.seen:
             # far: every earlier mention sits before the previous chunk, out of attention's reach
@@ -959,8 +1222,7 @@ def build_turn(w, i, pos, chunk):
         w.seen[w.touch] = pos + len(head) + len(env.toks) + len(tail) - 1
     return Turn(KINDS.index(w.kind or name), prompt, answer, head + env.toks + tail,
                 [0] * len(head) + env.mask + [1] * len(tail), before, dict(w.fs.files),
-                [(entry, len(head) + at) for entry, at in env.loads], {} if env.toks else w.trace,
-                {} if env.toks else {at: tuple((i + 1, j + 1) for i, j in spots) for at, spots in w.spots.items()})  # the prompt starts after <user>
+                [(entry, len(head) + at) for entry, at in env.loads], w.trace, spots, start)
 
 
 def conversation(r, max_len, chunk, tok=BYTES, cum=CUM):
@@ -996,10 +1258,10 @@ def pack(conv, max_len):
     for j, t in enumerate(conv.turns, 1):
         for at, chain in t.trace.items():  # a chain belongs to one token of the answer, counted from its first
             for r, item in enumerate(chain):
-                thoughts[r, :len(item), len(rows[0]) + t.mask.index(1) + at] = item
+                thoughts[r, :len(item), len(rows[0]) + (t.start or t.mask.index(1)) + at] = item
         for at, spots in t.spots.items():
             for r, (i, k) in enumerate(spots):
-                points[r, :, len(rows[0]) + t.mask.index(1) + at] = len(rows[0]) + i, len(rows[0]) + k
+                points[r, :, len(rows[0]) + (t.start or t.mask.index(1)) + at] = len(rows[0]) + i, len(rows[0]) + k
         rows[0] += t.toks
         rows[1] += t.mask
         rows[2] += [t.tid] * len(t.toks)
