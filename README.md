@@ -2118,10 +2118,18 @@ its control says nothing either way.
 | run | what | base weights | tokens a second | peak | test sets |
 | --- | --- | --- | --- | --- | --- |
 | `exp-mxs-lg6-g0` | the control: the same tasks code, nothing added | 1,003,806 | 239,000 / 169,000 | 5.5 / 6.0 GB | 92.0 / 92.1 |
+| `exp-mxs-o1-g0` | the control's arithmetic on the code with the exact rewrites (`code-o1`; Opus) | 1,003,806 | 305,000 / 189,000 | 5.3 / 6.2 GB | 91.9 / 91.8 |
 | `exp-mxs-ni-g0` | attention's queries and keys normed, the pointer's too; the pointer's second end read back through a shuffle of its own (`code-n2 --qk-norm --ortho-end`; Gemini) | 1,004,127 | 217,000 / 160,000 | 5.9 / 6.5 GB | 95.2 / 94.9 |
 | `exp-mxs-nm-g0` | the memory's keys spread: a bias on its query, a loss term on a batch's first-pass queries, key units as orthogonal blocks, a write gate shut below 0.1, a write cost (`code-n2 --key-bias --iso 0.02 --ortho-r --dead-gate 0.1 --wcost 0.005`; Gemini) | 1,003,974 | 227,000 / 164,000 | 5.5 / 6.0 GB | 91.5 / 91.6 |
 | `exp-mxs-st1-g0` | a batch of stories runs one pass; one in twenty runs every pass and trains the stop gate (`code-n1`; Gemini) | 1,003,806 | 328,000 / 216,000 | 5.6 / 6.0 GB | 89.8 / 90.2 |
 | `exp-mxs-past-g0` | each query head of the loop also reads its token's own earlier passes (`--own-past`; an earlier list of Gemini's). Its control is `exp-mxs-g0`: 89.9 / 89.8 | 1,003,830 | 190,000 / 141,000 | 6.8 / 7.3 GB | 91.7 / 91.5 |
+
+The exact rewrites on Colab: 28% more tokens a second in the first stage and 12% more in the
+second, and a test run of both stages with its scoring takes 23.5 minutes where it took 30 to 31.
+The scores are the control's, as they should be. This run is also a second control, two runs of
+one seed and one arithmetic: they differ by 0.1 and 0.3 points overall, by 10 points or more on
+four single tasks (`order` 76 -> 86, `bigger` 78 -> 91, `arith` 68 -> 79, `var_if` 66 -> 53), and
+by 7 points on the chains of 8 to 11 steps (68 turns). Note N226.
 
 Normed queries and keys with the second end read back apart: the first of these tests whose
 gain is larger than the spread, on both sets (+3.2 and +2.8), and broad: 33 of 42 tasks rise
@@ -2133,7 +2141,9 @@ chains answer right more often at every length (8-11 steps: 94.1% against 76.5% 
 and held-out stories cost 0.751 bits a character against 0.763 (two seeds differ by 0.008).
 It costs 9% of the first stage's speed and 5% of the second's, 0.4-0.5 GB and 321 weights. One
 run a side: a candidate. Each of the two alone is queued (`exp-mxs-nq`, `exp-mxs-ne`), which
-says more than a second seed would. Note N217.
+says more than a second seed would. Against the second control (`exp-mxs-o1-g0`) it is 37 of 42
+tasks up and 3 down, and 35 of 45 and 6; its chains of 8 to 11 steps stand at 94.1% against
+76.5% and 83.8% in the two controls. Note N217.
 
 The memory's keys spread: the review measured that the keys had collapsed, and they had
 (`runs/diag/key_probe.py`: an effective rank of 44 of 168, one key unit on for 44% of the
