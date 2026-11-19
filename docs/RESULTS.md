@@ -1951,6 +1951,7 @@ its control says nothing either way.
 | `exp-mxb-f1-g0` | the adopted base, with a given token's loss and its gradient at one of its passes, drawn each step, the others scored for the stop gate alone (`--fed-one`, `runs/diag/o3_checks.py`). Level, and no faster: not adopted (N239) | 1,004,127 | 294,000 / 177,000 | 5.5 / 6.9 GB | 95.0 / 95.4 |
 | `exp-mxh-s2-g0` (at home) | as `exp-mxb-s1-g0`, with the story term read from the state without a gradient into the layers and averaged over every pass after which the gate decided (`code-s2`). Par and faster: **in the tree from 19 November** (N238) | 1,004,127 | at home 169,000 / 96,000 against the base's 151,000 / 86,000 | 5.6 / 6.8 GB | 95.6 / 95.6 |
 | `exp-mxb-ps-g0` | the adopted base, with a size a pass for what the loop's blocks add (`--pass-scale`; Gemini N3). Level, 2,688 more weights, no faster: not adopted (N241) | 1,006,815 | 279,000 / 170,000 | 5.9 / 7.2 GB | 95.5 / 95.7 |
+| `exp-mxh-t1-g0` (at home) | the tree of 19 November as a whole: the base with dialogue turns and the story weighting together (`code-t1`). Lower than either alone, inside the spread: open (N242) | 1,004,127 | at home 153,000 in the first stage, undisturbed laps | 5.8 / 6.8 GB | 94.0 / 94.3 |
 | `exp-mxs-ne-g0` | the pointer's second end read back through a shuffle of its own, and nothing else, on the code with the exact rewrites (`code-c1 --ortho-end`; Gemini). Its control is `exp-mxs-o1-g0`. Not adopted | 1,003,806 | 288,000 / 181,000 | 5.3 / 6.2 GB | 92.1 / 92.4 |
 | `exp-mxs-ni-g0` | attention's queries and keys normed, the pointer's too; the pointer's second end read back through a shuffle of its own (`code-n2 --qk-norm --ortho-end`; Gemini) | 1,004,127 | 217,000 / 160,000 | 5.9 / 6.5 GB | 95.2 / 94.9 |
 | `exp-mxs-nm-g0` | the memory's keys spread: a bias on its query, a loss term on a batch's first-pass queries, key units as orthogonal blocks, a write gate shut below 0.1, a write cost (`code-n2 --key-bias --iso 0.02 --ortho-r --dead-gate 0.1 --wcost 0.005`; Gemini) | 1,003,974 | 227,000 / 164,000 | 5.5 / 6.0 GB | 91.5 / 91.6 |
@@ -2105,6 +2106,21 @@ On Colab the first version, whose gate stops the same tokens, was +16% and +11%.
 GB in the first stage for both, 6.8 against 7.0 in the second. All four tests of D099 met:
 adopted, `train.py --calm-cost 0.02` by default (0 = the gate learns nothing from stories, as
 before). One run a side; not yet run together with the dialogue turns adopted the night before.
+
+**The two adoptions of the night together (19 November, `exp-mxh-t1-g0`; note N242).** The tree
+as it stands, trained at home on the same schedule: 94.0 / 94.3, where the base has 95.5 / 95.8,
+the dialogue turns alone 94.9 / 95.4 and the story weighting alone 95.6 / 95.6. 30 of 42 and 25
+of 45 tasks are down against the base (mean -2.0 and -1.6; sort 52 -> 36, bigger 98 -> 87, numq
+99 -> 78), chains of 4-11 steps are answered 89% of the time against 95%, the trained wordings
+95.4 / 93.7 against 96.9 / 96.5; stories are the best of any run, 0.741 bits a character. With
+every pass forced 94.1 / 94.6, so it is not where the gate stops. This is inside the 2 points two
+seeds differ by, and it is not what two changes that were each at par should give together: one
+run cannot say which. The base run may be a high draw (two of the eight runs from its code that
+night reach it). A way the two could clash, not tested: the story weighting runs every open-text
+token for one pass, and with dialogue turns half of those turns are short replies to a question.
+The dialogue turns' gain on wordings never trained did not repeat at its size either: 80.5 in the
+first column against 87.2 the first time (thirteen runs without the change: 73.0-83.9, mean 77.6).
+The data runs that start from this tree are read against this run and against each other.
 
 Queued on Colab, each on the adopted base with one thing more, against `exp-mxs-nq-g0` (their rows
 come here): a write key of its own (`exp-mxb-wr`);

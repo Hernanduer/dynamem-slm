@@ -2,6 +2,7 @@
 # 19 November, 01:30. = size-three.sh with the folders that SCORE a run given apart from the folder that TRAINS it: a data
 # copy (a changed slm/tasks.py or slm/stories.py) is trained from its own folder and asked the control's questions.
 #   STORIES=TEXT S2="--near --fast-near" sh runs/diag/size-four.sh NAME AFTER CODE EVAL EVAL-REC1 [train.py options of the new model]
+#   S2         for a copy of the tree: "--near" (the tree has no --fast-near: the read by matching keys is what it does)
 #   CODE       the frozen folder the run trains from
 #   EVAL       the folder whose generators ask the newer test set, reach.py and unseen.py (the control's: code-t1)
 #   EVAL-REC1  the folder of the older test set (code-t1-rec1)
@@ -18,7 +19,8 @@ cmp -s runs/diag/$C/slm/model.py runs/diag/$E/slm/model.py || { echo "$C and $E 
 if [ "$after" != "-" ]; then
   while [ ! -e runs/$after-g0/.scored ] && pgrep -f "size-(on[e]|tw[o]|thre[e]|fou[r]).sh $after " > /dev/null; do sleep 20; done
 fi
-sh runs/diag/exp-one7.sh $n $C 36000 0 - - --stop-at 12000 --words $W $ST "$@" > runs/$n.sh.log 2>&1
+if [ -f runs/$n/model.pt ] && grep -q '^step  12000 ' runs/$n.log 2>/dev/null; then echo "$n: the first stage is there, not trained again"
+else sh runs/diag/exp-one7.sh $n $C 36000 0 - - --stop-at 12000 --words $W $ST "$@" > runs/$n.sh.log 2>&1; fi
 echo "$n trained $(date +%H:%M:%S): $(grep 'base weights' runs/$n.log | head -1 | cut -c1-40); $(grep 'eval turns' runs/$n.log | tail -1 | cut -c1-150)"
 [ -f runs/$n/model.pt ] && grep -q '^step  12000 ' runs/$n.log || { echo "$n FAILED: no model of step 12,000"; exit 1; }
 sh runs/diag/exp-one7.sh $n-g0 $C 2000 0 - ft:$n --lr 3e-4 --warmup 100 $ST $S2 > runs/$n-g0.sh.log 2>&1
