@@ -1,17 +1,18 @@
 # Working in this repository
 
-slm is a research project: a language model of about 1M base weights (Python, PyTorch) that thinks in a loop, keeps memory as weight offsets and reads and writes files through its own harness. [docs/PROJECT.md](docs/PROJECT.md) has the layout, the invariants and where results live; [README.md](README.md) is the full description and the results. Read only the sections relevant to the task.
+slm is a research project: a language model of about 1M base weights (Python, PyTorch) that thinks in a loop, keeps memory as weight offsets and reads and writes files through its own harness. [docs/PROJECT.md](docs/PROJECT.md) has the layout and the invariants; [README.md](README.md) is the description and how to use it. Test results are in [docs/RESULTS.md](docs/RESULTS.md), which is long: search it and read the part you need, never the whole.
 
 ## Project records come first
 
 The plan, tasks, decisions, the user's standing rules, notes, experiments, background processes and the journal are kept with `tools/pm.sh` ([project records](docs/PM.md)), not in Markdown files.
 
-- Start every session, and every restart or compaction, with `tools/pm.sh resume`. Run `tools/pm.sh brief` once per session for the command card.
+- Start every session, and every restart or compaction, with `tools/pm.sh resume --logs 3`. Run `tools/pm.sh brief` once per session for the command card.
 - Before proposing or changing direction, search what is settled: `tools/pm.sh grep PATTERN -k decision,rule`. Repository searches cannot reach the records. Never read or edit the store or `.pm-records` directly.
 - Record as you go, because sessions end without warning: a task on each launch, report and pause; a decision when it is made; each training or test run as an `exp` with the path of its results; each background process you keep as a `proc`; in the `plan` document the phase and the exact resume steps.
 - Whose decision it is matters. A decision of the user's is `--by user`, dated, with their words verbatim; one of yours is `--by main` (or your agent name). Keep "my reading" labels, and never turn a paraphrase into a quote. Never silently contradict an accepted decision: add a new one with `--supersedes` or `--amends`.
 - Run `tools/pm.sh backup` at every milestone. It commits `.pm-records` and nothing else. There is no remote, so the records exist only on this disk.
-- Until 2026-11-16 15:00 the records were `STATE.md` and the auto-memory files; their content was imported then (`tools/pm.sh show user-words` lists what the user said, with times). Record new state with `tools/pm.sh`. `STATE.md` was retired on the user's word (2026-11-16, 15:56): it is kept unchanged as `docs/archive/STATE-2026-11-16.md`, for reference only.
+- Keep what a session reads by itself sparse (the user, 2026-11-18, rule R018): this file, the plan, the memory index and the README hold what is in force and in flight, in few words. A result goes into its note and into `docs/RESULTS.md`. When a plan item ends it is removed, not moved to a history block (`tools/pm.sh show plan --history` keeps it); tasks, experiments and processes are closed in the records when they end; open problems nobody is working on go to the backlog note (`tools/pm.sh ls note --tag backlog`).
+- Records from before 2026-11-16 15:00 were imported from `STATE.md` and the auto-memory files (`tools/pm.sh show user-words`); `docs/archive/STATE-2026-11-16.md` is kept for reference only.
 
 ## Commands
 
