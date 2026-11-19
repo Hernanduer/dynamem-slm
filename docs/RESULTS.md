@@ -2831,6 +2831,15 @@ nothing trained (`runs/diag/vocab/`, outputs in `build/vocab/`). An unseen word 
   2.184 nats a token): 16 extra 2.185, 256 extra 2.238, 1,024 extra 2.400, 2,048 extra 2.539. Words
   switched on when a prompt holds them cost nothing; whole sets of hundreds do.
 
+- The same probes on the next model, `exp-mxh-df-g0` (the tree with the flexible first stage; the
+  comparison forms' numbers now drawn for each word, since one pair for all had let a single
+  comparison empty a form): known words 84% (`exp-mxh-dn-g0` 94%), unseen at 0.5 83% (85%), 0.8 78%
+  (88%), 0.85 74% (86%), 0.9 68% (84%), 0.95 62.5% (79%), 1.0 12.5% (23%); the near word written
+  instead at 0.85 / 0.9 / 0.95: 25 / 36 / 49 times (8 / 11 / 23). Stories: +5.8 nats a word at 0.5,
+  +2.0 at 0.8, +1.04 at 0.9. Memory at 0.85: 15 at once, 13 past the window (known 15 / 15). Two
+  models with the same test scores differ by about 10 points on the writing probe: that is its
+  spread, and this model tells a near vector from its neighbour less sharply.
+
 The outside benchmarks again, with their unlisted words given vectors this way at 0.85
 (`runs/diag/vocab/near_words.py`: the stem with the ending's shift where the list has the stem; a
 table written by hand for the four small benchmarks, standing in for a thesaurus; a known person's
