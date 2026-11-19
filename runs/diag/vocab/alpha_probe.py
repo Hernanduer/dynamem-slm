@@ -6,6 +6,7 @@ unit vector at right angles to it, and is then asked for in question kinds whose
     cd runs/diag/code-nh && CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=2 PYTHONPATH=.:../bench \
         ../../../.venv/bin/python -B ../vocab/alpha_probe.py ../../exp-mxh-dn-g0/model.pt
 """
+import random
 import sys
 from collections import Counter, defaultdict
 
@@ -21,16 +22,18 @@ PAIRS = [("exceptional", "amazing"), ("marvelous", "wonderful"), ("incorporate",
          ("pergola", "fence"), ("daniel", "tom"), ("purchase", "buy"), ("hallway", "hall"), ("reply", "answer")]
 ALONE = [("where", "The pig is under the {x}. The owl is in the yard. What spot is the pig at?", "under the {x}"),
          ("who", "{X} likes berries. Sue likes carrots. Jose likes pie. Who is the one that likes berries?", "{X}"),
-         ("if", "say {x} if 39 > 4 else juice", "{x}"),
-         ("if", "Ok, say ship if 3 > 35, and {x} if not", "{x}"),
-         ("var_if", "wilbur=13. push=21. if wilbur > 5 then say {x}, else say cup", "{x}"),
+         ("if", "say {x} if {hi} > {lo} else juice", "{x}"),
+         ("if", "Ok, say ship if {lo} > {hi}, and {x} if not", "{x}"),
+         ("var_if", "wilbur={hi}. push={n}. if wilbur > {lo} then say {x}, else say cup", "{x}"),
          ("order", "{x} > mia. mia > sue. tell me who is biggest.", "{x}"),
          ("either", "The curtain is not with Max. The curtain is with Max or {X}. The curtain is with who?", "{X}"),
          ("gives", "if cup then lake. lamp is true. if {x} then cup. what is it that gives cup?", "{x}")]
 NEAR = [("where", "The pig is under the {x}. The owl is under the {s}. What spot is the pig at?", "under the {x}"),
         ("who", "{X} likes berries. {S} likes carrots. Jose likes pie. Who is the one that likes berries?", "{X}"),
-        ("if", "say {x} if 39 > 4 else {s}", "{x}"),
+        ("if", "say {x} if {hi} > {lo} else {s}", "{x}"),
         ("order", "{x} > {s}. {s} > sue. tell me who is biggest.", "{x}")]
+# The numbers of a comparison are drawn for each word and form (the same for every model and mix), both of two digits:
+# with one pair for all words (13 > 5, until 12:40 on 19 November) one comparison a model got wrong emptied a whole form.
 
 base = load_model(sys.argv[1])
 pairs = [(n, s) for n, s in PAIRS if n not in base.tok and s in base.tok]
@@ -61,7 +64,9 @@ def ask(tag, swap=False):
         x, d = (s, n) if swap else (n, s)  # swap: the known word is the answer (the question kinds' own ceiling)
         for where, forms in (("alone", ALONE), ("near", NEAR)):
             for kind, q, a in forms:
-                f = {"x": x, "X": x.capitalize(), "s": d, "S": d.capitalize()}
+                r = random.Random(f"{n}-{where}-{kind}-{q[:12]}")  # by the unseen word, whichever of the pair is asked for
+                hi = r.randint(40, 99)
+                f = {"x": x, "X": x.capitalize(), "s": d, "S": d.capitalize(), "hi": hi, "lo": r.randint(10, hi - 15), "n": r.randint(10, 99)}
                 rows.append((where, kind, x, d, q.format(**f), a.format(**f)))
     got = answer(model, [r[4] for r in rows], batch=64, max_gen=12)
     hit, wrote, by = Counter(), Counter(), defaultdict(Counter)
@@ -84,6 +89,6 @@ def ask(tag, swap=False):
 setup(None)
 ask("known words", swap=True)
 ask("grow's draw")
-for a in (0.0, 0.5, 0.8, 0.95, 1.0):
+for a in (0.0, 0.5, 0.8, 0.85, 0.9, 0.95, 1.0):
     setup(a)
     ask(f"a = {a}")
