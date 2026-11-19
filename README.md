@@ -2184,6 +2184,18 @@ A training run of the recipe with all of it (not `whole`) logs 140 to 149k over 
    passes at most (`runs/speed/push23/active-by-pass.txt`). The same count for task batches
    says a pass that skipped the chunks with nothing running would do 3.5 passes' work in 8:
    not built.
+   **This no longer holds for a model trained from scratch (measured 18 November, after a
+   review pointed at it; `runs/diag/story_stops.py`).** The count above was of `v21`, whose
+   gate had been trained on story text before the option. A gate that never sees a story
+   token's loss does not learn to stop there: `exp-mxs-g0` runs 1.66 passes a story token (1.93
+   on the mixed text) and the 70,000-step `exp-long1` 2.44, with 0.7-1.5% of the tokens still
+   running at the eighth pass, so no batch of stories ends early (8 of 8 ran every pass). The
+   passes buy 0.001-0.003 bits a character over one pass (0.7474 against 0.7464; 0.6035
+   against 0.6018), and every pass is worse (0.88; 0.68). A test of a way out is on Colab
+   (`exp-mxs-st1`, `runs/diag/code-n1`: one batch of stories in twenty explores as a whole, so
+   that the gate learns, and the others run one pass). Not in the tree: that the stories are
+   not forced is the user's (16 November), and forcing a share of them again is theirs to
+   decide. Note N212.
 2. **No mask tensor in attention.** A sequence's first chunk attends to itself alone, the
    others under PyTorch's lower-right causal mask, which its fused kernels apply themselves:
    one block's attention 1.65 -> 1.1 ms, and 1.60 -> 0.55 ms for one-chunk fact sheets. On a
