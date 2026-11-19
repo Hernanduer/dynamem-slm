@@ -6,8 +6,9 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
+from . import tasks
 from .stories import story_conv
-from .tasks import CUM, boosted, conversation, pack, pack_sheets, unpack
+from .tasks import CUM, boosted, conversation, deepest, pack, pack_sheets, unpack
 from .tok import BYTES, PAD
 
 
@@ -18,25 +19,28 @@ class Batches(IterableDataset):
 
     `mix` is the sampling weight of each task, kept in memory that the worker processes share
     with the trainer: what the trainer writes there, the next batches are drawn with (see
-    train.py --adapt)."""
+    train.py --adapt). `reach` is shared the same way: the most steps a chain of thought may
+    have (`slm.tasks.REACH`), which training raises when its first stage is over."""
 
     def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None):
         self.seed, self.tokens, self.lens, self.chunk, self.tok = seed, tokens, lens, chunk, tok
         cum = boosted(boost) if boost else CUM
         self.mix = torch.tensor([b - a for a, b in zip([0] + cum, cum)], dtype=torch.float64).share_memory_()
         self.stories, self.p_story = stories, p_story if stories is not None else 0.0
+        self.reach = torch.tensor([tasks.REACH]).share_memory_()
 
     def __iter__(self):
         info = get_worker_info()
         r = random.Random(f"{self.seed}-{info.id if info else 0}")
         while True:
             n = r.choice(self.lens)
+            tasks.REACH = int(self.reach)
             if r.random() < self.p_story:
                 n = min(n, 1024)  # a story is a few hundred tokens; longer rows add nothing
                 convs = [story_conv(r, self.stories, n, self.tok) for _ in range(self.tokens // n)]
             else:
                 cum = list(accumulate(self.mix.tolist()))
-                convs = [conversation(r, n, self.chunk, self.tok, cum) for _ in range(self.tokens // n)]
+                convs = [conversation(r, n, self.chunk, self.tok, cum, narrow=tasks.NARROW, near=tasks.NEAR) for _ in range(self.tokens // n)]  # some about a few things only
             yield as_tensor(convs, n, self.chunk, most_sheets(n))
 
 
@@ -72,8 +76,17 @@ def pointed(conv):
     return (unpack(conv)[1][:, :, 0, 1:] != -1).nonzero()  # -2: a pass that should point at nothing (`slm.tasks.pack`)
 
 
+def afar(conv, passes):
+    """(K, 2): batch row and position of every token whose chain of thought has `passes` steps or
+    more, at the position that says it: the tokens that go on after the passes every token runs
+    (`SLM.beyond`). None if the batch has no such chain. Read on the CPU, as `pointed` is."""
+    thoughts = unpack(conv)[0]
+    rows = (thoughts[:, passes - 1, 0, 1:] >= 0).nonzero() if thoughts.shape[1] >= passes else ()
+    return rows if len(rows) else None
+
+
 def as_tensor(convs, max_len, chunk, sheets=1):
-    """-> three tensors: the conversations, int16 (N, 4 + STEPS * (SLOTS + POINT), max_len) holding tokens, loss mask,
+    """-> three tensors: the conversations, int16 (N, 4 + steps * (SLOTS + POINT), max_len) holding tokens, loss mask,
     task id, turn number, the per-pass thoughts and the places they point at (see `pack`); the fact sheets each one loads, int16 (N, S, n * chunk); and from which
     position each is in memory, int32 (N, S), -1 where a conversation loads fewer than S.
     S is the most sheets one of them loads, and at least `sheets`: training gives every batch of
@@ -85,7 +98,8 @@ def as_tensor(convs, max_len, chunk, sheets=1):
     if slots:
         where = [k for k, _, _ in slots]
         out[where], at[where] = sheets, [pos for _, _, pos in slots]
-    return (torch.from_numpy(np.stack([pack(c, max_len) for c in convs])),
+    steps = max(deepest(c) for c in convs)  # the batch's longest chain of thought: STEPS, unless the data is made with a larger REACH
+    return (torch.from_numpy(np.stack([pack(c, max_len, steps) for c in convs])),
             torch.from_numpy(out.reshape(len(convs), S, -1)), torch.from_numpy(at.reshape(len(convs), S)))
 
 

@@ -1,4 +1,5 @@
 import math
+import os
 import random
 import re
 from collections import Counter
@@ -9,7 +10,7 @@ import torch
 
 from slm.harness import DirFS, MemFS, SetDir, Stream, execute, ingest, run
 from slm.model import SLM, Config, Overlay, grow, load, save
-from slm.tasks import POINT, SLOTS, STEPS, World, bigger, both, chain, conversation, pack, t_add, t_arith, t_color, t_deref, t_deref_alike, t_mul, t_passage, t_sort, t_str, t_sub, t_where, t_who, task_name
+from slm.tasks import NOWHERE, POINT, QUIET, SLOTS, STEPS, World, bigger, both, chain, conversation, first, pack, t_add, t_arith, t_color, t_deref, t_deref_alike, t_mul, t_passage, t_sort, t_str, t_sub, t_where, t_who, task_name
 from slm.tok import APPEND, BOS, CAP, EOT, LS, PAD, READ, SEP, VOCAB, WRITE, Vocab, enc
 
 
@@ -23,7 +24,8 @@ def lively(cfg):
     with torch.no_grad():
         m.halt.weight.normal_(std=0.5)
         m.halt.bias.zero_()
-        m.mem.M.normal_(std=0.1)
+        if m.mem.slow:  # a model without the trained matrix has the overlay alone
+            m.mem.M.normal_(std=0.1)
         m.mem.o.weight.mul_(20)
         m.passes.normal_(std=0.03)
     return m
@@ -60,7 +62,9 @@ def test_model_stays_close_to_a_million_base_weights():
     """The target is about a million base weights, not a hard cap. The vocabulary table is memory:
     it is saved apart from the base weights and not counted."""
     assert SLM(Config()).n_params() <= 1_000_000
-    for kw, most in (({}, 1_000_000), ({"in_proj": True}, 1_000_000), ({"in_proj": True, "head": 32}, 1_050_000)):  # the last is what train.py builds
+    from train import BASE
+    for kw, most in (({}, 1_000_000), ({"in_proj": True}, 1_000_000), ({"in_proj": True, "head": 32}, 1_050_000),
+                     ({"in_proj": True, "head": 32, "kv_heads": 2, "mlp": 408, "small_emb": True, **BASE}, 1_050_000)):  # the last is what train.py builds
         m = SLM(Config(expand=4096, words=len(WORDS), **kw))
         assert m.n_params() <= most and m.n_params() + m.vocab.numel() == sum(p.numel() for p in m.parameters())
 
@@ -170,8 +174,10 @@ def test_a_chain_with_two_thing_rules_points_at_its_next_step():
     w = World(r, 0, WORDS)
     for _ in range(300):
         prompt, answer, kind, path, met = both(w)
-        if not path:
-            assert laid(w, prompt, path, met) == ([], None, [])
+        if not path:  # no rule goes on from the thing the question gives: the one pass says it and points nowhere
+            steps, spots, what = laid(w, prompt, path, met)
+            assert steps == [met["start"]] and spots == [NOWHERE] and len(what) == 1 and answer == "no"
+            seen["no rule goes on"] += 1
             continue
         steps, spots, what = laid(w, prompt, path, met)
         toks = WORDS.enc(prompt)
@@ -580,13 +586,16 @@ def test_token_table_is_kept_only_while_its_weights_stand_still():
         assert m.table() is not m.table()                 # and never kept while training
 
 
+WORKED = ("add", "sub", "mul", "sum", "solve", "evalto", "if", "arith", "numq", "var_if", "str")  # tasks with passes that point at digits (or characters) and say what they make of them
+
+
 def test_thoughts_follow_the_links_and_sit_on_the_answer():
     """A chain question's thoughts are what follows from the stated atom, one rule at a time, as
     far as the loop has passes for; they are packed onto the first token of the answer. An atom
     that takes several tokens is thought of in full, SLOTS tokens to a pass, a token in each slot,
     and the question still fits the window. Some chains are longer than the three links a four-pass loop
     could follow."""
-    chains, several, deep, spelled, longest = 0, 0, 0, 0, 0
+    chains, several, deep, spelled, longest, body = 0, 0, 0, 0, 0, 0
     for seed in range(60):  # enough conversations for a handful of deep chains now that one more task shares the mix
         conv = conversation(random.Random(seed), 1024, 128, WORDS)
         packed, n = pack(conv, 1024), 1
@@ -600,21 +609,47 @@ def test_thoughts_follow_the_links_and_sit_on_the_answer():
                 assert (mine >= 0).sum() == sum(map(len, chain))
                 assert (points[:, 0, first + at] >= 0).sum() == sum(i >= 0 for i, _ in t.spots.get(at, ()))  # a pass can point nowhere
                 for r, (i, j) in enumerate(t.spots.get(at, ())):  # a pass that points names its step's first and last token, in the window
-                    if i < 0:  # ... or points nowhere (`NOWHERE`): the end of a chain with two-thing rules, or before `nothing p`, a question answered "nothing", a file that is not listed
-                        assert tuple(points[r, :, first + at]) == (-2, -2) and task_name(t.tid) in ("chain_and", "gives", "with", "exists")
+                    if (i, j) == QUIET:  # a pass that says its step and does not point: of a reading question after its first; the variables `var_if` follows; the yes / no after a comparison's columns
+                        assert tuple(points[r, :, first + at]) == (-1, -1)
+                        assert task_name(t.tid) in ("var_if", "if") or (r > 0 and task_name(t.tid) in ("passage", "who", "color", "where", "bool_var"))  # (`not false`, between `not rock` and `true`)
+                        continue
+                    if i < 0:  # ... or points nowhere (`NOWHERE`): the end of a chain with two-thing rules, or before `nothing p`, a question answered "nothing", a file that is not listed, a thing the passage does not say
+                        assert tuple(points[r, :, first + at]) == (-2, -2) and task_name(t.tid) in ("chain_and", "chain_not", "gives", "with", "exists", "cond", "passage", "who", "color", "where", "bool_var", "either", "every")
                         continue
                     assert tuple(points[r, :, first + at]) == (n + i, n + j)
-                    if task_name(t.tid) == "chain_and":  # each pass points at the first word of the step after its own (`pointed`)
+                    if task_name(t.tid) in ("chain_and", "chain_not"):  # each pass points at the first word of the step after its own (`pointed`)
                         assert i == j and t.toks[i] == chain[r + 1][0]
                     elif task_name(t.tid) in ("gives", "with"):  # the one pass says the asked thing and points at the answer (`answered`)
                         assert len(chain) == 1 and WORDS.dec(list(t.toks[i:j + 1])).strip() == t.answer.strip()
+                    elif task_name(t.tid) == "bool_var":  # (`valued`) a pass that says a value points at the next name's stretch of the expression: its and / or, its not, the name;
+                        truth = WORDS.enc("true") + WORDS.enc("false")  # a pass that says what the value hangs on (`rock`, `not rock`), at the name's value in its statement
+                        if chain[r][-1] in truth:
+                            assert re.fullmatch(r"((and|or) )?(not )?[a-z]+", WORDS.dec(list(t.toks[i:j + 1])).strip()) and (chain[r + 1][-1] in truth or t.toks[j] == chain[r + 1][-1])
+                        else:
+                            assert i == j and t.toks[i] in truth and t.toks[i - 2] == chain[r][-1]
+                    elif task_name(t.tid) == "every":  # (`t_every`) each pass points at the kind its next step says, in the sentence that leads to it
+                        assert i == j and t.toks[i] == chain[r + 1][-1] and re.search(r"(every|no) \w+ is an? \w+$|^\w+ is an? \w+$|\. \w+ is an? \w+$", WORDS.dec(list(t.toks[1:j + 1])).lower())
+                    elif task_name(t.tid) == "either":  # (`t_either`) a pass that says a name points at it where a sentence rules it out; the pass that says `not` and the name, at the next name of the list
+                        before = WORDS.dec(list(t.toks[1:j + 1])).lower()
+                        if r == 0:  # the first pass says the thing asked about and points at the first name of its list
+                            m = re.search(rf"the (\S+) is with (?:either )?{WORDS.dec(list(chain[1])).strip()}$", before)
+                            assert m and m.group(1).startswith(WORDS.dec(list(chain[0])).strip())
+                        elif len(chain[r]) == 1:
+                            assert before.endswith(f"is not with {WORDS.dec(list(chain[r])).strip()}")
+                        else:
+                            assert chain[r][1:] == chain[r - 1] and re.search(rf"is with [^.]*\b{WORDS.dec(list(chain[r + 1])).strip()}$", before)
                     else:
-                        assert tuple(t.toks[i:i + SLOTS][:j - i + 1]) == chain[r] or task_name(t.tid) in ("add", "sub")  # a column's pass says what it works out
+                        assert tuple(t.toks[i:i + SLOTS][:j - i + 1]) == chain[r] or task_name(t.tid) in WORKED  # a column's pass says what it works out
                     assert ((first + at - 1) // 128 - 1) * 128 <= n + i <= n + j < first
                     longest = max(longest, j - i + 1)
-                assert packed[0, first + at] == WORDS.enc(t.answer)[at] and WORDS.dec(t.toks[t.start:-1]) == t.answer
+                if at >= 0:
+                    assert packed[0, first + at] == WORDS.enc(t.answer)[at]
+                else:  # a chain on a token of a call the turn makes, before its answer: the word `cond` writes, the digits of a sum that is written to a file
+                    assert task_name(t.tid) in ("cond", "sum", "solve", "evalto") and packed[0, first + at] == t.toks[t.start + at] and t.start + at > 0
+                    body += 1
+                assert WORDS.dec(t.toks[t.start:-1]) == t.answer
             if task_name(t.tid) in ("chain", "chain_multi"):
-                *rules, stated, asked = t.prompt.rstrip("?").split(". ")
+                *rules, stated, asked = t.plain.rstrip("?").split(". ")
                 nxt, at, trace = dict(rule[3:].split(" then ") for rule in rules), stated.split(" is ")[0], list(t.trace.get(0, ()))
                 multi, spots = task_name(t.tid) == "chain_multi", list(t.spots.get(0, ()))
                 assert bool(spots) == (multi and bool(trace))  # chains through names of several tokens point; a pass a step
@@ -636,7 +671,7 @@ def test_thoughts_follow_the_links_and_sit_on_the_answer():
                 chains += 1
                 several += any(len(WORDS.enc(x)) > 1 for x in nxt)
             if task_name(t.tid) == "deref_multi":
-                *stmts, asked = t.prompt.rstrip("?").split(". ")
+                *stmts, asked = t.plain.rstrip("?").split(". ")
                 ref, at, trace, spots = dict(st.split("=") for st in stmts), asked, list(t.trace.get(0, ())), list(t.spots.get(0, ()))
                 assert len(spots) == len(trace)
                 while trace:
@@ -648,7 +683,7 @@ def test_thoughts_follow_the_links_and_sit_on_the_answer():
                 several += 1
             n += len(t.toks)
         assert (thoughts >= 0).sum() == sum(len(item) for t in conv.turns for chain in t.trace.values() for item in chain)
-    assert chains > 50 and several > 30 and deep > 8 and spelled > 15 and longest > 4
+    assert chains > 50 and several > 30 and deep > 8 and spelled > 15 and longest > 4 and body > 5
 
 
 def test_chain_questions_cannot_be_answered_from_their_two_ends():
@@ -697,9 +732,281 @@ def test_grouped_keys_and_values_are_shared_by_groups_of_query_heads():
     assert torch.allclose(chunked, stepped, atol=1e-9) and torch.allclose(st_c["dM"], st["dM"], atol=1e-9) and st_c["passes"] == st["passes"]
     assert all(kv.shape[2] == g for kv in st["kv"])  # the window keeps g heads a token
 
-    built = dict(expand=4096, words=len(WORDS), in_proj=True, head=32, max_loops=8, slots=2, feed=True, point=32, ahead=True, nowhere=True)  # what train.py builds
+    built = dict(expand=4096, words=len(WORDS), in_proj=True, head=32, max_loops=8, slots=2, feed=True, point=32, ahead=True, nowhere=True)  # what train.py built on 17 November, with --kv-heads 0
     assert SLM(Config(**built)).n_params() == 1_074_318 == 1_063_534 + 2 * 32 * 168 + 32  # the pointer's keys for what follows a place, and its "nowhere"
     assert SLM(Config(**built)).n_params() - SLM(Config(**built, kv_heads=2)).n_params() == 3 * 2 * (6 - 2) * 32 * 168 == 129_024
+
+
+def test_the_base_model_has_two_blocks_before_the_loop_and_four_savings():
+    """What `train.py` builds from 18 November (the user: "yes"): a second block before the loop,
+    MLPs 408 wide, and the four savings: the memory's query 168 wide and no trained matrix
+    beside the overlay, byte and protocol vectors as wide as the words' and projected like
+    them, and what follows a place worked out from its pointer key. The weights each takes
+    or gives; and the model still runs the same over whole conversations and a token a call:
+    outputs, passes, overlay, thoughts, places."""
+    from train import BASE, reads_inside
+    assert BASE == dict(n_pre=2, dk=168, no_m=True, after_spot=True)
+    # The read inside a chunk (`Config.near`, no weights: its own test is below) is not in what a new model is built with: it
+    # comes in when the second stage begins (the user, 18 November), where there are expanded keys and unless --no-near;
+    # a model that has it keeps it.
+    assert not reads_inside(True, 4096, False) and reads_inside(True, 4096, True) and not reads_inside(False, 4096, True) and not reads_inside(True, 0, True)
+    assert reads_inside(False, 4096, False, has=True) and reads_inside(True, 4096, False, has=True)
+    built = dict(expand=4096, words=len(WORDS), in_proj=True, head=32, max_loops=8, slots=2, feed=True, point=32, ahead=True, nowhere=True, kv_heads=2)
+    n = lambda **kw: SLM(Config(**{**built, **kw})).n_params()
+    assert n() == 945_294                                                           # the base until then: one block, MLPs 504 wide
+    assert n() - n(dk=168, no_m=True) == 64 * 256 + (256 - 168) * 168 == 31_168     # the matrix, and 88 units of the query
+    assert n() - n(small_emb=True) == VOCAB * (168 - 64) == 28_288                  # 104 units of each byte and protocol vector
+    assert n() - n(after_spot=True) == 2 * 32 * (168 - 32) == 8_704                 # read from a key of 32, not a state of 168
+    assert n(dk=168, no_m=True, small_emb=True, after_spot=True) == 877_134         # the savings alone (3.8 points worse from scratch)
+    assert n(n_pre=2, mlp=408) == 1_071_966                                         # the second block alone (1.1 better)
+    assert n(**BASE, small_emb=True, mlp=408) == 1_003_806                          # both: what train.py builds
+    with pytest.raises(AssertionError):
+        SLM(small(small_emb=True))  # without a word list there is no projection for small byte vectors
+
+    kw = dict(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, kv_heads=2)
+    old = SLM(small(**kw))
+    torch.manual_seed(4)  # a draw in which many passes say a thought and some point
+    m = thoughtful(small(**kw, n_pre=2, no_m=True, small_emb=True, after_spot=True))
+    assert not hasattr(m.mem, "M") and len(m.pre) == 2 and m.emb.weight.shape == (VOCAB, m.c.dw) and m.after.in_features == m.c.point
+    assert old.mem.M.shape == (16, 32) and len(old.pre) == 1 and old.emb.weight.shape == (VOCAB, 48) and old.after.in_features == 48  # a checkpoint from before loads as it was
+    assert m.table().shape == m.table(read=True).shape == (VOCAB + 50, 48)
+    with torch.no_grad():
+        m.says.bias[-1] = 1.0  # most passes that say a thought point as well
+        m.after.weight.normal_(std=0.3)
+        m.none.normal_(std=0.3)
+    idx = torch.where(torch.rand(3, 64) < 0.3, VOCAB + torch.randint(0, 50, (3, 64)), torch.randint(0, 256, (3, 64)))  # bytes and words
+    said, heard, aimed, pointed = [], [], [], []
+    with torch.no_grad():
+        chunked, st_c = m(idx, said=said, aimed=aimed)
+        blind = m(idx, overlay=False)[0]
+    st = m.init_state(3, "cpu")
+    stepped = torch.stack([m.step(idx[:, t], st, said=heard, aimed=pointed) for t in range(idx.shape[1])], 1)
+    assert torch.allclose(chunked, stepped, atol=1e-9) and torch.allclose(st_c["dM"], st["dM"], atol=1e-9) and st_c["passes"] == st["passes"]
+    assert not torch.allclose(chunked[:, 16:], blind[:, 16:], atol=1e-3)  # without M the overlay is the whole memory, and it changes outputs
+    aimed, said = torch.stack(aimed), torch.stack(said)
+    assert torch.equal(aimed, torch.cat([torch.stack(pointed[t * len(aimed):(t + 1) * len(aimed)]) for t in range(64)], 2))
+    assert torch.equal(said, torch.cat([torch.stack(heard[t * len(said):(t + 1) * len(said)]) for t in range(64)], 2))
+    assert (aimed[..., 0] >= 0).sum() > 5 and (said[..., 0] >= 0).sum() > 5
+
+
+def test_a_token_reads_what_its_own_chunk_has_written_so_far(tmp_path):
+    """`Config.near`, which `train.py` turns on when a model's second stage begins (the user, 18
+    November: "Yes keep it", and that evening from the second stage on, `train.reads_inside`):
+    the memory is written when a chunk ends, and a token also reads what the tokens
+    before it in its own chunk would write (`Overlay.inside`). No weights. Held here: what a
+    token reads is what the overlay would return had its chunk ended just before it
+    (`consolidate` over the writes before it alone), so nothing comes from itself or from a
+    later token, and a key written earlier in the chunk returns its value; a whole
+    conversation and a token a call give the same outputs, overlay, passes, thoughts and
+    places, also with sets loaded inside a chunk and where tokens go past `max_loops` and are
+    run alone (`beyond`); and a checkpoint saved before the option existed runs without it."""
+    from torch.nn.functional import cosine_similarity, normalize
+    kw = dict(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, kv_heads=2,
+              n_pre=2, no_m=True, small_emb=True, after_spot=True)
+
+    def built(seed=4, **more):
+        torch.manual_seed(seed)
+        m = thoughtful(small(**kw, **more))
+        with torch.no_grad():
+            m.says.bias[-1] = 1.0  # most passes that say a thought point as well
+            m.after.weight.normal_(std=0.3)
+            m.none.normal_(std=0.3)
+            m.mem.gate.bias.fill_(1.0)  # most tokens write
+        return m
+
+    assert SLM(small(**kw, near=True)).n_params() == SLM(small(**kw)).n_params()
+    with pytest.raises(AssertionError):
+        SLM(small(near=True))  # written for expanded keys
+    m, far = built(near=True), built()
+    assert all(torch.equal(a, b) for a, b in zip(m.state_dict().values(), far.state_dict().values()))
+    torch.manual_seed(0)
+    idx = torch.where(torch.rand(3, 64) < 0.3, VOCAB + torch.randint(0, 50, (3, 64)), torch.randint(0, 256, (3, 64)))  # bytes and words
+
+    # the read itself, on keys and values written by hand
+    mem = m.mem
+    with torch.no_grad():
+        q = normalize(torch.randn(2, 16, 32, dtype=torch.double), dim=-1)
+        q[:, 9] = q[:, 3]  # token 9 has the key of write 3
+        z = mem.code(q)
+        v, g, dM = torch.randn(2, 16, 16, dtype=torch.double), torch.rand(2, 16, 1, dtype=torch.double), torch.randn(2, 256, 16, dtype=torch.double) * 0.1
+        table, weigh, err = mem.inside(q, z, v, g, mem.recall(z, dM))
+        got = mem.nearby(z, table, weigh, err)
+        assert not got[:, 0].any()  # the first token of a chunk has nothing before it
+        for t in (1, 5, 9, 15):  # by hand: the writes before t alone are consolidated, and t's code reads what they added
+            new = mem.consolidate(dM, q[:, :t], mem.each(z, lambda x: x[:, :t]), v[:, :t], g[:, :t])
+            assert torch.allclose(got[:, t], mem.recall(mem.each(z, lambda x: x[:, t:t + 1]), new - dM)[:, 0], atol=1e-9)
+        assert cosine_similarity(got[:, 9], err[:, 3] * g[:, 3], dim=-1).min() > 0.9  # ... nearly write 3's value: other writes share a few units
+
+    # a whole conversation = a token a call; and what a token computes does not move with a later token
+    said, heard, aimed, pointed = [], [], [], []
+    with torch.no_grad():
+        whole, info = m(idx, said=said, aimed=aimed)
+        plain = far(idx)[0]
+        other = idx.clone()
+        other[:, 40] = (other[:, 40] + 1) % 256
+        moved = m(other)[0]
+        st = m.init_state(3, "cpu")
+        stepped = torch.stack([m.step(idx[:, t], st, said=heard, aimed=pointed) for t in range(64)], 1)
+    assert torch.allclose(whole, stepped, atol=1e-9) and torch.allclose(info["dM"], st["dM"], atol=1e-9) and info["passes"] == st["passes"]
+    aimed, said = torch.stack(aimed), torch.stack(said)
+    assert torch.equal(aimed, torch.cat([torch.stack(pointed[t * len(aimed):(t + 1) * len(aimed)]) for t in range(64)], 2))
+    assert torch.equal(said, torch.cat([torch.stack(heard[t * len(said):(t + 1) * len(said)]) for t in range(64)], 2))
+    assert (aimed[..., 0] >= 0).sum() >= 3 and (said[..., 0] >= 0).sum() > 5
+    assert torch.equal(whole[:, :40], moved[:, :40]) and not torch.allclose(whole[:, 40:], moved[:, 40:])
+    whole_near = whole
+    assert torch.allclose(whole[:, :1], plain[:, :1], atol=1e-9) and not torch.allclose(whole[:, 2:16], plain[:, 2:16], atol=1e-6)  # it is read inside the first chunk already
+
+    # with sets loaded inside a chunk (a write's error is taken against the overlay with the sets that are in by then)
+    load_at = torch.tensor([[5, 9], [20, -1], [37, 5]])
+    with torch.no_grad():
+        sheets = torch.randint(0, 256, (3, 2, 48))
+        sheets[0, 1, 20:], sheets[1, 1] = PAD, PAD
+        sets = m.write_sets(sheets)
+        whole = m(idx, sets=sets, load_at=load_at)[0]
+        st, stepped = m.init_state(3, "cpu"), []
+        for t in range(64):
+            for b, s in (load_at == t).nonzero().tolist():
+                st["dM"][b] += sets[b, s]
+            stepped.append(m.step(idx[:, t], st))
+    assert torch.allclose(whole, torch.stack(stepped, 1), atol=1e-9)
+
+    # the passes after the first `max_loops`, run for the tokens that take them alone
+    few = built(near=True, cap=7)
+    ran, inner = [], few.beyond
+    few.beyond = lambda x, rows, *args, **kws: (ran.append(len(rows)), inner(x, rows, *args, **kws))[1]
+    with torch.no_grad():
+        few.halt.bias.fill_(0.4)  # some tokens go on, few enough for `forward` to run them apart
+        whole, info = few(idx)
+        st = few.init_state(3, "cpu")
+        stepped = torch.stack([few.step(idx[:, t], st) for t in range(64)], 1)
+    assert torch.allclose(whole, stepped, atol=1e-9) and info["passes"] == st["passes"] and ran and 2 <= ran[0] <= 64
+
+    # a checkpoint from before the option: no `near` in what it saved, and it runs as it did
+    far.tok = Vocab([chr(97 + i // 26) + chr(97 + i % 26) for i in range(50)])
+    save(far, tmp_path)
+    ck = torch.load(tmp_path / "model.pt")
+    assert ck["cfg"].pop("near") is False
+    torch.save(ck, tmp_path / "model.pt")
+    back = load(tmp_path / "model.pt")  # in 32 bits, as a checkpoint is kept
+    assert not back.c.near and torch.allclose(back(idx)[0].double(), plain, atol=1e-4) and not torch.allclose(whole_near, plain, atol=1e-2)
+
+
+def test_the_read_inside_a_chunk_by_keys_is_the_same_number():
+    """`Overlay.fast_near`, which training sets (the user, 18 November: "Take the improved findings
+    yes"): what a token reads of its chunk's own writes, found by matching its keys with the list
+    of the chunk's writes (`overlap`) and not read off a table of every write's code. In 64
+    bits: `inside`, `nearby` and `nearby_rows` give the table's numbers and gradients on codes
+    that share keys (the case that matters: without shared keys nothing is read); a whole model
+    gives the same outputs, overlay and gradients, also where tokens go past `max_loops` and are
+    run alone (`beyond`, `nearby_rows`); and the pairs made a few at a time (`_Pairs`, `BLOCK`)
+    give the same numbers, with nothing kept for a pair until the backward pass, which is what
+    the form was adopted with ("Work to reduce the memory usage")."""
+    import slm.model as code
+    from torch.nn.functional import normalize
+    kw = dict(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, kv_heads=2,
+              n_pre=2, no_m=True, small_emb=True, after_spot=True, near=True)
+
+    def built(**more):
+        torch.manual_seed(4)
+        m = thoughtful(small(**kw, **more))
+        with torch.no_grad():
+            m.mem.gate.bias.fill_(1.0)  # most tokens write
+        return m
+
+    m = built()
+    mem = m.mem
+    assert not mem.fast_near  # a model as it is loaded reads the table: only training sets it
+    torch.manual_seed(1)
+    q = normalize(torch.randn(3, 16, 32, dtype=torch.double), dim=-1)
+    q[:, 9], q[:, 12] = q[:, 3], q[:, 3] + 0.05 * torch.randn(3, 32, dtype=torch.double)  # a key written again, and one close to it
+    (idx, val), (ridx, rval) = mem.code(q), mem.code(normalize(q + 0.1 * torch.randn_like(q), dim=-1))
+    val, rval = val.detach().requires_grad_(), rval.detach().requires_grad_()
+    v, g, dM = torch.randn(3, 16, 16, dtype=torch.double, requires_grad=True), torch.rand(3, 16, 1, dtype=torch.double), torch.randn(3, 256, 16, dtype=torch.double) * 0.1
+    g[:, -3:] = 0  # padding writes nothing
+    g.requires_grad_()
+    own, at = torch.tensor([0, 2, 2, 1, 0]), torch.tensor([5, 15, 0, 9, 12])
+    block = code.BLOCK
+
+    def read(fast):
+        mem.fast_near = fast
+        near = mem.inside(q, (idx, val), v, g, mem.recall((idx, val), dM))
+        whole = mem.nearby((ridx, rval), *near)
+        rows = mem.nearby_rows((ridx[own, at], rval[own, at]), *near, own, at)
+        assert isinstance(near[0], tuple) == fast and torch.allclose(rows, whole[own, at], atol=1e-12)
+        loss = (whole * torch.arange(whole.numel(), dtype=torch.double).view_as(whole).cos()).sum() + rows.pow(2).sum()
+        return near[1], near[2], whole, rows, *torch.autograd.grad(loss, (val, rval, v, g))
+
+    try:
+        out = {fast: read(fast) for fast in (False, True)}
+        assert all(torch.allclose(a, b, atol=1e-12) for a, b in zip(out[False], out[True]))
+        assert out[True][2].abs().max() > 1e-3 and all(x.abs().max() > 1e-6 for x in out[True][4:])  # something is read, and every gradient is there
+
+        tokens = torch.where(torch.rand(3, 64) < 0.3, VOCAB + torch.randint(0, 50, (3, 64)), torch.randint(0, 256, (3, 64)))
+        for more in ({}, {"cap": 7}):
+            m = built(**more)
+            ran, beyond = [], m.beyond
+            m.beyond = lambda x, rows, *args, **kws: (ran.append(len(rows)), beyond(x, rows, *args, **kws))[1]
+            if more:
+                with torch.no_grad():
+                    m.halt.bias.fill_(0.4)  # some tokens go on past `max_loops`, few enough to be run apart
+            outs = {}
+            for fast in (False, True):
+                m.mem.fast_near = fast
+                m.zero_grad()
+                got, st = m(tokens)
+                (got.double().pow(2).mean() + st["dM"].pow(2).sum()).backward()
+                outs[fast] = got.detach(), st["dM"].detach(), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
+            (a, da, ga), (b, db, gb) = outs[False], outs[True]
+            assert torch.allclose(a, b, atol=1e-9) and torch.allclose(da, db, atol=1e-9) and ga.keys() == gb.keys()
+            assert all(torch.allclose(ga[k], gb[k], atol=1e-9) for k in ga) and bool(ran) == bool(more)
+
+        # the pairs 37 at a time, in many runs: the same numbers and gradients. And what a pass keeps for the backward
+        # pass: for each of the tokens' keys a place and a count, and the runs; nothing for a pair
+        code.BLOCK = 37
+        assert all(torch.allclose(a, b, atol=1e-12) for a, b in zip(out[False], read(True)))
+        got = mem.overlap(ridx.flatten(0, 1), rval.flatten(0, 1), torch.arange(3).repeat_interleave(16), mem.keyed((idx, val)))
+        node = got.grad_fn.next_functions[0][0]  # under the view: `_Pairs`
+        start, n, runs = node.kept[:3]
+        assert type(node).__name__ == "_PairsBackward" and (start.dtype, n.dtype) == (torch.int32, torch.int16) and len(start) == len(n) == 3 * 16 * 8
+        assert len(runs) > 3 and all(0 < size < 37 + 16 for *_, size in runs)
+        assert sum(size for *_, size in runs) == int(n.sum()) > 3 * 16 * 8  # more pairs than the tokens have keys: keys are shared
+        assert not any(torch.is_tensor(x) and len(x) > 3 * 16 * 8 for x in node.kept)
+    finally:
+        mem.fast_near, code.BLOCK = False, block
+
+
+def test_crowding_as_one_sum_a_key_is_the_same_number():
+    """`Overlay.fast_crowd`, which training sets: how crowded each write's key direction is,
+    summed a key instead of read off a table of every token's code. The same crowding, the
+    same overlay written and the same gradients, in 64 bits; and it is not the trivial case
+    (some keys are shared by several writes of a chunk, so some crowding is above 1)."""
+    torch.manual_seed(3)
+    m = lively(small(expand=256, active=8, words=50, in_proj=True, no_m=True, small_emb=True))
+    mem = m.mem
+    with torch.no_grad():
+        mem.gate.bias.fill_(1.0)  # most tokens write
+    q = torch.nn.functional.normalize(torch.randn(6, 16, 32, dtype=torch.double), dim=-1)
+    q[:, 8:] = q[:, :8] + 0.05 * torch.randn(6, 8, 32, dtype=torch.double)  # later tokens with nearly the keys of earlier ones
+    idx, val = mem.code(torch.nn.functional.normalize(q, dim=-1))
+    g = torch.rand(6, 16, 1, dtype=torch.double)
+    plain = mem.crowding(idx, val, g)
+    mem.fast_crowd = True
+    try:
+        fast = mem.crowding(idx, val, g)
+        assert torch.allclose(plain, fast, atol=1e-12) and (plain > 1).sum() > 20 and (val >= 0).all()
+        tokens = torch.where(torch.rand(3, 64) < 0.3, VOCAB + torch.randint(0, 50, (3, 64)), torch.randint(0, 256, (3, 64)))
+        outs = {}
+        for name, on in (("plain", False), ("fast", True)):
+            mem.fast_crowd = on
+            m.zero_grad()
+            out, st = m(tokens)
+            (out.double().pow(2).mean() + st["dM"].pow(2).sum()).backward()
+            outs[name] = out.detach(), st["dM"].detach(), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
+        (a, da, ga), (b, db, gb) = outs["plain"], outs["fast"]
+        assert torch.allclose(a, b, atol=1e-10) and torch.allclose(da, db, atol=1e-10) and float(da.abs().sum()) > 0
+        assert ga.keys() == gb.keys() and all(torch.allclose(ga[k], gb[k], atol=1e-9) for k in ga) and sum(float(v.abs().sum()) > 0 for v in ga.values()) > 10
+    finally:
+        mem.fast_crowd = False
 
 
 def test_exists_names_the_asked_file_and_then_looks_for_it_in_the_listing():
@@ -716,13 +1023,13 @@ def test_exists_names_the_asked_file_and_then_looks_for_it_in_the_listing():
         for t in conv.turns:
             if task_name(t.tid) != "exists":
                 continue
-            asked, res = t.prompt[len("is there a file "):-1], t.toks.index(RES)
+            asked, res = t.plain[len("is there a file "):-1], t.toks.index(RES)
             listing = WORDS.dec(t.toks[res + 1:t.toks.index(END, res)]).split()
             two, chain, spots = WORDS.enc(asked)[:2], t.trace.get(0, ()), t.spots.get(0, ())
             assert t.start == len(t.toks) - len(WORDS.enc(t.answer)) - 1 > res and t.answer == ("yes" if asked in listing else "no")
             assert len(chain) == len(spots) == 2 and set(t.trace) <= {0} and all(said == tuple(two) for said in chain)
             (i, j), found = spots
-            assert t.toks[i:j + 1] == two and j == i + 1 and i == 1 + len(WORDS.enc("is there a file"))  # in the question
+            assert t.toks[i:j + 1] == two and j == i + 1 and i - 1 - len(WORDS.enc(t.prompt[:t.prompt.rindex(asked)].rstrip())) in (0, 1)  # in the question, however it is worded
             assert (found == T.NOWHERE) == (asked not in listing)
             if asked in listing:  # in the listing: the whole name stands there
                 i, j = found
@@ -785,35 +1092,54 @@ def test_a_turn_can_be_scored_by_its_chain_as_well_as_its_answer():
 
 def test_a_closed_loop_can_keep_the_files_the_model_left(monkeypatch):
     """`closed_loop(carry=True)`: a stand-in for the model does everything the expert did, to the
-    files it finds, and spoils one write. Scored turn by turn (each turn starting from the
-    expert's files) that is one wrong turn; with the files kept, every turn after it is wrong
-    until something writes that file again."""
+    files it finds. With the files kept it has every turn right, as it has turn by turn: what
+    the user does to the files between two turns (a file saved, changed, cleaned away) reaches
+    the kept files too. (Until 18 November it did not, and nothing could score past the first
+    such change of a conversation.) Then the stand-in spoils one write. Scored turn by turn
+    (each turn starting from the expert's files) that is one wrong turn; with the files kept,
+    every turn after it is wrong until something writes that file again."""
     import evaluate
     from slm.data import fixed_convs
     m = SLM(small(words=len(WORDS), in_proj=True)).eval()
     m.tok = WORDS
     convs = fixed_convs(4, 1024, 16, "carry", WORDS)
-    writes = [(i, k) for i, c in enumerate(convs) for k, t in enumerate(c.turns[:-3]) if t.fs_after != t.fs_before]
-    spoil = writes[0]
+    assert any(a.fs_after != b.fs_before for c in convs for a, b in zip(c.turns, c.turns[1:])), "no file changes between two turns: the test would show nothing"
 
-    def stand_in(model, streams, state, on_idle, overlay, thr):
-        state["passes"], state["tokens"] = torch.ones(()), torch.ones(())
-        for i, s in enumerate(streams):
-            for k, t in enumerate(convs[i].turns):
-                on_idle(i, s)  # scores the turn before and hands over this one
-                files = {name: text for name, text in s.fs.files.items() if name in t.fs_after or name not in t.fs_before}
-                files.update({name: text for name, text in t.fs_after.items() if t.fs_before.get(name) != text})
-                if (i, k) == spoil:
-                    name = next(name for name, text in t.fs_after.items() if t.fs_before.get(name) != text)
-                    files[name] += " oops"
-                s.fs.files, s.answer, s.turn_done = files, WORDS.enc(t.answer), True
-            on_idle(i, s)
+    def wrong_after(i, k):
+        """The turns that are wrong when the write of turn k is spoiled: up to the turn that writes the file again."""
+        turns = convs[i].turns
+        name = next(name for name, text in turns[k].fs_after.items() if turns[k].fs_before.get(name) != text)
+        for j in range(k + 1, len(turns)):
+            if turns[j - 1].fs_after.get(name) != turns[j].fs_before.get(name) or turns[j].fs_before.get(name) != turns[j].fs_after.get(name):
+                return j - k  # the user, or the turn itself, has written it again
+        return len(turns) - k
 
-    monkeypatch.setattr(evaluate, "run", stand_in)
+    writes = [(i, k) for i, c in enumerate(convs) for k, t in enumerate(c.turns[:-3])
+              if any(t.fs_before.get(name) != text for name, text in t.fs_after.items())]
+    spoil = next(w for w in writes if 2 <= wrong_after(*w) < len(convs[w[0]].turns) - w[1])  # wrong for a while, and then right again
+
+    def stand_in(spoil):
+        def run(model, streams, state, on_idle, overlay, thr):
+            state["passes"], state["tokens"] = torch.ones(()), torch.ones(())
+            for i, s in enumerate(streams):
+                for k, t in enumerate(convs[i].turns):
+                    on_idle(i, s)  # scores the turn before and hands over this one
+                    files = {name: text for name, text in s.fs.files.items() if name in t.fs_after or name not in t.fs_before}
+                    files.update({name: text for name, text in t.fs_after.items() if t.fs_before.get(name) != text})
+                    if (i, k) == spoil:
+                        name = next(name for name, text in t.fs_after.items() if t.fs_before.get(name) != text)
+                        files[name] += " oops"
+                    s.fs.files, s.answer, s.turn_done = files, WORDS.enc(t.answer), True
+                on_idle(i, s)
+        return run
+
     turns = sum(len(c.turns) for c in convs)
     right = lambda score: sum(v for (_, col), v in score.items() if col == 0)
+    monkeypatch.setattr(evaluate, "run", stand_in(None))
+    assert right(evaluate.closed_loop(m, convs)[0]) == turns == right(evaluate.closed_loop(m, convs, carry=True)[0])
+    monkeypatch.setattr(evaluate, "run", stand_in(spoil))
     by_turn, kept = evaluate.closed_loop(m, convs)[0], evaluate.closed_loop(m, convs, carry=True)[0]
-    assert right(by_turn) == turns - 1 and right(kept) < turns - 1
+    assert right(by_turn) == turns - 1 and right(kept) == turns - wrong_after(*spoil)
 
 
 def test_a_chain_is_missed_by_a_wrong_item_a_wrong_place_or_a_thought_too_many():
@@ -842,6 +1168,22 @@ def test_a_chain_is_missed_by_a_wrong_item_a_wrong_place_or_a_thought_too_many()
     s, a = case()
     s[0, 0, 2, 0] = 5  # a thought where the data has no chain: not this score's business
     assert not chain_misses(gold, spot, s, a).any()
+    # The last step of a chain may be left unsaid (18 November): the gate stops at the pass that can already answer.
+    s, a = case()
+    s[1, 0, 0] = -1  # nothing said at the last pass
+    assert not chain_misses(gold, spot, s, a).any()
+    s, a = case()
+    s[1, 0, 0, 0] = 5  # ... but a last step said wrong is a miss
+    assert chain_misses(gold, spot, s, a).tolist() == [[True, False, False]]
+    s, a = case()
+    s[0, 0, 0], a[0, 0, 0] = -1, -1  # ... and so is a step before the last left out, with its place
+    assert chain_misses(gold, spot, s, a).tolist() == [[True, False, False]]
+    s, a = case()
+    s[:, 0, 1], a[:, 0, 1] = -1, -1  # ... and a chain not said at all: only its last step is free
+    assert chain_misses(gold, spot, s, a).tolist() == [[False, True, False]]
+    one, at = none(2, 1, 1, 2), none(2, 1, 1, 2)  # a chain of one step that points: left unsaid, it is its own last step
+    one[0, 0, 0, 0], at[0, 0, 0] = 7, torch.tensor([3, 4])
+    assert not chain_misses(one, at, none(2, 1, 1, 2), none(2, 1, 1, 2)).any()
 
 
 def test_questions_take_their_words_from_long_lists_and_one_word_in_eight_is_held_out():
@@ -864,6 +1206,10 @@ def test_questions_take_their_words_from_long_lists_and_one_word_in_eight_is_hel
         assert set(re.findall(r"[a-z]+", prompt)) <= set(T.WORDS) | T.STOP
     known = set(T.PEOPLE + T.THINGS + T.ANIMALS + T.NAMES) | set(T.WORDS)
     grammar = set("has have had an is the gave to likes like does who what color where in on under by near".split()) | set(T.COLORS + T.FOODS) | {x for s in T.SPOTS for x in s.split()}
+    words = lambda forms: {x for form in forms for x in re.findall(r"[a-z]+", re.sub(r"\{\d*\}", " ", form))}
+    wordings = words(form for forms in T.WORDED.values() for form in forms) | words(T.LEADS + T.ASKS)  # the ways a question is asked, and what may stand before it
+    assert not any(T.held(x) for x in wordings - T.TAUGHT) and wordings | words(form for forms in T.UNSEEN.values() for form in forms) <= set(WORDS.words)
+    grammar |= wordings
     seen = Counter()
     for split in ("train", "held"):
         T.SPLIT = split
@@ -876,10 +1222,15 @@ def test_questions_take_their_words_from_long_lists_and_one_word_in_eight_is_hel
                 text = made[0].lower() + " " + chain(w)[0] + " " + bigger(w)[0] + " " + T.deref(w)[0]
                 drawn = {x for x in re.findall(r"[a-z]+", text) if len(x) > 1} - grammar - T.STOP - known
                 assert drawn <= set(WORDS.words) and all(T.held(x) == (split == "held") for x in drawn), sorted(x for x in drawn if T.held(x) != (split == "held"))[:5]
+                if split == "held":  # ... and no word training shows whatever `held` says: a word of a short list, or one a question is written with
+                    shown = ({x for x in re.findall(r"[a-z]+", text) if len(x) > 1} - grammar - T.STOP) & T.TAUGHT
+                    assert not shown, sorted(shown)[:5]
                 seen[split] += bool(drawn)
         finally:
             T.SPLIT = "train"
     assert seen["train"] > 200 and seen["held"] > 250, seen
+    lists = set(T.WORDS + T.NAMES + T.PEOPLE + T.THINGS + T.ANIMALS)
+    assert lists <= T.TAUGHT and sum(map(T.held, lists)) >= 14  # the short lists hold held-out words, and training draws them
 
 
 def test_sums_are_thought_out_a_column_a_pass():
@@ -902,9 +1253,10 @@ def test_sums_are_thought_out_a_column_a_pass():
         (sa, sb), base = (str(a), str(b)), prompt.index(f"{a} {op} {b}")
         pos = lambda ch: len(WORDS.enc(prompt[:ch]))  # the token a character of the prompt is
         assert WORDS.dec([toks[pos(base + len(sa) + 1)]]) == op
-        assert answer == str(a + b if op == "+" else a - b) and set(w.trace) == set(w.spots) == set(range(answer.startswith("-"), len(answer)))
+        assert answer == str(a + b if op == "+" else a - b) and set(w.trace) == set(w.spots) == set(range(len(answer)))
         for at, chain in w.trace.items():
             carry, column, cols, spots = 0, [], max(len(str(a)), len(str(b))), w.spots[at]
+            sign = answer.startswith("-") and at == 0  # the "-": a - b itself through every column, and what the last one borrows
             assert len(chain) == len(spots) >= 2 and [WORDS.dec([t]) for t in chain[0]] == ["0"]  # nothing read yet: the carry it starts with
             for k in range(1, len(chain)):
                 d, c = (int(WORDS.dec([t])) for t in chain[k])
@@ -916,7 +1268,7 @@ def test_sums_are_thought_out_a_column_a_pass():
                     assert j == (pos(base + len(sa) + 3 + len(sb) - 1 - col) if has_b else pos(base + len(sa) + 1))  # b's digit, or the sign
                     up, low = digit(i) if has_a else 0, digit(j) if has_b else 0
                     seen["one number is shorter"] += not (has_a and has_b)
-                    if op == "-" and a < b:
+                    if op == "-" and a < b and not sign:  # the digits of a difference below zero are those of b - a
                         up, low = low, up
                     total = up + low + carry if op == "+" else up - low - carry
                     assert (d, c) == (total % 10, int(not 0 <= total <= 9))
@@ -927,10 +1279,47 @@ def test_sums_are_thought_out_a_column_a_pass():
                     carry, column = 0, column + [(i, j, 1)]
                 else:  # stepping back down: a column that came to nothing is behind, this one's digit is said again, its place pointed at
                     assert column[-1][2] == 0 and c == 0 and (*spots[k], d) == column[2 * len(column) - 1 - k]
+            if sign:
+                assert len(chain) == cols + 1 and c == 1  # it borrows out of the last column: a is the smaller
+                seen["the sign"] += 1
+                continue
             assert str(d) == answer[at]
             seen["carried out" if op == "+" and len(chain) > cols + 1 else "stepped down" if len(chain) > cols + 1 else "a later digit" if at > answer.startswith("-") else "first digit"] += 1
         seen["negative"] += answer.startswith("-")
+        assert (0 in w.trace) and (not answer.startswith("-") or len(w.trace[0]) == cols + 1)
     assert all(seen[k] > 20 for k in ("carried out", "stepped down", "a later digit", "first digit", "negative", "one number is shorter")), seen
+    assert seen["the sign"] == seen["negative"]
+
+
+def test_a_product_is_worked_a_column_a_pass():
+    """`23 * 4`: as a sum, from the right. A pass points at the next digit of the first number and
+    at the one digit of the second; the pass after it says that column's digit and what it
+    carries, 0 to 8; what the last column carries is said in a pass of its own."""
+    r, seen = random.Random(0), Counter()
+    for _ in range(300):
+        w = World(r, tok=WORDS)
+        prompt, policy = t_mul(w)
+        a, b = map(int, re.search(r"(\d+) \* (\d+)", prompt).groups())
+        answer, toks = policy(None), WORDS.enc(prompt)
+        digit = lambda i: int(WORDS.dec([toks[i]]))
+        assert answer == str(a * b) and 2 <= b <= 9 and set(w.trace) == set(w.spots) == set(range(len(answer)))
+        for at, chain in w.trace.items():
+            carry, cols, spots = 0, len(str(a)), w.spots[at]
+            assert len(chain) == len(spots) >= 2 and [WORDS.dec([t]) for t in chain[0]] == ["0"]
+            for k in range(1, len(chain)):
+                d, c = (int(WORDS.dec([t])) for t in chain[k])
+                i, j = spots[k - 1]
+                if k <= cols:
+                    assert digit(i) == a // 10 ** (k - 1) % 10 and digit(j) == b
+                    total = digit(i) * b + carry
+                    assert (d, c) == (total % 10, total // 10)
+                    carry = c
+                else:  # the product is a digit longer than the first number
+                    assert k == cols + 1 and carry and (d, c) == (carry, 0) and spots[k] == spots[k - 1]
+                    seen["carried out"] += 1
+            assert str(d) == answer[at]
+        seen["two digits"] += a > 9
+    assert seen["carried out"] > 50 and seen["two digits"] > 200, seen
 
 
 def test_a_test_can_ask_with_one_part_of_the_word_list():
@@ -958,6 +1347,7 @@ def test_sums_and_sorting_are_tasks_of_their_own():
             a, b = map(int, re.search(rf"(\d+) \{op} (\d+)", prompt).groups())
             assert policy(None) == str({"+": a + b, "-": a - b, "*": a * b}[op])
         prompt, policy = t_sort(w)
+        prompt = first(w, prompt)
         assert prompt.startswith("sort ") and policy(None).split() == sorted(prompt.split()[1:])
         assert not re.search(r"\d [-+*] \d", t_arith(w)[0]) and not t_str(w)[0].startswith("sort ")
     names = [name for name, _, _ in __import__("slm.tasks", fromlist=["TASKS"]).TASKS]
@@ -1183,24 +1573,39 @@ def test_the_word_before_is_asked_for_alone():
 def test_passages_use_listed_words_and_hold_their_answers():
     """Plain-English questions are made of words on the list (nothing is spelled out), the answer
     to a who / what / where question stands in the passage, and yes and no are as common."""
-    r, yes, no = random.Random(0), 0, 0
+    import slm.tasks as T
+    r, yes, no, unsaid, unstated = random.Random(0), 0, 0, 0, 0
     w = World(r, 0, WORDS)
     for _ in range(600):
-        w.trace = {}
+        w.trace, w.spots = {}, {}
         prompt, policy = t_passage(w)
-        answer = policy(None)
+        answer, prompt = policy(None), T.first(w, prompt)
         if answer in ("yes", "no"):  # its thoughts are words of the passage: what it says about the thing asked
             assert 1 <= len(w.trace[0]) <= STEPS and all(WORDS.dec(list(item)).strip() in prompt[:prompt.rindex(". ") + 1].lower() for item in w.trace[0])
         assert all(word.lower() in WORDS for word in re.findall("[A-Za-z]+", prompt)) and len(WORDS.enc(prompt)) <= 64
         passage = prompt[:prompt.rindex(". ") + 1]
         yes, no = yes + (answer == "yes"), no + (answer == "no")
+        if answer == "it does not say" and prompt[len(passage) + 1:].lower().startswith("does "):  # a liking the passage does not state: it says
+            who, food = re.fullmatch(r"does (\w+) like (\w+)\?", prompt[len(passage) + 1:].lower()).groups()  # what they do like, and that somebody else likes this
+            liked = dict(re.findall(r"(\w+) likes (\w+)\.", passage.lower()))
+            assert liked[who] != food and food in liked.values() and [WORDS.dec(list(item)).strip() for item in w.trace[0]] == [liked[who]] and not w.spots
+            unstated += 1
+            continue
+        if answer == "it does not say":  # ... or the passage has no sentence that says it of the thing asked about, and the first pass points at nothing
+            q = prompt[len(passage) + 1:].lower()
+            x, unsaid = q.rstrip("?").split()[-1], unsaid + 1
+            says = (rf" has an? \w+ {x}\.| gave the {x} to " if q.startswith("who has") else rf" likes {x}\." if q.startswith("who likes") else
+                    rf" has an? \w+ {x}\.|The {x} is (?!in |on |under |by )" if q.startswith("what color") else rf"The {x} is (in|on|under|by) ")
+            assert not re.search(says, passage) and w.spots[0] == (T.NOWHERE,) and [WORDS.dec(list(item)).strip() for item in w.trace[0]] == [x]
+            continue
         assert answer in ("yes", "no") or answer in passage
         if " gave the " in prompt and "have the" in prompt.lower():  # asked of a thing that changed hands
             giver, thing, taker = re.search(r"(\w+) gave the (\w+) to (\w+)\.", prompt).groups()
             asked = re.search(r"oes (\w+) have the (\w+)\?", prompt).groups()
             if asked[1] == thing and asked[0] in (giver, taker):
                 assert answer == ("yes" if asked[0] == taker else "no")
-    assert 80 < yes < 160 and 80 < no < 160 and abs(yes - no) < 50  # two questions in five are yes / no
+    assert 80 < yes < 160 and 60 < no + unstated < 160 and abs(yes - no - unstated) < 50 and unstated > 5, (yes, no, unstated)  # two questions in five are yes / no
+    assert 30 < unsaid < 140, unsaid  # and some of the who / what color / where questions ask what the passage does not say
 
 
 def test_every_digit_of_a_variable_answer_is_found_through_the_chain():
@@ -1211,7 +1616,7 @@ def test_every_digit_of_a_variable_answer_is_found_through_the_chain():
         w.trace, w.spots = {}, {}
         prompt, policy = task(w)
         answer = policy(None)
-        *stmts, asked = prompt.rstrip("?").split(". ")
+        *stmts, asked = first(w, prompt).rstrip("?").split(". ")
         ref = dict(st.split("=") for st in stmts)
         at, path = asked, []
         while not ref[at].isdigit():
@@ -1235,18 +1640,20 @@ def test_questions_that_have_to_be_told_apart_are_tasks_of_their_own():
     def ask(task):
         w.trace = {}
         prompt, policy = task(w)
+        prompt = first(w, prompt)
         answer, said = policy(None), prompt[:prompt.rindex(". ") + 1]
         q, thoughts = prompt[len(said) + 1:].lower(), [WORDS.dec(list(item)).strip() for item in w.trace.get(0, ())]
-        x = q.split()[-1].rstrip("?")
-        assert (answer in said or answer in ("yes", "no")) and len(WORDS.enc(prompt)) <= 64
+        x, lost = q.split()[-1].rstrip("?"), answer == "it does not say" and not q.startswith("does ")  # the passage does not say it: the thing is the one thought
+        assert (answer in said or answer in ("yes", "no") or lost or q.startswith("does ")) and len(WORDS.enc(prompt)) <= 64 and (not lost or thoughts == [x])
         if q.startswith("who"):
-            assert thoughts[0] == x and thoughts[-1] == answer.lower()
+            assert thoughts[0] == x and (lost or thoughts[-1] == answer.lower())
             return "who", len(re.findall(" likes " if "likes" in q else " has an? ", said)) > 1
         if q.startswith("what color"):
             assert thoughts == [x]
-            return "color", bool(re.search(rf" has an? \w+ {x}\.", said)) and len(re.findall(r" has an? \w+ \w+\.|The \w+ is \w+\.", said)) > 1
+            return "color", (lost or bool(re.search(rf" has an? \w+ {x}\.", said))) and len(re.findall(r" has an? \w+ \w+\.|The \w+ is \w+\.", said)) > 1
         if q.startswith("where"):
-            return "where", len(re.findall(rf"The \w+ is {answer.split()[0]} ", said)) > 1
+            assert thoughts == [x]
+            return "where", len(re.findall(r"The \w+ is (in|on|under|by) ", said) if lost else re.findall(rf"The \w+ is {answer.split()[0]} ", said)) > 1
         return "", False
 
     for _ in range(300):
@@ -1287,3 +1694,627 @@ def test_a_pass_can_say_several_tokens():
     third = torch.log_softmax(m.slot(h[0, 0, 4], 2) @ table.T, -1)
     assert torch.allclose(m.loss(idx, ones, ones.bool(), p_seq=1.0, thoughts=one)[0] - first, -third[9] / 62, atol=1e-6)  # the pass counts in full
     assert not torch.allclose(m.slot(h[0, 0, 4], 2), h[0, 0, 4]) and torch.allclose(m.slot(h[0, 0, 4], 2).norm(), h[0, 0, 4].norm())
+
+
+
+def test_a_rule_can_need_a_thing_not_to_be_true():
+    """`chain_not`: half the rules with a second thing need it NOT to be true. The answer is what
+    the statements give when they are worked out from scratch (what is said, what plain rules
+    give from it, then the rules with two things), and the chain names every second thing on
+    its way, says what gives it where it is not said outright, and ends where a rule cannot be
+    taken: at a `not` thing that is true, as at an `and` thing that is not."""
+    from slm.tasks import both, laid
+    w, kinds, plain = World(random.Random(3), 0, WORDS), Counter(), 0
+    for _ in range(500):
+        prompt, answer, kind, path, met = both(w, nots=0.5)
+        *stmts, start, asked = prompt.rstrip("?").split(". ")
+        plain += " not " not in prompt  # a set whose one rule with a second thing came out without a `not` can stay so
+        assert len(WORDS.enc(prompt)) <= 120
+        true = {st.split()[0] for st in stmts + [start] if st.endswith(" is true")}
+        rules = [(st[3:].split(" then ")[0].split(" and "), st.split(" then ")[1]) for st in stmts if st.startswith("if ")]
+        for two in (False, True):  # the second things follow from plain rules alone, so they are settled before a rule asks for one
+            while True:
+                more = {y for need, y in rules if (len(need) == 2) <= two and y not in true
+                        and all((x[4:] not in true) if x.startswith("not ") else (x in true) for x in need)}
+                if not more:
+                    break
+                true |= more
+        assert answer == ("yes" if asked.split()[1] in true else "no"), prompt
+        steps, spots, does = laid(w, prompt, path, met)
+        assert len(steps) == len(does) and (not steps or len(spots) == len(steps)) and len(steps) <= 7
+        for said_, what in zip(steps, does):  # a `not` thing that is named is one the rule is written with
+            if what.endswith("the rule needs it not to be true"):
+                assert f" not {said_} " in prompt
+        ends = met["end"].split(":")[0], met["blocked"]
+        assert ends in (("yes", False), ("no", False), ("no", True), ("no", "not")) and (answer == "yes") == (ends[0] == "yes")
+        if met["blocked"] == "not":  # the chain ends at a thing that is true: said outright, or what gives it is
+            last = str(path[-1]).split()
+            assert last[-1] in true and (len(last) == 1 or last[0] in true) and spots[-1] == NOWHERE
+        kinds[kind.split(",")[0] if kind.startswith("yes") else kind.replace(", hard", "")] += 1
+    assert kinds["yes"] > 150 and kinds["no, a rule's second thing is true and must not be"] > 40 and kinds["no, a rule lacks its second thing"] > 40, kinds
+    assert plain < 50 and abs(kinds["no, a rule's second thing is true and must not be"] - kinds["no, a rule lacks its second thing"]) < 30, (plain, kinds)  # the two ways a chain is stopped are as common
+
+
+def test_a_chain_can_look_up_then_compare_then_choose():
+    """`var_if`: a variable is followed to its number, a pass for each variable on the way; then
+    that number is compared with the one in the question as a difference is worked (18 November):
+    a pass says 0 and points at the two units digits, the variable's where it stands in its
+    statement and the question's; each pass after it says the column's digit and what it borrows
+    and points at the next column; the last borrow tells which is smaller. Where a word is
+    asked for, whether the comparison holds is a step of its own before the word. A number that
+    is not a token a digit, or a chain too long, keeps the layout of before: the number, then
+    that step."""
+    from slm.tasks import t_var_if
+    w, seen = World(random.Random(4), 0, WORDS), Counter()
+    for _ in range(400):
+        w.trace, w.spots = {}, {}
+        prompt, policy = t_var_if(w)
+        answer = policy(None)
+        *stmts, q = first(w, prompt).split(". ")
+        ref = dict(st.split("=") for st in stmts)
+        m = (re.fullmatch(r"if (\S+) ([<>]) (\S+) say (\S+) else say (\S+)", q) or re.fullmatch(r"is (\S+) ([<>]) (\S+)\?", q)
+             or re.fullmatch(r"say (\S+) if (\S+) ([<>]) (\S+) else (\S+)", q))
+        g = m.groups()
+        a, op, b, x, y = (*g[1:4], g[0], g[4]) if q.startswith("say ") else g if q.startswith("if ") else (*g, "yes", "no")
+        var = b if a.isdigit() else a
+        at, path = var, []
+        while not ref[at].isdigit():
+            at = ref[at]
+            path.append(at)
+        value = lambda v: int(v) if v.isdigit() else int(ref[at])
+        assert path and (a.isdigit()) != (b.isdigit()) and value(a) != value(b)
+        holds = value(a) < value(b) if op == "<" else value(a) > value(b)
+        assert answer == (x if holds else y)
+        step = [] if q.startswith("is ") else ["yes" if holds else "no"]  # asked for a word: the comparison is a step
+        said = [WORDS.dec(list(item)).replace(" ", "") for item in w.trace[0]]
+        assert set(w.trace) == {0}
+        if w.spots:  # the comparison worked: v - n through every column
+            v, n = int(ref[at]), int(a if a.isdigit() else b)
+            cols, borrow, toks = max(len(str(v)), len(str(n))), 0, WORDS.enc(prompt)
+            digit = lambda i: int(WORDS.dec([toks[i]]))
+            spots = w.spots[0]
+            assert len(spots) == len(said) and said[:len(path) + 1] == path + ["0"] and said[len(path) + 1 + cols:] == step
+            assert all(sp == QUIET for sp in spots[:len(path)]) and all(sp == QUIET for sp in spots[len(path) + 1 + cols:])
+            for col in range(cols):
+                i, j = spots[len(path) + col]  # the pass before the one that says this column points at its two digits
+                dv, dn = v // 10 ** col % 10, n // 10 ** col % 10
+                assert i < j and (digit(i) == dv if col < len(str(v)) else digit(i + 1) == int(str(v)[0]))
+                assert digit(j) == dn if col < len(str(n)) else digit(j + 1) == int(str(n)[0])
+                total = dv - dn - borrow
+                borrow = int(total < 0)
+                assert said[len(path) + 1 + col] == f"{total % 10}{borrow}"
+            assert borrow == (v < n) and spots[len(path) + cols] == spots[len(path) + cols - 1]
+            seen["worked"] += 1
+        else:
+            assert said == path + [ref[at]] + step
+        assert len(w.trace[0]) <= STEPS
+        assert x not in ref and y not in ref and len(WORDS.enc(prompt)) <= 120
+        seen[answer if answer in ("yes", "no") else "word", len(path) > 1] += 1
+    assert seen["yes", False] + seen["yes", True] > 30 and seen["no", False] + seen["no", True] > 30 and seen["word", True] > 60, seen
+    assert seen["worked"] > 250, seen  # most chains fit the passes of the first stage
+
+
+def test_a_plain_if_says_whether_the_comparison_holds_before_it_says_the_word():
+    """`if a > b say x else say y`: which number is smaller is worked as a difference is (18
+    November, `lesser`): a pass says 0 and points at the two units digits, each pass after it
+    says the column's digit of a - b and what it borrows and points at the next column; then
+    "yes" or "no" is a step of its own, then the word (17 November: asked of one pass, a model
+    that could compare still took two and missed the word one time in ten)."""
+    from slm.tasks import t_if
+    w, seen, worked = World(random.Random(6), 0, WORDS), Counter(), 0
+    for _ in range(300):
+        w.trace, w.spots = {}, {}
+        prompt, policy = t_if(w)
+        a, op, b, x, y = re.fullmatch(r"if (\d+) ([<>]) (\d+) say (\S+) else say (\S+)", first(w, prompt)).groups()
+        holds = int(a) < int(b) if op == "<" else int(a) > int(b)
+        assert policy(None) == (x if holds else y) and x != y and set(w.trace) == {0}
+        said = [WORDS.dec(list(item)).replace(" ", "") for item in w.trace[0]]
+        if w.spots:
+            (a, b), borrow, toks, spots = (int(a), int(b)), 0, WORDS.enc(prompt), w.spots[0]
+            cols, digit = max(len(str(a)), len(str(b))), lambda i: int(WORDS.dec([toks[i]]))
+            assert len(said) == len(spots) == cols + 2 and said[0] == "0" and said[-1] == ("yes" if holds else "no") and spots[-1] == QUIET
+            for col in range(cols):
+                i, j = spots[col]
+                da, db = a // 10 ** col % 10, b // 10 ** col % 10
+                assert i < j and (col >= len(str(a)) or digit(i) == da) and (col >= len(str(b)) or digit(j) == db)
+                total = da - db - borrow
+                borrow = int(total < 0)
+                assert said[1 + col] == f"{total % 10}{borrow}"
+            assert borrow == (a < b) and spots[cols] == spots[cols - 1]
+            worked += 1
+        else:  # numbers that are not a token a digit: the operator, then whether it holds
+            assert said == [op, "yes" if holds else "no"]
+        seen[holds, prompt.lower().split()[0] in ("if", "say")] += 1  # asked as it was until 17 November, or another way
+    assert min(seen.values()) > 30 and len(seen) == 4, seen
+    assert worked > 250
+
+
+def test_a_comparison_of_two_numbers_is_worked_as_a_difference():
+    """`is 6 < 634?` (`arith`, 18 November): as a plain `if` and `var_if`, by `lesser`. The answer is
+    the pass after the last column."""
+    from slm.tasks import lesser
+    r, seen = random.Random(2), Counter()
+    for _ in range(900):
+        w = World(r, tok=WORDS)
+        prompt, policy = t_arith(w)
+        kind, about, _ = w.q
+        if kind != "cmp":
+            continue
+        a, b, op = about[:3]
+        assert policy(None) == ("yes" if (a < b if op == "<" else a > b) else "no") and set(w.trace) == {0}
+        said = [WORDS.dec(list(item)).replace(" ", "") for item in w.trace[0]]
+        if not w.spots:  # a shorter first number that opens the prompt has no token before it to rest on
+            assert said == [op]
+            seen["operator"] += 1
+            continue
+        cols, borrow, toks, spots = max(len(str(a)), len(str(b))), 0, WORDS.enc(prompt), w.spots[0]
+        digit = lambda i: int(WORDS.dec([toks[i]]))
+        assert said[0] == "0" and len(said) == len(spots) == cols + 1
+        for col in range(cols):
+            i, j = spots[col]
+            da, db = a // 10 ** col % 10, b // 10 ** col % 10
+            assert i < j and (col >= len(str(a)) or digit(i) == da) and (col >= len(str(b)) or digit(j) == db)
+            total = da - db - borrow
+            borrow = int(total < 0)
+            assert said[1 + col] == f"{total % 10}{borrow}"
+        assert borrow == (a < b)
+        seen["worked"] += 1
+    assert seen["worked"] > 150 and seen["worked"] > 4 * seen["operator"], seen
+    assert lesser(12, 7, None, (5, 5)) is None and lesser(12, 7, (2, 3), (5, 5)) == (["0", "51", "00"], [(3, 5), (2, 4), (2, 4)])  # 2 - 7 borrows; then 1 - 0 - 1: not smaller
+
+
+def test_a_count_is_kept_as_a_running_number():
+    """`count 2 in 12232` (18 November): a pass says how many it has counted so far and points at
+    the next two characters of the string; the pass after it has the count and the two
+    characters. A string of odd length gives its first character a stretch of its own, which
+    starts on the token before it. The last pass says the total, and the answer is that."""
+    r, seen = random.Random(3), Counter()
+    for _ in range(1500):
+        w = World(r, tok=WORDS)
+        prompt, policy = t_str(w)
+        m = re.fullmatch(r"count (\d) in (\d+)", first(w, prompt))
+        if not m:
+            continue
+        (c, text), answer = m.groups(), policy(None)
+        assert answer == str(text.count(c))
+        if not w.trace:
+            seen["no chain"] += 1
+            continue
+        said, spots, toks = [WORDS.dec(list(item)).strip() for item in w.trace[0]], w.spots[0], WORDS.enc(prompt)
+        assert set(w.trace) == {0} and said[0] == "0" and said[-1] == answer and len(said) == len(spots) == (len(text) + 1) // 2 + 1
+        read = ""
+        for k in range(1, len(said)):
+            i, j = spots[k - 1]
+            assert j == i + 1
+            read += WORDS.dec([toks[j]]).strip() if len(text) % 2 and k == 1 else WORDS.dec(list(toks[i:j + 1])).replace(" ", "")
+            assert said[k] == str(read.count(c))
+        assert read == text and spots[-1] == spots[-2]
+        seen["odd" if len(text) % 2 else "even"] += 1
+    assert seen["odd"] > 50 and seen["even"] > 50 and seen["no chain"] < 20, seen
+
+
+def test_training_conversations_can_be_about_a_few_things_and_ask_for_a_fact_at_once():
+    """What only the training stream draws (`slm.data` passes `NARROW` and `NEAR`; scoring passes
+    nothing, and its conversations are what they were): a conversation about one to four tasks,
+    and a fact asked for in the turn after it was told, or later in the same chunk."""
+    from slm.tasks import INVIEW, NARROW, NEAR
+    assert 0 < NARROW < 0.5 and 0 < NEAR <= 1 and 0 < INVIEW < NEAR
+    kinds = lambda conv: {task_name(t.tid).split("/")[0] for t in conv.turns}
+    plain = [conversation(random.Random(i), 512, 128, WORDS) for i in range(40)]
+    few = [conversation(random.Random(i), 512, 128, WORDS, narrow=1.0) for i in range(40)]
+    assert sum(len(kinds(c)) for c in few) < 0.5 * sum(len(kinds(c)) for c in plain)
+    assert sum(len(kinds(c)) <= 4 for c in few) > 20 and min(len(c.turns) for c in few) > 2  # the few fall back on every task when they need what none of them makes
+    def at_once(convs):
+        n = 0
+        for conv in convs:
+            for told, asked in zip(conv.turns, conv.turns[1:]):
+                if task_name(told.tid) == "remember" and task_name(asked.tid).startswith("recall") and "recall_write" not in task_name(asked.tid):
+                    key = re.search(r"(\w+ \w+) is \S+$|remember (?:that )?(\w+ \w+)", first_fact(told))
+                    n += bool(key) and any(k and k in asked.prompt for k in key.groups())
+        return n
+    first_fact = lambda t: t.plain
+    assert at_once([conversation(random.Random(i), 512, 128, WORDS, near=1.0) for i in range(40)]) > 3 * max(1, at_once(plain))
+
+
+def test_training_draws_by_weights_and_has_no_boosts():
+    """`slm.tasks.TRAIN` (the user, 17 November): fundamentals weigh more, follow-ons less, and no
+    task is drawn at many times its weight to force it. The evaluation sets keep `TASKS`' weights."""
+    from slm.tasks import CUM, TASKS, TRAIN, boosted
+    weight = {name: w for name, _, w in TASKS}
+    assert (TRAIN["add"], TRAIN["sub"], TRAIN["mul"], TRAIN["chain_multi"]) == (2, 2, 4, 8)
+    assert TRAIN["if"] == TRAIN["arith"] == TRAIN["order"] == 4 and len(TRAIN) == 7  # comparing: 2% of the turns each
+    assert "chain_and" not in TRAIN and "chain_not" not in TRAIN and (weight["chain_and"], weight["chain_not"]) == (6, 3)
+    assert max({**weight, **TRAIN}.values()) <= 16 and all(TRAIN[k] <= 4 * weight[k] for k in TRAIN)
+    assert CUM[-1] == sum(weight.values()) == 196 and boosted(TRAIN)[-1] == 196 + sum(TRAIN[k] - weight[k] for k in TRAIN)  # (186 until the three logic tasks of 18 November: 3 + 4 + 3)
+
+
+def test_what_can_be_read_off_the_surface_does_not_answer_the_questions():
+    """The shortcuts the review of 17 November measured (docs/reviews/2026-11-17-data-generators-opus.md),
+    each a way to answer most of a task's questions without the steps it is there to teach, are
+    near chance: the number nearest the asked variable, or the first one; the pair stated the
+    other way round; the last rule of a chain alone; a word that is not in the passage."""
+    from slm.tasks import both, deref, var_if
+    w = World(random.Random(11), 0, WORDS)
+    last = first = 0
+    for _ in range(600):  # a variable's number is not the one stated last before it, nor the first (82% and 65% in the order they were made)
+        prompt, val, _, _, q = deref(w)
+        stmts = [st.split("=") for st in prompt.rsplit(". ", 1)[0].split(". ")]
+        nums = [v for _, v in stmts if v.isdigit()]
+        before = [v for _, v in stmts[:[k for k, _ in stmts].index(q) + 1] if v.isdigit()]
+        last, first = last + (before[-1:] == [val]), first + (nums[0] == val)
+    assert last / 600 < 0.6 and first / 600 < 0.6, (last, first)
+    near = first = 0
+    for _ in range(600):  # nor does the number nearest the one in the question, or the first, settle the comparison (87% each)
+        prompt, answer, _, steps = var_if(w)
+        body, q = prompt.rsplit(". ", 1)
+        nums = [int(v) for st in body.split(". ") for v in [st.split("=")[1]] if v.isdigit()]
+        a, op, b = re.search(r"(\w+) ([<>]) (\w+)", q).groups()
+        n, left = int(a if a.isdigit() else b), not a.isdigit()
+        holds = lambda v: (v < n) == ((op == "<") == left)
+        near, first = near + (holds(min(nums, key=lambda x: abs(x - n))) == holds(int(steps[-1]))), first + (holds(nums[0]) == holds(int(steps[-1])))
+        assert len(nums) > 1 and int(steps[-1]) in nums
+    assert 0.38 < near / 600 < 0.65 and 0.38 < first / 600 < 0.62, (near, first)
+    back, fore, no = 0, 0, 0
+    for _ in range(800):  # "is a > b?": `b > a` stands in the statements of a "no" as often as `a > b` in those of a "yes" (61% against 23%)
+        prompt, answer, _, _ = bigger(w)
+        *said, ask = prompt.split(". ")
+        a, b = ask[3:-1].split(" > ")
+        no, back, fore = no + (answer == "no"), back + (answer == "no" and f"{b} > {a}" in said), fore + (answer == "yes" and f"{a} > {b}" in said)
+    assert abs(back / no - fore / (800 - no)) < 0.1 and back / no < 0.3, (back, fore, no)
+    for nots in (0.0, 0.5):  # a chain that a rule stops is stopped at any rule of its way, not mostly at the last (which checking alone answered 92%)
+        late, long = 0, 0
+        for _ in range(1200):
+            prompt, answer, kind, path, met = both(w, nots=nots)
+            if not kind.startswith("no, a rule"):  # the questions asked along the way to the asked thing, with a rule on it that cannot be taken
+                continue
+            *stmts, given, asked = prompt.rstrip("?").split(". ")
+            rules = [([x[4:] if x.startswith("not ") else x for x in st[3:].split(" then ")[0].split(" and ")], st.split(" then ")[1]) for st in stmts if st.startswith("if ")]
+            dist, front = {given.split()[0]: 0}, [given.split()[0]]
+            while front:  # how many rules lead from the given thing to the asked one
+                x = front.pop(0)
+                for need, y in rules:
+                    if x in need and y not in dist:
+                        dist[y] = dist[x] + 1
+                        front.append(y)
+            taken = sum(step.startswith(("a plain rule", "a rule whose second thing")) for step in met["steps"])
+            if dist[asked.split()[1]] > 1:
+                long, late = long + 1, late + (taken + 1 == dist[asked.split()[1]])
+        assert long > 150 and late / long < 0.47, (nots, late, long)
+    for task in (t_who, t_color, t_where):  # "it does not say" is mostly asked of a thing that IS in the passage, in another kind of sentence (8-36% before)
+        lost = there = 0
+        for _ in range(500):
+            w.trace, w.spots = {}, {}
+            prompt, policy = task(w)
+            if policy(None) == "it does not say":
+                body, q = prompt[:prompt.rindex(". ") + 1], prompt[prompt.rindex(". ") + 2:]
+                lost, there = lost + 1, there + bool(re.search(rf"\b{q.rstrip('?').split()[-1]}\b", body))
+        assert 75 < lost < 175 and there / lost > 0.55, (lost, there)
+    start = yes = 0
+    for _ in range(800):  # and a chain's "yes" does not start at the head of its run more often than a "no" (it told yes at 67-70%)
+        prompt, answer, _, _, a = chain(w)
+        ends = {st.split(" then ")[1] for st in prompt.split(". ") if st.startswith("if ")}
+        start, yes = start + ((a not in ends) == (answer == "yes")), yes + (answer == "yes")
+    assert 0.4 < start / 800 < 0.6, (start, yes)
+
+
+def test_questions_about_numbers_alone_have_a_held_out_share_too():
+    """`aside`: one pair of numbers in eight (to add, subtract, multiply or compare), one number in
+    eight asked for even or odd, and one expression of true and false in eight are never asked
+    in training; the held-out split asks only those. These tasks have few questions, and a test
+    drawn like the training asks what training asked."""
+    import zlib
+    import slm.tasks as T
+    kept = lambda *xs: zlib.crc32(" ".join(map(str, sorted(xs))).encode()) % 8 == 0  # a pair counts in either order
+    w, seen = World(random.Random(0), 0, WORDS), Counter()
+    for split in ("train", "held"):
+        T.SPLIT = split
+        try:
+            for _ in range(300):
+                assert kept(*T.operands(w.r)) == (split == "held")
+                assert kept(*map(int, re.findall(r"\d+", t_mul(w)[0]))) == (split == "held")
+                p = first(w, T.t_bool(w)[0])
+                assert kept(p[5:] if p.startswith("eval ") else p[8:-1] if p.startswith("what is ") else p[:-4]) == (split == "held")
+                even = re.fullmatch(r"is (\d+) (?:even|odd)\?", first(w, t_arith(w)[0]))
+                assert not even or kept(even.group(1)) == (split == "held")
+                seen[split] += bool(even)
+                prompt = t_add(w)[0]
+                assert kept(*map(int, re.findall(r"\d+", prompt))) == (split == "held")
+                # the same questions asked by other tasks: in a file, behind a variable, in an `if`
+                text = T.expr(w.r, 2)[0]
+                assert kept(*map(int, re.findall(r"\d+", text)) if text[0].isdigit() else (text,)) == (split == "held")
+                assert kept(*map(int, re.findall(r"\d+", T.t_if(w)[0]))) == (split == "held")
+                prompt, _, _, steps = T.var_if(w)  # the variable's number, and the one number in the question
+                assert kept(int(steps[-1]), int(re.search(r"\d+", prompt.rsplit(". ", 1)[1]).group())) == (split == "held")
+                w.fs.files.clear()
+                f, n = re.fullmatch(r"is the number in (\S+) [<>] (\d+)\?", first(w, T.t_numq(w)[0])).groups()
+                assert kept(int(w.fs.files[f]), int(n)) == (split == "held")
+                w.fs.files.clear()
+                a, b = re.findall(r"\S+\.txt", T.t_sum(w)[0])[:2]
+                assert kept(int(w.fs.files[a]), int(w.fs.files[b])) == (split == "held")
+        finally:
+            T.SPLIT = "train"
+    assert min(seen.values()) > 50, seen
+
+
+def test_whether_a_file_name_stood_before_does_not_tell_whether_the_file_is_there():
+    """`exists`: half the files that are there are ones the user has just made, whose names have
+    not stood in the conversation, and most missing ones are names it has shown (cleaned up
+    since, or asked for in vain). When a file that was there was always one a turn had made,
+    "the name stood before" answered 89.5% of the questions."""
+    from slm.tasks import TASKS, build_turn
+    names, cells = [t[0] for t in TASKS], Counter()
+    for seed in range(12):
+        w, stood, pos = World(random.Random(seed), 0, WORDS), set(), 1
+        for i in range(120):
+            t = build_turn(w, names.index(("write", "exists", "read", "append", "exists", "copy", "ls", "exists")[i % 8]), pos, 128)
+            if t is None:
+                continue
+            if names[t.tid] == "exists":
+                cells[t.prompt[len("is there a file "):-1] in stood, t.answer] += 1
+            stood |= {x.strip('?,."') for x in re.split(r"[\s<>]+", t.prompt + " " + WORDS.dec(t.toks)) if x.strip('?,."').endswith(".txt")}
+            pos += len(t.toks)
+    n = sum(cells.values())
+    assert n > 300 and min(cells[True, "yes"], cells[True, "no"], cells[False, "yes"], cells[False, "no"]) > n / 20, cells  # every case is asked
+    assert (cells[True, "yes"] + cells[False, "no"]) / n < 0.66, cells
+
+
+@pytest.mark.parametrize("expand,gate", [(0, 0.0), (0, -0.2), (256, -0.2), (256, -0.3)])
+def test_the_passes_past_max_loops_are_the_same_run_for_a_few_tokens_or_for_all(expand, gate):
+    """`Config.cap`: past the first `max_loops` passes a pass is run for the tokens that take it alone
+    (`SLM.beyond`). Held against a model with the same weights that runs every pass over the
+    whole conversation (max_loops = 12, its pass vectors 4-11 copies of the 4th): the scores,
+    the passes spent, the thoughts and places read back, the token-by-token pass, and the
+    training loss of chains of thought of 11 steps with its gradients. `gate` moves the stop
+    gate: of 192 tokens a few dozen go on past the fourth pass (they are run alone), or most
+    (passes over everything, until few are left). Every pass says a thought here (the gate
+    that says so is held open): a token goes on past `max_loops` only where one is said
+    (`SLM.onward`), which the model that runs 12 passes over everything does not ask."""
+    torch.manual_seed(0)
+    base = dict(d=48, n_head=4, kv_heads=2, mlp=96, chunk=16, dk=32, dv=16, slots=2, feed=True, point=16, ahead=True, nowhere=True,
+                expand=expand, active=8 if expand else 32, words=50 if expand else 0, in_proj=bool(expand))
+    D, top, B, T = 4, 12, 3, 64
+    few = SLM(Config(max_loops=D, cap=top, **base)).eval()
+    for p in few.parameters():  # a model that does something everywhere: thoughts read back, places pointed at, a gate that differs by token
+        if p.ndim >= 1:
+            torch.nn.init.normal_(p, std=0.3 if p.ndim == 1 else 0.6 / p.shape[-1] ** 0.5)
+    few.halt.bias.data += gate
+    few.says.bias.data[0] += 50
+    state = few.state_dict()
+    state["passes"] = torch.cat((state["passes"], state["passes"][-1:].expand(top - D, -1)))
+    every = SLM(Config(max_loops=top, **base)).eval()
+    every.load_state_dict(state)
+    idx = torch.randint(0, 250, (B, T))
+    sheets = torch.randint(0, 250, (B, 2, 16)) if expand else None
+    load_at = torch.tensor([[18, 40], [49, -1], [-1, -1]]) if expand else None  # sets loaded in a chunk where a long chain stands after them
+    with torch.no_grad():
+        got = []
+        for m in (few, every):
+            said, aimed = [], []
+            logits, info = m(idx, sets=m.write_sets(sheets) if expand else None, load_at=load_at, said=said, aimed=aimed)
+            got.append((logits, info["passes"], said, aimed))
+        (la, pa, sa, aa), (lb, pb, sb, ab) = got
+        assert (la - lb).abs().max() < 1e-4 and pa == pb
+        assert all((x == y).all() for x, y in zip(sa, sb)) and all((x == y).all() for x, y in zip(aa, ab)) and len(sa) > D
+        if not expand:
+            st = few.init_state(B, "cpu")
+            stepped = torch.stack([few.step(idx[:, t], st) for t in range(T)], 1)
+            assert (stepped - la).abs().max() < 1e-4 and st["passes"] == pa
+            assert st["kv"][-1].shape[1] == D + 1 and max(st["deep"]) > D + 1  # the later passes are kept for the tokens that ran them, not for all
+            quiet = SLM(few.c).eval()  # the same model with a gate that says no pass holds a thought: no token goes past max_loops
+            quiet.load_state_dict({**few.state_dict(), "says.bias": few.says.bias - 100})
+            said, st = [], quiet.init_state(B, "cpu")
+            logits, info = quiet(idx, said=said)
+            stepped = torch.stack([quiet.step(idx[:, t], st) for t in range(T)], 1)
+            assert len(said) == D and info["passes"] <= B * T * D and not st["deep"] and (stepped - logits).abs().max() < 1e-4
+    # Training. The tokens without a chain stop after one pass in both (a gate that says stop): in training a token without a
+    # longer chain ends at max_loops whatever its gate says, as it always has, and the 12-pass model would let it run on. That
+    # model is opened too (a cap of 13), so that its last pass has a stop target as the last pass of a long chain has.
+    state["halt.bias"] = state["halt.bias"] + 50
+    every = SLM(Config(max_loops=top, cap=top + 1, **base))
+    every.load_state_dict(state)
+    few.halt.bias.data += 50
+    torch.manual_seed(1)
+    thoughts, points, weight = torch.full((B, top - 1, 2, T), -1), torch.full((B, top - 1, 2, T), -1), torch.zeros(B, T)
+    for row, pos in ((0, 20), (0, 23), (1, 50), (2, 40)):  # two of them in one window
+        thoughts[row, :, 0, pos], thoughts[row, ::2, 1, pos], weight[row, pos - 1] = torch.randint(0, 250, (top - 1,)), torch.randint(0, 250, (6,)), 1 + pos / 50
+        for r in range(top - 1):
+            first = int(torch.randint(max(0, (pos // 16 - 1) * 16), pos - 1, (1,)))
+            points[row, r, :, pos] = torch.tensor([first, first + 1]) if r % 3 else -2 if r % 2 else -1
+    out = []
+    for m in (few.train(), every.train()):
+        loss, stats = m.loss(idx, weight, torch.zeros(B, T, dtype=torch.bool), sheets, load_at, p_seq=0.0, p_think=0.0, p_chain=1.0,
+                             thoughts=thoughts, points=points, slot_weight=8.0, point_weight=8.0, regret=4.0)
+        loss.backward()
+        out.append((loss.item(), stats, torch.cat([p.grad.flatten() for name, p in m.named_parameters() if p.grad is not None and name != "passes"])))
+    (xa, sa, ga), (xb, sb, gb) = out
+    assert abs(xa - xb) < 1e-4 * abs(xb) and all(abs(sa[k] - sb[k]) < 1e-4 * (1 + abs(sb[k])) for k in sa), (xa, xb, sa, sb)
+    assert (ga - gb).abs().max() < 1e-4 * gb.abs().max()
+
+
+def test_a_larger_reach_gives_longer_chains_and_the_same_data_without_it():
+    """`slm.tasks.REACH`: the second stage of training. With it the chain questions draw larger
+    problems, a batch is packed with as many pass rows as its longest chain has, and `afar`
+    names the tokens that go on past the passes every token runs. Without it nothing changes:
+    no chain has more than STEPS steps and the packed rows are what they were."""
+    import slm.tasks as T
+    from slm.data import afar, as_tensor
+    from slm.tasks import TASKS, build_turn, pack, unpack
+    make = lambda: [conversation(random.Random(f"reach-{i}"), 1024, 128, WORDS) for i in range(12)]
+    short = make()
+    assert max(len(c) for conv in short for t in conv.turns for c in t.trace.values()) <= STEPS
+    assert pack(short[0], 1024).shape[0] == 4 + STEPS * (SLOTS + POINT) and afar(as_tensor(short, 1024, 128)[0], STEPS + 1) is None
+    T.REACH = 24
+    try:
+        long = make()
+        names, w, most = [t[0] for t in TASKS], World(random.Random(0), 0, WORDS), {}
+        for name in ("chain", "chain_and", "chain_not", "bigger", "deref", "var_if"):
+            turns = [build_turn(w, names.index(name), 1, 128) for _ in range(300)]
+            most[name] = max(len(c) for t in turns for c in t.trace.values())
+            assert all(len(t.toks) <= 128 for t in turns), name  # still inside the attention window
+    finally:
+        T.REACH = STEPS
+    assert all(v > STEPS + 3 for v in most.values()) and max(most.values()) <= 24, most
+    steps = max(len(c) for conv in long for t in conv.turns for c in t.trace.values())
+    conv = as_tensor(long, 1024, 128)[0]
+    thoughts, points = unpack(conv)
+    assert steps > STEPS and thoughts.shape[1] == points.shape[1] == steps and conv.shape[1] == 4 + steps * (SLOTS + POINT)
+    rows = afar(conv, STEPS + 1)
+    chains = sum(len(c) > STEPS for conv in long for t in conv.turns for c in t.trace.values())
+    assert len(rows) == chains and (thoughts[rows[:, 0], STEPS, 0, rows[:, 1] + 1] >= 0).all()
+    assert [pack(c, 1024).tobytes() for c in make()] == [pack(c, 1024).tobytes() for c in short]  # and back
+
+
+
+def test_a_question_is_asked_in_many_ways_and_never_in_the_ways_kept_for_the_test():
+    """`slm.tasks.ask` (17 November; the user: "increase variety like you found from the Tiny repo"):
+    every question has four wordings or more, drawn as often as each other, and is styled as people
+    write: some words before it, no question mark, a capital. Two more wordings of thirteen
+    questions are never drawn (UNSEEN: `runs/diag/unseen.py` asks them). What stands before the
+    question stays as it is, a prompt that points stays inside ROOM, and `first` gives the
+    question back in its first wording."""
+    import slm.tasks as T
+    assert all(len(forms) >= 4 and len(set(forms)) == len(forms) for forms in T.WORDED.values())
+    assert set(T.UNSEEN) <= set(T.WORDED) and not [(k, f) for k, fs in T.UNSEEN.items() for f in fs if f in T.WORDED[k]]
+    w, forms, lead, bare, big, n = World(random.Random(0), 0, WORDS), Counter(), 0, 0, 0, 6000
+    cores = {form.format("ball"): form for form in T.WORDED["has"]}
+    for _ in range(n):
+        q = T.ask(w, "has", "ball")
+        assert w.q == ("has", ("ball",), q) and first(w, q) == "who has the ball?" and first(w, q, "the {} belongs to who?") == "the ball belongs to who?"
+        low = q[0].lower() + q[1:]
+        led = next((x for x in T.LEADS + T.ASKS if low.startswith(x)), "")
+        core = low[len(led):]
+        whole = core if core in cores else core + "?"
+        assert whole in cores and whole not in [u.format("ball") for u in T.UNSEEN["has"]]
+        assert not led or q.endswith("?") or led in T.LEADS or core != whole  # "tell me, " stands before a question only
+        forms[whole], lead, bare, big = forms[whole] + 1, lead + bool(led), bare + (core != whole), big + q[0].isupper()
+    assert len(forms) == len(cores) and min(forms.values()) > 0.7 * n / len(cores), forms
+    assert 0.12 < lead / n < 0.18 and 0.05 < bare / n < 0.12 and 0.17 < big / n < 0.23, (lead, bare, big)
+    assert T.ask(w, None, "sort b a").lower().endswith("sort b a") and first(w, "x. " + w.q[2]) == "x. sort b a"
+    varied = pointing = turns = 0
+    for seed in range(60):
+        for t in conversation(random.Random(seed), 1024, 128, WORDS).turns:
+            same = len(os.path.commonprefix([t.prompt, t.plain]))
+            assert ". " not in t.plain[same:] or task_name(t.tid).split("/")[0] in ("remember", "if", "var_if")  # only the question differs
+            if t.spots:
+                pointing += 1
+                assert len(WORDS.enc(t.prompt)) <= max(T.ROOM, len(WORDS.enc(t.plain)))
+            varied, turns = varied + (t.prompt != t.plain), turns + 1
+    assert 0.6 < varied / turns < 0.95 and pointing > 200, (varied, turns, pointing)
+    T.VARIED = False
+    try:
+        assert all(t.prompt == t.plain for seed in range(10) for t in conversation(random.Random(seed), 1024, 128, WORDS).turns)
+    finally:
+        T.VARIED = True
+
+
+def test_complex_logic_is_asked_as_named_truth_values_and_as_rules_in_sentences():
+    """Three kinds of question (18 November; the user: "We also need complex logic added to tests, boolean and text
+    based"), each checked here against a working-out of its own from the words of the prompt.
+
+    `bool_var`: an expression of names whose truth values are stated. The chain of thought keeps a running value: a
+    pass that points at the first name's stretch of the expression; then for each name either one pass that says the
+    value again (the operator settles it), or what the value now hangs on (`rock`, `not rock`), pointing at the
+    name's value, and the new value, with a pass between them after a `not` (`not false`). The last is the answer. A model that read the last name alone would be right
+    less than three times in four.
+    `every`: what somebody is, from `Every x is a y` and `No x is a y`: yes, no, or "it does not say" where nothing
+    leads from the person's kind to the asked one. The asked kind standing after a `No` does not tell a "no". Its
+    chain points at each kind in the sentence that leads to it and ends in `nothing` where the run ends first.
+    `either`: who a thing is with when all but one of the people it could be with are ruled out; with a second thing
+    in the passage, the name no sentence rules out is not the answer by itself. Whether a name is ruled out is what
+    the pointer finds (the sentence, or nowhere); the first pass says the thing asked about and points at its list."""
+    import slm.tasks as T
+    r, tf = random.Random(0), ("false", "true")
+    said = lambda w: [WORDS.dec(list(step)).strip() for step in w.trace.get(0, ())]
+    sizes, settled, n2 = Counter(), 0, 0
+    for _ in range(600):
+        w = World(r, 0, WORDS)
+        prompt, answer, shape, n = T.valued(w)
+        q, body = w.q[1][0], prompt[:len(prompt) - len(w.q[2])]
+        val = {m.group(1): m.group(2) == "true" for m in re.finditer(r"(\S+) is (true|false)\.", body)}
+        names = [x for x in re.findall(r"[a-z]+", q) if x not in ("and", "or", "not")]
+        assert len(names) == len(set(names)) == n <= (STEPS - 1) // 2 and n <= len(val) <= n + 2 and len(WORDS.enc(prompt)) <= T.ROOM
+        assert eval(re.sub(r"[a-z]+", lambda m: m.group() if m.group() in ("and", "or", "not") else str(val[m.group()]), q)) == (answer == "true")
+        steps, run, k = said(w), True, 1  # the chain: the running value, worked from the left as the brackets have it
+        assert steps[0] == "true" and steps[-1] == answer and len(w.spots[0]) == len(steps) <= min(1 + 3 * n, STEPS) and w.spots[0][-1] == NOWHERE
+        toks, pointed = WORDS.enc(prompt), [WORDS.dec(WORDS.enc(prompt)[i:j + 1]).strip() if i >= 0 else None for i, j in w.spots[0]]
+        for x in names:
+            op, neg = re.search(rf"(?:(and|or) )?(not )?(?<![a-z]){x}(?![a-z])", q).groups()
+            lit = val[x] != bool(neg)
+            assert pointed[k - 1] == f"{op + ' ' if op else ''}{neg or ''}{x}"  # the pass before points at the name's stretch of the expression
+            if op and run == (op == "or"):  # the operator settles it whatever the name is: one pass, the value again
+                assert steps[k] == tf[run]
+                k += 1
+            else:  # what the value hangs on, pointing at the name's value; after a `not`, a pass that says `not` and the value read back and does not point; then the value
+                run, want = lit, [(neg or "") + x] + [f"not {tf[val[x]]}"] * bool(neg) + [tf[lit]]
+                assert steps[k:k + len(want)] == want and pointed[k] == tf[val[x]] and WORDS.dec(toks[:w.spots[0][k][0]]).endswith(f"{x} is")
+                assert not neg or w.spots[0][k + 1] == QUIET
+                k += len(want)
+        assert k == len(steps) and tf[run] == answer
+        sizes[n] += 1
+        if n > 1:
+            settled, n2 = settled + (lit == (op == "or")), n2 + 1
+    assert min(sizes.values()) > 60 and 0.25 < settled / n2 < 0.42  # read off the last name alone: all of those and half the rest
+    answers, after_no, deep = Counter(), Counter(), 0
+    for _ in range(600):
+        w = World(r, 0, WORDS)
+        prompt, answer, kind, path, _ = T.classes(w)
+        who, asked = w.q[1][0], w.q[1][1].split()[1]
+        every, no = dict(re.findall(r"Every (\S+) is an? (\S+)\.", prompt)), dict(re.findall(r"No (\S+) is an? (\S+)\.", prompt))
+        at = re.search(rf"{who} is an? (\S+)\.", prompt).group(1)
+        seen = [at]
+        while at in every:
+            at = every[at]
+            seen.append(at)
+        assert answer == ("yes" if asked in seen else "no" if no.get(at) == asked else "it does not say") and kind.split(",")[0] in ("yes", "no", "unsaid")
+        assert path == (seen + [f"no {no.get(at)}"] * (at in no))[:len(path)] and 0 < len(path) < STEPS - (answer == "it does not say") and len(WORDS.enc(prompt)) <= T.ROOM
+        assert path[-1] in (asked, f"no {asked}") or len(path) == len(seen) + (at in no)  # it stops at the asked kind, or at the end of the run
+        assert not {m.group(2) for m in re.finditer(r"(\S+) is an? (\S+)\.", prompt[:len(prompt) - len(w.q[2])]) if m.group(1) not in every and m.group(1) not in no} & set(no.values())  # nobody is what a `No` ends in
+        assert asked in every or asked in no or asked in every.values() or asked in no.values()
+        answers[answer] += 1
+        after_no[answer, asked in no.values()] += 1
+        deep += len(path) > 2
+    assert min(answers.values()) > 100 and after_no["it does not say", True] > 20 and not after_no["yes", True] and deep > 100
+    for _ in range(300):  # its chain: the person, pointing at the person's kind; each kind, pointing at the next; `nothing` where the run ends short of the asked kind
+        w = World(r, 0, WORDS)
+        prompt, policy = T.t_every(w)
+        steps, spots, toks, (who, asked) = said(w), w.spots[0], WORDS.enc(prompt), w.q[1]
+        answer, body = policy(None), prompt[:len(prompt) - len(w.q[2])]
+        assert steps[0] == who.lower() and len(steps) == len(spots) <= STEPS and spots[-1] == NOWHERE
+        assert answer == {"nothing": "it does not say", "no": "no"}.get(steps[-1].split()[0], "yes") and (answer == "it does not say" or steps[-1].split()[-1] == asked.split()[1])
+        for k, (i, j) in enumerate(spots[:-1]):
+            if steps[k + 1] == "nothing":
+                assert (i, j) == NOWHERE and k + 2 == len(steps)  # nothing goes on from the last kind, or a `No` led to it
+                assert not re.search(rf"(Every|No) {steps[k].split()[-1]} is ", body) or steps[k].startswith("no ")
+                continue
+            lead = f"{who} is" if k == 0 else f"{'No' if steps[k + 1].startswith('no ') else 'Every'} {steps[k]} is"
+            assert re.search(rf"{lead} an? {steps[k + 1].split()[-1]}$", WORDS.dec(toks[:j + 1])) and i == j
+    passes, things, by_not, either = Counter(), 0, 0, Counter()
+    for _ in range(600):
+        w = World(r, 0, WORDS)
+        prompt, answer, cands, k, _ = T.one_of(w)
+        thing = w.q[1][0]
+        out = set(re.findall(rf"The {thing} is not with (\S+)\.", prompt))
+        names = re.search(rf"The {thing} is with ([^.]+)\.", prompt).group(1)
+        assert names.removeprefix("either ").replace(" or ", ", ").split(", ") == [T.cap(x) for x in cands] and (len(cands) == 2 or not names.startswith("either "))
+        either[names.startswith("either ")] += len(cands) == 2  # of two names: with the word, and without
+        assert [x for x in cands if T.cap(x) not in out] == [cands[k]] and answer == T.cap(cands[k]) and len(WORDS.enc(prompt)) <= T.ROOM
+        passes[k + 1] += 1
+        things += len(set(re.findall(r"The (\S+) is with", prompt))) > 1
+        by_not += [x for x in cands if T.cap(x) not in set(re.findall(r"is not with (\S+)\.", prompt))] == [cands[k]]
+    assert set(passes) == {1, 2, 3} and 300 < things < 420 and by_not < 450  # (the fourth of four names takes eight passes: the second stage's)
+    assert min(either.values()) > 60 and set(either) == {True, False}  # "is with either Tom or Ann" about half the time
+    for _ in range(300):  # its chain: the thing, pointing at the first name of its list; a name, pointing at the sentence that rules it out; `not` and the name, pointing at the next of the list; the answer points nowhere
+        w = World(r, 0, WORDS)
+        prompt, policy = T.t_either(w)
+        steps, spots, toks, thing = [WORDS.dec(list(step)).strip() for step in w.trace[1]], w.spots[1], WORDS.enc(prompt), w.q[1][0]  # the chain leads up to the name, after <cap>
+        assert list(w.trace) == [1] and WORDS.enc(policy(None))[0] == CAP and steps[-1] == policy(None).lower() and spots[-1] == NOWHERE and len(steps) == len(spots) and len(steps) % 2 == 0 and len(steps) <= STEPS
+        assert thing.startswith(steps[0]) and re.search(rf"The {thing} is with (either )?{T.cap(steps[1])}$", WORDS.dec(toks[:spots[0][1] + 1]))
+        for k in range(1, len(steps) - 1, 2):
+            assert steps[k + 1] == f"not {steps[k]}" and WORDS.dec(toks[:spots[k][1] + 1]).endswith(f"The {thing} is not with {T.cap(steps[k])}")
+            assert re.search(rf"The {thing} is with [^.]*\b{T.cap(steps[k + 2])}$", WORDS.dec(toks[:spots[k + 1][1] + 1]))
+    logic = [t[0] for t in T.TASKS[:[t[0] for t in T.TASKS].index("passage")]]  # scored with the logic tasks (`evaluate.GROUPS`)
+    for name, gen, answers in (("bool_var", T.t_bool_var, ("true", "false")), ("every", T.t_every, ("yes", "no", "it does not say")), ("either", T.t_either, None)):
+        w = World(r, 0, WORDS)
+        prompt, policy = gen(w)  # as a turn: the chain sits on the answer's first token
+        assert name in logic and list(w.trace) == [name == "either"] and (answers is None or policy(None) in answers)
+

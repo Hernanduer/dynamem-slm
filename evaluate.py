@@ -55,7 +55,10 @@ def teacher_forced(model, data, overlay=True, thr=0.5, sweeps=1, chains=False):
         wrong = (logits[:, :-1].argmax(-1) != idx[:, 1:]) & (mask[:, 1:] > 0)
         if said:  # (pass, row, position, slot or end), at the position that says it
             gold, spot = (t[..., 1:].permute(1, 0, 3, 2) for t in unpack(part))
-            wrong |= chain_misses(gold, spot, torch.stack(said)[:, :, :-1], torch.stack(aimed)[:, :, :-1] if aimed else None)
+            did = [torch.stack(said)[:, :, :-1], torch.stack(aimed)[:, :, :-1] if aimed else None]
+            n = max(len(gold), len(did[0]))  # a model with a cap above its max_loops says as many passes of thoughts as its tokens ran, the data as many as its longest chain has
+            even = lambda t: None if t is None else torch.cat((t, t.new_full((n - len(t), *t.shape[1:]), -1)))
+            wrong |= chain_misses(even(gold), even(spot), *map(even, did))
         key = (torch.arange(len(idx), device=dev)[:, None] * 32768 + turn)[:, 1:]  # one id per (row, turn)
         bad = (torch.bincount(key[wrong], minlength=len(idx) * 32768) > 0).tolist()
         start = (turn[:, 1:] != turn[:, :-1]) & (turn[:, 1:] > 0)
@@ -75,13 +78,27 @@ def chain_misses(gold, spot, said, aimed=None):
         a place the data points at that the model did not (both ends),
         a thought said after the chain's end: the chain has run on.
 
+    The last step of a chain may be left unsaid (18 November, on the user's word). A sum's last
+    pass says the top column's digit and the answer follows a pass later; the trained gate
+    stops a pass earlier, at the pass that can already answer, and the answer is right (`add`
+    and `mul`: every answer, with every step but the last said as the data has it). Counted as
+    chains not said, `add`, `sub`, `mul` and `sum` were at 0% by this score in every run, and
+    the adapting mix, which goes by it, held four tasks the model has at five times their
+    weight: about a quarter of all turns, while `bigger` did not form. With the last step
+    free, from scratch: `bigger` 52% -> 98%, the sums at 82-100% on about half the turns, the
+    total level (`exp-long2-ref-g0` against `exp-long1-ref-g0`). What IS said has to be the
+    data's chain still, step for step; a last step said wrong is a miss; and a chain may not
+    run on.
+
     Until 16 November only the first counted (a review's finding): a chain whose words were right
     and whose places were not, or that ran on, passed. A thought where the data has no chain at
     all is not counted: it costs a pass, and where it misleads, the answer."""
     item = gold[..., 0] >= 0
-    miss = (item & ~(said == gold).all(-1)).any(0) | ((said[..., 0] >= 0) & ~item & item[0]).any(0)
+    last = item & ~torch.cat((item[1:], torch.zeros_like(item[:1])))  # the last pass of each chain
+    free = last & (said[..., 0] < 0)                                   # ... where the model said nothing
+    miss = (item & ~free & ~(said == gold).all(-1)).any(0) | ((said[..., 0] >= 0) & ~item & item[0]).any(0)
     if aimed is not None:
-        miss |= ((spot[..., 0] >= 0) & ~(aimed == spot).all(-1)).any(0)
+        miss |= ((spot[..., 0] >= 0) & ~free & ~(aimed == spot).all(-1)).any(0)
     return miss
 
 
@@ -106,8 +123,12 @@ def closed_loop(model, convs, overlay=True, thr=0.5, carry=False):
 
     carry: the files are the model's own from the first turn on. Without it every turn starts
     from the expert's files, so that one slip does not sink the turns after it: a score of
-    turns. With it a wrong write stays, and every later turn that reads or lists that file is
-    wrong too: a score of conversations as they would go."""
+    turns. With it a wrong write stays, and the turns after it are wrong until that file is
+    written again: a score of conversations as they would go. What changes between two turns
+    without the model (a file the user has saved, changed or cleaned away: the generator does
+    that) changes in the kept files too. Until 18 November it did not, and a model that never
+    slipped could score 59.6% at most in this column (the turns before the first such change
+    of their conversation; `sum` 7%, `solve` 4%): the 57% of the 70,000-step run was that."""
     dev = next(model.parameters()).device
     sets = [{} for _ in convs]  # every entry of every conversation's library, ingested up front
     entries = [(i, head) for i, c in enumerate(convs) for head in c.sheets]
@@ -130,6 +151,11 @@ def closed_loop(model, convs, overlay=True, thr=0.5, carry=False):
             t = turns[at[i]]
             if not carry or at[i] == 0:
                 s.fs.files = dict(t.fs_before)  # the expert's files, so one slip does not sink later turns
+            else:  # the files kept: only what the user did to them since the last turn
+                last = turns[at[i] - 1].fs_after
+                for name in last.keys() - t.fs_before.keys():
+                    s.fs.files.pop(name, None)
+                s.fs.files.update({name: text for name, text in t.fs_before.items() if last.get(name) != text})
             s.user(t.prompt)
             at[i] += 1
 
@@ -166,6 +192,8 @@ def main():
     a = ap.parse_args()
     tasks.SPLIT = a.split
     dev = "cuda" if torch.cuda.is_available() else "cpu"
+    if dev == "cuda":  # the card is shared: fail at 11 GB rather than fill it (on 17 November a scoring run took all 16)
+        torch.cuda.set_per_process_memory_fraction(min(1.0, 11 * 2**30 / torch.cuda.get_device_properties(0).total_memory))
     model = load(a.ckpt, dev)
     convs = fixed_convs(a.n, a.len, model.c.chunk, a.seed, model.tok)
     data = as_tensor(convs, a.len, model.c.chunk)
@@ -186,7 +214,7 @@ def main():
     print()
     for g in (*GROUPS, "all"):
         print(f"{g:18s}" + "".join(f"{grouped(s)[g]:16.1%}" for s, _ in cols.values()))
-    print(f"{'loops per token':18s}" + "".join(f"{p:16.2f}" for _, p in cols.values()) + f"   (max {model.c.max_loops})")
+    print(f"{'loops per token':18s}" + "".join(f"{p:16.2f}" for _, p in cols.values()) + f"   (max {model.c.top})")
 
 
 if __name__ == "__main__":

@@ -10,8 +10,9 @@ text files through a harness it is trained inside of. It is an experiment in fou
   is what makes reasoning over several steps learnable. A pass can say a step of up to two
   tokens, or point at a stretch of the prompt of any length, and the next pass reads it back.
 - **Memory as weight offsets.** Attention only sees the last 128-256 tokens. Older context survives
-  in an overlay `dM` added to a trained memory matrix `M`. The model writes `dM` itself as the
-  conversation proceeds, and it can be saved, loaded, or reset per conversation.
+  in an overlay `dM`, which the model writes itself as the conversation proceeds and which can be
+  saved, loaded, or reset per conversation. (In the models before 18 November it is added to a
+  trained memory matrix `M`; a new model has the overlay alone.)
 - **Knowledge as loadable memory sets.** Facts about the world are not in the weights. A fact sheet
   is turned into an overlay once, stored by name, and the model asks the harness for it with a
   `<load>` call when a question needs it.
@@ -19,11 +20,17 @@ text files through a harness it is trained inside of. It is an experiment in fou
   apart from the model. The base weights hold only the projection that reads the table.
 
 Only the base weights count toward the budget, and 1M is a target to stay close to, not a cap:
-`train.py` now builds 1,074,318: word tokens read through a projection of their own, eight
-passes, thoughts that are read back, and a pointer whose keys hold what follows a place and
-which has a place for "nowhere" (1,063,534 without those two, as `v22` is; 1,046,901 without
-the pointer, as `v20` is; `runs/v5`, with narrower attention heads and four passes, has
-997,171). Overlays, memory sets and the vocabulary table (8,192 words x 64 numbers) are memory.
+`train.py` now builds 1,003,806 (from 18 November): two blocks before the loop, word tokens
+read through a projection of their own, eight passes, thoughts that are read back, a pointer
+whose keys hold what follows a place and which has a place for "nowhere", two heads of keys
+and values shared by the six query heads, and four savings (a narrower memory query and no
+trained memory matrix, byte vectors as wide as the words', the pointer's look ahead read
+from its own key). Before that: 945,294 with one block before the loop and none of the
+savings, as the runs of 17 November have (1,074,318 with a head of keys and values for each
+query head, as the candidate of that morning has; 1,063,534 without the pointer's two
+additions, as `v22` is; 1,046,901 without the pointer, as `v20` is; `runs/v5`, with narrower
+attention heads and four passes, has 997,171). Of the 129,024 weights the shared heads
+freed, 58,512 are spent: on the second block. Overlays, memory sets and the vocabulary table (8,192 words x 64 numbers) are memory.
 
 ## Layout
 
@@ -36,7 +43,7 @@ the pointer, as `v20` is; `runs/v5`, with narrower attention heads and four pass
 | `slm/tasks.py` | Training data: generators for logic, tool use, memory, and lookup tasks |
 | `slm/stories.py` | Training data: stories from a text corpus, wrapped as conversation turns |
 | `slm/data.py` | Streams generated conversations into training; builds fixed evaluation sets |
-| `slm/model.py` | The model: prelude block, looped core, halt gate, overlay memory, vocabulary table |
+| `slm/model.py` | The model: prelude blocks, looped core, halt gate, overlay memory, vocabulary table |
 | `train.py`, `evaluate.py`, `chat.py` | Training, scoring, and an interactive session |
 | `probe.py` | How many facts one overlay holds, and how many loaded sets coexist |
 | `hops.py` | Whether the loop earns its passes: accuracy by number of reasoning steps, pass by pass |
@@ -63,10 +70,19 @@ unlisted words are spelled in bytes, so any text still round-trips exactly. `The
 
 ## How the loop works
 
-One prelude block runs once per token. Then the two looped blocks run, the token reads the memory,
+Two prelude blocks run once per token (one, in the models before 18 November). Then the two looped blocks run, the token reads the memory,
 and the halt gate outputs a stop probability. Above the threshold (`--thr`, default 0.5) the token
 freezes and later passes of other tokens see its frozen state; otherwise it goes round again, up
 to eight passes (`max_loops`). A learned per-pass embedding tells the shared blocks which pass they are in.
+
+A new model has a cap of 100 passes above those eight (`Config.cap`; `train.py --cap 0` for
+none): a backstop for a loop that does not stop itself, not a number of passes anything is
+meant to take. The
+passes after the eighth share the eighth's embedding, so they add no weights, and they are
+run only for the tokens whose own gate asks for them and whose last pass said a thought to
+read back (`SLM.onward`, `SLM.beyond`): a chain of thought of twenty steps is one token's
+twenty passes, not twenty passes over the conversation. See "A cap of 100 passes" under
+"Where it stands".
 
 Training supervises the prediction at every pass a token runs, so stopping early is always safe.
 The gate learns from positions that are forced to run every pass: it is trained to stop at a pass
@@ -111,12 +127,22 @@ ends of the question.
 
 ## How the memory works
 
-Each token issues a query `q` and reads `(M + dM) q` at the end of every loop pass. When a
+Each token issues a query `q` and reads `(M + dM) q` at the end of every loop pass (a model
+built from 18 November has no trained `M`, `Config.no_m`: it reads what the conversation wrote
+and nothing else, and where nothing was written, nothing). When a
 128-token chunk fills, every token in it is written into `dM`: the key is the query of the token
 before it, the value is a projection of the token itself, so a later position in a similar context
 retrieves what came next last time. The write is a delta-rule step (it stores the error, so a new
 value for an old key replaces it) scaled by a learned gate. A token's write is fixed by its first
 loop pass, before it has read the memory.
+
+From its second stage on a model also reads its own chunk as it goes (`Config.near`,
+`Overlay.inside`; `train.reads_inside`): on every pass a token is given what the overlay would
+return if its chunk had ended just before it, that is, the writes of the tokens before it in
+the chunk. Without that, a fact told and asked for inside one chunk was not in the memory yet.
+It has no weights, reads nothing from a later token, and is the same over a whole conversation
+and a token a call. See "A token reads what its own chunk has written" and "When the read comes
+in matters" below.
 
 `dM` is state, not parameters, like the KV cache. With `--expand`, keys are spread over a much
 larger space by a fixed random projection that keeps only the 32 strongest units, which lets one
@@ -178,15 +204,35 @@ context. A new model has a second projection, used only to read words (`Config.i
     python tell.py runs/v8/model.pt       # sample stories (after story training)
     python chat.py runs/v4/model.pt --dir sandbox
 
+`evaluate.py`'s column "cl, files kept" is the closed loop with the model's own files kept
+through a conversation: a wrong write stays, and the turns after it are wrong until that file
+is written again. From 18 November what the user does to the files between two turns (the
+generator plants a file, changes one, cleans some away) reaches the kept files as well. Before
+that it did not, and no model could score past the first such change of a conversation (59.6%
+of the test set's turns): the column's numbers in files scored before that date (57.3% for the
+70,000-step model, 49-50% at 14,000 steps) are that artifact. Scored again: 93.4% (97.4%
+turn by turn) for the 70,000-step model, 81.5% (92.2%) for `exp-long2-ref-g0`. The frozen
+copies under `runs/diag/` keep the old column.
+
 Task data is generated on the fly and never stored; `--dump` writes a sample to look at. Stories
 come from a text file of stories separated by `<|endoftext|>` lines (TinyStories).
 
 **The base run (from 17 November).** `train.py` with no options trains the candidate described
-under "What v22 cannot do yet, and why": a new model of 1,074,318 base weights on the
+under "What v22 cannot do yet, and why", with two heads of keys and values shared by its six
+query heads (from 17 November, 09:20; `--kv-heads 0` gives every query head its own): a new
+model of 1,003,806 base weights (from 18 November, on the user's word: two blocks before the
+loop and four savings, `train.BASE`; "Two blocks before the loop, and four savings" below;
+945,294 until then; and, with no weights, the read inside a chunk: "A token reads what its
+own chunk has written" below) on the
 8,192-word list (`slm/words.txt`) and the stories in `data/tinystories/`, 36,000 steps of
-24,576 tokens, in 16-bit, the mix adapted after every evaluation on top of the standing
-boosts for the chains (`slm.tasks.BOOST`), `--halt-regret 4`, `--slot-weight 8`,
-`--point-weight 8`. What used to be switched on is now what the code does: a step of a chain
+24,576 tokens, in 16-bit, in two stages under a cap of 100 passes (from 17 November, 15:00,
+on the user's word: chains of thought of up to 7 steps until half the steps, then up to 24;
+"A cap of 100 passes" below), the tasks drawn by their training weights (`slm.tasks.TRAIN`:
+fundamentals weigh more, follow-ons less, and from 17 November, 17:30, nothing is boosted, on
+the user's word) and the mix adapted after every evaluation, `--halt-regret 4`, `--slot-weight 8`,
+`--point-weight 8`. From 18 November (the user: "adopt all the data fixes") the tasks' chains
+of thought and the training stream are those of "The data of 18 November" below. What used to
+be switched on is now what the code does: a step of a chain
 counts as a token in the loss; `chain_and`, `gives` and `with` point at their next step or
 their answer; `exists` thinks in two lookups; the pointer's keys hold what follows a place
 and it has a place for "nowhere". The options that were tried that night and not adopted are
@@ -205,12 +251,14 @@ Other `train.py` options:
 | --- | --- |
 | `--head 32` | Width of one attention head (default 32; six heads make attention 192 wide on a 168-wide residual). `runs/v5` used 28 |
 | `--no-bf16` | On a GPU the forward and backward pass run in 16-bit unless this says not to. Weights and the optimizer stay 32-bit. The fast attention kernel needs a head width divisible by 8 |
-| `--boost chain=24` | Trains on more of one task than the standard mix (weight 24 where chain normally has 8), on top of the standing boosts (`slm.tasks.BOOST`: `chain_multi=12 deref_multi=9 chain_and=24 gives=6 with=6`); naming one of those changes it. Evaluation keeps the standard mix |
+| `--boost if=12` | A test, not the recipe: trains on more (or less) of a task than its training weight gives (`slm.tasks.TRAIN`: `add=2 sub=2 mul=4 chain_multi=8 if=4 arith=4 order=4`, every other task its weight in `TASKS`), to see whether the task can be learned. Evaluation keeps its own mix |
 | `--no-adapt` | Unless this says not to, a run shifts the task mix after every evaluation towards the tasks the model gets wrong: a task's weight is multiplied by its error over the mean error, between 0.3 and 5 (`--adapt-max`). Needs no hand-set boosts and scored level with them |
 | `--compile whole`, `--no-compile` | On a GPU one loop pass's blocks are compiled (`torch.compile`) unless `--no-compile` says not to: about a minute of compiling the first time and 15 seconds after (PyTorch keeps the compiled graphs between runs), for about a seventh more tokens a second. The default since 16 November (evening); every run before `v22` ran uncompiled. `--compile whole` compiles the whole conversation pass instead: about 139k tokens a second where the uncompiled step ran 101k, after ten to twenty minutes of compiling at the start of every run (one compile worker; the default of one per core ran a 15 GB machine out of memory) and some 3 GB of host memory on top of the run's own. For a long pre-training run |
 | `--explore story=0` | The share of its forced passes a task keeps (the default: stories keep none). A story token then runs only the passes its gate lets it, a batch of stories ends when every token has stopped, and the gate learns nothing from stories. `--explore` alone forces stories like everything else |
 | `--halt-regret 4` | The stop gate's loss counts a stop that costs by 1 + this times what it costs the token loss (the nats, times the token's weight), and a position by that weight (the default, 4). With 0 every explored position counts alike, and stopping too soon and thinking too long cost the same. With 4 the gate decides as well as running every pass does, at 1.07 passes a token where it spent 1.04 (see "The stop gate stopped too soon") |
-| `--kv-heads 2` | A new model with 2 heads of keys and values shared by the 6 query heads (3 works too): 129,024 base weights fewer (945,294), a tenth less memory and 7-9% more tokens a second untrained. Its effect on what the model learns is not tested. Default: a head of keys and values for every query head |
+| `--kv-heads 0` | A new model with a head of keys and values for every query head (1,175,838 base weights with two blocks before the loop: over the 1.1M that `train.py` checks; 1,074,318 in the one-block model of 17 November). The default is 2 heads of keys and values shared by the 6 query heads (1,003,806; 3 works too, 1,046,814): a tenth less memory, and from scratch it scored no lower than a head each by more than two seeds differ by (see "Keys and values shared by the query heads") |
+| `--cap 0` | The most passes a token can take, where that is more than the 8 every token can be made to run: a backstop. No base weights are added. Default: 100 for a new model, a checkpoint's own cap for one carried on; 0 = 8 passes and no more |
+| `--reach 0`, `--reach-from 0.5` | Training in two stages (the default where the model has a cap: `--reach 24`; 0 = one stage). Until that share of the steps the data is the first stage's, chains of thought of up to 7 steps, on which the loop is learned; after it the chain questions draw larger problems, chains of up to this many steps (`slm.tasks.REACH`; what bounds them then is the room of a question, about 20 steps), and the evaluation is of conversations that have them. A fine-tune (`--resume` without `--start-step`) is the second stage from its first step |
 | `--lean` | Does nothing now; older run scripts pass it. The loss no longer keeps its logits (see "Speed and memory") |
 | `--start-step N` | Carries a stopped run on from step N with its schedule, curriculum and optimizer state (`optim.pt`, saved beside each checkpoint) |
 | `--stop-at N` | Stops at step N while keeping the schedule of the full `--steps` |
@@ -1033,6 +1081,971 @@ onset above was not `--nowhere` alone. One row is behind: `chain_multi` chains w
 points under the other pointing runs, which is what one task can differ by between two
 seeds. One seed; the sums and `sort` are not formed at this length in any of the four.
 
+**Keys and values shared by the query heads (17 November, 08:13-09:17).** The candidate
+again from scratch with `--kv-heads 2` (`exp-fresh-all-kv2`, `-kv2-g0`: 945,294 base weights
+against 1,074,318; the same code, seed, word list and two stages). The user had the test
+decide whether the retrain uses it, by a rule stated before the result: use it if no row
+falls by more than two seeds differ by. What two seeds of one recipe differ by was measured
+on `exp-fresh-a` and `exp-fresh-s1` (6,000 steps, `runs/*/held-words.txt`): 2.1 points over
+every task, 6.3 on the logic tasks, 10 points or more on 6 of 43 tasks and up to 31 on one
+(`with` 31, `deref_alike` 30, `deref_multi` 23), 0.008 bits a character on the stories.
+
+| | the candidate | `--kv-heads 2` |
+| --- | --- | --- |
+| Evaluation turns at 12,000 steps: all / logic / english / tools | 70.2 / 61.5 / 57.0 / 72.9% | 79.4 / 76.0 / 73.7 / 78.4% |
+| ... at 14,000, the gate deciding | 85.9 / 84.9 / 83.6 / 81.9% | 89.0 / 87.6 / 90.0 / 84.9% |
+| Memory, memory from outside the window, lookup | 95.5, 92.1, 88.1% | 95.6, 94.9, 91.6% |
+| Every task: short lists / long / held-out words | 86.3 / 85.0 / 77.7 | 88.7 / 87.6 / 80.6 |
+| Whole `chain_and` questions (yes; chains of 4-7 steps) | 99.2% (98.7%; 99.5%) | 99.0% (98.7%; 97.8%) |
+| `gives` and `with`, every question | 98.9% | 98.5% |
+| `exists` through the listing, no / yes | 100% of 45 / 100% of 37 | 100% of 45 / 100% of 37 |
+| Chains said whole: `chain_and`, `chain_multi`, `deref_multi` | 94.3, 88.8, 96.4% | 94.3, 93.8, 95.3% |
+| ... `add`, `sub` | 45.4, 37.6% | 36.8, 31.2% |
+| A column of a sum, both digits there; the digit written | 66.4%; 43.4% | 80.1%; 62.7% |
+| `who`, `where`, `color` (short lists) | 84.2, 100, 85.4% | 95.2, 98.3, 94.5% |
+| `bigger` (short lists / long / held-out words) | 97.3 / 89.4 / 89.6 | 67.6 / 66.0 / 61.3 |
+| `gives` on held-out words; `with` | 73.9; 70.4 | 63.0; 77.8 |
+| Stories, bits a character, at 12,000 / 14,000 steps | 0.711 / 0.677 | 0.721 / 0.682 |
+| Tokens a second (median lap); peak memory | 120k; 6.8 GB | 121k; 6.1 GB |
+
+By the rule it is used: `train.py` builds it by default. The evaluation is up by 3.1 points
+and every group of tasks is up, which is about what two seeds differ by, so this shows the
+shared heads cost nothing that was measured, not that they are better. Two rows to watch
+in the full run. `bigger` fell by 30 points, just inside the largest difference between the
+two seeds on one task (31): the answer to "is a > c?" through a chain of sizes is learned
+all at once, and of the six from-scratch models of this length without shared heads four
+had not learned it either (40-68%) and two had (97%), so its state here says little about
+the shared heads; that is a reading, not a measurement. And the stories are a little worse
+in each of the three comparisons made (0.015 bits a character at 6,000 steps in
+`exp-fresh-b`, 0.010 at 12,000, 0.005 at 14,000). One seed.
+
+**New data, and a review of the generators (17 November, 08:45-10:10; not yet trained from
+scratch).** Five additions the user asked for before the complete retrain, in `slm/tasks.py`:
+
+- **Rules that need a thing NOT to be true** (task `chain_not`): half the two-thing rules of
+  `both` read `if x and not p then y`. The chain names p as before; where p is true the chain
+  ends there, where nothing gives it the rule is taken. Until now no rule had a `not`.
+- **A chain of different steps** (task `var_if`): `x=31. a=23. o=a. z=o. say gold if z > 28
+  else eel`. A variable is followed to its number (a pass a variable, then the number), the
+  number is compared with the one in the question, and the outcome picks a word or is asked
+  for itself.
+- **Reading that points, and "it does not say"**: the first pass of a who / what color /
+  where question points at the asked thing in the sentence that answers it, and about a
+  quarter of these questions ask what the passage does not say (mostly of a thing that
+  stands in it in another kind of sentence): the pass points nowhere and the answer is "it
+  does not say". Before, every question had its answer in the passage.
+- **Sums**: `add` and `sub` were boosted to 12 until 17 November, 17:30; their training
+  weight is 2 now (1 before), `mul`'s 4.
+- **Wordings**: the question of a rule chain, of `gives`, `with`, `who`, `color`, `where`,
+  `order`, `bigger`, `arith`, `deref`, `if` and `var_if` is asked in two to four ways
+  ("does X hold?", "who owns the X?", "is a bigger than b?", "what is v?", "say x if a < b
+  else y"). The statements keep their one form, so every place a chain points at stays where
+  it is. (From 17:50 the same day every question of every task has four to eight ways and
+  is styled: see "A wording that training never shows".)
+
+A review of every generator by a second model (`docs/reviews/2026-11-17-data-generators-opus.md`)
+found no wrong answer, chain or pointed place in some 80,000 turns checked with solvers of
+its own, and measured how far each task can be answered from the surface. Its numbers were
+measured again here (`runs/diag/shortcuts.py` and `shortcuts2.py`, 3,000 examples each; the
+final numbers are in `runs/diag/code-data3/shortcuts.txt`) and the generators changed; tests
+now pin the rates:
+
+| What answers the question without its steps | before | after |
+| --- | --- | --- |
+| `deref`, `deref_multi`, `deref_alike`: the number stated last before the asked variable | 82.8, 83.0, 82.2% | 47.7, 46.9, 48.1% |
+| `var_if`: the first number in the prompt; the number nearest the question's | 87.8%; 89.4% | 49.6%; 55.7% |
+| `bigger`: "no" exactly where the pair is stated the other way round | 80.2% | 59.6% |
+| `chain_and`, `chain_not`: the links, then the rule into the asked thing alone (the links alone: 72%) | 92.6, 92.2% | 87.3, 86.6% |
+| ... the length of the chain of thought tells the answer (always no: 55-57%) | 60.9, 63.9% | 58.7, 59.8% |
+| `chain_not`: a chain stopped by a `not` thing that is true, against one stopped for want of a second thing | 61 : 39 | 50 : 50 |
+| `chain`, `chain_multi`: "nothing leads to the given thing" tells yes | 69.4, 69.3% | 48.6, 49.5% |
+| ... the length of the chain of thought tells the answer | 65.7, 67.2% | 58.3, 56.8% |
+| `who`, `color`, `where`: "it does not say" exactly where the asked word is not in the passage (always answering from the passage: 74-77%) | 98.2, 95.5, 90.8% | 84.5, 82.9, 83.6% |
+| `passage`, yes / no: the asked value stands in the passage, so yes | 67.2% | 48.2% |
+| `exists`: the name stood earlier in the conversation, so yes (always no: 56%) | 89.5% | 57.0% |
+| Turns of the held-out split that hold a word training shows | 13-44% of a list task's | 0 |
+| Questions of the held-out split that 20,000 training turns of the task also ask: `mul`, `if`, `bool`, `evalto`, `solve`, `sub`, `add`, `arith` | 100, 98, 84, 82, 81, 31, 31, 29% | 0 |
+
+What was changed for it: the variables of `deref` stand in any order; `var_if` has a second
+number as near the question's on the other side; a "no" of `bigger` has b as far above a as
+a "yes" has it below; the rule that stops a `chain_and` chain is any rule of its way, not
+mostly the last; a "not linked" question has its two things where a "yes" has them; "it
+does not say" is asked of a word that is absent in a third of the cases, not in 64-92%; a
+yes / no about a passage takes its false value from the passage. Also: a question whose
+given thing leads nowhere now has its one pass (it had no chain, in 5-6% of `chain_and`
+turns, every one a "no"); "what goes with y?" is not asked of what a two-thing rule gives;
+"does P like F?" of a liking the passage does not state is "it does not say" and not "no"
+(somebody who likes cake may like eggs), in line with "who likes F?". The held-out test
+leaked: 16 held-out words stand on the short lists that training draws from half the time
+(cat, moon, bob, apple, horse ...) and so do words the questions are written with ("have",
+"on", "file"), so the "held-out words" column counted turns with trained words as unseen.
+The held-out split now leaves those words out (`slm.tasks.TAUGHT`); training draws what it
+drew, and held-out scores from here on do not compare with earlier ones.
+
+Four more, which the review ranked low and which were first left as they were. `exists`:
+half the files that are there are ones the user has just made, and most missing names are
+ones the conversation has shown (of a file cleaned up since, or asked for in vain), so
+whether a name stood before no longer tells the answer. The questions about numbers alone
+are few, and a test drawn like the training asked what training had asked (every `mul`
+question, 98% of `if`'s comparisons, 84% of `bool`'s): one pair of numbers in eight, one
+number in eight asked for even or odd and one expression of true and false in eight are now
+kept out of training and asked by the held-out split alone (`slm.tasks.aside`). That holds
+for a pair in either order and in every task that asks such a question, whether the numbers
+stand in the prompt (`add`, `sub`, `mul`, `arith`, `if`), in a file (`sum`, `numq`, `solve`,
+`evalto`) or behind a variable (`var_if`): `solve` and `evalto` draw the expressions `bool`
+does, and trained 83% of the ones first kept out of `bool` alone. The main test set is drawn
+as training is and still asks what training asks; for these tasks the held-out column is
+the one that tells working out from recall. In a passage the thing asked about that is not
+there now comes from the list the passage's things come from. In `chain_not` a set of rules that came out
+without a `not` was thrown away, and with it more of the chains stopped for want of a
+second thing; the `not` is now put into a rule that does not stop the chain. And half the
+chains stopped at their very first rule are drawn again: they were 58% of the stopped
+chains, all three passes long. What is left, and why: checking the last rule alone still
+answers 87% of `chain_and`, because with seven passes most ways have one or two rules, and
+for those that is the whole reasoning; `order` cannot be answered without its one lookup
+(the answer is always one of the two names that stand once, and which of them is the
+task); "it does not say" is 6-9 points easier to tell than always answering from the
+passage, because a thing the passage does not name at all is a fair case and stays (a third
+of them).
+
+The additions as they were before the review, as 3,000 steps of fine-tune of
+`exp-v22-find5` (`exp-data1`), beside the same steps on the committed data (`exp-data1-ctl`);
+the model driving, `runs/diag/data1.py`:
+
+| | before | the control | the new data |
+| --- | --- | --- | --- |
+| A question in another wording than its first (1,771) | 30.2% | 29.8% | 88.5% |
+| who / what color / where: "it does not say" (549) | 0% | 0% | 93.1% |
+| `chain_not`, every question (1,538) | 68.3% | 68.5% | 89.9% |
+| ... yes through a rule that needs a thing not to be true (343) | 3.2% | 5.0% | 85.1% |
+| ... no: such a rule's thing is true (247) | 46.6% | 43.7% | 63.2% |
+| `var_if` (1,456) | 21.4% | 17.4% | 48.8% |
+| The old test set: all / logic / english | | 93.7 / 92.4 / 90.7 | 91.3 / 90.1 / 87.3 |
+
+Lookups and chains take a new wording at once, and "it does not say" is learned. Comparing
+numbers in a new form is not, in a fine-tune of this length: `var_if` is at chance although
+its chain is said whole in 93.6% of the cases (the number is found, the comparison after it
+fails), and so are the new wordings of `if` (45.5%) and of `arith` (42.9%). The new data
+costs the old questions 2.4 points against the control.
+
+**The new data from scratch, and number comparison (17 November).** Two runs of 12,000 steps
+and 2,000 gate steps, 945,294 weights: `exp-data2-g0` (the data before the review's last
+fixes) and `exp-data3-g0` (the final data), against the same run on the old data
+(`exp-fresh-all-kv2-g0`).
+
+| | Old data | New data, first fixes | New data, final |
+| --- | --- | --- | --- |
+| `chain_not`, every question | 71.7% | 97.9% | 97.8% |
+| A question in another wording than its first | 41.8% | 81.8% | 82.6% |
+| who / what color / where: "it does not say" | 0% | 98.6% | 99.1% |
+| `var_if` | 8.6% | 43.0% | 44.1% |
+| `if`, the first wording | 87.4% | 41.7% | 37.1% |
+| The old test set: all / logic / english | 89.0 / 87.6 / 90.0 | 81.0 / 82.8 / 65.4 | 81.9 / 82.3 / 71.5 |
+
+The new questions are learned. The old ones are 7 to 8 points behind at this length, in both
+runs, and what is lost is the questions that compare or test numbers: `if` 72 -> 25%, `order`
+70 -> 32, `numq` 81 -> 58, `cond` 75 -> 54, `arith` 66 -> 47 (long lists, each model on its
+own data's questions), while `add` went from 62 to 100% and `sub` from 28 to 89. On a plain
+`if` the new-data model says one of the two words at a coin's toss (right 38%, the other
+word 41%, a word that is not in the question 20%), the same after one pass or eight; the
+old-data model is right 82% of the time after one pass (`runs/diag/if_look.py`).
+
+- **It is the share, and it shows only at the full learning rate.** Two fine-tunes of 2,000
+  steps (rate 3e-4), one with `if` and `arith` boosted to 12 and one without `var_if`, left
+  `if` where it was (37.9 / 42.6% and 41.1 / 42.6% against 37.1 / 41.2%, first / another
+  wording). The 12,000-step run carried on for 4,000 steps on its own schedule (rate
+  1.5e-3) with `if`, `arith` and `order` boosted to 12 learns them: `if` 76.6 / 66.2%
+  against 40.3 / 42.6% in the same run carried on without the boost, `order` 67.8 / 67.6%
+  against 52.2 / 41.9%, `arith` 55.0 / 64.2% against 37.8 / 51.9%. So it is not only late
+  (the control at step 16,000 is where step 14,000 was), and a fine-tune at a seventh of
+  the rate is no instrument for a skill that has to start. The boosted run stands 2.2
+  points lower on everything together at step 16,000 (75.0 against 77.2%; two seeds differ
+  by 2.1), 10.6 lower on english: one pair of runs, not yet a measured cost.
+- **Why the new data needs it** (a mechanism, not measured): the adaptive mix multiplies a
+  task's weight by its error over the mean error. With more tasks still unlearned the mean
+  error is higher (0.31 against 0.21 at step 12,000), so a small task that fails is shown
+  twice as often where it was shown three times; the standing boosts of `add`, `sub`,
+  `chain_not` and `var_if` take a sixth off every other share (`if` 0.92 -> 0.78% of the
+  turns); and a third of `if` is the new wording.
+- **`var_if` is still at chance** (42.6% with plain `if` at 70%): the number that comes from
+  a thought is not compared within these 4,000 steps. The boosted model takes two passes
+  for a plain `if` (52.6% right after one, 70.4% after two): it compares in one and picks
+  the word in the next, where the data asks for both in the pass that says the answer. An
+  experiment, in a frozen copy and not in the tree (`runs/diag/code-data4`): whether the
+  comparison holds is a step of thought (`if`: yes / no, then the word; `var_if`: the
+  variables, the number, yes / no, then the word). The same carried-on run from that copy
+  (`exp-data3-ont`, against the boosted run above): `if` 91.9 / 91.2% against 76.6 / 66.2%,
+  in 1.5 passes; a word that is not in the question is 0.3% of the answers against 9.9%
+  (once the pass knows which of the two it is, it reads the word); everything together
+  78.2% against 75.0% (and 77.2% unboosted). `var_if` 46.4% against 42.6%: still chance.
+  Its comparison is another skill than plain `if`'s: one number is in the token's own state
+  (the thought read back), the other in the question.
+- **`var_if`'s turns stand in the way of plain `if` when they are many.** The same carried-on
+  run with `var_if` at four times its share (24 against `if`'s 12, `exp-data3-onv`) did not
+  start `var_if` (47.7% against 46.4%) and left plain `if` at a coin's toss (57.3 / 45.6%
+  against 91.9 / 91.2%; the word is read, the yes / no before it is chance). A `var_if`
+  turn has the form of an `if` and a yes / no the model cannot yet work out. With `if` at
+  twice `var_if`'s share (12 against 6, the standing mix) plain comparison starts; with
+  the old mix (2 against 6) it did not in 16,000 steps. So `var_if` is not boosted
+  further, and a form in which its comparison can be learned is being tested: its chain
+  points, each variable at its statement and the number where it stands
+  (`runs/diag/code-rec2`, `exp-data3-onp`).
+- **In the recipe** (the user, 17 November, 14:58: "Those should be added to the retrain if
+  they worked, same with the new mix"): the step is what `t_if` and `t_var_if` do, and
+  `if`, `arith` and `order` are standing boosts (12 each). The from-scratch runs that follow
+  (`exp-rec`, the three sizes, a second seed) are made from the tree as it then stood
+  (`runs/diag/code-rec1`) with no recipe options; `exp-rec-g0` is the check that the step
+  and the mix hold from scratch.
+- **No boosts in the recipe** (the user, 17 November, from 17:09): "no more boosting I think
+  on these shorter runs, it's inconclusive what the real effect is. It just takes steps away
+  from the other trainings"; "Boosting is useful to prove it can be learned, but if we
+  already know something can be learned then there's no reason to play a balancing act
+  forcing it to be"; and, shown every task's share (the twelve boosted tasks held 47% of the
+  turns, every other task kept 65% of its own): "Drop the boosts, adjust the base weights
+  instead. Simpler math items like add/sub can move up to 2 while multi/divide move up to 4.
+  chain_multi moves up to 8, chain_and and chain_not do not since they are just
+  modifications on existing chain logic. We should adjust fundamentals to be higher
+  weighted, with follow-ons picked up at lesser." So training draws by `slm.tasks.TRAIN`
+  (`add` 2, `sub` 2, `mul` 4, `chain_multi` 8; and `if`, `arith` and `order` 4 where they
+  had 2, comparing being a skill that `var_if`, `numq` and `cond` build on: proposed to the
+  user and agreed at 18:15; every other task its weight) and the five
+  boosts of the committed base run are gone too; the evaluation sets keep the weights they
+  had, so their scores compare with every model before. What the boosted runs of this
+  section show is that `if`, `arith` and `order` can be learned from this data.
+  `runs/diag/code-rec1`, from which `exp-rec` was made, is the tree with the twelve boosts.
+
+**A wording that training never shows (17 November, `runs/diag/unseen.py`).** The phrasing
+data made a question's trained wordings equal (above), and both are drawn in training. Asked
+the same problems (976 turns) in two wordings no training turn has, made only of words the
+model has as tokens, the models answer 57-68% where they answer 86-88% in a trained wording:
+
+| | First wording | Another trained | Unseen, a few words changed | Unseen, said another way |
+| --- | --- | --- | --- | --- |
+| `exp-data3-g0` | 87.8% | 88.0% | 68.2% | 66.1% |
+| `exp-rec-g0` | 86.1% | 85.5% | 56.9% | 68.5% |
+
+By wording it is a lottery: "who holds the ball?" passes where "who has the ball?" does
+(88.5%), "the ball belongs to who?" does not (28.8%); "the ball is what color?" 24.0% and
+"what color does the ball have?" 89.6%; "the ball is where?" 6.2%; and "what do we need for
+c?" is 8.0% in one model and 92.0% in the other. Two or three wordings a question do not
+make a model read the question. (The test is taken from Tiny 2.1,
+github.com/WollyMonjac/Tiny-2.1, a 367,000-weight question answerer that keeps one of the
+6-15 templates of every relation out of training.)
+
+**Every question in many ways (17 November, 17:50; the user: "We also need to increase variety
+like you found from the Tiny repo").** `slm.tasks.WORDED` is now one table of every question
+the tasks ask, 42 of them, each with four to eight wordings (261 in all): a word changed
+("who owns the ball?"), the question word moved ("the ball is with who?"), said as a
+sentence ("tell me who has the ball."), a longer way round ("who is the one that has the
+ball?"). The orders to the tools and the memory have theirs too ("show me a.txt", "what does
+a.txt say?", "keep in mind: tom pin is 7"). `ask` draws one, each as often as another, and
+styles it as people write: 15% of the time some words stand before it ("please, ", "so, ",
+"one more: "; before a question also "tell me, ", "can you tell me, "), 10% of the questions
+lack their question mark, 20% start with a capital (half, after a passage, as before).
+What stands before the question is not touched, so every place a chain points at stays
+where it is; `add`, `sub` and `exists`, which point into their own question, ask first and
+look for the places after; a prompt that would leave ROOM is asked the first way, bare.
+No wording uses a held-out word. `first(w, prompt)` and `Turn.plain` give a question back in
+its first wording, and `VARIED = False` makes every prompt so, for the tests and probes
+that take a prompt apart. Making conversations is as fast as it was (300 in 1.25 s).
+
+Two more wordings of thirteen questions are in `slm.tasks.UNSEEN` and are never drawn: the
+eight pairs the table above was made with, and one pair each for a variable, a sum, a
+comparison, a file read and a recalled fact. `runs/diag/unseen.py` asks them (`unseen1.py`
+is the script that made the table above, for code folders from before).
+
+**The recipe without boosts and with the wordings, from scratch (17 November, 19:16;
+`exp-var-g0`, 12,000 + 2,000 steps, seed 0, `runs/diag/code-var2`, 945,294 base weights).**
+One seed (a second was stopped on the user's word the same evening: the weight tests below are
+the comparison points). On the test set of `code-rec1`, whose 17
+wordings all three recipes train (`runs/<run>/eval-code-rec1.txt`):
+
+| | nine boosts (`exp-data3-g0`) | twelve boosts (`exp-rec-g0`) | no boosts, wordings (`exp-var-g0`) |
+| --- | --- | --- | --- |
+| all | 82.4% | 80.6% | **87.8%** |
+| logic | 82.3% | 84.8% | 86.6% |
+| english | 76.3% | 60.2% | 91.9% |
+| tools | 76.9% | 77.0% | 80.5% |
+| memory | 94.9% | 94.5% | 95.3% |
+| memory/far | 90.0% | 91.7% | 93.9% |
+| lookup | 91.3% | 93.1% | 94.3% |
+| `add` (50 turns) | 100% | 100% | 78% |
+| `sub` (51) | 76% | 90% | 61% |
+| `mul` (56) | 0% | 2% | 62% |
+| `if` (83) | 42% | 80% | 71% |
+| `order` (79) | 48% | 94% | 85% |
+| `arith` (91) | 44% | 55% | 57% |
+| `bigger` (120) | 92% | 52% | 82% |
+| `who` (367) | 86% | 42% | 95% |
+| `where` (260) | 60% | 56% | 100% |
+| `chain_and` (244) | 99% | 99% | 99% |
+| `chain_multi` (148) | 84% | 91% | 95% |
+| `chain_not` (119) | 99% | 100% | 94% |
+| `var_if` (119) | 44% | 55% | 57% |
+
+Two seeds of an earlier recipe differ by 2.1 points overall and by 10 or more on 6 of 43
+tasks. The tasks that lost their boost kept their scores (`chain_and`, `gives` 100%, `with`
+98%, `deref_multi` 88%); `add` and `sub`, from 4-5% of the task turns to 1%, lost 22 and 29
+points; `mul`, from 0.4% to 2%, is learned for the first time. The recipe changed the mix
+and the wordings at once, so the run does not say which of the two raised English. On its
+own test set (4-8 wordings, styled) the model gets 87.3%; the two earlier models get 55.2%
+and 55.3% there. Chains of 8-11 steps are said whole and answered in 71.2% of 52 turns,
+of 12-15 steps in 66.7% of 18 (`exp-rec-g0`: 66.1% and 66.7%).
+
+The wordings no training turn has (`runs/<run>/unseen2.txt`; 1,239 turns, the same problems
+four ways):
+
+| | first wording | another trained | unseen 1 | unseen 2 |
+| --- | --- | --- | --- | --- |
+| `exp-var-g0` | 93.1% | 92.2% | 89.0% | 64.6% |
+| `exp-rec-g0` | 87.7% | 62.6% | 56.8% | 60.6% |
+| `exp-data3-g0` | 89.1% | 66.7% | 63.6% | 55.0% |
+
+("Another trained" is trained by `exp-var` only.) The first unseen wording of a question is
+now answered nearly as its trained ones. The second is held down by five of the thirteen:
+"{}, what is it?" 8% and "{} gives what?" 12% (the model opens with `<load>`: it takes a
+name followed by "what" for a question about a library entry), "in what place is the {}?"
+11% (it says "it the table" for "under the table"), "is {} right?" 65% and "{0} > {1}, is
+that so?" 62% (it says "no" where "yes" is due). The other eight are 81-98%. A wording made
+of the question's own key words in another order carries over; one whose key word the model
+never met in that role (right, so, place), or whose shape is another question's, does not.
+The scores by task of every run are on the scoreboard (`docs/PROJECT.md`, "The scoreboard").
+
+**What the freed weights buy (17 November, evening and night; the same recipe, seed and
+14,000 steps, each from scratch).** Two heads of keys and values in place of six left the
+model at 945,294 base weights, about 129,000 under the earlier 1,074,318. Five ways to spend
+them, or to reshape the model at the same count, against `exp-var-g0`:
+
+| run | what differs | base weights | `code-rec1` set | `code-var2` set | stories, bits a character |
+| --- | --- | --- | --- | --- | --- |
+| `exp-var-g0` | (the base) | 945,294 | 87.8% | 87.3% | 0.693 |
+| `exp-var-mlp632-g0` | MLPs 632 wide | 1,074,318 | 85.4% | 85.5% | 0.682 |
+| `exp-var-d192-g0` | model 192 wide | 1,077,990 | 82.9% | 83.1% | 0.686 |
+| `colab/exp-var-swiglu-g0` | SwiGLU MLPs, 336 wide | 945,294 | 87.2% | 86.4% | 0.677 |
+| `colab/exp-var-h10-g0` | 10 query heads | 1,074,318 | 87.3% | 87.0% | 0.678 |
+| `exp-var-pre2-g0` | 2 blocks before the loop, MLPs 408 wide | 1,071,966 | 88.9% | 88.9% | 0.678 |
+
+Two seeds of one recipe differ by about 2.1 points overall, by 10 or more on single tasks
+(largest 31) and by 0.008 on stories, so: a wider MLP and a wider model lose; SwiGLU and ten
+heads are the base model on the tasks; the second block before the loop is the only one
+above it, by 1.1 and 1.6 points, which one seed does not settle. Every one of them reads
+stories better than the base. What the second block moves are the comparisons of numbers:
+`if` 71% -> 92% (62% -> 92% on the other set), `numq` 49% -> 66% (48% -> 75%), `bigger` 82%
+-> 99% (83% -> 93%), and with every pass forced `bigger` is 98% and `if` 92%, so it is not
+the gate that holds them. Ten heads move `if` (83%) and `numq` (69%) part of the way. `sub`
+(28 turns) is at 39-41% in four of the five and 61% in the base. Chains of 8-11 steps said
+whole and answered: 84.6% of 52 with the second block (base 71.2%). Unseen wordings with
+the second block: 94.4% / 93.8% / 85.7% / 66.7% (the base's row is in the table above).
+Notes N095-N097, N103, N104; every task of every run is on the scoreboard, with the
+machine each trained on and its tokens a second.
+
+The stop gate's threshold, swept on `exp-var-g0` with no training (`runs/diag/gate_sweep.py`,
+`runs/exp-var-g0/gate-sweep.txt`): from 0.5 to 0.8 the total goes from 87.3% to 88.2% and the
+passes a token from 1.30 to 2.99; with every pass, 88.1% at 8.00. `bigger` gains 14 points
+that way and `sub` and a missed lookup lose 10: under a point to be had from the gate overall.
+
+**Two blocks before the loop, and four savings (17-18 November, night; the base model from 18
+November, on the user's word).** A review's second list named ways to save weights that
+"should net equal outcome" (the user, of that list). The four that were built, and what each
+frees in the model of 945,294:
+
+| saving | what changes | weights freed |
+| --- | --- | --- |
+| `dk` 168, `no_m` | the memory's query is 168 wide (256 before), and there is no trained matrix `M` beside the overlay: a read is what the conversation wrote | 31,168 |
+| `small_emb` | byte and protocol tokens have vectors 64 wide, as the words have, projected by the words' two matrices | 28,288 |
+| `after_spot` | what follows a place (the pointer's `ahead` keys) is worked out from the place's own 32-wide key, not from its 168-wide state | 8,704 |
+
+Four models from scratch, the same recipe, seed and 14,000 steps:
+
+| run | model | base weights | `code-rec1` set | `code-var2` set | stories, bits a character |
+| --- | --- | --- | --- | --- | --- |
+| `exp-var-g0` | one block before the loop (the base until now) | 945,294 | 87.8% | 87.3% | 0.693 |
+| `colab/exp-var-lean-g0` | one block, the four savings | 877,134 | 84.0% | 83.5% | 0.692 |
+| `exp-var-pre2-g0` | two blocks, MLPs 408 wide | 1,071,966 | 88.9% | 88.9% | 0.678 |
+| `colab/exp-var-pre2-lean-g0` | two blocks, MLPs 408 wide, the four savings | 1,003,806 | 88.8% | 88.3% | 0.686 |
+
+- **In the one-block model the savings are not free**: 3.8 points on both sets, where two seeds
+  differ by 2.1. What fell is reading and pointing at words (`who` 95% -> 72%, `chain_multi`
+  95% -> 74%, `order` 85% -> 58%) and digit work (`sub`, `mul`, `add`); the memory's own tasks
+  did not move. Which of the four costs it was not run apart.
+- **With a second block they cost nothing that shows**: 88.8% / 88.3% against 88.9% / 88.9%,
+  with 68,160 weights fewer. The second block is worth 4.8 points to the saved model and 1.1
+  and 1.6 to the unsaved one: two models, one direction; not a second seed.
+- **Against the old base the adopted model is 1.0 up on both sets, inside the spread.** By 10
+  or more on a task: up `bigger` 82% -> 99% (83% -> 97%), `numq` 49% -> 80%, `if` 62% -> 90%
+  on the second set, `arith`, `str`, `cond`, `concat`, `recall_write`; down `order` 85% -> 70%
+  (79% -> 67%) and `sub` 68% -> 50% on the second set. Chains of 8-11 steps said whole and
+  answered: 84.6% of 52 (71.2%); of 12-15 steps 83.3% of 18 (66.7%). Unseen wordings: 92.7% /
+  92.8% / 79.7% / 70.3% (the base: 93.1% / 92.2% / 89.0% / 64.6%).
+- **Speed**: 234,000 tokens a second in training against the base's 235,000 on the same card:
+  the second block costs nothing measurable once the savings are in.
+- On the data of 18 November this model is the one that was run (`exp-long1-ref-g0`, 91.9% /
+  92.0%, below); the one-block model was not run on that data.
+
+What the code does now: `train.py` gives a new model `train.BASE` and MLPs 408 wide; `Config`'s
+own values stay the old model's, so every earlier checkpoint loads as it was. From the same
+seed the tree builds the same starting weights, and on the same batch gives the same loss and
+the same gradients, to the last bit, as the copy the tests ran from with its options
+(`runs/diag/code-long1` with `--n-pre 2 --mlp 408 --dk 168 --no-m --small-emb --after-spot`),
+and `exp-long1-ref-g0` scores the same loaded by either. Training also works out the memory's
+write crowding as one sum a key (`Overlay.fast_crowd`, the copies' `--fast-crowd`; the user,
+the same morning: "yes include that"): the same numbers to rounding, 2% more tokens a second
+and half a gigabyte less, and with it too the tree's loss and gradients are the copy's to
+the last bit. Scoring keeps the table it had, so no earlier score moves. Not in the tree:
+`--fast-head` (no gain measured), and everything else that was tried there. Notes N110, N112.
+
+**A cap of 100 passes, longer chains, two stages (17 November; built, checked, and tested as
+a second stage of 2,000 steps and from scratch in short).** The user's decision: open the pass cap to something large
+like 100 "as just a backstop", give the chains longer problems, and train in stages: the
+limited logic first, so that the loop is learned, then chains without the limit. From 17
+November, 15:00, it is what `train.py` does with no options (the user: "Those should be added
+to the retrain if they worked"): a cap of 100, chains of up to 24 steps from half the steps
+on. `--cap 0` gives the eight passes and one stage of before.
+
+- **The cap** (`Config.cap`). Eight passes over a conversation are what a training batch has
+  room for (every pass keeps its states for the way back: 6.1 GB at eight), and a pass costs
+  the same whether one token is still thinking or all of them. So the first eight passes
+  stay what they are, and a pass after them is run for the tokens that take it alone
+  (`SLM.beyond`): each attends over its window of two chunks, where the stopped tokens' keys
+  and values are worked out once (the later passes share the eighth's pass vector, so a
+  stopped token shows every one of them the same) and only the running tokens' own are
+  replaced pass by pass. 945,294 base weights, as without the cap. It is the same
+  arithmetic as a pass over everything: against a model with the same weights that runs
+  twelve passes over the whole conversation, the scores agree to 1e-7, the passes spent,
+  the thoughts and the places read back are equal, the token-by-token pass agrees, and the
+  loss of 11-step chains is equal to seven digits with gradients to 1e-6
+  (`tests/test_core.py`, four cases, memory sets and sparse keys among them).
+- **What the gate is taught.** With a cap the last of the eight passes has a stop target
+  too: stop here, unless a chain of thought goes on. Without that the gate has never been
+  asked at the eighth pass, and a token that got there would run to the cap. Past the
+  eighth pass a token goes on only where its own gate says so and the pass says a thought
+  for the next one to read back (`SLM.onward`), whatever threshold the caller gives
+  ("every loop" in the evaluation means the eight, not a hundred). In training
+  a token whose chain is longer than seven steps is run through every pass of its chain and
+  its one answer pass, and scored like the others (tokens, second slot, pointer, both
+  gates); a token without such a chain still ends at eight there, as it always has.
+- **Longer problems** (`slm.tasks.REACH`, 7 by default: the data is then what it was, digit
+  for digit). With a reach of 24 half the questions of `chain`, `chain_multi`, `chain_and`,
+  `chain_not`, `bigger`, the `deref` family and `var_if` are drawn from larger problems (up
+  to 22 linked things, 24 names, 24 variables). Chains of 8 steps or more: 21% of `chain`,
+  27% of `chain_and`, 29% of `chain_not`, 23% of `var_if`, 14% of `deref`, 7% of `bigger`;
+  the longest 20-24. What bounds a chain now is not the passes but the question: it has to
+  stand inside the attention window (`ROOM`, 120 tokens), which is about 20 rules.
+- **Two stages** (`train.py --reach 24 --reach-from 0.5`). Until half the steps the data is
+  the first stage's; then the workers are handed the larger reach, and the evaluation
+  moves to conversations that have the longer chains. A fine-tune of a model that has the
+  loop is the second stage from its first step.
+- **The first test: a second stage of 2,000 steps.** From `exp-data3` (the final data,
+  12,000 steps from scratch, chains of up to 7 steps), three runs of 2,000 steps at the same
+  rate and seed: the control (`exp-data3-g0`: 8 passes, short chains), the cap alone
+  (`exp-cap-g0`, `--cap 100`) and the second stage (`exp-stage2`, `--cap 100 --reach 24`).
+  Scored on 96 conversations made with a reach of 24, the gate deciding, every model with a
+  cap of 100 for the scoring (`runs/diag/reach.py`, `runs/exp-stage2/reach-code-cap2.txt`).
+  Answer right / chain said whole / both:
+
+  | Steps of the chain (turns) | Control | Cap alone | Second stage |
+  | --- | --- | --- | --- |
+  | 1-3 (710) | 84.5 / 92.5 / 80.8% | 84.5 / 92.3 / 80.0% | 83.7 / 90.4 / 78.9% |
+  | 4-7 (190) | 86.3 / 73.7 / 65.8% | 90.0 / 71.1 / 65.3% | 87.4 / 76.3 / 68.9% |
+  | 8-11 (60) | 46.7 / 40.0 / 28.3% | 43.3 / 38.3 / 28.3% | 76.7 / 81.7 / 70.0% |
+  | 12-15 (18) | 27.8 / 0 / 0% | 38.9 / 11.1 / 11.1% | 88.9 / 83.3 / 77.8% |
+  | 16 or more (6) | 50.0 / 0 / 0% | 50.0 / 0 / 0% | 100 / 100 / 100% |
+
+  The loop learned on chains of up to 7 steps carries over: after 2,000 steps of longer
+  problems, chains of 8 to 20 steps are said whole four times in five, the ones that only
+  say their steps (`chain` 18 of 20, `deref` 6 of 8) as well as the ones that point
+  (`chain_and` 15 of 17, `chain_not` 8 of 9). The cap alone changes nothing, as it should:
+  the passes are there, the training is not. On the short questions (256 conversations,
+  teacher-forced, the gate deciding) the second stage scores 81.6% against the control's
+  82.4% and the cap alone's 82.7% (two seeds differ by 2.1 points), with 1.334, 1.325 and
+  1.320 passes a token; stories 0.693, 0.693 and 0.694 bits a character. With the model's
+  own tokens fed back (closed loop, `runs/exp-stage2/eval-code-cap2.of-*.txt`) it is 81.4%
+  against 82.1% and 82.7%, and the new questions hold (`chain_not` 98.6% against 97.8%,
+  another wording 81.7% against 82.6%, "it does not say" 98.7% against 99.1%). The second stage
+  trains about a sixth slower (107k against 131k tokens a second, median of 20 laps on a
+  shared card) at the same peak memory (6.2 against 6.0 GB). `var_if` says its long chains
+  whole (9 of 9) and answers 2 of 9: the comparison at the end, which is wrong on short
+  chains too (below). Not shown by this test: a run from scratch with the switch inside it
+  (`--reach-from`), and chains past about 20 steps.
+- **The recipe in short, from scratch** (`exp-rec`, `exp-rec-g0`: `runs/diag/code-rec1` with no
+  options; 12,000 steps of the first stage under the cap of 100, then 2,000 steps that are
+  the second stage; against `exp-data3-g0`: the old mix, no comparison step, 8 passes, the
+  same lengths). The cap does nothing to an untrained model that it should not: the first
+  evaluation is as before (2.26 passes a token against 2.27) and no evaluation is slow. The
+  stages work from scratch: chains of 8-11 steps are said whole 69.4% of the time and
+  answered 82.3% (62 turns), 12-15 steps 66.7% and 77.8% (18), 16 or more 5 of 6, where
+  the run without stages says 40.0% whole at 8-11 and none past 11. The comparison step and
+  the mix hold from scratch: `if` 83.1 / 86.8% against 37.1 / 41.2%, `order` 91.1 / 91.4%
+  against 52.2 / 48.6%, `arith` 62.2 / 66.7% against 49.5 / 40.7%. Two tasks are down: `who`
+  (86 -> 42% of 367 turns: a task that is learned late and at once, and that two of the
+  four runs of this length have: the old data 91%, `exp-data2-g0` 40%, `exp-data3-g0` 84%,
+  here 31-42%; the second seed will say whether it is the recipe) and `bigger` (92 -> 52%;
+  its chain is not said). `bigger` and `order` are made of the same statements and ask
+  different things of them, and `order` is now shown four times as often: every run with
+  the boost has `bigger` lower (49-68% against 67-88% without). Not tested yet. On this
+  code's short test set everything together is 80.6% against 82.4% (logic 84.8 / 82.3,
+  english 60.2 / 76.3, tools 77.0 / 76.9, memory 94.5 / 94.9, lookup 93.1 / 91.3); stories
+  0.689 against 0.693 bits a character. The committed base code cannot load a model with a
+  cap, so the old test set is not scored for it.
+- **Two faults the scoring found, both from tokens that went past the eighth pass without a
+  chain.** (1) Training ends a token without a longer chain at the eighth pass whatever its
+  gate says, and the scoring let it go on if its gate said so, into passes it had never been
+  trained on: held-out stories cost 0.709 bits a character in both models with a cap against
+  the control's 0.693. Now a token goes on only where the pass also says a thought
+  (`SLM.onward`), which is what training does; the same checkpoints then score 0.693 and
+  0.694, and their answers and chains are unchanged. (2) The token-by-token pass kept every
+  block's keys and values for as many passes as any token of the window had run: with 256
+  streams and one token at the cap, 6.7 GB, which filled the shared card. It now keeps nine
+  passes (the ninth: what a stopped token shows every later pass) and, apart, the keys and
+  values of the few tokens that ran later passes; tested equal to the pass over the
+  conversation. `evaluate.py` and `reach.py` cap their own GPU memory.
+
+**The data of 18 November (a night of tests; adopted on the user's word, 07:20: "adopt all the
+data fixes").** The lowest tasks were looked at one pass at a time (`runs/diag/chain_steps.py`:
+each pass scored with the data's chain before it; `kind_probe.py`, `row_probe.py`,
+`rec_chunk.py`). Where a task has a chain of thought, its passes are right 93-99% of the
+time; the lowest tasks had none, or one that asked too much of a pass. One layout closed most
+of them: **a column a pass, the two digits pointed at where they stand, one carry said**, as
+`add` has had it. What the code does now:
+
+- **Sums wherever the numbers stand** (`worked`): `sum` (two files), `solve` and `evalto` say
+  the total a column a pass, as a sum in the question is. **Products by one digit** the same
+  way, with a carry of 0 to 8. **The "-" of a difference below zero** is worked through the
+  columns too: what the last column borrows is the sign.
+- **Every comparison of two numbers is the sign of a difference** (`lesser`; `t_var_if`): a
+  pass says 0 and points at the two units digits, each pass after it says the column's digit
+  and what it borrows, and the last borrow tells which is smaller: a plain `if`, `arith`'s
+  comparison, `numq`, and `var_if`, whose two numbers stand in a statement and in the
+  question. `var_if` had been at chance in every model (a second and a third block before the
+  loop, a pass for the operator, both numbers' places handed to a read of their own). For it a
+  pass's two ends may now stand up to 256 tokens apart at inference (`slm.model.SPAN`, 32
+  before; training has always scored both ends over the whole window).
+- **`count`** keeps a running number, two characters a pass (`counted`); **`cond`** looks its
+  word up as `exists` looks up a file's name: a pass points at it in the question, the next
+  at it in the file, or at nothing.
+- **The training stream** (`slm.data` passes them; scoring does not, and the test sets are
+  token for token what they were): 15% of the conversations are about one to four tasks only
+  (`NARROW`), so that a sum has other sums in view; and a fact is asked for in the turn after
+  it was told (`NEAR`, half the time) or later in the same chunk (`INVIEW`).
+
+| Task, turns right | the same model on the data before | this data |
+|---|---|---|
+| `sum` | 6%; 7% | 98%; 100% |
+| `var_if` | 44%; 50% | 94%; 97% |
+| `evalto` | 50%; 46% | 97%; 93% |
+| `solve` | 52%; 52% | 94%; 96% |
+| `mul` | 64%; 52% | 100%; 98% |
+| `if` | 76%; 90% | 100%; 95% |
+| `cond` | 76%; 74% | 99%; 97% |
+| `numq` | 80%; 51% | 99%; 100% |
+| `sub` | 63%; 50% | 84%; 86% |
+| `arith` | 69%; 62% | 89%; 90% |
+| `add` | 82%; 84% | 92%; 100% |
+| `bigger` | 99%; 97% | 52%; 50% |
+| all | 88.8%; 88.3% | 91.9%; 92.0% |
+
+From scratch, 12,000 + 2,000 steps, one seed, both test sets (rec1; var2): `exp-long1-ref-g0`
+against `exp-var-pre2-lean-g0`: the model with two blocks before the loop and four savings
+(1,003,806 base weights), which is the base model from 18 November ("Two blocks before the
+loop, and four savings", above). Two seeds differ by about 2 points overall
+and by 10 or more on a single task. Stories are level (0.684 against 0.686 bits a character).
+
+What this does not show, and what is open:
+
+- **The sum tasks were trained at about five times their weight, in every run until this one,
+  and that is fixed (adopted 18 November, the user: "Adopt the fix, definitely").** The mix
+  is adapted by a score that takes a turn as wrong when its chain is not said whole
+  (`evaluate.chain_misses`). For a sum the model says every step but the last and answers a
+  pass early (393 + 66: the data's chain is 0, 90, 51, 40; the model says 0, 90, 51 and
+  answers 459), because the stop gate is trained to stop at the first pass that can answer.
+  By that score `add`, `sub`, `mul` and `sum` were at 0% while answered 77-100%, and sat at
+  the mix's ceiling: about a quarter of all turns. The score now lets the last step of a
+  chain go unsaid (what is said still has to be the data's chain, and a last step said wrong
+  is a miss). The same model, data, seed and steps with it (`exp-long2-ref-g0`; a run
+  restarted six times from step 8,000, see the records): 92.7% / 92.3% against 91.9% /
+  92.0%, level overall; `bigger` 52% -> 98% (50% -> 90%), `concat` 76% -> 88%; the sums on
+  about half the turns: `add` 96% / 97%, `sub` 82% / 82%, `mul` 100% / 92%, `sum` 89% / 100%,
+  `solve` 91% / 90%, `arith` 84% / 84% (a few points under the table above in most; nothing
+  down by 10 on either set). Chains of 4-7 steps said whole, both models scored by this rule:
+  89% against 83% of 312 (`bigger` 76% against 0% of 17); of 8-11 steps 78% against 84% of
+  51. (By the rule before, the run of the table has 56% for 4-7 steps: the sums' unsaid last
+  steps.)
+- **`bigger` was not learned in the run of the table** (its walk through the names: 9% of
+  passes, 100% in the model before). Its data is unchanged; with a quarter of the turns on
+  sums it had not formed by step 14,000, and given the turns the same model learns it in
+  3,000 steps (50% -> 96.5%, `exp-boost-big`). With the mix's score fixed it forms from
+  scratch (above).
+- **A fact asked for in the chunk it was told in** was recalled 12% of the time (the memory
+  is written when a chunk ends, and the model asks for a `<load>`). With the two stream
+  options 39% after 4,000 steps of a fine-tune (`exp-data-e`), at a cost: a fact never told
+  is then answered from view more often in conversations of nothing but remember and recall
+  (97% -> 71% right). Moving, not closed: the read inside a chunk (below) closes it.
+- **Shown only with a task's weight raised** (tests, 3,000 steps): `count` 32% -> 99%
+  (`exp-boost-kf`), which at its plain weight had not moved with its chain in 4,000 steps;
+  even / odd 49% -> 93% with NO chain (`exp-boost-cmpc`): it lacked turns, `arith` being
+  three kinds of question on one weight. `sort`, `evalto` and `solve` were learnable by
+  weight alone (`exp-boost-sort`, `-eval`). No weight is changed: that is the user's table.
+- Still low: `sort` (25-29%), `order` (69-73%), `passage`, `concat`, `str`; `concat` and
+  `chain_multi` are 6-9 points down on both sets in the run above.
+
+**A token reads what its own chunk has written (18 November; in the base from 10:27, on the
+user's word: "Yes keep it").** The idea is from a list of Gemini's that the user passed on.
+The overlay is written when a chunk of 128 tokens ends, so inside a chunk a token could read
+only what earlier chunks wrote; a fact told and asked for in one chunk was answered with
+`<load>`, the call for an entry never told. Now a token also reads, on every pass, what the
+tokens before it in its chunk would write: `consolidate`'s step over those writes, each
+divided by the gated writes before the token that share its key (`Overlay.inside`,
+`nearby`; `Config.near`, which training turns on when the second stage begins, see "When the
+read comes in matters" below; until the evening of 18 November a new model had it from its
+first step). A write's error is taken
+against the overlay as the chunk finds it, with the sets loaded by then. No weights:
+1,003,806 as before. A checkpoint from before runs without it, also when training carries
+on from it.
+
+Measured on the reference model of the data of 18 November (`exp-long2-ref`, 12,000 steps;
+its plain second stage `exp-long2-ref-g0` against a second stage with the read,
+`exp-g2-near-g0`, 2,000 steps each; and the plain model with the read only switched on,
+`runs/diag/near_probe.py`). Recalls by where the fact was last told, in conversations of
+remember and recall alone (60 conversations of 512 tokens):
+
+| The fact was last told | without | switched on, not trained | trained with it | turns |
+|---|---|---|---|---|
+| in the same chunk | 35% | 81% | 93% | 317 |
+| in the chunk before | 70% | 69% | 91% | 412 |
+| two or more chunks before | 68% | 70% | 92% | 264 |
+| never (the answer is `unknown` or a lookup) | 50% | 52% | 97% | 120 |
+
+The test sets: 92.7% -> 93.5% (the older one) and 92.3% -> 93.4%; memory 95.8% -> 99.4%,
+lookups 91.8% -> 96.4%; `recall` 88.6% -> 98.4%, `recall_write` 80.0% -> 97.5%, `read`
+91.6% -> 96.7%; no task down by 10 on either set, chains of thought and sums in a row as
+before. The gain over everything is inside the 2.1 points two runs differ by, and the
+spread of a second stage alone is not measured: what the read is adopted on is the recall
+rows, which no spread measured comes near. One second stage, one seed. The tree's loss,
+gradients and scores with the read are those of the tested copy (`runs/diag/code-g2` with
+`--near`) to the last bit, and `exp-g2-near-g0` scores the same loaded by either. From
+scratch: `exp-g3s-near` on Colab. Notes N151, N158; decision D085.
+
+What it costs, measured alone on a card (Colab, RTX PRO 6000; `runs/colab/speed-near`,
+`speed_near.sh` and `speed_near.py`; without the read, with it, without it again, so the
+two runs without are the spread):
+
+| | without (two runs) | with the read | |
+|---|---|---|---|
+| training from scratch, 800 steps: median lap of 100 steps after step 300 | 247k and 244k tokens a second | 189k | 23% fewer |
+| ... peak memory | 5.6 GB | 6.6 GB | +1.0 GB |
+| training on a trained model, 600 steps: median lap after step 200 | 210k and 222k | 163k | 24% fewer |
+| ... peak memory | 5.6 GB | 7.0 GB | +1.4 GB |
+| scoring, 256 conversations of 1,024 tokens (best of 2 laps, twice) | 0.72 s (364k tokens a second) | 0.82 s (321k) | 13.5% longer |
+| ... peak memory | 1.96 GB | 2.40 GB | +0.44 GB |
+| a token a call (`SLM.step`), one conversation | 2.16 ms | 2.54 ms | 18% longer |
+| a token a call, eight side by side | 3.58 ms | 4.12 ms | 15% longer |
+
+The cost is the table a chunk's writes are laid out in (4,096 keys by 128 writes, a number
+each: 400 MB for the 192 chunks of a batch), which every pass reads 32 rows of for every
+token and which training's gradients fill again on every pass. And what the read buys is
+less on a long run: the 70,000-step model (`exp-long1`, trained without it) recalls a fact
+told in the same chunk 85% of the time by attention alone, and 97% with the read only
+switched on (`runs/colab/exp-long1/probes/near.txt`); its test-set score moves from 97.4%
+to 97.5%. Notes N164, N166.
+
+Training reads it by matching keys, not from the table (`Overlay.fast_near`, `overlap`; in the
+tree from 18 November on the user's word, 13:33: "Take the improved findings yes ... Work to
+reduce the memory usage"). The table is nearly all zeros, so a token's 32 keys are looked up in
+a list of its chunk's writes sorted by key, and only the pairs that share a key are multiplied
+(17,000-24,000 a chunk and pass, half of them writes before the token, against 524,288 numbers
+read). The loss, its gradients and a scoring pass are the table form's in 64 bits
+(`tests/test_core.py`, `runs/diag/nf1_checks.py`); in 32 bits they differ by rounding. Scoring
+and `step` keep the table: it is no slower there (0.82 s against 0.84 by keys for the test
+set), and no score of an earlier checkpoint moves.
+
+What a call needs while it works its pairs out, and what it keeps of them until the backward
+pass, decide the memory. Left to autograd (`runs/diag/code-nf1`) a pair keeps three 64-bit
+indices and two values, more than the table takes where codes share many keys, as they do in
+the first steps of a run. Keeping only a pair's two indices in 32 bits (`runs/diag/code-nf2`)
+cut what is kept, and a compiled training from scratch still peaked above the table: in its
+first hundred steps one call has up to 28 million pairs (3-5 million later, 786,432 keys of
+tokens a call), and working those out at once takes 40-50 bytes a pair. The tree makes the
+pairs about four million at a time, in the forward pass and again in the backward pass, and
+keeps nothing for a pair (`_Pairs`, `BLOCK`; `runs/diag/code-nf3`). How many pairs there are is
+asked of the card once, in the forward pass; the backward pass has it from there (a first try
+asked again in every backward call and was slower than keeping the indices).
+
+One training step at `train.py`'s batch, nothing compiled (`runs/diag/nf2_mem.py`; trained
+weights with half the conversations run in full, and untrained weights;
+`runs/diag/nf2-mem-home.txt`, `nf3-mem-home.txt`), and a compiled training of 400 steps from
+scratch (`runs/speed/near-tree`), both on the home card:
+
+| the read | ms a step, trained | untrained | peak GB, trained | untrained | compiled, from scratch: peak GB | 1,000 tokens a second, steps 100-400 |
+|---|---|---|---|---|---|---|
+| none | 222 | 240 | 5.14 | 5.23 | 6.0 | 97, 97, 103 |
+| the table | 277 (+25%) | 290 (+21%) | 6.29 | 6.29 | 6.8 | 80, 80, 84 |
+| by keys, all kept (`code-nf1`) | 243 (+9%) | 266 (+11%) | 5.89 | 6.76 | | |
+| by keys, two indices kept (`code-nf2`) | 243 (+10%) | 272 (+13%) | 5.54 | 5.80 | 7.3 | 85-87, 85-89, 87-96 (three runs) |
+| by keys, in blocks (the tree) | 241 (+10%) | 270 (+13%) | 5.48 | 5.56 | 6.4 | 82, 82, 89 |
+
+So the read costs 0.33 GB of a step whatever the number of pairs, where the table cost 1.1 and
+the first key form 0.7 to 1.5; in the compiled run from scratch 0.4 GB, where the table cost
+0.8 and two kept indices 1.3. The size of a block does not move the peak (2^18 to 2^24 pairs
+give the same): what is left is the read's own sums, a (128 x 128) sheet of numbers a chunk and
+pass, which the table form has too. Making the pairs twice costs no time that can be
+measured: in the same minutes the step with two kept indices took 239 and 273 ms. A compiled
+training alone on the Colab card (`runs/colab/speed-near2` and, an hour later, `speed-near3`;
+1,000 tokens a second, the mean of the laps of 100 steps after the first two, and the peak):
+
+| the read | from scratch, 800 steps | peak GB | on a trained model, 600 steps | peak GB |
+|---|---|---|---|---|
+| none | 241; 243 | 5.6 | 221; 221 | 5.6 |
+| the table | 188 | 6.6 | 162 | 7.0 |
+| by keys, all kept | 221, 221 | 7.8 | 194, 194 | 6.9 |
+| by keys, two indices kept | 217 | 6.6 | 192 | 6.3 |
+| by keys, in blocks (the tree) | 215, 218 | 6.0 | 190, 189 | 6.0 |
+
+(The runs without the read, one in each batch, agree, so the two batches can be read
+together.) So the read costs training 10-12% of its speed from scratch and 14% on a trained
+model, where the table cost 22% and 27%, and 0.4 GB where the table cost 1.0-1.4; against
+keeping everything a pair it gives up 2% of speed for 0.9-1.8 GB. Notes N174, N187, N190, N192.
+
+**When the read comes in matters (18 November; three runs on the mixed text, one a short test).**
+Trained with the read from the first step, a model comes to look things up inside a prompt
+through it, not by attention: with the read turned off in the trained model the file tasks
+fall from 89-94% to 26-53% in all three runs that had it from scratch (`write` from 95-98% to
+7-20%), where the purpose was one case only, a fact told and asked in the same chunk. On
+TinyStories that showed in one task (`who` 82-84% against 94%); on the mixed text the model
+binds the wrong thing (asked who has the truck, it names another person of the passage) and
+the test sets fall by six points. Brought in with the second stage, on a first stage trained
+without it, the read is used for the recalls and nothing else (`runs/diag/near_off.py`,
+`near_probe.py`; rec1 / var2):
+
+| on the mixed text | test sets | who | color | a fact told in the same chunk | with the read turned off |
+|---|---|---|---|---|---|
+| no read (`exp-mix1-g0`) | 89.9 / 89.5 | 92 / 92 | 97 / 96 | 56% | |
+| the read from the first step (`exp-mixn-g0`) | 84.3 / 83.9 | 44 / 48 | 62 / 66 | 94% | 83.9 -> 53.3, tools 89 -> 26 |
+| the read from the second stage (`exp-mix1n-g0`) | 90.9 / 90.6 | 92 / 91 | 96 / 96 | 92% | 90.6 -> 89.2, recalls only |
+
+One run each (the measured spread between two seeds is 2 points overall and 10 or more on a
+task; `exp-mixn-g0` and `exp-mix1-g0` are also of two versions of the training code). The
+runs on Colab after this have it from the second stage (`runs/colab/chain7.sh`, `colab_w3.sh`),
+and so has the tree from the evening of 18 November (the user, asked whether the read should
+come in with the second stage instead of from the first step: "All 4 of those seem fine to
+me"; `train.reads_inside`): a new model's first stage runs without the read, it is switched on
+at the step the second stage begins, and a fine-tune has it from its first step. `--no-near`
+leaves it out; a model that has it keeps it. A run cut off in its first stage (`--stop-at`)
+saves a model without the read. Checked on runs of 20 to 60 steps at home (the switch is
+printed with the second stage's line; what each saved model has) and, for `--compile whole`,
+that a compiled pass over the conversation takes the switch up (it is compiled again there).
+Notes N191, N193; decision D091.
+
+**More English text (18 November; the runs on Colab draw their text from it since 13:33, on the
+user's word).** The wordings no training turn used are answered 76 / 73% of the time by the model
+of 70,000 steps and 98% the trained ones; the user's thought was that the model knows too little
+English, its text being TinyStories alone. Open text in simple English that our word list covers
+(a sample of each in `data/samples-2026-11-18`, measured by `runs/diag/text_cover.py`):
+
+| text | licence | words in our 8,192 | sentences that are questions |
+|---|---|---|---|
+| TinyStories (the text until now) | CDLA-Sharing-1.0 | 99.9% | 2.8% |
+| TinyDialogues: about 130,000 conversations with a child | MIT | 99.1% | 17.5% |
+| SimpleStories: 2.1M stories made to vary more | MIT | 98.2% | 4.6% |
+| TinyHelen: instructions with answers; conversations, books, textbooks rewritten in few words | MIT | 95-97% | 4-15% |
+| Tatoeba, English: 2.0M sentences written for learners | CC BY 2.0 FR | 92.2% | 8.5% |
+
+CHILDES and what is built on it is left out: its licence is non-commercial and its rules name
+language models. `runs/colab/mix_text.py` builds one file of 700,180 texts from these (TinyStories
+43%, SimpleStories 21%, TinyDialogues 16%, TinyHelen 11%, Tatoeba 9%; each text trained as a story
+is; md5 in its manifest). The reference run again with its text half drawn from that file
+(`runs/colab/exp-mix1-g0`), read by `runs/diag/text_loss.py` on held-out text of each source
+(bits a character; `runs/diag/text_held.py` lays the held-out files out):
+
+| held-out text | TinyStories alone | the mix |
+|---|---|---|
+| TinyStories | 0.68 | 0.76 |
+| TinyDialogues | 1.78 | 1.12 |
+| SimpleStories | 1.45 | 1.05 |
+| TinyHelen conversation / book / textbook | 2.16 / 2.07 / 2.30 | 1.65 / 1.64 / 1.33 |
+| Tatoeba | 1.82 | 1.23 |
+| TinyHelen wiki / web (in neither's training) | 2.33 / 2.06 | 1.73 / 1.62 |
+
+So the model did lack English (other text cost it 2.1 to 3.4 times TinyStories' bits, and five
+times the steps on TinyStories took a twentieth off that), and the mix gives it: a fifth to two
+fifths fewer bits, also on kinds of text it never saw. The wordings never trained do not follow:
+70.9 / 69.8% against 78.5 / 66.9% (three other models of the recipe on TinyStories alone: 69.7 /
+75.8, 75.5 / 73.5, 76.4 / 55.0). One unseen wording is taken whole or not at all, differently
+from model to model ("the X is where?": 2, 9, 95, 72 and 98% in five models), and the three no
+model gets ("in what place is the X?", "what comes out of X?", "what do we need for X?") stay
+where they were (23%, 21%, 38%): what ties a wording to a task is seeing it asked with its
+answer. On the tasks the run scored 89.9 / 89.5% against 92.7 / 92.3%, all of it in the
+comparison of two numbers (`if` 35%, `var_if` 39%, `numq` 51%), a chain that also came late in
+another run of 14,000 steps; the other groups are level. One run. Notes N175, N182, N184.
+
+**Chains of thought for `sort` (18 November; eight short tests, none adopted).** A sort is
+answered right 89 / 75 / 54% of the time for 3 / 4 / 5 items by the model of 70,000 steps and 54 /
+27 / 6% at 14,000; `runs/diag/sort_probe.py` shows the first and last words of an answer mostly
+right and the words between wrong, and most wrong words no item of the question at all. Tested
+as second stages of 2,000 steps with sort at eight times its weight (a test of whether it can
+be learned; nothing changes in the recipe), 3 / 4 / 5 items right:
+
+| chain before each word of the answer | sort |
+|---|---|
+| none (the control) | 67 / 43 / 17% |
+| layout 1: the item pointed at, then its letters two a pass (`runs/diag/code-sp1`) | 53 / 30 / 11% |
+| ... the model's own shorter chain taught where it answers right (`code-sp2`, `--own`) | 50 / 29 / 9% |
+| ... with letters in the word vectors (`--spell 6`) | 54 / 31 / 11% |
+| layout 2: the item said before pointed at first | 44 / 29 / 14% |
+| ... with `--spell 6` | 43 / 30 / 14% |
+| layout 3: the least of the items left, a comparison a pass (`code-sp3`) | 42 / 21 / 5% |
+
+What the probes say (`sort_point.py`, `sort_scan.py`): pointing at the item cures the copying
+(the answer's word is right 94-97% of the time where the last pass points at the right item),
+and what no layout does after 2,000 steps is name two letters of a vocabulary word it holds
+(66-72% for the answer's first word, where nothing has to be chosen), on which every choice
+between items stands; a chain also breaks strings spelled in bytes (their first word right 31%
+against 84%), because it ends on the space before them. A second stage is too short to teach the
+spelling, so these tests do not judge the chains: a run from scratch would. Notes N163, N172,
+N176, N177, N180, N181, N183, N185, N186.
+
+**The letter chain from scratch (18 November, evening; the user: "Yes run the sort tests from
+scratch").** On Colab, 12,000 steps and a second stage of 2,000 on the mixed text, with the
+letters in the word vectors (`--spell 6`, 1,014,174 base weights) and, in the second stage, the
+model's own shorter chain taught where it answers right. Sorts right on 2,990 turns
+(`sort_probe.py`), by the number of items:
+
+| from scratch | 3 / 4 / 5 items | of vocabulary words only | a string in bytes among them |
+|---|---|---|---|
+| no letters, no chain (`exp-mxs-g0`) | 44 / 18 / 3% | 57 / 23 / 5% | 16% |
+| the letters (`exp-mxs-spell-g0`) | 51 / 27 / 6% | 68 / 39 / 11% | 20% |
+| the letters and layout 1, the letter chain (`exp-mxs-sp1o-g0`) | 52 / 43 / 22% | **71 / 72 / 45%** | 27% |
+| the letters and layout 3, the comparison chain (`exp-mxh-sp3o-g0`; steps 1-8,000 on Colab, the rest at home) | 48 / 36 / 15% | 71 / 63 / 42% | 20% |
+
+From scratch the chain does what it could not in a second stage: lists of four vocabulary words
+go from 39 to 72% and of five from 11 to 45%, on about 300 turns each, where a single task moves
+10 points or more between two seeds. Where the first pass points at the right item the word is
+right 97% of the time; it points right 86 / 68 / 72% of the time (first word, between, last).
+The whole test sets: 91.6 / 90.7 against the letters' 92.2 / 92.1, inside the 2.1 points two
+seeds differ by; `arith`, `var_if`, `bigger`, `sum` and `color` are each 10 or more lower. One
+run a side.
+
+What the chain breaks is long strings spelled in bytes (`runs/diag/sort_bytes.py`): in the
+answer's first word letters 1 to 3 are as good as without a chain, and letters 5 and 6 are right
+20-29% and 11% of the time against 94-98%. Before them the model thinks 2.0-2.6 passes where the
+data has no chain, and what it thinks is the next word's chain, often after a first pass that
+says the right letter. With a chain before every word, whether a string goes on or the next
+word starts is the stop gate's to tell, and the gate fires more the longer a string runs; without
+a chain the same choice is made by the answer's token, at 98%. It is so from the first stage
+on, before the own-chain rule. (The earlier reading, that the chain "ends on the space before"
+a string, was wrong: the letter after that space is right 94% of the time against 88% without
+a chain.) Layout 4 (`runs/diag/code-sp5`, mine, in training) gives every other token of a
+sort's answer one pass, which says the letter and points at it in the item, and `.` before the
+end: the gate then thinks before every token and a said token tells whether the word goes on.
+
+The comparison chain (layout 3, mine: the least of the items left, a comparison a pass) does
+not beat the letter chain anywhere: lists of four vocabulary words 63% against 72%, and the
+byte strings worse still (in the answer's first word letter 3 is right 43% of the time and
+letters 4 on 17.5%, with 1.5-2.2 passes of thought before them). Both chains are far above no
+chain on lists of four and five words. Its test sets are 86.8 / 87.7 against the letters' 92.2
+/ 92.1, and what fell is not sort: `var_if` 49%, `numq` 66%, `bigger` 65% (the number
+comparisons did not arrive in this run) and `where` 66-75%. It is not one uninterrupted run:
+Colab's runtime ended at step 8,900 and it was carried on at home from the checkpoint of step
+8,000, where the data order and the adapting mix start afresh. So the letter chain is the one
+to mend, and the comparison chain with the same mend (layout 5) is not run. Notes N203, N204,
+N205, N206, N208.
+
+**Complex logic: the tasks `bool_var`, `every` and `either` (18 November; in the tree at
+weights of 3, 4 and 3; four short tests and a run from scratch).** The user: "We also need
+complex logic added to tests, boolean and text based". Three kinds of question past what the
+logic tasks asked, one boolean and two in sentences:
+
+- **`bool_var`: truth values behind names.** `moral is false. tape is true. hoping is false.
+  carrot is true. what is (hoping and not carrot) or not tape?` -> thoughts `true | hoping | false
+  | false | not tape | not true | false`, answer false. One to three names (more in the
+  second stage, where chains reach further) joined by `and` and `or` with brackets on the left,
+  any of them negated, among up to two names the question does not use; one shape of expression
+  in eight is held out of training.
+- **`every`: rules about kinds, in sentences.** `Every radio is a son. Dan is a radio. Anna is a
+  case. Every case is a radio. No son is a squash. Ann is a skull. Every skull is a superhero.
+  Dan is a squash, right?` -> thoughts `dan | radio | son | no squash`, answer no. Two or three
+  runs of `Every x is a y` that nothing connects, half of them ending in a `No x is a y`; the
+  answers are yes (the kind follows link by link), no (a `No` at the end of the links) and "it
+  does not say" (asked backwards: `Every teddy is a shoe. Lee is a shoe. is Lee a teddy?`, or of
+  a kind in another run).
+- **`either`: one of several, the others ruled out.** `The blanket is not with Anne. The blanket
+  is with Anne or Beth. tell me who has the blanket.` -> thoughts `blanket | anne | not anne |
+  beth`, answer Beth. Two to four names; in six questions of ten a second thing stands in the
+  passage with names of the same people and its own sentences. A list of two names is said
+  with the word half the time (`The loop is with either Lila or Mary.`; the user: "Normally
+  it's something "either a or b"").
+
+`tests/test_core.py` works every answer out again its own way on 600 questions a kind. Each
+layout of a chain of thought was tested as a second stage of 2,000 steps on a model trained
+without the tasks (`exp-long2-ref`), with each of the three at a weight of 12 (their own are 3,
+4 and 3: 15% of the task turns together against 5%; a test of whether they can be learned,
+nothing in the recipe). Right on the run's own test set:
+
+| layouts (frozen code) | `bool_var` | `every` | `either` |
+|---|---|---|---|
+| before any training | 4% | 26% | 0% |
+| 1: `bool_var` reads a name's value and the value so far in one pass; `every` as `chain` (a kind a pass, looked up); `either` names who is left (`code-lg1`) | 62% | 60% | 37% |
+| 2: `bool_var` by what the value hangs on; `either` with a pass for a name and a pass for its `not` sentence, both pointed; `every` as before (`code-lg2`) | 62% | 40% | 56% |
+| 3: `every` pointed like `both`, ending in `nothing` where a run ends; `either`'s chain before the name, not before its capital mark (`code-lg3`) | 65% | 87% | 81% |
+| 4: `bool_var` with a pass for a negation: `not tape`, `not true`, `false` (`code-lg4`, the tree) | **92%** | **90%** | **85%** |
+
+What each change answered, measured by following the model's own chain pass by pass
+(`runs/diag/lg_pass.py`; answers by kind of question: `runs/diag/lg_probe.py`):
+
+- **A pass copies what it reads back; it does not turn it round.** In layout 2 the pass after
+  `not rock` had to say the value it read turned round, and was right 15.6% of the time. With
+  a pass that says `not false` first and a pass that says `true`, each is a lookup of what was
+  just read back: `bool_var` 65 -> 92%, and it no longer leans on the last name (right 95%
+  whether the last name settles the answer or not; before 84% and 56%). With the whole chain
+  right the answer is right 99% of the time.
+- **A chain has to end differently where the answer differs.** `every` in `chain`'s layout said
+  its kinds right 98% of the time, and with the whole chain right the answer was right 48% of
+  the time: a chain that stopped at a kind looked the same whether that kind was the asked one
+  or the run had ended. Ending in `nothing` where a run ends, and in `no squash` where a `No`
+  sentence leads on: 91-93%.
+- **Whether something is said anywhere is the pointer's work, not a pass's.** `either` in its
+  first layout had a pass decide whether a name was ruled out, and answered with a name of the
+  list at random; pointing at the sentence that rules the name out (or nowhere) is learned
+  (93-94% a pass).
+- **A chain belongs before the token it decides.** `either`'s chain stood before the capital
+  mark of the name and the name's token had none: the chain whole 93%, the answer right 60%;
+  moved to the name, 94-96%.
+- **What is left after 2,000 steps:** the stop gate ends some chains a pass early (`bool_var`:
+  a value pass is made 78-84% of the time; `every`'s `nothing` 70%; the answers are mostly right
+  all the same), `every` reads the `No` off its sentence 82% of the time, and `either`'s last
+  pass points at a sentence where none rules the name out (the answer's pass 79%).
+- **The cost in these tests:** 91.9-92.4% on the older test set against 93.5% for the same
+  second stage without the tasks (`exp-g2-near-g0`), with the three at 15% of the task turns.
+
+**From scratch at their own weights** (`exp-mxh-lg-g0`: 12,000 steps and a second stage of
+2,000 on the mixed text, at home; the three tasks 4.7% of the task turns together, no boost):
+
+| | `bool_var` | `every` | `either` | the older test set |
+|---|---|---|---|---|
+| the same schedule without the tasks (`colab/exp-mxs-g0`) | | | | 89.9% |
+| with them, layout 4 | **96.6%** | **97.5%** | 66.4% | 90.2% |
+
+- **`bool_var` and `every` are learned** at 1.4% and 1.9% of the task turns, better than in the
+  short tests, and nothing shows as a cost: the older test set is 0.3 points higher, where two
+  seeds differ by 2.1. With the whole chain right the answer is right 100% and 99% of the time;
+  `bool_var` leaves passes out where the value is settled and answers right all the same (98%).
+- **`either` is learned where one thing stands in the passage (97-99%) and not where two do
+  (37-46%)**, and there 44% of the answers are the OTHER thing's answer
+  (`runs/diag/lg_either.py`). Its first pass had to say the first name of the asked thing's
+  list with nothing read back: which thing is asked, and where its list stands, in one pass.
+  The second-stage tests had hidden this (two things 76%), on a model that already read
+  passages.
+- **The mend (in the tree, `runs/diag/code-lg6`; from scratch on Colab as `exp-mxs-lg6`, not
+  yet scored):** the first pass says the thing that is asked about and points at the first name
+  of its list, as the first pass of `every` says the person. Every pass is then one lookup of
+  what the pass before it found. The fourth of four names takes eight passes and waits for the
+  second stage. The same code has the `either A or B` wording.
+
+Not covered: brackets on the right (`a and (b or c)`: the chain keeps one running value),
+"it does not say" in `either`, a `No` rule read backwards, and `and` / `or` asked about a
+passage of text. The weights (3, 4 and 3 of 196 in the test set, the same in training) are the
+user's from the evening of 18 November ("All 4 of those seem fine to me", D091), settled with
+the mended `either` not yet read from scratch. Notes N196, N197, N200, N201, N202, N207.
+
 **Product keys for the overlay (16 November, tried and left out).** Coding a key from two small
 projections (each half of the key keeps its 6 strongest of 64 directions, the 36 pairs are the
 units on) costs a quarter of what the 4,096-row projection costs. `v20` + 3,000 steps with it
@@ -1153,8 +2166,10 @@ A training run of the recipe with all of it (not `whole`) logs 140 to 149k over 
    PyTorch has cached it, against ten to twenty minutes for the whole forward. It gives about
    half of what the whole forward compiled gives, which also fuses the chunk-by-chunk writes.
    Only training uses the compiled pass; scoring runs the code as written.
-4. **Keys and values shared by groups of query heads** (`--kv-heads`): an option for a new
-   model, timed on untrained weights only (92k -> 98-104k with 2 heads, every pass forced).
+4. **Keys and values shared by groups of query heads** (`--kv-heads`, the default from
+   17 November): timed on untrained weights 92k -> 98-104k with 2 heads, every pass forced;
+   in training from scratch 121k against 120k tokens a second (median lap) and a peak of
+   6.1 GB against 6.8.
 5. to 7. **Token-by-token inference** (`SLM.step`, used by `chat.py` and closed-loop scoring):
    the previous token's key stays sparse, so a chunk's write touches 32 rows of the overlay,
    not 4,096; the window of keys and values is one tensor a block, filled in place, where it

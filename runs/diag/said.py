@@ -29,8 +29,12 @@ with torch.no_grad():
         said, aimed = [], []
         model(idx, sets=model.write_sets(sheets[s:s + 16].to(dev).long()), load_at=load_at[s:s + 16].to(dev).long(), said=said, aimed=aimed)
         said = torch.stack(said)[:, :, :-1]
+        # a model with a cap above its max_loops says as many passes of thoughts as its tokens ran, the data as many as its longest chain has
+        deep = max(len(said), len(gold))
+        even = lambda t: torch.cat((t, t.new_full((deep - len(t), *t.shape[1:]), -1)))
+        said, gold, spot = even(said), even(gold), even(spot)
         placed = spot[..., 0] >= 0                                 # the steps the data points at
-        there = (torch.stack(aimed)[:, :, :-1] == spot).all(-1) & placed if aimed else torch.zeros_like(placed)
+        there = (even(torch.stack(aimed)[:, :, :-1]) == spot).all(-1) & placed if aimed else torch.zeros_like(placed)
         item = gold[..., 0] >= 0                                   # (pass, batch, position)
         right = (said == gold).all(-1) & item
         opened = (said[..., 0] >= 0) & item

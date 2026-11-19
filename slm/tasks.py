@@ -18,6 +18,7 @@ thing in a pass of its own, and goes on only where the prompt says it is true.
 import argparse
 import json
 import random
+import re
 import zlib
 from dataclasses import dataclass, field
 from itertools import accumulate
@@ -46,15 +47,21 @@ FOODS = "cake apples milk cookies bread soup candy carrots cheese juice pie pizz
 SPOTS = ("in the box", "on the bed", "under the tree", "in the park", "in the garden", "on the table", "by the door",
          "in the kitchen", "under the bed", "on the chair", "in the car", "by the lake", "in the house", "in the yard",
          "by the pond", "in the barn", "by the river", "on the hill", "in the room", "under the table")
-STEPS = 7      # items a chain of thought can have: the loop's passes before its last (Config.max_loops - 1)
+STEPS = 7      # items a chain of thought has room for in the passes every token runs: all but the last of them (Config.max_loops - 1)
+REACH = STEPS  # the most items a chain of thought may have in the data being made. STEPS is stage one of training: the loop is learned on
+               # short chains. A model whose cap is above its max_loops (Config.cap) can then be given a larger REACH: the chain questions
+               # draw larger problems (`size`), as long as ROOM has room for (about 20 steps). Set by train.py --reach, read by its workers.
+LONG = 0.5     # with a REACH above STEPS: the share of the chain questions that are drawn from the larger problems
 SLOTS = 2      # tokens one pass can say (Config.slots): as many as the loop has blocks, each fetching one (see `said`)
 POINT = 2      # positions one pass can point at: the first and last token of a step that stands in the prompt (see `think`)
 MAX_TEXT = 48  # files stay this small so a whole turn fits inside the attention window
 ROOM = 120     # and a question about links is at most this many tokens, for the same reason
 HARD = 0.85    # share of a chain question's easy "no"s that are redrawn (see `chain`)
+UNSAID = (0.5, 0.1)  # how often a who / what color / where asks what a passage does not say: of a thing that stands in it in another kind of sentence (where it has one), of a thing it does not name (see `passage`)
 DERIVED = 0.35 # share of the second things of `both` that are not said outright: they follow from something that is
+EITHER = 0.5   # share of the lists of two names in `either` that are said with the word: "is with either Tom or Ann"
 WIDE = 0.5     # how often a question takes its words from a long list and not from its own short one (see `World.open`)
-STOP = frozenset("if then is true and or not yes no false nothing".split())  # the words rules, their answers and their thoughts are written with
+STOP = frozenset("if then is true and or not yes no false nothing say else".split())  # the words rules, their answers and their thoughts are written with, and an `if` is asked with
 SPLIT = "train"  # for tests of a model: "short" = the short lists alone, "long" = the long ones alone, "held" = their held-out words alone (see `held`)
 SPAN = (0, None)  # for tests of a model whose vocabulary has grown: the part of its word list the long lists of words are taken from
 MANY = dict((kind, tuple(ws.split())) for kind, ws in (line.split(maxsplit=1) for line in Path(__file__).with_name("pools.txt").read_text().splitlines()))
@@ -78,6 +85,161 @@ def say(answer):
     return lambda env: answer
 
 
+WORDED = {  # a question -> the ways it is asked, the first first. {} is what it asks about ({0}, {1}: the first thing, the second)
+    # rules
+    "true": ("is {} true?", "does {} hold?", "can we say {}?", "is {} true or not?", "tell me if {} is true.", "do we know that {} is true?",
+             "{} is true, yes or no?", "would you say {} is true?"),
+    "gives": ("what gives {}?", "what leads to {}?", "tell me what gives {}.", "what is it that gives {}?", "what gives us {}?",
+              "{} comes after what?", "which one leads to {}?"),
+    "with": ("what goes with {}?", "what does {} go with?", "{} goes with what?", "tell me what goes with {}.", "what is it that goes with {}?",
+             "which one goes with {}?", "what goes along with {}?"),
+    # sizes and numbers. In "cmp" {2} is < or > and {3} the word for it
+    "most": ("who is {}?", "who is the {}?", "which one is {}?", "which one is the {}?", "who is the {} of all?", "the {} one is who?", "who comes out {}?"),
+    "cmp": ("is {0} {2} {1}?", "is {0} {3} than {1}?", "{0} {2} {1}?", "tell me if {0} {2} {1}.", "is {0} {2} {1} or not?", "{0} is {3} than {1}, yes or no?",
+            "would you say {0} {2} {1}?"),
+    "even": ("is {0} {1}?", "is {0} an {1} number?", "{0} is {1}, yes or no?", "tell me if {0} is {1}.", "is the number {0} {1}?", "is {0} {1} or not?"),
+    "pick": ("{0} of {1}", "what is the {0} of {1}?", "tell me the {0} of {1}.", "the {0} of {1} is?", "find the {0} of {1}", "which is the {0} of {1}?"),
+    "sum": ("what is {}?", "{} = ?", "{}", "{} is?", "tell me {}.", "how much is {}?", "what does {} make?", "eval {}"),
+    "bool": ("eval {}", "what is {}?", "{} = ?", "{}", "{} is?", "tell me {}."),
+    "var": ("{}?", "what is {}?", "{} = ?", "{} is?", "tell me {}.", "what number is {}?", "which number is {}?", "{} is what number?"),
+    "if": ("if {0} say {1} else say {2}", "say {1} if {0} else {2}", "if {0} then say {1}, else say {2}", "say {1} if {0}, and {2} if not",
+           "when {0} say {1}, else say {2}", "is {0}? then say {1}, else say {2}"),
+    "holds": ("is {}?", "{}?", "tell me if {}.", "is {} or not?", "{}, yes or no?", "is {} true?"),
+    # rules said in sentences: {0} is somebody, {1} a kind of thing with its article
+    # (not "can we say ..." or "do we know that ...": of what the rules leave open the answer to those is "no")
+    "is a": ("is {0} {1}?", "{0} is {1}, yes or no?", "tell me if {0} is {1}.", "would you say {0} is {1}?", "is {0} {1} or not?", "{0} is {1}, right?"),
+    # passages
+    "has": ("who has the {}?", "who has got the {}?", "who owns the {}?", "the {} is with who?", "tell me who has the {}.", "who is the one that has the {}?",
+            "which one has the {}?", "who do we see with the {}?"),
+    "likes": ("who likes {}?", "who loves {}?", "who is the one that likes {}?", "which one likes {}?", "{} is liked by who?", "who really likes {}?",
+              "who is said to like {}?"),
+    "color": ("what color is the {}?", "which color is the {}?", "what is the color of the {}?", "tell me the color of the {}.", "the color of the {} is what?",
+              "which color do we see on the {}?", "what color would you say the {} is?"),
+    "where": ("where is the {}?", "where can we find the {}?", "tell me where the {} is.", "where do we look to find the {}?", "where is the {} now?",
+              "where would you say the {} is?", "where did the {} go?"),
+    "is": ("is the {0} {1}?", "the {0} is {1}, yes or no?", "tell me if the {0} is {1}.", "would you say the {0} is {1}?", "is the {0} {1} or not?",
+           "can we say the {0} is {1}?"),
+    "have": ("does {0} have the {1}?", "has {0} got the {1}?", "is the {1} with {0}?", "tell me if {0} has the {1}.", "does {0} own the {1}?",
+             "{0} has the {1}, yes or no?"),
+    "like": ("does {0} like {1}?", "does {0} love {1}?", "is {1} liked by {0}?", "tell me if {0} likes {1}.", "{0} likes {1}, yes or no?",
+             "would you say {0} likes {1}?"),
+    "has what": ("what does {} have?", "what has {} got?", "tell me what {} has.", "{} has what?", "what is it that {} has?", "which thing does {} have?"),
+    "likes what": ("what does {} like?", "what does {} love?", "tell me what {} likes.", "{} likes what?", "what is it that {} likes?", "which food does {} like?"),
+    # files. In "line" and "line into" the last thing is first or last; in "number" {2} is < or > and {3} the word for it
+    "write": ('write "{0}" to {1}', 'save "{0}" in {1}', 'put "{0}" in {1}', 'write "{0}" into {1}', 'store "{0}" in {1}', 'make {1} say "{0}"'),
+    "read": ("read {}", "show {}", "what is in {}?", "open {}", "show me {}", "what does {} say?", "tell me what is in {}.", "read out {}"),
+    "append": ('append "{0}" to {1}', 'add "{0}" to {1}', 'add "{0}" to the end of {1}', 'put "{0}" at the end of {1}', 'append "{0}" at the end of {1}',
+               'add the line "{0}" to {1}'),
+    "ls": ("list files", "ls", "what files are there?", "show the files", "which files are there?", "what files do we have?", "list the files", "tell me the files."),
+    "exists": ("is there a file {}?", "do we have a file {}?", "is {} there?", "is there a file called {}?", "tell me if there is a file {}.", "is {} one of the files?"),
+    "copy": ("copy {0} to {1}", "duplicate {0} as {1}", "copy {0} into {1}", "make {1} a copy of {0}", "put a copy of {0} in {1}", "make a copy of {0} called {1}"),
+    "reverse": ("reverse lines of {0} into {1}", "reverse the lines of {0} into {1}", "write the lines of {0} in reverse to {1}", "put the lines of {0} into {1} in reverse"),
+    "line into": ("{2} line of {0} into {1}", "copy the {2} line of {0} to {1}", "write the {2} line of {0} to {1}", "put the {2} line of {0} in {1}"),
+    "lines": ("how many lines in {}?", "how many lines does {} have?", "count the lines of {}", "how many lines are in {}?", "tell me how many lines {} has.",
+              "{} has how many lines?"),
+    "line": ("{1} line of {0}?", "what is the {1} line of {0}?", "show the {1} line of {0}", "tell me the {1} line of {0}.", "the {1} line of {0} is?"),
+    "contains": ("does {0} contain {1}?", "is {1} in {0}?", "does {0} have {1} in it?", "tell me if {1} is in {0}.", "is the word {1} in {0}?",
+                 "{0} has {1} in it, yes or no?"),
+    "number": ("is the number in {0} {2} {1}?", "is the number in {0} {3} than {1}?", "tell me if the number in {0} {2} {1}.", "the number in {0} {2} {1}?",
+               "is the number in {0} {2} {1} or not?", "does {0} hold a number {3} than {1}?"),
+    "add": ("add {0} and {1}", "what is {0} + {1}?", "{0} + {1} = ?", "add the numbers in {0} and {1}", "tell me {0} + {1}.", "how much is {0} and {1} together?"),
+    "add into": ("add {0} and {1} into {2}", "write {0} + {1} to {2}", "add {0} and {1} and save it in {2}", "put {0} + {1} in {2}", "add {0} and {1} and write it to {2}"),
+    "cond": ('if {0} has {1} write "{2}" to {3} else "{4}"', 'write "{2}" to {3} if {0} has {1}, else "{4}"', 'if {1} is in {0} write "{2}" to {3} else "{4}"',
+             'when {0} has {1} write "{2}" to {3}, else write "{4}"'),
+    "concat": ("join {0} and {1} into {2}", "put {0} and {1} together in {2}", "join {0} with {1} into {2}", "write {0} and then {1} into {2}"),
+    "solve": ("solve {}", "eval {}", "what does {} come to?", "tell me what {} makes.", "what is the answer to {}?"),
+    "eval to": ("eval {0} and write it to {1}", "eval {0} into {1}", "eval {0} and save it in {1}", "write what {0} makes to {1}", "put the answer to {0} in {1}"),
+    # memory
+    "remember": ("remember {0} is {1}", "note: {0} is {1}", "{0} is {1}. remember it", "remember that {0} is {1}", "keep in mind: {0} is {1}",
+                 "{0} is {1}. keep that in mind", "know that {0} is {1}", "{0} is {1}. do not forget it"),
+    "recall": ("what is {}?", "recall {}", "{}?", "tell me {}.", "{} is?", "what was {}?", "what is {} again?"),
+    "keep": ("write {0} to {1}", "save {0} in {1}", "put {0} in {1}", "write {0} into {1}", "store {0} in {1}"),
+}
+UNSEEN = {  # ... and two ways each that training never shows: does a model read a question, or know its wordings? (`runs/diag/unseen.py`)
+    "true": ("is it true that {}?", "is {} right?"),
+    "is a": ("is it true that {0} is {1}?", "{0} is {1}, is that so?"),
+    "gives": ("which thing gives {}?", "what do we need for {}?"),
+    "with": ("what comes with {}?", "what is found with {}?"),
+    "most": ("which is the {} one?", "tell me who is {}."),
+    "has": ("who holds the {}?", "the {} belongs to who?"),
+    "likes": ("tell me who likes {}.", "who is it that likes {}?"),
+    "color": ("the {} is what color?", "what color does the {} have?"),
+    "where": ("the {} is where?", "in what place is the {}?"),
+    "var": ("what number does {} have?", "the number of {} is?"),
+    "sum": ("what comes out of {}?", "{} gives what?"),
+    "cmp": ("is it right that {0} {2} {1}?", "{0} {2} {1}, is that so?"),
+    "read": ("what is inside {}?", "let me see {}"),
+    "recall": ("what did i say {} is?", "{}, what is it?"),
+}
+LEADS = ("please, ", "now, ", "so, ", "ok, ", "well, ", "next: ", "one more: ")  # what may stand before a question or an order
+ASKS = ("tell me, ", "please tell me, ", "can you tell me, ", "i want to know, ")  # ... and before a question that ends in "?"
+STYLE = (0.15, 0.1, 0.2)  # how often a question has one of those before it, lacks its question mark, starts with a capital
+VARIED = True  # False: every question in its first wording, with nothing added (for tests and probes that take a prompt apart)
+
+
+def _first(form):
+    """What tells that a question is asked in `form`: a thing asked about is one word, the last of them whatever is left."""
+    out = re.escape(form)
+    holes = re.findall(r"\\\{\d*\\\}", out)
+    for i, h in enumerate(holes):
+        out = out.replace(h, r"(\S+)" if i < len(holes) - 1 else "(.+)", 1)
+    return re.compile(out)
+
+
+FIRST = {kind: _first(forms[0]) for kind, forms in WORDED.items()}
+
+
+def ask(w, kind, *about, body="", capital=0.0):
+    """`body`, then the question `kind` about `about` in one of the ways it is asked (WORDED), each as often as another, and
+    styled as people write (STYLE): some words before it, no question mark, a capital. kind None: `about` is the question,
+    one that has a single wording, and it is styled all the same.
+
+    Until 17 November a question had one to three wordings and looked the same every time; asked in a wording training
+    never showed, a model that answered 86-88% of the questions answered 57-68%, and by wording anything from 6 to 99%
+    (`runs/diag/unseen.py`; after a look at Tiny 2.1, github.com/WollyMonjac/Tiny-2.1, which has 6-15 templates a relation
+    and keeps one out of training). A model has to read the question, not know it by its look.
+
+    What stands in `body` stays where it is, and so does every place there a chain of thought points at; a turn that points
+    into its own question asks first and looks for the places after. Where the question would not leave the prompt
+    inside ROOM, it is asked the first way and bare. No wording uses a held-out word (`held`), and none is one of UNSEEN.
+    `w.q` keeps what was asked, for `first`."""
+    r = w.r
+    plain = WORDED[kind][0].format(*about) if kind else about[0]
+    q = plain
+    if VARIED:
+        form = r.choice(WORDED[kind]) if kind else "-"
+        q = form.format(*about) if kind else plain
+        lead, bare, big = r.random() < STYLE[0], r.random() < STYLE[1], r.random() < (capital or STYLE[2])
+        if lead:
+            q = r.choice(LEADS + ASKS * q.endswith("?")) + q
+        if bare and q.endswith("?") and q[-2].isalnum():
+            q = q[:-1]
+        if big and (lead or form[0] != "{") and q[0].islower():
+            q = cap(q)
+        if body and len(w.tok.enc(body + q)) > max(ROOM, len(w.tok.enc(body + plain))):
+            q = plain
+    w.q = (kind, about, q)
+    return body + q
+
+
+def reword(w, prompt, kinds=(), capital=0.0):
+    """`prompt`, whose last sentence is a question in its first wording, asked as `ask` asks it. kinds: the questions it may
+    be (the first that fits); a question that is none of them is styled as it is."""
+    at = prompt.rfind(". ") + 2 if ". " in prompt else 0
+    for kind in kinds:
+        if m := FIRST[kind].fullmatch(prompt[at:]):
+            return ask(w, kind, *m.groups(), body=prompt[:at], capital=capital)
+    return ask(w, None, prompt[at:], body=prompt[:at], capital=capital)
+
+
+def first(w, prompt, form=None):
+    """`prompt`, which a task has just made, with its question in its first wording and nothing added; or in the wording
+    `form`. For the tests and probes that take a question apart, or ask it another way."""
+    kind, about, q = w.q
+    assert prompt.endswith(q), (prompt, q)
+    return prompt[:len(prompt) - len(q)] + (form.format(*about) if form else WORDED[kind][0].format(*about) if kind else about[0])
+
+
 def follow(nxt, at, goal=None):
     """Everything `at` leads to under the links `nxt`, one link at a time, as far as `goal` or the
     end. This is the chain of thought for a question about links."""
@@ -86,6 +248,12 @@ def follow(nxt, at, goal=None):
         at = nxt[at]
         path.append(at)
     return path
+
+
+def size(r, lo, hi, far):
+    """How many things a chain question is about: lo to hi, as ever; with a REACH above STEPS, LONG of the
+    time, more than hi and up to far. (With REACH = STEPS nothing more is drawn: the data is the same.)"""
+    return r.randint(hi + 1, far) if REACH > STEPS and far > hi and r.random() < LONG else r.randint(lo, hi)
 
 
 def said(w, steps, spots=None):
@@ -123,20 +291,47 @@ def place(w, prompt, at, step):
 
 
 NOWHERE = (-1, -1)  # in a chain that points: this pass points at nothing
+QUIET = (-3, -3)    # ... and this pass does not point at all: it says its step, and where the chain's first pass pointed is what it has
 
 
 def think(w, steps, at=0, spots=None):
     """Give the turn being built a chain of thought: what the loop passes before a token of the
-    answer should say, a step each (`said`). The whole chain has to fit in STEPS passes. `at`
+    answer should say, a step each (`said`). The whole chain has to fit in REACH passes. `at`
     is the token of the answer the chain leads up to: its first, where the answer is decided,
     unless a later token is the one that takes working out.
     spots: for each step, where it stands in the prompt (`place`). The pass then points at it as
     well: a step of any length is one pass."""
     spots = spots if spots and all(spots) else None
-    if 0 < cost(w, steps, spots) <= STEPS:
+    if 0 < cost(w, steps, spots) <= REACH:
         w.trace[at] = said(w, steps, spots)
         if spots:
             w.spots[at] = tuple(spots)
+
+
+TAUGHT = frozenset(x for xs in (WORDS, NAMES, STEMS, ATTRS, PEOPLE, THINGS, COLORS, ANIMALS, FOODS, PREPS, " ".join(SPOTS).split()) for x in xs) | frozenset(
+    "have has had got gave to likes like loves owns does do who what which where can we find color of the an it say hold leads go goes with gives "
+    "bigger smaller biggest smallest than one max min even odd number less more "
+    "file files list lines line first last contain how many in into write save put read show append add copy duplicate "
+    "reverse upper length count join sort eval solve remember note recall every either".split())
+# ^ the words training shows whatever `held` says: the short lists (a question draws from them half the time, unfiltered) and
+#   the words the questions are written with. The held-out split leaves them out (`World.open`): until 17 November it drew
+#   16 short-list words (cat, moon, eel, bob, kim, sam, lucy, jack, apple, bike, drum, balloon, blanket, horse, barn, yard) and
+#   words such as "have", "on" and "file", so 13-44% of the turns of a list task asked "with held-out words" held a word the
+#   model was trained on (docs/reviews/2026-11-17-data-generators-opus.md, E1). Training draws what it drew.
+
+
+def aside(*xs):
+    """One question in eight about numbers alone is never asked in training: a pair of numbers
+    to add, subtract, multiply or compare (in either order), a number to call even or odd, an
+    expression of true and false. SPLIT = "held" asks only those, as it asks only held-out
+    words (`held`). It holds in every task that asks such a question, whether the numbers
+    stand in the prompt, in files (`sum`, `numq`, `solve`) or behind a variable (`var_if`): a
+    pair kept out of `add` is not summed in `evalto` either.
+    The questions of these tasks are few, and until 17 November the test asked what training
+    had asked: of the fixed test's prompts 68% of `bool`'s and 18% of `mul`'s stood in 5M
+    tokens of training (a run is 180 times that), so their scores measured recall as much as
+    working out (docs/reviews/2026-11-17-data-generators-opus.md)."""
+    return (zlib.crc32(" ".join(map(str, sorted(xs))).encode()) % 8 == 0) == (SPLIT == "held")
 
 
 def held(word):
@@ -150,6 +345,11 @@ def held(word):
 _open = {}  # (id of a vocabulary, kind of list, SPLIT, SPAN) -> (the vocabulary, the words)
 
 
+def named(text):
+    """The file names in a text."""
+    return {x for x in (x.strip('?,."') for x in text.split()) if x.endswith(".txt")}
+
+
 class World:
     """What a conversation's turns share: the files, the facts the user has stated, and a library
     of entries (headword -> {attribute: value}) that the harness can load into memory on request."""
@@ -161,8 +361,10 @@ class World:
         self.kind = None   # set by a task to file the turn under a more specific name
         self.trace = {}    # set by a task through `think`: token of the answer -> its chain of thought, the tokens of each pass
         self.spots = {}    # and, for a chain that points, the (first, last) token of the prompt each pass points at
+        self.q = None      # set by `ask`: what the turn being built asks (the kind of question, what about, the question as asked)
         self.library, self.loaded = {}, set()
         self.given = {}    # attribute -> values facts have given it so far
+        self.named = set()  # the file names that have stood in the conversation: in a prompt, a call or a result
         for _ in range(entries):
             head = r.choice(self.open("name", NAMES)) if r.random() < 0.4 else self.word()
             many = r.random() < 0.2  # a long sheet, which takes several chunks to write
@@ -205,7 +407,8 @@ class World:
         key = id(self.tok), kind, SPLIT, SPAN
         if key not in _open:
             many = self.tok.words[slice(*SPAN)] if kind == "word" else [x for x in MANY[kind] if x in self.tok]
-            _open[key] = self.tok, tuple(x for x in many if len(x) > 1 and x not in STOP and held(x) == (SPLIT == "held"))
+            _open[key] = self.tok, tuple(x for x in many if len(x) > 1 and x not in STOP and held(x) == (SPLIT == "held")
+                                         and not (SPLIT == "held" and x in TAUGHT))
         return _open[key][1]
 
     def things(self, n, short, pool=WORDS):
@@ -298,6 +501,7 @@ class Rec:
         self.loads = []  # (entry, offset of the <end> from which it is in memory)
         self.base = base       # tokens of the turn before the first call: <user>, the prompt, <asst>
         self.result = ("", 0)  # the text of the last result, and the token of the turn at which it starts
+        self.body = None       # the text the last call wrote (its second argument): its first token in `toks`, and how many
         self.trace, self.spots = {}, {}  # a chain of thought for the answer that follows the calls (`think`)
 
     def spot(self, at, step):
@@ -306,6 +510,23 @@ class Rec:
         text, start = self.result
         found = place(self.w, text, at, step)
         return found and (start + found[0], start + found[1])
+
+    def column(self, result):
+        """For `worked`: -> j -> where the digit of column j from the right stands, of the number that is the
+        whole of `result` (`self.result` after the call that read it); the <res> before the number where it
+        has no such digit. j -> None if the number is not written a token a digit."""
+        text, start = result
+        if len(self.w.tok.enc(text)) != len(text):
+            return lambda j: None
+        return lambda j: (start + len(text) - 1 - j,) * 2 if j < len(text) else (start - 1,) * 2
+
+    def think_body(self, steps, k, spots=None):
+        """As `think`, for token k of the text the last call wrote: the model writes a call's arguments as it
+        writes its answer, and a number among them is worked out as one in an answer is. No call may follow
+        (the chain is filed by its distance from the answer's first token, which is negative)."""
+        first, n = self.body
+        if 0 <= k < n:
+            self.think(steps, first + k - len(self.toks), spots)
 
     def asked(self, prompt, at, step):
         """Where `step` stands in the turn's prompt, for its mention that starts at character
@@ -318,12 +539,13 @@ class Rec:
         a turn without calls. What the answer depends on is in the results, so the chain is made
         by the policy, after it has read them. spots: where each step stands (`spot`)."""
         spots = spots if spots and all(spots) else None
-        if 0 < cost(self.w, steps, spots) <= STEPS:
+        if 0 < cost(self.w, steps, spots) <= REACH:
             self.trace[at] = said(self.w, steps, spots)
             if spots:
                 self.spots[at] = tuple(spots)
 
     def _record(self, op, args, ok, text):
+        self.w.named.update(named(text))
         result = [RES if ok else ERR] + self.w.tok.enc(text) + [END]
         self.result = (text, self.base + len(self.toks) + len(args) + 3)  # after the op, its arguments, <end> and <res>
         self.toks += [op] + args + [END] + result
@@ -331,7 +553,9 @@ class Rec:
 
     def _call(self, op, path="", body=None):
         enc = self.w.tok.enc
+        self.w.named.update(named(path))
         args = enc(path) + ([SEP] + enc(body) if body is not None else [])
+        self.body = None if body is None else (len(self.toks) + 1 + len(enc(path)) + 1, len(enc(body)))  # after the op, the path and <sep>
         ok, text = execute(self.fs, op, args, self.w.tok)
         self._record(op, args, ok, text)
         return text if ok else None
@@ -395,16 +619,22 @@ def bexpr(r, depth):
 
 def expr(r, depth):
     """A small problem with a computed answer -> (text, answer)."""
-    if r.random() < 0.5:
-        s, v, _ = bexpr(r, r.randint(1, depth))
-        return s, str(v).lower()
-    a, b = r.randint(0, 99), r.randint(0, 99)
-    return f"{a} + {b}", str(a + b)
+    while True:  # an expression in eight, and a pair of numbers in eight, are the held-out split's (`aside`)
+        if r.random() < 0.5:
+            s, v, _ = bexpr(r, r.randint(1, depth))
+            if aside(s):
+                return s, str(v).lower()
+        else:
+            a, b = r.randint(0, 99), r.randint(0, 99)
+            if aside(a, b):
+                return f"{a} + {b}", str(a + b)
 
 
 def t_bool(w):
-    s, v, _ = bexpr(w.r, w.r.randint(1, 3))
-    return w.r.choice((f"eval {s}", f"what is {s}?", f"{s} = ?")), say(str(v).lower())
+    while True:
+        s, v, _ = bexpr(w.r, w.r.randint(1, 3))
+        if aside(s):  # an expression in eight is the held-out split's
+            return ask(w, "bool", s), say(str(v).lower())
 
 
 def chain(w, multi=False):
@@ -430,7 +660,7 @@ def chain(w, multi=False):
     """
     r, pool = w.r, w.open("word", WORDS)
     while True:
-        n = r.randint(3, 10 if len(w.tok) else 4)
+        n = size(r, 3, 10 if len(w.tok) else 4, 22 if len(w.tok) else 0)
         extra = r.randint(2, 4 if len(w.tok) else 2)
         atoms = w.things(n + extra, lambda: r.choice(pool), pool) if multi else r.sample(pool, n + extra)
         cut = r.randrange(2, n - 1) if n > 3 and r.random() < 0.4 else n  # the link into atoms[cut] is left out
@@ -446,12 +676,12 @@ def chain(w, multi=False):
                 s = r.randrange(len(run) - hops)
                 a, b, kind = (run[s], run[s + hops], f"yes, {hops:2d} hops") if yes else (run[s + hops], run[s], "no, asked backwards")
             else:
-                (a, b), kind = map(r.choice, r.sample(runs, 2)), "no, not linked"
+                (a, b), kind = apart(r, runs), "no, not linked"
             hard = not yes and a in nxt and b in follows
             if not yes and not hard and r.random() < HARD:
                 continue
             path = follow(nxt, a, b)
-            if cost(w, path, multi) <= STEPS:
+            if cost(w, path, multi) <= REACH:
                 break
         else:
             continue
@@ -459,6 +689,18 @@ def chain(w, multi=False):
         prompt = f"{'. '.join(rules)}. {a} is true. is {b} true?"
         if len(w.tok.enc(prompt)) <= ROOM:
             return prompt, yn(kind.startswith("yes")), kind, path, a
+
+
+def apart(r, runs):
+    """The two things of a "not linked" question, from two runs: a where a "yes" starts in its run
+    and b where one ends in its own, each drawn as `chain` draws them. Drawn anywhere in their
+    runs (as they were until 17 November), a was the first thing of its run far less often than
+    the a of a "yes", so "nothing leads to a" told yes at 67-70% where always-no is 55%, and a
+    "no" had the shorter chain of thought (its length told the answer at 66-68%)."""
+    one, two = r.sample(runs, 2)
+    a = one[r.randrange(len(one) - max(r.randint(1, len(one) - 1) for _ in range(2)))]
+    b = two[len(two) - 1 - r.randrange(len(two) - max(r.randint(1, len(two) - 1) for _ in range(2)))]
+    return a, b
 
 
 def links(w, prompt, start, path, rule):
@@ -476,14 +718,14 @@ def t_chain(w, multi=False):
     leads to it, so a name of any length is one pass."""
     prompt, answer, _, path, a = chain(w, multi)
     think(w, path, spots=links(w, prompt, a, path, lambda a, b: f"if {a} then {b}") if multi else None)
-    return prompt, say(answer)
+    return reword(w, prompt, ("true",)), say(answer)
 
 
 def t_chain_multi(w):
     return t_chain(w, True)
 
 
-def both(w):
+def both(w, nots=0.0):
     """An implication chain some of whose rules need two things: `if a and p then b` gives b only
     where p is true as well. -> (prompt, answer, kind of question, path, what the path met).
 
@@ -522,6 +764,15 @@ def both(w):
     2,000 steps on worked-out second things named none of 553. `before` asks for these lookups
     alone.
 
+    With `nots`, that share of the rules with a second thing need it NOT to be true: `if a and
+    not p then b` gives b only where p is not true, which is where nothing says it and nothing
+    that is said gives it. The chain is the same lookups with the two ways out exchanged: p is
+    named; if it is said outright the chain ends there and the answer is no; if not, the next
+    pass says `d p` or `nothing p` as it always does, and after `nothing p`, or after `d p`
+    where d is not said, the rule is taken, while d being said ends the chain. So the word
+    `not` has to be read off the rule: the same passes, the same places, the other answer.
+    Until 17 November no rule of the tasks had a `not` in it. `chain_not` asks these.
+
     The name has a pass of its own because a pass does one lookup well. With the check inside
     the pass that takes the rule (find the rule, then see whether its other half is said), a
     model learned to take such rules and hardly checked them: after 4,000 steps it stopped at
@@ -542,7 +793,7 @@ def both(w):
     """
     r = w.r
     while True:
-        n, extra = r.randint(3, 9 if len(w.tok) else 4), r.randint(2, 3 if len(w.tok) else 2)
+        n, extra = size(r, 3, 9 if len(w.tok) else 4, 15 if len(w.tok) else 0), r.randint(2, 3 if len(w.tok) else 2)
         pool = r.sample(w.open("word", WORDS), len(WORDS))
         atoms, spare = pool[:n + extra], pool[n + extra:]
         cut = r.randrange(2, n - 1) if n > 3 and r.random() < 0.4 else n  # the link into atoms[cut] is left out
@@ -552,7 +803,7 @@ def both(w):
         for _ in range(40):  # look for a question the loop has passes for; if these rules have none, draw others
             want = "yes" if k < 0.45 else "blocked" if k < 0.72 else "backwards" if r.random() < 0.36 else "apart"
             if want == "apart":
-                (a, b), kind = map(r.choice, r.sample(runs, 2)), "no, not linked"
+                (a, b), kind = apart(r, runs), "no, not linked"
             else:  # along one run: forwards or backwards
                 run = r.choices(runs, weights=[len(run) - 1 for run in runs])[0]
                 hops = max(r.randint(1, len(run) - 1) for _ in range(2))  # the deeper of two draws: long walks are the rare ones
@@ -563,42 +814,62 @@ def both(w):
             if want in ("backwards", "apart") and not hard and r.random() < HARD:
                 continue
             way = [a] + follow(nxt, a, b)[:-1] if want in ("yes", "blocked") else []  # the first thing of every rule from a to b
-            stop = way[max(r.randrange(len(way)) for _ in range(2))] if want == "blocked" else None  # this rule lacks its second thing
+            stop = r.choice(way) if want == "blocked" else None  # this rule lacks its second thing: any rule of the way (until 17 November mostly the last, and checking the last rule alone answered 92%)
             fresh, second, rule, stmts = iter(spare), {}, {}, []
+            negs = {x: bool(nots) and r.random() < nots for x in nxt if x == stop or r.random() <= 0.45}  # the rules with a second thing: does it have to be untrue?
+            if nots and not any(negs.values()):  # asked for rules with a `not`, and none came out: another rule than the one that stops the
+                more = [x for x in negs if x != stop]  # chain gets it, so a chain is stopped by a `not` and for want of a second thing as often
+                if not negs:  # (until 17 November such a set was left out, and with it more of the latter: 39 against 61 in a hundred);
+                    continue  # where the one rule with a second thing is the one that stops the chain, the set stays without a `not`
+                if more and (len(negs) > 1 or r.random() < 0.5):  # (a lone rule that stops no chain stays as it is half the time, so that
+                    negs[r.choice(more)] = True                    # "there is no `not`" does not say that the one rule stops the chain)
             for x, y in nxt.items():
-                if x != stop and r.random() > 0.45:
+                if x not in negs:
                     stmts.append(f"if {x} then {y}")
                     continue
-                p, said = next(fresh), x != stop and (x in way[:way.index(stop) if stop else None] or r.random() < 0.65)
+                p, holds = next(fresh), x != stop and (x in way or r.random() < 0.65)  # holds: the rule can be taken. On the way every rule but `stop` can: one that
+                # could not after `stop` (35% of them, until 17 November) made the rule into the asked thing the one to check more often still
                 d = next(fresh) if len(w.tok) and r.random() < DERIVED else None  # p is not said: it follows from d, which is said or is not
-                second[x], rule[x] = (p, said, d), r.choice((f"if {x} and {p} then {y}", f"if {p} and {x} then {y}"))
-                stmts += [rule[x]] + [f"if {d} then {p}"] * (d is not None) + [f"{d or p} is true"] * said
+                neg = negs[x]  # the rule needs p not to be true
+                q, true = f"not {p}" if neg else p, holds != neg
+                second[x], rule[x] = (p, holds, d, neg), r.choice((f"if {x} and {q} then {y}", f"if {q} and {x} then {y}"))
+                stmts += [rule[x]] + [f"if {d} then {p}"] * (d is not None) + [f"{d or p} is true"] * true
+            if stop is not None and second[stop][3]:
+                kind = "no, a rule's second thing is true and must not be"
             r.shuffle(stmts)
             path, at, met = [], a, {"two": 0, "after": 0, "derived": 0, "blocked": False, "steps": [], "where": [], "start": a}
             while at in nxt and at != b:
                 if at in second:
-                    p, said, d = second[at]
+                    p, holds, d, neg = second[at]
+                    true, words = holds != neg, rule[at].split()
                     path.append(p)
-                    met["where"].append((rule[at], rule[at].split().index(p)))
-                    met["steps"].append("the second thing of the next rule, named: it stands " + ("after" if f"{at} and {p}" in rule[at] else "before") + " the first")
-                    if len(w.tok) and (d is not None or not said):  # p is not said outright: what gives it?
+                    met["where"].append((rule[at], words.index(p)))
+                    met["steps"].append("the second thing of the next rule, named: " + ("the rule needs it not to be true" if neg else
+                                        "it stands " + ("after" if f"{at} and {p}" in rule[at] else "before") + " the first"))
+                    if len(w.tok) and (d is not None or not true):  # p is not said outright: what gives it?
                         path.append(f"{d or 'nothing'} {p}")
                         met["steps"].append("what the second thing follows from, named" if d else "nothing gives the second thing, said")
                         met["where"].append((f"if {d} then {p}", 1) if d else None)
-                    if not said:
-                        met["blocked"] = True
+                    if not holds:
+                        met["blocked"] = "not" if neg else True
                         break
-                    after = stmts.index(rule[at]) < stmts.index(f"{d or p} is true")
+                    after = true and stmts.index(rule[at]) < stmts.index(f"{d or p} is true")
                     met["two"], met["after"], met["derived"] = met["two"] + 1, met["after"] + after, met["derived"] + (d is not None)
-                    met["steps"].append("a rule whose second thing " + ("was worked out" if d is not None else "was just named, and is said " + ("after it" if after else "before it")))
+                    met["steps"].append("a rule whose second thing " + ("is not true, as the rule needs" if neg else "was worked out" if d is not None else
+                                                                         "was just named, and is said " + ("after it" if after else "before it")))
                 else:
                     met["steps"].append("a plain rule")
-                met["where"].append((rule[at], 5) if at in second else (f"if {at} then {nxt[at]}", 3))
+                met["where"].append((rule[at], len(rule[at].split()) - 1) if at in second else (f"if {at} then {nxt[at]}", 3))
                 at = nxt[at]
                 path.append(at)
             met["end"] = ("yes: the asked thing is reached" if at == b else "no: no rule goes on from here" if not met["blocked"] else
+                          "no: the second thing is true and the rule needs it not to be" if met["blocked"] == "not" else
                           "no: nothing gives the second thing" if str(path[-1]).startswith("nothing ") else "no: the thing just named is nowhere said")
-            if cost(w, path) <= STEPS - 1:  # the chain has a pass before its first step (`laid`)
+            if want == "blocked" and at == a and r.random() < 0.5:
+                continue  # stopped at its first rule: half of these are drawn again. They were 58% of the stopped chains, all of three passes
+                # (the given thing, the second thing, what gives it), so a chain of three passes was a "no" 71% of the time and the one
+                # rule to check was mostly the rule into the asked thing
+            if cost(w, path) <= REACH - 1:  # the chain has a pass before its first step (`laid`)
                 break
         else:
             continue
@@ -647,6 +918,8 @@ def laid(w, prompt, path, met):
     spots = pointed(w, prompt, met) if path else None
     if spots:
         return [met["start"]] + path, spots, ["the thing the question gives, said"] + met["steps"]
+    if not path and len(w.tok):  # no rule goes on from the thing the question gives: the pass says it and points nowhere
+        return [met["start"]], [NOWHERE], ["the thing the question gives, said: no rule goes on from it"]  # (until 17 November: no thought at all, in 5-6% of the questions, all "no")
     return path, spots, met["steps"]
 
 
@@ -654,7 +927,15 @@ def t_chain_and(w):
     prompt, answer, _, path, met = both(w)
     steps, spots, _ = laid(w, prompt, path, met)
     think(w, steps, spots=spots)
-    return prompt, say(answer)
+    return reword(w, prompt, ("true",)), say(answer)
+
+
+def t_chain_not(w):
+    """`both` with half its two-thing rules needing the second thing NOT to be true."""
+    prompt, answer, _, path, met = both(w, nots=0.5)
+    steps, spots, _ = laid(w, prompt, path, met)
+    think(w, steps, spots=spots)
+    return reword(w, prompt, ("true",)), say(answer)
 
 
 def before(w, form):
@@ -683,7 +964,7 @@ def before(w, form):
             lost = [(x, "nothing", "no rule ends in it") for x in things if x not in ends]
         else:
             found = [(need[i], need[1 - i], f"the other thing stands {('after', 'before')[i]} it") for need, _ in rules if len(need) == 2 for i in (0, 1)]
-            lost = [(x, "nothing", "it is in no rule with two things") for x in things if not any(x in need for need, _ in rules if len(need) == 2)]
+            lost = [(x, "nothing", "it is in no rule with two things") for x in things if not any(x in (*need, y) for need, y in rules if len(need) == 2)]  # nor what such a rule gives: "what goes with y?" could be read as asking for the rule's things
         if lost if none else found:
             x, answer, kind = r.choice(lost if none else found)
             return f"{body}. what {'gives' if form == 'gives' else 'goes with'} {x}?", answer, kind
@@ -719,14 +1000,14 @@ def t_gives(w):
     prompt, answer, _ = before(w, "gives")
     if got := answered(w, prompt, answer, "gives"):
         think(w, got[0], spots=got[1])
-    return prompt, say(answer)
+    return reword(w, prompt, ("gives",)), say(answer)
 
 
 def t_with(w):
     prompt, answer, _ = before(w, "with")
     if got := answered(w, prompt, answer, "with"):
         think(w, got[0], spots=got[1])
-    return prompt, say(answer)
+    return reword(w, prompt, ("with",)), say(answer)
 
 
 def t_order(w):
@@ -735,8 +1016,8 @@ def t_order(w):
     names = r.sample(w.open("word", NAMES), r.randint(3, 5))  # names[0] > names[1] > ...
     rel = [f"{a} > {b}" for a, b in zip(names, names[1:])]
     r.shuffle(rel)
-    q, a = ("who is biggest?", names[0]) if r.random() < 0.5 else ("who is smallest?", names[-1])
-    return f"{'. '.join(rel)}. {q}", say(a)
+    end, a = ("biggest", names[0]) if r.random() < 0.5 else ("smallest", names[-1])
+    return ask(w, "most", end, body=f"{'. '.join(rel)}. "), say(a)
 
 
 def bigger(w):
@@ -763,38 +1044,51 @@ def bigger(w):
     would be a guess."""
     r, pool = w.r, w.open("word", NAMES)
     while True:
-        n, other = r.randint(4, 10), r.choice((0, 0, 2, 3, 4))
+        n, other = size(r, 4, 10, 24 if len(w.tok) else 0), r.choice((0, 0, 2, 3, 4))
+        deep, gap = (min(REACH, max(r.randint(1, n - 3) for _ in range(2))) for _ in range(2))  # steps of the walk, the deeper of two draws (long ones are the rare
+        # ones), and how far above a the b of a "no" stands: as far as the b of a "yes" stands below. Drawn anywhere above a (until 17 November) b was mostly
+        # a's neighbour: `b > a` stood in 61% of the "no"s, `a > b` in 23% of the "yes"s, and "no where the pair is stated the other way" answered 79%
+        n = max(n, deep + gap + 2)  # room for such a "no" above a, whatever the answer is: the number of statements does not tell it
+        if n + other > len(pool):  # (only the problems of a REACH above STEPS can ask for more names than there are)
+            continue
         names = r.sample(pool, n + other)
         runs = [run for run in (names[:n], names[n:]) if run]  # each: biggest first
         rel = [f"{a} > {b}" for run in runs for a, b in zip(run, run[1:])]
         r.shuffle(rel)
         nxt, run, yes = {a: b for run in runs for a, b in zip(run, run[1:])}, names[:n], r.random() < 0.5
-        deep = min(STEPS, max(r.randint(1, n - 3) for _ in range(2)))  # steps of the walk, the deeper of two draws: long ones are the rare ones
         if yes:
             i = r.randrange(n - deep)
             j = i + deep
         else:  # b above a, and a `deep` names above the smallest; hard where b is not the biggest
             i = n - 1 - deep
-            j = r.randrange(1, i) if r.random() < HARD else 0
+            j = i - gap if r.random() < HARD else 0
         kind = f"yes, {j - i} steps" if yes else "no, hard" if 0 < j and i < n - 1 else "no"
-        return f"{'. '.join(rel)}. is {run[i]} > {run[j]}?", yn(yes), kind, follow(nxt, run[i], run[j])
+        prompt = f"{'. '.join(rel)}. is {run[i]} > {run[j]}?"
+        if len(w.tok.enc(prompt)) <= ROOM:  # (the problems of a REACH above STEPS can be larger than that)
+            return prompt, yn(yes), kind, follow(nxt, run[i], run[j])
 
 
 def t_bigger(w):
     prompt, answer, _, path = bigger(w)
     think(w, path)
-    return prompt, say(answer)
+    body, q = prompt.rsplit(". ", 1)
+    a, b = q[3:-1].split(" > ")
+    about = (a, b, ">", "bigger") if w.r.random() < 0.5 else (b, a, "<", "smaller")  # the same question, from either end
+    return ask(w, "cmp", *about, body=f"{body}. "), say(answer)
 
 
 DIGITS = (1, 2, 2, 3, 3, 3)  # small numbers are asked about too, but half the operands still have three digits
 
 
 def operands(r):
-    return r.randint(0, 10 ** r.choice(DIGITS) - 1), r.randint(0, 10 ** r.choice(DIGITS) - 1)
+    while True:
+        a, b = r.randint(0, 10 ** r.choice(DIGITS) - 1), r.randint(0, 10 ** r.choice(DIGITS) - 1)
+        if aside(a, b):  # one pair in eight is the held-out split's
+            return a, b
 
 
-def asked(r, q):
-    return r.choice((f"what is {q}?", f"{q} = ?", q))
+def asked(w, q):
+    return ask(w, "sum", q)
 
 
 def columns(w, prompt, a, b, op):
@@ -827,46 +1121,115 @@ def columns(w, prompt, a, b, op):
     An earlier chain (push 6: each digit thinking the digits after it, a token a pass, nothing
     read back) did nothing for arithmetic and was taken out."""
     sa, sb, at = str(a), str(b), prompt.index(f"{a} {op} {b}")
-    x, y = (b, a) if op == "-" and a < b else (a, b)
     sign = place(w, prompt, at + len(sa) + 1, op)
-    here = lambda s, start, j: place(w, prompt, start + len(s) - 1 - j, s[len(s) - 1 - j]) if j < len(s) else sign
+    here = lambda s, start: lambda j: place(w, prompt, start + len(s) - 1 - j, s[len(s) - 1 - j]) if j < len(s) else sign
+    answer, chains = worked(a, b, op, here(sa, at), here(sb, at + len(sa) + 3))
+    for chain, k, where in chains:
+        think(w, chain, k, where)
+    return answer
+
+
+def worked(a, b, op, here_a, here_b):
+    """The chains of thought of `columns`, wherever the two numbers stand: in the question (`add`, `sub`,
+    `evalto`), in a file that was read (`solve`), in two (`sum`). here_a(j), here_b(j): where the first and
+    the second number's digit of column j from the right stands, or what the number rests on where it has
+    no such digit; None where the digit is not a token of its own.
+    -> (the answer, [(chain, the token of the answer it is for, the places its passes point at)]).
+
+    Until 17 November (night) only a sum written in the question was worked: `sum` (two numbers in two
+    files: 5% in exp-var-g0, with three to five times its share of the turns), `solve` and `evalto` (half of
+    whose expressions are sums of two numbers: 47% and 50%) had to say the total in one pass, which `add`
+    itself cannot (the first layouts of `columns`). With the chain, from scratch at the recipe's weights
+    (exp-long1-ref-g0, 18 November): `sum` 6% -> 98%, `solve` 52% -> 94%, `evalto` 50% -> 97%."""
+    x, y = (b, a) if op == "-" and a < b else (a, b)
     says, aims, digits, c = ["0"], [], [], 0  # pass i says says[i] and points at aims[i]; the digit of column j is said by pass j + 1
-    for j in range(max(len(sa), len(sb))):
-        t = x // 10 ** j % 10 + (-1 if op == "-" else 1) * (y // 10 ** j % 10 + c)
-        d, c = t % 10, int(not 0 <= t <= 9)
-        pa, pb = here(sa, at, j), here(sb, at + len(sa) + 3, j)
+    for j in range(len(str(a)) if op == "*" else max(len(str(a)), len(str(b)))):
+        if op == "*":  # a product by ONE digit (18 November): the column's digit times it, and what the column before carried, 0 to 8
+            t = x // 10 ** j % 10 * y + c
+            d, c = t % 10, t // 10
+            pa, pb = here_a(j), here_b(0)
+        else:
+            t = x // 10 ** j % 10 + (-1 if op == "-" else 1) * (y // 10 ** j % 10 + c)
+            d, c = t % 10, int(not 0 <= t <= 9)
+            pa, pb = here_a(j), here_b(j)
         says, aims, digits = says + [f"{d}{c}"], aims + [pa and pb and (pa[0], pb[1])], digits + [d]
     aims = aims + aims[-1:]  # the pass that has read the last column has no column left to point at, and stays on it
-    if c:  # a sum can carry out of its last column
-        says, aims, digits = says + ["10"], aims + aims[-1:], digits + [1]
-    answer = str(a - b if op == "-" else a + b)
-    written = len(answer.lstrip("-"))
+    if c:  # a sum can carry out of its last column (a 1), a product too (1 to 8)
+        says, aims, digits = says + [f"{c}0"], aims + aims[-1:], digits + [c]
+    answer = str(a - b if op == "-" else a * b if op == "*" else a + b)
+    written, chains = len(answer.lstrip("-")), []
     for q in range(written):
         down = range(len(digits) - 2, q - 1, -1) if q == written - 1 else ()  # the first digit: every column, then back down past the empty ones
         chain, where = (says + [f"{digits[j]}0" for j in down], aims + [aims[j] for j in down]) if down else (says[:q + 2], aims[:q + 2])
-        think(w, chain, len(answer) - 1 - q, where)
-    return answer
+        chains.append((chain, len(answer) - 1 - q, where))
+    if op == "-" and a < b:
+        # The sign (18 November). Until then the "-" had no chain: whether a - b falls
+        # below zero was asked of the answer's first pass, a comparison of two numbers of up to three digits, and
+        # exp-var-g0 says "-" before 8 - 7 (`runs/diag/kind_probe.py`: differences of one digit that are not below
+        # zero, 3% of 29). Now it is worked as on paper: a - b itself through every column, a pass a column, and
+        # what the last column borrows is the sign. The first token's chain starts the same whichever way it ends
+        # (0, pointing at the units), so nothing has to be known before the columns are read.
+        s0, c0 = ["0"], 0
+        for j in range(max(len(str(a)), len(str(b)))):
+            t = a // 10 ** j % 10 - (b // 10 ** j % 10 + c0)
+            c0 = int(t < 0)
+            s0.append(f"{t % 10}{c0}")
+        chains.append((s0, 0, aims[:len(s0)]))
+    return answer, chains
+
+
+def lesser(a, b, pa, pb):
+    """Is a less than b? Worked as the sign of a difference (18 November): a pass says 0 and points at the units of the
+    two numbers; each pass after it says the digit of the column it has read and what it borrows, and points at
+    the next column; the last borrow is 1 where a is the smaller. pa, pb: (first, last) token of each number, a
+    token a digit, a's before b's; where a number has no digit in a column its end rests on the token before it.
+    -> (what the passes say, where they point), or None.
+
+    Every comparison of two numbers is asked this way: a plain `if`, `arith`'s comparison, `numq` and (in its
+    own function, the numbers being in a statement and in the question) `var_if`. Asked of one pass, or of a
+    pass after one that names the operator, they were 44-80%; with their weights raised this layout took them
+    to 97-99% in 3,000 steps (exp-boost-far, exp-boost-cmpc) and from scratch at the recipe's weights they are
+    94-100% (exp-long1-ref-g0). Two numbers that are equal: the last borrow says "not smaller", which is the
+    whole answer for "<" and not for ">" (about 1% of plain ifs)."""
+    sa, sb = str(a), str(b)
+    if not (pa and pb and pa[1] - pa[0] + 1 == len(sa) and pb[1] - pb[0] + 1 == len(sb) and pa[1] < pb[0]
+            and (pa[0] > 0 or len(sa) >= len(sb))):  # (a shorter number that opens the prompt has no token before it to rest on)
+        return None
+    says, aims, c = ["0"], [], 0
+    for j in range(max(len(sa), len(sb))):
+        t = a // 10 ** j % 10 - (b // 10 ** j % 10 + c)
+        c = int(t < 0)
+        says.append(f"{t % 10}{c}")
+        aims.append((pa[1] - j if j < len(sa) else pa[0] - 1, pb[1] - j if j < len(sb) else pb[0] - 1))
+    return says, aims + aims[-1:]
 
 
 def t_add(w):
     """Sums, differences and products are tasks of their own (until 16 November they were three
     of the six kinds of `arith`): they are where arithmetic misses, and under one name with
-    even / odd and comparisons the adaptive mix could not tell. Sums and differences think
-    (`columns`); products do not."""
+    even / odd and comparisons the adaptive mix could not tell. All three think (`columns`)."""
     a, b = operands(w.r)
-    prompt = asked(w.r, f"{a} + {b}")
+    prompt = asked(w, f"{a} + {b}")  # asked first: the columns' places are in the question
     return prompt, say(columns(w, prompt, a, b, "+"))
 
 
 def t_sub(w):
     a, b = operands(w.r)
-    prompt = asked(w.r, f"{a} - {b}")
+    prompt = asked(w, f"{a} - {b}")
     return prompt, say(columns(w, prompt, a, b, "-"))
 
 
 def t_mul(w):
-    a, b = w.r.randint(2, 99), w.r.randint(2, 9)
-    return asked(w.r, f"{a} * {b}"), say(str(a * b))
+    """A product by one digit, worked as a sum is (`columns`; 18 November): a pass a column, which says the
+    digit of the column it has read and what it carries (0 to 8) and points at the next digit of the first
+    number and at the one digit of the second. Until then it was asked of one pass: 62% and 50% in exp-var-g0,
+    where `add`, with its chain, has every pass right 97% of the time (`runs/diag/chain_steps.py`). With the
+    chain: 99% after a fine-tune of 4,000 steps (exp-data-b), 100% and 98% from scratch (exp-long1-ref-g0)."""
+    while True:
+        a, b = w.r.randint(2, 99), w.r.randint(2, 9)
+        if aside(a, b):
+            prompt = asked(w, f"{a} * {b}")
+            return prompt, say(columns(w, prompt, a, b, "*"))
 
 
 def t_arith(w):
@@ -876,12 +1239,45 @@ def t_arith(w):
     k, (a, b) = r.randrange(3), operands(r)
     if k == 0:
         xs, f = [r.randint(0, 99) for _ in range(r.randint(3, 5))], r.choice((max, min))
-        return f"{f.__name__} of {' '.join(map(str, xs))}", say(str(f(xs)))
+        name = f.__name__ if r.random() < 0.7 else {"max": "biggest", "min": "smallest"}[f.__name__]
+        return ask(w, "pick", name, " ".join(map(str, xs))), say(str(f(xs)))
     if k == 1:
+        while not aside(a):  # a number in eight is the held-out split's
+            a = operands(r)[0]
         p = r.choice(("even", "odd"))
-        return f"is {a} {p}?", say(yn((a % 2 == 0) == (p == "even")))
+        return ask(w, "even", a, p), say(yn((a % 2 == 0) == (p == "even")))
     op = r.choice("<>")
-    return f"is {a} {op} {b}?", say(yn(a < b if op == "<" else a > b))
+    prompt = ask(w, "cmp", a, b, op, r.choice(("less", "smaller") if op == "<" else ("more", "bigger")))
+    ma = re.search(rf"(?<!\d){a}(?!\d)", prompt)
+    mb = ma and re.compile(rf"(?<!\d){b}(?!\d)").search(prompt, ma.end())
+    cols = mb and lesser(a, b, place(w, prompt, ma.start(), a), place(w, prompt, mb.start(), b))
+    if cols and len(cols[0]) <= REACH:
+        think(w, cols[0], spots=cols[1])  # which is smaller, a column a pass (`lesser`); the answer is the pass after
+    else:
+        think(w, [op])  # numbers that are not a token a digit: which way the question asks, a pass before the yes / no
+    return prompt, say(yn(a < b if op == "<" else a > b))
+
+
+def counted(w, prompt, s, c):
+    """`count 2 in 12232`: the count kept as a sum keeps its carry (18 November).
+    A pass says how many it has counted so far and points at the next two characters of the string; the next
+    pass has the count and the two characters in its hands. The first says 0 and points at the first two; a
+    string of odd length gives its first character a stretch of its own, which starts on the token before it
+    (both ends on the one character would read back as two of it). The last pass says the total, and the
+    answer is that. Asked of one pass it was 33% of 338 in exp-var-g0, and 33% with a second block before the
+    loop, where the length of such a string is 100% (`runs/diag/kind_probe.py`). With the chain AND the turns
+    (every `str` question a count, `str` at 60 of 286 weights, 3,000 steps: exp-boost-kf) 99%. At the recipe's
+    weight a count is one `str` question in six, and the chain alone had moved nothing in 4,000 steps
+    (exp-data-b): it needs the turns too."""
+    at = prompt.rindex(s)
+    here = [place(w, prompt, at + i, ch) for i, ch in enumerate(s)]
+    if not all(here) or here[0][0] < 1:
+        return
+    start = len(s) % 2
+    spans = [(here[0][0] - 1, here[0][0])] * start + [(here[i][0], here[i + 1][0]) for i in range(start, len(s), 2)]
+    upto = [start] + list(range(start + 2, len(s) + 1, 2))  # the characters each stretch has taken the count up to
+    says = ["0"] + [str(s[:n].count(c)) for n in (upto if start else upto[1:])]
+    think(w, says, 0, spans + spans[-1:])
 
 
 def t_str(w):
@@ -891,22 +1287,24 @@ def t_str(w):
     k = r.randrange(6)
     if k == 0:
         s = w.plain(3, 8, lambda s: s[::-1] not in w.tok)
-        return f"reverse {s}", say(s[::-1])
+        return ask(w, None, f"reverse {s}"), say(s[::-1])
     if k == 1:
         s = w.plain(3, 8)
-        return f"upper {s}", say(s.upper())
+        return ask(w, None, f"upper {s}"), say(s.upper())
     if k == 2:
         s = w.plain(3, 8)
-        return f"length of {s}", say(str(len(s)))
+        return ask(w, None, f"length of {s}"), say(str(len(s)))
     if k == 3:
         s, c = "".join(r.choice("123") for _ in range(r.randint(3, 9))), r.choice("123")
-        return f"count {c} in {s}", say(str(s.count(c)))
+        prompt = ask(w, None, f"count {c} in {s}")
+        counted(w, prompt, s, c)
+        return prompt, say(str(s.count(c)))
     if k == 4:
         ws, end = [w.word() for _ in range(r.randint(3, 5))], r.choice(("first", "last"))
-        return f"{end} of {' '.join(ws)}", say(ws[0] if end == "first" else ws[-1])
+        return ask(w, None, f"{end} of {' '.join(ws)}"), say(ws[0] if end == "first" else ws[-1])
     a = w.plain(2, 5)
     b = w.plain(2, 5, lambda b: a + b not in w.tok)
-    return f"join {a} and {b}", say(a + b)
+    return ask(w, None, f"join {a} and {b}"), say(a + b)
 
 
 def t_sort(w):
@@ -915,7 +1313,7 @@ def t_sort(w):
     spelling, which nothing else teaches it."""
     r = w.r
     ws = [r.choice(WORDS) if r.random() < 0.75 else w.plain(2, 6) for _ in range(r.randint(3, 5))]
-    return f"sort {' '.join(ws)}", say(" ".join(sorted(ws)))
+    return ask(w, None, f"sort {' '.join(ws)}"), say(" ".join(sorted(ws)))
 
 
 def deref(w, multi=False, alike=False):
@@ -934,23 +1332,24 @@ def deref(w, multi=False, alike=False):
     of either: every miss of theirs on these questions was that."""
     r, short, pool = w.r, w.open("word", LETTERS), w.open("word", WORDS)
     while True:
-        n = r.randint(3, 10 if len(w.tok) else 6)
+        n = size(r, 3, 10 if len(w.tok) else 6, min(24, len(short)) if len(w.tok) else 0)
         names, val, hops, stmts, ref = w.things(n, lambda: r.choice(short), pool) if multi else r.sample(short, n), {}, {}, [], {}
         for i, v in enumerate(names):
-            if i == 0 or r.random() < 0.3:
+            if i == 0 or r.random() < (0.3 if n <= 10 else 0.12):  # (a larger problem, of a REACH above STEPS, has longer runs)
                 val[v], hops[v] = num(r, 99), 0
                 if alike and i and r.random() < 0.7:  # a number that starts as an earlier one does
                     val[v] = r.choice(sorted(set(val.values()) - {"0", val[v]} or {"1"}))[0] + r.choice("0123456789")
                 stmts.append(f"{v}={val[v]}")
             else:
-                u = names[i - 1] if r.random() < 0.5 else r.choice(names[:i])  # often the one before: long chains
+                u = names[i - 1] if r.random() < (0.5 if n <= 10 else 0.8) else r.choice(names[:i])  # often the one before: long chains
                 val[v], hops[v], ref[v] = val[u], hops[u] + 1, u
                 stmts.append(f"{v}={u}")
         rival = lambda v: len(val[v]) == 2 and any(x != val[v] and x[0] == val[v][0] for x in val.values())
-        near = [v for v in names if cost(w, follow(ref, v), multi) <= STEPS and (rival(v) or not alike)]
+        near = [v for v in names if cost(w, follow(ref, v), multi) <= REACH and (rival(v) or not alike)]
         if not near:
             continue
         q = max(near, key=hops.get) if r.random() < 0.5 else r.choice(near)
+        r.shuffle(stmts)  # in the order they were made (until 17 November) the number stated last before the asked variable was its number 81-83% of the time
         prompt = f"{'. '.join(stmts)}. {q}?"
         if len(w.tok.enc(prompt)) <= ROOM:
             return prompt, val[q], f"{hops[q]:2d} hops", follow(ref, q), q
@@ -963,7 +1362,7 @@ def t_deref(w, multi=False, alike=False):
     spots = links(w, prompt, q, path, lambda a, b: f"{a}={b}") if multi else None  # with `multi` the chain points, as in `t_chain`
     for at in range(len(w.tok.enc(answer))):
         think(w, path, at, spots)
-    return prompt, say(answer)
+    return ask(w, "var", q, body=prompt[:len(prompt) - len(q) - 1]), say(answer)  # the statements, and the places in them, stay as they are
 
 
 def t_deref_alike(w):
@@ -975,16 +1374,139 @@ def t_deref_multi(w):
 
 
 def t_if(w):
+    """`if 23 > 60 say hen else say milk`: one step of thought, whether the comparison holds
+    ("no"), and the pass after it says the word.
+
+    Until 17 November the answer was asked of one pass. A model that had learned the
+    comparison took two for it all the same (right 53% of the time after one pass, 70% after
+    two) and one answer in ten was a word that is not in the question. With the step: 92%
+    right, 0.3% such words, in 1.5 passes (`exp-data3-ont` against `exp-data3-onb`, 4,000
+    steps each from the same model): once a pass knows which of the two it is, it reads the
+    word."""
     r = w.r
     a, b, op = r.randint(0, 99), r.randint(0, 99), r.choice("<>")
+    while not aside(a, b):  # a pair of numbers in eight is the held-out split's
+        a, b = r.randint(0, 99), r.randint(0, 99)
     x, y = r.sample(w.open("word", WORDS), 2)
-    return f"if {a} {op} {b} say {x} else say {y}", say(x if (a < b if op == "<" else a > b) else y)
+    holds = a < b if op == "<" else a > b
+    prompt = ask(w, "if", f"{a} {op} {b}", x, y)
+    at = prompt.index(f"{a} {op} {b}")
+    cols = lesser(a, b, place(w, prompt, at, a), place(w, prompt, at + len(f"{a} {op} "), b))
+    if cols and len(cols[0]) + 1 <= REACH:
+        think(w, cols[0] + [yn(holds)], spots=cols[1] + [QUIET])  # which is smaller, a column a pass (`lesser`); then yes / no
+    else:
+        think(w, [op, yn(holds)])  # numbers that are not a token a digit: the operator first, then whether it holds
+    return prompt, say(x if holds else y)
+
+
+def var_if(w):
+    """A chain whose steps are of different kinds: a lookup, then a comparison, then an `if`.
+
+        s=57. h=s. v=h. q=94. if v > 60 say red else say blue   -> blue
+
+    One side of the comparison is a variable that has to be followed to its number (`deref`:
+    at least one variable on the way), the other a number in the question. The chain of thought
+    is the lookup: the variables the asked one leads to, a pass each, then a pass that says the
+    number itself; then the comparison of that number, read back, with the one in the question:
+    a step of its own ("no") where a word is asked for, as in `t_if`, and the answer itself in
+    the three questions in ten that ask the comparison alone (`is v > 60?`). (`var_if` gives
+    the lookup's steps; `t_var_if` adds the comparison's.)
+    The number in the question is mostly close to the variable's, and
+    another variable, one the asked one does not lead to, holds a number as close to it on
+    the other side: neither the number nearest the one in the question nor the first in the
+    prompt tells the answer, the lookup does. (The statements stand in any order, `deref`.)
+
+    Until 17 November every chain of the tasks was one kind of step repeated (rules, variables,
+    sizes, columns) and `if` was asked of two numbers written in the question.
+    -> (prompt, answer, kind of question, the lookup's steps)."""
+    return _var_if(w)[:4]
+
+
+def _var_if(w):
+    """`var_if`, and whether the comparison holds."""
+    r = w.r
+    while True:
+        asked_, val, _, path, q = deref(w)
+        if not path or cost(w, path) + 2 > REACH:  # the variables, the number, and whether the comparison holds
+            continue
+        stmts, v = asked_[:asked_.rindex(". ")].split(". "), int(val)
+        n = v + r.choice((-1, 1)) * r.randint(1, 9) if r.random() < 0.6 else r.randint(0, 99)
+        others = [st for st in stmts if st.split("=")[1].isdigit() and st.split("=")[0] != path[-1]]  # the numbers the asked variable does not lead to
+        if n == v or not 0 <= n <= 99 or not others or not aside(v, n):  # (a pair of numbers in eight is the held-out split's)
+            continue
+        # one of them is as near n as the variable's own, on the other side: without it the number nearest the one in the
+        # question, or the first in the prompt, told the comparison 87% of the time (always-no: 52%)
+        decoy = n + (1 if v < n else -1) * r.randint(max(1, abs(v - n) - 4), abs(v - n) + 4)
+        if not 0 <= decoy <= 99:
+            continue
+        was = r.choice(others)
+        body = ". ".join(f"{st.split('=')[0]}={decoy}" if st == was else st for st in stmts)
+        op, left = r.choice("<>"), r.random() < 0.5  # the variable stands on the left or on the right
+        holds = (v < n) == ((op == "<") == left)
+        cond = f"{q} {op} {n}" if left else f"{n} {op} {q}"
+        if r.random() < 0.3:
+            prompt, answer, kind = ask(w, "holds", cond, body=f"{body}. "), yn(holds), "the comparison alone"
+        else:
+            x, y = r.sample(w.open("word", WORDS), 2)
+            if f"{x}=" in f" {body}" or f"{y}=" in f" {body}":  # a word to say is not one of the variables
+                continue
+            prompt, answer, kind = ask(w, "if", cond, x, y, body=f"{body}. "), x if holds else y, "the word the comparison picks"
+        if len(w.tok.enc(prompt)) <= ROOM:
+            lit = prompt.rindex(cond) + (len(f"{q} {op} ") if left else 0)  # where the number in the question is written
+            mine, stm = f"{path[-1]}={val}", 0                               # ... and where the variable's number is, in its statement
+            for st in body.split(". "):
+                if st == mine:
+                    break
+                stm += len(st) + 2
+            return prompt, answer, f"{kind}, {len(path)} variables on the way", path + [val], holds, v, n, lit, stm + len(path[-1]) + 1
+
+
+def t_var_if(w):
+    """`var_if`: a lookup through variables, then a comparison worked as a difference is (18 November).
+
+    The pass after the variables used to say the number and the next whether the comparison holds: that one
+    was at chance in every model (47-52%: a second and a third block before the loop, a pass for the operator,
+    a read of both numbers' places). A layout that said the number in two digits and then two signs was
+    learned up to the signs (89% of passes with the task's weight raised) and no further: the yes / no after
+    them stayed at chance (exp-boost-vif). What does work is a column a pass with the two digits POINTED AT
+    and one carry said (`add`, `sum`, `mul`: every pass 97-100%), and a borrow is something the next pass
+    reads: 48% -> 99% with the weight raised (exp-boost-far), 94% and 97% from scratch at the recipe's weight
+    (exp-long1-ref-g0).
+
+    So the comparison is the sign of a difference (as `lesser`, and as the "-" of `sub` in `worked`):
+    after the variables a pass says 0 and points at the units of the variable's number, where it stands in its
+    statement, and of the number in the question; each pass after it says the digit of the column it has read
+    and what it borrows, and points at the next column; what the last column borrows says which is the
+    smaller. Then yes / no (or the answer). Where a number has no digit in a column its end rests on the token
+    before the number. The two ends are far apart (the statement, the question), which is why
+    `slm.model.SPAN` is 256. A chain too long for REACH keeps the old layout (the number, then yes / no), and
+    so does a number that is not written a token a digit."""
+    prompt, answer, kind, steps, holds, v, n, lit, stm = _var_if(w)
+    last = [yn(holds)] * kind.startswith("the word")
+    sv, sn = str(v), str(n)
+    pv, pn = place(w, prompt, stm, v), place(w, prompt, lit, n)
+    if pv and pn and pv[1] - pv[0] + 1 == len(sv) and pn[1] - pn[0] + 1 == len(sn) and pv[0] > 0 and pv[1] < pn[0]:
+        says, aims, c = ["0"], [], 0
+        for j in range(max(len(sv), len(sn))):
+            t = v // 10 ** j % 10 - (n // 10 ** j % 10 + c)
+            c = int(t < 0)
+            says.append(f"{t % 10}{c}")
+            aims.append((pv[1] - j if j < len(sv) else pv[0] - 1, pn[1] - j if j < len(sn) else pn[0] - 1))
+        chain, spots = steps[:-1] + says + last, [QUIET] * (len(steps) - 1) + aims + aims[-1:] + [QUIET] * len(last)
+        if len(chain) <= REACH:
+            think(w, chain, spots=spots)
+            return prompt, say(answer)
+    think(w, steps + last)
+    return prompt, say(answer)
 
 
 # ---- plain English -------------------------------------------------------------------------
 
 def cap(s):
     return s[0].upper() + s[1:]
+
+
+PASSAGE = ("has", "likes", "color", "where", "is", "have", "like", "has what", "likes what")  # what a passage is asked
 
 
 def passage(w, apart=None):
@@ -1034,11 +1556,27 @@ def passage(w, apart=None):
     None comes back when the passage has no such question) and `passage` leaves them out: the
     mix can then give each the share it needs for as long as it needs it (`train.py --adapt`).
     A colour is found like a name, from the thing, so the thing is its thought as well, for
-    every colour question (the question does not tell which way its sentence runs)."""
+    every colour question (the question does not tell which way its sentence runs).
+
+    From 17 November the first pass of a who / what color / where question also points: at the
+    thing asked about where it stands in the sentence that answers the question (the ball of
+    "Tom has a red ball." for "who has the ball?", of the sentence that last gave it away if
+    one did). And some of these questions ask about something the passage does not say (about
+    a quarter of them; UNSAID): mostly of a thing that stands in the passage in another kind of
+    sentence (who has a thing that is only said to be red, or an animal that is only said to
+    be somewhere; what colour such an animal is; where a thing is that is only said to be red),
+    less often of a thing or a food the passage does not name, so that "the word is not there"
+    does not tell them. There the pass points at nothing and the answer is "it does
+    not say". Until then every question had its answer in the passage, so a model never had to
+    find out whether it was there; whether it is, is now what the pointer finds, as for a file
+    in a listing (`t_exists`), and not a judgement of a pass's state. The passes after the first
+    say what they said before and do not point (QUIET). A model that reads bytes is asked as
+    before."""
     r = w.r
     n = r.randint(2, 5)
     people = r.sample(w.open("name", PEOPLE) if r.random() < 0.75 else w.open("word", PEOPLE), n + 1)  # a name can be any word: 185 names are a list to learn
-    things = r.sample(w.open("thing", THINGS), n)
+    pool = w.open("thing", THINGS)  # one draw of the list: the thing asked about that is absent comes from it too (until 17 November a second
+    things = r.sample(pool, n)      # draw could give the long list beside the short one, and a rare word then told "it does not say")
     animals = [x for x in r.sample(w.open("thing", ANIMALS), 2 * n) if x not in things][:n]  # what is somewhere: an animal, or any thing
     far = w.open("thing", ())  # places: the task's own 20, or a preposition and any thing
     near = [x for x in r.sample(far, min(len(far), 3 * n)) if x not in things + animals][:n]
@@ -1047,53 +1585,82 @@ def passage(w, apart=None):
     said, lean = [], {"who": r.choice((0, 2)), "color": 0, "where": 1}.get(apart, r.randrange(4))  # the kind of sentence it needs
     color, owner, where, likes = {}, {}, {}, {}  # what the passage says, by kind of fact
     gone = {}                                    # thing -> who gave it away
+    src = {}                                     # (kind of fact, what it is about) -> the sentence that says it, and where in it the thing stands
     for i in range(n):
         who, thing, k = cap(people[i]), things[i], lean if r.random() < 0.4 else r.randrange(4)
         if k == 0:
             said.append(f"{who} has {'an' if colors[i][0] in 'aeiou' else 'a'} {colors[i]} {thing}.")
             color[thing], owner[thing] = colors[i], who
+            src["color", thing] = src["owner", thing] = i, len(said[-1]) - 1 - len(thing)
         elif k == 1:
             said.append(f"The {animals[i]} is {spots[i]}.")
             where[animals[i]] = spots[i]
+            src["where", animals[i]] = i, 4
         elif k == 2:
             said.append(f"{who} likes {foods[i]}.")
             likes[who] = foods[i]
+            src["likes", foods[i]] = i, len(said[-1]) - 1 - len(foods[i])
         else:
             said.append(f"The {thing} is {colors[i]}.")
             color[thing] = colors[i]
+            src["color", thing] = i, 4
     if owner and r.random() < 0.3:  # it changes hands: the last sentence about it counts
         thing = r.choice(sorted(owner))
         said.append(f"{owner[thing]} gave the {thing} to {cap(people[n])}.")
         gone[thing], owner[thing] = owner[thing], cap(people[n])
+        src["owner", thing] = len(said) - 1, said[-1].index(" gave the ") + len(" gave the ")
     hands = {t: ([gone[t].lower()] if t in gone else []) + [p.lower()] for t, p in owner.items()}  # who had it, in turn
     alike = lambda a: sum(s.split()[0] == where[a].split()[0] for s in where.values()) > 1
-    wh = [("color" if t in owner and len(color) > 1 else "", f"what color is the {t}?", c, [t]) for t, c in color.items()]  # (task, question, answer, thoughts)
-    wh += [("who" if len(owner) > 1 else "", f"who has the {t}?", p, [t] + hands[t]) for t, p in owner.items()]
-    wh += [("who" if len(likes) > 1 else "", f"who likes {f}?", p, [f, p.lower()]) for p, f in likes.items()]
-    wh += [("where" if alike(a) else "", f"where is the {a}?", s, []) for a, s in where.items()]
-    wh += [("", f"what does {p} have?", t, []) for t, p in owner.items()] + [("", f"what does {p} like?", f, []) for p, f in likes.items()]
-    mine = [x for x in wh if x[0] == (apart or "")]
-    if apart:
+    # (task, question, answer, thoughts, the fact it asks for: its kind and what it is about)
+    wh = [("color" if t in owner and len(color) > 1 else "", f"what color is the {t}?", c, [t], ("color", t)) for t, c in color.items()]
+    wh += [("who" if len(owner) > 1 else "", f"who has the {t}?", p, [t] + hands[t], ("owner", t)) for t, p in owner.items()]
+    wh += [("who" if len(likes) > 1 else "", f"who likes {f}?", p, [f, p.lower()], ("likes", f)) for p, f in likes.items()]
+    wh += [("where" if alike(a) else "", f"where is the {a}?", s, [a] if len(w.tok) else [], ("where", a)) for a, s in where.items()]
+    wh += [("", f"what does {p} have?", t, [], None) for t, p in owner.items()] + [("", f"what does {p} like?", f, [], None) for p, f in likes.items()]
+    mine, about = [x for x in wh if x[0] == (apart or "")], None
+    lost = []  # (task, question, thoughts, the thing stands in the passage): the same questions about what the passage does not say
+    if len(w.tok):
+        absent = [x for x in r.sample(pool, min(len(pool), 2 * n)) if x not in things + animals + near][:1]
+        whos, cols, wheres = "who" if len(owner) > 1 else "", "color" if len(color) > 1 else "", "where" if len(where) > 1 else ""
+        lost += [(whos, f"who has the {t}?", [t], True) for t in [t for t in color if t not in owner] + list(where)]  # a thing that is only red, an animal that is only somewhere
+        lost += [(cols, f"what color is the {t}?", [t], True) for t in where]
+        lost += [(wheres, f"where is the {t}?", [t], True) for t in color if t not in owner]  # not of a thing somebody has: "where" could be answered with who
+        lost += [(task, ask.format(t), [t], False) for t in absent for task, ask in ((whos, "who has the {}?"), (cols, "what color is the {}?"), (wheres, "where is the {}?"))]
+        lost += [("who" if len(likes) > 1 else "", f"who likes {f}?", [f], False) for f in foods if f not in likes.values()][:1]
+        lost = [x for x in lost if x[0] == (apart or "") and (apart or not x[1].startswith("who") or r.random() >= HARD)]  # in `passage` a "who" is rare either way
+    there, away = [x for x in lost if x[3]], [x for x in lost if not x[3]]
+    if apart or (mine and r.random() < 0.6):
         if not mine:
             return None
-        _, q, a, steps = r.choice(mine)
-    elif mine and r.random() < 0.6:
-        while True:
-            _, q, a, steps = r.choice(mine)
-            if not (q.startswith("who") and r.random() < HARD):  # a "who" with one candidate
-                break
-    else:  # yes or no: half are true; a false one borrows what is said of another where it can
-        facts, ask, pool = r.choice([(d, ask, pool) for d, ask, pool in (
-            (color, "is the {0} {1}?", COLORS), (owner, "does {1} have the {0}?", [cap(x) for x in people]),
-            (where, "is the {0} {1}?", spots), (likes, "does {0} like {1}?", FOODS)) if d])
-        key = r.choice(sorted(facts))
-        others = sorted(set(facts.values()) - {facts[key]}) or sorted(set(pool) - {facts[key]})
+        k = 1 if apart else 0.5  # `passage` asks few who / what color / where questions that it does say: fewer of these too
+        unsaid = r.choice(there) if there and r.random() < k * UNSAID[0] else r.choice(away) if away and r.random() < k * UNSAID[1] else None
+        if unsaid:
+            (_, q, steps, _), a, about = unsaid, "it does not say", NOWHERE
+        else:
+            while True:
+                _, q, a, steps, about = r.choice(mine)
+                if apart or not (q.startswith("who") and r.random() < HARD):  # a "who" with one candidate
+                    break
+    else:  # yes or no: half are true; a false one takes what the passage says of another
+        kinds = [(d, ask) for d, ask in ((color, "is the {0} {1}?"), (owner, "does {1} have the {0}?"), (where, "is the {0} {1}?"), (likes, "does {0} like {1}?"))
+                 if len(set(d.values())) > 1]
+        if not kinds:  # no kind of fact is said of two: a false value would be one the passage does not hold, and "it stands
+            return passage(w)  # in the passage" told yes from no at 67-75% (until 17 November such a value came from the lists)
+        facts, ask = r.choice(kinds)
+        key, yes = r.choice(sorted(facts)), r.random() < 0.5
+        others = sorted(set(facts.values()) - {facts[key]})
         if facts is owner and key in gone and r.random() < 0.7:
             others = [gone[key]]
-        q, a = (ask.format(key, facts[key]), "yes") if r.random() < 0.5 else (ask.format(key, r.choice(others)), "no")
+        # one thing has one colour, one owner and one place, so another's is a "no"; somebody who likes cake may like eggs too,
+        # so of a liking the passage does not state it says nothing, as for "who likes eggs?" when nobody is said to
+        q, a = ask.format(key, facts[key] if yes else r.choice(others)), "yes" if yes else "it does not say" if facts is likes and len(w.tok) else "no"
         steps = [key] + hands[key] if facts is owner else [key, facts[key]] if facts is color else facts[key].split()[::2] if facts is where else [facts[key]]
-    think(w, steps)
-    return " ".join(said) + " " + (cap(q) if r.random() < 0.5 else q), say(a)
+    prompt = reword(w, " ".join(said) + " " + q, PASSAGE, 0.5)  # the passage stays as it is: the place below is in it
+    if about and about != NOWHERE:  # where the thing asked about stands in the sentence that answers the question
+        i, at = src[about]
+        about = place(w, prompt, sum(len(x) + 1 for x in said[:i]) + at, about[1]) if len(w.tok) else None
+    think(w, steps, spots=[about] + [QUIET] * (len(steps) - 1) if about and steps else None)
+    return prompt, say(a)
 
 
 def t_passage(w):
@@ -1113,6 +1680,285 @@ def t_apart(kind):
 t_who, t_color, t_where = t_apart("who"), t_apart("color"), t_apart("where")
 
 
+# ---- complex logic: named truth values, and rules said in sentences ----------------------------
+# 18 November. The user: "We also need complex logic added to tests, boolean and text based". Three kinds of question,
+# each worked a lookup a pass like the chains above: `bool_var` (boolean), `every` and `either` (in sentences).
+
+def art(x):
+    return f"{'an' if x[0] in 'aeiou' else 'a'} {x}"
+
+
+def valued(w):
+    """Truth values given to names, then an expression of the names to work out:
+
+        sun is true. rock is false. hill is true. fish is false. eval ((sun and not rock) or fish) and hill  -> true
+
+    -> (prompt, answer, the expression with the values in place of the names, how many names it has).
+
+    `bool` asks expressions of true and false and gives them no chain of thought. Here every value has to be looked up
+    first, and the expression is worked from the left, a name at a time, so it is written as that reads: each further
+    name is joined to all that stands before it, in brackets (as `bexpr` writes them: nothing rests on `and` binding
+    closer than `or`). A name stands once in the expression. Up to two more names have values and are not asked about.
+
+    The chain of thought keeps one running value, each pass reading back what the pass before pointed at, as a sum's
+    columns do (`columns`):
+        the first pass says `true` (nothing is worked out yet) and points at the first name's stretch of the
+        expression: its `and` or `or`, its `not`, the name;
+        a pass that reads such a stretch back has the running value, the operator and the name in hand, and says
+        what the value now hangs on. Where the operator settles it whatever the name is (`false and ...`, `true or
+        ...`) it says the value again and points at the next stretch. Where it does not, the value becomes the
+        name's or its opposite: the pass says `rock`, or `not rock`, and points at the name's value in its statement;
+        the pass after that says the value it reads back, after a `not rock` with the `not` before it (`not
+        false`), and one more pass then says what that comes to (`true`). The pass that says the new running value
+        points at the next stretch. After the last name it points nowhere, and what it says is the answer.
+    So a pass either says again what it has in hand or reads back, or takes one small step with it, and none looks
+    a name up AND points at what that name leads to (a first pass that did both pointed right 57-82% of the time
+    where later ones did 94-97%, `laid`). A name costs one pass where the operator settles the value, two as it
+    stands and three with a `not`; questions whose chain the loop has no passes for are drawn again, so in the
+    passes every token runs three names have at most one `not` that counts, and a REACH above STEPS gives more.
+
+    A first layout (18 November, `exp-lg1`: 2,000 steps with the task at four times its weight) had the pass that
+    read a name say the name and the running value and point at two places at once, the name's value and the name
+    in the expression, and the next pass work the new value out of the two states added together. The places were
+    right 95% of the time and the values a guess: questions of ONE name, a value looked up and perhaps turned
+    round, were answered 57%. A second (`exp-lg2`) had what the value hangs on, as now, and asked the pass after
+    `not rock` to say the opposite of the value it read back: it said the value it read, as every other pass that
+    points does (right 16% of the time after a `not`, 78% without one).
+
+    Half the questions whose last name settles the answer alone (`... and x` with x false, `... or x` with x true) are
+    drawn again: they are half of all expressions, and a model that read the last name only would be right three times
+    in four. One arrangement of values, `not`s and operators in eight is the held-out split's (`aside`), for two names
+    or more."""
+    r, pool, tf = w.r, w.open("word", WORDS), lambda v: "true" if v else "false"
+    while True:
+        n = 1 if r.random() < 0.15 else size(r, 2, 3, (REACH - 1) // 2)
+        names = r.sample(pool, n + r.randint(0, 2))
+        val = {x: r.random() < 0.5 for x in names}
+        ops, negs = [r.choice(("and", "or")) for _ in range(n - 1)], [r.random() < 0.35 for _ in range(n)]
+        lit = [val[x] != neg for x, neg in zip(names, negs)]
+        run = [lit[0]]  # the value after each name
+        for op, v in zip(ops, lit[1:]):
+            run.append((run[-1] and v) if op == "and" else (run[-1] or v))
+        if n > 1 and lit[-1] == (ops[-1] == "or") and r.random() < 0.5:
+            continue
+        shape = " ".join(["not " * negs[0] + tf(val[names[0]])] + [f"{op} {'not ' * neg}{tf(val[x])}" for op, neg, x in zip(ops, negs[1:], names[1:])])
+        if (n > 1 or SPLIT == "held") and not aside(shape):
+            continue
+        open_ = [k == 0 or run[k - 1] != (ops[k - 1] == "or") for k in range(n)]  # the names the value hangs on: the operator does not settle it
+        if 1 + sum(2 + negs[k] if open_[k] else 1 for k in range(n)) > REACH:
+            continue
+        s, at, start = "", [], []  # the expression, where each name stands in it, and where its stretch starts (its operator, or its `not`)
+        for k, x in enumerate(names[:n]):
+            if k:
+                s, at, start = (f"({s})" if k > 1 else s) + " ", [a + (k > 1) for a in at], [a + (k > 1) for a in start]
+            start.append(len(s))
+            s += (f"{ops[k - 1]} " if k else "") + "not " * negs[k]
+            at.append(len(s))
+            s += x
+        stmts = [f"{x} is {tf(val[x])}" for x in names]
+        r.shuffle(stmts)
+        body = ". ".join(stmts) + ". "
+        if len(w.tok.enc(body + WORDED["bool"][0].format(s))) <= ROOM:
+            break
+    prompt = ask(w, "bool", s, body=body)  # asked first: the names' places are in the question
+    base = len(prompt) - len(w.q[2]) + w.q[2].rindex(s)
+    here = [(a := place(w, prompt, base + i, s[i:].split()[0])) and (b := place(w, prompt, base + j, x)) and (a[0], b[1]) for i, j, x in zip(start, at, names)]
+    value = [place(w, prompt, (". " + body).index(f". {x} is ") + len(x) + 4, tf(val[x])) for x in names[:n]]
+    steps, spots = ["true"], [here[0]]
+    for k, x in enumerate(names[:n]):
+        onward = here[k + 1] if k + 1 < n else NOWHERE
+        if not open_[k]:  # settled whatever the name is: the value again
+            steps, spots = steps + [tf(run[k])], spots + [onward]
+        elif negs[k]:  # not rock -> not false -> true
+            steps, spots = steps + [f"not {x}", f"not {tf(val[x])}", tf(run[k])], spots + [value[k], QUIET, onward]
+        else:
+            steps, spots = steps + [x, tf(run[k])], spots + [value[k], onward]
+    think(w, steps, spots=spots)
+    return prompt, tf(run[-1]), shape, n
+
+
+def t_bool_var(w):
+    prompt, answer, _, _ = valued(w)
+    return prompt, say(answer)
+
+
+def classes(w):
+    """What somebody is, from rules about kinds of things, said in sentences:
+
+        Tom is a cat. Every cat is a pet. Every pet is an animal. No animal is a plant. Ann is a dog. Is Tom a plant?  -> no
+
+    -> (prompt, answer, kind of question, path, where the kinds of the path stand in the sentences that lead to them:
+    characters of the prompt).
+
+    The kinds are linked end to end by `Every x is a y`, as the atoms of `chain` are by `if x then y`, in two or three
+    runs that nothing connects; half the runs end in a `No x is a y`. Somebody is said to be one kind, and one or two
+    others are of other kinds. The question has three answers:
+        yes               the asked kind is the person's own or follows from it, link by link;
+        no                a `No` link at the end of those links says so;
+        it does not say   nothing leads from the person's kind to the asked one: it stands BEFORE the person's kind in
+                          its run (every cat is a pet and Tom is a pet: is Tom a cat?), or in another run: where
+                          that run ends in a `No`, mostly the kind it ends in, so that the word `No` before the asked
+                          kind does not tell a "no". All of them ask a kind that stands in a rule.
+    Nobody is said to be what a `No` rule ends in: of a plant the rules above DO say that it is no animal, and no cat
+    either, and that reading backwards is not asked here.
+
+    The path is the person's kind, then what every kind is in turn, up to the asked kind or the end of the run; a
+    kind that a `No` link leads to is said with its `no` (two tokens, one pass), and the path ends there.
+
+    The chain of thought (`t_every`) is the path with a pass before it and, where the run ends without reaching the
+    asked kind, a pass after it, and every pass points, as a chain of `both` does (`pointed`):
+        the first pass says the person and points at the person's kind in the sentence that says it;
+        each pass after it says the kind it reads back (with `no`, where the sentence it stands in starts with
+        `No`: the place holds that) and points at the kind the next rule gives, or nowhere where no rule goes on
+        from it, or where it is the asked kind: there the chain ends;
+        a pass that reads nothing back says `nothing`.
+    So the last step tells the answer by its look: a kind, yes; `no` and a kind, no; `nothing`, it does not say. And no
+    step after the first is looked up by attention.
+
+    A first layout (18 November, `exp-lg1`, `exp-lg2`: 2,000 steps each at three times the task's weight) was
+    `chain`'s: a kind a pass, looked up, ending at the asked kind or at the end of the run without a word. The kinds
+    were said right 98% of the time and the whole chain 80%, and with the whole chain right the answer was right
+    48% of the time: a chain that ended at a kind looked the same whether that kind was the asked one or the run
+    had ended, and a `No` link's pass was mostly not said (54%)."""
+    r, kinds, people = w.r, w.open("thing", THINGS), w.open("name", PEOPLE)
+    while True:
+        n, extra = size(r, 3, 7 if len(w.tok) else 4, 14 if len(w.tok) else 0), r.randint(2, 3)
+        if n + extra > len(kinds):
+            continue
+        atoms = r.sample(kinds, n + extra)
+        cut = r.randrange(2, n - 1) if n > 3 and r.random() < 0.4 else n  # the link into atoms[cut] is left out
+        runs = [run for run in (atoms[:cut], atoms[cut:n], atoms[n:]) if run]
+        barred = [r.random() < 0.5 for _ in runs]  # the run's last link is a `No`
+        k = r.random()
+        want = "yes" if k < 0.4 else "no" if k < 0.65 else "back" if k < 0.85 else "apart"
+        a = r.randrange(len(runs))
+        if want == "no":
+            barred[a] = True
+        run, free = runs[a], len(runs[a]) - barred[a]  # the kinds of the run that somebody can be said to be
+        if want == "yes":
+            hops = max(r.randrange(free) for _ in range(2))  # the deeper of two draws: long walks are the rare ones
+            j = r.randrange(free - hops)
+            asked, kind = run[j + hops], f"yes, {hops:2d} hops"
+        elif want == "no":
+            j, asked, kind = r.randrange(free), run[-1], "no"
+        elif want == "back":
+            if free < 2:
+                continue
+            j = r.randrange(1, free)
+            asked, kind = run[r.randrange(j)], "unsaid, asked backwards"
+        else:
+            b = r.choice([i for i in range(len(runs)) if i != a])
+            j = r.randrange(free)
+            asked = runs[b][-1] if barred[b] and r.random() < 0.6 else r.choice(runs[b][1:])
+            kind = "unsaid, not linked"
+        end = j + hops + 1 if want == "yes" else len(run)
+        path = run[j:end]
+        if barred[a] and end == len(run):
+            path[-1] = f"no {path[-1]}"
+        if len(path) + 1 + (want in ("back", "apart")) > REACH:  # the passes of `t_every`
+            continue
+        home = [x for run, bar in zip(runs, barred) for x in (run[:-1] if bar else run)]
+        who = [x for x in r.sample(people, min(len(people), 6)) if x not in atoms][:r.randint(2, 3)]
+        said = [f"{'No' if bar and i == len(run) - 2 else 'Every'} {x} is {art(y)}." for run, bar in zip(runs, barred) for i, (x, y) in enumerate(zip(run, run[1:]))]
+        said += [f"{cap(who[0])} is {art(run[j])}."] + [f"{cap(p)} is {art(r.choice(home))}." for p in who[1:]]
+        r.shuffle(said)
+        body, about = " ".join(said) + " ", (cap(who[0]), art(asked))
+        if len(w.tok.enc(body + WORDED["is a"][0].format(*about))) <= ROOM:
+            answer = "it does not say" if kind.startswith("unsaid") else kind[:3].strip(",")
+            at = {x: sum(len(y) + 1 for y in said[:i]) + len(x) - 1 for i, x in enumerate(said)}  # each sentence -> where its last word ends
+            links = [f"{cap(who[0])} is {art(run[j])}."] + [f"{'No' if bar and i == len(run) - 2 else 'Every'} {x} is {art(y)}."
+                                                             for i, (x, y) in list(enumerate(zip(run, run[1:])))[j:j + len(path) - 1] for bar in [barred[a]]]
+            where = [at[x] - len(y.split()[-1]) for x, y in zip(links, path)]
+            return ask(w, "is a", *about, body=body, capital=0.5), answer, kind, path, where
+
+
+def t_every(w):
+    prompt, answer, kind, path, where = classes(w)
+    here = [place(w, prompt, at, x.split()[-1]) for at, x in zip(where, path)]  # each kind of the path, in the sentence that leads to it
+    steps = [w.q[1][0].lower()] + path + ["nothing"] * kind.startswith("unsaid")
+    think(w, steps, spots=here + [NOWHERE] * (len(steps) - len(here)))
+    return prompt, say(answer)
+
+
+def one_of(w):
+    """Who has a thing, when it is said who it is with, one of two to four, and who it is NOT with:
+
+        The key is with Tom, Ann or Joe. The ball is with Ann or Sam. The key is not with Joe. The ball is not with
+        Ann. The key is not with Tom. Who has the key?  -> Ann
+
+    -> (prompt, answer, the names it could be in the order they are said, which of them it is, where each stands in
+    the list and where in the sentence that rules it out: characters of the prompt).
+
+    A list of two names is said with `either` half the time (`The key is with either Tom or Ann.`: the user, 18
+    November: "Normally it's something 'either a or b'"), the other thing's list as well.
+
+    All but one of the names are ruled out, each in a sentence of its own, and the sentences stand in any order. More
+    often than not a second thing is with some of the same people and has people ruled out too, the answer among them
+    where it can be: so a name is ruled out for a thing, and "the name no sentence has a `not` for" is right only where
+    there is one thing.
+
+    The chain of thought goes through the names the thing could be with, in the order they are said, as far as the
+    first that is not ruled out, which is the answer. Whether a name is ruled out is what the pointer finds, as for
+    a file in a listing (`t_exists`) and the second things of `both`, and not a judgement of a pass's state:
+        the first pass says the thing that is asked about and points at the first name of ITS list;
+        a pass says the name it reads back and points at it in the sentence that rules it out for this thing, or nowhere;
+        if something comes back, the next pass says `not` and the name, and points at the name after it in the list;
+        a name whose pass pointed nowhere is the answer, and the chain ends there.
+    2k passes where the answer is the k-th name, before the name itself (the answer's second token: its first is
+    <cap>). The thing stands before the names in every sentence, so the place of a name holds which thing its
+    sentence is about.
+
+    The first pass is of 18 November, evening (`exp-mxh-lg-g0`, the first run from scratch at the task's own weight:
+    note N207). Without it the first pass had to say the first name of the asked thing's list with nothing read
+    back: which thing is asked, and where its list is, in one pass. With one thing in the passage the answers were
+    right 97% of the time; with two, 37%, and 44% were the OTHER thing's answer (`runs/diag/lg_either.py`). Now
+    every pass is one lookup of what the pass before it found, as in `every`, whose first pass says the person
+    (right 99%).
+
+    A first layout (18 November, `exp-lg1`) had a pass a name and no pointer: the next pass was to say the name after
+    if a sentence ruled the first out. After 2,000 steps at four times the task's weight the first name was always
+    found and the answer was one of the names at random (55% of two, 39% of three, 25% of four; 56% where the
+    answer was the first name): whether a sentence rules a name out was not something a pass's state knew."""
+    r, people, things = w.r, w.open("name", PEOPLE), w.open("thing", THINGS)
+    listed = lambda xs: "either " * (len(xs) == 2 and r.random() < EITHER) + ", ".join(map(cap, xs[:-1])) + " or " + cap(xs[-1])
+    while True:
+        m = r.randint(2, 4)
+        names, (thing, other) = r.sample(people, m + 2), r.sample(things, 2)
+        cands, k = names[:m], r.randrange(m)
+        if 2 * k + 2 > REACH:  # the chain: the thing, two passes for each name ruled out, the answer (the fourth of four names: the second stage's)
+            continue
+        first = listed(cands)  # "Tom, Ann or Joe"; of two, as often "either Tom or Ann"
+        said = [f"The {thing} is with {first}."] + [f"The {thing} is not with {cap(c)}." for i, c in enumerate(cands) if i != k]
+        mine = list(said)
+        if r.random() < 0.6:
+            theirs = r.sample(names, r.randint(2, min(4, len(names))))
+            out = r.sample(theirs, r.randint(1, len(theirs) - 1))
+            if cands[k] in theirs and cands[k] not in out and r.random() < 0.7:
+                out[0] = cands[k]
+            said += [f"The {other} is with {listed(theirs)}."] + [f"The {other} is not with {cap(c)}." for c in out]
+        r.shuffle(said)
+        body = " ".join(said) + " "
+        if len(w.tok.enc(body + WORDED["has"][0].format(thing))) <= ROOM:
+            at = {x: sum(len(y) + 1 for y in said[:said.index(x)]) for x in mine}  # where each sentence about the thing starts
+            head, items = f"The {thing} is with " + "either " * first.startswith("either "), first.removeprefix("either ").replace(" or ", ", ").split(", ")
+            listed_at = [at[mine[0]] + len(head) + sum(len(y) + 2 + 2 * (i == len(items) - 1) for i, y in enumerate(items[:j], 1)) for j in range(len(items))]
+            out_at = {c: at[f"The {thing} is not with {cap(c)}."] + len(f"The {thing} is not with ") for i, c in enumerate(cands) if i != k}
+            return ask(w, "has", thing, body=body, capital=0.5), cap(cands[k]), cands, k, (listed_at, out_at)
+
+
+def t_either(w):
+    prompt, answer, cands, k, (listed_at, out_at) = one_of(w)
+    steps, spots = [w.q[1][0]], [place(w, prompt, listed_at[0], cap(cands[0]))]  # the thing asked about, and where its list starts
+    for j, c in enumerate(cands[:k]):
+        steps += [c, f"not {c}"]
+        spots += [place(w, prompt, out_at[c], cap(c)), place(w, prompt, listed_at[j + 1], cap(cands[j + 1]))]
+    # The chain leads up to the name, the answer's second token after <cap> (every answer here is a name): what its last
+    # pass says is the token. On the first token, as a passage's `who` has it, the chain was said whole and the name
+    # after <cap> followed it 60% of the time (`exp-lg2`): that token has to find the name again from the state before it.
+    think(w, steps + [cands[k]], 1 if len(w.tok) else 0, spots + [NOWHERE])
+    return prompt, say(answer)
+
+
 # ---- file tools ----------------------------------------------------------------------------
 
 def t_write(w):
@@ -1123,12 +1969,12 @@ def t_write(w):
     def policy(env):
         env.write(f, s)
         return "done"
-    return r.choice((f'write "{s}" to {f}', f'save "{s}" in {f}', f'put "{s}" in {f}')), policy
+    return ask(w, "write", s, f), policy
 
 
 def t_read(w):
     f = w.some()
-    return w.r.choice((f"read {f}", f"show {f}", f"what is in {f}?")), reader(f, lambda t: t)
+    return ask(w, "read", f), reader(f, lambda t: t)
 
 
 def t_append(w):
@@ -1140,11 +1986,11 @@ def t_append(w):
     def policy(env):
         env.append(f, s)
         return "done"
-    return r.choice((f'append "{s}" to {f}', f'add "{s}" to {f}')), policy
+    return ask(w, "append", s, f), policy
 
 
 def t_ls(w):
-    return (w.r.choice(("list files", "ls", "what files are there?")),
+    return (ask(w, "ls"),
             lambda env: " ".join(env.ls()) or "none")
 
 
@@ -1174,9 +2020,22 @@ def t_exists(w):
 
     Four times in ten another file named like the asked one is there as well, as if the user had
     just made it: otherwise a listed file that starts as the asked one does is the asked one
-    two times in three, and that is all a model need look for."""
+    two times in three, and that is all a model need look for.
+
+    Whether the name has stood in the conversation does not tell the answer either: half the
+    files that are there are ones the user has just made, and most of the missing ones, where
+    there is one, are names the conversation has shown, of a file cleaned up since or asked
+    for in vain. Until 17 November a file that was there was one a turn had
+    made, and a missing name was new: "the name stood before" told yes at 89.5%."""
     r, f, stem = w.r, w.some(0.5), lambda name: name[:-4].rstrip("123")
-    if f not in w.fs.files and w.fs.files and r.random() < 0.7:
+    gone = sorted(w.named - set(w.fs.files))  # names the conversation has shown that are no files now: cleaned up since, or asked for in vain
+    if f in w.fs.files:
+        if r.random() < 0.5:  # a file the user has just made: its name has not stood in the conversation
+            f = w.fresh()
+            w.fs.files[f] = w.content()
+    elif gone and r.random() < 0.8:
+        f = r.choice(gone)
+    elif w.fs.files and r.random() < 0.7:
         near = [stem(g) + d + ".txt" for g in [r.choice(sorted(w.fs.files))] for d in ("", "1", "2", "3") if stem(g) + d + ".txt" not in w.fs.files]
         f = r.choice(near) if near else f
     kin = [stem(f) + d + ".txt" for d in ("", "1", "2", "3") if stem(f) + d + ".txt" not in (*w.fs.files, f)]
@@ -1187,25 +2046,25 @@ def t_exists(w):
         names = env.ls()
         head, there = f[:len(stem(f)) + 1], " ".join(names)
         found = env.spot(f" {there} ".index(f" {f} "), head) if f in names else NOWHERE  # the pass that looks for the name is there either way
-        env.think([head, head], spots=[env.asked(prompt, len(prompt) - len(f) - 1, head), found])
+        env.think([head, head], spots=[env.asked(prompt, prompt.rindex(f), head), found])
         return yn(f in names)
-    prompt = f"is there a file {f}?"
+    prompt = ask(w, "exists", f)  # asked first: the name's place is in the question
     return prompt, policy
 
 
 def t_copy(w):
     a, b = w.some(), w.fresh()
-    return w.r.choice((f"copy {a} to {b}", f"duplicate {a} as {b}")), through(a, b, lambda t: t)
+    return ask(w, "copy", a, b), through(a, b, lambda t: t)
 
 
 def t_xform(w):
     a, b = w.some(), w.fresh()
-    prompt, fn = w.r.choice((
-        (f"reverse lines of {a} into {b}", lambda t: "\n".join(t.split("\n")[::-1])),
-        (f"first line of {a} into {b}", lambda t: t.split("\n")[0]),
-        (f"last line of {a} into {b}", lambda t: t.split("\n")[-1]),
+    about, fn = w.r.choice((
+        (("reverse", a, b), lambda t: "\n".join(t.split("\n")[::-1])),
+        (("line into", a, b, "first"), lambda t: t.split("\n")[0]),
+        (("line into", a, b, "last"), lambda t: t.split("\n")[-1]),
     ))
-    return prompt, through(a, b, fn)
+    return ask(w, *about), through(a, b, fn)
 
 
 def t_fileq(w):
@@ -1214,33 +2073,57 @@ def t_fileq(w):
     words = w.fs.files.get(f, "").split()
     k = r.randrange(4)
     if k == 0:
-        return f"how many lines in {f}?", reader(f, lambda t: str(t.count("\n") + 1))
+        return ask(w, "lines", f), reader(f, lambda t: str(t.count("\n") + 1))
     if k == 1:
-        return f"first line of {f}?", reader(f, lambda t: t.split("\n")[0])
+        return ask(w, "line", f, "first"), reader(f, lambda t: t.split("\n")[0])
     if k == 2:
-        return f"last line of {f}?", reader(f, lambda t: t.split("\n")[-1])
+        return ask(w, "line", f, "last"), reader(f, lambda t: t.split("\n")[-1])
     wd = r.choice(words) if words and r.random() < 0.5 else w.word()
-    return f"does {f} contain {wd}?", reader(f, lambda t: yn(wd in t.split()))
+    return ask(w, "contains", f, wd), reader(f, lambda t: yn(wd in t.split()))
 
 
 def t_numq(w):
     r = w.r
     (f,), n, op = w.numfiles(1), r.randint(0, 999), r.choice("<>")
-    return (f"is the number in {f} {op} {n}?",
-            reader(f, lambda t: yn(int(t) < n if op == "<" else int(t) > n)))
+    while not aside(int(w.fs.files[f]), n):  # a pair of numbers in eight is the held-out split's
+        n = r.randint(0, 999)
+    def policy(env):
+        text = env.read(f)
+        if text is None:
+            return f"no file {f}"
+        # which is smaller, a column a pass (`lesser`): the question's number, then the one that was read
+        mine, (res, start) = env.asked(prompt, prompt.rindex(str(n)), n), env.result
+        there = (start, start + len(res) - 1) if res.isdigit() and len(w.tok.enc(res)) == len(res) else None
+        cols = lesser(n, int(text), mine, there) if text.isdigit() else None
+        if cols and len(cols[0]) <= REACH:
+            env.think(cols[0], spots=cols[1])
+        else:
+            env.think([op])  # a number that is not a token a digit: which way the question asks, a pass before the yes / no
+        return yn(int(text) < n if op == "<" else int(text) > n)
+    prompt = ask(w, "number", f, n, op, "less" if op == "<" else "more")  # asked first: the number's place is in the question
+    return prompt, policy
 
 
 def t_sum(w):
     a, b = w.numfiles(2)
+    while not aside(int(w.fs.files[a]), int(w.fs.files[b])):  # a pair of numbers in eight is the held-out split's:
+        w.fs.files[b] = num(w.r)                              # the second file holds another number, as if the user had just changed it
     c = w.fresh() if w.r.random() < 0.5 else None
 
     def policy(env):
-        total = str(int(env.read(a)) + int(env.read(b)))
+        na, ra = env.read(a), env.result
+        nb, rb = env.read(b), env.result
+        # worked as `add` works a sum (`worked`): the digits are read where they stand, in the two results
+        total, chains = worked(int(na), int(nb), "+", env.column(ra), env.column(rb))
         if c is None:
+            for chain, k, where in chains:
+                env.think(chain, k, where)
             return total
         env.write(c, total)
+        for chain, k, where in chains:  # ... and the total is worked out where it is written: in the call
+            env.think_body(chain, k, where)
         return "done"
-    return f"add {a} and {b}" + (f" into {c}" if c else ""), policy
+    return (ask(w, "add into", a, b, c) if c else ask(w, "add", a, b)), policy
 
 
 def t_cond(w):
@@ -1252,9 +2135,21 @@ def t_cond(w):
     (x, y), g = r.sample(w.open("word", WORDS), 2), w.fresh()
 
     def policy(env):
-        env.write(g, x if wd in env.read(f).split() else y)
+        text = env.read(f)
+        found = wd in text.split()
+        # The word is looked for as `exists` looks for a file's name (18 November): a pass says it and points at it in
+        # the question, the next says it again and points at it where it stands in the file, or at nothing; the pass
+        # after that writes one word or the other. (A pass that only said yes / no before the word showed where `cond`
+        # fails: that yes / no was right 69% of the time and the word after it 98%, exp-data-b.) 51% -> 97% with the
+        # task's weight raised (exp-boost-kf); 76% -> 99% from scratch at the recipe's weight (exp-long1-ref-g0).
+        there = env.spot(re.search(rf"(?<!\S){re.escape(wd)}(?!\S)", text).start(), wd) if found else NOWHERE  # (a file has lines)
+        mentions = [m.start() for m in re.finditer(rf"(?<![\w\"]){re.escape(wd)}(?![\w\"])", prompt)]
+        here = env.asked(prompt, mentions[0], wd) if len(mentions) == 1 else None
+        env.write(g, x if found else y)
+        env.think_body([wd, wd], 0, [here, there])
         return "done"
-    return f'if {f} has {wd} write "{x}" to {g} else "{y}"', policy
+    prompt = ask(w, "cond", f, wd, x, g, y)  # asked first: the word's place is in the question
+    return prompt, policy
 
 
 def t_concat(w):
@@ -1267,24 +2162,45 @@ def t_concat(w):
     def policy(env):
         env.write(c, env.read(a) + "\n" + env.read(b))
         return "done"
-    return f"join {a} and {b} into {c}", policy
+    return ask(w, "concat", a, b, c), policy
 
 
 def t_solve(w):
     f = w.fresh()
     s, ans = expr(w.r, 2)
     w.fs.files[f] = s  # appears between turns, as if the user had just saved it
-    return f"solve {f}", reader(f, lambda t: ans)
+
+    def policy(env):
+        text = env.read(f)
+        if text is None:
+            return f"no file {f}"
+        m = re.fullmatch(r"(\d+) \+ (\d+)", text)
+        if m:  # a sum is worked as `add` works it (`worked`), read where it stands in the result
+            sa, sb = m[1], m[2]
+            sign = env.spot(len(sa) + 1, "+")
+            here = lambda s, start: lambda j: env.spot(start + len(s) - 1 - j, s[len(s) - 1 - j]) if j < len(s) else sign
+            for chain, k, where in worked(int(sa), int(sb), "+", here(sa, 0), here(sb, len(sa) + 3))[1]:
+                env.think(chain, k, where)
+        return ans
+    return ask(w, "solve", f), policy
 
 
 def t_evalto(w):
     f = w.fresh()
     s, ans = expr(w.r, 2)
+    prompt = ask(w, "eval to", s, f)  # asked first: a sum's columns are in the question
 
     def policy(env):
         env.write(f, ans)
+        m = re.fullmatch(r"(\d+) \+ (\d+)", s)
+        if m and s in prompt:  # a sum is worked as `add` works it (`worked`), where it is written: in the call
+            sa, sb, at = m[1], m[2], prompt.index(s)
+            sign = env.asked(prompt, at + len(sa) + 1, "+")
+            here = lambda t, start: lambda j: env.asked(prompt, start + len(t) - 1 - j, t[len(t) - 1 - j]) if j < len(t) else sign
+            for chain, k, where in worked(int(sa), int(sb), "+", here(sa, at), here(sb, at + len(sa) + 3))[1]:
+                env.think_body(chain, k, where)
         return "done"
-    return f"eval {s} and write it to {f}", policy
+    return prompt, policy
 
 
 # ---- memory --------------------------------------------------------------------------------
@@ -1306,10 +2222,6 @@ def lookup(w, key):
     return policy
 
 
-def ask(r, key):
-    return r.choice((f"what is {key}?", f"recall {key}", f"{key}?"))
-
-
 def t_remember(w):
     r = w.r
     k = r.choice(sorted(w.facts)) if w.facts and r.random() < 0.3 else fact_key(w)  # 30%: an update
@@ -1318,18 +2230,22 @@ def t_remember(w):
         return None  # the user never contradicts the library
     w.facts[k], w.touch = w.value(attr), k
     v = w.facts[k]
-    return r.choice((f"remember {k} is {v}", f"note: {k} is {v}", f"{k} is {v}. remember it")), say("ok")
+    return ask(w, "remember", k, v), say("ok")
 
 
 def t_recall(w):
     r = w.r
+    back, w.back = getattr(w, "back", None), None
+    if back in w.facts:  # training only (`conversation`, near): the fact that has just been told is the one asked for
+        w.touch = back
+        return ask(w, "recall", back), lookup(w, back)
     if w.facts and r.random() < 0.9:
         k = w.touch = w.fact()
     elif w.facts or r.random() < 0.2:
         k = fact_key(w)  # usually never stated
     else:
         return None
-    return ask(r, k), lookup(w, k)
+    return ask(w, "recall", k), lookup(w, k)
 
 
 def t_lookup(w):
@@ -1344,7 +2260,7 @@ def t_lookup(w):
     if k in w.facts:
         return None
     w.kind = "lookup/miss" if attr not in w.library[head] else "lookup/again" if head in w.loaded else "lookup"
-    return ask(r, k), lookup(w, k)
+    return ask(w, "recall", k), lookup(w, k)
 
 
 def t_recall_write(w):
@@ -1356,14 +2272,15 @@ def t_recall_write(w):
     def policy(env):
         env.write(f, v)
         return "done"
-    return w.r.choice((f"write {k} to {f}", f"save {k} in {f}")), policy
+    return ask(w, "keep", k, f), policy
 
 
-TASKS = [  # (name, generator, sampling weight)
+TASKS = [  # (name, generator, sampling weight of the evaluation sets: fixed, so that scores compare from model to model)
     ("bool", t_bool, 4), ("chain", t_chain, 8), ("order", t_order, 2), ("bigger", t_bigger, 3), ("arith", t_arith, 2),
     ("add", t_add, 1), ("sub", t_sub, 1), ("mul", t_mul, 1), ("str", t_str, 4), ("sort", t_sort, 1),
     ("deref", t_deref, 6), ("if", t_if, 2), ("chain_multi", t_chain_multi, 4), ("deref_multi", t_deref_multi, 3), ("deref_alike", t_deref_alike, 4),
-    ("chain_and", t_chain_and, 6), ("gives", t_gives, 3), ("with", t_with, 3),
+    ("chain_and", t_chain_and, 6), ("gives", t_gives, 3), ("with", t_with, 3), ("chain_not", t_chain_not, 3), ("var_if", t_var_if, 3),
+    ("bool_var", t_bool_var, 3), ("every", t_every, 4), ("either", t_either, 3),
     ("passage", t_passage, 10), ("who", t_who, 8), ("color", t_color, 6), ("where", t_where, 6),
     ("write", t_write, 6), ("read", t_read, 6), ("append", t_append, 4), ("ls", t_ls, 2),
     ("exists", t_exists, 2), ("copy", t_copy, 4), ("xform", t_xform, 4), ("fileq", t_fileq, 5),
@@ -1373,18 +2290,32 @@ TASKS = [  # (name, generator, sampling weight)
     ("lookup", t_lookup, 14),
 ]
 CUM = list(accumulate(t[2] for t in TASKS))
-# What training draws more of than the weights above (`train.py`, where --boost adds to these or changes one). The evaluation
-# sets keep the weights above, so scores stay comparable from model to model. These are the chains: a model learns to say a
-# chain whole only where it sees enough of them, and by their answers alone they look learned long before they are.
-BOOST = {"chain_multi": 12, "deref_multi": 9, "chain_and": 24, "gives": 6, "with": 6}
+# The weights training draws by, where they are not the ones above (`train.py`; the evaluation sets keep the weights above).
+#
+# The rule (the user, 17 November): a task that teaches a skill of its own, a fundamental, is weighted higher; a task that
+# is a variation of one already there, a follow-on, is weighted lower and is picked up from it. "Simpler math items like
+# add/sub can move up to 2 while multi/divide move up to 4. chain_multi moves up to 8, chain_and and chain_not do not since
+# they are just modifications on existing chain logic." And, to the proposal that comparing is such a skill (`var_if`,
+# `numq` and `cond` build on it; at 1 turn in 100 `if`, `arith` and `order` were at chance after 14,000 steps, twice) and
+# should go from 2 to 4, 2% of the turns: "Sure increase those to 2".
+#
+# There are no standing boosts any more. Until that day chain_multi, deref_multi, chain_and, gives and with were drawn at
+# 12, 9, 24, 6 and 6, and for some hours chain_not, add, sub, if, arith and order at 12 and var_if at 6: the twelve held
+# 47% of the turns and every other task kept 65% of its share. A boost (`train.py --boost`) shows that a task can be
+# learned (a column of a sum: 88% where 1 turn in 220 gave 66%; `if` 83% and `order` 91% where they were at chance); it is
+# not kept to force it: "if we already know something can be learned then there's no reason to play a balancing act
+# forcing it to be", and of runs of 14,000 steps: "it's inconclusive what the real effect is. It just takes steps away
+# from the other trainings."
+TRAIN = {"add": 2, "sub": 2, "mul": 4, "chain_multi": 8, "if": 4, "arith": 4, "order": 4}
 
 
 def boosted(weights):
     """Cumulative sampling weights with some tasks' weights replaced, as in {"chain": 24}: training
-    can see more of a task than the standard mix that evaluation uses."""
+    draws by `TRAIN` (and a test by more of a task), evaluation by the weights of `TASKS`."""
     assert set(weights) <= {t[0] for t in TASKS}, weights
     return list(accumulate(weights.get(name, w) for name, _, w in TASKS))
 REMEMBER = [t[0] for t in TASKS].index("remember")
+RECALL = [t[0] for t in TASKS].index("recall")
 # Every name a turn can be filed under. "/far": the fact has left the attention window.
 # "lookup/again": the entry is already loaded. "lookup/miss": the entry lacks the attribute.
 # "story": text from a corpus rather than a task (see stories.py).
@@ -1409,6 +2340,7 @@ class Turn:
     trace: dict = field(default_factory=dict)  # token of the answer -> its chain of thought: what the passes before it is said should say
     spots: dict = field(default_factory=dict)  # token of the answer -> the (first, last) token of the turn each pass points at
     start: int = 0    # where the answer starts in toks: after the prompt and, in a turn with tool calls, after the last result
+    plain: str = ""   # the prompt with its question in its first wording and nothing added (`first`)
 
 
 @dataclass
@@ -1421,7 +2353,7 @@ class Conv:
 
 def build_turn(w, i, pos, chunk):
     name, fn, _ = TASKS[i]
-    w.touch = w.kind = None
+    w.touch = w.kind = w.q = None
     w.trace, w.spots = {}, {}
     w.tidy()
     out = fn(w)
@@ -1431,8 +2363,9 @@ def build_turn(w, i, pos, chunk):
     head = [USER] + w.tok.enc(prompt) + [ASST]
     before, env = dict(w.fs.files), Rec(w, len(head))
     answer = policy(env)
+    w.named.update(named(prompt))
     tail, start = w.tok.enc(answer) + [EOT], len(head) + len(env.toks)
-    spots = {at: tuple((i + 1, j + 1) if i >= 0 else NOWHERE for i, j in spots) for at, spots in w.spots.items()}  # the prompt starts after <user>
+    spots = {at: tuple((i + 1, j + 1) if i >= 0 else (i, j) for i, j in spots) for at, spots in w.spots.items()}  # the prompt starts after <user>
     for at, chain in env.trace.items():  # thoughts made after the calls; a pass can only point inside its attention window
         if at not in env.spots or start + at - min(i for i, _ in env.spots[at]) <= ROOM:
             w.trace[at] = chain
@@ -1445,40 +2378,90 @@ def build_turn(w, i, pos, chunk):
         w.seen[w.touch] = pos + len(head) + len(env.toks) + len(tail) - 1
     return Turn(KINDS.index(w.kind or name), prompt, answer, head + env.toks + tail,
                 [0] * len(head) + env.mask + [1] * len(tail), before, dict(w.fs.files),
-                [(entry, len(head) + at) for entry, at in env.loads], w.trace, spots, start)
+                [(entry, len(head) + at) for entry, at in env.loads], w.trace, spots, start, first(w, prompt) if w.q else prompt)
 
 
-def conversation(r, max_len, chunk, tok=BYTES, cum=CUM):
+NARROW = 0.15  # the share of TRAINING conversations that are about a few things (`conversation`); scoring has none
+NEAR = 0.5     # in TRAINING, how often a fact that has just been told is asked for in the very next turn (`conversation`)
+INVIEW = 0.12  # ... and how often a turn asks for a fact last mentioned in the chunk it starts in, if there is one
+
+
+def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0):
     """Turns sharing one world, encoded in vocabulary `tok`, sized to fit max_len tokens including <bos>.
-    `cum`: cumulative task sampling weights (see `boosted`)."""
+    `cum`: cumulative task sampling weights (see `boosted`).
+
+    narrow (18 November; training passes `NARROW`): the chance that the conversation is about one to four
+    tasks only, drawn by their weights, so the same thing is asked again and again. Until then every turn drew its
+    task from all of them, and a sum hardly ever had another sum in view. exp-var-g0 answers `add` 85% of the
+    time when no sum stands before it in the conversation, 78% after four to seven, 52% after eight to fifteen and
+    30% after sixteen (`runs/diag/row_probe.py`; `sub` 55% -> 18%): what was never in view in training is what
+    misleads it. With it (and the sign's chain, a fine-tune of 4,000 steps: exp-data-c) `add` after sixteen is 80%
+    and `sub` 63%. With 0, the default (scoring, the test sets), nothing is drawn for it and the conversations
+    are what they were.
+
+    near (18 November; training passes `NEAR`): the chance that the turn after a `remember` (one that is
+    not another `remember`) asks for that very fact. A fact told in the same chunk as the question is recalled
+    12% of the time by exp-var-g0 in conversations of remember and recall alone and 28% in mixed ones (24% by the
+    two-block model), against 88-94% once the chunk has ended and the fact has been written to memory
+    (`runs/diag/rec_chunk.py`): "remember this ... what was it?" is answered with a <load>. With 0, the default,
+    nothing is drawn for it.
+    With `near`, any turn may also ask (chance `INVIEW`) for a fact last mentioned in the chunk the turn starts
+    in, wherever in it. After 4,000 steps of the next turn alone (exp-data-d) the fact was read back in the turn
+    right after it was told and not two turns later ("tell me lee pet." elm; "what is lee pet again?" <load>): it
+    had learned the turn, not the chunk. Recalls of a fact in the same chunk: 12% before, 25% with the next turn,
+    39% with both (exp-data-e, 4,000 steps): moving, NOT closed; a fact never told is answered from view more
+    often in conversations of nothing but remember and recall (97% -> 71% right)."""
     w, turns, n, misses, last = World(r, r.randint(0, max(2, max_len // 256)), tok), [], 1, 0, None
-    loads = {}
+    loads, dead, told = {}, 0, None
+    few, every = bool(narrow) and r.random() < narrow, cum
+    if few:
+        keep = set(r.choices(range(len(TASKS)), cum_weights=cum, k=r.randint(1, 4)))
+        cum = list(accumulate(b - a if i in keep else 0 for i, (a, b) in enumerate(zip([0] + list(cum), cum))))
     while misses < 3:
+        if dead >= 40:  # the few need what none of them makes (a file to read, a fact to recall): the rest is drawn from every task
+            cum, few, dead = every, False, 0
         i = r.choices(range(len(TASKS)), cum_weights=cum)[0]
         if last == REMEMBER and r.random() < 0.5:
             i = REMEMBER  # facts often arrive in runs, which loads the memory densely
+        elif near and told and r.random() < near:
+            i, w.back = RECALL, told  # ... and are asked for at once, while they are still only in view
+        elif near and r.random() < INVIEW:  # ... or later in the chunk they were last mentioned in, wherever in it
+            fresh = sorted(k for k in w.facts if k in w.seen and w.seen[k] // chunk == n // chunk)
+            if fresh:
+                i, w.back = RECALL, r.choice(fresh)
         saved = dict(w.fs.files), dict(w.facts), dict(w.seen), set(w.loaded)
         turn = build_turn(w, i, n, chunk)
         if turn is None or n + len(turn.toks) > max_len:
             w.fs.files, w.facts, w.seen, w.loaded = saved
             misses += turn is not None
+            dead += few and turn is None  # a task that needs what none of the few makes (a file to read) ends the conversation
             continue
         turns.append(turn)
         loads.update((entry, n + at) for entry, at in turn.loads)
         n, last = n + len(turn.toks), i
+        told = w.touch if i == REMEMBER else None
     sheets = {head: "\n".join(f"{head} {a} is {v}" for a, v in entry.items()) for head, entry in w.library.items()}
     return Conv(turns, sheets, loads, tok)
 
 
-def pack(conv, max_len):
-    """-> int16 array (4 + STEPS * (SLOTS + POINT), max_len): tokens, loss mask, task id, turn
-    number (0 = <bos>/padding), then SLOTS rows per loop pass before the last: the thought that
+def deepest(conv):
+    """The steps of the longest chain of thought of a conversation, STEPS at least."""
+    return max([STEPS] + [len(chain) for t in conv.turns for chain in t.trace.values()])
+
+
+def pack(conv, max_len, steps=None):
+    """-> int16 array (4 + steps * (SLOTS + POINT), max_len): tokens, loss mask, task id, turn
+    number (0 = <bos>/padding), then SLOTS rows per loop pass that can say a thought (steps of
+    them: as many as the conversation's longest chain has, STEPS at least; a batch is packed
+    with the most any of its conversations has, `slm.data.as_tensor`): the thought that
     pass should say for the token at that position, a token per slot, -1 where there is none (in
     the first slot: where the pass should just say the token); then POINT rows per pass: the
-    positions of the first and last token the pass should point at, -1 where it does not point,
-    -2 where a pass of a chain that points should point at nothing (NOWHERE)."""
-    rows, thoughts = [[BOS], [0], [0], [0]], np.full((STEPS, SLOTS, max_len), -1, np.int16)
-    points = np.full((STEPS, POINT, max_len), -1, np.int16)
+    positions of the first and last token the pass should point at, -1 where it does not point
+    (QUIET, in a chain that points), -2 where a pass of a chain that points should point at
+    nothing (NOWHERE)."""
+    steps = steps or deepest(conv)
+    rows, thoughts = [[BOS], [0], [0], [0]], np.full((steps, SLOTS, max_len), -1, np.int16)
+    points = np.full((steps, POINT, max_len), -1, np.int16)
     for j, t in enumerate(conv.turns, 1):
         for at, chain in t.trace.items():  # a chain belongs to one token of the answer, counted from its first
             for r, item in enumerate(chain):
@@ -1487,23 +2470,24 @@ def pack(conv, max_len):
             for r, (i, k) in enumerate(spots):
                 if i >= 0:
                     points[r, :, len(rows[0]) + (t.start or t.mask.index(1)) + at] = len(rows[0]) + i, len(rows[0]) + k
-                else:  # NOWHERE: the pass says its step and points at nothing, which a pointer with a place for it is scored on
+                elif (i, k) == NOWHERE:  # the pass says its step and points at nothing, which a pointer with a place for it is scored on
                     points[r, :, len(rows[0]) + (t.start or t.mask.index(1)) + at] = -2
         rows[0] += t.toks
         rows[1] += t.mask
         rows[2] += [t.tid] * len(t.toks)
         rows[3] += [j] * len(t.toks)
-    out = np.zeros((4 + STEPS * (SLOTS + POINT), max_len), np.int16)
+    out = np.zeros((4 + steps * (SLOTS + POINT), max_len), np.int16)
     out[0] = PAD
     out[:4, :len(rows[0])] = rows
-    out[4:4 + STEPS * SLOTS], out[4 + STEPS * SLOTS:] = thoughts.reshape(-1, max_len), points.reshape(-1, max_len)
+    out[4:4 + steps * SLOTS], out[4 + steps * SLOTS:] = thoughts.reshape(-1, max_len), points.reshape(-1, max_len)
     return out
 
 
 def unpack(conv):
-    """The thoughts of a packed batch (N, rows, T) -> (N, STEPS, SLOTS, T) tokens, (N, STEPS, POINT, T) positions."""
-    k = 4 + STEPS * SLOTS
-    return conv[:, 4:k].unflatten(1, (STEPS, SLOTS)), conv[:, k:].unflatten(1, (STEPS, POINT))
+    """The thoughts of a packed batch (N, rows, T) -> (N, steps, SLOTS, T) tokens, (N, steps, POINT, T) positions."""
+    steps = (conv.shape[1] - 4) // (SLOTS + POINT)
+    k = 4 + steps * SLOTS
+    return conv[:, 4:k].unflatten(1, (steps, SLOTS)), conv[:, k:].unflatten(1, (steps, POINT))
 
 
 def pack_sheets(texts, chunk, tok=BYTES):

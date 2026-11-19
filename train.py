@@ -4,12 +4,17 @@
     python train.py --out runs/v23 --stop-at 12000                   # ... its first 12,000 steps
     python train.py --out runs/v23 --resume runs/v23/model.pt --start-step 12000     # ... carried on
     python train.py --out runs/x --resume runs/v23/model.pt --steps 2000 --lr 3e-4 --warmup 100   # a fine-tune
+    python train.py --out runs/x --cap 0                             # eight passes and no more, one stage (the recipe until 17 November)
 
 With no options a run is the recipe of 17 November: the word list and the stories of this
-folder, 36,000 steps, the task mix of `slm.tasks` with its standing boosts, adapted after
-every evaluation. What a model is made of (how it thinks, points and reads words) is not an
+folder, 36,000 steps, the task mix of `slm.tasks` (its training weights, no boosts), adapted after
+every evaluation, and two stages: until half the steps chains of thought of up to 7 steps,
+on which the loop is learned, then chains as long as a question has room for (24 steps),
+under a cap of 100 passes that is a backstop and not a length (the user, 17 November).
+What a model is made of (how it thinks, points and reads words) is not an
 option: a new model gets all of it, and a checkpoint from before gets the parts it lacks,
-starting at nothing.
+starting at nothing. From 18 November a new model has two blocks before the loop, the four
+savings and the read inside a chunk (`BASE`): 1,003,806 base weights with the word list.
 """
 import argparse
 import math
@@ -21,11 +26,11 @@ import torch
 import torch.nn.functional as F
 
 from evaluate import ALL_LOOPS, ONE_LOOP, grouped, teacher_forced, text_loss
-from slm.data import as_tensor, chunks_used, fixed_convs, fixed_stories, loader, pointed
+from slm.data import afar, as_tensor, chunks_used, fixed_convs, fixed_stories, loader, pointed
 from slm.model import SLM, Config, grow, load, save
 from slm.stories import Corpus
 import slm.tasks as tasks
-from slm.tasks import BOOST, KINDS, OVERLAY_ONLY, SLOTS, STEPS, TASKS, unpack
+from slm.tasks import KINDS, OVERLAY_ONLY, SLOTS, STEPS, TASKS, TRAIN, unpack
 from slm.tok import PAD, Vocab
 
 
@@ -51,6 +56,33 @@ def remix(score, before=None, lo=0.3, hi=5.0):
 
 
 HERE = Path(__file__).resolve().parent
+# What a new model is built with beside `Config`'s own values (the user, 18 November: "yes" to the two-block prelude and
+# the four savings as the base). A second block before the loop; the memory's query 168 wide and no trained matrix beside
+# the overlay; what follows a place worked out from its pointer key; and, where there is a word list, byte and protocol
+# vectors as wide as the words' (`small_emb`, set where the model is built). With MLPs 408 wide (--mlp): 1,003,806 base
+# weights against 945,294 for one block, MLPs of 504 and none of the savings. Measured from scratch on 17-18 November
+# (README, "Two blocks before the loop, and four savings"): the savings alone cost the one-block model 3.8 points, the
+# second block alone gains 1.1 at 1,071,966 weights, and both together score as the second block alone.
+BASE = dict(n_pre=2, dk=168, no_m=True, after_spot=True)
+
+
+def reads_inside(near, expand, second, has=False):
+    """Whether the model reads inside a chunk (`Config.near`: a token also reads what its own chunk's earlier tokens
+    wrote to the memory, which is otherwise read only from the next chunk on; no weights; the user, 18 November: "Yes
+    keep it").
+
+    It comes in with the second stage (the user, 18 November, on "whether the in-chunk read should come in with the
+    second stage instead of from the first step": "All 4 of those seem fine to me"). A second stage of 2,000 steps
+    with it recalls a fact told and asked for in one chunk 92-93% of the time against 35-56%, and the test sets are
+    as without it or a point higher (README, "A token reads what its own chunk has written"). Trained with it from
+    the first step, a model comes to look everything up through it and not by attention: with the read turned off
+    its file tasks fell from 89-94% to 26-53%, and on the mixed text `who` was 44-48% against 92% (README, "When the
+    read comes in matters").
+
+    near: `--near` (the default; `--no-near`: never). expand: the read is written for expanded keys. second: the
+    second stage has begun (a fine-tune is in it from its first step). has: the model has it already, and keeps it:
+    a checkpoint from before the option runs without it until a second stage begins."""
+    return bool(has or (near and expand and second))
 
 
 def main():
@@ -84,9 +116,13 @@ def main():
     ap.add_argument("--words", default=str(HERE / "slm" / "words.txt"),
                     help="word list for a new model, one word per line (default: slm/words.txt); '' = the model reads bytes only")
     ap.add_argument("--head", type=int, default=32, help="new model: width of an attention head (a multiple of 8 keeps 16-bit attention fast)")
-    ap.add_argument("--kv-heads", type=int, default=0,
-                    help="new model: heads of keys and values shared by the 6 query heads (2 or 3; 0 = one each). 2 saves 129,024 base weights")
-    ap.add_argument("--mlp", type=int, default=504, help="new model: width of the MLPs")
+    ap.add_argument("--near", action=argparse.BooleanOptionalAction, default=True,
+                    help="from the second stage on a token also reads what the earlier tokens of its own chunk wrote to the memory (no weights; "
+                         "`reads_inside`). --no-near: never. A model that has it keeps it")
+    ap.add_argument("--kv-heads", type=int, default=2,
+                    help="new model: heads of keys and values shared by the 6 query heads (default 2: 1,003,806 base weights; 3 works "
+                         "too; 0 = one for each query head)")
+    ap.add_argument("--mlp", type=int, default=408, help="new model: width of the MLPs (504 until 18 November, with one block before the loop)")
     ap.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True,
                     help="train in 16-bit floats on a GPU (weights stay 32-bit), the memory's products and top-k included")
     ap.add_argument("--explore", nargs="*", default=["story=0"], metavar="TASK=SHARE",
@@ -96,13 +132,14 @@ def main():
     ap.add_argument("--grow", metavar="WORDS", help="with --resume: add the words of this list that the model does not have to its vocabulary "
                     "(the table is memory, not base weights; old words keep their tokens)")
     ap.add_argument("--boost", nargs="*", default=[], metavar="TASK=WEIGHT",
-                    help="train on more of some tasks than the standard mix, e.g. chain=24, on top of the standing boosts "
-                         "(slm.tasks.BOOST; name one of those to change it); evaluation keeps the standard mix")
+                    help="a test, not the recipe: train on more (or less) of some tasks than the training weights give "
+                         "(slm.tasks.TRAIN), e.g. if=12, to see whether a task can be learned; evaluation keeps its mix")
     ap.add_argument("--adapt", action=argparse.BooleanOptionalAction, default=True,
                     help="after each evaluation, move the task mix towards the tasks the model still gets wrong")
     ap.add_argument("--adapt-by", choices=("chains", "answers"), default="chains",
                     help="with --adapt: what counts as getting a turn wrong. `chains` (the default from 16 November, night): a wrong answer, or a "
-                         "chain of thought the data has for the turn that the model does not say whole. `answers`: the answer alone, as before: "
+                         "chain of thought the data has for the turn that the model does not say whole (its last step may be left "
+                         "unsaid, from 18 November: `evaluate.chain_misses`). `answers`: the answer alone, as before: "
                          "a task whose answers can be had without its chain then looks learned and gets a third of its share")
     ap.add_argument("--adapt-max", type=float, default=5.0,
                     help="with --adapt: the most a task's weight is multiplied by. A skill that needs two things learned at once does not start at a few turns in a hundred")
@@ -124,6 +161,18 @@ def main():
     ap.add_argument("--point-weight", type=float, default=8.0, help="loss weight of the place a pass points at, and of the gate that says it points")
     ap.add_argument("--write-cost", type=float, default=0.0,
                     help="loss per unit of mean write gate; makes the model store only what later turns need")
+    ap.add_argument("--cap", type=int,
+                    help="the most passes a token can take, where that is more than the 8 every token can be made to run: a backstop for a "
+                         "loop that does not stop itself, e.g. 100. The later passes are run for the few tokens that take them, share the "
+                         "last pass vector and add no base weights. 0 = 8 passes and no more. Default: 100 for a new model, a checkpoint's own")
+    ap.add_argument("--reach", type=int,
+                    help="the most steps a chain of thought has in the data of the second stage (slm.tasks.REACH); what bounds a chain "
+                         "then is the room of a question (about 20 steps). 0 = one stage: chains of up to 7 steps. Default: 24 where the "
+                         "model has a cap above its 8 passes, else 0")
+    ap.add_argument("--reach-from", type=float, default=0.5,
+                    help="with --reach: the share of the steps after which the second stage begins. Until then the data is the first "
+                         "stage's, on which the loop is learned. A run started from a checkpoint without --start-step is a fine-tune "
+                         "of a model that has the loop: it is the second stage from its first step")
     a = ap.parse_args()
 
     assert not a.start_step or a.resume, "--start-step continues a checkpoint: give --resume"
@@ -140,9 +189,16 @@ def main():
     tok = old.tok if old else Vocab(Path(a.words).read_text().split()) if a.words else Vocab()
     point = 0 if a.no_feed else a.point
     # How the data lays out a chain of thought. A pointer's keys hold what follows a place, and it has a place for "nowhere".
-    think = dict(max_loops=STEPS + 1, slots=SLOTS, feed=not a.no_feed, point=point, ahead=bool(point), nowhere=bool(point))
+    cap = (old.c.cap if old else 100) if a.cap is None else a.cap
+    if a.reach is None:
+        a.reach = 24 if cap > STEPS + 1 else 0  # the second stage's chains need the passes
+    think = dict(max_loops=STEPS + 1, cap=cap, slots=SLOTS, feed=not a.no_feed, point=point, ahead=bool(point), nowhere=bool(point))
+    assert not a.reach or STEPS < a.reach < cap, "--reach is the longest chain of the second stage: more than 7 steps, and the cap has to be above it (--cap)"
+    expand = 4096 if a.expand is None else a.expand
+    second = bool(a.resume and not a.start_step)  # the second stage: longer chains, the read inside a chunk. A fine-tune is in it from the start
     cfg = (replace(old.c, expand=old.c.expand if a.expand is None else a.expand, **think) if old else
-           Config(expand=4096 if a.expand is None else a.expand, words=len(tok), in_proj=bool(len(tok)), head=a.head, kv_heads=a.kv_heads, mlp=a.mlp, **think))
+           Config(**BASE, small_emb=bool(len(tok)), expand=expand, words=len(tok), in_proj=bool(len(tok)), head=a.head, kv_heads=a.kv_heads, mlp=a.mlp, **think))
+    cfg.near = reads_inside(a.near, cfg.expand, second, cfg.near)
     assert not old or old.c.max_loops <= cfg.max_loops
     model = SLM(cfg).to(dev)
     model.tok = tok
@@ -158,6 +214,8 @@ def main():
                 state[k] = torch.cat((state[k][:n], fresh[k][n:]))
         model.load_state_dict({k: state[k] if k in state and state[k].shape == v.shape else v for k, v in fresh.items()})
     model.mem.half = a.bf16
+    model.mem.fast_crowd = True  # the write crowding as one sum a key: the same numbers, less work (the user, 18 November)
+    model.mem.fast_near = True   # the read inside a chunk by matching keys, not from a table of the writes: the same numbers, less work and memory (the user, 18 November)
     if a.compile != "off" and dev == "cuda":
         model.compile_conv(whole=a.compile == "whole")
     assert model.n_params() <= 1_100_000, model.n_params()  # the target is about a million, not a hard cap
@@ -168,6 +226,11 @@ def main():
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": a.wd}, {"params": rest, "weight_decay": 0.0}],
                             lr=a.lr, betas=(0.9, 0.95), fused=dev == "cuda")
     held_out = as_tensor(fixed_convs(262144 // max(a.lens), max(a.lens), cfg.chunk, tok=tok), max(a.lens), cfg.chunk)
+    held_long = None  # the same conversations' seeds with the second stage's longer chains: what a run is scored on once it is there
+    if a.reach:
+        tasks.REACH = a.reach
+        held_long = as_tensor(fixed_convs(262144 // max(a.lens), max(a.lens), cfg.chunk, tok=tok), max(a.lens), cfg.chunk)
+        tasks.REACH = STEPS  # before any loader starts: the stream begins with the first stage's data
     unseen = None  # the same kind of questions asked with the words no training turn draws: rules learned, or words?
     if len(tok):
         tasks.SPLIT = "held"
@@ -187,22 +250,36 @@ def main():
         opt.load_state_dict(torch.load(kept, map_location=dev)["opt"])
 
     t0, seen, lap = time.time(), 0, (time.time(), 0)
-    boost = {**BOOST, **{name: int(weight) for name, weight in (item.split("=") for item in a.boost)}}
+    boost = {**TRAIN, **{name: int(weight) for name, weight in (item.split("=") for item in a.boost)}}
     keep = torch.ones(len(KINDS), device=dev)  # per task: the share of its forced passes it keeps
     for name, share in (item.split("=") for item in a.explore):
         keep[KINDS.index(name)] = float(share)
     unforced = [KINDS.index("story")] if keep[KINDS.index("story")] == 0 else []  # whole batches are of this kind: see `rest` below
     batches = loader(a.seed + a.start_step, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost)
     mix, errors = batches.dataset.mix.clone(), None  # the mix the run was given, and each task's error rate so far
+    if second and a.reach:
+        batches.dataset.reach.fill_(a.reach)  # the workers read it from shared memory, as they read the mix
+        held_out = held_long
     if a.adapt and old:  # a trained model's mix is set before the first step, not at the first evaluation
         model.eval()
         errors, times = remix(teacher_forced(model, held_out, chains=a.adapt_by == "chains")[0], hi=a.adapt_max)
         model.train()
         batches.dataset.mix.copy_(mix * times)
     for step, (conv, sheets, load_at) in enumerate(batches, a.start_step + 1):
+        if not second and step > a.reach_from * a.steps:
+            second, had = True, model.c.near
+            model.c.near = reads_inside(a.near, cfg.expand, second, had)  # (read by `forward` at every call: nothing is built for it)
+            if a.reach:
+                batches.dataset.reach.fill_(a.reach)
+                held_out, errors = held_long, None  # the error rates so far are of the short chains' test
+            print(f"step {step}: the second stage." + f" Chains of thought of up to {a.reach} steps from here on (the batches already made come first), "
+                  f"and the evaluation is of conversations that have them." * bool(a.reach)
+                  + " A token reads what its own chunk has written from here on." * (model.c.near and not had), flush=True)
         used, rows = chunks_used(sheets, cfg.chunk), pointed(conv)  # read while the batch is on the CPU; the copies below are queued, not waited for
+        far = afar(conv, cfg.max_loops) if cfg.cap > cfg.max_loops else None  # the tokens whose chains go past the passes every token runs
         rest = bool(unforced) and bool(((conv[:, 2] == unforced[0]) | (conv[:, 3] == 0)).all())  # a batch of stories, none forced (turn 0: <bos>, padding)
         conv, sheets, load_at, rows = (t.to(dev, non_blocking=True) for t in (conv, sheets, load_at, rows))
+        far = None if far is None else far.to(dev, non_blocking=True)
         thoughts, points = (t.long() for t in unpack(conv))
         idx, mask, tid = conv[:, 0].long(), conv[:, 1].float(), conv[:, 2]
         hard = torch.where(torch.isin(tid, overlay_only), a.far_weight, 1.0)
@@ -224,7 +301,7 @@ def main():
             loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
                                      write_cost=a.write_cost, thoughts=thoughts, p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
                                      points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
-                                     regret=a.halt_regret, rest=rest)
+                                     regret=a.halt_regret, rest=rest, far=far)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
