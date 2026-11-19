@@ -1953,6 +1953,7 @@ its control says nothing either way.
 | `exp-mxb-ps-g0` | the adopted base, with a size a pass for what the loop's blocks add (`--pass-scale`; Gemini N3). Level, 2,688 more weights, no faster: not adopted (N241) | 1,006,815 | 279,000 / 170,000 | 5.9 / 7.2 GB | 95.5 / 95.7 |
 | `exp-mxh-dh-g0` (at home) | the tree as it stands after the night: the above with a chain of thought for boolean expressions (`code-gn9`). Adopted (N247): `bool` 99.5 / 100.0, `solve` 100 / 100 | 1,004,127 | at home 151,000 in the first stage, 108,000 in the second | 5.8 / 6.9 GB | 96.6 / 96.3 |
 | `exp-mxh-dg-g0` (at home) | the tree with a pointing walk for `order`, the same walk for `bigger`, and a chain before the `<eot>` of a one-digit `deref` (`code-gn8`). Adopted (N246): `order` 100 / 99, `bigger` 99.2 / 100, `deref_multi` 96.5 / 98.0 | 1,004,127 | disturbed by other work on the card (131,000 overall, 157,000 over the last hundred steps of the first stage) | 5.8 / 6.8 GB | 96.1 / 96.2 |
+| `exp-mxh-de-g0` (at home) | the tree of the evening with fewer easy recalls in training: `NEAR` 0.5 -> 0.10, `INVIEW` 0.12 -> 0.03 (`code-de`). Recall of a fact still in view 92% (93% before); the user's to adopt (N248) | 1,004,127 | at home 161,000 in the first stage, 108,000 in the second | 5.8 / 6.9 GB | 95.0 / 95.6 |
 | `exp-mxh-dd-g0` (at home) | the tree of the evening with 38 more wordings and a chain of thought for boolean expressions, a bare `false` asked in training (`code-dd`). `bool` 97.3 / 96.7, above every run before; wordings never trained 89.8 / 87.0, above every run before (N245) | 1,004,127 | at home 157,000 in the first stage, 92,000 in the second | 5.6 / 7.2 GB | 94.8 / 95.8 |
 | `exp-mxh-dc-g0` (at home) | the tree of the evening with nine chain changes of a review in one copy (`code-dc`). `order` 100 / 99 and `deref_multi` 97 / 97, above every run before; `bigger` 58 / 45, below every run: the walk given to `order` took over on `bigger`. Nothing adopted from it as it is (N244) | 1,004,127 | at home 160,000 in the first stage, 108,000 in the second | 5.7 / 6.7 GB | 94.4 / 95.0 |
 | `exp-mxh-da-g0` (at home) | the tree with the yes / no questions of `passage` pointing, and the open text cleaned (`code-da`). Adopted (N243): passage 89.8 -> 97.5 and 93.1 -> 98.4, above every run before it | 1,004,127 | at home 153,000 in the first stage, 100,000 in the second | 5.8 / 7.0 GB | 95.9 / 95.9 |
@@ -2277,6 +2278,36 @@ gain holds on the older set in three runs and on the newer in two of three. With
 words, 64 conversations: `bool` 76.7 (the held split asks a bare `false`, which training never
 shows; 97.7 in the run that showed it), `order` 42.9 (38.1 and 57.1 in the two runs before:
 the walk does not mend names never drawn in training, 14 turns). Adopted.
+
+**Fewer easy recalls in training (19 November, `exp-mxh-de-g0`; note N248; the review's mix
+item 1).** `NEAR` (a fact asked in the turn right after it was told) 0.5 -> 0.10 and `INVIEW` (a
+fact asked while still in the chunk) 0.12 -> 0.03, from the tree of the evening (`code-t1`).
+Both were put in on 18 November to teach the recall of a fact still in view, before the model
+could read inside its chunk; the review's point is that it now can, and that these turns are
+answered 98-99% of the time and take turns from the rest. Counted on 250 training
+conversations: `recall` 6.9% -> 3.7% of the turns, `remember` 8.8% -> 7.8%; the freed turns go
+to every other task by its weight.
+
+| | `exp-mxh-t1-g0` (same code, the two as they are) | `exp-mxh-da-g0` | `exp-mxh-de-g0` |
+|---|---|---|---|
+| both test sets | 94.0 / 94.3 | 95.9 / 95.9 | 95.0 / 95.6 |
+| `recall` (256 and 229 turns) | 97.3 / 98.7 | 96.5 / 97.8 | 96.5 / 96.9 |
+| `recall/far`, newer set | | | 95.4 |
+| memory tasks, newer set; with files kept | 99.4; 89.8 | 99.1; 87.6 | 99.1; 92.0 |
+| recall of a fact told in the same chunk (259 turns) | 93% | 94% | 92% |
+| ... in the chunk before (328) | 90% | 93% | 92% |
+| ... two or more chunks before (205) | 90% | 90% | 91% |
+| wordings never trained | 80.5 / 72.4 | 85.3 / 81.0 | 84.9 / 75.4 |
+| stories, bits a character | 0.741 | 0.740 | 0.741 |
+
+(The three recall rows: `runs/diag/rec_chunk.py recall,remember 48`.) With a fifth of the easy
+recalls, a fact still in view is recalled as before (92% against 93-94%, three to five turns of
+259), and `recall` on the test sets is inside its range (95.3-98.0 / 96.9-99.1), at its low end
+on the newer set. The run is 1.0 and 1.3 points over the tree's run with the same code and
+inside what runs differ by; no task moves by ten points but the two that swing (`numq`,
+`var_if`). So the cut costs the recalls nothing that shows here; whether the freed turns help
+the rest is not shown by one run. A change of the training mix: not adopted, the user's to
+decide.
 
 Not run: the Colab runtime ended by itself at about 02:00 on 19 November, in the first stage of
 `exp-mxb-wr` (a write key of its own, `--write-rank 16`); a pointer 48 wide (`exp-mxb-p48`) and one
