@@ -2043,7 +2043,9 @@ instruction is the user's turn and its reply the answer: 55% of the open-text tu
 the questions asked in the two wordings never trained 87.2% and 77.7% of the time against 73.0%
 and 66.6% (1,239 questions; 20 of the 24 cells by kind of question up, 4 down; seven earlier runs
 of this schedule stand at 73.0-83.9 and 66.6-74.7, so it is 2.4 and 2.6 of their standard
-deviations above their mean and above every one). The trained wordings are level (96.8 / 97.0
+deviations above their mean and above every one; five more runs of the same night, without
+the change, then put the second column at 70.5-81.4, so it is the first that carries the claim:
+87.2 against 73.0-83.9 in twelve runs). The trained wordings are level (96.8 / 97.0
 against 96.9 / 96.5), so are the test sets (94.9 / 95.4 against 95.5 / 95.8: 13 of 42 and 13 of 45
 tasks up, 23 and 17 down, mean -1.0 and -0.2; sort 52 -> 26 on one set, which it does between
 runs; arith 72 -> 90 on the other) and the stories (0.744 bits a character against 0.748); speed
