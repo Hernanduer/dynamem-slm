@@ -1951,6 +1951,7 @@ its control says nothing either way.
 | `exp-mxb-f1-g0` | the adopted base, with a given token's loss and its gradient at one of its passes, drawn each step, the others scored for the stop gate alone (`--fed-one`, `runs/diag/o3_checks.py`). Level, and no faster: not adopted (N239) | 1,004,127 | 294,000 / 177,000 | 5.5 / 6.9 GB | 95.0 / 95.4 |
 | `exp-mxh-s2-g0` (at home) | as `exp-mxb-s1-g0`, with the story term read from the state without a gradient into the layers and averaged over every pass after which the gate decided (`code-s2`). Par and faster: **in the tree from 19 November** (N238) | 1,004,127 | at home 169,000 / 96,000 against the base's 151,000 / 86,000 | 5.6 / 6.8 GB | 95.6 / 95.6 |
 | `exp-mxb-ps-g0` | the adopted base, with a size a pass for what the loop's blocks add (`--pass-scale`; Gemini N3). Level, 2,688 more weights, no faster: not adopted (N241) | 1,006,815 | 279,000 / 170,000 | 5.9 / 7.2 GB | 95.5 / 95.7 |
+| `exp-mxh-dp-g0` (at home) | the tree after the night with the three proposals waiting for the user together: 38 more trained wordings, a bare `false` in training, fewer recalls inside the view (`code-gp`; N256). Not adopted: the user's three decisions | 1,004,127 | at home 154,000 in the first stage; the second stage's lap was disturbed (85,000) | 5.7 / 6.8 GB | 96.7 / 96.8 |
 | `exp-mxh-p48-g0` (at home) | the tree after the night with the pointer's keys 48 wide (`--point 48`), the Colab run that never ran. Lower on both sets, 31 and 33 tasks down; not adopted (N252) | 1,014,799 | at home 155,000 in the first stage, 111,000 in the second | 6.1 / 6.6 GB | 94.6 / 94.4 |
 | `exp-mxh-dh-g0` (at home) | the tree as it stands after the night: the above with a chain of thought for boolean expressions (`code-gn9`). Adopted (N247): `bool` 99.5 / 100.0, `solve` 100 / 100 | 1,004,127 | at home 151,000 in the first stage, 108,000 in the second | 5.8 / 6.9 GB | 96.6 / 96.3 |
 | `exp-mxh-dg-g0` (at home) | the tree with a pointing walk for `order`, the same walk for `bigger`, and a chain before the `<eot>` of a one-digit `deref` (`code-gn8`). Adopted (N246): `order` 100 / 99, `bigger` 99.2 / 100, `deref_multi` 96.5 / 98.0 | 1,004,127 | disturbed by other work on the card (131,000 overall, 157,000 over the last hundred steps of the first stage) | 5.8 / 6.8 GB | 96.1 / 96.2 |
@@ -2309,6 +2310,36 @@ inside what runs differ by; no task moves by ten points but the two that swing (
 `var_if`). So the cut costs the recalls nothing that shows here; whether the freed turns help
 the rest is not shown by one run. A change of the training mix: not adopted, the user's to
 decide.
+
+**The three proposals together (19 November, `exp-mxh-dp-g0`; note N256; a run of the main
+session's own).** `code-gp` = the tree after the night (`code-gn9`) with the three changes that
+were tested apart in the night and are the user's to adopt: the 38 wordings of `code-gn2` added to
+`WORDED`, a bare `false` shown in training (`shown`), and `NEAR` 0.10 / `INVIEW` 0.03 (fewer
+recalls of a fact that is still in view). Same seed and schedule as the tree's run.
+
+| | `exp-mxh-dh-g0` (the tree) | `exp-mxh-dp-g0` |
+|---|---|---|
+| both test sets | 96.6 / 96.3 | 96.7 / 96.8 |
+| tasks up / down | | 17 / 15 and 17 / 17 (mean +0.3 and +0.7); none down 10 |
+| its own test set (the copy's wordings) | 96.3 | 96.7 |
+| trained wordings (two) | 96.7 / 96.4 | 97.0 / 96.9 |
+| wordings never trained (two) | 83.9 / 70.9 | 91.9 / 84.8 |
+| held-out words, all (`code-t1`'s test) | 87.1 | 89.2 |
+| `bool`, `solve`, `evalto` with the held-out split | 76.7 / 89.3 / 87.9 | not listed (within 3 points of the other columns) / 96.4 / 93.9 |
+| recall: told in the same chunk / the chunk before / two or more before | 94 / 90 / 91 | 94 / 93 / 91 |
+| chains of 12-15 and 16+ steps: answered; said whole | 100 / 90; 96.8 / 85.0 | 93.5 / 100; 80.6 / 75.0 |
+| passes a token | 1.29 | 1.27 |
+| stories, bits a character | 0.744 | 0.739 |
+| first stage, tokens a second; peak memory | 151,000; 5.8 GB | 154,000; 5.7 GB |
+| second stage | 108,000; 6.9 GB | 85,000 (three agents' checks and another session's compiler on the CPU: not a clean lap); 6.8 GB |
+
+Par on both sets with the gains the parts showed alone: the wordings never trained rise by 8 and
+14 points (`exp-mxh-dd` with the wordings alone: 89.8 / 87.0), the gap of the held-out split on
+`bool` closes, and recall of a fact told in the same chunk is not hurt by drawing it less often
+(94% of 259 turns both). Moves of single tasks stay inside what the twelve earlier runs scored
+(`str` 72 -> 86 and `arith` 78 -> 71 on the newer set; `bool` 99.5 / 100 -> 97.9 / 96.0;
+`recall_write` 100 / 100 -> 95.8 / 97.4 of 68 turns). The one thing lower: long chains said whole
+(12 steps and more: 81% and 75% against 97% and 85%, of 31 and 20 turns), answered as often.
 
 **The pointer 48 wide (19 November, `exp-mxh-p48-g0`; note N252; Gemini's I2 of the performance
 review).** `code-gn9` (the tree after the night) with `--point 48`: 1,014,799 base weights
