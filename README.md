@@ -2124,6 +2124,7 @@ its control says nothing either way.
 | `exp-mxs-lg6-g0` | the control: the same tasks code, nothing added | 1,003,806 | 239,000 / 169,000 | 5.5 / 6.0 GB | 92.0 / 92.1 |
 | `exp-mxs-o1-g0` | the control's arithmetic on the code with the exact rewrites (`code-o1`; Opus) | 1,003,806 | 305,000 / 189,000 | 5.3 / 6.2 GB | 91.9 / 91.8 |
 | `exp-mxs-nq-g0` | attention's queries and keys normed, the pointer's too, and nothing else, on the code with the exact rewrites (`code-c1 --qk-norm`; Gemini). Its control is `exp-mxs-o1-g0`. **In the tree from the night of 18 November** | 1,004,127 | 288,000 / 177,000 | 5.8 / 7.1 GB | 95.5 / 95.8 |
+| `exp-mxs-ne-g0` | the pointer's second end read back through a shuffle of its own, and nothing else, on the code with the exact rewrites (`code-c1 --ortho-end`; Gemini). Its control is `exp-mxs-o1-g0`. Not adopted | 1,003,806 | 288,000 / 181,000 | 5.3 / 6.2 GB | 92.1 / 92.4 |
 | `exp-mxs-ni-g0` | attention's queries and keys normed, the pointer's too; the pointer's second end read back through a shuffle of its own (`code-n2 --qk-norm --ortho-end`; Gemini) | 1,004,127 | 217,000 / 160,000 | 5.9 / 6.5 GB | 95.2 / 94.9 |
 | `exp-mxs-nm-g0` | the memory's keys spread: a bias on its query, a loss term on a batch's first-pass queries, key units as orthogonal blocks, a write gate shut below 0.1, a write cost (`code-n2 --key-bias --iso 0.02 --ortho-r --dead-gate 0.1 --wcost 0.005`; Gemini) | 1,003,974 | 227,000 / 164,000 | 5.5 / 6.0 GB | 91.5 / 91.6 |
 | `exp-mxs-st1-g0` | a batch of stories runs one pass; one in twenty runs every pass and trains the stop gate (`code-n1`; Gemini) | 1,003,806 | 328,000 / 216,000 | 5.6 / 6.0 GB | 89.8 / 90.2 |
@@ -2192,9 +2193,13 @@ carries the gain. Normed queries and keys alone, on the rewritten code (`exp-mxs
 42 and 37 of 45 tasks up, none down by ten points; chains of 8-11 steps answered 95.6% of the time
 against 83.8%, the answer and the whole chain right 91.2% against 73.5%; stories 0.748 bits a
 character against 0.760. So the second end's shuffle is not in the tree: nothing measured supports
-it. What the norm costs beside the rewrites is 6% of each stage's speed (288,000 / 177,000 tokens a
-second against 305,000 / 189,000) and 0.5 / 0.9 GB of peak; against the code and the model of the
-day before, both changes together are 21% and 5% faster with 0.3 / 1.1 GB more. It does not mend
+it, and alone (`exp-mxs-ne-g0`) it scores 92.1 / 92.4, inside what two runs differ by. Beside the
+rewrites the normed run is 6% slower in each stage (288,000 / 177,000 tokens a second against
+305,000 / 189,000) with 0.5 / 0.9 GB more at its peak; but the shuffle's run, which adds no work,
+was 6% and 4% slower too, so on Colab two runs differ by that much and the norm's cost in speed is
+somewhere between nothing and 6% (at home, 154,000-155,000 with it against 154,000-163,000). The
+peak is its own. Against the code and the model of the day before, both changes together are 21%
+and 5% faster with 0.3 / 1.1 GB more. It does not mend
 the wordings never trained (73.0 / 66.6% of those questions against 78.7 / 70.9%). One run a
 side, one seed. The merged tree was checked against the tree before and against the frozen copies
 (`runs/diag/o1_checks.py`, 60 cases with the norm off and 60 with it on: losses and gradients to
@@ -2211,7 +2216,7 @@ one key unit of each of 32 blocks in place of the 32 strongest of all (`exp-mxb-
 each step, the others scored for the stop gate alone (`exp-mxb-f1`, `runs/diag/o3_checks.py`); a
 size a pass for what the loop's blocks add (`exp-mxb-ps`); a write key of its own (`exp-mxb-wr`);
 a pointer 48 wide (`exp-mxb-p48`); one set of keys and values a token in the loop
-(`exp-mxb-m2`). The shuffle alone, without the norm, is `exp-mxs-ne`. Measured and not worth
+(`exp-mxb-m2`). Measured and not worth
 building (the Opus review): a cheaper exact top-k, FlexAttention for the chunked attention, the
 read's gradient in one buffer.
 
