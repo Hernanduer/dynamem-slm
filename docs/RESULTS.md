@@ -2841,6 +2841,33 @@ nothing trained (`runs/diag/vocab/`, outputs in `build/vocab/`). An unseen word 
   models with the same test scores differ by about 10 points on the writing probe: that is its
   spread, and this model tells a near vector from its neighbour less sharply.
 
+**A dictionary's definitions, nothing trained (19 November; the user: "the simple dictionary is fine
+if we have to keep the definition limit within relatively strict word count", D108; note N264).**
+Simple English Wiktionary, parsed by `runs/diag/vocab/wikt_defs.py` into
+`data/dict/simplewiktionary/defs.tsv`: 36,214 senses of 21,743 words ("exceptional": "Very good;
+outstanding."). A word's first definition has 12.4 words on average: 60% have 12 or fewer, 83% 16
+or fewer, 97% 24 or fewer; 80% of the definitions' words are on the 4,096-word list, 7% of the
+definitions use listed words alone. 64% of the model's words have a definition; of the benchmarks'
+unlisted words 32-90% of the small ones, 38-42% of CLUTRR's and MCTest's (names and inflected forms
+have none). What a definition gives without a reader (`defs_meaning_probe.py`, `exp-mxh-df-g0`): 32
+known content words replaced in held-out stories by a new token, the loss added for each of 1,010
+places by where the token's vector comes from:
+
+| the new token's vector | nats added a place |
+| --- | --- |
+| the word's own (two tokens then share the probability) | +0.79 |
+| the word's own mixed at 0.85 with a random part | +3.61 |
+| the nearest other word of the whole table: the best a borrowed vector can do | +5.63 |
+| the nearest word within its definition: the best a rule that picks one word can do | +12.37 |
+| the head word of the definition, by a rule ("find" from "discover", "big" from "large") | +14.39 |
+| the mean of the definition's words, frequent ones weighted down | +14.20 |
+| a random vector | +18.35 |
+
+By rank the mean is no better: the word's own vector is among the ten nearest to it for 1-2% of
+2,589 words (`defs_probe.py`). So a borrowed near word is a real gain over bytes and far from
+knowing the word, and picking or averaging a definition's words gives little: the model has to read
+the definition. The measure for a reader is this table: beat +5.6, approach +0.8.
+
 **Word swapping in training (19 November, `exp-mxh-vw-g0`; note N265; mine, from Gemini's "virtual
 word swapping").** `code-vs`: in every training batch up to 64 words that the conversation shows
 before it asks for them (words the batch also asks for first) become fresh words: the word's own
