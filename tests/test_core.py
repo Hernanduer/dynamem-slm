@@ -596,6 +596,7 @@ def test_thoughts_follow_the_links_and_sit_on_the_answer():
     and the question still fits the window. Some chains are longer than the three links a four-pass loop
     could follow."""
     chains, several, deep, spelled, longest, body = 0, 0, 0, 0, 0, 0
+    walk = Counter()  # of `order` and `bigger`: the passes that point at what the next one says, and how their walks end; of `deref`: the chains after one digit
     for seed in range(60):  # enough conversations for a handful of deep chains now that one more task shares the mix
         conv = conversation(random.Random(seed), 1024, 128, WORDS)
         packed, n = pack(conv, 1024), 1
@@ -614,11 +615,22 @@ def test_thoughts_follow_the_links_and_sit_on_the_answer():
                         assert task_name(t.tid) in ("var_if", "if") or (r > 0 and task_name(t.tid) in ("passage", "who", "color", "where", "bool_var"))  # (`not false`, between `not rock` and `true`)
                         continue
                     if i < 0:  # ... or points nowhere (`NOWHERE`): the end of a chain with two-thing rules, or before `nothing p`, a question answered "nothing", a file that is not listed, a thing the passage does not say
-                        assert tuple(points[r, :, first + at]) == (-2, -2) and task_name(t.tid) in ("chain_and", "chain_not", "gives", "with", "exists", "cond", "passage", "who", "color", "where", "bool_var", "either", "every")
+                        assert tuple(points[r, :, first + at]) == (-2, -2) and task_name(t.tid) in ("chain_and", "chain_not", "gives", "with", "exists", "cond", "passage", "who", "color", "where", "bool_var", "either", "every", "order", "bigger")
+                        if task_name(t.tid) in ("order", "bigger"):  # (`walked`, `descended`) the walk's end: the last pass, and the name it says is the answer, or b was never met
+                            assert r == len(chain) - 1 and (WORDS.dec(list(chain[r])).strip() == t.answer if task_name(t.tid) == "order" else t.answer == "no")
+                            walk["nowhere"] += 1
                         continue
                     assert tuple(points[r, :, first + at]) == (n + i, n + j)
                     if task_name(t.tid) in ("chain_and", "chain_not"):  # each pass points at the first word of the step after its own (`pointed`)
                         assert i == j and t.toks[i] == chain[r + 1][0]
+                    elif task_name(t.tid) in ("order", "bigger") and r + 1 < len(chain):  # (`walked`, `descended`) each pass points at what the next one says: the name after `cur >`; on
+                        assert i == j and (t.toks[i],) == chain[r + 1]                      # the way up the `>` two before cur, then the name two before the `>`
+                        assert chain[r][0] in ((t.toks[i - 4], t.toks[i + 2]) if task_name(t.tid) == "order" else (t.toks[i - 4],))
+                        walk["next"] += 1
+                    elif task_name(t.tid) == "bigger":  # the last pass: it has met b and points at b in the question; or the loop has no pass left, and the pass after it answers
+                        asked = WORDS.dec(list(t.toks[1:i + 1])).count(". ") == t.plain.count(". ")  # the place is in the question: after every statement
+                        assert i == j and ((asked and (t.toks[i],) == chain[r] and t.answer == "yes") or (not asked and len(chain) == STEPS and t.toks[i - 4] == chain[r][0]))
+                        walk["met" if asked else "cut"] += 1
                     elif task_name(t.tid) in ("gives", "with"):  # the one pass says the asked thing and points at the answer (`answered`)
                         assert len(chain) == 1 and WORDS.dec(list(t.toks[i:j + 1])).strip() == t.answer.strip()
                     elif task_name(t.tid) == "bool_var":  # (`valued`) a pass that says a value points at the next name's stretch of the expression: its and / or, its not, the name;
@@ -643,7 +655,9 @@ def test_thoughts_follow_the_links_and_sit_on_the_answer():
                     assert ((first + at - 1) // 128 - 1) * 128 <= n + i <= n + j < first
                     longest = max(longest, j - i + 1)
                 if at >= 0:
-                    assert packed[0, first + at] == WORDS.enc(t.answer)[at]
+                    assert packed[0, first + at] == (WORDS.enc(t.answer) + [EOT])[at]  # (`t_deref`) the <eot> after a number of one digit has the chain of the digit before it
+                    assert at < len(WORDS.enc(t.answer)) or (task_name(t.tid) in ("deref", "deref_multi") and at == 1 and chain == t.trace[0] and t.spots.get(1) == t.spots.get(0))
+                    walk["after one digit"] += at == len(WORDS.enc(t.answer))
                 else:  # a chain on a token of a call the turn makes, before its answer: the word `cond` writes, the digits of a sum that is written to a file
                     assert task_name(t.tid) in ("cond", "sum", "solve", "evalto") and packed[0, first + at] == t.toks[t.start + at] and t.start + at > 0
                     body += 1
@@ -684,6 +698,7 @@ def test_thoughts_follow_the_links_and_sit_on_the_answer():
             n += len(t.toks)
         assert (thoughts >= 0).sum() == sum(len(item) for t in conv.turns for chain in t.trace.values() for item in chain)
     assert chains > 50 and several > 30 and deep > 8 and spelled > 15 and longest > 4 and body > 5
+    assert walk["next"] > 80 and walk["nowhere"] > 20 and walk["met"] > 5 and walk["after one digit"] > 3, walk
 
 
 def test_chain_questions_cannot_be_answered_from_their_two_ends():
@@ -1070,6 +1085,78 @@ def test_order_comparisons_are_answered_by_following_the_order_and_not_by_their_
     assert all(0.35 < told[k, "yes"] / n < 0.65 for k, n in steps.items() if n >= 40), told  # and their length does not tell the answer
     looks_yes = fooled["yes", True] + fooled["no", True]
     assert fooled["no", True] / looks_yes > 0.4  # judging by the two ends is right little more than half the time
+
+
+def test_a_comparison_in_an_order_is_walked_down_by_the_pointer():
+    """`descended`: "is a > b?" is thought through by a walk down from a on which every pass points, the walk
+    `order` takes to the smallest. The first pass says a, the name the question takes for the bigger one
+    whichever end it is asked from, and points at the name after `a >`; each later pass says the name it
+    reads back and points at the name after that one's `>`, four tokens on; the pass that reads back b points
+    at b in the question, and a pass that finds no name points nowhere: yes exactly where the last pass
+    found a place.
+
+        aims > quarreling. bri > aims. quarreling > patty. bri is bigger than aims, yes or no?            yes
+            `bri` -> aims in `bri > aims` | `aims` -> aims in the question
+        wes > eve. dan > wes. fay > lee. lee > jon. cal > ann. ann > sue. mia > cal. jon > mia. tell me if lee < mia.   no
+            `mia` -> cal | `cal` -> ann | `ann` -> sue | `sue` -> nowhere
+
+    Why (19 November). Said without pointing, and starting with the name BELOW a (two lookups in one pass), the
+    chain was not learned beside `order`'s pointing walk over the same statements: `bigger` 57.5 / 44.6% in
+    exp-mxh-dc-g0 where ten runs had 73-99 / 83-98%, its first step wrong in 97% of the chains. A path of STEPS
+    names leaves the loop no pass for the last one: the chain is cut before it, and the pass that reads back
+    the last name answers. A turn whose names are several tokens (a model that reads bytes) keeps the path,
+    said, and has no places."""
+    import slm.tasks as T
+    from slm.tasks import descended, t_bigger
+    for prompt, about, a, b, path, says, where in (
+            ("aims > quarreling. bri > aims. quarreling > patty. bri is bigger than aims, yes or no?", ("bri", "aims", ">", "bigger"), "bri", "aims", ["aims"],
+             ["bri", "aims"], ["bri > aims.", "bri is bigger than aims,"]),
+            ("wes > eve. dan > wes. fay > lee. lee > jon. cal > ann. ann > sue. mia > cal. jon > mia. tell me if lee < mia.", ("lee", "mia", "<", "smaller"), "mia", "lee",
+             ["cal", "ann", "sue"], ["mia", "cal", "ann", "sue"], ["mia > cal.", "cal > ann.", "ann > sue.", None])):
+        w, body, toks = World(random.Random(0), 0, WORDS), prompt[:prompt.rindex(". ")], WORDS.enc(prompt)
+        w.q = ("cmp", about, prompt[len(body) + 2:])  # as `ask` leaves it
+        steps, spots = descended(w, prompt, body, a, b, path)
+        assert steps == says and [None if pl == NOWHERE else WORDS.dec(toks[pl[0] - 4:pl[1] + 2]) for pl in spots] == where
+    w, seen = World(random.Random(7), 0, WORDS), Counter()
+    for _ in range(400):
+        w.trace, w.spots = {}, {}
+        prompt, policy = t_bigger(w)
+        answer, toks = policy(None), WORDS.enc(prompt)
+        *said, ask = first(w, prompt).split(". ")
+        below = dict(s.split(" > ") for s in said)
+        m = re.fullmatch(r"is (\w+) ([<>]) (\w+)\?", ask)
+        a, b = (m.group(1), m.group(3))[::1 if m.group(2) == ">" else -1]  # asked from either end: `is b < a?` is the same question
+        walk, at = [], a  # the walk, from the statements alone
+        while at in below and at != b:
+            at = below[at]
+            walk.append(at)
+        chain, spots = [WORDS.dec(list(item)) for item in w.trace[0]], w.spots[0]
+        assert set(w.trace) == set(w.spots) == {0} and chain == ([a] + walk)[:STEPS] and len(spots) == len(chain) and answer == ("yes" if at == b else "no")
+        for r, (i, j) in enumerate(spots[:len(walk)]):  # every name of the walk is pointed at where it stands after the name before it, by the pass that says that one
+            assert i == j and WORDS.dec(toks[i - 4:i + 1]) == f"{chain[r]} > {walk[r]}"
+        if len(walk) == STEPS:  # cut: every pass points into the statements, and none says the last name
+            assert len(chain) == STEPS and chain[-1] == walk[-2]
+            seen["cut"] += 1
+        elif answer == "yes":  # b's place in the question, after every statement
+            (i, j), asked = spots[-1], len(WORDS.enc(prompt[:len(prompt) - len(w.q[2])].rstrip()))
+            assert asked <= i == j and WORDS.dec([toks[i]]) == b == chain[-1] and prompt.endswith(w.q[2])
+        else:  # the smallest of a's order, and b is not below a
+            assert spots[-1] == NOWHERE and chain[-1] not in below and b not in walk
+        seen[answer] += 1
+        seen["asked from the smaller end"] += w.q[1][2] == "<"
+        seen["long"] += len(chain) >= 5
+    assert seen["yes"] > 150 and seen["no"] > 150 and seen["asked from the smaller end"] > 150 and seen["cut"] > 8 and seen["long"] > 60, seen
+    w = World(random.Random(2), 0)  # bytes: a name is several tokens
+    for _ in range(40):
+        w.trace, w.spots = {}, {}
+        prompt, _ = t_bigger(w)
+        *said, ask = first(w, prompt).split(". ")
+        below, (a, _, b) = dict(s.split(" > ") for s in said), re.fullmatch(r"is (\w+) ([<>]) (\w+)\?", ask).groups()
+        (a, b), walk = ((a, b) if " > " in ask else (b, a)), []
+        while a in below and a != b:
+            a = below[a]
+            walk.append(a)
+        assert not w.spots and w.trace == ({0: T.said(w, walk)} if len(T.said(w, walk)) <= STEPS else {})
 
 
 def test_a_turn_can_be_scored_by_its_chain_as_well_as_its_answer():
@@ -1629,7 +1716,7 @@ def test_every_digit_of_a_variable_answer_is_found_through_the_chain():
             name = WORDS.enc(at)
             path += [tuple(name[:SLOTS])] if w.spots else [tuple(name[i:i + SLOTS]) for i in range(0, len(name), SLOTS)]
         assert ref[at] == answer
-        assert w.trace == ({i: tuple(path) for i in range(len(WORDS.enc(answer)))} if path else {})
+        assert len(WORDS.enc(answer)) in (1, 2) and w.trace == ({i: tuple(path) for i in range(2)} if path else {})  # the first digit, and the second or the <eot> in its place
         assert not w.spots or w.spots.keys() == w.trace.keys()
         if task is t_deref_alike:
             assert len(answer) == 2 and any(v != answer and v[0] == answer[0] for v in ref.values() if v.isdigit())

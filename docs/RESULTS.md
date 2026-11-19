@@ -1951,6 +1951,7 @@ its control says nothing either way.
 | `exp-mxb-f1-g0` | the adopted base, with a given token's loss and its gradient at one of its passes, drawn each step, the others scored for the stop gate alone (`--fed-one`, `runs/diag/o3_checks.py`). Level, and no faster: not adopted (N239) | 1,004,127 | 294,000 / 177,000 | 5.5 / 6.9 GB | 95.0 / 95.4 |
 | `exp-mxh-s2-g0` (at home) | as `exp-mxb-s1-g0`, with the story term read from the state without a gradient into the layers and averaged over every pass after which the gate decided (`code-s2`). Par and faster: **in the tree from 19 November** (N238) | 1,004,127 | at home 169,000 / 96,000 against the base's 151,000 / 86,000 | 5.6 / 6.8 GB | 95.6 / 95.6 |
 | `exp-mxb-ps-g0` | the adopted base, with a size a pass for what the loop's blocks add (`--pass-scale`; Gemini N3). Level, 2,688 more weights, no faster: not adopted (N241) | 1,006,815 | 279,000 / 170,000 | 5.9 / 7.2 GB | 95.5 / 95.7 |
+| `exp-mxh-dg-g0` (at home) | the tree with a pointing walk for `order`, the same walk for `bigger`, and a chain before the `<eot>` of a one-digit `deref` (`code-gn8`). Adopted (N246): `order` 100 / 99, `bigger` 99.2 / 100, `deref_multi` 96.5 / 98.0 | 1,004,127 | disturbed by other work on the card (131,000 overall, 157,000 over the last hundred steps of the first stage) | 5.8 / 6.8 GB | 96.1 / 96.2 |
 | `exp-mxh-dd-g0` (at home) | the tree of the evening with 38 more wordings and a chain of thought for boolean expressions, a bare `false` asked in training (`code-dd`). `bool` 97.3 / 96.7, above every run before; wordings never trained 89.8 / 87.0, above every run before (N245) | 1,004,127 | at home 157,000 in the first stage, 92,000 in the second | 5.6 / 7.2 GB | 94.8 / 95.8 |
 | `exp-mxh-dc-g0` (at home) | the tree of the evening with nine chain changes of a review in one copy (`code-dc`). `order` 100 / 99 and `deref_multi` 97 / 97, above every run before; `bigger` 58 / 45, below every run: the walk given to `order` took over on `bigger`. Nothing adopted from it as it is (N244) | 1,004,127 | at home 160,000 in the first stage, 108,000 in the second | 5.7 / 6.7 GB | 94.4 / 95.0 |
 | `exp-mxh-da-g0` (at home) | the tree with the yes / no questions of `passage` pointing, and the open text cleaned (`code-da`). Adopted (N243): passage 89.8 -> 97.5 and 93.1 -> 98.4, above every run before it | 1,004,127 | at home 153,000 in the first stage, 100,000 in the second | 5.8 / 7.0 GB | 95.9 / 95.9 |
@@ -2213,6 +2214,37 @@ The chain is being adopted (see below when done). Not adopted, the user's to dec
 wordings (the newer test set draws from the same table), and a bare `false` asked in training
 (it never is, 0 of 20,000 `bool` turns, because `false` is one of the held-out words; asking it
 ends "held out" for 64% of the held split's `bool` turns).
+
+**A walk for `order` and the same walk for `bigger`; a one-digit `deref` (19 November,
+`exp-mxh-dg-g0`; note N246).** The mend of the run above, from the tree (`code-da`), chains only
+(`runs/diag/gn8_checks.py`: prompts, answers and masks the same in twelve streams). `order` walks
+from the first statement's name to the end asked for, a pass a name, each pass pointing at the
+name after `cur >`. `bigger` now does the same from the question's bigger name: a first pass
+says that name and points below it (one pass more than its chain had; a walk of seven names
+loses its last pass, 3.6% of its turns), and the last pass points at the other name in the
+question, or nowhere: yes where it found the place. A one-digit `deref` answer has its chain
+before the `<eot>` as well.
+
+| | `exp-mxh-da-g0` (the tree) | `exp-mxh-dg-g0` | the ten runs before |
+|---|---|---|---|
+| both test sets | 95.9 / 95.9 | 96.1 / 96.2 | 93.3-95.9 / 93.6-95.9 |
+| `order` (79 and 100 turns) | 86.1 / 82.0 | 100.0 / 99.0 | 79.7-96.2 / 78.0-93.0 |
+| `bigger` (120 and 112 turns) | 95.8 / 94.6 | 99.2 / 100.0 | 73.3-99.2 / 83.0-98.2 |
+| `deref_multi` (113 and 102 turns) | 90.3 / 88.2 | 96.5 / 98.0 | 85.0-94.7 / 88.2-94.1 |
+| `order`, `deref_multi`, the model's own files kept (newer set) | 76.0, 80.4 | 95.0, 94.1 | |
+| `passage` | 97.5 / 98.4 | 97.5 / 96.6 | |
+| wordings never trained | 85.3 / 81.0 | 83.1 / 77.6 | 73.0-87.2 / 66.6-81.4 |
+| stories, bits a character | 0.740 | 0.745 | 0.740-0.772 |
+| chains of 1-3, 4-7, 8-11, 12-15, 16+ steps answered | 96.5 / 96.5 / 94.1 / 93.5 / 90.0 | 98.1 / 96.0 / 97.1 / 93.5 / 90.0 | |
+| peak memory, first / second stage | 5.8 / 7.0 GB | 5.8 / 6.8 GB | |
+
+Both sets are the highest of any run. `order` keeps what the walk gave it in the run above, and
+`bigger`, which that run broke, is at the top of everything seen before: the two tasks start a
+prompt of statements with the same act now. `deref_multi` is above every earlier run on both
+sets a second time. Below the ten runs before, on the older set only and by one or two turns:
+`ls` 89.9 (91.3), `recall_write` 91.7 (93.8), `remember` 99.3 (99.6). The speed of this run says
+nothing (other work on the card in both stages); the test stream has 3% more passes that say a
+thought (18,031 -> 18,591) and the passes a token are 1.27 against 1.29. Adopted.
 
 Not run: the Colab runtime ended by itself at about 02:00 on 19 November, in the first stage of
 `exp-mxb-wr` (a write key of its own, `--write-rank 16`); a pointer 48 wide (`exp-mxb-p48`) and one

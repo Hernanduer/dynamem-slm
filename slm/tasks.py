@@ -1025,14 +1025,70 @@ def t_with(w):
     return reword(w, prompt, ("with",)), say(answer)
 
 
+def walked(w, prompt, rel, end):
+    """The chain of thought of an `order` question (19 November): a walk from the first statement to the end of
+    the order that is asked for, on which no name is looked up by attention.
+    -> (what each pass says, where each points), or None where a name is not one token.
+
+    The first pass says the name the first statement gives on the asked side (of `x > y`: x for the biggest,
+    y for the smallest), which stands where it stands whatever the order is. Every pass after it says what it
+    reads back, as a chain of `both` does (`pointed`), and each points at what the walk needs next:
+        towards the smallest   at the name after `cur >`: the place of that name holds what stands before it;
+        towards the biggest    at the `>` that cur follows, and the pass after it at the name before that `>`.
+    A pass that has no such place points nowhere: the name it says is the end of the order, and the answer.
+
+    Why two passes a name on the way up. The sign is no word, so the spaces around it are tokens of their own
+    (`cal`, ` `, `>`, ` `, `ann`): the bigger name stands FOUR tokens before the one in hand, and a place's key
+    holds its own token and what the next two add (`SLM.spots`). In `if d then p` d stands two before p, which
+    is how `answered` finds it in one pass; here what stands two before cur is the `>`, and the name stands two
+    before the `>`. The first of the two is a lookup other chains have, a place by the word two after it
+    (`answered`); the second is near one: the place two before a place that was just read, where a sum's next
+    column is the place one before (`columns`). So a walk takes 1 to 4 passes to the smallest and 1, 3, 5 or 7
+    to the biggest (7: five names, and the first statement is the order's last link): STEPS at most, whatever
+    is drawn. The walk down asks the pointer for a name four tokens after the one it holds, where `every` asks
+    for one three after.
+
+    Before this the question had no thoughts: 73-90% on the test sets at 14,000 steps, swinging between runs
+    (a review's probes of 19 November: 94 / 90 / 76% with three, four and five names, and 50% of a few turns
+    whose names are held-out words, which the answer then has to say with nothing read back). A first walk
+    (18 November, `code-chn1`, exp-data-b) SAID a name a pass and pointed at nothing: the names were right 93%
+    of the time (the fourth pass 73%) and the answers no better (90.3% with it and without), and it was taken
+    out: every step up was the lookup of a word BEFORE a word, which attention learns last (`answered`). Here
+    the pointer does that step. From scratch (exp-mxh-dc-g0, 19 November): 100.0 / 99.0% on the two test sets,
+    and `bigger`, whose chain said its names over the same statements and pointed at nothing, fell to 57.5 /
+    44.6%: it has this walk now (`descended`)."""
+    pairs = [st.split(" > ") for st in rel]
+    if any(len(w.tok.enc(x)) != 1 for pair in pairs for x in pair):
+        return None
+    at = [sum(len(st) + 2 for st in rel[:i]) for i in range(len(rel))]  # where each statement starts in the prompt
+    up = {b: i for i, (_, b) in enumerate(pairs)}    # a name -> the statement in which it is the smaller one
+    down = {a: i for i, (a, _) in enumerate(pairs)}  # ... and the one in which it is the bigger
+    cur = pairs[0][end == "smallest"]
+    steps, spots = [cur], []
+    while cur in (up if end == "biggest" else down):
+        if end == "biggest":
+            i = up[cur]
+            cur = pairs[i][0]
+            steps, spots = steps + [">", cur], spots + [place(w, prompt, at[i] + len(cur) + 1, ">"), place(w, prompt, at[i], cur)]
+        else:
+            i = down[cur]
+            cur = pairs[i][1]
+            steps, spots = steps + [cur], spots + [place(w, prompt, at[i] + len(pairs[i][0]) + 3, cur)]
+    spots.append(NOWHERE)
+    return (steps, spots) if all(spots) else None
+
+
 def t_order(w):
-    """Who is biggest or smallest, from a shuffled list of neighbours."""
+    """Who is biggest or smallest, from a shuffled list of neighbours. The answer is walked to (`walked`)."""
     r = w.r
     names = r.sample(w.open("word", NAMES), r.randint(3, 5))  # names[0] > names[1] > ...
     rel = [f"{a} > {b}" for a, b in zip(names, names[1:])]
     r.shuffle(rel)
     end, a = ("biggest", names[0]) if r.random() < 0.5 else ("smallest", names[-1])
-    return ask(w, "most", end, body=f"{'. '.join(rel)}. "), say(a)
+    prompt = ask(w, "most", end, body=f"{'. '.join(rel)}. ")  # asked first: the statements stay where they are
+    if got := walked(w, prompt, rel, end):
+        think(w, got[0], spots=got[1])
+    return prompt, say(a)
 
 
 def bigger(w):
@@ -1083,13 +1139,65 @@ def bigger(w):
             return prompt, yn(yes), kind, follow(nxt, run[i], run[j])
 
 
+def descended(w, prompt, body, a, b, path):
+    """The chain of thought of a `bigger` question as its passes have it (19 November): the walk down from a with
+    every pass pointing, the walk `order` takes towards the smallest (`walked`).
+    -> (what each pass says, where each points), or None where a name is not one token or b's place in the
+    question cannot be told (`mention`): the turn then keeps the chain it had, the path said and nothing pointed at.
+
+    The first pass says a, the name the question takes for the bigger one, and points at the name after `a >`.
+    Every pass after it says the name it reads back and points at the name after `cur >`; the pass that reads
+    back b points at b in the question, and the walk ends there; a pass that finds no name after `cur >` points
+    nowhere: cur is the smallest, and b was never met. So the answer is yes exactly where the last pass found a
+    place, as for a file in a listing (`t_exists`) and a passage's yes / no (`passage`); the name it says tells
+    the same.
+
+    Why. Until now the chain was the path, said, and no pass pointed. With `order` walked by the pointer over the
+    same statements (`walked`: order 100.0 / 99.0% on the two test sets where ten runs before had 80-96 / 78-93%,
+    exp-mxh-dc-g0) this chain was no longer learned: `bigger` 57.5 / 44.6% where the ten runs had 73-99 / 83-98%,
+    its chain said whole 3% of the time (93% in the run before) and its FIRST step wrong in 97% (0%). That
+    step was the name below a, two lookups in one pass (a in the question, then the name after `a >`), beside
+    a first pass of `order` that says a name which stands where it stands. Now the two walks are one skill: a
+    first pass that says the name to start from (the question's, here) and points below it, and passes that say
+    what they read back. Only the question tells the two starts apart, and the two ends.
+
+    One pass more than the path has names. The chain could keep its length if the first pass still said the
+    name below a and pointed at the one below that: that is the pass that looks its own step up AND points by
+    it (`laid`: its place right 57-82% of the time where later passes' were 94-97%). Where the loop has no pass
+    left for the last one (a path of REACH names: 7 in the first stage of training), the chain is cut before
+    it, and the pass that reads back the last name is the one that answers, as it was until now. Not trained
+    yet."""
+    stmts = body.split(". ")
+    pairs = [st.split(" > ") for st in stmts]
+    if any(len(w.tok.enc(x)) != 1 for pair in pairs for x in pair):
+        return None
+    below, at = {}, 0  # a name -> where the name after `name >` stands in the prompt
+    for st, (x, _) in zip(stmts, pairs):
+        below[x], at = at + len(x) + 3, at + len(st) + 2
+    steps = [a] + path
+    spots = [place(w, prompt, below[cur], nxt) for cur, nxt in zip(steps, path)]
+    if path[-1] == b:  # met: b's place in the question, whichever end the question is asked from
+        here = mention(w, int(w.q[1][0] != b))
+        spots.append(None if here is None else place(w, prompt, len(prompt) - len(w.q[2]) + here, b))
+    else:
+        spots.append(NOWHERE)
+    if len(steps) > REACH:
+        steps, spots = steps[:-1], spots[:-1]
+    return (steps, spots) if all(spots) else None
+
+
 def t_bigger(w):
+    """`bigger`, asked from either end, and thought through by the walk down from a (`descended`)."""
     prompt, answer, _, path = bigger(w)
-    think(w, path)
     body, q = prompt.rsplit(". ", 1)
     a, b = q[3:-1].split(" > ")
     about = (a, b, ">", "bigger") if w.r.random() < 0.5 else (b, a, "<", "smaller")  # the same question, from either end
-    return ask(w, "cmp", *about, body=f"{body}. "), say(answer)
+    prompt = ask(w, "cmp", *about, body=f"{body}. ")  # asked first: b's place is in the question
+    if got := descended(w, prompt, body, a, b, path):
+        think(w, got[0], spots=got[1])
+    else:
+        think(w, path)
+    return prompt, say(answer)
 
 
 DIGITS = (1, 2, 2, 3, 3, 3)  # small numbers are asked about too, but half the operands still have three digits
@@ -1372,10 +1480,20 @@ def deref(w, multi=False, alike=False):
 
 def t_deref(w, multi=False, alike=False):
     """Each digit of the number is found through the chain, so each has the chain as its thoughts:
-    the second digit of a number is not what follows its first digit somewhere in the prompt."""
+    the second digit of a number is not what follows its first digit somewhere in the prompt.
+
+    Nor is whether it has a second digit (19 November). A number has one digit or two (`deref`), and until then
+    the chain stood on the tokens of the number alone: after a number of one digit the <eot> had none, so the
+    first pass after a digit had to know whether another follows before any variable was followed, and to
+    think or not by that. It thought, as after nine numbers in ten, and wrote a digit: after 70,000 steps
+    answers of one digit were right 27% of the time in `deref` and 21% in `deref_multi` (90% and 43% after
+    14,000), where those of two digits were 93-100% (docs/reviews/2026-11-19-data-gemini-neon.md, item 7).
+    So the token after the first digit has the chain whatever it is: the pass after the last variable reads
+    what follows the digit in that variable's statement, a second digit or the full stop, as it reads the
+    second digit now. After two digits nothing is to be found out, and that <eot> has no chain."""
     prompt, answer, _, path, q = deref(w, multi, alike)
     spots = links(w, prompt, q, path, lambda a, b: f"{a}={b}") if multi else None  # with `multi` the chain points, as in `t_chain`
-    for at in range(len(w.tok.enc(answer))):
+    for at in range(2):  # the first digit, and the second or the <eot> in its place
         think(w, path, at, spots)
     return ask(w, "var", q, body=prompt[:len(prompt) - len(q) - 1]), say(answer)  # the statements, and the places in them, stay as they are
 
