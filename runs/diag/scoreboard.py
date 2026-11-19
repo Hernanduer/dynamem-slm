@@ -1,0 +1,232 @@
+"""The data of the task scoreboard: every scored run as a row, a column for each task.
+
+    PYTHONPATH=. .venv/bin/python runs/diag/scoreboard.py     -> build/scoreboard/{runs,recipes,tasks,testsets}.json
+
+The page shows tasks down and runs across, with the steps from 0, the recipe, the test set, the machine and the training
+speed (tokens a second: `speed`) of each run above its column, and beside the tasks the share of the training turns each recipe gives them. Its address and how the files get
+there are in docs/PROJECT.md ("The scoreboard").
+
+To add a run: add it to RUNS (its recipe to RECIPES and its test set to TESTSETS if they are new), run this, and send
+the files that changed. A run is a column on each test set it has an evaluation file for.
+
+A score is the percent of a task's turns in which every token the model had to say was right: teacher-forced, the
+model's gate deciding its passes (the first column of `evaluate.py`), on the test set of the code version named. The
+task generator changes from version to version, so scores compare only on one test set.
+"""
+import json
+import re
+import statistics
+from pathlib import Path
+
+from slm.tasks import TASKS
+
+R = Path(__file__).resolve().parents[2]
+BOOST5 = {"chain_multi": 12, "deref_multi": 9, "chain_and": 24, "gives": 6, "with": 6}  # the committed base run's
+RECIPES = [  # (id, from, what it is, the training weights that are not the test set's)
+    ("r1", "17 Nov 2026, 11:00", "The data of 17 November (rules with NOT, a lookup then a comparison, passages that do not say, 1-3 wordings a "
+     "question) with nine tasks boosted: chain_and 24, chain_multi 12, deref_multi 9, gives 6, with 6, chain_not 12, add 12, sub 12, var_if 6. "
+     "8 passes at most.", {**BOOST5, "chain_not": 12, "var_if": 6, "add": 12, "sub": 12}),
+    ("r2", "17 Nov 2026, 15:00", "r1, and: if, arith and order boosted to 12 as well; a comparison is a step of thought before the word is said; "
+     "a cap of 100 passes, trained in two stages (chains of up to 7 steps, then up to 24).",
+     {**BOOST5, "chain_not": 12, "var_if": 6, "add": 12, "sub": 12, "if": 12, "arith": 12, "order": 12}),
+    ("r3", "17 Nov 2026, 18:16", "No boosts. Weights add 2, sub 2, mul 4, chain_multi 8, if 4, arith 4, order 4, every other task its test "
+     "weight. Every question asked in 4-8 wordings and styled (words before it, no question mark, a capital). The cap of 100, the two stages "
+     "and the comparison step as in r2.", {"add": 2, "sub": 2, "mul": 4, "chain_multi": 8, "if": 4, "arith": 4, "order": 4}),
+    ("r4n", "18 Nov 2026, 04:52", "Adopted by the user on 18 November, 07:20 (\"adopt all the data fixes\"): r3 with the data changes of the "
+     "night of 18 November (runs/diag/code-long1; the tree's data from then on). Chains of thought a column a pass for sum, solve, evalto, mul and the sign of a difference; every comparison "
+     "(var_if, if, arith, numq) worked as the sign of a difference; count kept as a running number; cond's word pointed at where it stands. "
+     "In training, 15% of the conversations are about one to four tasks only, and facts are asked for while they are still in view. "
+     "A pass's two ends may be 256 tokens apart. The weights are r3's.",
+     {"add": 2, "sub": 2, "mul": 4, "chain_multi": 8, "if": 4, "arith": 4, "order": 4}),
+    ("r4o", "18 Nov 2026, 06:49", "Adopted by the user on 18 November, 08:44 (\"Adopt the fix, definitely\"): r4n, and the adapting mix no longer counts a chain whose last step is left unsaid as "
+     "wrong (runs/diag/code-long2). Until now add, sub, mul and sum were held at five times their weight although the model answers them: "
+     "about a quarter of all turns.", {"add": 2, "sub": 2, "mul": 4, "chain_multi": 8, "if": 4, "arith": 4, "order": 4}),
+    ("r4p", "18 Nov 2026, 07:57", "A TEST, not adopted (the user's training idea with the order of the stages turned round, agreed 18 November): "
+     "r4n, and in the second stage the data's chain of thought is a reference. Before each step the model is run as at inference; where it "
+     "says a token right with a chain of its own that is no longer than the data's, that chain is what is taught, and the data's where "
+     "it does not (runs/diag/code-own1). Variants: only where it gives the answer a probability of 0.9 or more; a cost for the passes of a "
+     "chain in what the stop gate is taught.", {"add": 2, "sub": 2, "mul": 4, "chain_multi": 8, "if": 4, "arith": 4, "order": 4}),
+    ("r4q", "18 Nov 2026, 09:20", "A TEST of whether sort can be learned, not a recipe (the user, 17 November: weights may be raised to prove learning): "
+     "r4o with sort at 8 times its weight in the 2,000 steps of the second stage. Read sort on it, not the totals.",
+     {"add": 2, "sub": 2, "mul": 4, "chain_multi": 8, "if": 4, "arith": 4, "order": 4, "sort": 8}),
+    ("r4s", "18 Nov 2026, 17:07", "The three logic tasks, their weights settled by the user on the evening of 18 November (D091; the user that afternoon: \"We also need complex logic added to tests, boolean and text based\"): "
+     "r4o with three new tasks at their test weights: bool_var 3 (truth values behind names, and / or / not), every 4 (rules about kinds in sentences: yes, no, it does not say), "
+     "either 3 (one of several, the others ruled out). No boost.", {"add": 2, "sub": 2, "mul": 4, "chain_multi": 8, "if": 4, "arith": 4, "order": 4}),
+]
+LOGIC3 = {"bool_var": 0, "every": 0, "either": 0}  # the tasks of 18 November are in no recipe before r4s
+TESTSETS = [  # (id, the code version that makes it, what its questions are)
+    ("rec1", "runs/diag/code-rec1", "256 conversations; a question has 1-3 wordings, all of them trained by r1, r2 and r3"),
+    ("var2", "runs/diag/code-var2", "256 conversations; a question has 4-8 wordings and is styled: new to a model of r1 or r2"),
+]
+DAY = "17 Nov 2026"
+RUNS = [  # (run, steps from 0, recipe, model: "base" or what differs from it, base weights, scored, the run its arrows are against or None)
+    ("exp-data3-g0", 14000, "r1", "base", 945294, DAY, None),
+    ("exp-rec-g0", 14000, "r2", "base", 945294, DAY, "exp-data3-g0"),
+    ("exp-var-g0", 14000, "r3", "base", 945294, DAY, "exp-rec-g0"),
+    ("exp-var-mlp632-g0", 14000, "r3", "mlp 632", 1074318, DAY, "exp-var-g0"),
+    ("exp-var-d192-g0", 14000, "r3", "d 192", 1077990, DAY, "exp-var-g0"),
+    ("exp-var-pre2-g0", 14000, "r3", "2 blocks before the loop, mlp 408", 1071966, DAY, "exp-var-g0"),
+    ("colab/exp-var-swiglu-g0", 14000, "r3", "SwiGLU MLPs, 336 wide", 945294, DAY, "exp-var-g0"),  # colab/: trained and scored on Colab,
+    ("colab/exp-var-h10-g0", 14000, "r3", "10 query heads", 1074318, DAY, "exp-var-g0"),            # pulled into runs/colab/ (runs/diag/colab-watch.sh)
+    ("exp-var-hd48-g0", 14000, "r3", "6 heads, 48 wide", 1074318, "18 Nov 2026", "exp-var-g0"),
+    ("exp-var-c256-g0", 14000, "r3", "window 256", 945294, "18 Nov 2026", "exp-var-g0"),
+    # the night of 17-18 November: Colab's chain 4 (colab/...) and the home queue (runs/diag/home.list)
+    ("colab/exp-var-lean-g0", 14000, "r3", "savings: keys 168, no M, small byte vectors, ahead from keys", 877134, "18 Nov 2026", "exp-var-g0"),
+    ("colab/exp-var-pre2-lean-g0", 14000, "r3", "2 blocks before the loop, mlp 408, with the savings", 1003806, "18 Nov 2026", "exp-var-g0"),
+    ("colab/exp-var-sw288-g0", 14000, "r3", "SwiGLU MLPs, 288 wide", 872718, "18 Nov 2026", "exp-var-g0"),
+    ("exp-var-loop3-g0", 14000, "r3", "3 loop blocks, mlp 408", 1071966, "18 Nov 2026", "exp-var-g0"),
+    # on the second block with the savings (p2l = --n-pre 2 --mlp 408 --dk 168 --no-m --small-emb --after-spot), arrows against it
+    ("colab/exp-var-p2l-place-g0", 14000, "r3", "2 blocks before the loop + savings; places read after the first pass", 1003806, "18 Nov 2026", "colab/exp-var-pre2-lean-g0"),
+    ("colab/exp-var-pre3-lean-g0", 14000, "r3", "3 blocks before the loop, mlp 276, with the savings", 1005486, "18 Nov 2026", "colab/exp-var-pre2-lean-g0"),
+    ("colab/exp-var-p2l-late16-g0", 14000, "r3", "2 blocks before the loop + savings; rank-16 weights on later passes", 1037854, "18 Nov 2026", "colab/exp-var-pre2-lean-g0"),
+    ("colab/exp-var-p2l-lr1-g0", 14000, "r3", "2 blocks before the loop + savings; learning rate 1e-3 (half)", 1003806, "18 Nov 2026", "colab/exp-var-pre2-lean-g0"),
+    ("colab/exp-var-p2l-lr3-g0", 14000, "r3", "2 blocks before the loop + savings; learning rate 3e-3 (half again)", 1003806, "18 Nov 2026", "colab/exp-var-pre2-lean-g0"),
+    ("colab/exp-var-p2l-hd24-g0", 14000, "r3", "2 blocks before the loop + savings; heads 24 wide", 917790, "18 Nov 2026", "colab/exp-var-pre2-lean-g0"),
+    ("colab/exp-var-p2l-sw232-g0", 14000, "r3", "2 blocks before the loop + savings; SwiGLU MLP 232 wide", 923166, "18 Nov 2026", "colab/exp-var-pre2-lean-g0"),
+    ("exp-long1-ref-g0", 14000, "r4n", "2 blocks before the loop + savings (the long run's model), on the data of 18 November", 1003806, "18 Nov 2026", "colab/exp-var-pre2-lean-g0"),
+    ("exp-long2-ref-g0", 14000, "r4o", "2 blocks before the loop + savings, on the data of 18 November, the mix's chain score fixed", 1003806, "18 Nov 2026", "exp-long1-ref-g0"),
+    ("exp-own-sure-g0", 14000, "r4p", "the long run's model: the second stage teaches the model's own chain where it answers right and is sure (0.9)", 1003806, "18 Nov 2026", "exp-long1-ref-g0"),
+    ("exp-own-any-g0", 14000, "r4p", "the long run's model: the second stage teaches the model's own chain wherever it answers right", 1003806, "18 Nov 2026", "exp-long1-ref-g0"),
+    ("exp-own-cost-g0", 14000, "r4p", "the long run's model: own chains where sure (0.9), and a pass of a chain has to buy 0.05 nats", 1003806, "18 Nov 2026", "exp-long1-ref-g0"),
+    ("colab/exp-long2-loop3-g0", 14000, "r4o", "2 blocks before the loop and 3 in it (the base model + a third loop block), MLPs 272 wide to stay at about 1M", 998766, "18 Nov 2026", "exp-long2-ref-g0"),
+    ("colab/exp-mix1-g0", 14000, "r4o", "the base model; its text half drawn from a mix of six open sources (TinyStories 43%, SimpleStories 21%, TinyDialogues 16%, TinyHelen 11%, Tatoeba 9%) in place of TinyStories alone", 1003806, "18 Nov 2026", "exp-long2-ref-g0"),
+    # Gemini's list of 18 November (runs/diag/code-g2), each a second stage of exp-long2-ref's first stage: beside exp-long2-ref-g0
+    ("exp-g2-near-g0", 14000, "r4o", "the base model; in the second stage a token also reads what its own chunk's earlier tokens wrote to the memory (no weights)", 1003806, "18 Nov 2026", "exp-long2-ref-g0"),
+    ("exp-g2-turn-g0", 14000, "r4o", "the base model; in the second stage each query head and the pointer get a weight on a turn's distance (26 weights)", 1003832, "18 Nov 2026", "exp-long2-ref-g0"),
+    ("exp-g2-gate-g0", 14000, "r4o", "the base model; in the second stage a pass can turn down what it reads from the memory (169 weights)", 1003975, "18 Nov 2026", "exp-long2-ref-g0"),
+    ("exp-g2-sortb-g0", 14000, "r4q", "the base model; the second stage with sort at 8 times its weight (the control of the spelling test)", 1003806, "18 Nov 2026", "exp-long2-ref-g0"),
+    ("exp-g2-spell-g0", 14000, "r4q", "the base model; in the second stage a word's vector gets six letters of its spelling (10,368 weights), sort at 8 times its weight", 1014174, "18 Nov 2026", "exp-g2-sortb-g0"),
+    ("exp-g3-past-g0", 14000, "r4o", "the base model; in the second stage each query head of the loop also reads its token's own earlier passes (24 weights)", 1003830, "18 Nov 2026", "exp-long2-ref-g0"),
+    # ... and from scratch on Colab (codeg = runs/diag/code-g3), 12,000 + 2,000 steps as exp-long2-ref-g0 was trained
+    ("colab/exp-g3s-near-g0", 14000, "r4o", "the base model; a token also reads what its own chunk's earlier tokens wrote to the memory (no weights), from scratch", 1003806, "18 Nov 2026", "exp-long2-ref-g0"),
+    # ... the other switches on top of the read inside a chunk, which the user adopted at 10:27 (D085): beside exp-g3s-near-g0
+    ("colab/exp-g3n-turn-g0", 14000, "r4o", "the base model with the read inside a chunk; each query head and the pointer get a weight on a turn's distance (26 weights), from scratch", 1003832, "18 Nov 2026", "colab/exp-g3s-near-g0"),
+    # ... from 18 November, 13:33 (D089: "start using the new dataset on colab") the Colab runs draw their text from the mixed corpus (runs/colab/mix_text.py):
+    # the base model with the read inside a chunk is trained on it once as the new reference, and the user's remaining switches beside that
+    ("colab/exp-mixn-g0", 14000, "r4o", "the base model with the read inside a chunk (by keys in training), from scratch, its text half drawn from the mix of six open sources: the reference of the runs on the mix", 1003806, "18 Nov 2026", "colab/exp-g3s-near-g0"),
+    ("colab/exp-mix1n-g0", 14000, "r4o", "the base model on the mixed text, the read inside a chunk only from the second stage on (exp-mix1's first stage, then 2,000 steps with the read by keys)", 1003806, "18 Nov 2026", "colab/exp-mix1-g0"),
+    ("colab/exp-mxs-g0", 14000, "r4o", "the base model on the mixed text, the read inside a chunk from the second stage on (first stage without it, the current code): the reference of that schedule", 1003806, "18 Nov 2026", "colab/exp-mix1n-g0"),
+    ("colab/exp-mxs-past-g0", 14000, "r4o", "the base model on the mixed text, the read inside a chunk from the second stage on; each query head of the loop also reads its token's own earlier passes (24 weights), from scratch", 1003830, "18 Nov 2026", "colab/exp-mxs-g0"),
+    ("colab/exp-mxs-sp1o-g0", 14000, "r4o", "as exp-mxs-spell-g0 (letters in the word vectors, the read from the second stage, the mixed text), and sort with the letter chain; the model's own shorter chain taught where it answers right, from scratch", 1014174, "18 Nov 2026", "colab/exp-mxs-spell-g0"),
+    ("exp-mxh-sp3o-g0", 14000, "r4o", "as exp-mxs-spell-g0, and sort with the comparison chain (the least of the items left, a comparison a pass); the model's own shorter chain taught where it answers right, from scratch: steps 1-8,000 on Colab (its runtime ended), the rest at home", 1014174, "18 Nov 2026", "colab/exp-mxs-spell-g0"),
+    ("colab/exp-mxs-sp4o-g0", 14000, "r4o", "as exp-mxs-sp1o-g0 (the letter chain for sort), with one pass of thought before every other token of a sort's answer: a later letter of a string in bytes says itself and points at itself in the item, a full stop before the end (layout 4, mine), from scratch on Colab", 1014174, "18 Nov 2026", "colab/exp-mxs-sp1o-g0"),
+    ("exp-mxh-lg-g0", 14000, "r4s", "the base model on the mixed text, the read inside a chunk from the second stage on, with the three logic tasks of 18 November (bool_var, every, either), from scratch at home; its newer test set is its own (the task list changed), the older one is shared", 1003806, "18 Nov 2026", "colab/exp-mxs-g0"),
+    ("colab/exp-mxs-lg6-g0", 14000, "r4s", "as exp-mxh-lg-g0, with the first pass of either's chain of thought saying the thing asked about and pointing at its list, and a list of two names said with `either` half the time (code-lg6), from scratch on Colab", 1003806, "18 Nov 2026", "exp-mxh-lg-g0"),
+    ("colab/exp-mxn-gate-g0", 14000, "r4o", "the base model with the read inside a chunk; a pass can turn down what it reads from the memory (169 weights), from scratch, the text from the mix", 1003975, "18 Nov 2026", "colab/exp-mixn-g0"),
+    ("colab/exp-mxs-spell-g0", 14000, "r4o", "the base model on the mixed text, the read inside a chunk from the second stage on; a word's vector gets six letters of its spelling (10,368 weights), from scratch", 1014174, "18 Nov 2026", "colab/exp-mxs-g0"),
+    ("colab/exp-long1", 70000, "r4o", "2 blocks before the loop + savings, on the data of 18 November: THE LONG RUN, one training of 70,000 steps "
+     "(a look at what is still missing, not a baseline)", 1003806, "18 Nov 2026", "exp-long1-ref-g0"),
+    ("exp-var-p2l-taps4-g0", 14000, "r3", "2 blocks before the loop + savings; tokens read with the 3 before them", 1004310, "18 Nov 2026", "colab/exp-var-pre2-lean-g0"),
+    ("exp-var-ovl-g0", 14000, "r3", "savings 1: overlay keys 168 wide, no M", 914126, "18 Nov 2026", "exp-var-g0"),
+    ("exp-var-emb64-g0", 14000, "r3", "savings 2: byte vectors 64 wide", 917006, "18 Nov 2026", "exp-var-g0"),
+    ("exp-var-aspot-g0", 14000, "r3", "savings 3: ahead keys from the 32-wide key", 936590, "18 Nov 2026", "exp-var-g0"),
+]  # each is a column on every test set it has an evaluation file for: runs/<run>/eval-<the test set's code folder>.txt
+WHAT = {
+    "bool": "work out an expression of true and false", "chain": "follow if-then rules to a yes or no",
+    "order": "who is biggest or smallest, from a > b statements", "bigger": "is a > b, through a chain of statements",
+    "arith": "compare two numbers; even or odd; the largest of a list", "add": "a sum, a column a pass", "sub": "a difference, a column a pass",
+    "mul": "a product", "str": "letters of a string: reverse, upper, length, count, join", "sort": "alphabetical order",
+    "deref": "follow variables to a number", "if": "if a < b say x else say y", "chain_multi": "rule chains over names of several tokens",
+    "deref_multi": "variables with names of several tokens", "deref_alike": "variables whose names start alike",
+    "chain_and": "rules that need two things", "gives": "what gives x: the thing before it in a rule",
+    "with": "what goes with x: the other thing its rule needs", "chain_not": "rules that need a thing not to be true",
+    "var_if": "look a variable up, compare its number, then choose a word",
+    "bool_var": "work out an expression of names whose truth values are stated", "every": "what somebody is, from Every / No rules in sentences: yes, no, or it does not say",
+    "either": "who a thing is with, once the others are ruled out", "passage": "yes or no, and what somebody has or likes, from a passage",
+    "who": "who has it, who likes it, from a passage", "color": "what color it is, from a passage", "where": "where it is, from a passage",
+    "write": "write text to a file", "read": "read a file", "append": "add a line to a file", "ls": "list the files",
+    "exists": "is there a file of that name", "copy": "copy a file", "xform": "a file's lines reversed, or its first or last line, into another",
+    "fileq": "how many lines, the first or last line, does it contain a word", "numq": "compare the number in a file",
+    "sum": "add the numbers of two files", "cond": "write one word or another by what a file holds", "concat": "join two files",
+    "solve": "work out the expression in a file", "evalto": "work out an expression and write it to a file",
+    "remember": "take a fact the user states", "recall": "say a stated fact", "recall_write": "write a stated fact to a file",
+    "lookup": "answer from a library entry, loading it first",
+    "recall/far": "say a fact stated before the attention window", "recall_write/far": "write a fact stated before the attention window",
+    "lookup/again": "answer from an entry that is already loaded", "lookup/miss": "the entry lacks what is asked",
+}
+NAMES = [name for name, _, _ in TASKS]
+GROUP = {**{n: "logic" for n in NAMES[:NAMES.index("passage")]}, **{n: "english" for n in NAMES[NAMES.index("passage"):NAMES.index("write")]},
+         **{n: "tools" for n in NAMES[NAMES.index("write"):NAMES.index("remember")]}, "remember": "memory", "recall": "memory", "recall_write": "memory",
+         "recall/far": "memory far", "recall_write/far": "memory far", "lookup": "lookup", "lookup/again": "lookup", "lookup/miss": "lookup"}
+GROUPS = {"all": "all", "logic": "g_logic", "english": "g_english", "tools": "g_tools", "memory": "g_memory", "memory/far": "g_memory_far", "lookup": "g_lookup"}
+ROW = re.compile(r"^(\S+)\s+([\d.]+)%")
+LAP = re.compile(r"^step\s+(\d+) .*?, (\d+)k over the last 100")
+MACHINE = {True: "Colab, RTX PRO 6000", False: "home, RTX 4080 (shared)"}  # a run under runs/colab/ was trained and scored on Colab
+
+
+def read(path):
+    """-> ({task: percent right}, {task: turns}, {group column: percent right}) of an evaluation file, or None if it is not there yet."""
+    if not (R / path).exists() or "teacher-forced" not in (R / path).read_text():
+        return None
+    tasks, turns, groups, part = {}, {}, {}, 0
+    for line in (R / path).read_text().splitlines():
+        if line.startswith("task "):
+            part = 1
+        elif not line.strip():
+            part = 2 if part else 0
+        elif part and (m := ROW.match(line)):
+            if part == 1:
+                tasks[m[1]], turns[m[1]] = round(float(m[2])), int(line.split()[-1])
+            elif m[1] in GROUPS:
+                groups[GROUPS[m[1]]] = float(m[2])
+    return tasks, turns, groups
+
+
+def speed(run):
+    """-> the tokens a second the run trained at, as (average, median lap), each to the nearest thousand, or (None, None)
+    without its logs.
+
+    A training log prints the rate of every 100 steps (the evaluations are not in them). Both stages of the run count
+    (runs/NAME.log, 12,000 steps, and runs/NAME-g0.log, 2,000), without the first two laps of each, which hold the compiling.
+    The average is the tokens of the laps kept over the time they took. The home card is shared with other work, which
+    slows a run while it lasts and lowers its average (exp-var-d192: 96,000 against a median lap of 115,000); the median
+    lap is the rate with the card to itself. Rates compare only between runs on one machine."""
+    laps = []
+    for log in (R / f"runs/{run.removesuffix('-g0')}.log", R / f"runs/{run}.log"):
+        if log.exists():
+            laps += [int(m[2]) for m in map(LAP.match, log.read_text().splitlines()) if m and int(m[1]) > 200]
+    if not laps:
+        return None, None
+    return round(len(laps) / sum(1 / lap for lap in laps)) * 1000, round(statistics.median(laps)) * 1000
+
+
+def main():
+    out = R / "build/scoreboard"
+    out.mkdir(parents=True, exist_ok=True)
+    code = {"label": "scoreboard.py", "value": Path(__file__).read_text(), "type": "code", "lang": "python"}
+    base = {name: weight for name, _, weight in TASKS}
+    runs, used, last = [], [], {}
+    for testset, folder, _ in TESTSETS:  # the columns of one test set stand together
+        for run, steps, recipe, model, weights, scored, against in RUNS:
+            path = f"runs/{run}/eval-{Path(folder).name}.txt"
+            got = read(path)
+            if got is None:
+                print(f"not there yet: {path}")
+                continue
+            log = R / f"runs/{run}.log"
+            if log.exists() and (m := re.search(r"([\d,]+) base weights", log.read_text())):
+                assert int(m[1].replace(",", "")) == weights, (run, m[1], weights)
+            tasks, turns, groups = got
+            toks, mid = speed(run)
+            runs.append({"id": f"{run}@{testset}", "run": run, "steps": steps, "recipe": recipe, "model": model, "weights": weights, "testset": testset,
+                         "scored": scored, "against": against, "machine": MACHINE[run.startswith("colab/")], "toks": toks, "toks_mid": mid, **groups, **tasks})
+            used.append(path)
+            last = turns
+    recipes = []
+    for rid, date, what, weights in RECIPES:
+        mix = {**base, **({} if rid == "r4s" else LOGIC3), **weights}
+        total = sum(mix.values())
+        recipes.append({"recipe": rid, "date": date, "what": what, "total": total, **{name: round(100 * mix[name] / total, 2) for name in NAMES}})
+    order = NAMES + [k for k in GROUP if k not in NAMES]
+    tasks = [{"task": name, "order": i, "group": GROUP[name], "weight": base.get(name), "what": WHAT[name], "turns": last.get(name)} for i, name in enumerate(order)]
+    testsets = [{"testset": t, "code": c, "what": what} for t, c, what in TESTSETS]
+    files = {"runs": (runs, ", ".join(used)), "recipes": (recipes, "slm/tasks.py (TASKS: the test weights) and RECIPES in this script"),
+             "tasks": (tasks, "slm/tasks.py (TASKS), WHAT in this script; turns: " + (used[-1] if used else "-")), "testsets": (testsets, "TESTSETS in this script")}
+    for name, (rows, source) in files.items():
+        (out / f"{name}.json").write_text(json.dumps({"rows": rows, "meta": [code, {"label": "Input", "value": source}]}, indent=1))
+        print(f"{name}.json: {len(rows)} rows")
+    print("runs:", ", ".join(r["id"] for r in runs))
+
+
+if __name__ == "__main__":
+    main()
