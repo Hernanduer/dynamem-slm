@@ -327,7 +327,13 @@ TAUGHT = frozenset(x for xs in (WORDS, NAMES, STEMS, ATTRS, PEOPLE, THINGS, COLO
     "have has had got gave to likes like loves owns does do who what which where can we find color of the an it say hold leads go goes with gives "
     "bigger smaller biggest smallest than one max min even odd number less more "
     "file files list lines line first last contain how many in into write save put read show append add copy duplicate "
-    "reverse upper length count join sort eval solve remember note recall every either".split())
+    "reverse upper length count join sort eval solve remember note recall every either "
+    # ... and the words no other word can stand in for (19 November; the user: "make sure it has no grammar that doesn't have a
+    # substitute, like for"; a review of all 509 held-out words, docs/reviews/2026-11-19-held-out-words-sonnet.md): grammar, the pieces of
+    # contractions, and words that questions are built from. Until then the held-out split drew 28 of them as arbitrary words
+    # ("for > them"), and no wording could say "for".
+    "for up from onto ve her them never why here across ours yourselves despite wouldn weren t m lets just "
+    "other only ask asked mean means happened order story page".split())
 # ^ the words training shows whatever `held` says: the short lists (a question draws from them half the time, unfiltered) and
 #   the words the questions are written with. The held-out split leaves them out (`World.open`): until 17 November it drew
 #   16 short-list words (cat, moon, eel, bob, kim, sam, lucy, jack, apple, bike, drum, balloon, blanket, horse, barn, yard) and
