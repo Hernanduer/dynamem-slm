@@ -1951,6 +1951,7 @@ its control says nothing either way.
 | `exp-mxb-f1-g0` | the adopted base, with a given token's loss and its gradient at one of its passes, drawn each step, the others scored for the stop gate alone (`--fed-one`, `runs/diag/o3_checks.py`). Level, and no faster: not adopted (N239) | 1,004,127 | 294,000 / 177,000 | 5.5 / 6.9 GB | 95.0 / 95.4 |
 | `exp-mxh-s2-g0` (at home) | as `exp-mxb-s1-g0`, with the story term read from the state without a gradient into the layers and averaged over every pass after which the gate decided (`code-s2`). Par and faster: **in the tree from 19 November** (N238) | 1,004,127 | at home 169,000 / 96,000 against the base's 151,000 / 86,000 | 5.6 / 6.8 GB | 95.6 / 95.6 |
 | `exp-mxb-ps-g0` | the adopted base, with a size a pass for what the loop's blocks add (`--pass-scale`; Gemini N3). Level, 2,688 more weights, no faster: not adopted (N241) | 1,006,815 | 279,000 / 170,000 | 5.9 / 7.2 GB | 95.5 / 95.7 |
+| `exp-mxh-dc-g0` (at home) | the tree of the evening with nine chain changes of a review in one copy (`code-dc`). `order` 100 / 99 and `deref_multi` 97 / 97, above every run before; `bigger` 58 / 45, below every run: the walk given to `order` took over on `bigger`. Nothing adopted from it as it is (N244) | 1,004,127 | at home 160,000 in the first stage, 108,000 in the second | 5.7 / 6.7 GB | 94.4 / 95.0 |
 | `exp-mxh-da-g0` (at home) | the tree with the yes / no questions of `passage` pointing, and the open text cleaned (`code-da`). Adopted (N243): passage 89.8 -> 97.5 and 93.1 -> 98.4, above every run before it | 1,004,127 | at home 153,000 in the first stage, 100,000 in the second | 5.8 / 7.0 GB | 95.9 / 95.9 |
 | `exp-mxh-t1-g0` (at home) | the tree of 19 November as a whole: the base with dialogue turns and the story weighting together (`code-t1`). Lower than either alone, inside the spread: open (N242) | 1,004,127 | at home 153,000 in the first stage, undisturbed laps | 5.8 / 6.8 GB | 94.0 / 94.3 |
 | `exp-mxs-ne-g0` | the pointer's second end read back through a shuffle of its own, and nothing else, on the code with the exact rewrites (`code-c1 --ortho-end`; Gemini). Its control is `exp-mxs-o1-g0`. Not adopted | 1,003,806 | 288,000 / 181,000 | 5.3 / 6.2 GB | 92.1 / 92.4 |
@@ -2159,6 +2160,31 @@ stories and unseen wordings are level with the best before, and nothing fell. (`
 on held-out dialogues does not judge it: it reads them as stories with the speakers' names, the
 layout this model no longer sees.) Both are adopted together as tested. Not measured: the
 review's own layout of the chain, with the last two passes as one.
+
+**Nine chain changes in one copy (19 November, `exp-mxh-dc-g0`; note N244; the review's items 3
+and 6 to 11).** From the tree of the evening (`code-t1`), chains only, the control's task stream
+token for token (`runs/diag/merge_checks.py`): sums and differences in a layout a pass can
+follow from what it holds; a word in a file looked for by pointing; a chain before the end of a
+one-digit `deref` answer; the word of an `if` pointed at; a pointing walk for `order`; counting
+and picking by pointing. 94.4 / 95.0 overall. Each change read on its own task, against the ten
+runs before it (the eight of the night, the tree's and `exp-mxh-da-g0`):
+
+| Change | Its task, older / newer set | The ten runs before | Reading |
+|---|---|---|---|
+| a pointing walk for `order` | `order` 100.0 / 99.0 (79, 100 turns) | 79.7-96.2 / 78.0-93.0 | above all, a clear gain; but see `bigger` |
+| | `bigger` 57.5 / 44.6 (120, 112 turns) | 73.3-99.2 / 83.0-98.2 | below all: its chain is said whole in 3% of chains (93% before), the first pass wrong in 97% |
+| a chain before the `<eot>` of a one-digit `deref` | `deref_multi` 97.3 / 97.1 (113, 102 turns) | 85.0-94.7 / 88.2-94.1 | above all, a clear gain (the misses before: 6 -> 66, 5 -> 55) |
+| a word in a file by pointing | `fileq` 91.8 / 91.8 | 85.8-90.7 / 83.7-91.8 | at the top of the range; not shown |
+| the word of `if` / `var_if` pointed at | 97.6 / 100.0; 97.5 / 97.4 | 96.4-100 / 92.3-98.5; 83.2-99.2 / 86.2-100 | inside |
+| counting by pointing | `str` 77.9 / 80.3 | 75.0-82.9 / 74.8-84.4 | inside |
+| picking by pointing | `arith` 84.6 / 77.5 | 67.0-87.9 / 65.0-90.0 | inside |
+| sums and differences | `add` 80.0 / 95.2; `sub` 76.5 / 86.1; `sum` 95.1 / 93.9 | `add` 90.0-98.0 / 83.3-97.6 | inside, but `add` on the older set below all by 10 (50 turns) |
+
+`order` and `bigger` are asked of the same statements (`a > b. c > a.`). `order` had no chain
+and got a walk whose first pass says the first statement's name and points by it; `bigger` kept
+its chain of names with nothing pointed at, and the model now starts every such prompt the way
+`order` does. The mend is to give `bigger` the pointing walk as well (`code-gn8`, in work).
+Nothing of this copy is adopted as it is.
 
 Not run: the Colab runtime ended by itself at about 02:00 on 19 November, in the first stage of
 `exp-mxb-wr` (a write key of its own, `--write-rank 16`); a pointer 48 wide (`exp-mxb-p48`) and one
