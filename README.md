@@ -2186,11 +2186,32 @@ unit of each of 32 blocks in place of the 32 strongest of all (`exp-mxs-bk`, `co
 each step, the others scored for the stop gate alone (`exp-mxs-f1`, `code-o3`,
 `runs/diag/o3_checks.py`: at home 7% faster again, peak 5.1 GB). Measured and not worth building
 (the Opus review): a cheaper exact top-k, FlexAttention for the chunked attention, the read's
-gradient in one buffer. Scoring without the logits of the positions a model only reads
-(`code-o4`, the review's C6): the same score file byte for byte, and the peak host memory of a
-scoring run 2,972 MB against 3,361 (note N218). Not yet built: one pass of `beyond` compiled,
-the token-a-call rewrites, static keys of the first pass, a wider pointer, the data ideas.
-Notes N212, N214.
+gradient in one buffer.
+
+Scoring, exact too (the same score file byte for byte at each step; `evaluate.py --n 64` of one
+checkpoint on the CPU, 4 threads):
+
+| Copy | What changed | Time | Peak host memory |
+|---|---|---|---|
+| `code-o3` | as before | 155 s | 3,361 MB |
+| `code-o4` | no logits for the positions a model only reads (Opus C6; N218) | 156 s | 2,972 MB |
+| `code-o5` | a token a call: the chunk's writes so far kept up token by token, not laid out again as a table for every token (Gemini C2; `runs/diag/o5_checks.py`, N219) | 107 s | 2,898 MB |
+| `code-o6` | a token a call: a later pass runs for the streams still thinking alone (Gemini C4; `runs/diag/o6_checks.py`, N221) | 89 s | 2,821 MB |
+
+Measured and not kept: a keys-only projection where a token's unrun passes are filed (Gemini C1;
+2.5 ms a token for one stream before and after, and not exact to the byte: N224). Measured, the
+user's call: a stream's windows of keys and values in 16 bits (the state a stream holds 4,002 ->
+2,722 KB, the same score file byte for byte, no gain for a scoring run's peak: N227).
+
+All of the evening's switches and rewrites are in one checked copy, `runs/diag/code-c2` (N222), with
+two more of the review's ideas as switches (a size a pass for what the loop's blocks add; a write
+key of its own, a low-rank step from the query). Two further copies carry a test each: the mixed
+text's dialogues and instructions given as the turns they are (`code-d1`, N225), and one set of
+keys and values a token in the loop, its first pass's (`code-m2`, N228). Not built: one pass of
+`beyond` compiled (bounded at about 2% of a long run by the stages' shares), later scoring passes
+for the running tokens alone in the whole-conversation path (the CPU's scoring only), signed key
+codes (the spread-keys run says the keys are not what limits the memory here), a fused kernel and
+a C++ runner (to ask). Notes N212, N214.
 
 **Product keys for the overlay (16 November, tried and left out).** Coding a key from two small
 projections (each half of the key keeps its 6 strongest of 64 directions, the 36 pairs are the
