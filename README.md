@@ -2119,6 +2119,7 @@ its control says nothing either way.
 | --- | --- | --- | --- | --- | --- |
 | `exp-mxs-lg6-g0` | the control: the same tasks code, nothing added | 1,003,806 | 239,000 / 169,000 | 5.5 / 6.0 GB | 92.0 / 92.1 |
 | `exp-mxs-ni-g0` | attention's queries and keys normed, the pointer's too; the pointer's second end read back through a shuffle of its own (`code-n2 --qk-norm --ortho-end`; Gemini) | 1,004,127 | 217,000 / 160,000 | 5.9 / 6.5 GB | 95.2 / 94.9 |
+| `exp-mxs-nm-g0` | the memory's keys spread: a bias on its query, a loss term on a batch's first-pass queries, key units as orthogonal blocks, a write gate shut below 0.1, a write cost (`code-n2 --key-bias --iso 0.02 --ortho-r --dead-gate 0.1 --wcost 0.005`; Gemini) | 1,003,974 | 227,000 / 164,000 | 5.5 / 6.0 GB | 91.5 / 91.6 |
 | `exp-mxs-st1-g0` | a batch of stories runs one pass; one in twenty runs every pass and trains the stop gate (`code-n1`; Gemini) | 1,003,806 | 328,000 / 216,000 | 5.6 / 6.0 GB | 89.8 / 90.2 |
 | `exp-mxs-past-g0` | each query head of the loop also reads its token's own earlier passes (`--own-past`; an earlier list of Gemini's). Its control is `exp-mxs-g0`: 89.9 / 89.8 | 1,003,830 | 190,000 / 141,000 | 6.8 / 7.3 GB | 91.7 / 91.5 |
 
@@ -2134,6 +2135,27 @@ It costs 9% of the first stage's speed and 5% of the second's, 0.4-0.5 GB and 32
 run a side: a candidate. Each of the two alone is queued (`exp-mxs-nq`, `exp-mxs-ne`), which
 says more than a second seed would. Note N217.
 
+The memory's keys spread: the review measured that the keys had collapsed, and they had
+(`runs/diag/key_probe.py`: an effective rank of 44 of 168, one key unit on for 44% of the
+tokens). The switches undo it: rank 107, the busiest unit on for 4%. What the memory then holds
+(`probe.py`, facts stated and recalled from outside the attention window; control, spread keys,
+normed attention):
+
+| Facts | Control | Spread keys | Normed queries and keys |
+|---|---|---|---|
+| 25 | 47.0% | 53.3% | 78.6% |
+| 50 | 30.9% | 40.1% | 65.0% |
+| 100 | 18.1% | 19.6% | 43.6% |
+| 400 | 5.8% | 5.3% | 10.8% |
+| 1,600 | 0.5% | 0.5% | 1.5% |
+
+Spread keys hold a little more at 25 and 50 facts and no more from 100 up; loaded sets lose 3 to
+5 points (16 sets: 78.5% against 81.8%), the test sets are level, and the mean task without the
+number comparisons falls about 2 points. The run with normed queries and keys, its keys as
+collapsed as the control's (rank 43), holds far more. So at this length of training the limit is
+not where a fact is written but how well a pass finds what the memory returned. Not a candidate
+alone. Note N223.
+
 The story batches: the speed is real and stories do not pay for it (held-out stories 0.767
 bits a character against 0.763; the gate now stops story tokens, none runs past the fifth
 pass, where the control's batches all ran eight). The tasks are 2.2 and 1.9 points lower, which
@@ -2146,7 +2168,7 @@ earlier passes: 1.8 points over its control, inside the spread; what rose is the
 comparisons, which rose as much in the control of this table without the option; 22% slower
 and 1.3 GB more. Not a candidate (note N213).
 
-Still running or queued when this was written (their rows come here): the memory's keys spread
+Still running or queued when this was written (their rows come here): the memory's keys spread (now above)
 and a write gate that shuts (`exp-mxs-nm`); the prelude's state given to later passes and a
 stop gate that sees a pass's change (`exp-mxs-nh`); the exact rewrites (`exp-mxs-o1`); one key
 unit of each of 32 blocks in place of the 32 strongest of all (`exp-mxs-bk`, `code-o2`,
