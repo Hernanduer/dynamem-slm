@@ -9,6 +9,9 @@ the exact rewrites of a review of the model's speed (docs/reviews/2026-11-18-mod
     cd runs/diag/code-lg6 && PYTHONPATH=. python -B ../o1_checks.py dump FILE     the code before
     cd runs/diag/code-o1  && PYTHONPATH=. python -B ../o1_checks.py FILE
 
+(With O1_KW="qk_norm=True, ortho_end=True" in both commands: the same with switches of the model on, for a copy that has
+the rewrites and the switches, code-c1, against the copy that has the switches alone, code-n2.)
+
 1. The training loss, what it reports and every gradient are the code before's (FILE): every token running every pass
    and half of them; sets loaded (two in a row in different chunks, two in one chunk, a row with one, a row with none),
    a batch that loads none, and no sheets at all; thoughts in two slots; places pointed at; a write cost; chains past
@@ -19,6 +22,7 @@ the exact rewrites of a review of the model's speed (docs/reviews/2026-11-18-mod
    past `max_loops` with the read inside a chunk.
 3. The rewritten paths are the ones taken (counted, in the new code).
 """
+import os
 import random
 import sys
 
@@ -32,6 +36,7 @@ from slm.tok import PAD, VOCAB
 torch.set_num_threads(2)
 KW = dict(d=48, n_head=4, mlp=96, chunk=16, dk=32, dv=16, max_loops=3, expand=256, active=8, words=50, in_proj=True, slots=2, feed=True,
           point=16, ahead=True, nowhere=True, kv_heads=2, n_pre=2, no_m=True, small_emb=True, after_spot=True, cap=12)
+KW.update(eval("dict(" + os.environ.get("O1_KW", "") + ")"))  # switches of the model both copies have, e.g. O1_KW="qk_norm=True, ortho_end=True" (code-n2 against code-c1)
 NEW = hasattr(M, "compact_sets")
 COUNT = {}
 
