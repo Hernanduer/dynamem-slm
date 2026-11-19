@@ -1953,6 +1953,7 @@ its control says nothing either way.
 | `exp-mxb-ps-g0` | the adopted base, with a size a pass for what the loop's blocks add (`--pass-scale`; Gemini N3). Level, 2,688 more weights, no faster: not adopted (N241) | 1,006,815 | 279,000 / 170,000 | 5.9 / 7.2 GB | 95.5 / 95.7 |
 | `exp-mxh-dn-g0` (at home) | **the tree from 19 November, 09:50 (`fc6808a`):** nothing held out of grammar and words: every word drawn, 28 + 38 more wordings trained, a bare `false` (`code-nh`; N258, N261). Par | 1,004,127 | at home 146,000-180,000 in the first stage where the card was not shared (three stretches at 60,000), 105,000 in the second | 5.9 / 6.7 GB | 96.4 / 96.4 |
 | `exp-mxh-df-g0` (at home) | **the tree from 19 November, 12:12 (`e43efe0`):** the first stage keeps a chain of thought whole up to 24 passes, where it cut it, drew again or left the turn out past 7 (`train.py --flex`, `code-nf`; the user, D103; N257, N263). Par; chains of 16 and more passes right and said whole 95% (75%) | 1,004,127 | at home about 145,000 in the first stage on the laps taken alone (137,000-159,000) against about 158,000, 100,000-115,000 in the second until other work took the processor | 6.0 / 6.8 GB | 96.4 / 97.0 |
+| `exp-mxh-vw-g0` (at home) | the tree, with word swapping in training (`code-vs`, `train.py --swap 64`: each batch up to 64 words that the conversation shows before it asks for them become fresh words, the word's vector mixed with a new random part, the original left in the table as a decoy; N265). Not adopted: unseen words written as often as known ones, but no better than `exp-mxh-dn-g0` without it; the newer set -0.7 | 1,004,127 | at home about 140,000 in the first stage on the laps taken alone (118,000-156,000), 105,000-125,000 in the second | 5.8 / 6.9 GB | 96.5 / 96.3 |
 | `exp-mxh-di-g0` (at home) | the tree after the night with a first pass that names what is asked (the user's idea; `code-gi`; N254, N260). A first reading under the hard 7-pass limit: not adopted | 1,004,127 | at home 133,000 in the first stage, 94,000 in the second | 5.7 / 6.8 GB | 95.5 / 95.2 |
 | `exp-mxh-dp-g0` (at home) | the tree after the night with the three proposals waiting for the user together: 38 more trained wordings, a bare `false` in training, fewer recalls inside the view (`code-gp`; N256). Not adopted: the user's three decisions | 1,004,127 | at home 154,000 in the first stage; the second stage's lap was disturbed (85,000) | 5.7 / 6.8 GB | 96.7 / 96.8 |
 | `exp-mxh-p48-g0` (at home) | the tree after the night with the pointer's keys 48 wide (`--point 48`), the Colab run that never ran. Lower on both sets, 31 and 33 tasks down; not adopted (N252) | 1,014,799 | at home 155,000 in the first stage, 111,000 in the second | 6.1 / 6.6 GB | 94.6 / 94.4 |
@@ -2839,6 +2840,36 @@ nothing trained (`runs/diag/vocab/`, outputs in `build/vocab/`). An unseen word 
   +2.0 at 0.8, +1.04 at 0.9. Memory at 0.85: 15 at once, 13 past the window (known 15 / 15). Two
   models with the same test scores differ by about 10 points on the writing probe: that is its
   spread, and this model tells a near vector from its neighbour less sharply.
+
+**Word swapping in training (19 November, `exp-mxh-vw-g0`; note N265; mine, from Gemini's "virtual
+word swapping").** `code-vs`: in every training batch up to 64 words that the conversation shows
+before it asks for them (words the batch also asks for first) become fresh words: the word's own
+vector mixed with a new random part (a drawn in 0.5-0.95), given an id after the table's own, the
+original left in the table as a decoy; a fresh word's first sight is not scored. No new base
+weights; `slm/model.py` untouched. Against the tree's model (`exp-mxh-df-g0`) and the one before
+(`exp-mxh-dn-g0`), neither trained this way:
+
+| | `exp-mxh-dn-g0` | `exp-mxh-df-g0` (control) | `exp-mxh-vw-g0` |
+| --- | --- | --- | --- |
+| older / newer test set | 96.4 / 96.4 | 96.4 / 97.0 | 96.5 / 96.3 |
+| passes a token; stories, bits a character | 1.28; 0.736 | 1.26; 0.736 | 1.32; 0.741 |
+| known words written, of 192 | 94% | 84% | 86% |
+| unseen words at 0.5 / 0.8 / 0.85 | 85 / 88 / 86% | 83 / 78 / 74% | 87.5 / 87 / 85% |
+| unseen words at 0.9 / 0.95 / 1.0 | 84 / 79 / 23% | 68 / 62.5 / 12.5% | 82 / 74.5 / 11.5% |
+| the near word written instead at 0.85 / 0.9 / 0.95 | 8 / 11 / 23 | 25 / 36 / 49 | 5 / 11 / 25 |
+| unseen as a share of the model's own known words, 0.5 / 0.85 / 0.95 | 0.91 / 0.92 / 0.84 | 0.99 / 0.88 / 0.745 | 1.01 / 0.99 / 0.86 |
+| loss added a word in stories at 0.5 / 0.8 / 0.9 | +4.2 / +1.5 / +0.84 | +5.8 / +2.0 / +1.04 | +4.4 / +1.56 / +0.94 |
+| 256 / 1,024 / 2,048 extra words active, nats a token added | +0.054 / +0.216 / +0.355 | +0.074 / +0.236 / +0.371 | +0.031 / +0.121 / +0.207 |
+
+It beats its control by 11-14 points at 0.85-0.95 and writes the near word a fifth to half as
+often; but the model before the control, of the same recipe, stood where it stands, so in absolute
+terms the gain is no larger than the swing between two like models. What is outside that swing:
+unseen words reach the model's own known-word score up to 0.85, and many active words cost half as
+much on open text. The cost: the newer set -0.7 with 25 of 45 tasks down (`add` 98 -> 88, `str`
+80 -> 71, `sum` 100 -> 92, `deref_multi` 100 -> 93, `sub` 86 -> 81, `sort` 49 -> 43), 5% more
+passes, 0.005 bits a character on stories; speed and memory par (about 140,000 tokens a second
+against 145,000; 5.8 / 6.9 GB). At 1.0, two words with one vector, no model writes the unseen word
+(11-23%): that is the case the split table is for. Not adopted.
 
 The outside benchmarks again, with their unlisted words given vectors this way at 0.85
 (`runs/diag/vocab/near_words.py`: the stem with the ending's shift where the list has the stem; a
