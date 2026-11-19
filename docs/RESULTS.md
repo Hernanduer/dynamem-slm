@@ -1951,6 +1951,7 @@ its control says nothing either way.
 | `exp-mxb-f1-g0` | the adopted base, with a given token's loss and its gradient at one of its passes, drawn each step, the others scored for the stop gate alone (`--fed-one`, `runs/diag/o3_checks.py`). Level, and no faster: not adopted (N239) | 1,004,127 | 294,000 / 177,000 | 5.5 / 6.9 GB | 95.0 / 95.4 |
 | `exp-mxh-s2-g0` (at home) | as `exp-mxb-s1-g0`, with the story term read from the state without a gradient into the layers and averaged over every pass after which the gate decided (`code-s2`). Par and faster: **in the tree from 19 November** (N238) | 1,004,127 | at home 169,000 / 96,000 against the base's 151,000 / 86,000 | 5.6 / 6.8 GB | 95.6 / 95.6 |
 | `exp-mxb-ps-g0` | the adopted base, with a size a pass for what the loop's blocks add (`--pass-scale`; Gemini N3). Level, 2,688 more weights, no faster: not adopted (N241) | 1,006,815 | 279,000 / 170,000 | 5.9 / 7.2 GB | 95.5 / 95.7 |
+| `exp-mxh-dd-g0` (at home) | the tree of the evening with 38 more wordings and a chain of thought for boolean expressions, a bare `false` asked in training (`code-dd`). `bool` 97.3 / 96.7, above every run before; wordings never trained 89.8 / 87.0, above every run before (N245) | 1,004,127 | at home 157,000 in the first stage, 92,000 in the second | 5.6 / 7.2 GB | 94.8 / 95.8 |
 | `exp-mxh-dc-g0` (at home) | the tree of the evening with nine chain changes of a review in one copy (`code-dc`). `order` 100 / 99 and `deref_multi` 97 / 97, above every run before; `bigger` 58 / 45, below every run: the walk given to `order` took over on `bigger`. Nothing adopted from it as it is (N244) | 1,004,127 | at home 160,000 in the first stage, 108,000 in the second | 5.7 / 6.7 GB | 94.4 / 95.0 |
 | `exp-mxh-da-g0` (at home) | the tree with the yes / no questions of `passage` pointing, and the open text cleaned (`code-da`). Adopted (N243): passage 89.8 -> 97.5 and 93.1 -> 98.4, above every run before it | 1,004,127 | at home 153,000 in the first stage, 100,000 in the second | 5.8 / 7.0 GB | 95.9 / 95.9 |
 | `exp-mxh-t1-g0` (at home) | the tree of 19 November as a whole: the base with dialogue turns and the story weighting together (`code-t1`). Lower than either alone, inside the spread: open (N242) | 1,004,127 | at home 153,000 in the first stage, undisturbed laps | 5.8 / 6.8 GB | 94.0 / 94.3 |
@@ -2185,6 +2186,33 @@ and got a walk whose first pass says the first statement's name and points by it
 its chain of names with nothing pointed at, and the model now starts every such prompt the way
 `order` does. The mend is to give `bigger` the pointing walk as well (`code-gn8`, in work).
 Nothing of this copy is adopted as it is.
+
+**More wordings, and a chain for boolean expressions (19 November, `exp-mxh-dd-g0`; note N245;
+the review's items 2 and 4).** Two changes in one copy from the tree of the evening (`code-t1`),
+both of which shift the training stream's draws; scored with the control's questions. 94.8 /
+95.8 overall, no task below the ten runs before it.
+
+| | `exp-mxh-dd-g0` | the ten runs before |
+|---|---|---|
+| `bool` (187 and 151 turns) | 97.3 / 96.7 | 79.7-84.5 / 84.1-91.4 |
+| `bool`, the model's own files kept | 52.4 / 91.4 | 42.8-46.5 / 78.1-84.1 |
+| `solve` (123 and 104 turns) | 100.0 / 100.0 | 82.1-94.3 / 91.3-99.0 |
+| `evalto` | 100.0 / 96.5 | 93.2-97.1 / 88.5-97.3 |
+| the same problems in wordings never trained (1,239) | 89.8 / 87.0 | 73.0-87.2 / 66.6-81.4 |
+| in the trained wordings | 95.6 / 95.3 | |
+
+A boolean expression had no chain of thought at all. Now one value is worked from the left, a
+literal a pass; a pass that says a `not` stays on its stretch and the next turns it round; an
+operator that settles the value (`false and`, `true or`) skips the group behind it (replayed
+against Python on 80,000 expressions, `runs/diag/gn4_checks.py`). That is the 13 and 5 points
+of `bool`, and `solve` and `evalto`, which read such expressions from files, at 100. The 38
+wordings (twelve kinds of question, none of the held-out wordings and none of their cue words)
+lift the wordings never trained above every run before by 3 and 6 points; by kind the cells
+swing by tens of points from run to run, so the size is one run's.
+The chain is being adopted (see below when done). Not adopted, the user's to decide: the
+wordings (the newer test set draws from the same table), and a bare `false` asked in training
+(it never is, 0 of 20,000 `bool` turns, because `false` is one of the held-out words; asking it
+ends "held out" for 64% of the held split's `bool` turns).
 
 Not run: the Colab runtime ended by itself at about 02:00 on 19 November, in the first stage of
 `exp-mxb-wr` (a write key of its own, `--write-rank 16`); a pointer 48 wide (`exp-mxb-p48`) and one
