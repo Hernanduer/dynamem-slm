@@ -45,6 +45,8 @@ The main session may delegate when appropriate and authorized. Workers do their 
 
 The repository is local, with no remote. Committed so far: the project-base tooling (`tools/`, `tests/base/`), these instructions, `docs/`, `agent-base.json` and `.pm-records`. The project's own code, tests, `README.md`, `pyproject.toml` and `.gitignore` are committed too (the user, 2026-11-16, 15:56: "Commit files"). Under `runs/`, which is ignored, the run scripts (`runs/*.sh`), the diagnostics (`runs/diag/*.py`) and the result summaries and patches of the tests (`runs/diag/chain-and/`, `runs/diag/pointer/`, `runs/speed/product/`, `runs/speed/push21/`) are tracked by name: add a new one with `git add -f PATH`. Checkpoints, logs and data are never committed. `.gitignore` is the project's own; further excludes (`runs/`, `data/`, `sets/`, `sandbox/`, `*.pt`, `build/` and more) are in `.git/info/exclude`.
 
+An adopted change is committed with its adoption, once the checks and the gate pass (the user, 2026-11-18, 23:08: "Adopt means commit"; rule R017). An experiment under test is not adopted: it stays in its frozen copy, uncommitted.
+
 Stage named paths only: never `git add -A` or `git add .`. Do not add `Claude-Session` URLs, AI `Co-authored-by` trailers, or generated-by taglines to commit messages. Use a normal summary and relevant body.
 
 ## Navigation, verification and completion
