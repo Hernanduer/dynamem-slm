@@ -62,9 +62,9 @@ def test_model_stays_close_to_a_million_base_weights():
     """The target is about a million base weights, not a hard cap. The vocabulary table is memory:
     it is saved apart from the base weights and not counted."""
     assert SLM(Config()).n_params() <= 1_000_000
-    from train import BASE
+    from train import BASE, TABLE
     for kw, most in (({}, 1_000_000), ({"in_proj": True}, 1_000_000), ({"in_proj": True, "head": 32}, 1_050_000),
-                     ({"in_proj": True, "head": 32, "kv_heads": 2, "mlp": 408, "small_emb": True, **BASE}, 1_050_000)):  # the last is what train.py builds
+                     ({"in_proj": True, "head": 32, "kv_heads": 2, "mlp": 408, "small_emb": True, **BASE, **TABLE}, 1_050_000)):  # the last is what train.py builds
         m = SLM(Config(expand=4096, words=len(WORDS), **kw))
         assert m.n_params() <= most and m.n_params() + m.vocab.numel() == sum(p.numel() for p in m.parameters())
 
@@ -844,7 +844,7 @@ def test_the_base_model_has_two_blocks_before_the_loop_and_four_savings():
     assert n(dk=168, no_m=True, small_emb=True, after_spot=True) == 877_134         # the savings alone (3.8 points worse from scratch)
     assert n(n_pre=2, mlp=408) == 1_071_966                                         # the second block alone (1.1 better)
     assert n(**{**BASE, "qk_norm": False}, small_emb=True, mlp=408) == 1_003_806   # both: what train.py built until the evening of 18 November
-    assert n(**BASE, small_emb=True, mlp=408) == 1_003_806 + 4 * 2 * 32 + 2 * 32 + 1 == 1_004_127  # with normed attention: what train.py builds
+    assert n(**BASE, small_emb=True, mlp=408) == 1_003_806 + 4 * 2 * 32 + 2 * 32 + 1 == 1_004_127  # with normed attention: what train.py built until 19 November (then the split table: tests/test_split.py)
     with pytest.raises(AssertionError):
         SLM(small(small_emb=True))  # without a word list there is no projection for small byte vectors
 

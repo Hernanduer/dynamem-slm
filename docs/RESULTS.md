@@ -15,8 +15,14 @@ here: see `README.md` and `tools/pm.sh resume`.
 (From the README's opening, as it stood on 18 November.)
 
 
+From 19 November `train.py` builds 1,013,855: the split word table (a word's row 80 wide, a learned
+idea of 48 numbers and a name tag of 32 made from its spelling) costs 9,728: 16 more numbers a row
+through the two projections that read and score the table (2 x 16 x 168) and in the 272 byte and
+protocol rows (272 x 16). The tag's length is fixed and no weight. The user on `exp-mxh-sf-g0`:
+"Yeah we should keep a variant of this" (D109).
+
 Only the base weights count toward the budget, and 1M is a target to stay close to, not a cap:
-`train.py` now builds 1,004,127 (from the night of 18 November): two blocks before the loop, word tokens
+`train.py` built 1,004,127 from the night of 18 November: two blocks before the loop, word tokens
 read through a projection of their own, eight passes, thoughts that are read back, a pointer
 whose keys hold what follows a place and which has a place for "nowhere", two heads of keys
 and values shared by the six query heads, and four savings (a narrower memory query and no

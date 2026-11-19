@@ -17,11 +17,13 @@ What a model is made of (how it thinks, points and reads words) is not an
 option: a new model gets all of it, and a checkpoint from before gets the parts it lacks,
 starting at nothing. From 18 November a new model has two blocks before the loop, the four
 savings, the read inside a chunk and normed attention (`BASE`): 1,004,127 base weights with
-the word list.
+the word list. From 19 November a word's row is a learned idea and a name tag made from its
+spelling, and training swaps words for fresh ones (`TABLE`, `SWAP`): 1,013,855 base weights.
 """
 import argparse
 import math
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 
@@ -32,9 +34,10 @@ from evaluate import ALL_LOOPS, ONE_LOOP, grouped, teacher_forced, text_loss
 from slm.data import afar, as_tensor, chunks_used, fixed_convs, fixed_stories, loader, loads, pointed
 from slm.model import SLM, Config, grow, load, save
 from slm.stories import Corpus
+from slm.swap import draw, standing
 import slm.tasks as tasks
 from slm.tasks import KINDS, OVERLAY_ONLY, SLOTS, STEPS, TASKS, TRAIN, unpack
-from slm.tok import PAD, Vocab
+from slm.tok import PAD, VOCAB, Vocab
 
 
 def remix(score, before=None, lo=0.3, hi=5.0):
@@ -71,6 +74,17 @@ HERE = Path(__file__).resolve().parent
 # From scratch on the mixed text (12,000 + 2,000 steps, README "Two reviews of the model's cost"): 95.5 / 95.8 on the two
 # test sets against 91.9 / 91.8, chains of 8-11 steps answered 95.6% against 83.8%, 6% slower in both stages.
 BASE = dict(n_pre=2, dk=168, no_m=True, after_spot=True, qk_norm=True)
+# The split table and swap training (the user, 19 November, on exp-mxh-sf-g0: "Yeah we should keep a variant of this"; D109).
+# A word's row is a learned idea of 48 numbers followed by a name tag of 32 made from its spelling (`slm.model.hash_id`), of a
+# fixed length (`Config.id_scale`, the one place of its value); bytes and protocol rows are learned whole, 80 wide. In every
+# training batch up to 64 words the batch shows before it asks for them stand in the table as fresh words: their own idea and
+# a fresh random tag (`slm.swap`; a = 1). 1,013,855 base weights (+9,728: 16 more numbers a row through `word`, `word_in` and
+# the byte and protocol rows). From scratch on the mixed text (docs/RESULTS.md, "The split table with the tag's length
+# fixed"): a word never trained, given a known word's idea and its own tag, is written 89.6% of the time (the tree 12.5%), the
+# model's own words 88.5%; the newer test set 0.6 lower, `arith` lower on both, stories 0.008 bits a character worse.
+# --id-dim 0 builds the table of before (one learned vector of 64 a word) and, with it, no swap training.
+TABLE = dict(dw=80, id_dim=32)
+SWAP = 64  # fresh rows a batch, with a split table
 
 
 def reads_inside(near, expand, second, has=False):
@@ -90,6 +104,26 @@ def reads_inside(near, expand, second, has=False):
     second stage has begun (a fine-tune is in it from its first step). has: the model has it already, and keeps it:
     a checkpoint from before the option runs without it until a second stage begins."""
     return bool(has or (near and expand and second))
+
+
+def word_table(dw=None, id_dim=None, id_scale=None, swap=None, old=None, words=True):
+    """A run's word table and swap training -> (dw, id_dim, id_scale, swap), from the options (None: not given).
+
+    A new model with a word list gets `TABLE` and the tag's length `Config.id_scale`; `id_dim` 0 is the table of before,
+    64 wide unless `dw` says otherwise; without a word list there is no table. A checkpoint (`old`) keeps its own and
+    refuses other values. Swap training follows the table: `SWAP` rows a batch with a name tag, none without one (a fresh
+    row of an unsplit table at a = 1 would be its word's own row)."""
+    if old:
+        has = old.c.dw, old.c.id_dim, old.c.id_scale
+        assert dw in (None, has[0]) and id_dim in (None, has[1]) and id_scale in (None, has[2] if has[1] else None), \
+            "a checkpoint keeps its own --dw, --id-dim and --id-scale"
+        dw, id_dim, id_scale = has
+    else:
+        id_dim = (TABLE["id_dim"] if words else 0) if id_dim is None else id_dim
+        dw = (TABLE["dw"] if id_dim else Config.dw) if dw is None else dw
+        assert id_dim or id_scale is None, "--id-scale: only a split table has a name tag (--id-dim)"
+        id_scale = Config.id_scale if id_scale is None else id_scale
+    return dw, id_dim, id_scale, (SWAP if id_dim else 0) if swap is None else swap
 
 
 def main():
@@ -130,6 +164,14 @@ def main():
                     help="new model: heads of keys and values shared by the 6 query heads (default 2: 1,003,806 base weights; 3 works "
                          "too; 0 = one for each query head)")
     ap.add_argument("--mlp", type=int, default=408, help="new model: width of the MLPs (504 until 18 November, with one block before the loop)")
+    ap.add_argument("--dw", type=int, help="new model: width of a token's own vector, a word's idea and its name tag together (default 80; 64 "
+                                           "with --id-dim 0). A checkpoint keeps its own")
+    ap.add_argument("--id-dim", type=int, help="new model: a word's row is a learned idea of dw - this many numbers followed by a name tag of "
+                                               "this many made from its spelling (slm.model.hash_id), never saved, of a fixed length (default "
+                                               "32: `TABLE`). 0: one learned vector a word, 64 wide, and no swap training: the tree before 19 "
+                                               "November. A checkpoint keeps its own")
+    ap.add_argument("--id-scale", type=float, help="new model with a name tag: its length (default `Config.id_scale`; fixed, not learned). "
+                                                   "A checkpoint keeps its own")
     ap.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True,
                     help="train in 16-bit floats on a GPU (weights stay 32-bit), the memory's products and top-k included")
     ap.add_argument("--calm-cost", type=float, default=0.02, metavar="NATS",
@@ -172,6 +214,18 @@ def main():
     ap.add_argument("--point-weight", type=float, default=8.0, help="loss weight of the place a pass points at, and of the gate that says it points")
     ap.add_argument("--write-cost", type=float, default=0.0,
                     help="loss per unit of mean write gate; makes the model store only what later turns need")
+    ap.add_argument("--swap", type=int, metavar="K",
+                    help="swap training (slm/swap.py): in every training batch up to K words that the batch shows before it asks for "
+                         "them stand in the word table under fresh vectors, their own rows kept as decoys; the rest of the K rows are decoys "
+                         "made from words not in the batch. No base weights. Default: 64 with a split table (`SWAP`), 0 without one. 0 = off")
+    ap.add_argument("--swap-a", default="1,1", metavar="LO,HI",
+                    help="with --swap: a fresh row is |v| (a v^ + sqrt(1 - a^2) u^), v its word's own row, u^ random at right angles "
+                         "to it, a uniform in [LO, HI], drawn for each row of each batch. With a split table v is the word's idea, and the "
+                         "row ends in a fresh random name tag; the default 1,1 keeps the idea exactly. A table without tags needs LO below 1 "
+                         "(exp-mxh-vw ran 0.5,0.95)")
+    ap.add_argument("--swap-asked", action=argparse.BooleanOptionalAction, default=True,
+                    help="with --swap: draw the K first among the words the batch shows and also asks for (a target or a thought after "
+                         "the showing), then among the other words it shows. --no-swap-asked: among all the words it shows alike")
     ap.add_argument("--cap", type=int,
                     help="the most passes a token can take, where that is more than the 8 every token can be made to run: a backstop for a "
                          "loop that does not stop itself, e.g. 100. The later passes are run for the few tokens that take them, share the "
@@ -212,8 +266,10 @@ def main():
     assert not a.reach or STEPS < a.reach < cap, "--reach is the longest chain of the second stage: more than 7 steps, and the cap has to be above it (--cap)"
     expand = 4096 if a.expand is None else a.expand
     second = bool(a.resume and not a.start_step)  # the second stage: longer chains, the read inside a chunk. A fine-tune is in it from the start
+    dw, id_dim, id_scale, a.swap = word_table(a.dw, a.id_dim, a.id_scale, a.swap, old, bool(len(tok)))
     cfg = (replace(old.c, expand=old.c.expand if a.expand is None else a.expand, **think) if old else
-           Config(**BASE, small_emb=bool(len(tok)), expand=expand, words=len(tok), in_proj=bool(len(tok)), head=a.head, kv_heads=a.kv_heads, mlp=a.mlp, **think))
+           Config(**BASE, small_emb=bool(len(tok)), expand=expand, words=len(tok), in_proj=bool(len(tok)), head=a.head, kv_heads=a.kv_heads, mlp=a.mlp,
+                  dw=dw, id_dim=id_dim, id_scale=id_scale, **think))
     cfg.near = reads_inside(a.near, cfg.expand, second, cfg.near)
     assert not old or old.c.max_loops <= cfg.max_loops
     model = SLM(cfg).to(dev)
@@ -236,6 +292,18 @@ def main():
         model.compile_conv(whole=a.compile == "whole")
     assert model.n_params() <= 1_100_000, model.n_params()  # the target is about a million, not a hard cap
     print(f"{model.n_params():,} base weights, {len(tok):,} word tokens, on {dev}")
+    if cfg.id_dim:
+        print(f"a word's row: a learned idea of {cfg.dw - cfg.id_dim} numbers and a name tag of {cfg.id_dim} from its spelling, of length "
+              f"{float(model.id_scale):.4g}", flush=True)
+    if a.swap:  # swap training (slm/swap.py): no weights; the fresh rows are made for each batch and gone after its loss
+        lo, hi = map(float, a.swap_a.split(","))
+        assert cfg.words and cfg.small_emb, "--swap: every table the model reads has to go through SLM.vectors (a word list and small_emb)"
+        assert 0 < a.swap <= len(tok) and 0 <= lo <= hi <= 1, "--swap K: at most the words there are; --swap-a LO,HI: within [0, 1]"
+        assert cfg.id_dim or lo < 1, "--swap on a table without name tags: a fresh row at a = 1 is its word's own row; give --swap-a below 1"
+        assert not (dev == "cuda" and a.compile == "whole"), "--swap has not been tried with --compile whole"
+        swapper = torch.Generator(device=dev)  # seeded from the run's seed and the step, batch by batch: a run carried on draws as it would have
+        tally = torch.zeros(2, 5, device=dev)  # task batches, story batches: batches, real swaps, eligible words, word tokens, swapped tokens
+        print(f"swap training: {a.swap} fresh rows a batch, a in [{lo}, {hi}], " + ("the words asked for first" if a.swap_asked else "--no-swap-asked"), flush=True)
 
     decay = [p for name, p in model.named_parameters() if p.ndim >= 2 and name != "vocab"]
     rest = [p for name, p in model.named_parameters() if p.ndim < 2 or name == "vocab"]
@@ -299,14 +367,24 @@ def main():
                   f"and the evaluation is of conversations that have them." * bool(a.reach)
                   + " A token reads what its own chunk has written from here on." * (model.c.near and not had), flush=True)
         used, rows, held = chunks_used(sheets, cfg.chunk), pointed(conv), loads(load_at)  # read while the batch is on the CPU; the copies below are queued, not waited for
+        story = a.swap and bool(((conv[:, 2] == KINDS.index("story")) | (conv[:, 3] == 0)).all())  # for the swap's counts alone
         far = afar(conv, cfg.max_loops) if cfg.cap > cfg.max_loops else None  # the tokens whose chains go past the passes every token runs
         rest = bool(unforced) and bool(((conv[:, 2] == unforced[0]) | (conv[:, 3] == 0)).all())  # a batch of stories, none forced (turn 0: <bos>, padding)
         conv, sheets, load_at, rows = (t.to(dev, non_blocking=True) for t in (conv, sheets, load_at, rows))
         far = None if far is None else far.to(dev, non_blocking=True)
         thoughts, points = (t.long() for t in unpack(conv))
         idx, mask, tid = conv[:, 0].long(), conv[:, 1].float(), conv[:, 2]
+        if a.swap:  # the words this batch shows before it asks for them get fresh ids, everywhere the batch holds token ids
+            swapper.manual_seed(1_000_003 * a.seed + step)
+            sheets = sheets.long()
+            plan = draw(idx, mask > 0, thoughts, sheets, load_at, len(tok), a.swap, lo, hi, swapper, cfg.dw - cfg.id_dim, a.swap_asked, cfg.id_dim)
+            words = (idx >= VOCAB).sum()
+            idx, thoughts, sheets = (plan.remap(t) for t in (idx, thoughts, sheets))
+            tally[int(story)] += torch.stack([t.float() for t in (words.new_ones(()), plan.real.sum(), plan.eligible.sum(), words, (idx >= VOCAB + len(tok)).sum())])
         hard = torch.where(torch.isin(tid, overlay_only), a.far_weight, 1.0)
         weight = (mask * hard + a.ctx_weight * (1 - mask)) * (idx != PAD)
+        if a.swap:  # a swapped word where a row first shows it is no target, not even at --ctx-weight: nothing before it says what it is
+            weight = weight * ~plan.blind
         think = F.pad(mask[:, 1:], (0, 1)) > 0  # positions whose next token the model must produce
         calm = torch.rand(tid.shape, device=dev) >= keep[tid.long()] if a.explore else None  # these obey the gate whatever is drawn
         if rest:  # and so does the <bos> that starts each row of such a batch: one forced token would keep every pass running
@@ -320,7 +398,7 @@ def main():
         # loop learns to be useful; then sequences that obey the halt gate are phased in until 70%.
         fresh = not a.resume or a.start_step  # a run carried on keeps its curriculum; a new run on old weights has none
         p_seq = 1 - (1 - a.p_seq) * min(1.0, max(0.0, (step / a.steps - 0.4) / 0.3)) if fresh else a.p_seq
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
+        with standing(model, plan.rows(model.vocab, model.id_scale if cfg.id_dim else None)) if a.swap else nullcontext(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
             loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
                                      write_cost=a.write_cost, thoughts=thoughts, p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
                                      points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
@@ -339,6 +417,10 @@ def main():
                   f"{seen / (now - t0) / 1e3:.0f}k tok/s, {(seen - lap[1]) / (now - lap[0]) / 1e3:.0f}k over the last 100"
                   + (f", peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GB" if dev == "cuda" else ""), flush=True)
             lap = (now, seen)
+            if a.swap:
+                print("  swap: " + "  ".join(f"{kind} batches {b:.0f}: {r / max(b, 1):.1f} of {a.swap} rows swapped words ({e / max(b, 1):.0f} eligible), "
+                                             f"{s / max(w, 1):.1%} of word tokens" for kind, (b, r, e, w, s) in zip(("task", "story"), tally.tolist())), flush=True)
+                tally.zero_()
         if step % a.eval_every == 0 or step == last:
             model.eval()
             score, loops = teacher_forced(model, held_out)

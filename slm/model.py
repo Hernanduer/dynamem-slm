@@ -32,12 +32,15 @@ add, so the harness can load such a set into a running conversation (see harness
 Vocabulary: bytes and protocol tokens are embedded by the base weights. Word tokens (`words` > 0)
 get their vectors from `vocab`, a table that is saved apart from the model and does not count
 toward its size; the base weights only hold the projection that reads it. With `small_emb` the
-byte and protocol vectors are as wide as the words' and go through the same projection.
+byte and protocol vectors are as wide as the words' and go through the same projection. With
+`id_dim` (a new model from 19 November) a word's row is a learned idea followed by a name tag
+made from its spelling (`hash_id`), never saved, of a fixed length (`Config.id_scale`).
 
 `Config`'s own values are those of the models before 18 November, so that their checkpoints
-load as they were; what a new model is built with is in `train.py` (`BASE`).
+load as they were; what a new model is built with is in `train.py` (`BASE`, `TABLE`).
 """
 import functools
+import hashlib
 import math
 import os
 from dataclasses import asdict, dataclass, replace
@@ -85,6 +88,13 @@ class Config:
     # Normed attention, which a new model has from the night of 18 November (train.py's `BASE`: 1,004,127 base weights).
     # Off here, as every checkpoint made before it is:
     qk_norm: bool = False     # queries and keys are normed, head by head, before attention scores them, and the pointer's as well (`Block.keys`, `SLM.aims`); 64 weights a block, 65 for the pointer
+    # The split table, which a new model has from 19 November (train.py's `TABLE`: dw 80, id_dim 32; 1,013,855 base weights;
+    # the user on exp-mxh-sf-g0, D109; docs/RESULTS.md, "The split table ..."). Off here, as every checkpoint made before it is:
+    id_dim: int = 0           # a word's row is its idea (`vocab`, dw - id_dim wide, learned) followed by its name tag (`word_ids`, id_dim wide, made from its spelling: `hash_id`) times `id_scale`
+    # The name tag's length: fixed, not learned (learned, exp-mxh-st turned it down to 0.077 and a fresh word could hardly be told
+    # from its original). THE place of its value for a new model (train.py --id-scale overrides it). A model keeps its own in its
+    # state dict (the buffer `SLM.id_scale`): the test checkpoints of code-sp / code-sf, which have no such key here, load with theirs.
+    id_scale: float = 1.0
 
     @property
     def hd(self):
@@ -103,6 +113,34 @@ class RMSNorm(nn.Module):
 
     def forward(self, x):
         return F.rms_norm(x, x.shape[-1:], self.w, 1e-6)
+
+
+ID_SALT = b"slm-id-v1:"  # what a name tag's hash starts with (`hash_id`)
+
+
+def hash_id(word, dim):
+    """A word's name tag: `dim` numbers made from its spelling alone, of length 1, the same in every process and on every
+    machine (exact integer arithmetic, then IEEE-rounded operations in a fixed order; no random generator).
+
+    The bytes: blake2b(ID_SALT + the word in UTF-8), a 64-byte digest; past 32 numbers, further 64-byte digests of
+    ID_SALT + word + b"/" + str(j) for j = 1, 2, ... are appended. Number i is bytes 2i and 2i + 1 read as a big-endian
+    unsigned integer n, made x_i = (n + 0.5) / 32768 - 1 (uniform in (-1, 1), exact). Nothing is subtracted. The first
+    `dim` are divided by the root of the sum of their squares (summed in order, in 64-bit floats) and returned as Python
+    floats; the table keeps them in 32 bits. A fresh tag of swap training is drawn the same way (`unit_tags`)."""
+    data, j = b"", 0
+    while len(data) < 2 * dim:
+        data += hashlib.blake2b(ID_SALT + word.encode("utf-8") + (b"/%d" % j if j else b""), digest_size=64).digest()
+        j += 1
+    x = [(int.from_bytes(data[2 * i:2 * i + 2], "big") + 0.5) / 32768 - 1 for i in range(dim)]
+    n = math.sqrt(sum(v * v for v in x))
+    return [v / n for v in x]
+
+
+def unit_tags(n):
+    """Tags (..., dim) from integers n in [0, 65536) as `hash_id` makes them from a hash: x = (n + 0.5) / 32768 - 1, length 1.
+    Swap training draws its fresh tags this way, so that nothing in their numbers tells them from a word's own."""
+    x = (n.double() + 0.5) / 32768 - 1
+    return (x / x.norm(dim=-1, keepdim=True)).float()
 
 
 def stop_cut(thr, device):
@@ -796,9 +834,16 @@ class SLM(nn.Module):
         self.c, self.tok = c, BYTES  # tok: the Vocab whose word list `vocab` holds vectors for
         self._table = {}             # see table()
         assert c.words or not c.small_emb, "small byte vectors are projected by the words' matrices"
+        assert not c.id_dim or (c.words and 0 < c.id_dim < c.dw), "a name tag is part of a word's row: give words, and dw above id_dim"
         self.emb = nn.Embedding(c.vocab, c.dw if c.small_emb else c.d)
         if c.words:
-            self.vocab = nn.Parameter(torch.randn(c.words, c.dw) / math.sqrt(c.dw))  # memory, not base weights
+            self.vocab = nn.Parameter(torch.randn(c.words, c.dw - c.id_dim) / math.sqrt(c.dw))  # memory, not base weights; with id_dim the idea part
+            if c.id_dim:
+                # The name tags: made from the word list's spelling whenever the model is given one (`tok`), never saved. Their
+                # length is fixed (`Config.id_scale`): a buffer, saved with the weights and not trained, so that a checkpoint
+                # of the tests that learned it as a weight (code-sp: 0.0773) loads with its own.
+                self.register_buffer("word_ids", torch.zeros(c.words, c.id_dim), persistent=False)
+                self.register_buffer("id_scale", torch.tensor(float(c.id_scale)))
             self.word = nn.Linear(c.dw, c.d, bias=False)
             if c.in_proj:
                 self.word_in = nn.Linear(c.dw, c.d, bias=False)
@@ -846,14 +891,35 @@ class SLM(nn.Module):
             nn.init.zeros_(self.says.weight)
             nn.init.constant_(self.says.bias, -4.0)  # start out saying no thoughts
 
+    @property
+    def tok(self):
+        return self._tok
+
+    @tok.setter
+    def tok(self, value):
+        """The word list. With `id_dim` giving the model its word list makes the words' name tags (`hash_id`)."""
+        self._tok = value
+        if self.c.id_dim and len(value):
+            assert len(value) == self.c.words, f"{len(value)} words for a table of {self.c.words}"
+            with torch.no_grad():
+                self.word_ids.copy_(torch.tensor([hash_id(w, self.c.id_dim) for w in value.words], dtype=torch.float32))
+
     def n_params(self):
-        """Base weights. The vocabulary table is memory and is not counted."""
+        """Base weights. The vocabulary table is memory and is not counted (nor are the name tags and their length: buffers,
+        made from the spelling and fixed)."""
         return sum(p.numel() for name, p in self.named_parameters() if name != "vocab")
 
+    def listed(self):
+        """The words' own vectors, (words, dw): `vocab`, or with `id_dim` each word's idea (`vocab`) followed by its name tag
+        times `id_scale`."""
+        if not self.c.id_dim:
+            return self.vocab
+        return torch.cat((self.vocab, self.id_scale * self.word_ids.to(self.vocab.dtype)), 1)
+
     def vectors(self):
-        """Every token's own vector with `small_emb`, (V, dw): the bytes and protocol tokens, then the words. `table`
+        """Every token's own vector with `small_emb`, (V, dw): the bytes and protocol tokens, then the words (`listed`). `table`
         is these through `word` (or `word_in`, to read them)."""
-        return torch.cat((self.emb.weight, self.vocab))
+        return torch.cat((self.emb.weight, self.listed()))
 
     def table(self, read=False):
         """One vector per token id: the table that scores tokens as outputs or, with `read`, the
@@ -872,10 +938,10 @@ class SLM(nn.Module):
         def build():
             if self.c.small_emb:  # bytes and protocol tokens are `dw` wide like the words, and one product projects them all.
                 return wide(proj(self.vectors()))  # 32-bit, as the table with full-width byte vectors is: the states stay 32-bit where training runs its products in 16
-            return torch.cat((self.emb.weight, proj(self.vocab)))
+            return torch.cat((self.emb.weight, proj(self.listed())))
         if self.training or torch.is_grad_enabled():
             return build()
-        stamp = [(p._version, p.data_ptr(), p.dtype) for p in (self.emb.weight, self.vocab, proj.weight)]
+        stamp = [(p._version, p.data_ptr(), p.dtype) for p in (self.emb.weight, self.vocab, proj.weight) + ((self.id_scale, self.word_ids) if self.c.id_dim else ())]
         if self._table.get(read, (None,))[0] != stamp:
             self._table[read] = stamp, build()
         return self._table[read][1]
@@ -1793,6 +1859,8 @@ def grow(model, words, like=512, noise=0.5):
     how common a word is), with noise to tell the new ones apart: `noise` times the spread of
     those words, unit by unit.
 
+    With `id_dim` this is the idea part; a new word's name tag is made from its spelling, as every word's is (`hash_id`).
+
     How much noise, measured on `v22` taking 4,096 words with nothing trained (20 conversations,
     12 stories): with 0.1 the new words are nearly one vector, and questions asked with them were
     78% right (logic 59%); 2,000 steps mended that for the words training draws (94%) and not
@@ -1812,9 +1880,10 @@ def grow(model, words, like=512, noise=0.5):
 
 def save(model, folder, **extra):
     """Write model.pt (base weights) and, for a model with word tokens, vocab.pt (the word list and
-    its vectors) into `folder`."""
-    weights = {k: v for k, v in model.state_dict().items() if k != "vocab"}
-    torch.save({"cfg": asdict(model.c), "model": weights, **extra}, os.path.join(folder, "model.pt"))
+    its vectors: with `id_dim` the idea parts alone, the tags are made again from the words on load) into `folder`."""
+    weights, cfg = {k: v for k, v in model.state_dict().items() if k != "vocab"}, asdict(model.c)
+    del cfg["id_scale"]  # a name tag's length is the state dict's (`load`): so the code of before 19 November, and of code-sp / code-sf, loads it too
+    torch.save({"cfg": cfg, "model": weights, **extra}, os.path.join(folder, "model.pt"))
     if model.c.words:
         torch.save({"words": model.tok.words, "vectors": model.vocab.detach().cpu()}, os.path.join(folder, "vocab.pt"))
 
@@ -1829,4 +1898,6 @@ def load(path, device="cpu"):
         vocab = torch.load(os.path.join(os.path.dirname(path), "vocab.pt"), map_location=device)
         ck["model"]["vocab"], model.tok = vocab["vectors"], Vocab(vocab["words"])
     model.load_state_dict(ck["model"])
+    if model.c.id_dim:  # the name tag's length is the state dict's (`save` keeps it out of the cfg, as code-sp / code-sf did)
+        model.c.id_scale = model.id_scale.item()
     return model.eval()

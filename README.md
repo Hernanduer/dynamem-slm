@@ -17,16 +17,19 @@ text files through a harness it is trained inside of. It is an experiment in fou
   is turned into an overlay once, stored by name, and the model asks the harness for it with a
   `<load>` call when a question needs it.
 - **Vocabulary as memory.** Common words are single tokens whose vectors sit in a table saved
-  apart from the model. The base weights hold only the projection that reads the table.
+  apart from the model. The base weights hold only the projection that reads the table. A word's
+  row is a learned idea and a name tag made from its spelling, so a word never trained can borrow
+  another's idea and still be written by its own name.
 
 Only the base weights count toward the budget, and 1M is a target to stay close to, not a cap.
-`train.py` builds 1,004,127: two blocks before the loop, word tokens read through a projection
+`train.py` builds 1,013,855: two blocks before the loop, word tokens read through a projection
 of their own, eight passes, thoughts that are read back, a pointer whose keys hold what follows
 a place and which has a place for "nowhere", two heads of keys and values shared by the six
 query heads, a 168-wide memory query with no trained memory matrix beside the overlay, byte
-vectors as wide as the words', and attention that scores normed queries and keys. Overlays,
-memory sets and the vocabulary table (8,192 words x 64 numbers) are memory. How the count got
-here is in `docs/RESULTS.md`, "Base weights over time".
+vectors as wide as the words' (80), and attention that scores normed queries and keys. Overlays,
+memory sets and the vocabulary table (8,192 words x 48 learned numbers; the 32 of a word's name
+tag are made from its spelling) are memory. How the count got here is in `docs/RESULTS.md`,
+"Base weights over time".
 
 ## Layout
 
@@ -40,6 +43,7 @@ here is in `docs/RESULTS.md`, "Base weights over time".
 | `slm/stories.py` | Training data: stories from a text corpus, wrapped as conversation turns |
 | `slm/data.py` | Streams generated conversations into training; builds fixed evaluation sets |
 | `slm/model.py` | The model: prelude blocks, looped core, halt gate, overlay memory, vocabulary table |
+| `slm/swap.py` | Swap training: words of a batch stand in the table as fresh words, their own rows as decoys |
 | `train.py`, `evaluate.py`, `chat.py` | Training, scoring, and an interactive session |
 | `probe.py` | How many facts one overlay holds, and how many loaded sets coexist |
 | `hops.py` | Whether the loop earns its passes: accuracy by number of reasoning steps, pass by pass |
@@ -174,9 +178,20 @@ that it stores what later turns need and skips the filler.
 
 ## Vocabulary
 
-`model.pt` holds the base weights. `vocab.pt`, next to it, holds the word list and one 64-number
-vector per word; `load` reads both. The same projection turns a word's vector into its input
+`model.pt` holds the base weights. `vocab.pt`, next to it, holds the word list and each word's
+idea, 48 learned numbers; `load` reads both. A word's row in the table is its idea followed by its
+name tag: 32 numbers made from its spelling by a hash (`slm.model.hash_id`), never saved, of a
+fixed length (`Config.id_scale`, 1.0). The same projection turns a row into the word's input
 embedding and scores it as an output, so the table is the only place a word's meaning is stored.
+
+Why a tag: two words with one idea are still two words. In training up to 64 words a batch that
+the conversation shows before it asks for them stand in the table as fresh words, with their
+original's idea and a fresh tag (`slm/swap.py`; the original stays as a decoy), so the model learns
+to read and write whatever row stands in the table. From scratch on the mixed text, a word never
+trained and given a known word's idea is written exactly 89.6% of the time (the table of before:
+12.5%; the model's own words 88.5%), at a cost of 0.6 points on the newer test set, of `arith` on
+both sets and of 0.008 bits a character on stories (`docs/RESULTS.md`, "The split table ..."). `train.py --id-dim 0`
+builds the table of before: one learned vector of 64 a word, and no swapping.
 
 Words are atoms to the model: it is not trained to spell them (a known gap). Tasks that work on letters
 (reverse, upper, length, join) are trained on strings that are not on the word list.
@@ -184,7 +199,7 @@ Words are atoms to the model: it is not trained to spell them (a known gap). Tas
 Scoring pushes words that can stand in the same places (two names, two colours) towards each
 other, which makes them hard to tell apart when the model has to find one of them again in its
 context. A new model has a second projection, used only to read words (`Config.in_proj`,
-10,752 more base weights); the table itself stays one vector per word.
+13,440 more base weights for rows of 80); the table itself stays one row per word.
 
 ## Use
 
@@ -203,8 +218,9 @@ context. A new model has a second projection, used only to read words (`Config.i
 Task data is generated on the fly and never stored; `--dump` writes a sample to look at. Stories
 come from a text file of stories separated by `<|endoftext|>` lines (TinyStories).
 
-**The base run.** `train.py` with no options trains a new model of 1,004,127 base weights
-(`train.BASE`) on the 8,192-word list (`slm/words.txt`) and the stories in `data/tinystories/`:
+**The base run.** `train.py` with no options trains a new model of 1,013,855 base weights
+(`train.BASE`, the split table `train.TABLE`, swap training) on the 8,192-word list
+(`slm/words.txt`) and the stories in `data/tinystories/`:
 36,000 steps of 24,576 tokens, in 16-bit, one loop pass compiled, in two stages under a cap of
 100 passes. Until half the steps the chains of thought have up to 7 steps, on which the loop is
 learned; then up to 24, and a token also reads what its own chunk has written. Tasks are drawn
