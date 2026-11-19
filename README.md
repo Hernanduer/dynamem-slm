@@ -2123,10 +2123,11 @@ its control says nothing either way.
 | `exp-mxs-past-g0` | each query head of the loop also reads its token's own earlier passes (`--own-past`; an earlier list of Gemini's). Its control is `exp-mxs-g0`: 89.9 / 89.8 | 1,003,830 | 190,000 / 141,000 | 6.8 / 7.3 GB | 91.7 / 91.5 |
 
 Normed queries and keys with the second end read back apart: the first of these tests whose
-gain is larger than the spread, on both sets (+3.2 and +2.8), and broad: 35 of 46 tasks rise
-and 7 fall on the older set, 38 of 49 and 8 on the run's own. Part of it is the number
-comparisons, which move between runs of this schedule whatever is tested (`var_if` 66 -> 92,
-`numq` 66 -> 97); without those four tasks the mean task still rises 2.6 and 2.8 points. Long
+gain is larger than the spread, on both sets (+3.2 and +2.8), and broad: 33 of 42 tasks rise
+and 5 fall on the older set, 35 of 45 and 7 on the run's own (`runs/diag/by_task.py`). Part of
+it is the number comparisons, which move between runs of this schedule whatever is tested
+(`var_if` 66 -> 92, `numq` 66 -> 97); without those four tasks the mean task still rises 2.9
+points on both. Long
 chains answer right more often at every length (8-11 steps: 94.1% against 76.5% of 68 turns),
 and held-out stories cost 0.751 bits a character against 0.763 (two seeds differ by 0.008).
 It costs 9% of the first stage's speed and 5% of the second's, 0.4-0.5 GB and 321 weights. One
