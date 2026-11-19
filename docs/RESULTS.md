@@ -1951,6 +1951,7 @@ its control says nothing either way.
 | `exp-mxb-f1-g0` | the adopted base, with a given token's loss and its gradient at one of its passes, drawn each step, the others scored for the stop gate alone (`--fed-one`, `runs/diag/o3_checks.py`). Level, and no faster: not adopted (N239) | 1,004,127 | 294,000 / 177,000 | 5.5 / 6.9 GB | 95.0 / 95.4 |
 | `exp-mxh-s2-g0` (at home) | as `exp-mxb-s1-g0`, with the story term read from the state without a gradient into the layers and averaged over every pass after which the gate decided (`code-s2`). Par and faster: **in the tree from 19 November** (N238) | 1,004,127 | at home 169,000 / 96,000 against the base's 151,000 / 86,000 | 5.6 / 6.8 GB | 95.6 / 95.6 |
 | `exp-mxb-ps-g0` | the adopted base, with a size a pass for what the loop's blocks add (`--pass-scale`; Gemini N3). Level, 2,688 more weights, no faster: not adopted (N241) | 1,006,815 | 279,000 / 170,000 | 5.9 / 7.2 GB | 95.5 / 95.7 |
+| `exp-mxh-di-g0` (at home) | the tree after the night with a first pass that names what is asked (the user's idea; `code-gi`; N254, N260). A first reading under the hard 7-pass limit: not adopted | 1,004,127 | at home 133,000 in the first stage, 94,000 in the second | 5.7 / 6.8 GB | 95.5 / 95.2 |
 | `exp-mxh-dp-g0` (at home) | the tree after the night with the three proposals waiting for the user together: 38 more trained wordings, a bare `false` in training, fewer recalls inside the view (`code-gp`; N256). Not adopted: the user's three decisions | 1,004,127 | at home 154,000 in the first stage; the second stage's lap was disturbed (85,000) | 5.7 / 6.8 GB | 96.7 / 96.8 |
 | `exp-mxh-p48-g0` (at home) | the tree after the night with the pointer's keys 48 wide (`--point 48`), the Colab run that never ran. Lower on both sets, 31 and 33 tasks down; not adopted (N252) | 1,014,799 | at home 155,000 in the first stage, 111,000 in the second | 6.1 / 6.6 GB | 94.6 / 94.4 |
 | `exp-mxh-dh-g0` (at home) | the tree as it stands after the night: the above with a chain of thought for boolean expressions (`code-gn9`). Adopted (N247): `bool` 99.5 / 100.0, `solve` 100 / 100 | 1,004,127 | at home 151,000 in the first stage, 108,000 in the second | 5.8 / 6.9 GB | 96.6 / 96.3 |
@@ -2310,6 +2311,52 @@ inside what runs differ by; no task moves by ten points but the two that swing (
 `var_if`). So the cut costs the recalls nothing that shows here; whether the freed turns help
 the rest is not shown by one run. A change of the training mix: not adopted, the user's to
 decide.
+
+**A first pass that names what is asked (19 November, `exp-mxh-di-g0`; notes N254, N260; the
+user's idea, D101).** `code-gi` = the tree after the night (`code-gn9`, hold-outs still in) with one
+change to the chains: every question's reply starts with a pass of its own that says one word for
+the kind of question ("where", "color", "gives", "number", "read", "recall", "math" for a sum, "true"
+...; table `INTENT`) and points nowhere; the chain it had follows. Built under the hard limit of 7
+passes, so 13-19% of `var_if` and `bool_var` turns keep their old chain without the word.
+
+| | `exp-mxh-dh-g0` (the tree) | `exp-mxh-di-g0` |
+|---|---|---|
+| both test sets | 96.6 / 96.3 | 95.5 / 95.2 |
+| tasks up / down | | 12 / 25 and 12 / 26 (mean -1.4 and -1.3); `var_if` 99 -> 91 and 99 -> 87 |
+| trained wordings (two) | 96.7 / 96.4 | 95.1 / 95.0 |
+| wordings never trained (two) | 83.9 / 70.9 | 77.9 / 75.9 |
+| passes a token | 1.29 | 1.33 |
+| stories, bits a character | 0.744 | 0.742 |
+| first stage, tokens a second; peak memory | 151,000; 5.8 GB | 133,000; 5.7 GB |
+| second stage | 108,000; 6.9 GB | 94,000; 6.8 GB |
+
+Wordings never trained, kind by kind (the tree -> with the first pass; turns):
+
+| kind (its word) | first unseen wording | second unseen wording |
+|---|---|---|
+| gives ("gives"), 100 | "which thing gives {}?" 85.0 -> 94.0 | "what do we need for {}?" 4.0 -> 73.0 |
+| with ("with"), 80 | "what comes with {}?" 93.8 -> 98.8 | "what is found with {}?" 38.8 -> 93.8 |
+| var ("number"), 64 | "what number does {} have?" 21.9 -> 90.6 | "the number of {} is?" 96.9 -> 100 |
+| read ("read"), 64 | "what is inside {}?" 96.9 -> 96.9 | "let me see {}" 51.6 -> 96.9 |
+| where ("where"), 64 | "the {} is where?" 93.8 -> 100 | "in what place is the {}?" 25.0 -> 25.0 |
+| color ("color"), 64 | "the {} is what color?" 95.3 -> 98.4 | "what color does the {} have?" 96.9 -> 57.8 |
+| recall ("recall"), 61 | "what did i say {} is?" 93.4 -> 91.8 | "{}, what is it?" 83.6 -> 59.0 |
+| true ("true"), 378 | "is it true that {}?" 92.6 -> 69.8 | "is {} right?" 86.5 -> 82.8 |
+| sum ("math"), 128 | "what comes out of {}?" 35.9 -> 0.0 | "{} gives what?" 55.5 -> 33.6 |
+| cmp, most, has, likes | level (within 3 points) | level |
+
+The first pass is a strong lever on how a question is read, in both directions. Where the kind's
+word is a word of its wordings, the forms without a taught key word are read (4 -> 73, 22 -> 91,
+39 -> 94, 52 -> 97). Where the word stands in no wording ("math") or is also something else ("true"
+is the running value of the true / false chains), unseen forms and trained ones get worse (the
+trained wordings of `true` 99.5 -> 94.2; a sum asked "what comes out of {}?" 36 -> 0), and a
+wording with another kind's frame goes to that kind ("what color does the {} have?" 97 -> 58).
+Overall no gain, a point lower on both sets (inside what two seeds differ by, but `var_if` loses 8
+and 12 points where its turns are split), and 12-13% slower in both stages. Not adopted. What a
+second build would change: the flexible first stage, so that no turn is without its word; a word
+that stands in the wordings for every kind (or no first pass for a kind that has none).
+`reach.txt`'s "said whole" column is not meaningful for this run: it compares with chains that lack
+the new pass.
 
 **The three proposals together (19 November, `exp-mxh-dp-g0`; note N256; a run of the main
 session's own).** `code-gp` = the tree after the night (`code-gn9`) with the three changes that
