@@ -251,8 +251,8 @@ shown; it does not understand free-form English.
 
 ## Where it stands
 
-The base model is the one `train.py` builds. On the short test schedule it answers 95.5% and 95.8%
-of the turns of the two test sets (`colab/exp-mxs-nq-g0`, 18 November 2026).
+The base model is the one `train.py` builds. On the short test schedule it answers 96.6% and 96.3%
+of the turns of the two test sets (`exp-mxh-dh-g0`, 19 November 2026).
 
 Results are not kept in this file:
 
