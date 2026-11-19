@@ -40,7 +40,7 @@ inside the cell.
 6. When all three are scored, on Drive and pulled: the runtime is released.
 
 `pack/` holds the queue and its list as text. To change the list before the cell is used, edit
-`pack/chain9.list` and make the cell again (the script is in the commit that added this file); on a
+`pack/chain9.list` and make the cell again (`python3 runs/colab/next/build_cell.py`); on a
 running queue, `chain9.list` on the runtime is read again before every job.
 
 Not in the queue, and why: a run of the current tree on Colab. The three compare inside the code of
