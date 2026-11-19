@@ -7,7 +7,7 @@ test results into a separate file"). "Below" and "above" in it mean within this 
 
 It is long and is not meant to be read through: find a run or a topic with
 `rg -n "NAME" docs/RESULTS.md` and read that part. New results are added under the topic they
-belong to; the newest work is "Two reviews of the model's cost" and, after it, "Outside benchmarks: the first scores". What is in force now is not
+belong to; the newest work is "Two reviews of the model's cost" and, after it, "Outside benchmarks: the first scores" and "Words outside the list". What is in force now is not
 here: see `README.md` and `tools/pm.sh resume`.
 
 ## Base weights over time
@@ -2753,6 +2753,71 @@ Files: `build/bench/dh-dp/` (the tables by group, ten sample replies each, `trai
 checkpoint on the same items: `runs/diag/bench/run_all.sh CODE_FOLDER CKPT TAG [A]`, then
 `runs/diag/bench/report.py build/bench dh TAG babi proofwriter stepgame boxes clutrr mctest` (it
 rewrites the tables: copy them first). 15 minutes on four CPU threads for every wording.
+
+**Words outside the list: a vector instead of bytes, nothing trained (19 November; the user:
+"have a model that can use words like "exceptional" and "incorporate" without specifically learning
+them ... sets of vocabulary can be swapped in and out as needed and the model only needs the idea of
+the words", D106).** Gemini Neon was asked how to organise this
+(`docs/reviews/2026-11-19-vocabulary-sets-gemini-neon.md`: a word's vector split into an idea and a
+name tag made from its spelling, a head that copies from the window, definitions composed by the
+model, a store with an index and a table of active words in the harness, training that swaps words
+for fresh ones). Its measurements were then repeated here on `exp-mxh-dn-g0`, on the CPU, with
+nothing trained (`runs/diag/vocab/`, outputs in `build/vocab/`). An unseen word gets the vector
+`|s| * (a * s^ + sqrt(1 - a^2) * u^)`: `s` the vector of a known near word ("exceptional" from
+"amazing", "sandra" from "mary"), `u^` a random direction at right angles to it.
+
+| a (cosine to the near word) | written exactly (192 questions) | given back from memory, at once / past the window (16) | loss added for each unseen word in stories |
+| --- | --- | --- | --- |
+| known words, asked the same way | 94% | 14 / 11 | |
+| what `grow` draws for a new word | 4% | 1 / 1 | |
+| 0 (a random vector) | 76% | 13 / 12 | +12.1 nats |
+| 0.5 | 85% | 14 / 12 | +4.2 |
+| 0.8 | 89% | | +1.5 |
+| 0.85 | 87% | 14 / 12 | |
+| 0.9 | 85% | | +0.84 |
+| 0.95 | 80% | 13 / 12 | +0.54 |
+| 1.0 (the near word's own vector) | 22% | | +0.45 |
+
+- Writing: 16 unseen words in 12 question forms whose answer is the word (where, who, if, var_if,
+  order, either, gives; four of them with the near word in the prompt as a decoy), exact reply. Only
+  at 1.0 does the model write the near word instead (137 of 192); at 0.95 it does so 22 times.
+- Memory: "Remember that NAME color is WORD", asked again at once, or after 22 other turns (459
+  tokens: through the overlay). Nearly every miss is the reply "unknown", for known words too.
+- Stories: 400 held-out SimpleStories with four or more of the 16 near words, each replaced by its
+  unseen partner; the loss counts predicting the word and reading on after it. With the unseen words
+  spelled in bytes, as an unlisted word is today, the same text costs 1.049 bits a character; with
+  vectors 1.059 at 0, 1.005 at 0.5, 0.986 at 0.8, 0.981 at 0.9, 0.978 at 1.0.
+- So one 64-number vector at 0.8-0.9 already carries the meaning and the exact word, with no new
+  base weights. Gemini's trade-off between the two is there, but only very near 1.0 (it had 14
+  questions). What `grow` gives a new word (the rare words' mean with noise) cannot be written.
+- Endings: over every pair (stem, stem + ending) of the list, the pair left out, adding the table's
+  mean shift to the stem puts the inflected form first for 51% of 176 pairs with -ing (16% without
+  the shift), 39% of 217 with -ed (8%), 33% of 500 with -s (11%), 11-13% with -er and -ly. Gemini
+  reported 11, 7 and 10 of 12.
+- Many words active at once (extra words at 0.85 from random known words, stories without them,
+  2.184 nats a token): 16 extra 2.185, 256 extra 2.238, 1,024 extra 2.400, 2,048 extra 2.539. Words
+  switched on when a prompt holds them cost nothing; whole sets of hundreds do.
+
+The outside benchmarks again, with their unlisted words given vectors this way at 0.85
+(`runs/diag/vocab/near_words.py`: the stem with the ending's shift where the list has the stem; a
+table written by hand for the four small benchmarks, standing in for a thesaurus; a known person's
+name for a word that is always capitalised; the rest stays bytes). Same model, same items, wording
+A, exactly right in percent:
+
+| | bAbI | ProofWriter | StepGame | boxes | CLUTRR | MCTest |
+| --- | --- | --- | --- | --- | --- | --- |
+| most frequent answer | 32.9 | 55.1 | 17.8 | 29.3 | 22.8 | 26.5 |
+| `exp-mxh-dn-g0`, unlisted words in bytes | 1.4 | 20.7 | 0.0 | 0.0 | 0.0 | 0.0 |
+| ... with vectors for them | 5.2 | 23.5 | 0.0 | 0.0 | 0.0 | 0.2 |
+| words spelled in bytes, before -> after | 13.4% -> 0.9% | 3.1% -> 0 | 9.7% -> 0 | 7.7% -> 0 | 18.5% -> 2.7% | 4.7% -> 1.7% |
+| replies that run to the 64-token limit | 43% -> 22% | 28% -> 20% | 96% -> 95% | 59% -> 30% | 95% -> 53% | 84% -> 80% |
+
+bAbI's gain is in two yes / no groups (qa17, positions, 11 -> 32; qa18, sizes, 2 -> 33) and in who gave
+what to whom (qa5, 1 -> 11); "Sandra" and "Daniel" are now written as answers (143 and 62 times). CLUTRR's most frequent replies turn from
+"That's a great idea" into names: it answers who, where the relation is asked ("grandson" and
+"nephew" are still outside the list). So the missing words were one obstacle, the one that sent the
+model into story voice, and not the main one: the forms of these questions are still foreign to it.
+The spread is the binomial's: about 1.4 points for a benchmark.
 
 ## Earlier results (15 November: four passes, the first task list)
 
