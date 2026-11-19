@@ -30,7 +30,7 @@ KW = dict(d=48, n_head=4, mlp=96, chunk=16, dk=32, dv=16, max_loops=3, expand=25
 CASES = [dict(), dict(near=False), dict(cap=12), dict(cap=12, read_gate=True), dict(turn_decay=True), dict(turn_decay=True, cap=12),
          dict(own_past=True), dict(block_keys=True, cap=12), dict(thr="each"), dict(cap=12, thr="each")]
 MORE = eval("dict(" + os.environ.get("O6_KW", "") + ")")  # switches for every case, e.g. O6_KW="anchor=True, halt_delta=True": code-n3 (dump) against code-c2
-CASES = [{**kw, **MORE} for kw in CASES if all(k == "thr" or k in Config.__dataclass_fields__ for k in kw)]
+CASES = [{**kw, **MORE} for kw in CASES if all(k == "thr" or k in Config.__dataclass_fields__ for k in kw) and not (kw.get("own_past") and MORE.get("static_kv"))]  # those two do not go together
 NEW = "few = " in inspect.getsource(SLM.step)
 COUNT = {"some": 0, "all": 0}
 
