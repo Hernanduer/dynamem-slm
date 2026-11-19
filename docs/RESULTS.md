@@ -1951,6 +1951,7 @@ its control says nothing either way.
 | `exp-mxb-f1-g0` | the adopted base, with a given token's loss and its gradient at one of its passes, drawn each step, the others scored for the stop gate alone (`--fed-one`, `runs/diag/o3_checks.py`). Level, and no faster: not adopted (N239) | 1,004,127 | 294,000 / 177,000 | 5.5 / 6.9 GB | 95.0 / 95.4 |
 | `exp-mxh-s2-g0` (at home) | as `exp-mxb-s1-g0`, with the story term read from the state without a gradient into the layers and averaged over every pass after which the gate decided (`code-s2`). Par and faster: **in the tree from 19 November** (N238) | 1,004,127 | at home 169,000 / 96,000 against the base's 151,000 / 86,000 | 5.6 / 6.8 GB | 95.6 / 95.6 |
 | `exp-mxb-ps-g0` | the adopted base, with a size a pass for what the loop's blocks add (`--pass-scale`; Gemini N3). Level, 2,688 more weights, no faster: not adopted (N241) | 1,006,815 | 279,000 / 170,000 | 5.9 / 7.2 GB | 95.5 / 95.7 |
+| `exp-mxh-da-g0` (at home) | the tree with the yes / no questions of `passage` pointing, and the open text cleaned (`code-da`). Adopted (N243): passage 89.8 -> 97.5 and 93.1 -> 98.4, above every run before it | 1,004,127 | at home 153,000 in the first stage, 100,000 in the second | 5.8 / 7.0 GB | 95.9 / 95.9 |
 | `exp-mxh-t1-g0` (at home) | the tree of 19 November as a whole: the base with dialogue turns and the story weighting together (`code-t1`). Lower than either alone, inside the spread: open (N242) | 1,004,127 | at home 153,000 in the first stage, undisturbed laps | 5.8 / 6.8 GB | 94.0 / 94.3 |
 | `exp-mxs-ne-g0` | the pointer's second end read back through a shuffle of its own, and nothing else, on the code with the exact rewrites (`code-c1 --ortho-end`; Gemini). Its control is `exp-mxs-o1-g0`. Not adopted | 1,003,806 | 288,000 / 181,000 | 5.3 / 6.2 GB | 92.1 / 92.4 |
 | `exp-mxs-ni-g0` | attention's queries and keys normed, the pointer's too; the pointer's second end read back through a shuffle of its own (`code-n2 --qk-norm --ortho-end`; Gemini) | 1,004,127 | 217,000 / 160,000 | 5.9 / 6.5 GB | 95.2 / 94.9 |
@@ -2122,10 +2123,47 @@ The dialogue turns' gain on wordings never trained did not repeat at its size ei
 first column against 87.2 the first time (thirteen runs without the change: 73.0-83.9, mean 77.6).
 The data runs that start from this tree are read against this run and against each other.
 
-Queued on Colab, each on the adopted base with one thing more, against `exp-mxs-nq-g0` (their rows
-come here): a write key of its own (`exp-mxb-wr`);
-a pointer 48 wide (`exp-mxb-p48`); one set of keys and values a token in the loop
-(`exp-mxb-m2`). Measured and not worth
+**The yes / no questions of a passage point, and the open text cleaned (19 November,
+`exp-mxh-da-g0`; note N243; a review's items 1 and 5, `docs/reviews/2026-11-19-data-gemini-neon.md`).**
+Two changes to the data in one run from the tree, same seed and schedule as `exp-mxh-t1-g0`. In
+`passage`, a yes / no question used to have its passes say what the passage says, with nothing
+pointed at, and the answer had to compare; now the passes point at the thing in its sentence, at
+what the sentence says of it, and at that in the question, or nowhere (the layout of `exists` and
+`cond`). Only chains changed: prompts, answers and masks are the same token for token
+(`runs/diag/g1_checks.py`). In the open text, a dialogue's lines lose the speaker's name ("Mom:",
+a fifth of the dialogues' tokens with the quotes), the split of an instruction from its reply is
+a better rule (wrong for 10.1% of 51,458 instructions, before 23.0%; `runs/diag/g5_checks.py`), and
+textbook pieces, book pages and texts of unrelated sentences are asked for as lessons, pages and
+lines, not as stories.
+
+| | `exp-mxh-t1-g0` (the tree) | `exp-mxh-da-g0` | the eight runs of that night before the tree |
+|---|---|---|---|
+| both test sets | 94.0 / 94.3 | 95.9 / 95.9 | 93.3-95.6 / 93.6-95.8 |
+| `passage` (443 and 379 turns) | 89.8 / 93.1 | 97.5 / 98.4 | 79.0-93.5 / 82.8-92.9 |
+| `passage`, the model's own files kept | 51.7 / 87.6 | 58.9 / 91.8 | |
+| `passage` with held-out words (93 turns) | 82.8 | 87.1 | |
+| all tasks with held-out words | 83.8 | 85.3 | |
+| wordings never trained | 80.5 / 72.4 | 85.3 / 81.0 | 73.0-87.2 / 66.6-81.4 |
+| stories, bits a character | 0.741 | 0.740 | 0.744-0.772 |
+| chains of 4-7, 8-11, 12-15, 16+ steps answered | 89.3 / 89.7 / 87.1 / 95.0 | 96.5 / 94.1 / 93.5 / 90.0 | |
+| first stage, tokens a second; peak memory | 153,000; 5.7 GB | 153,000; 5.8 GB | |
+| second stage | disturbed; 6.7 GB | 100,000; 7.0 GB | |
+
+`passage` is above every earlier run on both sets by 4 and 5 points (the tree's own run
+included), on 443 and 379 turns: that is the chain. Against the tree 32 of 42 and 23 of 45 tasks are up (mean +1.8 and +1.3); down 10
+or more are `order` 96 -> 86 on the older set and `sort` 38 -> 27 on the newer, two tasks that
+move that much between seeds. The rest of the rise (about 1.5 points of 1.9 are not `passage`)
+cannot be told from the tree's own run having been a low draw; this run is the highest of all
+on both sets. What the cleaning of the open text does by itself is not separated in this run:
+stories and unseen wordings are level with the best before, and nothing fell. (`text_loss.py`
+on held-out dialogues does not judge it: it reads them as stories with the speakers' names, the
+layout this model no longer sees.) Both are adopted together as tested. Not measured: the
+review's own layout of the chain, with the last two passes as one.
+
+Not run: the Colab runtime ended by itself at about 02:00 on 19 November, in the first stage of
+`exp-mxb-wr` (a write key of its own, `--write-rank 16`); a pointer 48 wide (`exp-mxb-p48`) and one
+set of keys and values a token in the loop (`exp-mxb-m2`, `codem2 --static-kv`) never started. The
+three are paused in the records. Measured and not worth
 building (the Opus review): a cheaper exact top-k, FlexAttention for the chunked attention, the
 read's gradient in one buffer.
 

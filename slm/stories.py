@@ -30,27 +30,75 @@ COMMON = 400  # words listed before this rank are too common to make a topic
 # data/mix/mix1-train.txt holds its sources one after another (mix1.manifest.json), so a text's number says its source:
 # the number of texts in the file -> (the first text after a part, how the part's texts are given). A corpus that is not
 # listed here is stories, as before.
-PARTS = {700181: ((449980, "story"), (560005, "talk"), (611463, "ask"), (700181, "story"))}  # TinyStories and SimpleStories; TinyDialogues; TinyHelen's instructions; the rest (the file's last text is empty: 700,180 texts)
+# What is no story is no longer asked for as one, and the turns are cleaned (19 November; a review's item 5,
+# docs/reviews/2026-11-19-data-gemini-neon.md; measured on the file by runs/diag/g5_checks.py):
+#     <user>Sweetie, that box looks too heavy for you. Let me help.<asst>No, I can do it! I'm strong!<eot>
+#     <user>explain boxes and circles<asst>Lesson: Learning about Boxes and Circles\n## Chapter 1: What is a Box? ...<eot>
+#     <user>write some lines about grocery<asst>I feel like going to sleep.\nCan you lend me your lighter? ...<eot>
+# Why. "Mom:" and "Child:" and the quotes around a whole line were a fifth of the dialogues' tokens (16.9% and 2.5%), and
+# the names (sibling, babysitter, grandparent) the most frequent words spelled in bytes of the whole text. The line after
+# an instruction was taken for its input by length alone, which gave the user the reply's first line or the reply the
+# input in 23.0% of the 51,458 instructions (`reply`: 10.1%). And "tell a story" was also asked of 17,111 pieces of
+# textbooks, of 60,000 texts of 12 sentences that have nothing to do with each other and of 11,606 pieces of books and
+# of film talk, so that it did not ask for a story only. (The manifest counts the last three together: the first textbook,
+# text 623,069, was found by reading the texts around it.)
+PARTS = {700181: ((449980, "story"), (560005, "talk"), (611463, "ask"), (623069, "page"), (640180, "lesson"), (700181, "lines"))}  # TinyStories and SimpleStories; TinyDialogues; TinyHelen's instructions, its film talk and books in pieces, its textbooks in pieces; Tatoeba's sentences, 12 a text (the file's last text is empty: 700,180 texts)
+# How a text that is no exchange is asked for: three plain ways, and the ways that name words of it. The words are words
+# of the 4,096-word list ("sentences" is in no list: nine bytes a request, so they are "lines").
+ASKED = {"story": (("tell a story", "write a story", "story"), ("tell a story about ",)),
+         "page": (("write a page", "a page of a book", "page"), ("write a page about ",)),
+         "lesson": (("teach me something", "give a lesson", "lesson"), ("explain ", "teach me about ")),
+         "lines": (("write some lines", "give some lines", "lines"), ("write some lines about ", "give some lines about "))}
+NAME = re.compile(r"^[^:]{1,30}:\s*")  # who says a line of a dialogue: "Mom: ", "Older Sibling: "
+ASIDE = re.compile(r"\*[^*]*\*|\([^)]*\)")  # what is done and not said: *giggles*, (Dad enters the room)
+ITEM = re.compile(r"\d+[.)]|[-*•] ")  # a line of a list
 
 
 def given(corpus, i):
-    """How text i of the corpus is given: "story", "talk" (lines said in turn) or "ask" (an instruction and what it gets)."""
+    """How text i of the corpus is given: "talk" (lines said in turn), "ask" (an instruction and what it gets), or as what
+    is asked for: "story", "page" (a piece of a book), "lesson", "lines" (sentences, each for itself)."""
     for end, how in PARTS.get(len(corpus), ()):
         if i < end:
             return how
     return "story"
 
 
+def said(line):
+    """What a line of a dialogue says: without the speaker's name, without what is done and not said, without the quotes
+    around the whole of it. Nothing for a line that no speaker is named for (what happens in between, a row of dashes,
+    the rest of a line the file cut) and for one in which nothing is said."""
+    line, named = NAME.subn("", ASIDE.sub(" ", line).strip())
+    line = " ".join(line.split())
+    if line[:1] == line[-1:] == '"' and line.count('"') == 2:
+        line = line[1:-1].strip()
+    return line if named and re.search(r"\w", line) else ""
+
+
+def reply(lines):
+    """The line of an instruction's text at which the reply starts. The file has the instruction, in a third of the texts
+    a line that it is to be done to, and the reply, one below the other with nothing to tell them apart
+    (runs/colab/mix_text.py). So the second line is the reply's when nothing follows it, when it is a line of a list or
+    ends in a colon ("Here are some ways:"), or when, in a text of more than three lines, it takes up more than three in
+    ten of the instruction's longer words, as a reply does. (In a text of three lines the second is the input 13 times
+    in 14. An input of several lines, 3.8% of the texts, is cut after its first.)"""
+    if len(lines) == 2 or ITEM.match(lines[1]) or lines[1].endswith(":"):
+        return 1
+    asked, taken = (set(re.findall(r"[a-z]{4,}", line.lower())) for line in lines[:2])
+    return 1 if len(lines) > 3 and 10 * len(asked & taken) > 3 * len(asked) else 2
+
+
 def pairs(r, text, how, tok):
-    """What the user says and what is answered, for a text given as `how`: one pair for a story or an instruction, a pair
-    for every two lines of a dialogue (from its first line or its second, drawn: either speaker is answered)."""
+    """What the user says and what is answered, for a text given as `how`: one pair for an instruction and for a text that
+    is asked for, a pair for every two lines of a dialogue that are said one after the other (from its first line or its
+    second, drawn: either speaker is answered)."""
     lines = text.split("\n")
-    if how == "ask" and len(lines) > 1:  # the instruction, with what it is to be done to when a short line of that follows
-        cut = 2 if len(lines) > 2 and len(lines[1]) <= 60 else 1
+    if how == "ask" and len(lines) > 1:
+        cut = reply(lines)
         return [("\n".join(lines[:cut]), "\n".join(lines[cut:]))]
     if how == "talk" and len(lines) > 2:
-        return [(lines[k], lines[k + 1]) for k in range(r.randrange(2), len(lines) - 1, 2)]
-    return [(request(r, text, tok), text)]
+        lines = [said(line) for line in lines]
+        return [(lines[k], lines[k + 1]) for k in range(r.randrange(2), len(lines) - 1, 2) if lines[k] and lines[k + 1]]
+    return [(request(r, text, tok, how), text)]
 
 
 class Corpus:
@@ -82,19 +130,24 @@ class Corpus:
         return "\n".join(filter(None, (" ".join(line.split()) for line in text.translate(TIDY).split("\n"))))
 
 
-def request(r, text, tok):
-    """What the user asked for: a story, half the time about up to three of its less common words."""
-    if r.random() < 0.5:
-        return r.choice(("tell a story", "write a story", "story"))
+def request(r, text, tok, how="story"):
+    """What the user asked for: a story (or a page, a lesson, some lines), half the time about up to three of its less
+    common words. Where there are two ways to name the words, the number already drawn says which: no number more is
+    drawn than for a story, so a seed gives the same texts and the same stories as before."""
+    plain, about = ASKED.get(how, ASKED["story"])
+    x = r.random()
+    if x < 0.5:
+        return r.choice(plain)
     topics = sorted({w for w in re.findall(r"[a-z]+", text.lower()) if tok.ids.get(w.encode(), 0) >= VOCAB + COMMON})
     if not topics:
-        return "tell a story"
-    return "tell a story about " + " and ".join(r.sample(topics, min(len(topics), r.randint(1, 3))))
+        return plain[0]
+    return about[int(4 * x) % len(about)] + " and ".join(r.sample(topics, min(len(topics), r.randint(1, 3))))
 
 
 def story_conv(r, corpus, max_len, tok):
-    """Open text as turns, filling max_len tokens; the last one is cut off where the room ends. A story is one turn;
-    a dialogue is a turn for every two of its lines and an instruction a turn of its own (`pairs`)."""
+    """Open text as turns, filling max_len tokens; the last one is cut off where the room ends. A story (a page, a lesson,
+    a text of lines) is one turn; a dialogue is a turn for every two of its lines and an instruction a turn of its own
+    (`pairs`)."""
     turns, n = [], 1
     while n < max_len - 8:
         text = ""

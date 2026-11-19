@@ -240,6 +240,21 @@ def first(w, prompt, form=None):
     return prompt[:len(prompt) - len(q)] + (form.format(*about) if form else WORDED[kind][0].format(*about) if kind else about[0])
 
 
+def mention(w, k):
+    """Where thing `k` of the question just asked stands in it: a character of `w.q[2]`, the question as it was worded and
+    styled (`ask`). None where that cannot be told: no wording of its kind gives the question back, or two give it
+    back with the thing in different places.
+
+    It is looked for by the wordings and not by the thing's own letters, which can stand in a question twice: "is the
+    orange orange?", or a name that is also the word before the question ("Well, does Well have the ball?")."""
+    kind, about, q = w.q
+    found = set()
+    for form in WORDED[kind] if kind else ():
+        whole, at = form.format(*about), form.format(*("\0" if i == k else x for i, x in enumerate(about))).find("\0")
+        found |= {len(q) - len(text) + at for text in (whole, whole.removesuffix("?")) if at >= 0 and q.lower().endswith(text.lower())}
+    return found.pop() if len(found) == 1 else None
+
+
 def follow(nxt, at, goal=None):
     """Everything `at` leads to under the links `nxt`, one link at a time, as far as `goal` or the
     end. This is the chain of thought for a question about links."""
@@ -1571,7 +1586,33 @@ def passage(w, apart=None):
     find out whether it was there; whether it is, is now what the pointer finds, as for a file
     in a listing (`t_exists`), and not a judgement of a pass's state. The passes after the first
     say what they said before and do not point (QUIET). A model that reads bytes is asked as
-    before."""
+    before.
+
+    From 19 November a yes / no question points too, and its answer is what the pointer finds.
+    Until then its passes said what the passage says and the answer had to compare that with
+    what the question names, with nothing pointed at. A review of that day
+    (docs/reviews/2026-11-19-data-gemini-neon.md, item 1) counted, for a model that answers
+    who / what color / where 97-100% of the time: "is the ball red?" 54% right, "does Tom have
+    the ball?" 45%, "is the cat in the box?" 82%, "does Tom like eggs?" 77-82%, and the thoughts
+    all right in 44 of the 47 wrong answers: the value was found and the comparison was the
+    guess. Now, for a model that reads words:
+        the first pass says what the question is about (the thing, the animal; of a liking, the
+        person) and points at it in the sentence that says the fact: the first pass of a who /
+        what color / where question (and the giver of a thing that changed hands comes next,
+        said and not pointed, as in "who has the ball?");
+        the next says what that sentence says of it and points at it there: the colour, the
+        owner, the food, the place (pointed at whole, its first two words said; a name is said
+        as a word and pointed at after its <cap>, so a pass says what it points at);
+        the last says that again and points at it in the question, or at nothing where the
+        question names another.
+    The answer is yes where the last pass found a place and no where it did not (of a liking:
+    it does not say), as a file is listed or not (`t_exists`) and a word is in a file or not
+    (`t_cond`). The place in the question is found after the question is worded (`mention`).
+    The review wrote the last two passes as one: a pass that says the colour and points at it
+    in the question. That pass would look the colour up and point by what it has just found,
+    which is the pass that pointed worst where it was tried (57-82% against 94-97%, see
+    `valued`); in `t_exists` and `t_cond` the pass that matches has what it matches read back
+    from the pass before. Which of the two layouts is better is NOT measured."""
     r = w.r
     n = r.randint(2, 5)
     people = r.sample(w.open("name", PEOPLE) if r.random() < 0.75 else w.open("word", PEOPLE), n + 1)  # a name can be any word: 185 names are a list to learn
@@ -1586,29 +1627,33 @@ def passage(w, apart=None):
     color, owner, where, likes = {}, {}, {}, {}  # what the passage says, by kind of fact
     gone = {}                                    # thing -> who gave it away
     src = {}                                     # (kind of fact, what it is about) -> the sentence that says it, and where in it the thing stands
+    val = {}                                     # ... -> that sentence, and where in it stands what it says of the thing: the colour, the owner, the place, the food
     for i in range(n):
         who, thing, k = cap(people[i]), things[i], lean if r.random() < 0.4 else r.randrange(4)
         if k == 0:
             said.append(f"{who} has {'an' if colors[i][0] in 'aeiou' else 'a'} {colors[i]} {thing}.")
             color[thing], owner[thing] = colors[i], who
             src["color", thing] = src["owner", thing] = i, len(said[-1]) - 1 - len(thing)
+            val["color", thing], val["owner", thing] = (i, len(said[-1]) - 2 - len(thing) - len(colors[i])), (i, 0)
         elif k == 1:
             said.append(f"The {animals[i]} is {spots[i]}.")
             where[animals[i]] = spots[i]
-            src["where", animals[i]] = i, 4
+            src["where", animals[i]], val["where", animals[i]] = (i, 4), (i, len(said[-1]) - 1 - len(spots[i]))
         elif k == 2:
             said.append(f"{who} likes {foods[i]}.")
             likes[who] = foods[i]
-            src["likes", foods[i]] = i, len(said[-1]) - 1 - len(foods[i])
+            src["likes", foods[i]] = val["liker", who] = i, len(said[-1]) - 1 - len(foods[i])
+            src["liker", who] = i, 0  # "does Tom like eggs?" is asked of Tom
         else:
             said.append(f"The {thing} is {colors[i]}.")
             color[thing] = colors[i]
-            src["color", thing] = i, 4
+            src["color", thing], val["color", thing] = (i, 4), (i, len(said[-1]) - 1 - len(colors[i]))
     if owner and r.random() < 0.3:  # it changes hands: the last sentence about it counts
         thing = r.choice(sorted(owner))
         said.append(f"{owner[thing]} gave the {thing} to {cap(people[n])}.")
         gone[thing], owner[thing] = owner[thing], cap(people[n])
         src["owner", thing] = len(said) - 1, said[-1].index(" gave the ") + len(" gave the ")
+        val["owner", thing] = len(said) - 1, len(said[-1]) - 1 - len(owner[thing])
     hands = {t: ([gone[t].lower()] if t in gone else []) + [p.lower()] for t, p in owner.items()}  # who had it, in turn
     alike = lambda a: sum(s.split()[0] == where[a].split()[0] for s in where.values()) > 1
     # (task, question, answer, thoughts, the fact it asks for: its kind and what it is about)
@@ -1617,7 +1662,7 @@ def passage(w, apart=None):
     wh += [("who" if len(likes) > 1 else "", f"who likes {f}?", p, [f, p.lower()], ("likes", f)) for p, f in likes.items()]
     wh += [("where" if alike(a) else "", f"where is the {a}?", s, [a] if len(w.tok) else [], ("where", a)) for a, s in where.items()]
     wh += [("", f"what does {p} have?", t, [], None) for t, p in owner.items()] + [("", f"what does {p} like?", f, [], None) for p, f in likes.items()]
-    mine, about = [x for x in wh if x[0] == (apart or "")], None
+    mine, about, fact = [x for x in wh if x[0] == (apart or "")], None, None
     lost = []  # (task, question, thoughts, the thing stands in the passage): the same questions about what the passage does not say
     if len(w.tok):
         absent = [x for x in r.sample(pool, min(len(pool), 2 * n)) if x not in things + animals + near][:1]
@@ -1642,12 +1687,14 @@ def passage(w, apart=None):
                 if apart or not (q.startswith("who") and r.random() < HARD):  # a "who" with one candidate
                     break
     else:  # yes or no: half are true; a false one takes what the passage says of another
-        kinds = [(d, ask) for d, ask in ((color, "is the {0} {1}?"), (owner, "does {1} have the {0}?"), (where, "is the {0} {1}?"), (likes, "does {0} like {1}?"))
+        kinds = [(d, ask, kind) for d, ask, kind in ((color, "is the {0} {1}?", "color"), (owner, "does {1} have the {0}?", "owner"),
+                                                     (where, "is the {0} {1}?", "where"), (likes, "does {0} like {1}?", "liker"))
                  if len(set(d.values())) > 1]
         if not kinds:  # no kind of fact is said of two: a false value would be one the passage does not hold, and "it stands
             return passage(w)  # in the passage" told yes from no at 67-75% (until 17 November such a value came from the lists)
-        facts, ask = r.choice(kinds)
+        facts, ask, kind = r.choice(kinds)
         key, yes = r.choice(sorted(facts)), r.random() < 0.5
+        fact = kind, key
         others = sorted(set(facts.values()) - {facts[key]})
         if facts is owner and key in gone and r.random() < 0.7:
             others = [gone[key]]
@@ -1655,11 +1702,23 @@ def passage(w, apart=None):
         # so of a liking the passage does not state it says nothing, as for "who likes eggs?" when nobody is said to
         q, a = ask.format(key, facts[key] if yes else r.choice(others)), "yes" if yes else "it does not say" if facts is likes and len(w.tok) else "no"
         steps = [key] + hands[key] if facts is owner else [key, facts[key]] if facts is color else facts[key].split()[::2] if facts is where else [facts[key]]
-    prompt = reword(w, " ".join(said) + " " + q, PASSAGE, 0.5)  # the passage stays as it is: the place below is in it
+    prompt = reword(w, " ".join(said) + " " + q, PASSAGE, 0.5)  # the passage stays as it is: the places below are in it
+    start = lambda i: sum(len(x) + 1 for x in said[:i])  # where sentence i starts
     if about and about != NOWHERE:  # where the thing asked about stands in the sentence that answers the question
         i, at = src[about]
-        about = place(w, prompt, sum(len(x) + 1 for x in said[:i]) + at, about[1]) if len(w.tok) else None
-    think(w, steps, spots=[about] + [QUIET] * (len(steps) - 1) if about and steps else None)
+        about = place(w, prompt, start(i) + at, about[1]) if len(w.tok) else None
+    spots = [about] + [QUIET] * (len(steps) - 1) if about and steps else None
+    if fact and len(w.tok):  # yes or no: what the question is about, (who gave it away,) what the passage says of it, and that again in the question
+        def stands(at, x):  # where x stands in the prompt; of a name, its word without the <cap> before it: a pass says what it points at
+            found = place(w, prompt, at, x)
+            return found and (found[1] + 1 - len(w.tok.enc(x.lower())), found[1])
+        (i, at), (j, to), what, asked = src[fact], val[fact], facts[key], mention(w, 0 if fact[0] == "owner" else 1)  # ("does Tom have the ball?": the owner comes first)
+        here = NOWHERE if not yes else asked is not None and stands(len(prompt) - len(w.q[2]) + asked, what)
+        gave = hands[key][:-1] if fact[0] == "owner" else []
+        found = [stands(start(i) + at, key)] + [QUIET] * len(gave) + [stands(start(j) + to, what), here]
+        if all(found):  # (a place that is not the step's own tokens: the thoughts as they were, and no pointing)
+            steps, spots = [key.lower()] + gave + [what.lower()] * 2, found
+    think(w, steps, spots=spots)
     return prompt, say(a)
 
 

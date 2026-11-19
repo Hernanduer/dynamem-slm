@@ -1583,13 +1583,17 @@ def test_passages_use_listed_words_and_hold_their_answers():
         answer, prompt = policy(None), T.first(w, prompt)
         if answer in ("yes", "no"):  # its thoughts are words of the passage: what it says about the thing asked
             assert 1 <= len(w.trace[0]) <= STEPS and all(WORDS.dec(list(item)).strip() in prompt[:prompt.rindex(". ") + 1].lower() for item in w.trace[0])
+            # (from 19 November) ... each pointed at where it stands, the last in the question: found there for yes, nowhere for no
+            assert len(w.spots[0]) == len(w.trace[0]) >= 3 and w.trace[0][-1] == w.trace[0][-2] and (w.spots[0][-1] == T.NOWHERE) == (answer == "no")
+            assert all(spot not in (T.NOWHERE, T.QUIET) for spot in (w.spots[0][0], w.spots[0][-2]))
         assert all(word.lower() in WORDS for word in re.findall("[A-Za-z]+", prompt)) and len(WORDS.enc(prompt)) <= 64
         passage = prompt[:prompt.rindex(". ") + 1]
         yes, no = yes + (answer == "yes"), no + (answer == "no")
         if answer == "it does not say" and prompt[len(passage) + 1:].lower().startswith("does "):  # a liking the passage does not state: it says
             who, food = re.fullmatch(r"does (\w+) like (\w+)\?", prompt[len(passage) + 1:].lower()).groups()  # what they do like, and that somebody else likes this
             liked = dict(re.findall(r"(\w+) likes (\w+)\.", passage.lower()))
-            assert liked[who] != food and food in liked.values() and [WORDS.dec(list(item)).strip() for item in w.trace[0]] == [liked[who]] and not w.spots
+            assert liked[who] != food and food in liked.values()  # (from 19 November: the person, what they like, and that again, which the question does not name)
+            assert [WORDS.dec(list(item)).strip() for item in w.trace[0]] == [who, liked[who], liked[who]] and len(w.spots[0]) == 3 and w.spots[0][-1] == T.NOWHERE
             unstated += 1
             continue
         if answer == "it does not say":  # ... or the passage has no sentence that says it of the thing asked about, and the first pass points at nothing
@@ -2453,7 +2457,11 @@ def test_dialogues_and_instructions_are_given_as_the_turns_they_are(monkeypatch)
     user's turn with its reply as the answer, where every text used to be wrapped as a story
     asked for. A text's number says which it is (`slm.stories.PARTS`, by the file's number of
     texts); a corpus that is not listed is stories, as before. From scratch this is what moved
-    the questions asked in wordings never trained (73.0 / 66.6% -> 87.2 / 77.7%)."""
+    the questions asked in wordings never trained (73.0 / 66.6% -> 87.2 / 77.7%).
+    From 19 November the lines of a dialogue come without the speaker's name, without what is
+    done and not said and without quotes around the whole line; where an instruction's reply
+    starts is told by `reply`; and a page of a book, a lesson and a text of unrelated lines
+    are asked for as that, not as a story."""
     import slm.stories as S
     from slm.tok import ASST, USER
     talk = "Mom: That box looks heavy.\nChild: I can do it!\nMom: Let me help.\nChild: Okay.\nMom: Good."
@@ -2470,7 +2478,23 @@ def test_dialogues_and_instructions_are_given_as_the_turns_they_are(monkeypatch)
     r = random.Random(0)
     lines = talk.split("\n")
     seen = {tuple(S.pairs(r, talk, "talk", WORDS)) for _ in range(40)}
+    lines = [S.said(line) for line in lines]  # (from 19 November) what is said, without who says it
+    assert lines == ["That box looks heavy.", "I can do it!", "Let me help.", "Okay.", "Good."]
     assert seen == {((lines[0], lines[1]), (lines[2], lines[3])), ((lines[1], lines[2]), (lines[3], lines[4]))}  # from the first line or the second
+    assert S.said('Child: *giggles* "I am strong!" (lifts the box)') == "I am strong!" and S.said("They walk to the door.") == "" and S.said("Mom: *nods*") == ""
+    assert S.pairs(r, "Mom: Hi.\n(a door opens)\nChild: Hi!\nMom: Look.", "talk", WORDS) in ([], [("Hi!", "Look.")])  # a pair is two lines said one after the other
+    # an instruction's second line is its reply's when it is a line of a list or ends in a colon, or takes up the instruction's words
+    assert S.reply(["Name two fruits.", "1. apple", "2. pear"]) == 1 and S.reply(["How can I rest?", "Here are some ways:", "Sleep.", "Sit."]) == 1
+    assert S.reply(["Explain what makes plants grow.", "Plants grow with water and light.", "They need both.", "And time."]) == 1
+    assert S.reply(["Make it short.", "The big brown dog ran home.", "The dog ran home."]) == 2
+    # what is no story is not asked for as one
+    monkeypatch.setattr(S, "PARTS", {4: ((1, "story"), (2, "page"), (3, "lesson"), (4, "lines"))})
+    four = Texts([story] * 4)
+    assert [S.given(four, i) for i in range(4)] == ["story", "page", "lesson", "lines"]
+    for how, word in (("story", "story"), ("page", "page"), ("lesson", ("teach", "lesson", "explain")), ("lines", "lines")):
+        asked = {S.pairs(r, story, how, WORDS)[0][0] for _ in range(60)}
+        assert len(asked) >= 3 and all(any(x in a for x in ([word] if isinstance(word, str) else word)) for a in asked), asked
+    monkeypatch.setattr(S, "PARTS", {6: ((2, "story"), (4, "talk"), (6, "ask"))})
     assert S.pairs(r, ask, "ask", WORDS) == [("Tell what drink goes with a food.\nChicken with cheese", "A cold glass of milk.\nOr some juice.")]
     assert S.pairs(r, long_ask, "ask", WORDS) == [tuple(long_ask.split("\n"))]  # no short line of what it is to be done to
     (prompt, text), = S.pairs(r, story, "story", WORDS)
