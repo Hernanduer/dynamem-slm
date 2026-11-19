@@ -1950,6 +1950,7 @@ its control says nothing either way.
 | `exp-mxb-bk-g0` | the adopted base, with one key unit of each of 32 blocks in place of the 32 strongest of all (`--block-keys`, `runs/diag/o2_checks.py`). Lower and lopsided, no faster: not adopted (N237) | 1,004,127 | 297,000 / 181,000 | 5.7 / 7.2 GB | 93.6 / 94.3 |
 | `exp-mxb-f1-g0` | the adopted base, with a given token's loss and its gradient at one of its passes, drawn each step, the others scored for the stop gate alone (`--fed-one`, `runs/diag/o3_checks.py`). Level, and no faster: not adopted (N239) | 1,004,127 | 294,000 / 177,000 | 5.5 / 6.9 GB | 95.0 / 95.4 |
 | `exp-mxh-s2-g0` (at home) | as `exp-mxb-s1-g0`, with the story term read from the state without a gradient into the layers and averaged over every pass after which the gate decided (`code-s2`). Par and faster: **in the tree from 19 November** (N238) | 1,004,127 | at home 169,000 / 96,000 against the base's 151,000 / 86,000 | 5.6 / 6.8 GB | 95.6 / 95.6 |
+| `exp-mxb-ps-g0` | the adopted base, with a size a pass for what the loop's blocks add (`--pass-scale`; Gemini N3). Level, 2,688 more weights, no faster: not adopted (N241) | 1,006,815 | 279,000 / 170,000 | 5.9 / 7.2 GB | 95.5 / 95.7 |
 | `exp-mxs-ne-g0` | the pointer's second end read back through a shuffle of its own, and nothing else, on the code with the exact rewrites (`code-c1 --ortho-end`; Gemini). Its control is `exp-mxs-o1-g0`. Not adopted | 1,003,806 | 288,000 / 181,000 | 5.3 / 6.2 GB | 92.1 / 92.4 |
 | `exp-mxs-ni-g0` | attention's queries and keys normed, the pointer's too; the pointer's second end read back through a shuffle of its own (`code-n2 --qk-norm --ortho-end`; Gemini) | 1,004,127 | 217,000 / 160,000 | 5.9 / 6.5 GB | 95.2 / 94.9 |
 | `exp-mxs-nm-g0` | the memory's keys spread: a bias on its query, a loss term on a batch's first-pass queries, key units as orthogonal blocks, a write gate shut below 0.1, a write cost (`code-n2 --key-bias --iso 0.02 --ortho-r --dead-gate 0.1 --wcost 0.005`; Gemini) | 1,003,974 | 227,000 / 164,000 | 5.5 / 6.0 GB | 91.5 / 91.6 |
@@ -2104,8 +2105,7 @@ adopted, `train.py --calm-cost 0.02` by default (0 = the gate learns nothing fro
 before). One run a side; not yet run together with the dialogue turns adopted the night before.
 
 Queued on Colab, each on the adopted base with one thing more, against `exp-mxs-nq-g0` (their rows
-come here): a
-size a pass for what the loop's blocks add (`exp-mxb-ps`); a write key of its own (`exp-mxb-wr`);
+come here): a write key of its own (`exp-mxb-wr`);
 a pointer 48 wide (`exp-mxb-p48`); one set of keys and values a token in the loop
 (`exp-mxb-m2`). Measured and not worth
 building (the Opus review): a cheaper exact top-k, FlexAttention for the chunked attention, the
