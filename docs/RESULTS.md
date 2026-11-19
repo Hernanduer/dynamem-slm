@@ -7,7 +7,7 @@ test results into a separate file"). "Below" and "above" in it mean within this 
 
 It is long and is not meant to be read through: find a run or a topic with
 `rg -n "NAME" docs/RESULTS.md` and read that part. New results are added under the topic they
-belong to; the newest work is "Two reviews of the model's cost". What is in force now is not
+belong to; the newest work is "Two reviews of the model's cost" and, after it, "Outside benchmarks: the first scores". What is in force now is not
 here: see `README.md` and `tools/pm.sh resume`.
 
 ## Base weights over time
@@ -2619,6 +2619,48 @@ What does not work yet:
   paused for the tests above and is on the layout before them, so carrying it on needs that
   code (`runs/diag/code-push18/slm`).
 - **From scratch on the new layout** has not been run: every number for it starts from `v18`.
+
+**Outside benchmarks: the first scores (19 November; the user: "Pull down these tests and see what
+we score"; notes N255, N259).** Six open benchmarks were chosen from a review
+(`docs/reviews/2026-11-19-benchmarks-opus.md`), downloaded to `data/bench/<name>/raw` (630 MB; not in
+git) and turned into our own item files by `runs/diag/bench/convert_*.py`. `runs/diag/bench/score.py`
+lets a model answer each item as the first turn of a fresh conversation (`slm.harness.run`, the loop
+`chat.py` uses; no files, no memory sets; a reply of at most 64 tokens; CPU). The models have never
+seen these formats: this is the baseline before any training towards them.
+
+| benchmark | items | `exp-mxh-dh-g0` right, exactly | the answer among the reply's words | most frequent answer (chance) | `exp-mxh-dp-g0` right, exactly |
+|---|---|---|---|---|---|
+| bAbI, 20 tasks, the questions as written | 2,000 | 3.5 | 6.8 | 32.9 | 5.4 |
+| bAbI, 12 tasks asked in our closest trained form | 1,200 | 5.4 | 10.3 | 39.7 | |
+| ProofWriter, three wordings | 1,200 each | 33.4 / 35.7 / 33.3 | 33.5 / 35.7 / 33.7 | 55.1 | 29.4 |
+| StepGame, 1-10 hops, two wordings | 1,000 each | 0 / 0 | 0 / 0 | 17.8 (11.1) | 0 |
+| entity tracking (boxes), two wordings | 600 each | 0 / 0 | 0 / 0.2 | 29.3 | 0 |
+| CLUTRR, 2-10 hops, two wordings | 1,146 each | 0 / 0 | 0 / 0 | 22.8 (5.6) | 0 |
+| MCTest, MC160 and MC500, two wordings | 400 each | 0.2 / 0 | 1.5 / 1.2 | 26.5 (25) | 0 |
+
+The scoring path is sound: the model's own kinds of question (25 each of twelve kinds from the frozen
+generators), asked through the same scorer, are 298 of 300 right. So the zeros are the model's.
+- It does not carry over at all, not even to bAbI's "Where is Mary?", which looks like our passage
+  questions: that gets a name, not a place. bAbI's best tasks are the yes / no ones (qa9 25%, qa10
+  17%, against 66% and 47% for always giving the most frequent answer). ProofWriter's 33% is a habit:
+  "no" to 949 of 1,200 items, "yes" as rarely to true statements as to false ones (17 of 327 against
+  10 of 273), at depth 0 too, where the fact stands in the text word for word.
+- On a prompt that is not one of its formats it falls into the voice of the stories and dialogues:
+  38-88% of the replies run to the 64-token limit ("That's a great idea. But I'm not sure if I'm not
+  sure ...", "A agent W. A agent W. ...").
+- Words: of bAbI's training items 5.2% have every word in the 4,096-word list (sandra, daniel,
+  journeyed, travelled are in most), ProofWriter 36.5% (77.8% with the names mapped; only visits,
+  gary, erin, fiona are missing), StepGame and the boxes 0% (agent, relation; contains), CLUTRR 0.1%
+  (names; grandson), MCTest 3.3% (1,632 different words). A word that is not in the list is spelled
+  letter by letter: 3-19% of a prompt's words.
+- Length is no bar: median prompts are 86-357 tokens; 0.7% of bAbI's are over 1,000.
+- The spread is the binomial's, not measured over seeds: about 5 points for a group of 100 items, 1.4
+  for a benchmark. The differences between the two models are inside it.
+
+Files: `build/bench/dh-dp/` (the tables by group, ten sample replies each, `train_needs.txt`). Another
+checkpoint on the same items: `runs/diag/bench/run_all.sh CODE_FOLDER CKPT TAG [A]`, then
+`runs/diag/bench/report.py build/bench dh TAG babi proofwriter stepgame boxes clutrr mctest` (it
+rewrites the tables: copy them first). 15 minutes on four CPU threads for every wording.
 
 ## Earlier results (15 November: four passes, the first task list)
 
