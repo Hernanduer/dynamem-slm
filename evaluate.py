@@ -50,9 +50,10 @@ def teacher_forced(model, data, overlay=True, thr=0.5, sweeps=1, chains=False):
         sets = model.write_sets(sheets[s:s + batch].to(dev).long(), sweeps)
         said = [] if chains and model.c.feed else None
         aimed = [] if chains and model.c.feed and model.c.point else None
-        logits, info = model(idx, overlay=overlay, thr=thr, sets=sets, load_at=load_at[s:s + batch].to(dev).long(), said=said, aimed=aimed)
+        at, blocks, info = spoken(model, idx, mask, overlay=overlay, thr=thr, sets=sets, load_at=load_at[s:s + batch].to(dev).long(), said=said, aimed=aimed)
         passes, tokens = passes + info["passes"].item(), tokens + info["tokens"].item()
-        wrong = (logits[:, :-1].argmax(-1) != idx[:, 1:]) & (mask[:, 1:] > 0)
+        got = torch.cat([b.argmax(-1) for b in blocks]) if len(at) else at.new_zeros(0)
+        wrong = torch.zeros_like(mask[:, 1:], dtype=torch.bool).index_put((at[:, 0], at[:, 1]), got != idx[at[:, 0], at[:, 1] + 1])
         if said:  # (pass, row, position, slot or end), at the position that says it
             gold, spot = (t[..., 1:].permute(1, 0, 3, 2) for t in unpack(part))
             did = [torch.stack(said)[:, :, :-1], torch.stack(aimed)[:, :, :-1] if aimed else None]
@@ -102,6 +103,18 @@ def chain_misses(gold, spot, said, aimed=None):
     return miss
 
 
+def spoken(model, idx, mask, block=8192, **kw):
+    """What a model says where it must produce a token, without the logits of the positions it only reads.
+    -> (the positions (K, 2) whose NEXT token is to be produced, the logits there (K, V) a block at a time as a generator,
+    what `forward` reports). Whole logits are (B, T, V) in 32 bits, 1.1 GB for a batch of 32,768 tokens and 8,464 words, and
+    as much again for whatever is taken of them, on a CPU that scores beside other work; the positions to produce are
+    a sixth of a batch of tasks. (18 November: a review, docs/reviews/2026-11-18-model-performance-opus.md, C6.)"""
+    states, info = model(idx, head=False, **kw)
+    at = (mask[:, 1:] > 0).nonzero()
+    blocks = (torch.nn.functional.linear(states[b, t], info["table"]) for b, t in zip(at[:, 0].split(block), at[:, 1].split(block)))
+    return at, blocks, info
+
+
 @torch.no_grad()
 def text_loss(model, data, thr=0.5):
     """Total loss in nats over the tokens the model must produce (for stories, where whole-turn
@@ -111,9 +124,9 @@ def text_loss(model, data, thr=0.5):
     total, count, batch = 0.0, 0, max(1, 32768 // conv.shape[-1])
     for s in range(0, len(conv), batch):
         idx, mask = conv[s:s + batch, :2].to(dev).long().unbind(1)
-        logits, _ = model(idx, thr=thr)
-        nats = torch.nn.functional.cross_entropy(logits[:, :-1].flatten(0, 1), idx[:, 1:].flatten(), reduction="none")
-        total, count = total + (nats * (mask[:, 1:] > 0).flatten()).sum().item(), count + (mask[:, 1:] > 0).sum().item()
+        at, blocks, _ = spoken(model, idx, mask, thr=thr)
+        want = idx[at[:, 0], at[:, 1] + 1].split(8192)
+        total, count = total + sum(torch.nn.functional.cross_entropy(b, w, reduction="sum").item() for b, w in zip(blocks, want)), count + len(at)
     return total, count
 
 

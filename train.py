@@ -14,7 +14,8 @@ under a cap of 100 passes that is a backstop and not a length (the user, 17 Nove
 What a model is made of (how it thinks, points and reads words) is not an
 option: a new model gets all of it, and a checkpoint from before gets the parts it lacks,
 starting at nothing. From 18 November a new model has two blocks before the loop, the four
-savings and the read inside a chunk (`BASE`): 1,003,806 base weights with the word list.
+savings, the read inside a chunk and normed attention (`BASE`): 1,004,127 base weights with
+the word list.
 """
 import argparse
 import math
@@ -26,7 +27,7 @@ import torch
 import torch.nn.functional as F
 
 from evaluate import ALL_LOOPS, ONE_LOOP, grouped, teacher_forced, text_loss
-from slm.data import afar, as_tensor, chunks_used, fixed_convs, fixed_stories, loader, pointed
+from slm.data import afar, as_tensor, chunks_used, fixed_convs, fixed_stories, loader, loads, pointed
 from slm.model import SLM, Config, grow, load, save
 from slm.stories import Corpus
 import slm.tasks as tasks
@@ -63,7 +64,11 @@ HERE = Path(__file__).resolve().parent
 # weights against 945,294 for one block, MLPs of 504 and none of the savings. Measured from scratch on 17-18 November
 # (README, "Two blocks before the loop, and four savings"): the savings alone cost the one-block model 3.8 points, the
 # second block alone gains 1.1 at 1,071,966 weights, and both together score as the second block alone.
-BASE = dict(n_pre=2, dk=168, no_m=True, after_spot=True)
+# `qk_norm` (the user, 18 November, 22:47, on a review's finding: "adopt the improvements as they come in"): attention's
+# queries and keys, and the pointer's, are normed before they are scored, with a gain a unit; 321 weights, so 1,004,127.
+# From scratch on the mixed text (12,000 + 2,000 steps, README "Two reviews of the model's cost"): 95.5 / 95.8 on the two
+# test sets against 91.9 / 91.8, chains of 8-11 steps answered 95.6% against 83.8%, 6% slower in both stages.
+BASE = dict(n_pre=2, dk=168, no_m=True, after_spot=True, qk_norm=True)
 
 
 def reads_inside(near, expand, second, has=False):
@@ -275,7 +280,7 @@ def main():
             print(f"step {step}: the second stage." + f" Chains of thought of up to {a.reach} steps from here on (the batches already made come first), "
                   f"and the evaluation is of conversations that have them." * bool(a.reach)
                   + " A token reads what its own chunk has written from here on." * (model.c.near and not had), flush=True)
-        used, rows = chunks_used(sheets, cfg.chunk), pointed(conv)  # read while the batch is on the CPU; the copies below are queued, not waited for
+        used, rows, held = chunks_used(sheets, cfg.chunk), pointed(conv), loads(load_at)  # read while the batch is on the CPU; the copies below are queued, not waited for
         far = afar(conv, cfg.max_loops) if cfg.cap > cfg.max_loops else None  # the tokens whose chains go past the passes every token runs
         rest = bool(unforced) and bool(((conv[:, 2] == unforced[0]) | (conv[:, 3] == 0)).all())  # a batch of stories, none forced (turn 0: <bos>, padding)
         conv, sheets, load_at, rows = (t.to(dev, non_blocking=True) for t in (conv, sheets, load_at, rows))
@@ -301,7 +306,7 @@ def main():
             loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
                                      write_cost=a.write_cost, thoughts=thoughts, p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
                                      points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
-                                     regret=a.halt_regret, rest=rest, far=far)
+                                     regret=a.halt_regret, rest=rest, far=far, loads=held)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)

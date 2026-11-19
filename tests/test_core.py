@@ -745,7 +745,7 @@ def test_the_base_model_has_two_blocks_before_the_loop_and_four_savings():
     or gives; and the model still runs the same over whole conversations and a token a call:
     outputs, passes, overlay, thoughts, places."""
     from train import BASE, reads_inside
-    assert BASE == dict(n_pre=2, dk=168, no_m=True, after_spot=True)
+    assert BASE == dict(n_pre=2, dk=168, no_m=True, after_spot=True, qk_norm=True)  # normed attention from the night of 18 November: its own test is below
     # The read inside a chunk (`Config.near`, no weights: its own test is below) is not in what a new model is built with: it
     # comes in when the second stage begins (the user, 18 November), where there are expanded keys and unless --no-near;
     # a model that has it keeps it.
@@ -759,7 +759,8 @@ def test_the_base_model_has_two_blocks_before_the_loop_and_four_savings():
     assert n() - n(after_spot=True) == 2 * 32 * (168 - 32) == 8_704                 # read from a key of 32, not a state of 168
     assert n(dk=168, no_m=True, small_emb=True, after_spot=True) == 877_134         # the savings alone (3.8 points worse from scratch)
     assert n(n_pre=2, mlp=408) == 1_071_966                                         # the second block alone (1.1 better)
-    assert n(**BASE, small_emb=True, mlp=408) == 1_003_806                          # both: what train.py builds
+    assert n(**{**BASE, "qk_norm": False}, small_emb=True, mlp=408) == 1_003_806   # both: what train.py built until the evening of 18 November
+    assert n(**BASE, small_emb=True, mlp=408) == 1_003_806 + 4 * 2 * 32 + 2 * 32 + 1 == 1_004_127  # with normed attention: what train.py builds
     with pytest.raises(AssertionError):
         SLM(small(small_emb=True))  # without a word list there is no projection for small byte vectors
 
@@ -2318,3 +2319,129 @@ def test_complex_logic_is_asked_as_named_truth_values_and_as_rules_in_sentences(
         prompt, policy = gen(w)  # as a turn: the chain sits on the answer's first token
         assert name in logic and list(w.trace) == [name == "either"] and (answers is None or policy(None) in answers)
 
+
+def test_attention_scores_normed_queries_and_keys(tmp_path):
+    """`Config.qk_norm`, which a new model has from the night of 18 November (the user, on a
+    review's finding measured from scratch: "adopt the improvements as they come in"): every
+    head's query and key are brought to unit size and scaled by a gain a unit before attention
+    scores them, and the pointer's queries and keys as well, with one scale of their own. A
+    score is then a matter of direction and of the gains, not of how large a state has grown.
+    Held here: the weights it takes; a projection ten times as large changes no output; a
+    whole conversation and a token a call agree (outputs, overlay, passes, thoughts, places);
+    "nowhere" starts as a direction, since a normed key cannot start at nothing; and a
+    checkpoint from before runs as it was."""
+    from train import BASE
+    assert BASE["qk_norm"]
+    kw = dict(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, kv_heads=2,
+              n_pre=2, no_m=True, small_emb=True, after_spot=True)
+    plain = SLM(small(**kw))
+    torch.manual_seed(7)  # a draw in which many passes say a thought and point
+    m = thoughtful(small(**kw, qk_norm=True))
+    blocks = len(m.pre) + len(m.loop)
+    assert m.n_params() - plain.n_params() == blocks * 2 * m.c.hd + 2 * m.c.point + 1  # a gain a unit of a query and of a key in each block; the pointer's gains and its scale
+    assert float(plain.none.detach().abs().sum()) == 0 < float(m.none.detach().abs().sum()) and not hasattr(plain.pre[0], "gq")
+    with torch.no_grad():
+        m.says.bias[-1] = 1.0  # most passes that say a thought point as well
+        m.after.weight.normal_(std=0.3)
+        m.none.normal_(std=0.3)
+    idx = torch.where(torch.rand(3, 64) < 0.3, VOCAB + torch.randint(0, 50, (3, 64)), torch.randint(0, 256, (3, 64)))
+    said, heard, aimed, pointed = [], [], [], []
+    with torch.no_grad():
+        chunked, st_c = m(idx, said=said, aimed=aimed)
+    st = m.init_state(3, "cpu")
+    stepped = torch.stack([m.step(idx[:, t], st, said=heard, aimed=pointed) for t in range(idx.shape[1])], 1)
+    assert torch.allclose(chunked, stepped, atol=1e-9) and torch.allclose(st_c["dM"], st["dM"], atol=1e-9) and st_c["passes"] == st["passes"]
+    aimed, said = torch.stack(aimed), torch.stack(said)
+    assert torch.equal(aimed, torch.cat([torch.stack(pointed[t * len(aimed):(t + 1) * len(aimed)]) for t in range(64)], 2))
+    assert torch.equal(said, torch.cat([torch.stack(heard[t * len(said):(t + 1) * len(said)]) for t in range(64)], 2))
+    assert (aimed[..., 0] >= 0).sum() > 5 and (said[..., 0] >= 0).sum() > 5
+    with torch.no_grad():  # queries and keys ten times as large: the same scores, in the blocks and for the pointer
+        for blk in (*m.pre, *m.loop):
+            blk.qkv.weight[:(blk.h + blk.g) * blk.hd] *= 10
+        m.aim.weight *= 10
+        m.spot.weight *= 10  # (what follows a place is worked out from this key, so it grows with it)
+        again, places = [], []
+        larger = m(idx, said=again, aimed=places)[0]
+    assert torch.allclose(chunked, larger, atol=1e-3) and torch.equal(torch.stack(places), aimed) and torch.equal(torch.stack(again), said)
+    with torch.no_grad():  # ... which without it is another model
+        for blk in (*plain.pre, *plain.loop):
+            blk.qkv.weight.mul_(20)  # scores large enough to matter
+        before = plain(idx)[0]
+        for blk in (*plain.pre, *plain.loop):
+            blk.qkv.weight[:(blk.h + blk.g) * blk.hd] *= 10
+        assert not torch.allclose(before, plain(idx)[0], atol=1e-3)
+    save(plain, tmp_path)
+    ck = torch.load(tmp_path / "model.pt")
+    del ck["cfg"]["qk_norm"]  # as a checkpoint made before the option
+    torch.save(ck, tmp_path / "model.pt")
+    old = load(tmp_path / "model.pt")
+    assert not old.c.qk_norm and old.n_params() == plain.n_params()
+    with torch.no_grad():
+        assert torch.equal(old(idx)[0], plain.eval()(idx)[0])
+
+
+def test_a_training_batch_carries_only_the_sets_it_loads():
+    """The exact rewrites of training adopted on 18 November (a review's findings; the user:
+    "adopt the improvements as they come in"). Where a batch loads its fact sheets is read from
+    the batch on the CPU (`slm.data.loads`) and only those sets are written and read
+    (`slm.model.compact_sets`): the loss and every gradient are the ones found from the whole
+    batch of sheets, which `test_the_loss_is_the_plain_computation` holds against the loss
+    written out plainly. Chains past `max_loops` and the read inside a chunk take the
+    rewritten paths too."""
+    from slm.data import loads
+    torch.manual_seed(0)
+    m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, kv_heads=2,
+                         n_pre=2, no_m=True, small_emb=True, after_spot=True, qk_norm=True, cap=12, near=True))
+    m.mem.fast_crowd = m.mem.fast_near = True  # as train.py sets them
+    R = m.c.max_loops - 1
+    idx = torch.randint(0, 256 + 50, (4, 64))
+    idx[idx >= 256] += VOCAB - 256
+    idx[2, 40:] = PAD
+    sheets, load_at = torch.randint(1, 256, (4, 2, 32)), torch.tensor([[5, 40], [20, -1], [-1, -1], [33, 38]])  # two in different chunks, one, none, two in one chunk
+    sheets[0, 1, 16:], sheets[1, 1], sheets[2], sheets[3, 0, 20:] = PAD, PAD, PAD, PAD
+    assert loads(load_at).tolist() == [[0, 0, 5], [0, 1, 40], [1, 0, 20], [3, 0, 33], [3, 1, 38]]
+    weight, think = torch.rand(4, 64, dtype=torch.double) * (idx != PAD), torch.rand(4, 64) < 0.3
+    thoughts = torch.where(torch.rand(4, R + 3, 2, 64) < 0.15, torch.randint(0, 256, (4, R + 3, 2, 64)), -1)  # chains that go on past the passes every token runs
+    thoughts[..., 1, :] = torch.where(thoughts[..., 0, :] >= 0, thoughts[..., 1, :], -1)
+    points = torch.full((4, R + 3, 2, 64), -1)
+    points[:, :R] = places(4, R, 64, 16)
+    got = []
+    for kw in ({}, {"loads": loads(load_at)}, {"loads": loads(torch.full_like(load_at, -1)), "none": True}):
+        at = torch.full_like(load_at, -1) if kw.pop("none", False) else load_at
+        m.train()
+        m.zero_grad()
+        torch.manual_seed(1)  # the same positions explore each time
+        out = m.loss(idx, weight, think, sheets, at, 0.5, thoughts=thoughts, slot_weight=3.0, write_cost=0.3, block=50, points=points, point_weight=5.0, **kw)[0]
+        out.backward()
+        got.append((out.item(), {name: p.grad.clone() for name, p in m.named_parameters() if p.grad is not None}))
+    assert got[0][0] == pytest.approx(got[1][0], abs=1e-12) and got[0][1].keys() == got[1][1].keys()
+    for name, grad in got[0][1].items():
+        assert torch.allclose(grad, got[1][1][name], atol=1e-12), name
+    assert abs(got[2][0] - got[0][0]) > 1e-6  # and the sets matter: a batch that loads none has another loss
+
+
+def test_scoring_runs_only_what_it_needs():
+    """The exact rewrites of scoring adopted on 18 November (two reviews' findings). A token a
+    call, a later pass is run for the streams still thinking alone, and the chunk's writes so
+    far are kept up token by token; a whole conversation scored for a few positions asks for no
+    logits elsewhere (`forward(head=False)`, `evaluate.spoken`). The numbers are the ones a
+    whole conversation gives."""
+    from evaluate import spoken
+    torch.manual_seed(4)
+    m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, kv_heads=2,
+                         n_pre=2, no_m=True, small_emb=True, after_spot=True, qk_norm=True, cap=12, near=True))
+    idx = torch.where(torch.rand(5, 64) < 0.3, VOCAB + torch.randint(0, 50, (5, 64)), torch.randint(0, 256, (5, 64)))
+    rows, run = [], m.loop[0].step
+    m.loop[0].step = lambda x, *a, **k: (rows.append(len(x)), run(x, *a, **k))[1]
+    with torch.no_grad():
+        whole, info = m(idx)
+        st = m.init_state(5, "cpu")
+        stepped = torch.stack([m.step(idx[:, t], st) for t in range(idx.shape[1])], 1)
+    assert torch.allclose(whole, stepped, atol=1e-9) and torch.allclose(info["dM"], st["dM"], atol=1e-9) and info["passes"] == st["passes"]
+    assert min(rows) < 5 == max(rows) and sum(n < 5 for n in rows) > 50  # many later passes ran for some of the five streams only
+    mask = (torch.rand(5, 64) < 0.2).double()
+    with torch.no_grad():
+        at, blocks, told = spoken(m, idx, mask, block=7)
+        some = torch.cat(list(blocks))
+    assert len(at) == int((mask[:, 1:] > 0).sum()) > 20 and told["passes"] == info["passes"]
+    assert torch.allclose(some, whole[at[:, 0], at[:, 1]], atol=1e-9)  # the logits for the token after each asked position

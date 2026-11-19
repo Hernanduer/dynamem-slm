@@ -69,6 +69,13 @@ def chunks_used(sheets, chunk):
     return (((sheets != PAD).sum(-1) + chunk - 1) // chunk).flatten().tolist()
 
 
+def loads(load_at):
+    """(L, 3): the row, the slot and the position of every fact sheet a batch loads, for `slm.model.compact_sets`. Read
+    from the batch on the CPU, like `chunks_used`."""
+    where = (load_at >= 0).nonzero()
+    return torch.cat((where, load_at[load_at >= 0][:, None].long()), 1)
+
+
 def pointed(conv):
     """(K, 3): batch row, pass and position of every place the thoughts of a packed batch point
     at, at the position that says it (the one before the token the thought is for). Read from

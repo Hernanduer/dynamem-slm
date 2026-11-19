@@ -20,12 +20,13 @@ text files through a harness it is trained inside of. It is an experiment in fou
   apart from the model. The base weights hold only the projection that reads the table.
 
 Only the base weights count toward the budget, and 1M is a target to stay close to, not a cap:
-`train.py` now builds 1,003,806 (from 18 November): two blocks before the loop, word tokens
+`train.py` now builds 1,004,127 (from the night of 18 November): two blocks before the loop, word tokens
 read through a projection of their own, eight passes, thoughts that are read back, a pointer
 whose keys hold what follows a place and which has a place for "nowhere", two heads of keys
 and values shared by the six query heads, and four savings (a narrower memory query and no
 trained memory matrix, byte vectors as wide as the words', the pointer's look ahead read
-from its own key). Before that: 945,294 with one block before the loop and none of the
+from its own key), and attention that scores normed queries and keys (321 of the weights;
+1,003,806 without it, as the runs of 18 November's day have). Before that: 945,294 with one block before the loop and none of the
 savings, as the runs of 17 November have (1,074,318 with a head of keys and values for each
 query head, as the candidate of that morning has; 1,063,534 without the pointer's two
 additions, as `v22` is; 1,046,901 without the pointer, as `v20` is; `runs/v5`, with narrower
@@ -220,9 +221,10 @@ come from a text file of stories separated by `<|endoftext|>` lines (TinyStories
 **The base run (from 17 November).** `train.py` with no options trains the candidate described
 under "What v22 cannot do yet, and why", with two heads of keys and values shared by its six
 query heads (from 17 November, 09:20; `--kv-heads 0` gives every query head its own): a new
-model of 1,003,806 base weights (from 18 November, on the user's word: two blocks before the
-loop and four savings, `train.BASE`; "Two blocks before the loop, and four savings" below;
-945,294 until then; and, with no weights, the read inside a chunk: "A token reads what its
+model of 1,004,127 base weights (from 18 November, on the user's word: two blocks before the
+loop, four savings and, from that night, normed queries and keys, `train.BASE`; "Two blocks
+before the loop, and four savings" and "Two reviews of the model's cost" below; 1,003,806
+until that night, 945,294 before the 18th; and, with no weights, the read inside a chunk: "A token reads what its
 own chunk has written" below) on the
 8,192-word list (`slm/words.txt`) and the stories in `data/tinystories/`, 36,000 steps of
 24,576 tokens, in 16-bit, in two stages under a cap of 100 passes (from 17 November, 15:00,
@@ -2079,8 +2081,10 @@ I'll do the same with a gemini").** The two are
 `docs/reviews/2026-11-18-model-performance-opus.md` (a training step measured part by part on the
 home card, and prototypes of exact rewrites) and
 `docs/reviews/2026-11-18-model-performance-gemini-neon.md` (a list: the token-a-call path, the
-story batches, the memory's keys, the architecture). Nothing of either is in the tree: each item
-is built in a frozen copy, and adopting any is the user's.
+story batches, the memory's keys, the architecture). Each item is built in a frozen copy and
+run from scratch. In the tree from the night of 18 November (the user, 22:47: "great, adopt the
+improvements as they come in"): the exact rewrites of training and of scoring, and the normed
+queries and keys ("Adopted" below). Nothing else of either is.
 
 *Where a training step goes (the Opus review, measured at home).* In the first stage the two
 loop blocks, run eight times, and the prelude are about a sixth of a step's GPU time. The loss
@@ -2119,6 +2123,7 @@ its control says nothing either way.
 | --- | --- | --- | --- | --- | --- |
 | `exp-mxs-lg6-g0` | the control: the same tasks code, nothing added | 1,003,806 | 239,000 / 169,000 | 5.5 / 6.0 GB | 92.0 / 92.1 |
 | `exp-mxs-o1-g0` | the control's arithmetic on the code with the exact rewrites (`code-o1`; Opus) | 1,003,806 | 305,000 / 189,000 | 5.3 / 6.2 GB | 91.9 / 91.8 |
+| `exp-mxs-nq-g0` | attention's queries and keys normed, the pointer's too, and nothing else, on the code with the exact rewrites (`code-c1 --qk-norm`; Gemini). Its control is `exp-mxs-o1-g0`. **In the tree from the night of 18 November** | 1,004,127 | 288,000 / 177,000 | 5.8 / 7.1 GB | 95.5 / 95.8 |
 | `exp-mxs-ni-g0` | attention's queries and keys normed, the pointer's too; the pointer's second end read back through a shuffle of its own (`code-n2 --qk-norm --ortho-end`; Gemini) | 1,004,127 | 217,000 / 160,000 | 5.9 / 6.5 GB | 95.2 / 94.9 |
 | `exp-mxs-nm-g0` | the memory's keys spread: a bias on its query, a loss term on a batch's first-pass queries, key units as orthogonal blocks, a write gate shut below 0.1, a write cost (`code-n2 --key-bias --iso 0.02 --ortho-r --dead-gate 0.1 --wcost 0.005`; Gemini) | 1,003,974 | 227,000 / 164,000 | 5.5 / 6.0 GB | 91.5 / 91.6 |
 | `exp-mxs-st1-g0` | a batch of stories runs one pass; one in twenty runs every pass and trains the stop gate (`code-n1`; Gemini) | 1,003,806 | 328,000 / 216,000 | 5.6 / 6.0 GB | 89.8 / 90.2 |
@@ -2178,15 +2183,37 @@ earlier passes: 1.8 points over its control, inside the spread; what rose is the
 comparisons, which rose as much in the control of this table without the option; 22% slower
 and 1.3 GB more. Not a candidate (note N213).
 
-Still running or queued when this was written (their rows come here): the memory's keys spread (now above)
-and a write gate that shuts (`exp-mxs-nm`); the prelude's state given to later passes and a
-stop gate that sees a pass's change (`exp-mxs-nh`); the exact rewrites (`exp-mxs-o1`); one key
-unit of each of 32 blocks in place of the 32 strongest of all (`exp-mxs-bk`, `code-o2`,
-`runs/diag/o2_checks.py`); and a given token's loss with its gradient at one of its passes, drawn
-each step, the others scored for the stop gate alone (`exp-mxs-f1`, `code-o3`,
-`runs/diag/o3_checks.py`: at home 7% faster again, peak 5.1 GB). Measured and not worth building
-(the Opus review): a cheaper exact top-k, FlexAttention for the chunked attention, the read's
-gradient in one buffer.
+**Adopted (the user, 18 November, 22:47: "great, adopt the improvements as they come in").** In
+the tree, with no options: the exact rewrites of training (`code-o1`) and of scoring (`code-o4`,
+`o5`, `o6`, below), and the normed queries and keys (`Config.qk_norm`, in `train.BASE`: 1,004,127
+base weights; a checkpoint from before runs as it was). The split of the pair says which change
+carries the gain. Normed queries and keys alone, on the rewritten code (`exp-mxs-nq-g0`), score
+95.5 / 95.8 against 91.9 / 91.8 for the same code without them and 95.2 / 94.9 for the pair: 37 of
+42 and 37 of 45 tasks up, none down by ten points; chains of 8-11 steps answered 95.6% of the time
+against 83.8%, the answer and the whole chain right 91.2% against 73.5%; stories 0.748 bits a
+character against 0.760. So the second end's shuffle is not in the tree: nothing measured supports
+it. What the norm costs beside the rewrites is 6% of each stage's speed (288,000 / 177,000 tokens a
+second against 305,000 / 189,000) and 0.5 / 0.9 GB of peak; against the code and the model of the
+day before, both changes together are 21% and 5% faster with 0.3 / 1.1 GB more. It does not mend
+the wordings never trained (73.0 / 66.6% of those questions against 78.7 / 70.9%). One run a
+side, one seed. The merged tree was checked against the tree before and against the frozen copies
+(`runs/diag/o1_checks.py`, 60 cases with the norm off and 60 with it on: losses and gradients to
+1e-15; `o6_checks.py`, `o5_checks.py`), a trained checkpoint scores to the same file byte for
+byte, and three tests hold the changes. At home the tree trains 400 steps from scratch at 154,000
+to 155,000 tokens a second with a peak of 5.9 GB, where the code and model of the day before ran at
+114,000 to 118,000 with 5.5 GB. Notes N229, N230; decisions D095, D096.
+
+Queued on Colab, each on the adopted base with one thing more, against `exp-mxs-nq-g0` (their rows
+come here): the mixed text's dialogues and instructions as the turns they are (`exp-mxb-d1`); the
+prelude's state given to later passes and a stop gate that sees a pass's change (`exp-mxb-nh`);
+one key unit of each of 32 blocks in place of the 32 strongest of all (`exp-mxb-bk`,
+`runs/diag/o2_checks.py`); a given token's loss with its gradient at one of its passes, drawn
+each step, the others scored for the stop gate alone (`exp-mxb-f1`, `runs/diag/o3_checks.py`); a
+size a pass for what the loop's blocks add (`exp-mxb-ps`); a write key of its own (`exp-mxb-wr`);
+a pointer 48 wide (`exp-mxb-p48`); one set of keys and values a token in the loop
+(`exp-mxb-m2`). The shuffle alone, without the norm, is `exp-mxs-ne`. Measured and not worth
+building (the Opus review): a cheaper exact top-k, FlexAttention for the chunked attention, the
+read's gradient in one buffer.
 
 Scoring, exact too (the same score file byte for byte at each step; `evaluate.py --n 64` of one
 checkpoint on the CPU, 4 threads):
@@ -2203,7 +2230,8 @@ Measured and not kept: a keys-only projection where a token's unrun passes are f
 user's call: a stream's windows of keys and values in 16 bits (the state a stream holds 4,002 ->
 2,722 KB, the same score file byte for byte, no gain for a scoring run's peak: N227).
 
-All of the evening's switches and rewrites are in one checked copy, `runs/diag/code-c2` (N222), with
+All of the evening's switches and rewrites are in one checked copy, `runs/diag/code-c2` (N222; the
+tree has its rewrites and its normed attention, and none of its other switches), with
 two more of the review's ideas as switches (a size a pass for what the loop's blocks add; a write
 key of its own, a low-rank step from the query). Two further copies carry a test each: the mixed
 text's dialogues and instructions given as the turns they are (`code-d1`, N225), and one set of
