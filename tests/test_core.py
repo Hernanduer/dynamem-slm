@@ -1343,20 +1343,23 @@ def test_a_chain_is_missed_by_a_wrong_item_a_wrong_place_or_a_thought_too_many()
     assert not chain_misses(one, at, none(2, 1, 1, 2), none(2, 1, 1, 2)).any()
 
 
-def test_questions_take_their_words_from_long_lists_and_one_word_in_eight_is_held_out():
+def test_questions_take_their_words_from_long_lists_held_out_words_too():
     """With a word vocabulary, half the time: implication atoms from any word no rule is written
-    with, passages' people and things from the names and things of the story corpus. A held-out
-    word (one in eight) is never drawn in training; with SPLIT = "held" nothing else is, so
-    such questions tell a learned rule from learned words. In bytes the short lists stay."""
+    with, passages' people and things from the names and things of the story corpus. From 19
+    November (the user: "we should drop the hold outs on grammar and words entirely") training
+    draws the held-out words (`held`, one in eight) as often as any other; SPLIT = "held" still
+    draws nothing else, as the old probes ask. In bytes the short lists stay."""
     import slm.tasks as T
     r, wide, used = random.Random(0), 0, set()
     for i in range(600):
         w = World(r, tok=WORDS)
         prompt = (chain(w, i % 3 == 0)[0], both(w)[0])[i % 2]
         names = {x for x in re.findall(r"[a-z]+", prompt) if x in WORDS} - T.STOP
-        assert not any(T.held(x) for x in names - set(T.WORDS)) and names
+        assert names
         wide, used = wide + bool(names - set(T.WORDS)), used | names
     assert 0.4 < wide / 600 < 0.6 and len(used) > 1500, (wide, len(used))
+    share = sum(map(T.held, used - set(T.WORDS))) / len(used - set(T.WORDS))
+    assert 0.09 < share < 0.16, share  # the held-out words among the words drawn: about one in eight, as among the words of the list
     assert sum(T.held(x) for x in WORDS.words) > 300 and all(x in WORDS for ws in T.MANY.values() for x in ws)
     for _ in range(50):
         prompt = chain(World(r))[0]  # in bytes
@@ -1367,7 +1370,7 @@ def test_questions_take_their_words_from_long_lists_and_one_word_in_eight_is_hel
     wordings = words(form for forms in T.WORDED.values() for form in forms) | words(T.LEADS + T.ASKS)  # the ways a question is asked, and what may stand before it
     assert not any(T.held(x) for x in wordings - T.TAUGHT) and wordings | words(form for forms in T.UNSEEN.values() for form in forms) <= set(WORDS.words)
     grammar |= wordings
-    seen = Counter()
+    seen, taken = Counter(), {"train": set(), "held": set()}
     for split in ("train", "held"):
         T.SPLIT = split
         try:
@@ -1378,7 +1381,8 @@ def test_questions_take_their_words_from_long_lists_and_one_word_in_eight_is_hel
                     continue
                 text = made[0].lower() + " " + chain(w)[0] + " " + bigger(w)[0] + " " + T.deref(w)[0]
                 drawn = {x for x in re.findall(r"[a-z]+", text) if len(x) > 1} - grammar - T.STOP - known
-                assert drawn <= set(WORDS.words) and all(T.held(x) == (split == "held") for x in drawn), sorted(x for x in drawn if T.held(x) != (split == "held"))[:5]
+                assert drawn <= set(WORDS.words) and (split == "train" or all(map(T.held, drawn))), sorted(x for x in drawn if not T.held(x))[:5]
+                taken[split] |= {x for x in drawn if T.held(x)}
                 if split == "held":  # ... and no word training shows whatever `held` says: a word of a short list, or one a question is written with
                     shown = ({x for x in re.findall(r"[a-z]+", text) if len(x) > 1} - grammar - T.STOP) & T.TAUGHT
                     assert not shown, sorted(shown)[:5]
@@ -1386,6 +1390,7 @@ def test_questions_take_their_words_from_long_lists_and_one_word_in_eight_is_hel
         finally:
             T.SPLIT = "train"
     assert seen["train"] > 200 and seen["held"] > 250, seen
+    assert len(taken["train"]) > 100 and len(taken["held"]) > 200, {k: len(v) for k, v in taken.items()}  # training draws held-out words: many different ones
     lists = set(T.WORDS + T.NAMES + T.PEOPLE + T.THINGS + T.ANIMALS)
     assert lists <= T.TAUGHT and sum(map(T.held, lists)) >= 14  # the short lists hold held-out words, and training draws them
 
@@ -2146,9 +2151,9 @@ def test_what_can_be_read_off_the_surface_does_not_answer_the_questions():
         for _ in range(500):
             w.trace, w.spots = {}, {}
             prompt, policy = task(w)
-            if policy(None) == "it does not say":
-                body, q = prompt[:prompt.rindex(". ") + 1], prompt[prompt.rindex(". ") + 2:]
-                lost, there = lost + 1, there + bool(re.search(rf"\b{q.rstrip('?').split()[-1]}\b", body))
+            if policy(None) == "it does not say":  # (the thing asked about, as `ask` keeps it: some wordings do not end with it)
+                body = prompt[:prompt.rindex(". ") + 1]
+                lost, there = lost + 1, there + bool(re.search(rf"\b{w.q[1][0]}\b", body))
         assert 75 < lost < 175 and there / lost > 0.55, (lost, there)
     start = yes = 0
     for _ in range(800):  # and a chain's "yes" does not start at the head of its run more often than a "no" (it told yes at 67-70%)
@@ -2162,7 +2167,9 @@ def test_questions_about_numbers_alone_have_a_held_out_share_too():
     """`aside`: one pair of numbers in eight (to add, subtract, multiply or compare), one number in
     eight asked for even or odd, and one expression of true and false in eight are never asked
     in training; the held-out split asks only those. These tasks have few questions, and a test
-    drawn like the training asks what training asked."""
+    drawn like the training asks what training asked. One of those expressions is the word `false`
+    alone: from 19 November training asks it as well (`shown`; the user: "Of course we should have
+    false not be held out"), and the test sets are drawn as before."""
     import zlib
     import slm.tasks as T
     kept = lambda *xs: zlib.crc32(" ".join(map(str, sorted(xs))).encode()) % 8 == 0  # a pair counts in either order
@@ -2195,6 +2202,15 @@ def test_questions_about_numbers_alone_have_a_held_out_share_too():
         finally:
             T.SPLIT = "train"
     assert min(seen.values()) > 50, seen
+    w = World(random.Random(1), 0, WORDS)
+    w.training, alone = True, Counter()  # a world of the training stream (`conversation` sets it)
+    for _ in range(3000):
+        w.trace, w.spots = {}, {}
+        s = T.t_bool(w) and w.q[1][0]
+        alone[s] += s in ("true", "false")
+        assert not kept(s) or s == "false", s  # what else `aside` holds out stays out
+    texts = [T.expr(w.r, 2, True)[0] for _ in range(3000)]  # `solve` and `evalto` in training
+    assert alone["false"] > 200 and alone["true"] > 200 and texts.count("false") > 50 and texts.count("true") > 50, (alone, texts.count("false"))
 
 
 def test_whether_a_file_name_stood_before_does_not_tell_whether_the_file_is_there():
@@ -2210,8 +2226,8 @@ def test_whether_a_file_name_stood_before_does_not_tell_whether_the_file_is_ther
             t = build_turn(w, names.index(("write", "exists", "read", "append", "exists", "copy", "ls", "exists")[i % 8]), pos, 128)
             if t is None:
                 continue
-            if names[t.tid] == "exists":
-                cells[t.prompt[len("is there a file "):-1] in stood, t.answer] += 1
+            if names[t.tid] == "exists":  # the name asked about, as `ask` keeps it (the question has many wordings)
+                cells[w.q[1][0] in stood, t.answer] += 1
             stood |= {x.strip('?,."') for x in re.split(r"[\s<>]+", t.prompt + " " + WORDS.dec(t.toks)) if x.strip('?,."').endswith(".txt")}
             pos += len(t.toks)
     n = sum(cells.values())
@@ -2326,16 +2342,19 @@ def test_a_larger_reach_gives_longer_chains_and_the_same_data_without_it():
 
 
 
-def test_a_question_is_asked_in_many_ways_and_never_in_the_ways_kept_for_the_test():
+def test_a_question_is_asked_in_many_ways_and_none_is_kept_out_of_training():
     """`slm.tasks.ask` (17 November; the user: "increase variety like you found from the Tiny repo"):
     every question has four wordings or more, drawn as often as each other, and is styled as people
-    write: some words before it, no question mark, a capital. Two more wordings of thirteen
-    questions are never drawn (UNSEEN: `runs/diag/unseen.py` asks them). What stands before the
-    question stays as it is, a prompt that points stays inside ROOM, and `first` gives the
-    question back in its first wording."""
+    write: some words before it, no question mark, a capital. Until 19 November two more wordings of
+    fourteen questions were never drawn (UNSEEN, for `runs/diag/unseen.py`); from then on they are
+    the last ways of their kinds, drawn like the rest (the user: "we should drop the hold outs on
+    grammar and words entirely"), and UNSEEN is empty; the 38 ways of code-gn2 stand before them
+    (the user: "Adopt those as you suggest"). What stands before the question stays as it is, a
+    prompt that points stays inside ROOM, and `first` gives the question back in its first wording."""
     import slm.tasks as T
     assert all(len(forms) >= 4 and len(set(forms)) == len(forms) for forms in T.WORDED.values())
-    assert set(T.UNSEEN) <= set(T.WORDED) and not [(k, f) for k, fs in T.UNSEEN.items() for f in fs if f in T.WORDED[k]]
+    assert T.UNSEEN == {} and T.WORDED["has"][0] == "who has the {}?" and T.WORDED["has"][8:] == (  # the tree's eight, code-gn2's three, UNSEEN's two
+        "which person has the {}?", "who is the owner of the {}?", "tell me the owner of the {}.", "who holds the {}?", "the {} belongs to who?")
     w, forms, lead, bare, big, n = World(random.Random(0), 0, WORDS), Counter(), 0, 0, 0, 6000
     cores = {form.format("ball"): form for form in T.WORDED["has"]}
     for _ in range(n):
@@ -2345,7 +2364,7 @@ def test_a_question_is_asked_in_many_ways_and_never_in_the_ways_kept_for_the_tes
         led = next((x for x in T.LEADS + T.ASKS if low.startswith(x)), "")
         core = low[len(led):]
         whole = core if core in cores else core + "?"
-        assert whole in cores and whole not in [u.format("ball") for u in T.UNSEEN["has"]]
+        assert whole in cores
         assert not led or q.endswith("?") or led in T.LEADS or core != whole  # "tell me, " stands before a question only
         forms[whole], lead, bare, big = forms[whole] + 1, lead + bool(led), bare + (core != whole), big + q[0].isupper()
     assert len(forms) == len(cores) and min(forms.values()) > 0.7 * n / len(cores), forms

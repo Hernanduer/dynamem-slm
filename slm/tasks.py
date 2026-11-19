@@ -62,7 +62,7 @@ DERIVED = 0.35 # share of the second things of `both` that are not said outright
 EITHER = 0.5   # share of the lists of two names in `either` that are said with the word: "is with either Tom or Ann"
 WIDE = 0.5     # how often a question takes its words from a long list and not from its own short one (see `World.open`)
 STOP = frozenset("if then is true and or not yes no false nothing say else".split())  # the words rules, their answers and their thoughts are written with, and an `if` is asked with
-SPLIT = "train"  # for tests of a model: "short" = the short lists alone, "long" = the long ones alone, "held" = their held-out words alone (see `held`)
+SPLIT = "train"  # for tests of a model: "short" = the short lists alone, "long" = the long ones alone, "held" = their held-out words alone (see `held`; from 19 November training draws them too)
 SPAN = (0, None)  # for tests of a model whose vocabulary has grown: the part of its word list the long lists of words are taken from
 MANY = dict((kind, tuple(ws.split())) for kind, ws in (line.split(maxsplit=1) for line in Path(__file__).with_name("pools.txt").read_text().splitlines()))
 PREPS = ("in", "on", "under", "by")  # a place is one of these, "the", and a thing
@@ -86,37 +86,62 @@ def say(answer):
 
 
 WORDED = {  # a question -> the ways it is asked, the first first. {} is what it asks about ({0}, {1}: the first thing, the second)
+    # From 19 November (the user: "Adopt those as you suggest") 12 kinds have 38 ways more, those of code-gn2 (marked "code-gn2's"),
+    # and the last two ways of 14 kinds are the ones UNSEEN kept out of training until then (marked "UNSEEN's"; the user: "we
+    # should drop the hold outs on grammar and words entirely"). All are drawn as often as the others. Nothing but `ask` draws
+    # from these lists; code that needs one way asks the first.
     # rules
     "true": ("is {} true?", "does {} hold?", "can we say {}?", "is {} true or not?", "tell me if {} is true.", "do we know that {} is true?",
-             "{} is true, yes or no?", "would you say {} is true?"),
+             "{} is true, yes or no?", "would you say {} is true?",
+             "is {} really true?", "{} is true, do you agree?",  # code-gn2's
+             "is it true that {}?", "is {} right?"),  # UNSEEN's
     "gives": ("what gives {}?", "what leads to {}?", "tell me what gives {}.", "what is it that gives {}?", "what gives us {}?",
-              "{} comes after what?", "which one leads to {}?"),
+              "{} comes after what?", "which one leads to {}?",
+              "what makes {}?", "{} needs what?", "what is the cause of {}?", "which one makes {}?",  # code-gn2's
+              "which thing gives {}?", "what do we need for {}?"),  # UNSEEN's
     "with": ("what goes with {}?", "what does {} go with?", "{} goes with what?", "tell me what goes with {}.", "what is it that goes with {}?",
-             "which one goes with {}?", "what goes along with {}?"),
+             "which one goes with {}?", "what goes along with {}?",
+             "{} is with what?", "which one is with {}?", "tell me what is together with {}.",  # code-gn2's
+             "what comes with {}?", "what is found with {}?"),  # UNSEEN's
     # sizes and numbers. In "cmp" {2} is < or > and {3} the word for it
-    "most": ("who is {}?", "who is the {}?", "which one is {}?", "which one is the {}?", "who is the {} of all?", "the {} one is who?", "who comes out {}?"),
+    "most": ("who is {}?", "who is the {}?", "which one is {}?", "which one is the {}?", "who is the {} of all?", "the {} one is who?", "who comes out {}?",
+             "which is the {} one?", "tell me who is {}."),  # UNSEEN's
     "cmp": ("is {0} {2} {1}?", "is {0} {3} than {1}?", "{0} {2} {1}?", "tell me if {0} {2} {1}.", "is {0} {2} {1} or not?", "{0} is {3} than {1}, yes or no?",
-            "would you say {0} {2} {1}?"),
+            "would you say {0} {2} {1}?",
+            "is {0} really {3} than {1}?", "{0} {2} {1}, yes or no?", "do you agree that {0} {2} {1}?",  # code-gn2's
+            "is it right that {0} {2} {1}?", "{0} {2} {1}, is that so?"),  # UNSEEN's
     "even": ("is {0} {1}?", "is {0} an {1} number?", "{0} is {1}, yes or no?", "tell me if {0} is {1}.", "is the number {0} {1}?", "is {0} {1} or not?"),
     "pick": ("{0} of {1}", "what is the {0} of {1}?", "tell me the {0} of {1}.", "the {0} of {1} is?", "find the {0} of {1}", "which is the {0} of {1}?"),
-    "sum": ("what is {}?", "{} = ?", "{}", "{} is?", "tell me {}.", "how much is {}?", "what does {} make?", "eval {}"),
+    "sum": ("what is {}?", "{} = ?", "{}", "{} is?", "tell me {}.", "how much is {}?", "what does {} make?", "eval {}",
+            "what is the result of {}?", "what is the value of {}?", "tell me the result of {}.", "{} is how much?",  # code-gn2's
+            "what comes out of {}?", "{} gives what?"),  # UNSEEN's
     "bool": ("eval {}", "what is {}?", "{} = ?", "{}", "{} is?", "tell me {}."),
-    "var": ("{}?", "what is {}?", "{} = ?", "{} is?", "tell me {}.", "what number is {}?", "which number is {}?", "{} is what number?"),
+    "var": ("{}?", "what is {}?", "{} = ?", "{} is?", "tell me {}.", "what number is {}?", "which number is {}?", "{} is what number?",
+            "what number does {} have?", "the number of {} is?"),  # UNSEEN's
     "if": ("if {0} say {1} else say {2}", "say {1} if {0} else {2}", "if {0} then say {1}, else say {2}", "say {1} if {0}, and {2} if not",
            "when {0} say {1}, else say {2}", "is {0}? then say {1}, else say {2}"),
     "holds": ("is {}?", "{}?", "tell me if {}.", "is {} or not?", "{}, yes or no?", "is {} true?"),
     # rules said in sentences: {0} is somebody, {1} a kind of thing with its article
     # (not "can we say ..." or "do we know that ...": of what the rules leave open the answer to those is "no")
-    "is a": ("is {0} {1}?", "{0} is {1}, yes or no?", "tell me if {0} is {1}.", "would you say {0} is {1}?", "is {0} {1} or not?", "{0} is {1}, right?"),
+    "is a": ("is {0} {1}?", "{0} is {1}, yes or no?", "tell me if {0} is {1}.", "would you say {0} is {1}?", "is {0} {1} or not?", "{0} is {1}, right?",
+             "{0} is {1}, really?", "is {0} really {1}?",  # code-gn2's
+             "is it true that {0} is {1}?", "{0} is {1}, is that so?"),  # UNSEEN's
     # passages
     "has": ("who has the {}?", "who has got the {}?", "who owns the {}?", "the {} is with who?", "tell me who has the {}.", "who is the one that has the {}?",
-            "which one has the {}?", "who do we see with the {}?"),
+            "which one has the {}?", "who do we see with the {}?",
+            "which person has the {}?", "who is the owner of the {}?", "tell me the owner of the {}.",  # code-gn2's
+            "who holds the {}?", "the {} belongs to who?"),  # UNSEEN's
     "likes": ("who likes {}?", "who loves {}?", "who is the one that likes {}?", "which one likes {}?", "{} is liked by who?", "who really likes {}?",
-              "who is said to like {}?"),
+              "who is said to like {}?",
+              "tell me who likes {}.", "who is it that likes {}?"),  # UNSEEN's
     "color": ("what color is the {}?", "which color is the {}?", "what is the color of the {}?", "tell me the color of the {}.", "the color of the {} is what?",
-              "which color do we see on the {}?", "what color would you say the {} is?"),
+              "which color do we see on the {}?", "what color would you say the {} is?",
+              "what shade is the {}?", "how is the {} colored?", "what colour is the {}?", "tell me the shade of the {}.",  # code-gn2's
+              "the {} is what color?", "what color does the {} have?"),  # UNSEEN's
     "where": ("where is the {}?", "where can we find the {}?", "tell me where the {} is.", "where do we look to find the {}?", "where is the {} now?",
-              "where would you say the {} is?", "where did the {} go?"),
+              "where would you say the {} is?", "where did the {} go?",
+              "what spot is the {} at?", "tell me the spot of the {}.", "at which spot can we find the {}?", "the {} is at which spot?",  # code-gn2's
+              "the {} is where?", "in what place is the {}?"),  # UNSEEN's
     "is": ("is the {0} {1}?", "the {0} is {1}, yes or no?", "tell me if the {0} is {1}.", "would you say the {0} is {1}?", "is the {0} {1} or not?",
            "can we say the {0} is {1}?"),
     "have": ("does {0} have the {1}?", "has {0} got the {1}?", "is the {1} with {0}?", "tell me if {0} has the {1}.", "does {0} own the {1}?",
@@ -127,7 +152,9 @@ WORDED = {  # a question -> the ways it is asked, the first first. {} is what it
     "likes what": ("what does {} like?", "what does {} love?", "tell me what {} likes.", "{} likes what?", "what is it that {} likes?", "which food does {} like?"),
     # files. In "line" and "line into" the last thing is first or last; in "number" {2} is < or > and {3} the word for it
     "write": ('write "{0}" to {1}', 'save "{0}" in {1}', 'put "{0}" in {1}', 'write "{0}" into {1}', 'store "{0}" in {1}', 'make {1} say "{0}"'),
-    "read": ("read {}", "show {}", "what is in {}?", "open {}", "show me {}", "what does {} say?", "tell me what is in {}.", "read out {}"),
+    "read": ("read {}", "show {}", "what is in {}?", "open {}", "show me {}", "what does {} say?", "tell me what is in {}.", "read out {}",
+             "print {}", "view {}", "give me {}", "show me what is in {}.", "what is the content of {}?",  # code-gn2's
+             "what is inside {}?", "let me see {}"),  # UNSEEN's
     "append": ('append "{0}" to {1}', 'add "{0}" to {1}', 'add "{0}" to the end of {1}', 'put "{0}" at the end of {1}', 'append "{0}" at the end of {1}',
                'add the line "{0}" to {1}'),
     "ls": ("list files", "ls", "what files are there?", "show the files", "which files are there?", "what files do we have?", "list the files", "tell me the files."),
@@ -146,31 +173,23 @@ WORDED = {  # a question -> the ways it is asked, the first first. {} is what it
     "add into": ("add {0} and {1} into {2}", "write {0} + {1} to {2}", "add {0} and {1} and save it in {2}", "put {0} + {1} in {2}", "add {0} and {1} and write it to {2}"),
     "cond": ('if {0} has {1} write "{2}" to {3} else "{4}"', 'write "{2}" to {3} if {0} has {1}, else "{4}"', 'if {1} is in {0} write "{2}" to {3} else "{4}"',
              'when {0} has {1} write "{2}" to {3}, else write "{4}"'),
-    "concat": ("join {0} and {1} into {2}", "put {0} and {1} together in {2}", "join {0} with {1} into {2}", "write {0} and then {1} into {2}"),
+    "concat": ("join {0} and {1} into {2}", "put {0} and {1} together in {2}", "join {0} with {1} into {2}", "write {0} and then {1} into {2}",
+               "put {0} and then {1} into {2}"),  # code-gn2's
     "solve": ("solve {}", "eval {}", "what does {} come to?", "tell me what {} makes.", "what is the answer to {}?"),
     "eval to": ("eval {0} and write it to {1}", "eval {0} into {1}", "eval {0} and save it in {1}", "write what {0} makes to {1}", "put the answer to {0} in {1}"),
     # memory
     "remember": ("remember {0} is {1}", "note: {0} is {1}", "{0} is {1}. remember it", "remember that {0} is {1}", "keep in mind: {0} is {1}",
                  "{0} is {1}. keep that in mind", "know that {0} is {1}", "{0} is {1}. do not forget it"),
-    "recall": ("what is {}?", "recall {}", "{}?", "tell me {}.", "{} is?", "what was {}?", "what is {} again?"),
+    "recall": ("what is {}?", "recall {}", "{}?", "tell me {}.", "{} is?", "what was {}?", "what is {} again?",
+               "tell me what {} is.", "{}, tell me.", "{} is what?",  # code-gn2's
+               "what did i say {} is?", "{}, what is it?"),  # UNSEEN's
     "keep": ("write {0} to {1}", "save {0} in {1}", "put {0} in {1}", "write {0} into {1}", "store {0} in {1}"),
 }
-UNSEEN = {  # ... and two ways each that training never shows: does a model read a question, or know its wordings? (`runs/diag/unseen.py`)
-    "true": ("is it true that {}?", "is {} right?"),
-    "is a": ("is it true that {0} is {1}?", "{0} is {1}, is that so?"),
-    "gives": ("which thing gives {}?", "what do we need for {}?"),
-    "with": ("what comes with {}?", "what is found with {}?"),
-    "most": ("which is the {} one?", "tell me who is {}."),
-    "has": ("who holds the {}?", "the {} belongs to who?"),
-    "likes": ("tell me who likes {}.", "who is it that likes {}?"),
-    "color": ("the {} is what color?", "what color does the {} have?"),
-    "where": ("the {} is where?", "in what place is the {}?"),
-    "var": ("what number does {} have?", "the number of {} is?"),
-    "sum": ("what comes out of {}?", "{} gives what?"),
-    "cmp": ("is it right that {0} {2} {1}?", "{0} {2} {1}, is that so?"),
-    "read": ("what is inside {}?", "let me see {}"),
-    "recall": ("what did i say {} is?", "{}, what is it?"),
-}
+UNSEEN = {}  # Until 19 November: two more ways for each of 14 kinds (true, is a, gives, with, most, has, likes, color, where, var, sum,
+# cmp, read, recall) that training never drew, so that `runs/diag/unseen.py` could ask whether a model reads a question or knows
+# its wordings. From 19 November they are the last two ways of their kinds in WORDED, drawn like the rest, and no wording is
+# kept out (the user: "I'm starting to think we should move away from these hold outs for grammar and what not ... and we
+# should drop the hold outs on grammar and words entirely"). Empty, unseen.py finds nothing to ask with this code.
 LEADS = ("please, ", "now, ", "so, ", "ok, ", "well, ", "next: ", "one more: ")  # what may stand before a question or an order
 ASKS = ("tell me, ", "please tell me, ", "can you tell me, ", "i want to know, ")  # ... and before a question that ends in "?"
 STYLE = (0.15, 0.1, 0.2)  # how often a question has one of those before it, lacks its question mark, starts with a capital
@@ -201,8 +220,10 @@ def ask(w, kind, *about, body="", capital=0.0):
 
     What stands in `body` stays where it is, and so does every place there a chain of thought points at; a turn that points
     into its own question asks first and looks for the places after. Where the question would not leave the prompt
-    inside ROOM, it is asked the first way and bare. No wording uses a held-out word (`held`), and none is one of UNSEEN.
-    `w.q` keeps what was asked, for `first`."""
+    inside ROOM, it is asked the first way and bare. No wording uses a word the held-out split draws (`held`, less `TAUGHT`).
+    Until 19 November two more ways of 14 kinds were never drawn (UNSEEN, for `runs/diag/unseen.py`); from then on they
+    are the last ways of their kinds here, drawn as often as the others (the user: "we should drop the hold outs on
+    grammar and words entirely"). `w.q` keeps what was asked, for `first`."""
     r = w.r
     plain = WORDED[kind][0].format(*about) if kind else about[0]
     q = plain
@@ -339,6 +360,8 @@ TAUGHT = frozenset(x for xs in (WORDS, NAMES, STEMS, ATTRS, PEOPLE, THINGS, COLO
 #   16 short-list words (cat, moon, eel, bob, kim, sam, lucy, jack, apple, bike, drum, balloon, blanket, horse, barn, yard) and
 #   words such as "have", "on" and "file", so 13-44% of the turns of a list task asked "with held-out words" held a word the
 #   model was trained on (docs/reviews/2026-11-17-data-generators-opus.md, E1). Training draws what it drew.
+#   From 19 November training draws every word of the long lists, the held-out ones too (`held`), so TAUGHT changes nothing in
+#   training: it is what keeps the held-out split as it was, for the old probes.
 
 
 def aside(*xs):
@@ -356,10 +379,16 @@ def aside(*xs):
 
 
 def held(word):
-    """One word in eight of every long list is never drawn in training (`World.open`). It still
-    stands in stories and in files. Questions asked with these words alone (SPLIT = "held") tell
-    whether a model has learned a rule or the words it was taught with
-    (`runs/diag/held_words.py`)."""
+    """One word in eight of every long list. Until 19 November it was never drawn in training
+    (`World.open`), though it stood in stories and in files, so questions asked with these words
+    alone (SPLIT = "held") told whether a model had learned a rule or the words it was taught
+    with (`runs/diag/held_words.py`).
+    From 19 November training draws them like any other word (the user: "I'm starting to think we
+    should move away from these hold outs for grammar and what not ... and we should drop the hold
+    outs on grammar and words entirely"). That day it was found that a model cannot reliably WRITE
+    a word no task ever had it write: "under the stair" came out "under the triangle". SPLIT =
+    "held" still asks with these words alone (less TAUGHT), so the old probes run; for a model
+    trained with this code they are words like the rest."""
     return zlib.crc32(word.encode()) % 8 == 0
 
 
@@ -418,19 +447,23 @@ class World:
             "name"   the names of the story corpus (`slm/pools.txt`, built by `make_pools.py`)
             "thing"  its things
 
-        less the words held out (`held`). Until 16 November every task had its short list alone
-        (48 atoms, 22 and 28 names, 30 things, 19 animals, 20 places), and a model that answered
-        95-100% answered 14-48% of the same questions asked with other words of its vocabulary
-        (`who` 14%, `color` 18%, `where` 29%, `order` 43%, `chain` 48%): it had learned the lists.
+        less one-letter words and those of STOP. Until 16 November every task had its short list
+        alone (48 atoms, 22 and 28 names, 30 things, 19 animals, 20 places), and a model that
+        answered 95-100% answered 14-48% of the same questions asked with other words of its
+        vocabulary (`who` 14%, `color` 18%, `where` 29%, `order` 43%, `chain` 48%): it had learned
+        the lists.
         SPLIT sets what a test draws: "short" the short lists alone, "long" the long ones alone,
-        "held" the long ones' held-out words alone."""
+        "held" the long ones' held-out words alone (`held`, less TAUGHT). Until 19 November
+        training and "long" left the held-out words out; from then on they draw them like any
+        other (the user: "we should drop the hold outs on grammar and words entirely"), and
+        "short" and "held" draw what they drew."""
         if not len(self.tok) or SPLIT == "short" or (SPLIT == "train" and self.r.random() >= WIDE):
             return short
         key = id(self.tok), kind, SPLIT, SPAN
         if key not in _open:
             many = self.tok.words[slice(*SPAN)] if kind == "word" else [x for x in MANY[kind] if x in self.tok]
-            _open[key] = self.tok, tuple(x for x in many if len(x) > 1 and x not in STOP and held(x) == (SPLIT == "held")
-                                         and not (SPLIT == "held" and x in TAUGHT))
+            _open[key] = self.tok, tuple(x for x in many if len(x) > 1 and x not in STOP
+                                         and (SPLIT != "held" or held(x) and x not in TAUGHT))
         return _open[key][1]
 
     def things(self, n, short, pool=WORDS):
@@ -639,12 +672,22 @@ def bexpr(r, depth):
     return f"{a} {op} {b}", (va and vb) if op == "and" else (va or vb), True
 
 
-def expr(r, depth):
+def shown(s, training=False):
+    """Whether a turn asks the expression of true and false `s`: what `aside` leaves to the split and, in training, the
+    one word `false` as well (code-gn4, then code-gp; adopted 19 November, the user: "Of course we should have false not
+    be held out. Adopt those as you suggest."). `aside` holds one expression in eight out of training by a checksum of
+    its text, and crc32("false") % 8 is 0: until then, of 20,000 training turns of `bool` 2,353 asked `true` alone and
+    none `false` alone. The test sets are drawn as before, and `aside` is as it was (the user: "holding out number pairs
+    is fine")."""
+    return aside(s) or (training and SPLIT == "train" and s == "false")
+
+
+def expr(r, depth, training=False):
     """A small problem with a computed answer -> (text, answer)."""
     while True:  # an expression in eight, and a pair of numbers in eight, are the held-out split's (`aside`)
         if r.random() < 0.5:
             s, v, _ = bexpr(r, r.randint(1, depth))
-            if aside(s):
+            if shown(s, training):
                 return s, str(v).lower()
         else:
             a, b = r.randint(0, 99), r.randint(0, 99)
@@ -781,7 +824,7 @@ def t_bool(w):
     while True:
         s, v, _ = bexpr(w.r, w.r.randint(1, 3))
         chain, answer = reckoned(s), str(v).lower()
-        if aside(s) and not (w.training and chain and len(chain[0]) > REACH):  # an expression in eight is the held-out split's
+        if shown(s, w.training) and not (w.training and chain and len(chain[0]) > REACH):  # an expression in eight is the held-out split's
             break
     prompt = ask(w, "bool", s)  # asked first: the stretches' places are in the question
     base = len(prompt) - len(w.q[2]) + w.q[2].rindex(s)
@@ -2483,7 +2526,7 @@ def t_concat(w):
 
 def t_solve(w):
     f = w.fresh()
-    s, ans = expr(w.r, 2)
+    s, ans = expr(w.r, 2, w.training)
     w.fs.files[f] = s  # appears between turns, as if the user had just saved it
 
     def policy(env):
@@ -2505,7 +2548,7 @@ def t_solve(w):
 
 def t_evalto(w):
     f = w.fresh()
-    s, ans = expr(w.r, 2)
+    s, ans = expr(w.r, 2, w.training)
     prompt = ask(w, "eval to", s, f)  # asked first: a sum's columns are in the question
 
     def policy(env):
