@@ -2073,6 +2073,79 @@ user's from the evening of 18 November ("All 4 of those seem fine to me", D091),
 the mended `either` not yet read from scratch (it has been since: the last row above). Notes
 N196, N197, N200, N201, N202, N207, N211.
 
+**Two reviews of the model's cost (18 November, evening; the user: "Spawn an Opus to review the
+current model for any performance improvements, either compute, memory or overall architecture.
+I'll do the same with a gemini").** The two are
+`docs/reviews/2026-11-18-model-performance-opus.md` (a training step measured part by part on the
+home card, and prototypes of exact rewrites) and
+`docs/reviews/2026-11-18-model-performance-gemini-neon.md` (a list: the token-a-call path, the
+story batches, the memory's keys, the architecture). Nothing of either is in the tree: each item
+is built in a frozen copy, and adopting any is the user's.
+
+*Where a training step goes (the Opus review, measured at home).* In the first stage the two
+loop blocks, run eight times, and the prelude are about a sixth of a step's GPU time. The loss
+head is 38% (six passes over a 277 MB tensor of logits for every 8,192 rows), the memory sets a
+batch might load cost about as much as the blocks (96 slots carried, 20-37 loaded), the
+overlay read's gradient 8%, the key expansion's top-k 5.5%. In the second stage the host is the
+bound, and the passes past the eighth, run for about 30 tokens a batch, are a third of a task
+step. The loader is not a bound (553,000 tokens a second from four workers), nor is memory
+(a peak of 6.0 GB under a limit of 11).
+
+*The exact rewrites (`runs/diag/code-o1` = `code-lg6` with five changes that leave every number
+the model computes as it was, to rounding).* The loss head's softmax chain as one compiled
+kernel (`_soft`); words scored in their own 64 dimensions, the state projected first (`_Head`
+takes the table's two factors; the `--fast-head` of 17 November, which gained nothing while the
+copies of the logits were in the way); only the memory sets a batch loads (`Loaded`, their
+places read from the batch on the CPU); a later slot's reshuffle on its own rows; and, for the
+few tokens past the eighth pass, the read inside a chunk by matching keys directly, with no
+wait for the card. Checked three ways. In 64 bits on small models, 54 training cases and 6
+scoring cases against the code before: losses equal to the last digit, gradients to 1.3e-15
+(`runs/diag/o1_checks.py`). On the card with the real model, a training step from both codes:
+the untrained base in 32 bits to 6 decimals of the loss, and the trained model's second-stage
+step in 64 bits to 12 digits; in 16-bit autocast with the compiled pass the gradients are as
+far from the 32-bit ones as before (3.4-5.7% of their length against 3.4-5.4%)
+(`runs/diag/o1_gpu.py`). And the copy's own test file: 75 pass and the same 2 fail as in the
+code before. At home, on a free card, 400 steps from scratch twice each in turn: 154,000-163,000
+tokens a second against 114,000-118,000 (+37%), the peak 5.4 GB against 5.5. That is the first
+stage; the second stage and Colab's card are the run `exp-mxs-o1` (queued). Note N216.
+
+*Tested from the two lists, each one run from scratch on Colab* (12,000 steps of 36,000 and
+2,000 with the read inside a chunk, on the mixed text, seed 0; tokens a second and the peak are
+the logs' at the end of each stage; the test sets are the older one and the run's own). Two
+seeds differ by 2.1 points overall and by 10 or more on single tasks, so a row within that of
+its control says nothing either way.
+
+| run | what | base weights | tokens a second | peak | test sets |
+| --- | --- | --- | --- | --- | --- |
+| `exp-mxs-lg6-g0` | the control: the same tasks code, nothing added | 1,003,806 | 239,000 / 169,000 | 5.5 / 6.0 GB | 92.0 / 92.1 |
+| `exp-mxs-st1-g0` | a batch of stories runs one pass; one in twenty runs every pass and trains the stop gate (`code-n1`; Gemini) | 1,003,806 | 328,000 / 216,000 | 5.6 / 6.0 GB | 89.8 / 90.2 |
+| `exp-mxs-past-g0` | each query head of the loop also reads its token's own earlier passes (`--own-past`; an earlier list of Gemini's). Its control is `exp-mxs-g0`: 89.9 / 89.8 | 1,003,830 | 190,000 / 141,000 | 6.8 / 7.3 GB | 91.7 / 91.5 |
+
+The story batches: the speed is real and stories do not pay for it (held-out stories 0.767
+bits a character against 0.763; the gate now stops story tokens, none runs past the fifth
+pass, where the control's batches all ran eight). The tasks are 2.2 and 1.9 points lower, which
+is what two seeds differ by; but 11 task scores fell by 10 or more against 3 that rose, `color`,
+`who`, `sub` and `var_if` on both sets, and there is a cause that would explain it: the loop's
+later passes now see story text only in the forced batches, at an eighth of the weight (0.35
+further passes a token against 0.63 at full weight). Not adopted; whether to test a larger
+forced share, or two passes in place of one, is the user's (note N215). The token's own
+earlier passes: 1.8 points over its control, inside the spread; what rose is the number
+comparisons, which rose as much in the control of this table without the option; 22% slower
+and 1.3 GB more. Not a candidate (note N213).
+
+Still running or queued when this was written (their rows come here): attention's queries and
+keys normed and the pointer's two ends read back apart (`exp-mxs-ni`); the memory's keys spread
+and a write gate that shuts (`exp-mxs-nm`); the prelude's state given to later passes and a
+stop gate that sees a pass's change (`exp-mxs-nh`); the exact rewrites (`exp-mxs-o1`); one key
+unit of each of 32 blocks in place of the 32 strongest of all (`exp-mxs-bk`, `code-o2`,
+`runs/diag/o2_checks.py`); and a given token's loss with its gradient at one of its passes, drawn
+each step, the others scored for the stop gate alone (`exp-mxs-f1`, `code-o3`,
+`runs/diag/o3_checks.py`: at home 7% faster again, peak 5.1 GB). Measured and not worth building
+(the Opus review): a cheaper exact top-k, FlexAttention for the chunked attention, the read's
+gradient in one buffer. Not yet built: one pass of `beyond` compiled, scoring without full
+logits, the token-a-call rewrites, static keys of the first pass, a wider pointer, the data
+ideas. Notes N212, N214.
+
 **Product keys for the overlay (16 November, tried and left out).** Coding a key from two small
 projections (each half of the key keeps its 6 strongest of 64 directions, the 36 pairs are the
 units on) costs a quarter of what the 4,096-row projection costs. `v20` + 3,000 steps with it
@@ -2191,11 +2264,13 @@ A training run of the recipe with all of it (not `whole`) logs 140 to 149k over 
    on the mixed text) and the 70,000-step `exp-long1` 2.44, with 0.7-1.5% of the tokens still
    running at the eighth pass, so no batch of stories ends early (8 of 8 ran every pass). The
    passes buy 0.001-0.003 bits a character over one pass (0.7474 against 0.7464; 0.6035
-   against 0.6018), and every pass is worse (0.88; 0.68). A test of a way out is on Colab
-   (`exp-mxs-st1`, `runs/diag/code-n1`: one batch of stories in twenty explores as a whole, so
-   that the gate learns, and the others run one pass). Not in the tree: that the stories are
-   not forced is the user's (16 November), and forcing a share of them again is theirs to
-   decide. Note N212.
+   against 0.6018), and every pass is worse (0.88; 0.68). A way out was tested from scratch
+   (`exp-mxs-st1-g0`, `runs/diag/code-n1`: one batch of stories in twenty explores as a whole,
+   so that the gate learns, and the others run one pass): training is 37% faster in the first
+   stage and 28% in the second, stories cost the same, and the test sets are 2 points lower,
+   which one run cannot tell from a seed; see "Two reviews of the model's cost" below. Not in
+   the tree: that the stories are not forced is the user's (16 November), and forcing a share
+   of them again is theirs to decide. Notes N212, N215.
 2. **No mask tensor in attention.** A sequence's first chunk attends to itself alone, the
    others under PyTorch's lower-right causal mask, which its fused kernels apply themselves:
    one block's attention 1.65 -> 1.1 ms, and 1.60 -> 0.55 ms for one-chunk fact sheets. On a
