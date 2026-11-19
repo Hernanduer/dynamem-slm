@@ -1962,6 +1962,7 @@ its control says nothing either way.
 | `exp-mxh-vw-g0` (at home) | the tree, with word swapping in training (`code-vs`, `train.py --swap 64`: each batch up to 64 words that the conversation shows before it asks for them become fresh words, the word's vector mixed with a new random part, the original left in the table as a decoy; N265). Not adopted: unseen words written as often as known ones, but no better than `exp-mxh-dn-g0` without it; the newer set -0.7 | 1,004,127 | at home about 140,000 in the first stage on the laps taken alone (118,000-156,000), 105,000-125,000 in the second | 5.8 / 6.9 GB | 96.5 / 96.3 |
 | `exp-mxh-st-g0` (at home) | the split table (`code-sp`, `--id-dim 32 --dw 80`: a word's row = a learned idea of 48 numbers + a name tag of 32 made from its spelling, times a learned scale), with word swapping that keeps the idea and gives a fresh tag (the user: "go ahead and try Gemini's idea", D107; N266). Not adopted: the model turned the tag down to a tenth; rerun with its length fixed | 1,013,856 | at home about 143,000 in the first stage (125,000-159,000), 104,000-115,000 in the second | 6.0 / 7.0 GB | 96.2 / 96.7 |
 | `exp-mxh-sf-g0` (at home) | the split table with the name tag's length fixed at 1.0 (`code-sf` = `code-sp` + `train.py --id-scale`; otherwise `exp-mxh-st-g0`; N267). A word given a known word's idea and its own tag is written as well as a known word. Not adopted by me: put to the user (it costs `arith`) | 1,013,856 | at home about 136,000 in the first stage on the laps taken alone (13 of 120 laps shared the machine), 104,000-118,000 in the second | 5.8 / 6.8 GB | 96.3 / 96.4 |
+| `exp-mxh-sfd-g0` (at home) | `exp-mxh-sf-g0` + the define task (`code-def2`: a masked dictionary definition, the answer is the word; about 5% of task turns; N269). Writing the best yet; the idea the model makes from a definition is weak. Not proposed for adoption | 1,013,856 | at home about 137,000 in the first stage on the laps taken alone | 6.0 / 6.8 GB | 96.7 / 96.7 |
 | `exp-mxh-di-g0` (at home) | the tree after the night with a first pass that names what is asked (the user's idea; `code-gi`; N254, N260). A first reading under the hard 7-pass limit: not adopted | 1,004,127 | at home 133,000 in the first stage, 94,000 in the second | 5.7 / 6.8 GB | 95.5 / 95.2 |
 | `exp-mxh-dp-g0` (at home) | the tree after the night with the three proposals waiting for the user together: 38 more trained wordings, a bare `false` in training, fewer recalls inside the view (`code-gp`; N256). Not adopted: the user's three decisions | 1,004,127 | at home 154,000 in the first stage; the second stage's lap was disturbed (85,000) | 5.7 / 6.8 GB | 96.7 / 96.8 |
 | `exp-mxh-p48-g0` (at home) | the tree after the night with the pointer's keys 48 wide (`--point 48`), the Colab run that never ran. Lower on both sets, 31 and 33 tasks down; not adopted (N252) | 1,014,799 | at home 155,000 in the first stage, 111,000 in the second | 6.1 / 6.6 GB | 94.6 / 94.4 |
@@ -2965,6 +2966,36 @@ set is 0.6 lower and stories 0.008 bits a character worse; an unseen tag costs 0
 the recall probe is the weakest of five models, with most misses "unknown", which the test sets'
 memory tasks do not show (99.0% and 91.7% far, the tree 99.4% and 92.2%) and which is not
 explained. `sort` moves on one set only. Not adopted by me: put to the user.
+
+**An idea from a definition: the define task (19 November, `exp-mxh-sfd-g0`; note N269).** One
+change from `exp-mxh-sf-g0`: about 5% of task turns give a Simple English Wiktionary definition of
+at most 16 words with the word masked ("a X is a long trip") and ask for the word; one defined
+word in eight is never asked. Test sets 96.7 / 96.7 (96.3 / 96.4), passes 1.27, stories 0.743;
+`arith` 75.8 / 81.2 where `exp-mxh-sf-g0` had 74.7 / 71.2, so part of that fall was movement
+between runs. Unseen words are written 89-95% at every mix (known words 93%).
+
+The task itself: a trained word is named exactly 10.7% of the time (median place 40 of 4,096); a
+word whose definitions were never trained 0.7% (median place 438; a model that never saw the task:
+about 2,000). "exceptional" ("very good; outstanding") gives good, bad, very, nice, great, better.
+
+Used as a new word's idea (`runs/diag/vocab/composed_probe.py`: known words replaced in held-out
+stories by a new token, the story loss added for each; 24 words the task held out, 24 it trained):
+
+| the new token's idea | held out | trained |
+| --- | --- | --- |
+| the word's own (only the tag is new) | +2.03 | +1.78 |
+| the nearest other word's (the best a borrowed idea can do) | +6.73 | +4.40 |
+| the five words the model would say for the definition, weighted | +13.03 | +10.80 |
+| the one word it would say | +13.75 | +11.19 |
+| a linear map fitted from its answer vector to the words' own ideas | +14.48 | +12.21 |
+| a random idea | +19.40 | +14.80 |
+| its answer vector itself as the row | +62 | +39 |
+
+A definition moves a word about half way from a random idea to the best borrowed one, as much for
+words the task never defined as for those it trained: the skill carries over and is weak. The
+answer vector itself cannot be a row: it lives in the scoring space and harms every other token.
+The task is not the way to a word's idea and is not proposed for adoption; next is the idea
+composed from the definition inside swap training, with the whole loss's gradient through it.
 
 The outside benchmarks again, with their unlisted words given vectors this way at 0.85
 (`runs/diag/vocab/near_words.py`: the stem with the ending's shift where the list has the stem; a
