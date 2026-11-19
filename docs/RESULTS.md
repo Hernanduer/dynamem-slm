@@ -1951,6 +1951,7 @@ its control says nothing either way.
 | `exp-mxb-f1-g0` | the adopted base, with a given token's loss and its gradient at one of its passes, drawn each step, the others scored for the stop gate alone (`--fed-one`, `runs/diag/o3_checks.py`). Level, and no faster: not adopted (N239) | 1,004,127 | 294,000 / 177,000 | 5.5 / 6.9 GB | 95.0 / 95.4 |
 | `exp-mxh-s2-g0` (at home) | as `exp-mxb-s1-g0`, with the story term read from the state without a gradient into the layers and averaged over every pass after which the gate decided (`code-s2`). Par and faster: **in the tree from 19 November** (N238) | 1,004,127 | at home 169,000 / 96,000 against the base's 151,000 / 86,000 | 5.6 / 6.8 GB | 95.6 / 95.6 |
 | `exp-mxb-ps-g0` | the adopted base, with a size a pass for what the loop's blocks add (`--pass-scale`; Gemini N3). Level, 2,688 more weights, no faster: not adopted (N241) | 1,006,815 | 279,000 / 170,000 | 5.9 / 7.2 GB | 95.5 / 95.7 |
+| `exp-mxh-dn-g0` (at home) | **the tree from 19 November, 09:50 (`fc6808a`):** nothing held out of grammar and words: every word drawn, 28 + 38 more wordings trained, a bare `false` (`code-nh`; N258, N261). Par | 1,004,127 | at home 146,000-180,000 in the first stage where the card was not shared (three stretches at 60,000), 105,000 in the second | 5.9 / 6.7 GB | 96.4 / 96.4 |
 | `exp-mxh-di-g0` (at home) | the tree after the night with a first pass that names what is asked (the user's idea; `code-gi`; N254, N260). A first reading under the hard 7-pass limit: not adopted | 1,004,127 | at home 133,000 in the first stage, 94,000 in the second | 5.7 / 6.8 GB | 95.5 / 95.2 |
 | `exp-mxh-dp-g0` (at home) | the tree after the night with the three proposals waiting for the user together: 38 more trained wordings, a bare `false` in training, fewer recalls inside the view (`code-gp`; N256). Not adopted: the user's three decisions | 1,004,127 | at home 154,000 in the first stage; the second stage's lap was disturbed (85,000) | 5.7 / 6.8 GB | 96.7 / 96.8 |
 | `exp-mxh-p48-g0` (at home) | the tree after the night with the pointer's keys 48 wide (`--point 48`), the Colab run that never ran. Lower on both sets, 31 and 33 tasks down; not adopted (N252) | 1,014,799 | at home 155,000 in the first stage, 111,000 in the second | 6.1 / 6.6 GB | 94.6 / 94.4 |
@@ -2311,6 +2312,50 @@ inside what runs differ by; no task moves by ten points but the two that swing (
 `var_if`). So the cut costs the recalls nothing that shows here; whether the freed turns help
 the rest is not shown by one run. A change of the training mix: not adopted, the user's to
 decide.
+
+**Nothing held out of grammar and words (19 November, `exp-mxh-dn-g0`; notes N258, N261; the user:
+"we should drop the hold outs on grammar and words entirely", "run a training to standard 14k with
+the no hold outs, then test that against these benchmarks").** `code-nh`, which is the tree from
+`fc6808a`: every word of the long lists is drawn in training, the 28 wordings that were kept for a
+test and 38 more are trained (333 wordings of 43 kinds), and training asks a bare `false`. The
+hold-out of number pairs and expressions (`aside`) is as it was. Same seed and schedule; scored on
+`code-t1`'s questions like every run of the night.
+
+| | `exp-mxh-dh-g0` (the tree before) | `exp-mxh-dp-g0` (38 wordings, bare false, fewer recalls in view) | `exp-mxh-dn-g0` |
+|---|---|---|---|
+| both test sets | 96.6 / 96.3 | 96.7 / 96.8 | 96.4 / 96.4 |
+| tasks up / down against the tree before | | 17 / 15 and 17 / 17 | 19 / 16 and 19 / 19 (mean -0.3 and +0.5) |
+| its own test set | 96.3 | 96.7 | 96.7 (every word, every wording) |
+| the wordings once kept for a test (two) | 83.9 / 70.9 | 91.9 / 84.8 | 97.3 / 97.3 (trained now) |
+| the words once held out, all tasks (`code-t1`'s probe) | 87.1 | 89.2 | 95.9 (trained now; long lists 96.0) |
+| chains of 12-15 and 16+ steps: answered; said whole | 100 / 90; 96.8 / 85.0 | 93.5 / 100; 80.6 / 75.0 | 93.5 / 90.0; 90.3 / 80.0 |
+| passes a token | 1.29 | 1.27 | 1.28 |
+| stories, bits a character | 0.744 | 0.739 | 0.736 |
+| first stage, peak memory | 5.8 GB | 5.7 GB | 5.9 GB |
+| second stage, tokens a second; peak memory | 108,000; 6.9 GB | (disturbed) 6.8 GB | 105,000; 6.7 GB |
+
+Par. Against the tree before: up 10 on the newer set `sort` 32 -> 54 (above all ten earlier runs by
+8); down 10 `sub` 89 -> 78 and `arith` 78 -> 68, both inside what earlier runs scored; down 5-10 on
+the older set `sort` 38 -> 29, `recall_write` 100 -> 92, `fileq` 90 -> 84 (1.6 under the lowest of
+ten). The two probes of the hold-outs show what dropping them does: asked in the 28 wordings, and
+with the words that no task used to draw, the model answers as with any other (the tasks whose
+answer is such a word, `either` 13%, `order` 43%, `gives` 57% before, are no longer apart from their
+other columns). First-stage speed is the tree's where the card was not shared (146,000-180,000
+tokens a second over 100 steps; the tree's run 143,000-179,000); the run's mean, 112,000, holds
+three stretches at about 60,000 while another job used the card.
+
+On the outside benchmarks it changes nothing (wording A, the same items; exactly right):
+
+| | bAbI | ProofWriter | StepGame | boxes | CLUTRR | MCTest |
+|---|---|---|---|---|---|---|
+| `exp-mxh-dh-g0` | 3.5 | 33.4 | 0 | 0 | 0 | 0.2 |
+| `exp-mxh-dp-g0` | 5.4 | 29.4 | 0 | 0 | 0 | 0 |
+| `exp-mxh-dn-g0` | 1.4 | 20.7 | 0 | 0 | 0 | 0 |
+| the most frequent answer | 32.9 | 55.1 | 17.8 | 29.3 | 22.8 | 26.5 |
+
+ProofWriter's fall is fewer lucky answers, not less reasoning: this model says "no" to 625 of 1,200
+items where the tree's said it to 950; on bAbI it says "it does not say" 247 times (103). Files:
+`build/bench/dh-dn/`.
 
 **A first pass that names what is asked (19 November, `exp-mxh-di-g0`; notes N254, N260; the
 user's idea, D101).** `code-gi` = the tree after the night (`code-gn9`, hold-outs still in) with one

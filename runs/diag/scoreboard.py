@@ -135,6 +135,7 @@ RUNS = [  # (run, steps from 0, recipe, model: "base" or what differs from it, b
     ("exp-mxh-p48-g0", 14000, "r4s", "the tree of 19 November with the pointer's keys 48 wide instead of 32 (--point 48), from scratch at home", 1014799, "19 Nov 2026", "exp-mxh-dh-g0"),
     ("exp-mxh-dp-g0", 14000, "r4s", "the tree of 19 November with 38 more trained wordings, a bare false in training and fewer recalls inside the view (code-gp), from scratch at home", 1004127, "19 Nov 2026", "exp-mxh-dh-g0"),
     ("exp-mxh-di-g0", 14000, "r4s", "the tree of 19 November (before the hold-outs were dropped) with a first pass that names what is asked (code-gi), from scratch at home", 1004127, "19 Nov 2026", "exp-mxh-dh-g0"),
+    ("exp-mxh-dn-g0", 14000, "r4s", "the tree of 19 November without the hold-outs: every word and every wording trained, a bare false (code-nh), from scratch at home", 1004127, "19 Nov 2026", "exp-mxh-dh-g0"),
     ("colab/exp-mxn-gate-g0", 14000, "r4o", "the base model with the read inside a chunk; a pass can turn down what it reads from the memory (169 weights), from scratch, the text from the mix", 1003975, "18 Nov 2026", "colab/exp-mixn-g0"),
     ("colab/exp-mxs-spell-g0", 14000, "r4o", "the base model on the mixed text, the read inside a chunk from the second stage on; a word's vector gets six letters of its spelling (10,368 weights), from scratch", 1014174, "18 Nov 2026", "colab/exp-mxs-g0"),
     ("colab/exp-long1", 70000, "r4o", "2 blocks before the loop + savings, on the data of 18 November: THE LONG RUN, one training of 70,000 steps "
