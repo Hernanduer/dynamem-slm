@@ -380,6 +380,7 @@ class World:
         self.library, self.loaded = {}, set()
         self.given = {}    # attribute -> values facts have given it so far
         self.named = set()  # the file names that have stood in the conversation: in a prompt, a call or a result
+        self.training = False  # set by `conversation`: this is a conversation of the training stream (`t_bool`)
         for _ in range(entries):
             head = r.choice(self.open("name", NAMES)) if r.random() < 0.4 else self.word()
             many = r.random() < 0.2  # a long sheet, which takes several chunks to write
@@ -645,11 +646,143 @@ def expr(r, depth):
                 return f"{a} + {b}", str(a + b)
 
 
+def reckoned(s):
+    """The chain of thought of an expression of true and false (`bexpr`), which is worked from the left with one running
+    value as `valued` works an expression of names -> (what the passes say, the stretch each points at), or None where
+    the layout has no rule. A stretch is NOWHERE or (the character of `s` it starts at, its text), (the same of its last word).
+
+        not (false and false) or not (false and true)
+        true -> [not (false]   false -> [not (false and false]   not false -> the same   true -> [or not (false]   true -> nowhere
+
+    Until 19 November these expressions had no chain: `bool` was 80-89% where `bool_var`, which has one, is 98-99%,
+    and by the number of operators 100, 98, 67, 72 and 65% for none to four and more (exp-mxb-d1-g0; review of that
+    day, item 4, whose layout this is a version of: see the end). With the chain, from scratch (exp-mxh-dd-g0, on
+    the two test sets): `bool` 97.3 and 96.7% where the ten runs before it had 79.7-84.5 and 84.1-91.4, `solve` 100
+    and 100 (82.1-94.3, 91.3-99.0), `evalto` 100 and 96.5 (93.2-97.1, 88.5-97.3).
+
+    A stretch is what `valued` calls one: an operator, what stands between it and the next literal (`not`s, brackets
+    that open), and that literal; the first has no operator. A pass reads back the stretch the pass before it
+    pointed at, its first and last token, and has the value that pass said. It then does one of four things:
+
+        the first pass has read nothing: it says `true` and points at the first stretch;
+        where the operator settles the value whatever follows it (`false and`, `true or`) the pass says the value
+        again and points at the stretch after what the operator joins: the next one or, where a bracket opens
+        behind the operator, the first operator after the bracket that closes that group. The group is not read;
+        where it does not, the value is the literal's: the pass says the literal and points at the next stretch,
+        or says it with its `not` (`not true`) and stays on the stretch it has (a pass that says a `not` always stays);
+        a pass that has `not true` says what that comes to, `false`, and points at the next stretch.
+
+    The next stretch starts at the first operator after the literal, past the brackets that close there. A bracket
+    that closes needs no pass: a group is entered only where the value hangs on it, so the value it ends with is
+    the running value. Where no operator is left the pass points nowhere, and what it says is the answer.
+
+    The `not` of a group stands before the group and counts after it. So the stretch that follows one where
+    `not (` opened starts at that `not`: [not (false and false]. The pass that reads it back has the `not` as the
+    first token of what it reads (its operator is then inside the stretch, the last one before the literal), and
+    says its value with it: `not false`, which the next pass turns round. A
+    group that goes on past its second literal, because a bracket opens inside it, is the whole expression in
+    everything `bexpr` draws: its stretches all start at the `not`, and the pass that finds no stretch left points
+    at the `not` alone; the next says `not` and the value and stays there, and one more says what that comes to.
+    Two `not`s are none: `not not true` is said `true`, and a `not` of the group with one of the literal likewise.
+
+    So a pass says again what it has in hand, or reads a literal off the stretch, or turns a `not` round: the three
+    things the passes of `valued` do ("a pass copies what it reads back; it does not turn it round": the pass that
+    says `not false` and the pass that says `true` are two). None works two values into a third. What a pass judges
+    of its stretch: whether the operator settles the value, whether the literal's `not`s are odd, whether a bracket
+    opens (and behind a `not`), and, of a stretch that starts at a `not`, whether a second bracket has opened in it
+    (the group goes on) or not (it ends with this literal). Where a skipped group ends, and whether an operator
+    follows, is the pointer's to find.
+
+    Departures from the review's layout: it had a pass point at a whole `a op b` and the next say its value, which
+    is two values worked into one; it went back to a `not` with a pass that points nowhere (QUIET) between, after
+    which the place is lost; and after a group it needed the operator that joins it, which only the brackets tell.
+    Here the stretch that is read back holds the operator, and a `not` that is owed stands at its start.
+
+    A literal costs a pass, a `not` that counts one more, and nothing that is skipped costs any: of the expressions
+    `bool` draws 98.1% take seven passes or fewer (the most is nine: eight literals), and all that `solve` and
+    `evalto` draw (five at most). Brackets nest two deep there, and a `not` stands before a group inside another
+    group only where it is the whole expression's; an expression that is not laid out that way gets no chain."""
+    marks = list(re.finditer(r"true|false|and|or|not|[()]", s))
+    kind, n, tf = [m.group() for m in marks], len(marks), lambda v: "true" if v else "false"
+    lits = [i for i in range(n) if kind[i] in ("true", "false")]
+    if not lits:
+        return None
+
+    def closes(i):  # the bracket that closes the one at i
+        depth = 0
+        for j in range(i, n):
+            depth += (kind[j] == "(") - (kind[j] == ")")
+            if not depth:
+                return j
+
+    def onward(e, anchor):
+        """Where a pass points that is done with everything up to token e: at the next stretch, from the `not` of a
+        group that is still open (`anchor`) where there is one; with no operator left at that `not` alone, or nowhere."""
+        q = e + 1
+        while q < n and kind[q] == ")":
+            q += 1
+        if q < n and kind[q] in ("and", "or"):
+            return (q if anchor is None else anchor), next(i for i in lits if i > q)
+        return NOWHERE if anchor is None else (anchor, anchor)
+
+    says, aims = ["true"], [(0, lits[0])]
+    while aims[-1] != NOWHERE and len(says) <= 4 * n:
+        (a, b), v = aims[-1], says[-1]
+        if a == b and kind[a] == "not":  # the `not` of the whole expression, at its end: said with the value, then turned round; no stretch follows it
+            says, aims = (says + [tf(v == "not false")], aims + [NOWHERE]) if v.startswith("not ") else (says + [f"not {v}"], aims + [(a, a)])
+            continue
+        ops = [i for i in range(a, b) if kind[i] in ("and", "or")]
+        p = ops[-1] if ops else None  # the operator the stretch's literal is joined by
+        tail = kind[(a if p is None else p + 1):b]  # between it (or the start) and the literal: `not`s of a group, its brackets, the literal's `not`s
+        g = next((i for i, x in enumerate(tail) if x != "not"), len(tail))
+        k = next((i for i, x in enumerate(tail[g:]) if x != "("), len(tail) - g)
+        own = len(tail) - g - k if k else g  # the literal's own `not`s
+        opens = (a if p is None else p + 1) + g if k else None  # the first bracket of a group that opens in the stretch
+        held = kind[a] == "not" and p is not None  # the stretch starts at the `not` of a group the walk is in
+        ends = held and kind[a:b].count("(") == 1  # ... which ends with this literal: no second bracket has opened in it
+        if set(tail[g + k:]) - {"not"} or (held and k and g % 2):
+            return None  # a `not` between two brackets, a negated group inside one that goes on: `bexpr` draws neither
+        stays = a if held and not ends else opens - 1 if k and g % 2 and not held else None  # the `not` the next stretch starts at
+        if v.startswith("not "):  # the pass before stayed on its stretch: what its `not x` comes to
+            says, aims = says + [tf(v == "not false")], aims + [onward(b, stays)]
+        elif p is not None and v == tf(kind[p] == "or"):  # settled whatever follows the operator
+            if ends:
+                says, aims = says + [f"not {v}"], aims + [(a, b)]
+            else:
+                says, aims = says + [v], aims + [onward(closes(opens) if k else b, a if held else None)]
+        elif (own + ends) % 2:
+            says, aims = says + [f"not {kind[b]}"], aims + [(a, b)]
+        else:
+            says, aims = says + [kind[b]], aims + [onward(b, stays)]
+    return (says, [aim if aim == NOWHERE else ((marks[aim[0]].start(), s[marks[aim[0]].start():marks[aim[1]].end()]), (marks[aim[1]].start(), kind[aim[1]]))
+                   for aim in aims]) if aims[-1] == NOWHERE else None
+
+
+def stretches(aims, here):
+    """Where the stretches of `reckoned` stand: here(at, text) -> the place of the text at character `at` of the
+    expression (`place`). A stretch is looked for whole: a word by itself is found a token late where the same word
+    follows it (`not not true`: a word's token takes the space before it, and `place` tries the later token first).
+    None unless a literal is a token of its own: there is no chain in a vocabulary of bytes."""
+    spots = [aim if aim == NOWHERE else (i := here(*aim[0])) and (j := here(*aim[1])) and j[0] == j[1] == i[1] and i for aim in aims]
+    return spots if all(spots) else None
+
+
 def t_bool(w):
+    """An expression of true and false to work out, with its chain of thought (`reckoned`). In training one whose
+    chain the loop has no passes for is drawn again, as `valued` draws again: 1.9% of them in the first stage (eight
+    or nine passes), none with a REACH of nine. A test set keeps them, without a chain: its questions are what they
+    were (`conversation` tells a training conversation from a test's)."""
     while True:
         s, v, _ = bexpr(w.r, w.r.randint(1, 3))
-        if aside(s):  # an expression in eight is the held-out split's
-            return ask(w, "bool", s), say(str(v).lower())
+        chain, answer = reckoned(s), str(v).lower()
+        if aside(s) and not (w.training and chain and len(chain[0]) > REACH):  # an expression in eight is the held-out split's
+            break
+    prompt = ask(w, "bool", s)  # asked first: the stretches' places are in the question
+    base = len(prompt) - len(w.q[2]) + w.q[2].rindex(s)
+    spots = chain and chain[0][-1] == answer and stretches(chain[1], lambda at, word: place(w, prompt, base + at, word))
+    if spots:
+        think(w, chain[0], spots=spots)
+    return prompt, say(answer)
 
 
 def chain(w, multi=False):
@@ -1872,7 +2005,7 @@ def valued(w):
 
     -> (prompt, answer, the expression with the values in place of the names, how many names it has).
 
-    `bool` asks expressions of true and false and gives them no chain of thought. Here every value has to be looked up
+    `bool` asks expressions of true and false (from 19 November with a chain of this kind: `reckoned`). Here every value has to be looked up
     first, and the expression is worked from the left, a name at a time, so it is written as that reads: each further
     name is joined to all that stands before it, in brackets (as `bexpr` writes them: nothing rests on `and` binding
     closer than `or`). A name stands once in the expression. Up to two more names have values and are not asked about.
@@ -2358,6 +2491,8 @@ def t_solve(w):
             here = lambda s, start: lambda j: env.spot(start + len(s) - 1 - j, s[len(s) - 1 - j]) if j < len(s) else sign
             for chain, k, where in worked(int(sa), int(sb), "+", here(sa, 0), here(sb, len(sa) + 3))[1]:
                 env.think(chain, k, where)
+        elif (chain := reckoned(text)) and chain[0][-1] == ans and (spots := stretches(chain[1], env.spot)):
+            env.think(chain[0], 0, spots)  # an expression of true and false is walked where it stands in the result (`reckoned`)
         return ans
     return ask(w, "solve", f), policy
 
@@ -2376,6 +2511,11 @@ def t_evalto(w):
             here = lambda t, start: lambda j: env.asked(prompt, start + len(t) - 1 - j, t[len(t) - 1 - j]) if j < len(t) else sign
             for chain, k, where in worked(int(sa), int(sb), "+", here(sa, at), here(sb, at + len(sa) + 3))[1]:
                 env.think_body(chain, k, where)
+        elif not m and s in prompt and (chain := reckoned(s)) and chain[0][-1] == ans:
+            # an expression of true and false is walked in the question (`reckoned`); its value is the word the call writes
+            spots = stretches(chain[1], lambda at, word: env.asked(prompt, prompt.index(s) + at, word))
+            if spots:
+                env.think_body(chain[0], 0, spots)
         return "done"
     return prompt, policy
 
@@ -2590,6 +2730,7 @@ def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0):
     often in conversations of nothing but remember and recall (97% -> 71% right)."""
     w, turns, n, misses, last = World(r, r.randint(0, max(2, max_len // 256)), tok), [], 1, 0, None
     loads, dead, told = {}, 0, None
+    w.training = bool(narrow or near)  # what training alone passes (`slm.data.Batches`): a test's conversations are drawn as they were (`t_bool`)
     few, every = bool(narrow) and r.random() < narrow, cum
     if few:
         keep = set(r.choices(range(len(TASKS)), cum_weights=cum, k=r.randint(1, 4)))

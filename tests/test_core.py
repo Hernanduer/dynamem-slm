@@ -615,7 +615,10 @@ def test_thoughts_follow_the_links_and_sit_on_the_answer():
                         assert task_name(t.tid) in ("var_if", "if") or (r > 0 and task_name(t.tid) in ("passage", "who", "color", "where", "bool_var"))  # (`not false`, between `not rock` and `true`)
                         continue
                     if i < 0:  # ... or points nowhere (`NOWHERE`): the end of a chain with two-thing rules, or before `nothing p`, a question answered "nothing", a file that is not listed, a thing the passage does not say
-                        assert tuple(points[r, :, first + at]) == (-2, -2) and task_name(t.tid) in ("chain_and", "chain_not", "gives", "with", "exists", "cond", "passage", "who", "color", "where", "bool_var", "either", "every", "order", "bigger")
+                        assert tuple(points[r, :, first + at]) == (-2, -2) and task_name(t.tid) in ("chain_and", "chain_not", "gives", "with", "exists", "cond", "passage", "who", "color", "where", "bool_var", "either", "every", "order", "bigger", "bool", "solve", "evalto")
+                        if task_name(t.tid) in ("bool", "solve", "evalto"):  # (`reckoned`) no operator is left: the last pass, and what it says is the expression's value, the token the chain stands on
+                            assert r == len(chain) - 1 and chain[r] == (packed[0, first + at],) and WORDS.dec(list(chain[r])).strip() in ("true", "false")
+                            walk["value"] += 1
                         if task_name(t.tid) in ("order", "bigger"):  # (`walked`, `descended`) the walk's end: the last pass, and the name it says is the answer, or b was never met
                             assert r == len(chain) - 1 and (WORDS.dec(list(chain[r])).strip() == t.answer if task_name(t.tid) == "order" else t.answer == "no")
                             walk["nowhere"] += 1
@@ -650,6 +653,11 @@ def test_thoughts_follow_the_links_and_sit_on_the_answer():
                             assert before.endswith(f"is not with {WORDS.dec(list(chain[r])).strip()}")
                         else:
                             assert chain[r][1:] == chain[r - 1] and re.search(rf"is with [^.]*\b{WORDS.dec(list(chain[r + 1])).strip()}$", before)
+                    elif task_name(t.tid) in ("bool", "solve", "evalto") and chain[0] == tuple(WORDS.enc("true")):  # (`reckoned`) a pass says a value and points at a stretch of the expression: an operator,
+                        stretch = WORDS.dec(list(t.toks[i:j + 1])).strip()  # `not`s and brackets that open, a literal; from the `not` of a group the walk is in; or at that `not` alone, at the end
+                        assert re.fullmatch(r"((and|or) )?(not |\()*(true|false)|not \(.*(and|or) (not |\()*(true|false)|not", stretch), stretch
+                        assert chain[r][-1] in WORDS.enc("true") + WORDS.enc("false") and (len(chain[r]) == 2) == (r > 0 and (i, j) == t.spots[at][r - 1])  # a pass that says a `not` stays on its stretch
+                        walk[task_name(t.tid) + " stretch"] += 1
                     else:
                         assert tuple(t.toks[i:i + SLOTS][:j - i + 1]) == chain[r] or task_name(t.tid) in WORKED  # a column's pass says what it works out
                     assert ((first + at - 1) // 128 - 1) * 128 <= n + i <= n + j < first
@@ -699,6 +707,67 @@ def test_thoughts_follow_the_links_and_sit_on_the_answer():
         assert (thoughts >= 0).sum() == sum(len(item) for t in conv.turns for chain in t.trace.values() for item in chain)
     assert chains > 50 and several > 30 and deep > 8 and spelled > 15 and longest > 4 and body > 5
     assert walk["next"] > 80 and walk["nowhere"] > 20 and walk["met"] > 5 and walk["after one digit"] > 3, walk
+    assert walk["value"] > 30 and walk["bool stretch"] > 50 and walk["solve stretch"] > 10 and walk["evalto stretch"] > 10, walk  # the chains of expressions of true and false
+
+
+def test_an_expression_of_true_and_false_is_worked_a_literal_a_pass():
+    """`reckoned` (19 November): an expression of true and false has a chain of thought, in `bool` and in the boolean
+    halves of `solve` and `evalto`. Without one `bool` was 80-89% and fell with every operator (100, 98, 67, 72 and
+    65% for none to four and more); with it 97% (exp-mxh-dd-g0). The chain keeps one running value, as `bool_var`'s
+    does. The first pass says `true` and points at the first stretch: an operator, `not`s and brackets that open, a
+    literal. A pass that reads a stretch back says the value again where the operator settles it (and points past a
+    group, which is not read), or the literal; with a `not` that counts it says `not true` and stays on the stretch,
+    and the pass after that turns it round. The `not` of a group is read back as the first token of the stretch
+    that ends the group, or alone where the group runs to the end. So what a pass says follows from what the pass
+    before it said and the words of the stretch that pass pointed at, and from nothing else: checked here on drawn
+    expressions, the last thought against Python's own value. In training an expression whose chain the loop has
+    no passes for is drawn again; a test keeps the question, without a chain."""
+    import slm.tasks as T
+    laid = lambda s: [(say, aim if aim == NOWHERE else aim[0][1]) for say, aim in zip(*T.reckoned(s))]
+    assert laid("true or (false and true)") == [("true", "true"), ("true", "or (false"), ("true", NOWHERE)]  # settled: the group is not read
+    assert laid("not (false and false) or not (false and true)") == [("true", "not (false"), ("false", "not (false and false"), ("not false", "not (false and false"),
+                                                                      ("true", "or not (false"), ("true", NOWHERE)]
+    assert laid("not ((true and false) or true)") == [("true", "not ((true"), ("true", "not ((true and false"), ("false", "not ((true and false) or true"), ("true", "not"),
+                                                       ("not true", "not"), ("false", NOWHERE)]  # the `not` of a group that goes on to the end
+    r, flip, follows, lens, skipped = random.Random(0), {"true": "false", "false": "true"}, {}, Counter(), 0
+    for n in range(600):
+        s, v, _ = T.bexpr(r, 1 + n % 3)
+        says, aims = T.reckoned(s)
+        assert says[0] == "true" and aims[0][0][0] == 0 and aims[-1] == NOWHERE and NOWHERE not in aims[:-1]
+        assert says[-1] == str(v).lower() == str(eval(s.replace("true", "True").replace("false", "False"))).lower()  # Python's own value
+        for k in range(1, len(says)):  # a pass, from the thought before it and the stretch that pass pointed at
+            was, (at, text), (end, last) = says[k - 1], *aims[k - 1]
+            assert s[at:at + len(text)] == text and at + len(text) == end + len(last)
+            ops = re.findall(r"\b(?:and|or)\b", text)
+            if was.startswith("not "):  # a `not` is turned round; the pass before stayed on its stretch
+                assert says[k] == flip[was[4:]] and aims[k - 1] == aims[k - 2]
+            elif text == "not":  # the `not` of the whole expression, at its end
+                assert says[k] == "not " + was
+            elif ops and was == ("true" if ops[-1] == "or" else "false"):  # settled: the value again (with the `not` of a group that ends here)
+                assert says[k] in (was, "not " + was)
+                skipped += "(" in text[text.rindex(ops[-1]):]
+            else:  # the literal, with a `not` that counts
+                assert says[k] in (last, "not " + last)
+            assert says[k].startswith("not ") == (aims[k] == aims[k - 1])  # a pass that says a `not` stays where it is
+            assert follows.setdefault((was, text), says[k]) == says[k]  # nothing else decides what a pass says
+        lens[len(says)] += 1
+    assert len(follows) > 100 and skipped > 40 and max(lens) == 9 and 5 < sum(v for k, v in lens.items() if k > STEPS) < 60, (len(follows), skipped, lens)
+    w, chains, long = World(random.Random(0), 0, WORDS), 0, 0
+    for training in (False, True):  # the turns of `bool`: thoughts and places as `reckoned` lays them, in the question's own tokens
+        w.training = training
+        for _ in range(300):
+            w.trace, w.spots = {}, {}
+            prompt, policy = T.t_bool(w)
+            (says, aims), toks = T.reckoned(w.q[1][0]), WORDS.enc(prompt)
+            if len(says) > STEPS:  # a test keeps the question, without a chain; training has drawn again
+                assert not training and not w.trace and not w.spots
+                long += 1
+                continue
+            assert w.trace[0] == tuple(tuple(WORDS.enc(say)) for say in says) and policy(None) == says[-1] and len(w.spots[0]) == len(aims)
+            for (i, j), aim in zip(w.spots[0], aims):
+                assert ((i, j) == NOWHERE) == (aim == NOWHERE) and (aim == NOWHERE or WORDS.dec(toks[i:j + 1]).strip() == aim[0][1])
+            chains += 1
+    assert chains > 580 and long > 0, (chains, long)
 
 
 def test_chain_questions_cannot_be_answered_from_their_two_ends():

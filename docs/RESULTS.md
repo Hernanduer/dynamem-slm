@@ -1951,6 +1951,7 @@ its control says nothing either way.
 | `exp-mxb-f1-g0` | the adopted base, with a given token's loss and its gradient at one of its passes, drawn each step, the others scored for the stop gate alone (`--fed-one`, `runs/diag/o3_checks.py`). Level, and no faster: not adopted (N239) | 1,004,127 | 294,000 / 177,000 | 5.5 / 6.9 GB | 95.0 / 95.4 |
 | `exp-mxh-s2-g0` (at home) | as `exp-mxb-s1-g0`, with the story term read from the state without a gradient into the layers and averaged over every pass after which the gate decided (`code-s2`). Par and faster: **in the tree from 19 November** (N238) | 1,004,127 | at home 169,000 / 96,000 against the base's 151,000 / 86,000 | 5.6 / 6.8 GB | 95.6 / 95.6 |
 | `exp-mxb-ps-g0` | the adopted base, with a size a pass for what the loop's blocks add (`--pass-scale`; Gemini N3). Level, 2,688 more weights, no faster: not adopted (N241) | 1,006,815 | 279,000 / 170,000 | 5.9 / 7.2 GB | 95.5 / 95.7 |
+| `exp-mxh-dh-g0` (at home) | the tree as it stands after the night: the above with a chain of thought for boolean expressions (`code-gn9`). Adopted (N247): `bool` 99.5 / 100.0, `solve` 100 / 100 | 1,004,127 | at home 151,000 in the first stage, 108,000 in the second | 5.8 / 6.9 GB | 96.6 / 96.3 |
 | `exp-mxh-dg-g0` (at home) | the tree with a pointing walk for `order`, the same walk for `bigger`, and a chain before the `<eot>` of a one-digit `deref` (`code-gn8`). Adopted (N246): `order` 100 / 99, `bigger` 99.2 / 100, `deref_multi` 96.5 / 98.0 | 1,004,127 | disturbed by other work on the card (131,000 overall, 157,000 over the last hundred steps of the first stage) | 5.8 / 6.8 GB | 96.1 / 96.2 |
 | `exp-mxh-dd-g0` (at home) | the tree of the evening with 38 more wordings and a chain of thought for boolean expressions, a bare `false` asked in training (`code-dd`). `bool` 97.3 / 96.7, above every run before; wordings never trained 89.8 / 87.0, above every run before (N245) | 1,004,127 | at home 157,000 in the first stage, 92,000 in the second | 5.6 / 7.2 GB | 94.8 / 95.8 |
 | `exp-mxh-dc-g0` (at home) | the tree of the evening with nine chain changes of a review in one copy (`code-dc`). `order` 100 / 99 and `deref_multi` 97 / 97, above every run before; `bigger` 58 / 45, below every run: the walk given to `order` took over on `bigger`. Nothing adopted from it as it is (N244) | 1,004,127 | at home 160,000 in the first stage, 108,000 in the second | 5.7 / 6.7 GB | 94.4 / 95.0 |
@@ -2210,7 +2211,7 @@ of `bool`, and `solve` and `evalto`, which read such expressions from files, at 
 wordings (twelve kinds of question, none of the held-out wordings and none of their cue words)
 lift the wordings never trained above every run before by 3 and 6 points; by kind the cells
 swing by tens of points from run to run, so the size is one run's.
-The chain is being adopted (see below when done). Not adopted, the user's to decide: the
+The chain is adopted with the run of the tree that has it (`exp-mxh-dh-g0`, below). Not adopted, the user's to decide: the
 wordings (the newer test set draws from the same table), and a bare `false` asked in training
 (it never is, 0 of 20,000 `bool` turns, because `false` is one of the held-out words; asking it
 ends "held out" for 64% of the held split's `bool` turns).
@@ -2245,6 +2246,37 @@ sets a second time. Below the ten runs before, on the older set only and by one 
 `ls` 89.9 (91.3), `recall_write` 91.7 (93.8), `remember` 99.3 (99.6). The speed of this run says
 nothing (other work on the card in both stages); the test stream has 3% more passes that say a
 thought (18,031 -> 18,591) and the passes a token are 1.27 against 1.29. Adopted.
+
+**The tree after the night: the chain for boolean expressions on top (19 November,
+`exp-mxh-dh-g0`; note N247).** `code-gn9` is the tree of the paragraph above with the chain of
+`exp-mxh-dd-g0` for expressions of true and false (`reckoned`), without the bare `false` in
+training and without the wordings. Every test stream is the tree's but for the chains of `bool`,
+`solve` and `evalto` (`runs/diag/gn9_checks.py`); training draws a first-stage expression again
+when its chain would need more than seven passes (1.8% of `bool`'s draws).
+
+| | `exp-mxh-dg-g0` (the tree) | `exp-mxh-dh-g0` | the eleven runs before |
+|---|---|---|---|
+| both test sets | 96.1 / 96.2 | 96.6 / 96.3 | 93.3-96.1 / 93.6-96.2 |
+| `bool` (187 and 151 turns) | 81.8 / 86.8 | 99.5 / 100.0 | 79.7-84.5 / 84.1-91.4 |
+| `solve` (123 and 104 turns) | 91.9 / 96.2 | 100.0 / 100.0 | 82.1-94.3 / 91.3-99.0 |
+| `evalto` | 94.2 / 92.9 | 100.0 / 95.6 | 93.2-97.1 / 88.5-97.3 |
+| `order`, `bigger` | 100.0 / 99.0, 99.2 / 100.0 | 98.7 / 99.0, 99.2 / 100.0 | |
+| `deref_multi` | 96.5 / 98.0 | 97.3 / 90.2 | 85.0-96.5 / 88.2-98.0 |
+| `passage` | 97.5 / 96.6 | 97.1 / 98.2 | |
+| all tasks with held-out words (64 conversations) | 85.3 | 87.1 | |
+| wordings never trained | 83.1 / 77.6 | 83.9 / 70.9 | 73.0-87.2 / 66.6-81.4 |
+| stories, bits a character | 0.745 | 0.744 | |
+| first stage, tokens a second; peak memory | disturbed; 5.8 GB | 151,000; 5.8 GB | (`exp-mxh-da-g0`: 153,000; 5.8 GB) |
+| second stage | disturbed; 6.8 GB | 108,000; 6.9 GB | (`exp-mxh-da-g0`: 100,000; 7.0 GB) |
+
+`bool` is at 99.5 and 100 with the walks in the same copy, 15 and 9 points above every run
+without the chain, and the older set is the highest of any run. Below the eleven runs before, on
+the newer set: `str` 72.1 (74.8, four turns of 147) and `copy` 94.7 (95.9, one turn).
+`deref_multi` on the newer set is back at 90.2, inside what runs without its change reach: its
+gain holds on the older set in three runs and on the newer in two of three. With held-out
+words, 64 conversations: `bool` 76.7 (the held split asks a bare `false`, which training never
+shows; 97.7 in the run that showed it), `order` 42.9 (38.1 and 57.1 in the two runs before:
+the walk does not mend names never drawn in training, 14 turns). Adopted.
 
 Not run: the Colab runtime ended by itself at about 02:00 on 19 November, in the first stage of
 `exp-mxb-wr` (a write key of its own, `--write-rank 16`); a pointer 48 wide (`exp-mxb-p48`) and one
