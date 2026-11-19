@@ -1947,6 +1947,7 @@ its control says nothing either way.
 | `exp-mxb-d1-g0` | the adopted base, with the mixed text's dialogues and instructions given as the turns they are (`code-d1`; Gemini I4). Its control is `exp-mxs-nq-g0`. **In the tree from the night of 18 November** | 1,004,127 | 289,000 / 177,000 | 5.7 / 6.9 GB | 94.9 / 95.4 |
 | `exp-mxb-s1-g0` | the adopted base, with the stop gate taught on story tokens from the passes it let them run, less 0.02 nats a pass, nothing forced (`code-s1`; the user's weighting). Its control is `exp-mxs-nq-g0`. Not par, not adopted | 1,004,127 | 335,000 / 197,000 | 5.7 / 6.9 GB | 93.3 / 93.6 |
 | `exp-mxb-nh-g0` | the adopted base, with the prelude's state given to every later pass and a stop gate that also sees how far a pass moved the state (`--anchor --halt-delta`; Gemini N1, N2). Inside the spread and on the low side, slower: not adopted (N236) | 1,004,463 | 274,000 / 166,000 | 5.9 / 7.0 GB | 94.6 / 95.0 |
+| `exp-mxb-bk-g0` | the adopted base, with one key unit of each of 32 blocks in place of the 32 strongest of all (`--block-keys`, `runs/diag/o2_checks.py`). Lower and lopsided, no faster: not adopted (N237) | 1,004,127 | 297,000 / 181,000 | 5.7 / 7.2 GB | 93.6 / 94.3 |
 | `exp-mxs-ne-g0` | the pointer's second end read back through a shuffle of its own, and nothing else, on the code with the exact rewrites (`code-c1 --ortho-end`; Gemini). Its control is `exp-mxs-o1-g0`. Not adopted | 1,003,806 | 288,000 / 181,000 | 5.3 / 6.2 GB | 92.1 / 92.4 |
 | `exp-mxs-ni-g0` | attention's queries and keys normed, the pointer's too; the pointer's second end read back through a shuffle of its own (`code-n2 --qk-norm --ortho-end`; Gemini) | 1,004,127 | 217,000 / 160,000 | 5.9 / 6.5 GB | 95.2 / 94.9 |
 | `exp-mxs-nm-g0` | the memory's keys spread: a bias on its query, a loss term on a batch's first-pass queries, key units as orthogonal blocks, a write gate shut below 0.1, a write cost (`code-n2 --key-bias --iso 0.02 --ortho-r --dead-gate 0.1 --wcost 0.005`; Gemini) | 1,003,974 | 227,000 / 164,000 | 5.5 / 6.0 GB | 91.5 / 91.6 |
@@ -2081,8 +2082,7 @@ the mean is over every pass after which it decided; `runs/diag/s2_checks.py`): `
 home; its row comes here.
 
 Queued on Colab, each on the adopted base with one thing more, against `exp-mxs-nq-g0` (their rows
-come here): one key unit of each of 32 blocks in place of the 32 strongest of all (`exp-mxb-bk`,
-`runs/diag/o2_checks.py`); a given token's loss with its gradient at one of its passes, drawn
+come here): a given token's loss with its gradient at one of its passes, drawn
 each step, the others scored for the stop gate alone (`exp-mxb-f1`, `runs/diag/o3_checks.py`); a
 size a pass for what the loop's blocks add (`exp-mxb-ps`); a write key of its own (`exp-mxb-wr`);
 a pointer 48 wide (`exp-mxb-p48`); one set of keys and values a token in the loop
