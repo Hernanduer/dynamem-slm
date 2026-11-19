@@ -51,6 +51,13 @@ STEPS = 7      # items a chain of thought has room for in the passes every token
 REACH = STEPS  # the most items a chain of thought may have in the data being made. STEPS is stage one of training: the loop is learned on
                # short chains. A model whose cap is above its max_loops (Config.cap) can then be given a larger REACH: the chain questions
                # draw larger problems (`size`), as long as ROOM has room for (about 20 steps). Set by train.py --reach, read by its workers.
+FIT = None     # the most passes a chain of thought may take and be kept whole (`fits`); None = REACH: the data is then what it was.
+               # From 19 November training's first stage sets it to the second stage's reach (train.py --flex, read by its workers): the
+               # problems stay REACH's, small, but a chain is no longer cut, drawn again, given an older layout or left out for having more
+               # than STEPS steps (a pass past the eighth is run for the tokens that take it alone, `SLM.beyond`). The user, on hearing that
+               # a pass could not be added to 13-19% of some tasks' turns for want of room: "The first stage should not have a hard 8 cap
+               # then, the cap should be flexible and is really only there to prevent run away looping in the initial learning."
+               # Never set for the tests: `slm.data.fixed_convs`, evaluate.py and the probes make their conversations without it.
 LONG = 0.5     # with a REACH above STEPS: the share of the chain questions that are drawn from the larger problems
 SLOTS = 2      # tokens one pass can say (Config.slots): as many as the loop has blocks, each fetching one (see `said`)
 POINT = 2      # positions one pass can point at: the first and last token of a step that stands in the prompt (see `think`)
@@ -314,6 +321,13 @@ def cost(w, steps, pointed=False):
     return len(steps) if pointed else len(said(w, steps))
 
 
+def fits(passes):
+    """Whether a chain of thought of this many passes is kept as it is: FIT passes at most, REACH where FIT is None.
+    How large a problem is drawn is REACH's alone (`size`): with FIT above it a first stage keeps the longer chains
+    of its small problems and draws no larger ones."""
+    return passes <= (REACH if FIT is None else FIT)
+
+
 def place(w, prompt, at, step):
     """Where a step stands in the prompt: (first, last) token of `enc(prompt)` for the mention of
     `step` that starts at character `at`. None if the tokens there are not the step's own (a
@@ -332,13 +346,13 @@ QUIET = (-3, -3)    # ... and this pass does not point at all: it says its step,
 
 def think(w, steps, at=0, spots=None):
     """Give the turn being built a chain of thought: what the loop passes before a token of the
-    answer should say, a step each (`said`). The whole chain has to fit in REACH passes. `at`
+    answer should say, a step each (`said`). The whole chain has to fit (`fits`). `at`
     is the token of the answer the chain leads up to: its first, where the answer is decided,
     unless a later token is the one that takes working out.
     spots: for each step, where it stands in the prompt (`place`). The pass then points at it as
     well: a step of any length is one pass."""
     spots = spots if spots and all(spots) else None
-    if 0 < cost(w, steps, spots) <= REACH:
+    if 0 < (n := cost(w, steps, spots)) and fits(n):
         w.trace[at] = said(w, steps, spots)
         if spots:
             w.spots[at] = tuple(spots)
@@ -367,8 +381,9 @@ TAUGHT = frozenset(x for xs in (WORDS, NAMES, STEMS, ATTRS, PEOPLE, THINGS, COLO
 def aside(*xs):
     """One question in eight about numbers alone is never asked in training: a pair of numbers
     to add, subtract, multiply or compare (in either order), a number to call even or odd, an
-    expression of true and false. SPLIT = "held" asks only those, as it asks only held-out
-    words (`held`). It holds in every task that asks such a question, whether the numbers
+    expression of true and false (but for a bare `false`, which training asks: `shown`).
+    SPLIT = "held" asks only those, with the one word in eight that `held` names (words that
+    training left out until 19 November and draws like any other since). It holds in every task that asks such a question, whether the numbers
     stand in the prompt, in files (`sum`, `numq`, `solve`) or behind a variable (`var_if`): a
     pair kept out of `add` is not summed in `evalto` either.
     The questions of these tasks are few, and until 17 November the test asked what training
@@ -594,7 +609,7 @@ class Rec:
         a turn without calls. What the answer depends on is in the results, so the chain is made
         by the policy, after it has read them. spots: where each step stands (`spot`)."""
         spots = spots if spots and all(spots) else None
-        if 0 < cost(self.w, steps, spots) <= REACH:
+        if 0 < (n := cost(self.w, steps, spots)) and fits(n):
             self.trace[at] = said(self.w, steps, spots)
             if spots:
                 self.spots[at] = tuple(spots)
@@ -819,12 +834,13 @@ def stretches(aims, here):
 def t_bool(w):
     """An expression of true and false to work out, with its chain of thought (`reckoned`). In training one whose
     chain the loop has no passes for is drawn again, as `valued` draws again: 1.9% of them in the first stage (eight
-    or nine passes), none with a REACH of nine. A test set keeps them, without a chain: its questions are what they
-    were (`conversation` tells a training conversation from a test's)."""
+    or nine passes), none with a REACH of nine, none where the first stage keeps longer chains (`fits`, FIT). A test
+    set keeps them, without a chain: its questions are what they were (`conversation` tells a training conversation
+    from a test's)."""
     while True:
         s, v, _ = bexpr(w.r, w.r.randint(1, 3))
         chain, answer = reckoned(s), str(v).lower()
-        if shown(s, w.training) and not (w.training and chain and len(chain[0]) > REACH):  # an expression in eight is the held-out split's
+        if shown(s, w.training) and not (w.training and chain and not fits(len(chain[0]))):  # an expression in eight is the held-out split's
             break
     prompt = ask(w, "bool", s)  # asked first: the stretches' places are in the question
     base = len(prompt) - len(w.q[2]) + w.q[2].rindex(s)
@@ -849,7 +865,7 @@ def chain(w, multi=False):
 
     The path is what follows from the stated atom, link by link, up to the asked atom or the end
     of its run. Only questions whose path the loop has passes for are asked: a pass for each
-    atom on it, STEPS in all (`cost`).
+    atom on it, REACH in all, or FIT (`cost`, `fits`).
 
     An atom is one word (`World.open`: of the 48, or of the whole vocabulary); with `multi` it
     can also be two words or a string spelled in bytes (`World.things`), and the prompt is
@@ -878,7 +894,7 @@ def chain(w, multi=False):
             if not yes and not hard and r.random() < HARD:
                 continue
             path = follow(nxt, a, b)
-            if cost(w, path, multi) <= REACH:
+            if fits(cost(w, path, multi)):
                 break
         else:
             continue
@@ -1066,7 +1082,7 @@ def both(w, nots=0.0):
                 continue  # stopped at its first rule: half of these are drawn again. They were 58% of the stopped chains, all of three passes
                 # (the given thing, the second thing, what gives it), so a chain of three passes was a "no" 71% of the time and the one
                 # rule to check was mostly the rule into the asked thing
-            if cost(w, path) <= REACH - 1:  # the chain has a pass before its first step (`laid`)
+            if fits(cost(w, path) + 1):  # the chain has a pass before its first step (`laid`)
                 break
         else:
             continue
@@ -1346,9 +1362,9 @@ def descended(w, prompt, body, a, b, path):
     One pass more than the path has names. The chain could keep its length if the first pass still said the
     name below a and pointed at the one below that: that is the pass that looks its own step up AND points by
     it (`laid`: its place right 57-82% of the time where later passes' were 94-97%). Where the loop has no pass
-    left for the last one (a path of REACH names: 7 in the first stage of training), the chain is cut before
-    it, and the pass that reads back the last name is the one that answers, as it was until now. Not trained
-    yet."""
+    left for the last one (a path of REACH names: 7 in the first stage of training, unless it keeps longer chains,
+    `fits`), the chain is cut before it, and the pass that reads back the last name is the one that answers, as it
+    was until now. Not trained yet."""
     stmts = body.split(". ")
     pairs = [st.split(" > ") for st in stmts]
     if any(len(w.tok.enc(x)) != 1 for pair in pairs for x in pair):
@@ -1363,7 +1379,7 @@ def descended(w, prompt, body, a, b, path):
         spots.append(None if here is None else place(w, prompt, len(prompt) - len(w.q[2]) + here, b))
     else:
         spots.append(NOWHERE)
-    if len(steps) > REACH:
+    if not fits(len(steps)):
         steps, spots = steps[:-1], spots[:-1]
     return (steps, spots) if all(spots) else None
 
@@ -1556,7 +1572,7 @@ def t_arith(w):
     ma = re.search(rf"(?<!\d){a}(?!\d)", prompt)
     mb = ma and re.compile(rf"(?<!\d){b}(?!\d)").search(prompt, ma.end())
     cols = mb and lesser(a, b, place(w, prompt, ma.start(), a), place(w, prompt, mb.start(), b))
-    if cols and len(cols[0]) <= REACH:
+    if cols and fits(len(cols[0])):
         think(w, cols[0], spots=cols[1])  # which is smaller, a column a pass (`lesser`); the answer is the pass after
     else:
         think(w, [op])  # numbers that are not a token a digit: which way the question asks, a pass before the yes / no
@@ -1626,7 +1642,7 @@ def deref(w, multi=False, alike=False):
     -> (prompt, answer, how many variables the answer has to be followed through, path, the variable asked for).
 
     The path is the variables the asked one leads to, in order, ending at the one that holds the
-    number. They have to fit in STEPS, a pass each: that is as far as the loop can go.
+    number. They have to fit, a pass each (`fits`): that is as far as the loop is taught to go.
 
     A variable is one letter or one word (`World.open`); with `multi` it can also be two words
     or a string spelled in bytes (`World.things`), and the prompt is redrawn until it fits in
@@ -1650,7 +1666,7 @@ def deref(w, multi=False, alike=False):
                 val[v], hops[v], ref[v] = val[u], hops[u] + 1, u
                 stmts.append(f"{v}={u}")
         rival = lambda v: len(val[v]) == 2 and any(x != val[v] and x[0] == val[v][0] for x in val.values())
-        near = [v for v in names if cost(w, follow(ref, v), multi) <= REACH and (rival(v) or not alike)]
+        near = [v for v in names if fits(cost(w, follow(ref, v), multi)) and (rival(v) or not alike)]
         if not near:
             continue
         q = max(near, key=hops.get) if r.random() < 0.5 else r.choice(near)
@@ -1707,7 +1723,7 @@ def t_if(w):
     prompt = ask(w, "if", f"{a} {op} {b}", x, y)
     at = prompt.index(f"{a} {op} {b}")
     cols = lesser(a, b, place(w, prompt, at, a), place(w, prompt, at + len(f"{a} {op} "), b))
-    if cols and len(cols[0]) + 1 <= REACH:
+    if cols and fits(len(cols[0]) + 1):
         think(w, cols[0] + [yn(holds)], spots=cols[1] + [QUIET])  # which is smaller, a column a pass (`lesser`); then yes / no
     else:
         think(w, [op, yn(holds)])  # numbers that are not a token a digit: the operator first, then whether it holds
@@ -1742,7 +1758,7 @@ def _var_if(w):
     r = w.r
     while True:
         asked_, val, _, path, q = deref(w)
-        if not path or cost(w, path) + 2 > REACH:  # the variables, the number, and whether the comparison holds
+        if not path or not fits(cost(w, path) + 2):  # the variables, the number, and whether the comparison holds
             continue
         stmts, v = asked_[:asked_.rindex(". ")].split(". "), int(val)
         n = v + r.choice((-1, 1)) * r.randint(1, 9) if r.random() < 0.6 else r.randint(0, 99)
@@ -1794,8 +1810,8 @@ def t_var_if(w):
     and what it borrows, and points at the next column; what the last column borrows says which is the
     smaller. Then yes / no (or the answer). Where a number has no digit in a column its end rests on the token
     before the number. The two ends are far apart (the statement, the question), which is why
-    `slm.model.SPAN` is 256. A chain too long for REACH keeps the old layout (the number, then yes / no), and
-    so does a number that is not written a token a digit."""
+    `slm.model.SPAN` is 256. A chain too long to be kept (`fits`) keeps the old layout (the number, then yes / no),
+    and so does a number that is not written a token a digit."""
     prompt, answer, kind, steps, holds, v, n, lit, stm = _var_if(w)
     last = [yn(holds)] * kind.startswith("the word")
     sv, sn = str(v), str(n)
@@ -1808,7 +1824,7 @@ def t_var_if(w):
             says.append(f"{t % 10}{c}")
             aims.append((pv[1] - j if j < len(sv) else pv[0] - 1, pn[1] - j if j < len(sn) else pn[0] - 1))
         chain, spots = steps[:-1] + says + last, [QUIET] * (len(steps) - 1) + aims + aims[-1:] + [QUIET] * len(last)
-        if len(chain) <= REACH:
+        if fits(len(chain)):
             think(w, chain, spots=spots)
             return prompt, say(answer)
     think(w, steps + last)
@@ -2074,7 +2090,8 @@ def valued(w):
     a name up AND points at what that name leads to (a first pass that did both pointed right 57-82% of the time
     where later ones did 94-97%, `laid`). A name costs one pass where the operator settles the value, two as it
     stands and three with a `not`; questions whose chain the loop has no passes for are drawn again, so in the
-    passes every token runs three names have at most one `not` that counts, and a REACH above STEPS gives more.
+    passes every token runs three names have at most one `not` that counts, and a REACH above STEPS gives more (as
+    does a first stage that keeps longer chains, `fits`: more `not`s, no more names).
 
     A first layout (18 November, `exp-lg1`: 2,000 steps with the task at four times its weight) had the pass that
     read a name say the name and the running value and point at two places at once, the name's value and the name
@@ -2104,7 +2121,7 @@ def valued(w):
         if (n > 1 or SPLIT == "held") and not aside(shape):
             continue
         open_ = [k == 0 or run[k - 1] != (ops[k - 1] == "or") for k in range(n)]  # the names the value hangs on: the operator does not settle it
-        if 1 + sum(2 + negs[k] if open_[k] else 1 for k in range(n)) > REACH:
+        if not fits(1 + sum(2 + negs[k] if open_[k] else 1 for k in range(n))):
             continue
         s, at, start = "", [], []  # the expression, where each name stands in it, and where its stretch starts (its operator, or its `not`)
         for k, x in enumerate(names[:n]):
@@ -2214,7 +2231,7 @@ def classes(w):
         path = run[j:end]
         if barred[a] and end == len(run):
             path[-1] = f"no {path[-1]}"
-        if len(path) + 1 + (want in ("back", "apart")) > REACH:  # the passes of `t_every`
+        if not fits(len(path) + 1 + (want in ("back", "apart"))):  # the passes of `t_every`
             continue
         home = [x for run, bar in zip(runs, barred) for x in (run[:-1] if bar else run)]
         who = [x for x in r.sample(people, min(len(people), 6)) if x not in atoms][:r.randint(2, 3)]
@@ -2284,7 +2301,7 @@ def one_of(w):
         m = r.randint(2, 4)
         names, (thing, other) = r.sample(people, m + 2), r.sample(things, 2)
         cands, k = names[:m], r.randrange(m)
-        if 2 * k + 2 > REACH:  # the chain: the thing, two passes for each name ruled out, the answer (the fourth of four names: the second stage's)
+        if not fits(2 * k + 2):  # the chain: the thing, two passes for each name ruled out, the answer (the fourth of four names: the second stage's, or FIT's)
             continue
         first = listed(cands)  # "Tom, Ann or Joe"; of two, as often "either Tom or Ann"
         said = [f"The {thing} is with {first}."] + [f"The {thing} is not with {cap(c)}." for i, c in enumerate(cands) if i != k]
@@ -2454,7 +2471,7 @@ def t_numq(w):
         mine, (res, start) = env.asked(prompt, prompt.rindex(str(n)), n), env.result
         there = (start, start + len(res) - 1) if res.isdigit() and len(w.tok.enc(res)) == len(res) else None
         cols = lesser(n, int(text), mine, there) if text.isdigit() else None
-        if cols and len(cols[0]) <= REACH:
+        if cols and fits(len(cols[0])):
             env.think(cols[0], spots=cols[1])
         else:
             env.think([op])  # a number that is not a token a digit: which way the question asks, a pass before the yes / no

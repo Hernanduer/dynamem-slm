@@ -1952,6 +1952,7 @@ its control says nothing either way.
 | `exp-mxh-s2-g0` (at home) | as `exp-mxb-s1-g0`, with the story term read from the state without a gradient into the layers and averaged over every pass after which the gate decided (`code-s2`). Par and faster: **in the tree from 19 November** (N238) | 1,004,127 | at home 169,000 / 96,000 against the base's 151,000 / 86,000 | 5.6 / 6.8 GB | 95.6 / 95.6 |
 | `exp-mxb-ps-g0` | the adopted base, with a size a pass for what the loop's blocks add (`--pass-scale`; Gemini N3). Level, 2,688 more weights, no faster: not adopted (N241) | 1,006,815 | 279,000 / 170,000 | 5.9 / 7.2 GB | 95.5 / 95.7 |
 | `exp-mxh-dn-g0` (at home) | **the tree from 19 November, 09:50 (`fc6808a`):** nothing held out of grammar and words: every word drawn, 28 + 38 more wordings trained, a bare `false` (`code-nh`; N258, N261). Par | 1,004,127 | at home 146,000-180,000 in the first stage where the card was not shared (three stretches at 60,000), 105,000 in the second | 5.9 / 6.7 GB | 96.4 / 96.4 |
+| `exp-mxh-df-g0` (at home) | **the tree from 19 November, 12:15:** the first stage keeps a chain of thought whole up to 24 passes, where it cut it, drew again or left the turn out past 7 (`train.py --flex`, `code-nf`; the user, D103; N257, N263). Par; chains of 16 and more passes right and said whole 95% (75%) | 1,004,127 | at home about 145,000 in the first stage on the laps taken alone (137,000-159,000) against about 158,000, 100,000-115,000 in the second until other work took the processor | 6.0 / 6.8 GB | 96.4 / 97.0 |
 | `exp-mxh-di-g0` (at home) | the tree after the night with a first pass that names what is asked (the user's idea; `code-gi`; N254, N260). A first reading under the hard 7-pass limit: not adopted | 1,004,127 | at home 133,000 in the first stage, 94,000 in the second | 5.7 / 6.8 GB | 95.5 / 95.2 |
 | `exp-mxh-dp-g0` (at home) | the tree after the night with the three proposals waiting for the user together: 38 more trained wordings, a bare `false` in training, fewer recalls inside the view (`code-gp`; N256). Not adopted: the user's three decisions | 1,004,127 | at home 154,000 in the first stage; the second stage's lap was disturbed (85,000) | 5.7 / 6.8 GB | 96.7 / 96.8 |
 | `exp-mxh-p48-g0` (at home) | the tree after the night with the pointer's keys 48 wide (`--point 48`), the Colab run that never ran. Lower on both sets, 31 and 33 tasks down; not adopted (N252) | 1,014,799 | at home 155,000 in the first stage, 111,000 in the second | 6.1 / 6.6 GB | 94.6 / 94.4 |
@@ -2356,6 +2357,38 @@ On the outside benchmarks it changes nothing (wording A, the same items; exactly
 ProofWriter's fall is fewer lucky answers, not less reasoning: this model says "no" to 625 of 1,200
 items where the tree's said it to 950; on bAbI it says "it does not say" 247 times (103). Files:
 `build/bench/dh-dn/`.
+
+**A first stage without a hard limit of eight passes (19 November, `exp-mxh-df-g0`; notes N257, N263;
+the user: "The first stage should not have a hard 8 cap then, the cap should be flexible and is
+really only there to prevent run away looping in the initial learning").** `code-nf`: the tree of
+`fc6808a` with `slm.tasks.FIT`. The first stage draws its problems as small as before (`REACH` = 7
+sets the sizes), but a chain that comes out longer than seven passes is kept whole up to 24, where
+it was cut, drawn again or the turn left out: 1.2-1.4% of the first stage's turns (`chain_not`
+18.5%, `chain_and` 14.6%, `var_if` 9.9% of theirs). The second stage and every test are what they
+were. Same seed and schedule, scored on `code-t1`'s questions.
+
+| | `exp-mxh-dn-g0` (the tree before) | `exp-mxh-df-g0` |
+| --- | --- | --- |
+| older / newer test set | 96.4 / 96.4 | 96.4 / 97.0 |
+| its own test | 96.7 | 96.8 |
+| the four columns of `unseen2` | 97.2 / 97.4 / 97.3 / 97.3 | 97.8 / 97.7 / 98.1 / 97.2 |
+| passes a token | 1.28 | 1.26 / 1.25 |
+| stories, bits a character | 0.736 | 0.736 |
+| chains of 16 and more passes (20 turns): answer / chain / both | 90 / 80 / 75 | 100 / 95 / 95 |
+| chains of 12-15 (31 turns) | 93.5 / 90.3 / 83.9 | 90.3 / 87.1 / 83.9 |
+| chains of 8-11 (68 turns) | 97.1 / 92.6 / 89.7 | 95.6 / 92.6 / 88.2 |
+| first stage, tokens a second on laps taken alone | about 158,000 (146,000-180,000) | about 145,000 (137,000-159,000) |
+| memory, first / second stage | 5.9 / 6.7 GB | 6.0 / 6.8 GB |
+
+By task (`by_task.py` against `exp-mxh-dn-g0`): older set 16 up, 21 down, mean +0.2; newer set 18
+up, 13 down, mean +0.7. Ten points or more: `sort` 29 -> 45 on the older set, `arith` 68 -> 82 on
+the newer; none down. Five to ten down: `sum` 98 -> 92 (older), `sort` 54 -> 49, `concat` 96 -> 91,
+`recall_write` 100 -> 95 (newer). `chain_and`, `chain_not`, `var_if`, `bool_var` and `either` are
+inside the eight earlier runs' ranges on both sets (`var_if` 97.5 / 98.3). So the scores are par,
+the longest chains are a little better said (four turns of 20: no more than a hint), and the first
+stage is about 8% slower, because a batch with one long chain runs its passes for all: the cost of
+the change. Adopted as the user's design (D103, D095). The second stage ran at 100,000-115,000
+tokens a second (107,000-122,000 before) until other work of this session took the processor.
 
 **A first pass that names what is asked (19 November, `exp-mxh-di-g0`; notes N254, N260; the
 user's idea, D101).** `code-gi` = the tree after the night (`code-gn9`, hold-outs still in) with one

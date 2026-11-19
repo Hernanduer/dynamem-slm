@@ -8,9 +8,11 @@
 
 With no options a run is the recipe of 17 November: the word list and the stories of this
 folder, 36,000 steps, the task mix of `slm.tasks` (its training weights, no boosts), adapted after
-every evaluation, and two stages: until half the steps chains of thought of up to 7 steps,
+every evaluation, and two stages: until half the steps the small problems of chains of up to 7 steps,
 on which the loop is learned, then chains as long as a question has room for (24 steps),
-under a cap of 100 passes that is a backstop and not a length (the user, 17 November).
+under a cap of 100 passes that is a backstop and not a length (the user, 17 November). From
+19 November the first stage keeps a chain of its small problems whole up to 24 passes (`--flex`),
+where until then a chain of more than 7 steps was cut, drawn again or left out.
 What a model is made of (how it thinks, points and reads words) is not an
 option: a new model gets all of it, and a checkpoint from before gets the parts it lacks,
 starting at nothing. From 18 November a new model has two blocks before the loop, the four
@@ -182,6 +184,11 @@ def main():
                     help="with --reach: the share of the steps after which the second stage begins. Until then the data is the first "
                          "stage's, on which the loop is learned. A run started from a checkpoint without --start-step is a fine-tune "
                          "of a model that has the loop: it is the second stage from its first step")
+    ap.add_argument("--flex", action=argparse.BooleanOptionalAction, default=True,
+                    help="with --reach: the first stage keeps a chain of thought whole up to --reach passes where it used to be cut, drawn "
+                         "again or left out past 7; its problems stay small (slm.tasks.FIT; the user, 19 November: the first stage's cap is "
+                         "\"really only there to prevent run away looping in the initial learning\"). The evaluation's conversations are made "
+                         "without it. --no-flex: at most 7, as before")
     a = ap.parse_args()
 
     assert not a.start_step or a.resume, "--start-step continues a checkpoint: give --resume"
@@ -240,11 +247,12 @@ def main():
         tasks.REACH = a.reach
         held_long = as_tensor(fixed_convs(262144 // max(a.lens), max(a.lens), cfg.chunk, tok=tok), max(a.lens), cfg.chunk)
         tasks.REACH = STEPS  # before any loader starts: the stream begins with the first stage's data
-    unseen = None  # the same kind of questions asked with the words no training turn draws: rules learned, or words?
+    unseen = None  # the same kind of questions on the held split: the pairs of numbers no training turn asks (slm.tasks.aside), with the one word
+    # in eight that training left out until 19 November. Rules learned, or the questions themselves?
     if len(tok):
         tasks.SPLIT = "held"
         unseen = as_tensor(fixed_convs(65536 // max(a.lens), max(a.lens), cfg.chunk, "unseen", tok), max(a.lens), cfg.chunk)
-        tasks.SPLIT = "train"  # before any loader starts: the training stream never draws them
+        tasks.SPLIT = "train"  # before any loader starts: the training stream never asks those pairs
     overlay_only = torch.tensor(OVERLAY_ONLY, device=dev)
     assert not a.stories or Path(a.stories).exists(), f"no stories at {a.stories}: give --stories PATH, or --stories '' to train on the tasks alone"
     stories = Corpus(a.stories) if a.stories else None
@@ -266,6 +274,12 @@ def main():
     unforced = [KINDS.index("story")] if keep[KINDS.index("story")] == 0 else []  # whole batches are of this kind: see `rest` below
     batches = loader(a.seed + a.start_step, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost)
     mix, errors = batches.dataset.mix.clone(), None  # the mix the run was given, and each task's error rate so far
+    if a.flex and a.reach and cfg.cap > cfg.max_loops and not second:
+        # The first stage's chains are kept whole up to the second stage's reach, its problems drawn by REACH as before (19 November).
+        # Only the workers read it, as they read the reach: every conversation of the evaluation above was made without it, and from the
+        # second stage on REACH is the reach itself, so the data there is what it was.
+        batches.dataset.fit.fill_(a.reach)
+        print(f"the first stage keeps chains of thought whole up to {a.reach} passes (--flex)", flush=True)
     if second and a.reach:
         batches.dataset.reach.fill_(a.reach)  # the workers read it from shared memory, as they read the mix
         held_out = held_long
@@ -339,7 +353,7 @@ def main():
             print("  eval turns correct: " + "  ".join(f"{k} {v:.1%}" for k, v in grouped(score).items())
                   + f"  | loops/token {loops:.2f}  | far, no overlay {blind['memory/far']:.1%}\n"
                   + f"       logic/all with one loop {one['logic']:.1%}/{one['all']:.1%}, with every loop {full['logic']:.1%}/{full['all']:.1%}"
-                  + (f", with held-out words {new['logic']:.1%}/{new['all']:.1%}" if new else ""), flush=True)
+                  + (f", on the held split {new['logic']:.1%}/{new['all']:.1%}" if new else ""), flush=True)
             if a.adapt:
                 errors, times = remix(strict, errors, hi=a.adapt_max)
                 batches.dataset.mix.copy_(mix * times)  # the workers read it from shared memory

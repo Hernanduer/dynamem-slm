@@ -201,7 +201,8 @@ def main():
     ap.add_argument("--seed", default="test")
     ap.add_argument("--split", default="train", choices=("train", "short", "long", "held"),
                     help="the words the questions are asked with (slm.tasks.SPLIT): as in training, every task's short list, "
-                         "the long lists, or the words held out of training")
+                         "the long lists, or `held`: the one word in eight that training left out until 19 November and the pairs of numbers "
+                         "it still leaves out (slm.tasks.aside)")
     a = ap.parse_args()
     tasks.SPLIT = a.split
     dev = "cuda" if torch.cuda.is_available() else "cpu"

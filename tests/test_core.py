@@ -2341,6 +2341,111 @@ def test_a_larger_reach_gives_longer_chains_and_the_same_data_without_it():
     assert [pack(c, 1024).tobytes() for c in make()] == [pack(c, 1024).tobytes() for c in short]  # and back
 
 
+def test_a_first_stage_keeps_its_longer_chains_whole_and_draws_the_same_problems():
+    """`slm.tasks.FIT` (19 November; the user: "The first stage should not have a hard 8 cap then, the cap should be
+    flexible and is really only there to prevent run away looping in the initial learning"). A chain of thought is kept
+    whole up to FIT passes where it was cut, drawn again, given an older layout or left out at REACH; how large a problem
+    is drawn stays REACH's. None, the default, is REACH: the data is what it was. With a FIT of 24 and the first stage's
+    REACH some chains of training's turns are longer than STEPS and none is longer than FIT; a `bigger` question is the
+    same question with the pass its walk was cut by; the passes point as they do in shorter chains; the workers of
+    `slm.data.Batches` read FIT from memory the trainer shares, as they read the reach."""
+    import slm.tasks as T
+    from slm.data import Batches, afar, as_tensor
+    from slm.tasks import TASKS, build_turn, deepest, unpack
+    make = lambda: [conversation(random.Random(f"fit-{i}"), 1024, 128, WORDS, narrow=T.NARROW, near=T.NEAR) for i in range(16)]
+    names = [t[0] for t in TASKS]
+
+    def bigger_turns():
+        out = []
+        for s in range(300):
+            w = World(random.Random(f"fit-bigger-{s}"), 0, WORDS)
+            w.training = True
+            out.append(build_turn(w, names.index("bigger"), 1, 128))
+        return out
+    short, cut = make(), bigger_turns()
+    try:
+        T.FIT = STEPS
+        assert [pack(c, 1024).tobytes() for c in make()] == [pack(c, 1024).tobytes() for c in short]  # FIT at REACH is the default
+        T.FIT = 24
+        long, whole = make(), bigger_turns()
+    finally:
+        T.FIT = None
+    assert max(deepest(c) for c in short) == STEPS and STEPS < max(deepest(c) for c in long) <= 24
+    met = 0
+    for o, t in zip(cut, whole):  # the same questions: only the chain differs, by the pass the default cut
+        assert (o.prompt, o.answer, o.toks) == (t.prompt, t.answer, t.toks)
+        a, b, sa, sb = o.trace.get(0, ()), t.trace.get(0, ()), o.spots.get(0, ()), t.spots.get(0, ())
+        assert (a, sa) == (b, sb) or (len(a) == STEPS and len(b) == STEPS + 1 and b[:STEPS] == a and sb[:STEPS] == sa)
+        if len(b) > STEPS:  # the last pass reads back the last name of the walk and points at b in the question, or nowhere
+            met += 1
+            i = sb[-1][0]
+            assert (sb[-1] == NOWHERE and t.answer == "no") or (t.answer == "yes" and (t.toks[i],) == b[-1] and i > len(WORDS.enc(t.plain.rsplit(". ", 1)[0])))
+    assert met > 3
+    longer = 0
+    for conv in long:
+        for t in conv.turns:
+            for at, chain in t.trace.items():
+                if len(chain) <= STEPS:
+                    continue
+                longer += 1
+                for r, (i, j) in enumerate(t.spots.get(at, ())):
+                    if (i, j) in (QUIET, NOWHERE):
+                        continue
+                    name = task_name(t.tid)
+                    if name in ("chain_and", "chain_not"):  # each pass points at the first word of the step after its own
+                        assert i == j and t.toks[i] == chain[r + 1][0]
+                    elif name in ("bigger", "either", "every", "bool_var", "bool", "solve", "evalto", "var_if"):
+                        assert 0 <= i <= j < t.start + max(at, 0)
+                    else:
+                        assert tuple(t.toks[i:i + SLOTS][:j - i + 1]) == chain[r]  # the pass points at what it says
+    conv = as_tensor(long, 1024, 128)[0]
+    assert longer > 5 and len(afar(conv, STEPS + 1)) == longer and unpack(conv)[0].shape[1] == max(deepest(c) for c in long)
+    data = Batches(0, 4096, [1024], 128, WORDS, boost=dict(T.TRAIN))
+    assert int(data.fit) == 0  # 0: FIT is None, as REACH
+    data.fit.fill_(24)
+    try:
+        it = iter(data)
+        deep = [next(it)[0].shape[1] for _ in range(6)]
+        assert T.FIT == 24 and T.REACH == STEPS and max(deep) > 4 + STEPS * (SLOTS + POINT)
+    finally:
+        T.FIT, T.REACH = None, STEPS
+
+
+def test_a_training_step_runs_on_a_first_stage_chain_past_the_eighth_pass():
+    """A batch of the first stage with FIT 24 (`slm.tasks.FIT`) holds chains longer than STEPS: they are run through
+    the later passes alone (`SLM.beyond`, `slm.data.afar`), as in the second stage, and a training step on them gives
+    a finite loss and gradients."""
+    import slm.tasks as T
+    import torch.nn.functional as F
+    from slm.data import afar, as_tensor, loads, pointed
+    from slm.tasks import deepest, unpack
+    convs = []
+    T.FIT = 24
+    try:
+        for s in range(400):
+            c = conversation(random.Random(f"fit-step-{s}"), 512, 128, WORDS, narrow=T.NARROW, near=T.NEAR)
+            if deepest(c) > STEPS + 1:
+                convs.append(c)
+            if len(convs) == 2:
+                break
+    finally:
+        T.FIT = None
+    conv, sheets, load_at = as_tensor(convs, 512, 128)
+    far = afar(conv, STEPS + 1)
+    assert far is not None and len(far) >= 2
+    torch.manual_seed(0)
+    m = SLM(Config(d=48, n_head=4, kv_heads=2, mlp=96, chunk=128, dk=32, dv=16, max_loops=STEPS + 1, cap=32, slots=SLOTS, feed=True, point=16,
+                   ahead=True, nowhere=True, expand=256, active=8, words=len(WORDS), in_proj=True)).train()
+    thoughts, points = (t.long() for t in unpack(conv))
+    idx, mask = conv[:, 0].long(), conv[:, 1].float()
+    weight = (mask + 0.1 * (1 - mask)) * (idx != PAD)
+    loss, stats = m.loss(idx, weight, F.pad(mask[:, 1:], (0, 1)) > 0, sheets.long(), load_at.long(), 0.5, 0.25, thoughts=thoughts, slot_weight=8.0,
+                         points=points, point_rows=pointed(conv), point_weight=8.0, regret=4.0, far=far, loads=loads(load_at))
+    loss.backward()
+    grads = [p.grad for p in m.parameters() if p.grad is not None]
+    assert torch.isfinite(loss) and grads and all(torch.isfinite(g).all() for g in grads) and sum(float(g.abs().sum()) for g in grads) > 0
+
+
 
 def test_a_question_is_asked_in_many_ways_and_none_is_kept_out_of_training():
     """`slm.tasks.ask` (17 November; the user: "increase variety like you found from the Tiny repo"):

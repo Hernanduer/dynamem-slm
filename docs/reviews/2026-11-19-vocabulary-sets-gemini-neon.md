@@ -29,7 +29,7 @@ CPU probes on `runs/exp-mxh-dn-g0/vocab.pt` and `runs/exp-mxh-dh-g0/vocab.pt` ex
 
 ### Storage, indexing, and live swapping
 - **On disk (`vsets/`, tied to a checkpoint via `model_sig`)**: `index.sqlite` (spelling B-tree, lemma index, many-to-many set membership), `vectors.bin` (mmap'd `float16` array `(N_words, 48)`: **9.6 MB for 100,000 words**), `centroids.bin` (`float32` `(N_sets, 48)`: ~76 KB for 400 sets in RAM), and optional editable `sets/<name>.txt` definition sheets. Sets are small, cohesive packs of **128–512 words** (domain sets from Wiktionary/WordNet topics + spherical k-means clusters for the rest + user `/vingest` sets).
-- **Live conversation (`ActiveVocab`)**: IDs `0..271` are bytes/protocol (ID `271`, currently spare in [slm/tok.py](slm/tok.py#L9-L10), becomes `<vload>`). IDs `272..4367` are permanent core words. IDs `4368..6415` (`N_cap = 2,048` dynamic slots) hold active set words.
+- **Live conversation (`ActiveVocab`)**: IDs `0..271` are bytes/protocol (ID `271`, currently spare in [slm/tok.py](../../slm/tok.py#L9-L10), becomes `<vload>`). IDs `272..4367` are permanent core words. IDs `4368..6415` (`N_cap = 2,048` dynamic slots) hold active set words.
 - **When a prompt or `<read>` file holds an inactive word**: **before** encoding, the harness scans `[A-Za-z]+` runs against `index.sqlite` (~20 µs). On a hit, it activates that word (and its 2–5 word lemma family) into free/evicted dynamic slots so `"exceptional"` and `"incorporate"` arrive as **single tokens**, never byte-spelled. Unknown non-dictionary strings (`a.txt`, `ehgz`) fall back to regular-affix synthesis if a known stem matches, else stay bytes (preserving all file/string tasks).
 - **Swapping in and out safely**:
   - **In**: (1) automatic word activation on prompt/`<res>` tokenization; (2) automatic co-loading of non-core words listed in a memory set's `.pt` header on `<load>NAME`; (3) explicit model call `<vload>NAME<end>` (or user `/vload`) for sets whose words were *not* in the prompt; (4) optional coarse-to-fine `[z_sem | z_id]` disk search (<0.5 ms) when `dM` recalls an evicted word.
@@ -93,19 +93,19 @@ Vector indexing needs **zero external libraries**: Level 1 scans `centroids.bin`
 - **`slm/vocab_store.py` (new)**:
   - `hash_id(word: str, dim: int = 32) -> torch.Tensor`: deterministic unit vector from `hashlib.blake2b(b"slm-id-v1:" + word.encode("ascii"), digest_size=64)` unpacked to `int16` -> float32 -> L2-normalized.
   - `VocabStore(root)`: opens `index.sqlite`, mmaps `vectors.bin` via `np.memmap`, loads `centroids.bin` and `morph.pt`, verifies `model_sig`. Methods: `lookup_word(w)`, `lookup_lemma(lemma)` (returns up to 6 inflections), `get_set(name)`, `search_sets(q_sem, k=4)`, `search_words(q_sem, k=32, set_ids=None)`, `recall_by_vec(z_sem, z_id, k=128)`, `ingest_set(model, name, entries)` (runs `model.encode_defs`, appends rows to `vectors.bin`, writes centroid + SQLite rows), `synth_morph(word, core_vocab, core_sem)` (checks regular suffix rules against core + store).
-- **[slm/tok.py](slm/tok.py)**:
+- **[slm/tok.py](../../slm/tok.py)**:
   - Lines 9–17: add `VLOAD = 271` (using the spare ID before `VOCAB = 272`), `SPECIAL[VLOAD] = "<vload>"`, `OPS = (READ, WRITE, APPEND, LS, LOAD, VLOAD)`.
   - Add `ActiveVocab(Vocab)`: wraps permanent core (`0..N_core-1`) + fixed-capacity dynamic ring (`N_cap = 2048` slots, IDs `VOCAB + N_core .. VOCAB + N_core + N_cap - 1`). Maintains `slot_word`, `slot_set`, `slot_last_pos`, preallocated `vecs (VOCAB + N_core + N_cap, dw)`, `bias (VOCAB + N_core + N_cap,)`, and `live (bool,)`. Methods: `prepare(text, store, pos)` (scans `[A-Za-z]+`, activates missing disk/morph words + small lemma families before `enc()`), `activate_word(w, s_w, prior, set_name, pos)`, `activate_set(name, store, pos)`, `evict_unpinned(need, min_pos)` (never evicts `slot_last_pos >= pos - 2 * chunk`; evicts LRU sets first, then LRU single words), `touch(tok_ids, pos)`, `snapshot()` / `restore()`.
-- **[slm/harness.py](slm/harness.py)**:
+- **[slm/harness.py](../../slm/harness.py)**:
   - `pack_set(dM, words=())` / `unpack_set(packed)` (L133–L148): add optional `"words": list(words)` to the saved dict (backward-compatible with existing `.pt` sets).
   - `ingest(model, text, sweeps=8, store=None)` (L176–L186): if `store` given, `ActiveVocab.prepare(text)` before encoding and return `(dM, non_core_words)`.
   - `load_vset(vstore, active, args, pos)` (new, beside `load_set` L121): validates `is_text`, decodes `name`, loads set into `active`, returns `(ok, "ok"|"no set"|"bad args")`.
   - `Stream` (L189–L238): accept optional `vstore=None`, `active=None`; call `active.prepare(prompt, vstore, pos)` inside `user()` and `active.prepare(text, vstore, pos)` before queuing `<res>TEXT<end>`; dispatch `op == VLOAD` to `load_vset`; on `op == LOAD`, co-activate the memory set's `"words"` header before appending `dM` to `pending`.
   - `run()` (L241–L286): update `ban` mask to allow `VLOAD` (`t > VLOAD`) and mask inactive dynamic slots (`~live_mask`); call `active.touch(toks, state["pos"])` each step; pass `active` table into `model.step()`; for batched multi-stream `evaluate.closed_loop`, build the union dynamic slice `(V_union, dw)` and per-stream `-inf` mask.
-- **[chat.py](chat.py)**: add `--vsets` flag, `/vsets`, `/vload NAME`, `/vingest NAME FILE`, `/define WORD DEF` (composes immediately via `model.encode_defs` and activates), and include `active.snapshot()` in `/save` and `/load`.
+- **[chat.py](../../chat.py)**: add `--vsets` flag, `/vsets`, `/vload NAME`, `/vingest NAME FILE`, `/define WORD DEF` (composes immediately via `model.encode_defs` and activates), and include `active.snapshot()` in `/save` and `/load`.
 
 ### Fast scoring and decoding over a changing vocabulary
-Replace `SLM.step`'s cached `(V, 168)` full-width table ([slm/model.py](slm/model.py#L858-L881), [L1781](slm/model.py#L1781)) with **factorized evaluation**:
+Replace `SLM.step`'s cached `(V, 168)` full-width table ([slm/model.py](../../slm/model.py#L858-L881), [L1781](../../slm/model.py#L1781)) with **factorized evaluation**:
 - **Input (1 token/stream)**: `F.linear(active.vecs[tok], self.word_in.weight)` — `(B, 80) @ (80, 168)` = 13K FLOPs for `B=1` (~5 µs CPU). **Zero projection cache to invalidate on swap!**
 - **Output (1 token/stream)**: `z = F.linear(self.norm(x), self.word.weight.T)` (`(B, 80)`), then `logits = F.linear(z, active.vecs[:V_live]) + active.bias[:V_live]`. At `V_live = 6,416`, that is `80 × 6,416 = 513K` FLOPs — **2.1× fewer FLOPs than today's `168 × 6,416 = 1.08M` FLOPs**, and swapping a word in or out is a single 80-float row copy (<2 µs).
 
@@ -113,7 +113,7 @@ Replace `SLM.step`'s cached `(V, 168)` full-width table ([slm/model.py](slm/mode
 
 ## 4. The Model and Training Work
 
-### Concrete changes in [slm/model.py](slm/model.py) (and exact base-weight costs)
+### Concrete changes in [slm/model.py](../../slm/model.py) (and exact base-weight costs)
 Starting from `train.BASE` (**1,004,127** base weights):
 
 1. **M1 — Split-Subspace Word Table & Output Prior (`+9,729` base weights)**:
@@ -121,12 +121,12 @@ Starting from `train.BASE` (**1,004,127** base weights):
    - `self.emb`: `(272, 80)` (`+4,352`); `self.word`, `self.word_in`: `(168, 80)` (`+2,688` each).
    - `self.vocab`: `(N_core, 48)` (memory, excluded from `n_params()`); `self.register_buffer("word_ids", ...)` `(N_core, 32)` populated from `hash_id(w)` on init/load; `self.core_bias = nn.Parameter(torch.zeros(c.words))` (memory, saved in `vocab.pt`, excluded from `n_params()`); `self.set_bias = nn.Parameter(torch.tensor(-3.5))` (`+1` base weight).
    - `SLM.vectors(extra=None)`: returns `cat([self.emb.weight, cat([F.normalize(self.vocab, dim=-1, eps=1e-6), self.word_ids], -1), extra])`, and `SLM.biases(extra_bias=None)` returns `cat([zeros(272), self.core_bias, extra_bias])`.
-   - `_Head`: add `bias` `(V,)` to `logits` in [L369](slm/model.py#L369) and accumulate `gb += wide(g * cb).sum(0)` inside the block loop.
+   - `_Head`: add `bias` `(V,)` to `logits` in [L369](../../slm/model.py#L369) and accumulate `gb += wide(g * cb).sum(0)` inside the block loop.
 
 2. **M2 — Pointer-Copy Head (`+5,441` base weights)**:
    - Add `Config.copy_head: bool = False`. Reuses existing `keys = self.spots(place)` (already computed and cached in `st["spot"]` with `ahead=True` — **0 extra KV/key weights, 0 extra cache**).
    - New params: `self.copy_q = nn.Linear(c.d, c.point, bias=False)` (`5,376`), `self.copy_none = nn.Parameter(...)` (`32`), `self.copy_gain = nn.Parameter(torch.ones(c.point))` (`32`), `self.copy_scale = nn.Parameter(torch.tensor(math.log(4.0)))` (`1`).
-   - Window token IDs: in `SLM.step`, keep `st["win_ids"]` `(B, 2C)` int32 via `kept("win_ids", tok[:, None, None])` and slide it with `st["spot"]` at [L1774](slm/model.py#L1774) (`forward == step` stays exact). Mask positions whose token ID is in `HARNESS_ONLY` (or `> t`) to `-inf` before softmax.
+   - Window token IDs: in `SLM.step`, keep `st["win_ids"]` `(B, 2C)` int32 via `kept("win_ids", tok[:, None, None])` and slide it with `st["spot"]` at [L1774](../../slm/model.py#L1774) (`forward == step` stays exact). Mask positions whose token ID is in `HARNESS_ONLY` (or `> t`) to `-inf` before softmax.
    - `copy_dist(h, keys, win_ids, b, t)`: scores `sharp_copy(h)` against `keyed_norm(mine)` + `keyed_norm(copy_none)` -> softmax `alpha` `(K, 2C + 1)` split into `alpha_pos` `(K, 2C)` and `alpha_null` `(K, 1)`.
    - **Exact closed-form loss inside `_Head` with ZERO `(block, V)` scatter**:
      For each row in a block with target `tb`:
@@ -152,7 +152,7 @@ Starting from `train.BASE` (**1,004,127** base weights):
    - 25% hypernym/POS prototype + spherical jitter (`cos ≈ 0.85`),
    - **and always attach a FRESH random unit $u_w \in S^{31}$ drawn anew for this batch**, while **leaving the original core word and its near-synonyms active in `0..N_core-1` as hard distractors!**
    - Add auxiliary anchor loss `0.1 * (1 - cos(encode_defs(def(w)), s_core[w].detach())).mean()` on 32 sampled core words/step so `encode_defs` locks onto $S^{47}$ quickly in 12k steps without distorting `s_core`.
-2. **Two new tasks in [slm/tasks.py](slm/tasks.py)**:
+2. **Two new tasks in [slm/tasks.py](../../slm/tasks.py)**:
    - `t_word_sense` (weight `4`): prompts use a virtual word whose definition is *not* in the prompt (only in its composed `s_w`) and ask a semantic property/antonym/category question that requires reading `s_w`, or choosing the matching virtual word by meaning.
    - `t_vload` (weight `6`): `World` builds 2–4 random named vocabulary sets (`set_name -> {word: def}`); turns ask for a word from a named set, triggering `<vload>NAME<end>`, with `vload`, `vload/again`, and `vload/miss` exactly mirroring `t_lookup`. Also let 25% of `t_lookup` fact sheets store a virtual word as value so `dM` + `<load>` co-loading is exercised end to end.
 
@@ -249,12 +249,12 @@ Starting from `train.BASE` (**1,004,127** base weights):
 ## 6. What Was Checked and Found Sound — and What Needs a Training Run
 
 ### Looked at and found sound
-- **Separated `vocab.pt` & dual projections** ([slm/model.py](slm/model.py#L800-L881)): `SLM.vocab` is already excluded from `n_params()`, saved apart in `vocab.pt`, and already has a rich semantic 64-D manifold (`eff_rank = 54.4/64`, top-48 PCA `89.1%` variance) plus strong linear morphology (`-ing` 11/12 top-1, `-s(n)` 10/12).
+- **Separated `vocab.pt` & dual projections** ([slm/model.py](../../slm/model.py#L800-L881)): `SLM.vocab` is already excluded from `n_params()`, saved apart in `vocab.pt`, and already has a rich semantic 64-D manifold (`eff_rank = 54.4/64`, top-48 PCA `89.1%` variance) plus strong linear morphology (`-ing` 11/12 top-1, `-s(n)` 10/12).
 - **Exact root cause of N253 verified on `exp-mxh-dh-g0` & `exp-mxh-dn-g0`**: held-out words in `dh` are pushed further along the shared rare-word suppression direction (`1.159` vs `0.865`), and injecting paired unseen synonyms into `dn` reproduces the exact semantic-vs-identity tradeoff (`+2.06` nats sentiment transfer at $\alpha=1.0$ vs `5/14` exact writing; `11/14` exact writing at $\alpha=0.5$ vs `+0.25` nats sentiment transfer).
-- **Pointer infrastructure (`spots` + `ahead` + `nowhere`)** ([slm/model.py](slm/model.py#L997-L1101)): already computes and caches window keys aware of +1/+2 following tokens, making the Pointer-Copy Head cheap (`+5,441` weights, 0 extra KV cache) and compatible with `forward == step`.
-- **Factorized `_Head`** ([slm/model.py](slm/model.py#L346-L388)): already projects `h` into `dw` before the `(block, V)` matmul, so adding output bias and the closed-form copy gradient requires no `(block, V)` scatter and keeps peak memory flat.
-- **Spare protocol slot `271`** ([slm/tok.py](slm/tok.py#L9-L10)) and **dict-based `pack_set`** ([slm/harness.py](slm/harness.py#L133-L148)): `<vload>` costs 0 base weights, and memory-set `.pt` headers trivially carry required non-core word lists without breaking old sets.
-- **Exact byte round-tripping in `Vocab.enc`/`dec`** ([slm/tok.py](slm/tok.py#L49-L85)): unknown filenames (`a.txt`) and random task codes (`ehgz`) stay bytes cleanly as long as `ActiveVocab.prepare` only activates verified dictionary/inflected words.
+- **Pointer infrastructure (`spots` + `ahead` + `nowhere`)** ([slm/model.py](../../slm/model.py#L997-L1101)): already computes and caches window keys aware of +1/+2 following tokens, making the Pointer-Copy Head cheap (`+5,441` weights, 0 extra KV cache) and compatible with `forward == step`.
+- **Factorized `_Head`** ([slm/model.py](../../slm/model.py#L346-L388)): already projects `h` into `dw` before the `(block, V)` matmul, so adding output bias and the closed-form copy gradient requires no `(block, V)` scatter and keeps peak memory flat.
+- **Spare protocol slot `271`** ([slm/tok.py](../../slm/tok.py#L9-L10)) and **dict-based `pack_set`** ([slm/harness.py](../../slm/harness.py#L133-L148)): `<vload>` costs 0 base weights, and memory-set `.pt` headers trivially carry required non-core word lists without breaking old sets.
+- **Exact byte round-tripping in `Vocab.enc`/`dec`** ([slm/tok.py](../../slm/tok.py#L49-L85)): unknown filenames (`a.txt`) and random task codes (`ehgz`) stay bytes cleanly as long as `ActiveVocab.prepare` only activates verified dictionary/inflected words.
 
 ### Could not judge without a training run (and the first measurement for each)
 - **Whether 32-D `u_w` survives `dM` (`dv = 64`) cleanly alongside 48-D `s_w` on a 12k+2k schedule**: `dv = 64` has to compress both `s_w` and `u_w` through the overlay without losing memory capacity. *First measurement*: run `probe.py` (facts per overlay) plus Experiment 1's `recall/far` paired-synonym probe at steps 6,000, 12,000, and 14,000.

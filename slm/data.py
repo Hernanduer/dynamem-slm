@@ -20,7 +20,9 @@ class Batches(IterableDataset):
     `mix` is the sampling weight of each task, kept in memory that the worker processes share
     with the trainer: what the trainer writes there, the next batches are drawn with (see
     train.py --adapt). `reach` is shared the same way: the most steps a chain of thought may
-    have (`slm.tasks.REACH`), which training raises when its first stage is over."""
+    have (`slm.tasks.REACH`), which training raises when its first stage is over. And `fit`: the
+    most passes a chain may take and be kept whole (`slm.tasks.FIT`, 0 = REACH), which training's
+    first stage sets to the second stage's reach (19 November, train.py --flex)."""
 
     def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None):
         self.seed, self.tokens, self.lens, self.chunk, self.tok = seed, tokens, lens, chunk, tok
@@ -28,13 +30,14 @@ class Batches(IterableDataset):
         self.mix = torch.tensor([b - a for a, b in zip([0] + cum, cum)], dtype=torch.float64).share_memory_()
         self.stories, self.p_story = stories, p_story if stories is not None else 0.0
         self.reach = torch.tensor([tasks.REACH]).share_memory_()
+        self.fit = torch.tensor([tasks.FIT or 0]).share_memory_()
 
     def __iter__(self):
         info = get_worker_info()
         r = random.Random(f"{self.seed}-{info.id if info else 0}")
         while True:
             n = r.choice(self.lens)
-            tasks.REACH = int(self.reach)
+            tasks.REACH, tasks.FIT = int(self.reach), int(self.fit) or None
             if r.random() < self.p_story:
                 n = min(n, 1024)  # a story is a few hundred tokens; longer rows add nothing
                 convs = [story_conv(r, self.stories, n, self.tok) for _ in range(self.tokens // n)]
