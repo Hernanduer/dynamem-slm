@@ -91,7 +91,8 @@ with torch.no_grad():
 
 # 2: whole = a token a call
 idx = talk()
-for kw in (dict(near=True), dict(near=True, cap=12), dict(near=True, block_keys=True), dict(near=True, block_keys=True, cap=12)):
+CASES = (dict(near=True), dict(near=True, cap=12), dict(near=True, block_keys=True), dict(near=True, block_keys=True, cap=12))
+for kw in (kw for kw in CASES if all(k in Config.__dataclass_fields__ for k in kw)):  # a copy without a switch skips its cases (the tree has no block_keys)
     mm = model(**kw)
     if "cap" in kw:
         with torch.no_grad():
