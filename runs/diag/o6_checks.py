@@ -56,6 +56,10 @@ def model(seed=4, **kw):
             m.anchor.normal_(std=0.3)
         if kw.get("halt_delta"):
             m.halt_d.normal_(std=0.5)
+        if kw.get("pass_scale"):
+            m.scales.normal_(std=0.3)
+        if kw.get("write_rank"):
+            m.mem.wb.normal_(std=0.5)
         if "cap" in kw:  # few tokens stop early, and passes that say nothing are rarer: chains past `max_loops`
             m.halt.bias.fill_(-1.5)
             m.says.bias[-1] = -2.0
@@ -79,7 +83,7 @@ def run(kw):
     with torch.no_grad():
         st = m.init_state(len(idx), "cpu")
         out = torch.stack([m.step(idx[:, t], st, thr=thr, said=said, aimed=aimed) for t in range(idx.shape[1])], 1)
-        whole, info = m(idx, thr=thr[:, None] if torch.is_tensor(thr) else thr)
+        whole, info = m(idx, thr=thr[:, None].expand(-1, idx.shape[1]) if torch.is_tensor(thr) else thr)  # a threshold a token, as `beyond` reads it
     return {"out": out, "dM": st["dM"], "passes": int(st["passes"]), "said": torch.stack(said), "aimed": torch.stack(aimed), "kv": [w.clone() for w in st["kv"]],
             "whole": float((out - whole)[idx != PAD].abs().max()), "whole dM": float((st["dM"] - info["dM"]).abs().max()), "whole passes": int(info["passes"])}
 
