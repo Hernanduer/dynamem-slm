@@ -1915,6 +1915,7 @@ model's own shorter chain taught where it answers right. Sorts right on 2,990 tu
 | the letters (`exp-mxs-spell-g0`) | 51 / 27 / 6% | 68 / 39 / 11% | 20% |
 | the letters and layout 1, the letter chain (`exp-mxs-sp1o-g0`) | 52 / 43 / 22% | **71 / 72 / 45%** | 27% |
 | the letters and layout 3, the comparison chain (`exp-mxh-sp3o-g0`; steps 1-8,000 on Colab, the rest at home) | 48 / 36 / 15% | 71 / 63 / 42% | 20% |
+| the letters and layout 4, the letter chain with a pass before every token of the answer (`exp-mxs-sp4o-g0`) | **74 / 66 / 41%** | **86 / 83 / 63%** | **51%** |
 
 From scratch the chain does what it could not in a second stage: lists of four vocabulary words
 go from 39 to 72% and of five from 11 to 45%, on about 300 turns each, where a single task moves
@@ -1933,9 +1934,25 @@ word starts is the stop gate's to tell, and the gate fires more the longer a str
 a chain the same choice is made by the answer's token, at 98%. It is so from the first stage
 on, before the own-chain rule. (The earlier reading, that the chain "ends on the space before"
 a string, was wrong: the letter after that space is right 94% of the time against 88% without
-a chain.) Layout 4 (`runs/diag/code-sp5`, mine, in training) gives every other token of a
-sort's answer one pass, which says the letter and points at it in the item, and `.` before the
-end: the gate then thinks before every token and a said token tells whether the word goes on.
+a chain.) Layout 4 (`runs/diag/code-sp5`, mine) gives every other token of a sort's answer
+one pass, which says the letter and points at it in the item, and `.` before the end: the gate
+then thinks before every token and a said token tells whether the word goes on.
+
+**Layout 4 from scratch (`exp-mxs-sp4o-g0`, Colab, the same schedule) mends the strings and
+more.** In the answer's first word letters 4 on are right 98.9% of the time (layout 1: 11-29%
+for letters 5 and 6; no chain: 94-98%), in a later word 99.1%. The model does not make the
+letter passes it was shown: taught its own shorter chain where it answers right, it thinks 0.0
+to 0.1 passes before a later letter, where under layout 1 it thought 2.0-2.6 that the data did
+not have. Sorts with a string among the items go from 27 to 51%, lists of vocabulary words
+from 71 / 72 / 45 to 86 / 83 / 63%, all sorts from 52 / 43 / 22 to 74 / 66 / 41% (no chain: 51
+/ 27 / 6). What is left is choosing the item: a word's first pass points at the right item 89 /
+71 / 83% of the time (first, between, last), and where it does the word is right 98-99%; a
+wrong first letter is mostly that of an item still to come. The test sets: 92.0 / 92.3 against
+the letters' 92.2 / 92.1 and layout 1's 91.6 / 90.7; against the letters alone `bigger` (94 ->
+66 and 88 -> 78), `var_if` (92 -> 81, 94 -> 80) and, on one set, `numq` (92 -> 71) are 10 or
+more lower, the same number comparisons that came and went between other runs of this
+schedule. One run a side. The second stage with the own-chain rule trains at 116,000-119,000
+tokens a second on the Colab card against 226,000-240,000 in the first stage.
 
 The comparison chain (layout 3, mine: the least of the items left, a comparison a pass) does
 not beat the letter chain anywhere: lists of four vocabulary words 63% against 72%, and the
@@ -1947,7 +1964,7 @@ comparisons did not arrive in this run) and `where` 66-75%. It is not one uninte
 Colab's runtime ended at step 8,900 and it was carried on at home from the checkpoint of step
 8,000, where the data order and the adapting mix start afresh. So the letter chain is the one
 to mend, and the comparison chain with the same mend (layout 5) is not run. Notes N203, N204,
-N205, N206, N208.
+N205, N206, N208, N210.
 
 **Complex logic: the tasks `bool_var`, `every` and `either` (18 November; in the tree at
 weights of 3, 4 and 3; four short tests and a run from scratch).** The user: "We also need
@@ -2023,6 +2040,7 @@ What each change answered, measured by following the model's own chain pass by p
 |---|---|---|---|---|
 | the same schedule without the tasks (`colab/exp-mxs-g0`) | | | | 89.9% |
 | with them, layout 4 | **96.6%** | **97.5%** | 66.4% | 90.2% |
+| with them, `either`'s first pass the thing and the `either A or B` wording (`colab/exp-mxs-lg6-g0`) | **98.3%** | **99.2%** | **95.5%** | 92.0% |
 
 - **`bool_var` and `every` are learned** at 1.4% and 1.9% of the task turns, better than in the
   short tests, and nothing shows as a cost: the older test set is 0.3 points higher, where two
@@ -2034,17 +2052,26 @@ What each change answered, measured by following the model's own chain pass by p
   list with nothing read back: which thing is asked, and where its list stands, in one pass.
   The second-stage tests had hidden this (two things 76%), on a model that already read
   passages.
-- **The mend (in the tree, `runs/diag/code-lg6`; from scratch on Colab as `exp-mxs-lg6`, not
-  yet scored):** the first pass says the thing that is asked about and points at the first name
-  of its list, as the first pass of `every` says the person. Every pass is then one lookup of
-  what the pass before it found. The fourth of four names takes eight passes and waits for the
-  second stage. The same code has the `either A or B` wording.
+- **The mend (in the tree, `runs/diag/code-lg6`):** the first pass says the thing that is asked
+  about and points at the first name of its list, as the first pass of `every` says the person.
+  Every pass is then one lookup of what the pass before it found. The fourth of four names
+  takes eight passes and waits for the second stage. The same code has the `either A or B`
+  wording.
+- **With the mend, from scratch (`colab/exp-mxs-lg6-g0`, the same schedule on Colab): `either`
+  95.5%**, and where two things stand in the passage 97% of 199 (before: 37-46%); the other
+  thing's answer is given 2% of the time (44%). The thing pass is right 97-99% of the time; the
+  last pass, which says the answer's name, is left out in a quarter to a third of the chains,
+  and the answer is right all the same (96% whether the chain is whole or not). `bool_var` 98.3%
+  and `every` 99.2% on the run's own test set. The older test set: 92.0% against 89.9% without
+  the three tasks and 90.2% in the first run with them; two seeds differ by 2.1, so no cost
+  shows and no gain is claimed. One run each.
 
 Not covered: brackets on the right (`a and (b or c)`: the chain keeps one running value),
 "it does not say" in `either`, a `No` rule read backwards, and `and` / `or` asked about a
 passage of text. The weights (3, 4 and 3 of 196 in the test set, the same in training) are the
 user's from the evening of 18 November ("All 4 of those seem fine to me", D091), settled with
-the mended `either` not yet read from scratch. Notes N196, N197, N200, N201, N202, N207.
+the mended `either` not yet read from scratch (it has been since: the last row above). Notes
+N196, N197, N200, N201, N202, N207, N211.
 
 **Product keys for the overlay (16 November, tried and left out).** Coding a key from two small
 projections (each half of the key keeps its 6 strongest of 64 directions, the 36 pairs are the
