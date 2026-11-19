@@ -213,7 +213,8 @@ evaluation. A checkpoint from before a change of the model runs as it was.
 
 The short test schedule (what the tests of 18 November ran, from scratch on a mixed text):
 `--steps 36000 --stop-at 12000`, then `--resume RUN/model.pt --steps 2000 --lr 3e-4 --warmup 100`
-into a new folder, both with `--words` a 4,096-word list and `--stories data/mix/mix1-train.txt`.
+into a new folder, both with `--words` a 4,096-word list and `--stories data/mix/mix1-train.txt`. On that
+text, dialogues and instructions are given as the turns they are (`slm.stories.PARTS`).
 
 `train.py --gpu-gb` (default 11) caps the GPU memory a run may hold: a run that grows past the
 card's own memory slows more than tenfold instead of failing.

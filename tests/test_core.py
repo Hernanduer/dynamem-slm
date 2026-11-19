@@ -2445,3 +2445,40 @@ def test_scoring_runs_only_what_it_needs():
         some = torch.cat(list(blocks))
     assert len(at) == int((mask[:, 1:] > 0).sum()) > 20 and told["passes"] == info["passes"]
     assert torch.allclose(some, whole[at[:, 0], at[:, 1]], atol=1e-9)  # the logits for the token after each asked position
+
+
+def test_dialogues_and_instructions_are_given_as_the_turns_they_are(monkeypatch):
+    """Open text beside stories (the mixed corpus), from the night of 18 November: a dialogue is
+    a turn for every two of its lines, either speaker answered, and an instruction is the
+    user's turn with its reply as the answer, where every text used to be wrapped as a story
+    asked for. A text's number says which it is (`slm.stories.PARTS`, by the file's number of
+    texts); a corpus that is not listed is stories, as before. From scratch this is what moved
+    the questions asked in wordings never trained (73.0 / 66.6% -> 87.2 / 77.7%)."""
+    import slm.stories as S
+    from slm.tok import ASST, USER
+    talk = "Mom: That box looks heavy.\nChild: I can do it!\nMom: Let me help.\nChild: Okay.\nMom: Good."
+    ask = "Tell what drink goes with a food.\nChicken with cheese\nA cold glass of milk.\nOr some juice."
+    long_ask = "Explain why the sky is blue.\n" + "The sky is blue because the air scatters the blue part of the light more than the red part of it."
+    story = "Once upon a time there was a dog.\nThe dog had a ball."
+
+    class Texts(list):
+        pass
+    corpus = Texts([story, story, talk, talk, ask, long_ask])
+    monkeypatch.setattr(S, "PARTS", {6: ((2, "story"), (4, "talk"), (6, "ask"))})
+    assert [S.given(corpus, i) for i in range(6)] == ["story", "story", "talk", "talk", "ask", "ask"]
+    assert [S.given(Texts(corpus + [story]), i) for i in range(7)] == ["story"] * 7  # a corpus that is not listed
+    r = random.Random(0)
+    lines = talk.split("\n")
+    seen = {tuple(S.pairs(r, talk, "talk", WORDS)) for _ in range(40)}
+    assert seen == {((lines[0], lines[1]), (lines[2], lines[3])), ((lines[1], lines[2]), (lines[3], lines[4]))}  # from the first line or the second
+    assert S.pairs(r, ask, "ask", WORDS) == [("Tell what drink goes with a food.\nChicken with cheese", "A cold glass of milk.\nOr some juice.")]
+    assert S.pairs(r, long_ask, "ask", WORDS) == [tuple(long_ask.split("\n"))]  # no short line of what it is to be done to
+    (prompt, text), = S.pairs(r, story, "story", WORDS)
+    assert text == story and "story" in prompt and S.pairs(r, story, "talk", WORDS)[0][1] == story  # two lines are no dialogue
+    conv = S.story_conv(random.Random(3), corpus, 256, WORDS)
+    kinds = set()
+    for t in conv.turns[:-1]:  # the last may be cut off where the room ends
+        head = [USER] + WORDS.enc(t.prompt) + [ASST]
+        assert t.toks == head + WORDS.enc(t.answer) + [EOT] and t.mask == [0] * len(head) + [1] * (len(t.toks) - len(head)) and t.tid == S.STORY
+        kinds.add("talk" if t.prompt in lines else "ask" if t.prompt.startswith(("Tell what", "Explain why")) else "story")
+    assert kinds == {"talk", "ask", "story"} and sum(len(t.toks) for t in conv.turns) <= 256

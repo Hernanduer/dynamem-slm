@@ -18,6 +18,40 @@ STORY = KINDS.index("story")
 TIDY = str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'", "–": "-", "—": "-", "…": "..."})
 COMMON = 400  # words listed before this rank are too common to make a topic
 
+# The mixed text's dialogues and instructions are given as the turns they are, where every text used to be a story asked for
+# (the night of 18 November; a review's idea, docs/reviews/2026-11-18-model-performance-gemini-neon.md, I4; adopted on the
+# user's "adopt the improvements as they come in"):
+#     <user>Mom: Sweetie, that box looks too heavy for you. Let me help.<asst>Child: No, I can do it! I'm strong!<eot>
+#     <user>Tell what drink goes well with a certain food.\nChicken with cheese<asst>A good drink to have with ...<eot>
+# Why. Wrapped as "tell a story ...", open text taught the model English and nothing about being asked: what a user says in
+# training was the tasks' own wordings. From scratch on the mixed text (docs/RESULTS.md, "Two reviews of the model's cost"):
+# questions in the two wordings never trained are answered 87.2% and 77.7% of the time against 73.0% and 66.6%, the test
+# sets and the stories level, at no cost in speed.
+# data/mix/mix1-train.txt holds its sources one after another (mix1.manifest.json), so a text's number says its source:
+# the number of texts in the file -> (the first text after a part, how the part's texts are given). A corpus that is not
+# listed here is stories, as before.
+PARTS = {700181: ((449980, "story"), (560005, "talk"), (611463, "ask"), (700181, "story"))}  # TinyStories and SimpleStories; TinyDialogues; TinyHelen's instructions; the rest (the file's last text is empty: 700,180 texts)
+
+
+def given(corpus, i):
+    """How text i of the corpus is given: "story", "talk" (lines said in turn) or "ask" (an instruction and what it gets)."""
+    for end, how in PARTS.get(len(corpus), ()):
+        if i < end:
+            return how
+    return "story"
+
+
+def pairs(r, text, how, tok):
+    """What the user says and what is answered, for a text given as `how`: one pair for a story or an instruction, a pair
+    for every two lines of a dialogue (from its first line or its second, drawn: either speaker is answered)."""
+    lines = text.split("\n")
+    if how == "ask" and len(lines) > 1:  # the instruction, with what it is to be done to when a short line of that follows
+        cut = 2 if len(lines) > 2 and len(lines[1]) <= 60 else 1
+        return [("\n".join(lines[:cut]), "\n".join(lines[cut:]))]
+    if how == "talk" and len(lines) > 2:
+        return [(lines[k], lines[k + 1]) for k in range(r.randrange(2), len(lines) - 1, 2)]
+    return [(request(r, text, tok), text)]
+
 
 class Corpus:
     """Random access to the stories of one file. The index of story offsets is built on first use
@@ -59,15 +93,19 @@ def request(r, text, tok):
 
 
 def story_conv(r, corpus, max_len, tok):
-    """Stories, one per turn, filling max_len tokens; the last one is cut off where the room ends."""
+    """Open text as turns, filling max_len tokens; the last one is cut off where the room ends. A story is one turn;
+    a dialogue is a turn for every two of its lines and an instruction a turn of its own (`pairs`)."""
     turns, n = [], 1
     while n < max_len - 8:
         text = ""
         while not text:
-            text = corpus[r.randrange(len(corpus))]
-        prompt = request(r, text, tok)
-        head, tail = [USER] + tok.enc(prompt) + [ASST], tok.enc(text) + [EOT]
-        toks = (head + tail)[:max_len - n]
-        turns.append(Turn(STORY, prompt, text, toks, ([0] * len(head) + [1] * len(tail))[:len(toks)], {}, {}, []))
-        n += len(toks)
+            i = r.randrange(len(corpus))
+            text = corpus[i]
+        for prompt, text in pairs(r, text, given(corpus, i), tok):
+            if n >= max_len - 8:
+                break
+            head, tail = [USER] + tok.enc(prompt) + [ASST], tok.enc(text) + [EOT]
+            toks = (head + tail)[:max_len - n]
+            turns.append(Turn(STORY, prompt, text, toks, ([0] * len(head) + [1] * len(tail))[:len(toks)], {}, {}, []))
+            n += len(toks)
     return Conv(turns, {}, {}, tok)

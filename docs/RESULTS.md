@@ -1944,6 +1944,7 @@ its control says nothing either way.
 | `exp-mxs-lg6-g0` | the control: the same tasks code, nothing added | 1,003,806 | 239,000 / 169,000 | 5.5 / 6.0 GB | 92.0 / 92.1 |
 | `exp-mxs-o1-g0` | the control's arithmetic on the code with the exact rewrites (`code-o1`; Opus) | 1,003,806 | 305,000 / 189,000 | 5.3 / 6.2 GB | 91.9 / 91.8 |
 | `exp-mxs-nq-g0` | attention's queries and keys normed, the pointer's too, and nothing else, on the code with the exact rewrites (`code-c1 --qk-norm`; Gemini). Its control is `exp-mxs-o1-g0`. **In the tree from the night of 18 November** | 1,004,127 | 288,000 / 177,000 | 5.8 / 7.1 GB | 95.5 / 95.8 |
+| `exp-mxb-d1-g0` | the adopted base, with the mixed text's dialogues and instructions given as the turns they are (`code-d1`; Gemini I4). Its control is `exp-mxs-nq-g0`. **In the tree from the night of 18 November** | 1,004,127 | 289,000 / 177,000 | 5.7 / 6.9 GB | 94.9 / 95.4 |
 | `exp-mxs-ne-g0` | the pointer's second end read back through a shuffle of its own, and nothing else, on the code with the exact rewrites (`code-c1 --ortho-end`; Gemini). Its control is `exp-mxs-o1-g0`. Not adopted | 1,003,806 | 288,000 / 181,000 | 5.3 / 6.2 GB | 92.1 / 92.4 |
 | `exp-mxs-ni-g0` | attention's queries and keys normed, the pointer's too; the pointer's second end read back through a shuffle of its own (`code-n2 --qk-norm --ortho-end`; Gemini) | 1,004,127 | 217,000 / 160,000 | 5.9 / 6.5 GB | 95.2 / 94.9 |
 | `exp-mxs-nm-g0` | the memory's keys spread: a bias on its query, a loss term on a batch's first-pass queries, key units as orthogonal blocks, a write gate shut below 0.1, a write cost (`code-n2 --key-bias --iso 0.02 --ortho-r --dead-gate 0.1 --wcost 0.005`; Gemini) | 1,003,974 | 227,000 / 164,000 | 5.5 / 6.0 GB | 91.5 / 91.6 |
@@ -2028,8 +2029,27 @@ byte, and three tests hold the changes. At home the tree trains 400 steps from s
 to 155,000 tokens a second with a peak of 5.9 GB, where the code and model of the day before ran at
 114,000 to 118,000 with 5.5 GB. Notes N229, N230; decisions D095, D096.
 
+**Dialogues and instructions as turns (adopted the same night; note N234).** The mixed text has
+110,000 dialogues and 51,000 instructions, and every one of them used to be wrapped as "tell a
+story ..." like the stories. Given as turns (a dialogue line answers the line before it; an
+instruction is the user's turn and its reply the answer: 55% of the open-text turns,
+`slm.stories.PARTS`), the same run from scratch (`exp-mxb-d1-g0` against `exp-mxs-nq-g0`) answers
+the questions asked in the two wordings never trained 87.2% and 77.7% of the time against 73.0%
+and 66.6% (1,239 questions; 20 of the 24 cells by kind of question up, 4 down; seven earlier runs
+of this schedule stand at 73.0-83.9 and 66.6-74.7, so it is 2.4 and 2.6 of their standard
+deviations above their mean and above every one). The trained wordings are level (96.8 / 97.0
+against 96.9 / 96.5), so are the test sets (94.9 / 95.4 against 95.5 / 95.8: 13 of 42 and 13 of 45
+tasks up, 23 and 17 down, mean -1.0 and -0.2; sort 52 -> 26 on one set, which it does between
+runs; arith 72 -> 90 on the other) and the stories (0.744 bits a character against 0.748); speed
+and memory are the control's (289,000 / 177,000 tokens a second, 5.7 / 6.9 GB). Chains of 8-15
+steps are answered 98.5% and 96.8% of the time against 95.6% and 90.3%, of 16 and more 75% against
+95% (20 turns). One run a side. It changes nothing for a corpus of stories alone, which is still
+the default text of `train.py`. The tree makes the same conversations as the tested copy (a hash
+of 1,091 turns), and a test holds the layout.
+
 Queued on Colab, each on the adopted base with one thing more, against `exp-mxs-nq-g0` (their rows
-come here): the mixed text's dialogues and instructions as the turns they are (`exp-mxb-d1`); the
+come here): the stop gate taught on story tokens from the passes it let them run, with a small
+cost a pass and nothing forced (`exp-mxb-s1`, `code-s1`, `runs/diag/s1_checks.py`; the user's); the
 prelude's state given to later passes and a stop gate that sees a pass's change (`exp-mxb-nh`);
 one key unit of each of 32 blocks in place of the 32 strongest of all (`exp-mxb-bk`,
 `runs/diag/o2_checks.py`); a given token's loss with its gradient at one of its passes, drawn
