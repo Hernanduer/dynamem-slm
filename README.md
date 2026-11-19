@@ -2118,8 +2118,20 @@ its control says nothing either way.
 | run | what | base weights | tokens a second | peak | test sets |
 | --- | --- | --- | --- | --- | --- |
 | `exp-mxs-lg6-g0` | the control: the same tasks code, nothing added | 1,003,806 | 239,000 / 169,000 | 5.5 / 6.0 GB | 92.0 / 92.1 |
+| `exp-mxs-ni-g0` | attention's queries and keys normed, the pointer's too; the pointer's second end read back through a shuffle of its own (`code-n2 --qk-norm --ortho-end`; Gemini) | 1,004,127 | 217,000 / 160,000 | 5.9 / 6.5 GB | 95.2 / 94.9 |
 | `exp-mxs-st1-g0` | a batch of stories runs one pass; one in twenty runs every pass and trains the stop gate (`code-n1`; Gemini) | 1,003,806 | 328,000 / 216,000 | 5.6 / 6.0 GB | 89.8 / 90.2 |
 | `exp-mxs-past-g0` | each query head of the loop also reads its token's own earlier passes (`--own-past`; an earlier list of Gemini's). Its control is `exp-mxs-g0`: 89.9 / 89.8 | 1,003,830 | 190,000 / 141,000 | 6.8 / 7.3 GB | 91.7 / 91.5 |
+
+Normed queries and keys with the second end read back apart: the first of these tests whose
+gain is larger than the spread, on both sets (+3.2 and +2.8), and broad: 35 of 46 tasks rise
+and 7 fall on the older set, 38 of 49 and 8 on the run's own. Part of it is the number
+comparisons, which move between runs of this schedule whatever is tested (`var_if` 66 -> 92,
+`numq` 66 -> 97); without those four tasks the mean task still rises 2.6 and 2.8 points. Long
+chains answer right more often at every length (8-11 steps: 94.1% against 76.5% of 68 turns),
+and held-out stories cost 0.751 bits a character against 0.763 (two seeds differ by 0.008).
+It costs 9% of the first stage's speed and 5% of the second's, 0.4-0.5 GB and 321 weights. One
+run a side: a candidate. Each of the two alone is queued (`exp-mxs-nq`, `exp-mxs-ne`), which
+says more than a second seed would. Note N217.
 
 The story batches: the speed is real and stories do not pay for it (held-out stories 0.767
 bits a character against 0.763; the gate now stops story tokens, none runs past the fifth
@@ -2133,8 +2145,7 @@ earlier passes: 1.8 points over its control, inside the spread; what rose is the
 comparisons, which rose as much in the control of this table without the option; 22% slower
 and 1.3 GB more. Not a candidate (note N213).
 
-Still running or queued when this was written (their rows come here): attention's queries and
-keys normed and the pointer's two ends read back apart (`exp-mxs-ni`); the memory's keys spread
+Still running or queued when this was written (their rows come here): the memory's keys spread
 and a write gate that shuts (`exp-mxs-nm`); the prelude's state given to later passes and a
 stop gate that sees a pass's change (`exp-mxs-nh`); the exact rewrites (`exp-mxs-o1`); one key
 unit of each of 32 blocks in place of the 32 strongest of all (`exp-mxs-bk`, `code-o2`,
@@ -2142,9 +2153,11 @@ unit of each of 32 blocks in place of the 32 strongest of all (`exp-mxs-bk`, `co
 each step, the others scored for the stop gate alone (`exp-mxs-f1`, `code-o3`,
 `runs/diag/o3_checks.py`: at home 7% faster again, peak 5.1 GB). Measured and not worth building
 (the Opus review): a cheaper exact top-k, FlexAttention for the chunked attention, the read's
-gradient in one buffer. Not yet built: one pass of `beyond` compiled, scoring without full
-logits, the token-a-call rewrites, static keys of the first pass, a wider pointer, the data
-ideas. Notes N212, N214.
+gradient in one buffer. Scoring without the logits of the positions a model only reads
+(`code-o4`, the review's C6): the same score file byte for byte, and the peak host memory of a
+scoring run 2,972 MB against 3,361 (note N218). Not yet built: one pass of `beyond` compiled,
+the token-a-call rewrites, static keys of the first pass, a wider pointer, the data ideas.
+Notes N212, N214.
 
 **Product keys for the overlay (16 November, tried and left out).** Coding a key from two small
 projections (each half of the key keeps its 6 strongest of 64 directions, the 36 pairs are the
