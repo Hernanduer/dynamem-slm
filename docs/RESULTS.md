@@ -1951,6 +1951,7 @@ its control says nothing either way.
 | `exp-mxb-f1-g0` | the adopted base, with a given token's loss and its gradient at one of its passes, drawn each step, the others scored for the stop gate alone (`--fed-one`, `runs/diag/o3_checks.py`). Level, and no faster: not adopted (N239) | 1,004,127 | 294,000 / 177,000 | 5.5 / 6.9 GB | 95.0 / 95.4 |
 | `exp-mxh-s2-g0` (at home) | as `exp-mxb-s1-g0`, with the story term read from the state without a gradient into the layers and averaged over every pass after which the gate decided (`code-s2`). Par and faster: **in the tree from 19 November** (N238) | 1,004,127 | at home 169,000 / 96,000 against the base's 151,000 / 86,000 | 5.6 / 6.8 GB | 95.6 / 95.6 |
 | `exp-mxb-ps-g0` | the adopted base, with a size a pass for what the loop's blocks add (`--pass-scale`; Gemini N3). Level, 2,688 more weights, no faster: not adopted (N241) | 1,006,815 | 279,000 / 170,000 | 5.9 / 7.2 GB | 95.5 / 95.7 |
+| `exp-mxh-p48-g0` (at home) | the tree after the night with the pointer's keys 48 wide (`--point 48`), the Colab run that never ran. Lower on both sets, 31 and 33 tasks down; not adopted (N252) | 1,014,799 | at home 155,000 in the first stage, 111,000 in the second | 6.1 / 6.6 GB | 94.6 / 94.4 |
 | `exp-mxh-dh-g0` (at home) | the tree as it stands after the night: the above with a chain of thought for boolean expressions (`code-gn9`). Adopted (N247): `bool` 99.5 / 100.0, `solve` 100 / 100 | 1,004,127 | at home 151,000 in the first stage, 108,000 in the second | 5.8 / 6.9 GB | 96.6 / 96.3 |
 | `exp-mxh-dg-g0` (at home) | the tree with a pointing walk for `order`, the same walk for `bigger`, and a chain before the `<eot>` of a one-digit `deref` (`code-gn8`). Adopted (N246): `order` 100 / 99, `bigger` 99.2 / 100, `deref_multi` 96.5 / 98.0 | 1,004,127 | disturbed by other work on the card (131,000 overall, 157,000 over the last hundred steps of the first stage) | 5.8 / 6.8 GB | 96.1 / 96.2 |
 | `exp-mxh-de-g0` (at home) | the tree of the evening with fewer easy recalls in training: `NEAR` 0.5 -> 0.10, `INVIEW` 0.12 -> 0.03 (`code-de`). Recall of a fact still in view 92% (93% before); the user's to adopt (N248) | 1,004,127 | at home 161,000 in the first stage, 108,000 in the second | 5.8 / 6.9 GB | 95.0 / 95.6 |
@@ -2308,6 +2309,31 @@ inside what runs differ by; no task moves by ten points but the two that swing (
 `var_if`). So the cut costs the recalls nothing that shows here; whether the freed turns help
 the rest is not shown by one run. A change of the training mix: not adopted, the user's to
 decide.
+
+**The pointer 48 wide (19 November, `exp-mxh-p48-g0`; note N252; Gemini's I2 of the performance
+review).** `code-gn9` (the tree after the night) with `--point 48`: 1,014,799 base weights
+(+10,672), same seed and schedule as the tree's run `exp-mxh-dh-g0`.
+
+| | `exp-mxh-dh-g0` (32 wide) | `exp-mxh-p48-g0` (48 wide) |
+|---|---|---|
+| both test sets | 96.6 / 96.3 | 94.6 / 94.4 |
+| tasks up / down against the tree's run | | 5 / 31 and 10 / 33 (mean -2.3 and -1.9) |
+| `order`, `bigger`, `deref_multi`, `passage`, older set | 99 / 99 / 97 / 97 | 96 / 100 / 95 / 98 |
+| `who` | 98.4 / 99.0 | 89.4 / 87.9 |
+| `sub`, `add`, newer set | 88.9, 95.2 | 69.4, 81.0 |
+| chains of 12-15 and 16+ steps said whole | 96.8 / 85.0 | 67.7 / 70.0 |
+| wordings never trained | 83.9 / 70.9 | 80.3 / 79.9 |
+| stories, bits a character | 0.744 | 0.735 |
+| first stage, tokens a second; peak memory | 151,000; 5.8 GB | 155,000; 6.1 GB |
+| second stage | 108,000; 6.9 GB | 111,000; 6.6 GB |
+
+Two points under the tree's run on both sets, which is what two seeds can differ by, but it is
+broad: three tasks in four are down, none is up by five points on the older set, and nine tasks
+there and seven on the newer are below every one of the twelve runs before (`arith` 63.7, `who`,
+`cond` 92.7, `concat` 81.4, `recall` 94.1; `sub` 69.4, `add` 81.0, `fileq` 81.6). The tasks
+that point gain nothing from the wider keys. Stories are better by 0.009. Not adopted. The same
+flag on the code of the evening before is in the queue for the next Colab runtime
+(`runs/colab/next`), where it can be dropped.
 
 Not run: the Colab runtime ended by itself at about 02:00 on 19 November, in the first stage of
 `exp-mxb-wr` (a write key of its own, `--write-rank 16`); a pointer 48 wide (`exp-mxb-p48`) and one
