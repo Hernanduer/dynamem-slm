@@ -1382,7 +1382,7 @@ class SLM(nn.Module):
 
     def loss(self, idx, weight, think, sheets=None, load_at=None, p_seq=0.5, p_think=0.25, delta=0.1, halt_weight=0.5, write_cost=0.0,
              thoughts=None, p_chain=0.0, says_weight=0.5, slot_weight=1.0, block=8192, sheets_used=None, regret=0.0, rest=False, loads=None,
-             points=None, point_rows=None, point_weight=1.0, calm=None, far=None):
+             points=None, point_rows=None, point_weight=1.0, calm=None, far=None, calm_cost=0.0):
         """Training loss. weight: (B, T) per-target-token weight (0 on padding).
         think: (B, T) bool, positions whose next token the model must produce (the rest it only reads).
         sheets: (B, S, n * chunk) fact sheets whose memory sets the conversations load at load_at (B, S).
@@ -1415,7 +1415,24 @@ class SLM(nn.Module):
         position obeys the gate, as at inference. `p_chain` is the same for the positions that
         have a chain of thought: the few where the gate has most to learn, at almost no cost.
         `calm` (B, T) bool: positions that never explore, whatever the above draws. They cost
-        only the passes their gate lets them run, and the gate learns nothing there.
+        only the passes their gate lets them run, and without `calm_cost` the gate learns
+        nothing there.
+        `calm_cost` (the user, 18 November: "No forcing ... a slight malus on passes for every
+        pass, but if they still get the right answer they get most of the credit minus a
+        multiple of passes in excess"): the gate learns there after all, from the passes it let
+        such a token run and nothing more. After pass r the token went on for n passes and ended
+        on its last; what going on bought is its loss at r less its loss there. Going on was
+        right if that is more than `delta` and `calm_cost` nats for each of the n passes; if not,
+        the gate should have stopped at r. Where a token stopped the gate is told nothing: what
+        a pass that was not run would have bought is not seen. So on these positions (story
+        text) the gate can learn to stop sooner, or to keep a pass that pays, and never to think
+        longer. Before it a few tokens of every batch of stories ran every pass, and a batch
+        runs until its last token stops (`rest`). The gate reads these positions' states
+        without a gradient into the layers (text teaches the gate where to stop, not the layers
+        to be stoppable), and the term is a mean over every pass after which the gate decided
+        there: with the gradient, as a mean over the passes after which a token went on, it
+        stayed at 1.0 on every batch of stories and the model came out two points worse
+        (docs/RESULTS.md, "The stop gate taught on story tokens").
         `rest`: the caller knows that no real position of the batch explores (a batch of stories,
         all `calm`): the conversation pass then ends once every token has stopped (`forward`).
         `regret`: as the gate's loss stands (0), stopping too soon and thinking too long cost the
@@ -1546,6 +1563,18 @@ class SLM(nn.Module):
         if regret:
             each, m = each * (1 + regret * w * (gain - delta).clamp(0, 4)), m * w
         num, den = (each * m).sum(), m.sum()
+        if calm_cost and calm is not None:  # `calm_cost`: the positions that obey the gate teach it from the passes it let them run
+            last = ran.sum(0) - 1  # (B, T): the last pass a token ran (the passes a token runs are the first ones)
+            left = (last - torch.arange(R, device=dev)[:, None, None])[:len(stop)]  # the passes it ran after pass r
+            own = ran[:len(stop)] & (calm & real & (w > 0) & ~steps.any(0))  # every pass after which the gate decided for such a position
+            went = ((left > 0) & own).to(stop.dtype)  # it went on after pass r, by its own gate
+            net = (ce - ce.gather(0, last.clamp(min=0)[None]))[:len(stop)].detach() - calm_cost * left  # what going on bought, less the passes' cost
+            quiet = wide(self.halt(h[:len(stop)].detach()).squeeze(-1))  # the gate's logit there, with no gradient into the layers
+            each = F.binary_cross_entropy_with_logits(quiet, (net <= delta).to(stop.dtype), reduction="none")
+            took = own.to(stop.dtype)  # a pass the token stopped after says nothing and counts 0
+            if regret:
+                each, went, took = each * (1 + regret * w * (net - delta).clamp(0, 4)), went * w, took * w
+            num, den = num + (each * went).sum(), den + took.sum()
         if late is not None:
             gain, m = lce - lend, lran.to(stop.dtype)
             each = F.binary_cross_entropy_with_logits(wide(lstop), (gain <= delta).to(stop.dtype), reduction="none")

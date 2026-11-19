@@ -5,6 +5,7 @@ term counted in another way, the rule unchanged (N235):
   (b) the mean is over every pass after which the gate decided there, where it was over the passes after which a token went on.
 
     cd runs/diag/code-s2 && PYTHONPATH=. python -B ../s2_checks.py
+    PYTHONPATH=. python -B runs/diag/s2_checks.py            from the tree, which has the change from 19 November
 
 1. With no cost, and with a cost but no such positions, the loss and every gradient are as before.
 2. A batch of positions that all obey the gate: the gate's loss is the rule written out token by token, over every pass a

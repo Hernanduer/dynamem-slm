@@ -130,6 +130,10 @@ def main():
     ap.add_argument("--mlp", type=int, default=408, help="new model: width of the MLPs (504 until 18 November, with one block before the loop)")
     ap.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True,
                     help="train in 16-bit floats on a GPU (weights stay 32-bit), the memory's products and top-k included")
+    ap.add_argument("--calm-cost", type=float, default=0.02, metavar="NATS",
+                    help="the stop gate learns on the tokens that never explore (stories) from the passes it let them run: going on after a "
+                         "pass was right if it bought more than the gate's 0.1 nats and this many nats for each further pass; nothing is "
+                         "forced (the user, 18 November). 0: the gate learns nothing there, and a batch of stories runs every pass")
     ap.add_argument("--explore", nargs="*", default=["story=0"], metavar="TASK=SHARE",
                     help="share of the forced passes (--p-seq, --p-think) a task's tokens keep: 1 = all, 0 = they always obey the stop "
                          "gate, in training as in use. Default story=0: story text stops after 1.08 passes a token, and forcing every "
@@ -306,7 +310,7 @@ def main():
             loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
                                      write_cost=a.write_cost, thoughts=thoughts, p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
                                      points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
-                                     regret=a.halt_regret, rest=rest, far=far, loads=held)
+                                     regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)

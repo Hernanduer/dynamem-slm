@@ -229,6 +229,7 @@ Other `train.py` options (`train.py --help` has all of them with their defaults)
 | `--near`, `--no-near` | The read inside a chunk comes in with the second stage unless `--no-near` |
 | `--explore story=0` | The share of its forced passes a task keeps (stories keep none: a story token runs only the passes its gate lets it) |
 | `--halt-regret 4` | How much more a stop that costs counts in the stop gate's loss |
+| `--calm-cost 0.02` | The stop gate learns on story tokens from the passes it let them run: going on was right if it bought more than 0.1 nats and this many for each further pass. Nothing is forced, and the term's gradient stays out of the layers. 0 = the gate learns nothing from stories |
 | `--slot-weight`, `--point-weight` | How many times a thought's second token, and the place a pass points at, count in the loss |
 | `--boost if=12` | A test, not the recipe: more or less of a task than its training weight |
 | `--no-adapt` | Do not shift the task mix towards the tasks the model gets wrong |

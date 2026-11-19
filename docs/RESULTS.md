@@ -1948,6 +1948,8 @@ its control says nothing either way.
 | `exp-mxb-s1-g0` | the adopted base, with the stop gate taught on story tokens from the passes it let them run, less 0.02 nats a pass, nothing forced (`code-s1`; the user's weighting). Its control is `exp-mxs-nq-g0`. Not par, not adopted | 1,004,127 | 335,000 / 197,000 | 5.7 / 6.9 GB | 93.3 / 93.6 |
 | `exp-mxb-nh-g0` | the adopted base, with the prelude's state given to every later pass and a stop gate that also sees how far a pass moved the state (`--anchor --halt-delta`; Gemini N1, N2). Inside the spread and on the low side, slower: not adopted (N236) | 1,004,463 | 274,000 / 166,000 | 5.9 / 7.0 GB | 94.6 / 95.0 |
 | `exp-mxb-bk-g0` | the adopted base, with one key unit of each of 32 blocks in place of the 32 strongest of all (`--block-keys`, `runs/diag/o2_checks.py`). Lower and lopsided, no faster: not adopted (N237) | 1,004,127 | 297,000 / 181,000 | 5.7 / 7.2 GB | 93.6 / 94.3 |
+| `exp-mxb-f1-g0` | the adopted base, with a given token's loss and its gradient at one of its passes, drawn each step, the others scored for the stop gate alone (`--fed-one`, `runs/diag/o3_checks.py`). Level, and no faster: not adopted (N239) | 1,004,127 | 294,000 / 177,000 | 5.5 / 6.9 GB | 95.0 / 95.4 |
+| `exp-mxh-s2-g0` (at home) | as `exp-mxb-s1-g0`, with the story term read from the state without a gradient into the layers and averaged over every pass after which the gate decided (`code-s2`). Par and faster: **in the tree from 19 November** (N238) | 1,004,127 | at home 169,000 / 96,000 against the base's 151,000 / 86,000 | 5.6 / 6.8 GB | 95.6 / 95.6 |
 | `exp-mxs-ne-g0` | the pointer's second end read back through a shuffle of its own, and nothing else, on the code with the exact rewrites (`code-c1 --ortho-end`; Gemini). Its control is `exp-mxs-o1-g0`. Not adopted | 1,003,806 | 288,000 / 181,000 | 5.3 / 6.2 GB | 92.1 / 92.4 |
 | `exp-mxs-ni-g0` | attention's queries and keys normed, the pointer's too; the pointer's second end read back through a shuffle of its own (`code-n2 --qk-norm --ortho-end`; Gemini) | 1,004,127 | 217,000 / 160,000 | 5.9 / 6.5 GB | 95.2 / 94.9 |
 | `exp-mxs-nm-g0` | the memory's keys spread: a bias on its query, a loss term on a batch's first-pass queries, key units as orthogonal blocks, a write gate shut below 0.1, a write cost (`code-n2 --key-bias --iso 0.02 --ortho-r --dead-gate 0.1 --wcost 0.005`; Gemini) | 1,003,974 | 227,000 / 164,000 | 5.5 / 6.0 GB | 91.5 / 91.6 |
@@ -2078,12 +2080,31 @@ fit. The term was a mean over the passes after which a token went on, nearly all
 went into the layers on half of all batches. Or the passes themselves teach: the gate stops story
 tokens after one pass by step 300, before a later pass can pay, and it learns only from tokens that
 went on. `code-s2` separates them (the gate reads those states without a gradient into the layers;
-the mean is over every pass after which it decided; `runs/diag/s2_checks.py`): `exp-mxh-s2`, at
-home; its row comes here.
+the mean is over every pass after which it decided; `runs/diag/s2_checks.py`), the rule itself
+unchanged. `exp-mxh-s2-g0`, the same schedule at home:
+
+| | Test sets | Stories, bits a character | Passes a story token | One pass / the gate |
+| --- | --- | --- | --- | --- |
+| `exp-mxs-nq-g0` (the base) | 95.5 / 95.8 | 0.748 | 1.97 | 0.7410 / 0.7382 |
+| `exp-mxb-s1-g0` | 93.3 / 93.6 | 0.772 | 1.06 | 0.7601 / 0.7603 |
+| `exp-mxh-s2-g0` | 95.6 / 95.6 | 0.751 | 1.00 | 0.7400 / 0.7402 |
+
+The first cause it was: with the gradient kept out of the layers, story tokens stop after one
+pass and the model learns as well (16 of 42 and 19 of 45 tasks up, 19 and 20 down, mean -0.3 on
+both sets; sort 52 -> 40 on one; unseen wordings 75.1 / 81.4 against 73.0 / 66.6; with every pass
+forced 96.2 / 96.5). What is given up is the 0.002-0.003 bits a character that the base's further
+passes bought on story text. Speed at home, each code carried on from its own trained state for
+400 steps of each stage, twice in turn (`build/laps/lap2.sh`; tokens a second over the last 100
+steps): first stage 177, 172, 171 and 173, 167, 155 thousand against the base's 152, 152, 156 and
+149, 148, 150 (+12%); second stage 114, 111, 101 against 100, 86, 97 and 97, 103, 110 (+6% to
++16%; the second lap of it, 104, 99, 66, ran beside another job on the card and is not counted).
+On Colab the first version, whose gate stops the same tokens, was +16% and +11%. Peak memory 5.6
+GB in the first stage for both, 6.8 against 7.0 in the second. All four tests of D099 met:
+adopted, `train.py --calm-cost 0.02` by default (0 = the gate learns nothing from stories, as
+before). One run a side; not yet run together with the dialogue turns adopted the night before.
 
 Queued on Colab, each on the adopted base with one thing more, against `exp-mxs-nq-g0` (their rows
-come here): a given token's loss with its gradient at one of its passes, drawn
-each step, the others scored for the stop gate alone (`exp-mxb-f1`, `runs/diag/o3_checks.py`); a
+come here): a
 size a pass for what the loop's blocks add (`exp-mxb-ps`); a write key of its own (`exp-mxb-wr`);
 a pointer 48 wide (`exp-mxb-p48`); one set of keys and values a token in the loop
 (`exp-mxb-m2`). Measured and not worth

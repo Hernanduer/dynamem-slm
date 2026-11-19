@@ -2482,3 +2482,65 @@ def test_dialogues_and_instructions_are_given_as_the_turns_they_are(monkeypatch)
         assert t.toks == head + WORDS.enc(t.answer) + [EOT] and t.mask == [0] * len(head) + [1] * (len(t.toks) - len(head)) and t.tid == S.STORY
         kinds.add("talk" if t.prompt in lines else "ask" if t.prompt.startswith(("Tell what", "Explain why")) else "story")
     assert kinds == {"talk", "ask", "story"} and sum(len(t.toks) for t in conv.turns) <= 256
+
+
+
+
+def test_the_stop_gate_learns_on_story_tokens_from_the_passes_it_let_them_run():
+    """`SLM.loss(calm_cost=)`, which `train.py` gives 0.02 (the user, 18 November: "No forcing
+    ... a slight malus on passes for every pass, but if they still get the right answer they
+    get most of the credit minus a multiple of passes in excess"). The positions that never
+    explore (story text) run only the passes their gate lets them, and the gate used to learn
+    nothing there. Held here: with the cost the gate's loss on a batch of such positions is the
+    rule written out token by token (going on after a pass was right if it bought more than
+    `delta` and the cost for each further pass the token ran) as a mean over every pass after
+    which the gate decided, it reaches the gate's weights and no other weight (as a mean over
+    the passes after which a token went on, with its gradient into the layers, the model came
+    out two points worse: docs/RESULTS.md, "The stop gate taught on story tokens"), no pass
+    is run that the gate did not choose, and without the cost, or without such positions,
+    nothing changes."""
+    from slm.model import rope
+    import torch.nn.functional as F
+    torch.manual_seed(0)
+    m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, kv_heads=2,
+                         n_pre=2, no_m=True, small_emb=True, after_spot=True, qk_norm=True))
+    B, T, delta, cost, regret = 4, 64, 0.1, 0.02, 4.0
+    idx = torch.randint(0, 256 + 50, (B, T))
+    idx[idx >= 256] += VOCAB - 256
+    idx[2, 40:] = PAD
+    weight = torch.rand(B, T, dtype=torch.double) * (idx != PAD)
+    calm = torch.ones(B, T, dtype=torch.bool)
+
+    def loss(calm, cost, rest):
+        m.train()
+        m.zero_grad()
+        torch.manual_seed(1)
+        out, stats = m.loss(idx, weight, weight > 0, None, None, 0.5, calm=calm, calm_cost=cost, rest=rest, regret=regret, block=50)
+        out.backward()
+        return out.item(), float(stats["halt"]), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
+
+    before, after = loss(calm, 0.0, True), loss(calm, cost, True)
+    given, aim = torch.full((B, m.c.max_loops - 1, m.c.slots, T), -1), torch.full((B, m.c.max_loops - 1, 2, T), -1)
+    with torch.no_grad():  # the passes each token runs by its own gate, as the loss ran them
+        h, stop, ran, table, *_ = m(idx, explore=torch.zeros(B, T, dtype=torch.bool), deep=True, spent=[], thoughts=given, cis=rope(0, T, m.c.hd, "cpu"), points=aim, rest=True)
+    y, w = F.pad(idx[:, 1:], (0, 1), value=PAD), F.pad(weight[:, 1:], (0, 1))
+    num = den = 0.0
+    went = right = 0
+    for b, t in ((y != PAD) & (w > 0)).nonzero().tolist():
+        k = int(ran[:, b, t].sum())
+        ce = [float(F.cross_entropy(F.linear(h[r, b, t], table)[None], y[b, t][None])) for r in range(k)]
+        for r in range(k - 1):
+            net = ce[r] - ce[k - 1] - cost * (k - 1 - r)  # what going on bought, less the passes' cost
+            each = float(F.binary_cross_entropy_with_logits(stop[r, b, t], torch.tensor(float(net <= delta), dtype=stop.dtype)))
+            num = num + each * (1 + regret * float(w[b, t]) * min(max(net - delta, 0.0), 4.0)) * float(w[b, t])
+            went, right = went + 1, right + (net > delta)
+        den += float(w[b, t]) * min(k, len(stop) if m.c.top > m.c.max_loops else len(stop) - 1)  # every pass after which the gate decided
+    assert before[1] == 0 and after[1] == pytest.approx(num / den, abs=1e-10) and after[0] - before[0] == pytest.approx(0.5 * num / den, abs=1e-10)
+    assert went > 50 and 0 < right < went and float((after[2]["halt.weight"] - before[2]["halt.weight"]).abs().sum()) > 0
+    assert all(torch.equal(after[2][k], before[2][k]) for k in after[2] if not k.startswith("halt."))  # no gradient into the layers
+    assert int(ran.sum()) < ran.numel() and not ran[1:][~ran[:-1]].any()  # some tokens stopped early, and none ran a pass after stopping
+    none = torch.zeros_like(calm)
+    a, b = loss(none, cost, False), loss(none, 0.0, False)  # no position that obeys the gate: the cost changes nothing
+    assert a[0] == b[0] and all(torch.equal(a[2][k], b[2][k]) for k in a[2])
+    import train
+    assert train.__doc__ and "--calm-cost" in Path(train.__file__).read_text()
