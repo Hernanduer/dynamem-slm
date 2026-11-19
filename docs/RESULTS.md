@@ -1955,6 +1955,7 @@ its control says nothing either way.
 | `exp-mxh-df-g0` (at home) | **the tree from 19 November, 12:12 (`e43efe0`):** the first stage keeps a chain of thought whole up to 24 passes, where it cut it, drew again or left the turn out past 7 (`train.py --flex`, `code-nf`; the user, D103; N257, N263). Par; chains of 16 and more passes right and said whole 95% (75%) | 1,004,127 | at home about 145,000 in the first stage on the laps taken alone (137,000-159,000) against about 158,000, 100,000-115,000 in the second until other work took the processor | 6.0 / 6.8 GB | 96.4 / 97.0 |
 | `exp-mxh-vw-g0` (at home) | the tree, with word swapping in training (`code-vs`, `train.py --swap 64`: each batch up to 64 words that the conversation shows before it asks for them become fresh words, the word's vector mixed with a new random part, the original left in the table as a decoy; N265). Not adopted: unseen words written as often as known ones, but no better than `exp-mxh-dn-g0` without it; the newer set -0.7 | 1,004,127 | at home about 140,000 in the first stage on the laps taken alone (118,000-156,000), 105,000-125,000 in the second | 5.8 / 6.9 GB | 96.5 / 96.3 |
 | `exp-mxh-st-g0` (at home) | the split table (`code-sp`, `--id-dim 32 --dw 80`: a word's row = a learned idea of 48 numbers + a name tag of 32 made from its spelling, times a learned scale), with word swapping that keeps the idea and gives a fresh tag (the user: "go ahead and try Gemini's idea", D107; N266). Not adopted: the model turned the tag down to a tenth; rerun with its length fixed | 1,013,856 | at home about 143,000 in the first stage (125,000-159,000), 104,000-115,000 in the second | 6.0 / 7.0 GB | 96.2 / 96.7 |
+| `exp-mxh-sf-g0` (at home) | the split table with the name tag's length fixed at 1.0 (`code-sf` = `code-sp` + `train.py --id-scale`; otherwise `exp-mxh-st-g0`; N267). A word given a known word's idea and its own tag is written as well as a known word. Not adopted by me: put to the user (it costs `arith`) | 1,013,856 | at home about 136,000 in the first stage on the laps taken alone (13 of 120 laps shared the machine), 104,000-118,000 in the second | 5.8 / 6.8 GB | 96.3 / 96.4 |
 | `exp-mxh-di-g0` (at home) | the tree after the night with a first pass that names what is asked (the user's idea; `code-gi`; N254, N260). A first reading under the hard 7-pass limit: not adopted | 1,004,127 | at home 133,000 in the first stage, 94,000 in the second | 5.7 / 6.8 GB | 95.5 / 95.2 |
 | `exp-mxh-dp-g0` (at home) | the tree after the night with the three proposals waiting for the user together: 38 more trained wordings, a bare `false` in training, fewer recalls inside the view (`code-gp`; N256). Not adopted: the user's three decisions | 1,004,127 | at home 154,000 in the first stage; the second stage's lap was disturbed (85,000) | 5.7 / 6.8 GB | 96.7 / 96.8 |
 | `exp-mxh-p48-g0` (at home) | the tree after the night with the pointer's keys 48 wide (`--point 48`), the Colab run that never ran. Lower on both sets, 31 and 33 tasks down; not adopted (N252) | 1,014,799 | at home 155,000 in the first stage, 111,000 in the second | 6.1 / 6.6 GB | 94.6 / 94.4 |
@@ -2927,6 +2928,37 @@ long, so the tag is a fourteenth of a row, and through the scoring projection tw
 it down, most likely early, when a tag the model cannot yet carry from where it reads to what it
 writes only makes its choice between a fresh word and the original confidently wrong. Not adopted;
 `exp-mxh-sf` is the same run with the tag's length fixed at 1.0 (`code-sf`, `train.py --id-scale`).
+
+**The split table with the tag's length fixed (19 November, `exp-mxh-sf-g0`; note N267).** The
+same run with `--id-scale 1.0`: the tag is as long as Gemini specified and the model cannot turn
+it down. Through the scoring projection two words now differ by 3.43 in their ideas and 1.44 in
+their tags (0.21 when the scale was learned).
+
+| | `exp-mxh-df-g0` (the tree) | `exp-mxh-st-g0` (scale learned) | `exp-mxh-sf-g0` (scale fixed) |
+| --- | --- | --- | --- |
+| known words written, of 192 | 84% | 90% | 88.5% |
+| unseen words, a random idea (0) | 64% | 70% | 81% |
+| unseen words at 0.85 / 0.9 / 0.95 | 74 / 68 / 62.5% | 86 / 83 / 77% | 87 / 86.5 / 85% |
+| unseen words at 1.0: a known word's idea exactly | 12.5% | 54% | 89.6% |
+| the near word written instead at 1.0, of 192 | 145 | 69 | 6 |
+| `grow`'s draw written | 0-4% | 0% | 21% |
+| older / newer test set | 96.4 / 97.0 | 96.2 / 96.7 | 96.3 / 96.4 |
+| `arith`, older / newer | 81.3 / 82.5 | 85.7 / 90.0 | 74.7 / 71.2 |
+| `sort`, older / newer | 45.2 / 48.6 | 40.5 / 43.2 | 33.3 / 48.6 |
+| passes a token; stories, bits a character | 1.26; 0.736 | 1.33; 0.739 | 1.31; 0.744 |
+| given back from memory, known words, at once / past the window, of 16 | 15 / 15 | 16 / 15 | 11 / 9 |
+| story loss added for each unseen word at 0.9 / 1.0, nats | +1.04 / +0.40 | +1.22 / +0.38 | +1.67 / +0.68 |
+| 2,048 extra words active, nats a token added | +0.371 | +0.386 | +0.440 |
+
+A word that has never been trained, given a known word's idea and the tag of its own spelling, is
+written exactly as often as the model's own words, and how near the borrowed idea is no longer
+matters (81-90% from a random idea to the exact one). That is what the vocabulary sets need: a
+word needs an idea from somewhere and is then written by its own name. The costs: `arith` falls on
+both sets (each number's row now carries 32 numbers that say nothing about its value); the newer
+set is 0.6 lower and stories 0.008 bits a character worse; an unseen tag costs 0.68 nats to read;
+the recall probe is the weakest of five models, with most misses "unknown", which the test sets'
+memory tasks do not show (99.0% and 91.7% far, the tree 99.4% and 92.2%) and which is not
+explained. `sort` moves on one set only. Not adopted by me: put to the user.
 
 The outside benchmarks again, with their unlisted words given vectors this way at 0.85
 (`runs/diag/vocab/near_words.py`: the stem with the ending's shift where the list has the stem; a
