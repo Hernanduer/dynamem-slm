@@ -1,6 +1,7 @@
 """The window of `SLM.step` (slm.model): what the tokens read so far, a token a call, leave for a later token to attend to or
-point at, kept in the state of `SLM.init_state` (its entries "kv", "deep", "place" and "spot" are this module's; the state
-stays a dict of tensors, lists and numbers, as `chat.py` saves it).
+point at, kept in the state of `SLM.init_state` (its entries "kv", "deep", "place" and "spot" are this module's: `Window.fresh`
+makes them, `Window.stale` tells a saved state of an older layout; the state stays a dict of tensors, lists and numbers, as
+`chat.py` saves it).
 
 The invariant every buffer keeps: the token read at position `pos` stands in slot n = pos % chunk + chunk * (pos >= chunk),
 the chunk before in the first half, the chunk being read in the second (until the first chunk ends, the first half holds
@@ -24,6 +25,18 @@ class Window:
 
     The passes a stream did not run show its frozen state: `ran` counts the passes filed, and once everyone has stopped
     `unfiled` gives the others, whose keys|values `SLM.step` makes and `fill` files."""
+
+    @staticmethod
+    def fresh(blocks):
+        """The window's entries of a new state (`SLM.init_state`), for `blocks` blocks: "kv", each block's keys|values, made
+        at the first token; "deep", "place" and "spot" are added when first needed."""
+        return {"kv": [None] * blocks}
+
+    @staticmethod
+    def stale(st):
+        """A saved state of the layout before 16 November 2026 (a block's keys|values a list, a pass each): it cannot be
+        carried on (`chat.py`'s /load)."""
+        return any(isinstance(kv, list) for kv in st["kv"])
 
     def __init__(self, st, B, C, D, top, first, loops, device):
         """st: the state; B: the streams; C: the chunk; D: `max_loops`; top: the most passes a token can take; first, loops:

@@ -1729,7 +1729,7 @@ class SLM(nn.Module):
         code = (torch.zeros(B, 1, c.active, dtype=torch.long, device=device), torch.zeros(B, 1, c.active, **kw)) if c.expand else torch.zeros(B, 1, c.dk, **kw)
         return {
             "pos": 0,                                   # tokens consumed
-            "kv": [None] * (len(self.pre) + len(self.loop) + c.coda),  # each block's keys|values of the window's tokens: see `step`
+            **Window.fresh(len(self.pre) + len(self.loop) + c.coda),  # the window's entries (slm/cache.py)
             "dM": torch.zeros(B, c.expand or c.dk, c.dv, **kw),  # the overlay
             "key": (torch.zeros(B, 1, c.dk, **kw), code),  # previous token's query and key code, in the form `Overlay.code` gives
             "buf": [],                                  # this chunk's pending writes: keys, values, gates, per token

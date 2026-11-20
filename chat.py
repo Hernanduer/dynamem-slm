@@ -13,6 +13,7 @@ import argparse
 
 import torch
 
+from slm.cache import Window
 from slm.harness import DirFS, Session, SetDir, ToolError, ingest
 from slm.model import load
 from slm.tok import SPECIAL
@@ -57,7 +58,7 @@ def main():
             torch.save({**sess.state, "loaded": sorted(sess.stream.loaded)}, arg)
         elif cmd == "/load" and arg:
             state = torch.load(arg, map_location=dev)
-            if any(isinstance(kv, list) for kv in state["kv"]):  # the state's layout changed on 2026-11-16 (see `SLM.step`)
+            if Window.stale(state):  # the window's layout changed on 2026-11-16 (slm/cache.py)
                 print("error: that session was saved by an older version of the code and cannot be carried on")
                 continue
             loaded = set(state.pop("loaded", ()))
