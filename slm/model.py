@@ -411,17 +411,31 @@ class SLM(nn.Module):
                 x = blk(x, cis, self.c.chunk)
         return kvs
 
-    def _coda_held(self, xs, fin, stop, ran, thr=0.5):
+    def _coda_held(self, xs, fin, stop, ran, thr=0.5, late=None):
         """What the coda shows in training of the tokens before a token: each token's state after the first
         pass it ran at which its gate said stop (at thr, scoring's), and where it never did, its final state fin (B, T, d).
         xs (R, B, T, d): the states after each pass; stop, ran (R, B, T): the gate's logits and which passes ran. A token
         that obeyed its gate stopped there, so this is its final state; one that explored ran past it, which inference
         would not have done (exp-mx8-cot3, 20 November: shown pass 8 of the tokens before it, the gate learned to stop an
-        answer's later tokens at pass 0)."""
-        fire = ran & (stop > stop_cut(thr, stop.device))
+        answer's later tokens at pass 0).
+        late: (b, t (K,), stop logits, which ran (S, K), states (S, K, d)) of the passes after the first R, for the tokens
+        with longer chains (`beyond`). A pass there ends a token in inference where `onward` says so (`step`: its gate
+        at the threshold, at most 0, or no thought said, which is where its chain ends): one of these tokens that did not
+        stop in the first R passes is held at the first of its later passes at which its gate said stop. Until 20 November
+        they were held at their final states (a review's part 1, a note); every other token is held as before."""
+        cut = stop_cut(thr, stop.device)
+        fire = ran & (stop > cut)
         first = fire.to(torch.uint8).argmax(0)  # (B, T): the first pass at which it fired (argmax gives the first of equals)
         held = xs.gather(0, first[None, ..., None].expand(1, *fin.shape))[0]
-        return torch.where(fire.any(0)[..., None], held.to(fin.dtype), fin)
+        held = torch.where(fire.any(0)[..., None], held.to(fin.dtype), fin)
+        if late is None:
+            return held
+        b, t, lstop, lran, lx = late
+        lfire = lran & (lstop > cut.clamp(max=0))  # (S, K): `onward`'s stop
+        s = lfire.to(torch.uint8).argmax(0)  # (K,): the first later pass at which it fired
+        go = lfire.any(0) & ~fire[:, b, t].any(0) & (s < lran.sum(0) - 1)  # stopped by its gate in a later pass before its last (its last: fin)
+        at = lx.gather(0, s[None, :, None].expand(1, *lx.shape[1:]))[0]
+        return held.index_put((b, t), torch.where(go[:, None], at.to(fin.dtype), held[b, t]))
 
     def _coda_mixed(self, u, kvs, cis):
         """What every token would say through the coda had it stopped with the state u (B, T, d): u is its query and its own
@@ -520,9 +534,9 @@ class SLM(nn.Module):
             spent.append(g.sum())
         dM = q.new_zeros(len(idx), self.c.expand or self.c.dk, self.c.dv)
         if compiled and self.quick_write is not None and self.c.expand:  # `consolidate` as `plan` and the compiled `write` (`forward`'s pass 0)
-            plan = self.mem.plan(kq, kz, v, g)
+            plan, zero = self.mem.plan(kq, kz, v, g), dM
             for s in list(range(kq.shape[1])) * sweeps:
-                dM = self.quick_write(dM, *plan[s])
+                dM = (self.mem.write_first if dM is zero else self.quick_write)(dM, *plan[s])  # (the first chunk into zeros: `write_first`)
             return dM
         for s in list(range(kq.shape[1])) * sweeps:
             dM = self.mem.consolidate(dM, kq[:, s], self.mem.each(kz, lambda t: t[:, s]), v[:, s], g[:, s])
@@ -878,6 +892,7 @@ class SLM(nn.Module):
                     if spent is not None:
                         spent.append(g.sum())
                     dM, seen = q.new_zeros(B, c.expand or c.dk, c.dv), []
+                    zero = dM  # (the overlay before anything is written: the first chunk's write, where no set joins it, is `write_first`)
                     plan = self.mem.plan(kq, kz, v, g) if overlay and c.expand else None
                     write = self.quick_write if deep and self.quick_write is not None else self.mem.write  # (training: compiled)
                     for s in range(n):
@@ -885,7 +900,7 @@ class SLM(nn.Module):
                         if sets is not None:  # sets loaded during this chunk join the overlay before it is consolidated
                             dM = sets.add_to(dM, s) if isinstance(sets, Loaded) else dM + torch.einsum("bs,bskv->bkv", (load_at // C == s).to(sets.dtype), sets)
                         if plan:
-                            dM = write(dM, *plan[s])
+                            dM = (self.mem.write_first if dM is zero else write)(dM, *plan[s])
                         elif overlay:
                             dM = self.mem.consolidate(dM, kq[:, s], kz[:, s], v[:, s], g[:, s])
                     seen = torch.stack(seen, 1)
@@ -1193,7 +1208,7 @@ class SLM(nn.Module):
         shut = (g > 0).to(y.dtype)
         if not torch.is_grad_enabled():
             return shut, None
-        p = torch.sigmoid(g)
+        p = torch.sigmoid(wide(g))  # (in 32 bits, as `halt` and `says` take theirs: in 16 a logit of 6.5 was a probability of 1, with no gradient)
         w = torch.ones_like(p) if on is None else on.to(p.dtype)
         return shut + (p - p.detach()).to(y.dtype), torch.stack(((p * w).sum(), (shut.to(p.dtype) * w).sum(), w.sum()))
 
@@ -1387,7 +1402,10 @@ class SLM(nn.Module):
             self.quick = torch.compile(self.think, fullgraph=True, dynamic=dynamic, **({"mode": "reduce-overhead"} if graphs else {}))
             self.quick_sets = torch.compile(self.think, fullgraph=True, dynamic=dynamic) if graphs else None  # (`graphs`: the same, without graphs)
             self.quick_thin = torch.compile(self.thin_pass, dynamic=True)  # (compiled at its first call: `thin_fed`; open sizes, for the running tokens)
-            self.quick_write = torch.compile(self.mem.write_gathered, dynamic=dynamic)  # pass 0's chunk writes (build/es1/es2)
+            # pass 0's chunk writes (build/es1/es2), open sizes from the start: one graph for every batch and number of chunks, one
+            # for a batch of one (until 20 November it took the first shape, and with `plan`'s strides and the zero overlay it
+            # reached PyTorch's limit of 8 graphs in the first steps and ran as written: a review's part 1, item 1)
+            self.quick_write = torch.compile(self.mem.write_gathered, dynamic=True)
             self.quick_after = torch.compile(self._rows_after, dynamic=True)  # the end of each of `beyond`'s forced passes (build/es1/es2)
             self.quick_fed = torch.compile(self.fed_into, dynamic=True)  # what each pass reads back at the data's rows (build/es1/es2)
         if prelude and not whole:  # the blocks before the loop, in training (train.py's default from 20 November: --no-compile-prelude)

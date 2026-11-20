@@ -461,7 +461,7 @@ class Overlay(nn.Module):
     @exact
     def record(self, h, valid):
         """What a token would write: its value, and a gate that is shut on padding."""
-        return self.v(h), torch.sigmoid(self.gate(h)) * valid[..., None]
+        return self.v(h), torch.sigmoid(wide(self.gate(h))) * valid[..., None]  # (in 32 bits: in 16 a logit of 6.5 was a gate of 1, with no gradient)
 
     @exact
     def consolidate(self, dM, q, z, v, g):
@@ -502,7 +502,12 @@ class Overlay(nn.Module):
         crowd = self.crowding(one(idx), one(val), one(g))
         scale = (2 * torch.sigmoid(self.eta) * one(g) / crowd).unflatten(0, (B, n))
         rows = idx + torch.arange(B, device=idx.device).view(B, 1, 1, 1) * K  # in the overlays laid end to end
-        return list(zip(*(t.unbind(1) for t in (rows, val, q @ self.M.T if self.slow else torch.zeros_like(v), v, scale))))
+        # Each chunk's slice laid out whole, (n, B, ...) before it is cut: the same strides whatever n is. Cut along dim 1, a slice's
+        # strides held n, and the compiled `write` (`quick_write`) was compiled again for every number of chunks until PyTorch's
+        # limit, then ran as written (20 November, a review's part 1, item 1). A stack, not a transposed copy: the gradients come
+        # back laid out as before, so that every sum after them adds in the same order. Without M (`slow`) nothing is taken: None.
+        lay = lambda t: torch.stack(t.unbind(1)).unbind(0)
+        return list(zip(*map(lay, (rows, val)), lay(q @ self.M.T) if self.slow else (None,) * n, *map(lay, (v, scale))))
 
     @exact
     def write(self, dM, rows, val, slow, v, scale):
@@ -510,7 +515,7 @@ class Overlay(nn.Module):
         B, K, dv = dM.shape
         laid = dM.reshape(B * K, dv)
         back = F.embedding_bag(rows.flatten(0, 1), laid, per_sample_weights=val.flatten(0, 1), mode="sum").view(B, -1, dv)
-        step = scale * (v - (slow + back))
+        step = scale * (v - (back if slow is None else slow + back))
         add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
         return laid.index_add(0, rows.flatten(), add).view(B, K, dv)
 
@@ -524,9 +529,21 @@ class Overlay(nn.Module):
         laid = dM.reshape(B * K, dv)
         wide_ = torch.promote_types(laid.dtype, torch.float32)
         back = (laid[rows.flatten()].view(*rows.shape, dv).to(wide_) * val.to(wide_)[..., None]).sum(-2).to(laid.dtype)
-        step = scale * (v - (slow + back))
+        step = scale * (v - (back if slow is None else slow + back))
         add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
         return laid.index_add(0, rows.flatten(), add).view(B, K, dv)
+
+    @exact
+    def write_first(self, dM, rows, val, slow, v, scale):
+        """`write` into an overlay that is all zeros (dM a fresh `new_zeros`: a conversation's first chunk with no set loaded in
+        it, a set's first chunk): its keys read back nothing, so it is not read, the zero standing for what they read. The
+        same numbers as `write` and `write_gathered`. In training it also keeps that overlay, which needs no gradient, from
+        `quick_write`, which then sees one kind (20 November, a review's part 1, item 1: it was compiled for both kinds)."""
+        B, K, dv = dM.shape
+        back = dM.new_zeros(1)  # (what the keys would read, broadcast: the types promote as with the read)
+        step = scale * (v - (back if slow is None else slow + back))
+        add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
+        return dM.reshape(B * K, dv).index_add(0, rows.flatten(), add).view(B, K, dv)
 
 
 class Pending:

@@ -3443,3 +3443,95 @@ def test_a_second_stage_carries_the_optimizer_where_it_fits():
     assert "AdamW's state alone" in train.fits(build(SLM(small(**kw))), saved[0])
     assert "groups of" in train.fits(build(SLM(small(**dict(kw, coda=0)))), saved)
     assert "of shape" in train.fits(build(SLM(small(**dict(kw, kv_heads=2)))), saved)
+
+
+def test_the_first_write_into_zeros_and_the_plan_laid_out_alike():
+    """(20 November, a second review's part 1, item 1) `Overlay.write_first`, a chunk's write into an overlay of zeros, which
+    it does not read, gives what `write` and `write_gathered` give there, to the bit, with the same gradients; `plan` lays
+    every chunk's slice out alike, contiguous with the same strides whatever the number of chunks (training's compiled
+    write, `quick_write`, then has one graph for them), and without M (`slow`) takes nothing from it (None)."""
+    import torch.nn.functional as F
+    torch.manual_seed(5)
+    m = lively(small(expand=256, active=8, words=50, in_proj=True, no_m=True, small_emb=True))
+    mem = m.mem
+    B, n, C = 3, 4, 16
+    q = F.normalize(torch.randn(B, n, C, 32, dtype=torch.double), dim=-1)
+    z = mem.code(q)
+    v = torch.randn(B, n, C, 16, dtype=torch.double, requires_grad=True)
+    g = torch.rand(B, n, C, 1, dtype=torch.double, requires_grad=True)
+    plans, fewer = mem.plan(q, z, v, g), mem.plan(q[:, :2], mem.each(z, lambda t: t[:, :2]), v[:, :2], g[:, :2])
+    assert len(plans) == n and all(p[2] is None for p in plans)
+    for k in (0, 1, 3, 4):  # rows, the codes' weights, the values, the step sizes
+        assert all(p[k].is_contiguous() and p[k].stride() == plans[0][k].stride() == fewer[0][k].stride() for p in plans)
+    assert all(torch.equal(p[k], t[:, s]) for s, p in enumerate(plans) for k, t in ((1, z[1]), (3, v)))
+    zero = torch.zeros(B, 256, 16, dtype=torch.double)
+    outs = []
+    for write in (mem.write, mem.write_gathered, mem.write_first):
+        got = write(zero, *plans[0])
+        outs.append((got, torch.autograd.grad(got.pow(2).sum(), (v, g), retain_graph=True)))
+    for got, grads in outs[1:]:
+        assert torch.equal(got, outs[0][0]) and all(torch.equal(a, b) for a, b in zip(grads, outs[0][1]))
+    assert float(outs[0][0].detach().abs().sum()) > 0 and float(outs[0][1][1].abs().sum()) > 0
+
+
+def test_the_read_and_write_gates_take_their_sigmoid_in_32_bits():
+    """(20 November, a second review's part 1, item 3) Under 16-bit autocast the read gate's probability (`_read_gate_parts`,
+    E2) and the write gate (`Overlay.record`) are taken in 32 bits, as `halt` and `says` take theirs: in bfloat16 a logit of
+    6.5 is a probability of exactly 1, with no gradient, and the read cost would stop pushing on it."""
+    m = SLM(small(expand=256, active=8, no_m=True, mem_gate=True))
+    with torch.no_grad():
+        for lin in (m.reads, m.mem.gate):
+            lin.weight.zero_()
+            lin.bias.fill_(6.5)
+    m.mem.half = True  # (train.py in bf16: the memory's work under autocast)
+    y = torch.randn(2, 16, 48)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert m.reads(y).dtype == torch.bfloat16  # (what the gates' logits are under autocast)
+        gate, counts = m._read_gate_parts(y)
+        _, wg = m.mem.record(y, torch.ones(2, 16, dtype=torch.bool))
+    plain = counts.detach()
+    assert counts.dtype == wg.dtype == torch.float32 and (wg < 1).all() and 0.99 < float(plain[0] / plain[2]) < 1
+    assert float(torch.autograd.grad(counts[0], m.reads.bias)[0]) > 0 and float(torch.autograd.grad(wg.sum(), m.mem.gate.bias)[0]) > 0
+
+
+def test_a_far_token_is_held_where_its_gate_stops_it_in_a_later_pass():
+    """(20 November, a second review's part 1, a note) `_coda_held` with the passes after the first R (`late`, `beyond`'s): a
+    token with a longer chain that did not stop in the first R passes is held at the first later pass at which its gate said
+    stop (`onward`'s stop: `step` ends it there, and the coda reads that state), not at its final state. One whose gate says
+    stop only at its last pass (its final state), one that stopped in the first R, and every other token are held as before."""
+    torch.manual_seed(0)
+    m = SLM(small())
+    R, T, d, S = 3, 6, 4, 4
+    xs, fin = torch.randn(R, 1, T, d), torch.randn(1, T, d)
+    stop, ran = torch.full((R, 1, T), -5.0), torch.ones(R, 1, T, dtype=torch.bool)
+    stop[1, 0, 0] = 5.0  # token 0 (not far) stops at pass 1
+    stop[2, 0, 4] = 5.0  # far token 4 stopped in the first R passes
+    b, t = torch.zeros(3, dtype=torch.long), torch.tensor([2, 3, 4])  # the far tokens
+    lstop, lran, lx = torch.full((S, 3), -5.0), torch.ones(S, 3, dtype=torch.bool), torch.randn(S, 3, d)
+    lran[3] = False      # each ran three later passes
+    lstop[1, 0] = 5.0    # far token 2: stop at its second later pass, before its last
+    lstop[2, 1] = 5.0    # far token 3: at its last alone
+    lstop[3, 1] = 5.0    # (a pass it did not run)
+    lstop[0, 2] = 5.0    # far token 4: it had stopped before
+    old = m._coda_held(xs, fin, stop, ran)
+    new = m._coda_held(xs, fin, stop, ran, late=(b, t, lstop, lran, lx))
+    assert torch.equal(old[0, 0], xs[1, 0, 0]) and torch.equal(old[0, 2], fin[0, 2]) and torch.equal(old[0, 4], xs[2, 0, 4])
+    expect = old.clone()
+    expect[0, 2] = lx[1, 0]
+    assert torch.equal(new, expect)
+
+
+def test_a_fine_tune_carried_on_stays_a_fine_tune(tmp_path):
+    """(train.py, 20 November, a second review's part 1, item 4) A run carried on with --start-step from a fine-tune's
+    checkpoint is a fine-tune still (`fine_tune`: model.pt's "tune", which train.py saves): its rate falls over the same
+    share, p_seq has no curriculum and the second stage is not begun again. A first stage's checkpoint, or one saved before
+    the flag, carries on as a first stage, as before; a run from a checkpoint without --start-step is a fine-tune."""
+    import train
+    m, p = SLM(small()), str(tmp_path / "model.pt")
+    save(m, tmp_path, step=3, tune=True)
+    assert train.fine_tune(p, 0) and train.fine_tune(p, 3)
+    save(m, tmp_path, step=3, tune=False)
+    assert train.fine_tune(p, 0) and not train.fine_tune(p, 3)
+    save(m, tmp_path, step=3)
+    assert not train.fine_tune(p, 3) and not train.fine_tune(None, 0)
+    assert train.wsd(5, 6, 0.2) < 1.0 == train.wsd(5, 6, 0.1)  # (the fall a first stage's share would give: step 5 not yet down)

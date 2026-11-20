@@ -257,6 +257,15 @@ def carry(opt, saved):
         g.update(mine)
 
 
+def fine_tune(resume, start_step):
+    """Whether a run is a fine-tune, in the second stage from its start (its rate falls over the last 20% of --steps, p_seq has
+    no curriculum, the second stage is not begun again): one from a checkpoint (--resume) without --start-step, and one carried
+    on with it from a fine-tune's checkpoint, whose model.pt says so ("tune", saved from 20 November). Until then a fine-tune
+    carried on (runs/diag/exp-one8.sh's restart after a stop) was taken for a first stage carried on: its rate's fall halved,
+    p_seq back on the curriculum, the second stage begun again (a second review of 20 November, part 1, item 4)."""
+    return bool(resume) and (not start_step or bool(torch.load(resume, map_location="cpu").get("tune")))
+
+
 def wsd(step, steps, share):
     """The learning rate's factor after the warm-up: 1 until the last `share` of `steps`, then a line down to 0.1 (the
     user's design: "lr stays stable through stage 1 and stage 2 and only decays in final 20% of stage 2")."""
@@ -295,7 +304,8 @@ def main(argv=None, carried=None):
     ap.add_argument("--eval-every", type=int, default=1000)
     ap.add_argument("--resume", help="checkpoint to continue from (weights, and its vocabulary if it has one)")
     ap.add_argument("--start-step", type=int, default=0,
-                    help="with --resume: the checkpoint's step, to carry on that run (its learning-rate schedule and curriculum) rather than start a new one")
+                    help="with --resume: the checkpoint's step, to carry on that run (its learning-rate schedule and curriculum, or a fine-tune's: "
+                         "the checkpoint says which) rather than start a new one")
     ap.add_argument("--carry-optim", action=argparse.BooleanOptionalAction, default=True,
                     help="a second stage (--resume without --start-step) carries the first stage's optimizer from the optim.pt beside the "
                          "checkpoint, with no warm-up: the rate is --lr from the first step (20 November). Where it is missing or does not "
@@ -309,7 +319,7 @@ def main(argv=None, carried=None):
                     help="from the second stage on a token also reads what the earlier tokens of its own chunk wrote to the memory (no weights; "
                          "`reads_inside`). --no-near: never. A model that has it keeps it")
     ap.add_argument("--kv-heads", type=int, default=2,
-                    help="new model: heads of keys and values shared by the 6 query heads (default 2: 1,003,806 base weights; 3 works "
+                    help="new model: heads of keys and values shared by the 6 query heads (default 2: 1,400,104 base weights with the other defaults; 3 works "
                          "too; 0 = one for each query head)")
     ap.add_argument("--mlp", type=int, default=384, help="new model: width of the MLPs of the blocks before the loop (the loop's and the "
                                                        "coda's are `BASE`'s, 512 and 384)")
@@ -469,7 +479,8 @@ def main(argv=None, carried=None):
     think = dict(max_loops=STEPS + 1, cap=cap, slots=SLOTS, feed=not a.no_feed, point=point, ahead=bool(point), nowhere=bool(point))
     assert not a.reach or STEPS < a.reach < cap, "--reach is the longest chain of the second stage: more than 7 steps, and the cap has to be above it (--cap)"
     expand = 4096 if a.expand is None else a.expand
-    second = bool(a.resume and not a.start_step)  # the second stage: longer chains, the read inside a chunk. A fine-tune is in it from the start
+    tune = fine_tune(a.resume, a.start_step)
+    second = tune  # the second stage: longer chains, the read inside a chunk. A fine-tune is in it from the start
     if a.warmup is None:
         a.warmup = 100 if second else 500
     fall = 0.2 if second else 0.2 * (1 - a.reach_from)  # the share of --steps the learning rate falls over: the second stage's last 20%
@@ -530,9 +541,31 @@ def main(argv=None, carried=None):
     muon = dict(lr=a.lr, weight_decay=a.wd, adjust_lr_fn="match_rms_adamw")
     opt = Both(opt, Muon([p for _, p in hidden], compiled=a.compile_muon and dev == "cuda" and a.compile != "off", **muon) if a.muon_fused else
                torch.optim.Muon([p for _, p in hidden], **muon))  # (--muon-fused: torch's step in few launches)
+    # The optimizer's running averages, where the run that saved the checkpoint left them beside it: a run carried on (--start-step)
+    # takes them at its step; a second stage (--carry-optim) the first stage's as it ended, at the checkpoint's step (20 November:
+    # until then it began with empty averages, no momentum and a fresh warm-up; a review of that day, part 1, item 2). Either way
+    # the state alone, in this run's settings (`fits`, `carry`: until 20 November, evening, a run carried on loaded the saved
+    # settings too, AdamW's fused or not and --wd with them; a second review's part 1, item 4)
+    kept = Path(a.resume).with_name("optim.pt") if a.start_step or second and a.carry_optim else None
+    saved = torch.load(kept, map_location="cpu") if kept and kept.exists() else None
+    restored = False
+    if kept:
+        at = a.start_step or torch.load(a.resume, map_location="cpu").get("step")
+        why = ("there is none beside the checkpoint" if saved is None else fits(opt, saved["opt"]) if saved["step"] == at else
+               f"it is of step {saved['step']} and the checkpoint of step {at}")
+        if why is None:
+            carry(opt, torch.load(kept, map_location=dev)["opt"])
+            restored = True
+        if not a.start_step:  # a fine-tune's start says what it carried; a run carried on, only what is amiss
+            print(f"the optimizer carried from {kept} (step {at}): no warm-up, the rate {a.lr:g} from the first step" if why is None else
+                  f"a fresh optimizer, with a warm-up of {a.warmup} steps: {kept}: {why}", flush=True)
+        elif why is not None:
+            print(f"a fresh optimizer, the rate eased back in over 50 steps: {kept}: {why}", flush=True)
+    span = 50 if a.start_step else a.warmup  # the warm-up of a fresh optimizer (a run carried on without its state eases back in)
     print(f"Muon for {len(hidden)} hidden matrices ({sum(p.numel() for _, p in hidden):,} weights), AdamW for "
-          f"{sum(p.numel() for p in decay + rest):,} (with the word rows); the learning rate {a.lr:g} after a warm-up of {a.warmup} "
-          f"steps, falling to a tenth from step {(1 - fall) * a.steps:.0f} of {a.steps}", flush=True)
+          f"{sum(p.numel() for p in decay + rest):,} (with the word rows); the learning rate {a.lr:g} "
+          + ("from the first step (the optimizer carried)" if restored else "from the first step (--warmup 0)" if not span else f"after a warm-up of {span} steps")
+          + f", falling to a tenth from step {(1 - fall) * a.steps:.0f} of {a.steps}", flush=True)
     last = a.stop_at or a.steps
     # The evaluation sets: the short chains' while a run is in its first stage, the longer chains' once it is in the second. A set
     # the run never asks is not made (until 19 November a first stage made the longer chains' too, and a second stage the short):
@@ -556,22 +589,6 @@ def main(argv=None, carried=None):
         held_stories, story_chars = fixed_stories(Corpus(a.stories_eval or a.stories.replace("train", "valid")), 256, 512, cfg.chunk, tok)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    kept = Path(a.resume).with_name("optim.pt") if a.start_step or second and a.carry_optim else None  # the optimizer's running averages, if that run saved them
-    saved = torch.load(kept, map_location="cpu") if kept and kept.exists() else None
-    restored = bool(saved and saved["step"] == a.start_step and isinstance(saved["opt"], list))  # (AdamW's alone, of before the design: not)
-    if restored:
-        opt.load_state_dict(torch.load(kept, map_location=dev)["opt"])
-    if second and a.carry_optim:  # a second stage carries the first stage's optimizer as it ended, at the checkpoint's step (20 November: until
-        # then it began with empty averages, no momentum and a fresh warm-up; a review of that day, part 1, item 2)
-        at = torch.load(a.resume, map_location="cpu").get("step")
-        why = ("there is none beside the checkpoint" if saved is None else fits(opt, saved["opt"]) if saved["step"] == at else
-               f"it is of step {saved['step']} and the checkpoint of step {at}")
-        if why is None:
-            carry(opt, torch.load(kept, map_location=dev)["opt"])
-            restored = True
-        print(f"the optimizer carried from {kept} (step {at}): no warm-up, the rate {a.lr:g} from the first step" if why is None else
-              f"a fresh optimizer, with a warm-up of {a.warmup} steps: {kept}: {why}", flush=True)
-
     t0, seen, lap = time.time(), 0, (time.time(), 0)
     boost = {**TRAIN, **{name: int(weight) for name, weight in (item.split("=") for item in a.boost)}}
     keep = torch.ones(len(KINDS), device=dev)  # per task: the share of its forced passes it keeps
@@ -634,13 +651,13 @@ def main(argv=None, carried=None):
         elif not quiet:  # a batch in which no token can be calm (tasks only, --explore story=0): nothing of `calm` is worked out (19 November)
             calm = None
         # A run carried on without its optimizer state eases back in over 50 steps (one with it, and the second stage with --carry-optim, does not).
-        ramp = 1.0 if restored else (step - a.start_step) / (50 if a.start_step else a.warmup)
+        ramp = 1.0 if restored or not span else (step - a.start_step) / span  # (--warmup 0: none)
         lr = a.lr * min(ramp, wsd(step, a.steps, fall))
         for group in opt.param_groups:
             group["lr"] = lr
         # Curriculum, for a fresh model: every token loops for the first 40% of training, so the
         # loop learns to be useful; then sequences that obey the halt gate are phased in until 70%.
-        fresh = not a.resume or a.start_step  # a run carried on keeps its curriculum; a new run on old weights has none
+        fresh = not tune  # a run carried on keeps its curriculum; a new run on old weights (a fine-tune, carried on or not) has none
         p_seq = 1 - (1 - a.p_seq) * min(1.0, max(0.0, (step / a.steps - 0.4) / 0.3)) if fresh else a.p_seq
         if a.compile_graphs and dev == "cuda":  # a new step for the CUDA graphs: the last step's outputs may be written over
             torch.compiler.cudagraph_mark_step_begin()
@@ -690,7 +707,7 @@ def main(argv=None, carried=None):
                 batches.dataset.mix.copy_(mix * times)  # the workers read it from shared memory
                 print("  mix: " + "  ".join(f"{TASKS[i][0]} x{times[i]:.1f}" for i in times.argsort(descending=True)[:8].tolist())
                       + f"  | {int((times < 0.5).sum())} tasks under x0.5", flush=True)
-            save(model, out, step=step)
+            save(model, out, step=step, tune=tune)  # (tune: a fine-tune, for --start-step)
             torch.save({"step": step, "opt": opt.state_dict()}, out / "optim.pt")  # lets --start-step carry on exactly
             if dev == "cuda":
                 torch.cuda.empty_cache()  # evaluation's batch shapes would otherwise stay reserved

@@ -112,7 +112,7 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
             # attention over 3C keys under a mask (20 November, a review's part 2, item 2: most batches of stories)
             kvs, said = None, (model.quick_coda if quick and model.quick_coda else model._coda)(fin, cis)
         else:
-            kvs = finals(model._coda_held(xs, fin, stop, ran), cis)
+            kvs = finals(model._coda_held(xs, fin, stop, ran, late=None if late is None else (late[0], late[1], late[3], late[4], late[5])), cis)
             said = (model.quick_mixed if quick and model.quick_mixed else model._coda_mixed)(xs[0], kvs, cis)
         said = torch.cat((model.norm(said)[None].to(h.dtype), h[1:]))
         # A pass that says a step of a chain is read through the coda only for the halt's targets, with no gradient (below): its rows
