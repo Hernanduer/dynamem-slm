@@ -1969,6 +1969,7 @@ its control says nothing either way.
 | `exp-mxh-vl2-g0` (at home) | the tree + a `<vload>` call the model makes for a word it lacks (`code-vl2`, `--vload 0.25`: 9% of task turns call; the user: "I think vocab should be a choice of the model"; N277). The model calls for an unlisted word 96% of the time and then writes it exactly 72% (8% without the call); test sets about 1.5 points lower, 29 and 31 tasks down. A new task: the user's | 1,013,855 | 141,000 in the first stage; the second not usable (CPU work of ours beside it) | 5.9 / 6.8 GB | 94.5 / 95.1 |
 | `exp-mx8-sw-g0` (at home) | the tree on the long word list (8,193 words: `slm/words.txt` + "plural"), the control of the runs that follow (N281). Stories 0.732 bits a character (0.744 on the short list); `var_if` 15 lower on both sets | 1,013,855 | not usable (another job shared the card) | 6.0 / 7.0 GB | 95.6 / 95.7 |
 | `exp-mx8-e1f2-g0` (at home) | a second stage alone from `exp-mx8-sw` with positions whose next token is given held to one pass (`--fed-once`; E1 of the review of the loop, note N282). The control's scores at 1.05 passes a token (1.32); no task down 5 or more | 1,013,855 | second stage 114,000 (laps: about the base's) | 5.8 GB | 96.1 / 96.3 |
+| `exp-mx8-e1-g0` (at home) | from scratch with positions whose next token is given held to one pass (`--fed-once --thin-mlp`, code `runs/diag/code-e1b`; E1 of the review of the loop, the first layer of the stack; note N284). 1.05 passes a token (1.32); no task down 5 or more, `var_if` back at 97 / 99 | 1,013,855 | 149,000 / 120,000 | 4.8 / 5.0 GB | 97.1 / 97.0 |
 | `exp-mxh-di-g0` (at home) | the tree after the night with a first pass that names what is asked (the user's idea; `code-gi`; N254, N260). A first reading under the hard 7-pass limit: not adopted | 1,004,127 | at home 133,000 in the first stage, 94,000 in the second | 5.7 / 6.8 GB | 95.5 / 95.2 |
 | `exp-mxh-dp-g0` (at home) | the tree after the night with the three proposals waiting for the user together: 38 more trained wordings, a bare `false` in training, fewer recalls inside the view (`code-gp`; N256). Not adopted: the user's three decisions | 1,004,127 | at home 154,000 in the first stage; the second stage's lap was disturbed (85,000) | 5.7 / 6.8 GB | 96.7 / 96.8 |
 | `exp-mxh-p48-g0` (at home) | the tree after the night with the pointer's keys 48 wide (`--point 48`), the Colab run that never ran. Lower on both sets, 31 and 33 tasks down; not adopted (N252) | 1,014,799 | at home 155,000 in the first stage, 111,000 in the second | 6.1 / 6.6 GB | 94.6 / 94.4 |
@@ -3145,6 +3146,26 @@ So about +11 to +15% in the first stage and nothing in the second, where the wor
 to 1.6 times: the two blocks still run over every position at every pass, since every position's
 keys are needed by the tokens that think on. E1's gain is in the passes at inference and in
 scoring time. The run from scratch is `exp-mx8-e1` (`code-e1b --fed-once --thin-mlp`).
+
+From scratch (`exp-mx8-e1-g0`, note N284; 12,000 + 2,000 steps as the control):
+
+| | `exp-mx8-sw-g0` (the control) | `exp-mx8-e1-g0` |
+| --- | --- | --- |
+| test sets (older / newer / own) | 95.6 / 95.7 / 95.8 | 97.1 / 97.0 / 96.8 |
+| passes a token, the gate deciding | 1.32 | 1.05 |
+| unseen wordings, every question | 96.9 / 96.3 / 96.4 / 96.6 | 98.3 / 98.0 / 98.2 / 98.0 |
+| chains of 8-11 / 12-15 / 16+ steps (67 / 26 / 12 turns) | 95.5 / 88.5 / 91.7 | 94.0 / 96.2 / 100 |
+| held-out stories, bits a character | 0.732 | 0.729 |
+| first / second stage, minutes | 54 / 10 (a shared card, the code before the rewrites) | 35.0 / 7.6 |
+| peak GPU memory | 6.0 / 7.0 GB | 4.8 / 5.0 GB |
+
+By task: 23 up and 11 down on the older set, 28 up and 7 down on the newer, none down 5 or more.
+Up 10 or more: `arith` 58 -> 82 and 67 -> 79, `var_if` 83 -> 97 and 84 -> 99 (the control's weak
+task), `sort` 33 -> 52, `numq` 87 -> 100, `sub` 84 -> 95. The tasks expected to lose from prompts
+that no longer think: `str` 84.0 -> 79.9, `passage` 96.5 -> 94.4. Overall +1.5 / +1.3, at the
+edge of the spread between two seeds (about 2 points): no loss, and not yet a proven gain. The
+story loss jumped at the first stage's last evaluation (0.816 after 0.777) and came back in the
+second stage. The runs of the next layers of the stack are compared with this one.
 
 **The long word list (19 November, `exp-mx8-sw-g0`; note N281; the user: "Then yes, move to
 8192").** The tree's code with `--words runs/diag/words/8193-plural.txt` (`slm/words.txt` and

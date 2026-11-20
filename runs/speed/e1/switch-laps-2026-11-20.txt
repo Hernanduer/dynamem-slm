@@ -1,0 +1,27 @@
+--- stage 1: thousands of tokens a second over 100 steps, lap by lap; the median and the ratios are of laps 3 on
+         base-s1:   73  160  183  167  162  159 | median  164.5k | against the first  +0.0% (+0 +0 +0 +0) | peak 4.7 GB | last loss 0.8782 | load 2.49 at 02:10:54 | another job on the card 0% of the time
+         rows-s1:   30  168  159  157  163  153 | median  158.0k | against the first  -4.9% (-13 -6 +1 -4) | peak 4.7 GB | last loss 2.3746 | load 3.11 at 02:12:51 | another job on the card 1% of the time
+      rowspre-s1:   31  168  163  154  171  173 | median  167.0k | against the first  -1.1% (-11 -8 +6 +9) | peak 4.6 GB | last loss 2.3730 | load 4.67 at 02:15:55 | another job on the card 0% of the time
+      oneback-s1:   69  139  165  148  136  137 | median  142.5k | against the first -12.6% (-10 -11 -16 -14) | peak 4.6 GB | last loss 0.9063 | load 5.08 at 02:18:46 | another job on the card 0% of the time
+         fold-s1:   65  140  156  143  141  133 | median  142.0k | against the first -14.6% (-15 -14 -13 -16) | peak 4.7 GB | last loss 0.8530 | load 5.30 at 02:20:58 | another job on the card 0% of the time
+        split-s1:   69  161  186  162  143  138 | median  152.5k | against the first  -7.4% (+2 -3 -12 -13) | peak 4.7 GB | last loss 0.8893 | load 5.79 at 02:23:15 | another job on the card 2% of the time
+--- stage 2: thousands of tokens a second over 100 steps, lap by lap; the median and the ratios are of laps 3 on
+         base-s2:   56  119  108  126  123  128 | median  124.5k | against the first  +0.0% (+0 +0 +0 +0) | peak 4.9 GB | last loss 1.0093 | load 5.85 at 02:25:21 | another job on the card 0% of the time
+         rows-s2:   23  145  139  153  123  137 | median  138.0k | against the first +14.2% (+29 +21 +0 +7) | peak 4.8 GB | last loss 2.3345 | load 4.27 at 02:27:58 | another job on the card 0% of the time
+      rowspre-s2:   24  131   61  126  100  134 | median  113.0k | against the first  -9.3% (-44 +0 -19 +5) | peak 4.8 GB | last loss 1.0078 | load 5.36 at 02:31:33 | another job on the card 0% of the time
+      oneback-s2:   62  106  113  115  126  119 | median  117.0k | against the first  -2.3% (+5 -9 +2 -7) | peak 4.9 GB | last loss 2.2774 | load 6.30 at 02:35:38 | another job on the card 0% of the time
+         fold-s2:   61  106  112  110  118  115 | median  113.5k | against the first  -7.1% (+4 -13 -4 -10) | peak 4.9 GB | last loss 2.2775 | load 5.96 at 02:38:18 | another job on the card 0% of the time
+        split-s2:   61  119  130  112  119  118 | median  118.5k | against the first  -5.5% (+20 -11 -3 -8) | peak 4.9 GB | last loss 2.2813 | load 5.85 at 02:41:00 | another job on the card 0% of the time
+laps over 02:43:38
+
+Labels (runs/diag/laps.sh, 600 steps of each stage from runs/exp-mx8-sw, seed 0; build/lapsB/gap1.sh), all on runs/diag/code-e1b:
+  base     --fed-once --thin-mlp
+  rows     + --compile-rows
+  rowspre  + --compile-rows --compile-prelude
+  oneback  + --one-back
+  fold     + --head-fold
+  split    + --split-rows
+READ WITH CARE: the training step is limited by the host (note N283), and the host load rose from 2.5 to about 6 during the
+session (the workers CPU jobs, two at a time): the labels did not run under the same load, and the base ran under the least.
+The fixed-batch profile on a free card (build/es1/logs/prof-card-e1b-clean.txt, -rows.txt, -rows-pre.txt, least of the laps)
+gave task steps 184 165 207 ms -> 170 157 181 with both compile switches and story steps 64 64 -> 54 53.
