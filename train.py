@@ -81,7 +81,7 @@ BASE = dict(n_pre=2, dk=168, no_m=True, after_spot=True, qk_norm=True)
 # a fresh random tag (`slm.swap`; a = 1). 1,013,855 base weights (+9,728: 16 more numbers a row through `word`, `word_in` and
 # the byte and protocol rows). From scratch on the mixed text (docs/RESULTS.md, "The split table with the tag's length
 # fixed"): a word never trained, given a known word's idea and its own tag, is written 89.6% of the time (the tree 12.5%), the
-# model's own words 88.5%; the newer test set 0.6 lower, `arith` lower on both, stories 0.008 bits a character worse.
+# model's own words 88.5%; the newer test set 0.2 to 0.6 lower over three runs, stories 0.008 bits a character worse.
 # --id-dim 0 builds the table of before (one learned vector of 64 a word) and, with it, no swap training.
 TABLE = dict(dw=80, id_dim=32)
 SWAP = 64  # fresh rows a batch, with a split table

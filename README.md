@@ -189,9 +189,9 @@ the conversation shows before it asks for them stand in the table as fresh words
 original's idea and a fresh tag (`slm/swap.py`; the original stays as a decoy), so the model learns
 to read and write whatever row stands in the table. From scratch on the mixed text, a word never
 trained and given a known word's idea is written exactly 89.6% of the time (the table of before:
-12.5%; the model's own words 88.5%), at a cost of 0.6 points on the newer test set, of `arith` on
-both sets and of 0.008 bits a character on stories (`docs/RESULTS.md`, "The split table ..."). `train.py --id-dim 0`
-builds the table of before: one learned vector of 64 a word, and no swapping.
+12.5%; the model's own words 88.5%), at a cost of 0.2 to 0.6 points on the newer test set over
+three runs and of 0.008 bits a character on stories (`docs/RESULTS.md`, "The split table ...").
+`train.py --id-dim 0` builds the table of before: one learned vector of 64 a word, and no swapping.
 
 Words are atoms to the model: it is not trained to spell them (a known gap). Tasks that work on letters
 (reverse, upper, length, join) are trained on strings that are not on the word list.

@@ -1963,6 +1963,7 @@ its control says nothing either way.
 | `exp-mxh-st-g0` (at home) | the split table (`code-sp`, `--id-dim 32 --dw 80`: a word's row = a learned idea of 48 numbers + a name tag of 32 made from its spelling, times a learned scale), with word swapping that keeps the idea and gives a fresh tag (the user: "go ahead and try Gemini's idea", D107; N266). Not adopted: the model turned the tag down to a tenth; rerun with its length fixed | 1,013,856 | at home about 143,000 in the first stage (125,000-159,000), 104,000-115,000 in the second | 6.0 / 7.0 GB | 96.2 / 96.7 |
 | `exp-mxh-sf-g0` (at home) | the split table with the name tag's length fixed at 1.0 (`code-sf` = `code-sp` + `train.py --id-scale`; otherwise `exp-mxh-st-g0`; N267). A word given a known word's idea and its own tag is written as well as a known word. Not adopted by me: put to the user (it costs `arith`) | 1,013,856 | at home about 136,000 in the first stage on the laps taken alone (13 of 120 laps shared the machine), 104,000-118,000 in the second | 5.8 / 6.8 GB | 96.3 / 96.4 |
 | `exp-mxh-sfd-g0` (at home) | `exp-mxh-sf-g0` + the define task (`code-def2`: a masked dictionary definition, the answer is the word; about 5% of task turns; N269). Writing the best yet; the idea the model makes from a definition is weak. Not proposed for adoption | 1,013,856 | at home about 137,000 in the first stage on the laps taken alone | 6.0 / 6.8 GB | 96.7 / 96.7 |
+| `exp-mxh-sh-g0` (at home) | the split table with the name tag at half length (`code-sf`, `--id-scale 0.5`; one change from `exp-mxh-sf-g0`; N270). Test sets par; a word with a known word's idea exactly is written 78.6% against 92.7% for known words, so the tree keeps 1.0 | 1,013,856 | not readable: other work ran on the machine beside most of the run | 6.0 / 6.9 GB | 96.4 / 96.8 |
 | `exp-mxh-di-g0` (at home) | the tree after the night with a first pass that names what is asked (the user's idea; `code-gi`; N254, N260). A first reading under the hard 7-pass limit: not adopted | 1,004,127 | at home 133,000 in the first stage, 94,000 in the second | 5.7 / 6.8 GB | 95.5 / 95.2 |
 | `exp-mxh-dp-g0` (at home) | the tree after the night with the three proposals waiting for the user together: 38 more trained wordings, a bare `false` in training, fewer recalls inside the view (`code-gp`; N256). Not adopted: the user's three decisions | 1,004,127 | at home 154,000 in the first stage; the second stage's lap was disturbed (85,000) | 5.7 / 6.8 GB | 96.7 / 96.8 |
 | `exp-mxh-p48-g0` (at home) | the tree after the night with the pointer's keys 48 wide (`--point 48`), the Colab run that never ran. Lower on both sets, 31 and 33 tasks down; not adopted (N252) | 1,014,799 | at home 155,000 in the first stage, 111,000 in the second | 6.1 / 6.6 GB | 94.6 / 94.4 |
@@ -2966,6 +2967,26 @@ set is 0.6 lower and stories 0.008 bits a character worse; an unseen tag costs 0
 the recall probe is the weakest of five models, with most misses "unknown", which the test sets'
 memory tasks do not show (99.0% and 91.7% far, the tree 99.4% and 92.2%) and which is not
 explained. `sort` moves on one set only. Not adopted by me: put to the user.
+
+**The name tag at half length (19 November, `exp-mxh-sh-g0`; note N270).** `--id-scale 0.5`, one
+change from `exp-mxh-sf-g0`.
+
+| | tag 1.0 (`exp-mxh-sf-g0`) | tag 1.0 + define (`exp-mxh-sfd-g0`) | tag 0.5 (`exp-mxh-sh-g0`) |
+| --- | --- | --- | --- |
+| older / newer test set | 96.3 / 96.4 | 96.7 / 96.7 | 96.4 / 96.8 |
+| `arith`, older / newer | 74.7 / 71.2 | 75.8 / 81.2 | 78.0 / 82.5 |
+| known words written, of 192 | 88.5% | 93.2% | 92.7% |
+| unseen words at 0.85 / 0.95 | 87.0 / 85.4% | 93.8 / 93.8% | 92.2 / 91.1% |
+| unseen words at 1.0: a known word's idea exactly | 89.6% | 93.2% | 78.6% |
+| the near word written instead at 1.0, of 192 | 6 | 6 | 29 |
+| story loss added for each unseen word at 1.0, nats | +0.68 | +1.01 | +0.37 |
+
+At half length the tag tells a fresh word from a near idea as well as before, but not from the
+same idea: 14 points under the model's own words, where the bar was 5. The tree keeps 1.0. A
+shorter tag is 0.3 nats a word cheaper to read under and buys nothing sure on the test sets.
+`arith` on the split table is 71-82 on the newer set over three runs (the tree before: 82.5; the
+run whose tag the model had turned down: 90.0): the fall reported with `exp-mxh-sf-g0` is not more
+than the movement of one task between runs, and is no longer counted as a cost of the split table.
 
 **An idea from a definition: the define task (19 November, `exp-mxh-sfd-g0`; note N269).** One
 change from `exp-mxh-sf-g0`: about 5% of task turns give a Simple English Wiktionary definition of
