@@ -1,0 +1,19 @@
+--- stage 1: thousands of tokens a second over 100 steps, lap by lap; the median and the ratios are of laps 3 on
+          p22-s1:   75  126  142  144  136  133 | median  139.0k | against the first  +0.0% (+0 +0 +0 +0) | peak 5.6 GB | last loss 0.6056 | load 3.41 at 00:59:11 | another job on the card 0% of the time
+         e1a0-s1:   75  128  132  133  139  132 | median  132.5k | against the first  -3.9% (-7 -8 +2 -1) | peak 5.5 GB | last loss 2.3722 | load 4.83 at 01:01:28 | another job on the card 0% of the time
+          e1b-s1:   40  154  145  148  163  160 | median  154.0k | against the first +11.3% (+2 +3 +20 +20) | peak 5.5 GB | last loss 2.3738 | load 5.31 at 01:03:48 | another job on the card 0% of the time
+         e1bm-s1:   49  163  190  164  159  148 | median  161.5k | against the first +15.4% (+34 +14 +17 +11) | peak 4.7 GB | last loss 0.8859 | load 4.22 at 01:06:23 | another job on the card 0% of the time
+--- stage 2: thousands of tokens a second over 100 steps, lap by lap; the median and the ratios are of laps 3 on
+          p22-s2:   66  120  120  117  132  128 | median  124.0k | against the first  +0.0% (+0 +0 +0 +0) | peak 5.8 GB | last loss 2.3185 | load 4.34 at 01:08:42 | another job on the card 0% of the time
+         e1a0-s2:   66  129  109  121  116  122 | median  118.5k | against the first  -6.9% (-9 +3 -12 -5) | peak 5.7 GB | last loss 1.0117 | load 4.66 at 01:11:14 | another job on the card 0% of the time
+          e1b-s2:   59  136  118  125  119  128 | median  122.0k | against the first  -0.8% (-2 +7 -10 +0) | peak 5.7 GB | last loss 1.0147 | load 4.07 at 01:13:47 | another job on the card 0% of the time
+         e1bm-s2:   61  128  112  126  125  122 | median  123.5k | against the first  -5.0% (-7 +8 -5 -5) | peak 4.9 GB | last loss 1.0104 | load 3.43 at 01:16:21 | another job on the card 0% of the time
+laps over 01:18:56
+
+Labels (runs/diag/laps.sh, 600 steps of each stage from runs/exp-mx8-sw, seed 0; build/lapsB/l4.sh):
+  p22   build/lapsA/p22: the tree before patch 23, E1 off (the base of the stack)
+  e1a0  runs/diag/code-e1  --fed-once --alone-fed 0   (later passes over everything, fed positions switched off)
+  e1b   runs/diag/code-e1b --fed-once                 (the blocks over everything, the memory key code for the running tokens alone)
+  e1bm  runs/diag/code-e1b --fed-once --thin-mlp      (and the blocks MLPs for the running tokens alone)
+The labels do not draw the same batches (the mix is set from in-run evaluations, which differ by rounding and by E1): the
+last losses are not comparable. Up to two CPU jobs of the workers (2 threads each) ran beside the laps.
