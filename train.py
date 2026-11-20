@@ -309,9 +309,13 @@ def main():
     rest = [p for name, p in model.named_parameters() if p.ndim < 2 or name == "vocab"]
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": a.wd}, {"params": rest, "weight_decay": 0.0}],
                             lr=a.lr, betas=(0.9, 0.95), fused=dev == "cuda")
-    held_out = as_tensor(fixed_convs(262144 // max(a.lens), max(a.lens), cfg.chunk, tok=tok), max(a.lens), cfg.chunk)
+    last = a.stop_at or a.steps
+    # The evaluation sets: the short chains' while a run is in its first stage, the longer chains' once it is in the second. A set
+    # the run never asks is not made (until 19 November a first stage made the longer chains' too, and a second stage the short):
+    # each is made from its own seeds, so what the others are does not depend on it.
+    held_out = None if second and a.reach else as_tensor(fixed_convs(262144 // max(a.lens), max(a.lens), cfg.chunk, tok=tok), max(a.lens), cfg.chunk)
     held_long = None  # the same conversations' seeds with the second stage's longer chains: what a run is scored on once it is there
-    if a.reach:
+    if a.reach and (second or last > a.reach_from * a.steps):  # ... where the run reaches the second stage
         tasks.REACH = a.reach
         held_long = as_tensor(fixed_convs(262144 // max(a.lens), max(a.lens), cfg.chunk, tok=tok), max(a.lens), cfg.chunk)
         tasks.REACH = STEPS  # before any loader starts: the stream begins with the first stage's data
@@ -328,7 +332,6 @@ def main():
         held_stories, story_chars = fixed_stories(Corpus(a.stories_eval or a.stories.replace("train", "valid")), 256, 512, cfg.chunk, tok)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    last = a.stop_at or a.steps
     kept = Path(a.resume).with_name("optim.pt") if a.start_step else None  # the optimizer's running averages, if that run saved them
     restored = bool(kept and kept.exists() and torch.load(kept, map_location="cpu")["step"] == a.start_step)
     if restored:

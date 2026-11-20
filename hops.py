@@ -52,8 +52,9 @@ def score(model, data, labels, thr=0.5, batch=16):
         idx, mask, _, turn = conv[s:s + batch, :4].to(dev).long().unbind(1)
         told = mask[:, 1:] > 0  # positions whose next token the model has to produce
         forced, _, _, table, *_ = model(idx, thr=1.0, deep=True)
-        gated, _, ran, *_ = model(idx, thr=thr, deep=True)
-        wrong = [(F.linear(h[:, :-1], table).argmax(-1) != idx[:, 1:]) & told for h in (*forced, gated[-1])]
+        gated, _, ran, *_ = model(idx, thr=thr, deep=True, rest=True)  # `rest`: the passes after every token has stopped change nothing read here
+        b, t = told.nonzero().unbind(1)  # ... and only these positions are scored (until 19 November every position of every pass)
+        wrong = [torch.zeros_like(told).index_put((b, t), F.linear(h[b, t], table).argmax(-1) != idx[b, t + 1]) for h in (*forced, gated[-1])]
         spent = ran[:, :, :-1].sum(0)
         for b in range(len(idx)):
             bad = [set(turn[b, 1:][w[b]].tolist()) for w in wrong]

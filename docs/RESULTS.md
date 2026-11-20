@@ -3094,6 +3094,36 @@ what to whom (qa5, 1 -> 11); "Sandra" and "Daniel" are now written as answers (1
 model into story voice, and not the main one: the forms of these questions are still foreign to it.
 The spread is the binomial's: about 1.4 points for a benchmark.
 
+**Exact speed rewrites, second review (19 November; the user: "spawn a Gemini neon to look for as
+many non-changing improvements as it can find for the model, focusing on training and scoring
+speed"; `docs/reviews/2026-11-19-speed-gemini-neon.md`; notes N273, N275).** The review lists eleven
+training items and four scoring items that leave every number the model computes as it was, and
+estimates a test run at 27 to 33 minutes where it takes 59; its savings on the card are estimates
+from CPU laps. Each item is built in a copy (`runs/diag/code-es1`) and held against the code before
+in 64 bits (`build/es1/es1_checks.py`: 32 training cases with every switch the tree trains with and
+the real stream of both stages, comparing the loss, every statistic, every gradient and the weights
+after three AdamW steps; 29 scoring cases).
+
+*In the tree from the first group (all the same bits: every difference 0.0, 102 tests pass):*
+
+| change | measured (CPU, 2 threads, `exp-mxh-sf-g0`) |
+| --- | --- |
+| the tokenizer looks a run of letters up once (`Vocab.enc`): the same ids over 200,025 edge-case texts on four word lists, the 700,181 texts of the mixed text and 400 of 400 real batches | `enc` 2.0 to 2.4 times as fast; a loader worker makes 200 batches in 12.3 s where it took 18.6 (first stage) and 12.7 s for 17.7 (second) |
+| a stage builds only the evaluation set it asks (`train.py`) | about 2 s and 17 to 51 MB of host memory a stage |
+| `hops.score` scores only the positions it reads | `hops.py --n 16` 50.4 -> 41.6 s, byte-equal |
+| scoring's early stop counts real tokens only | none on a trained model (its padding stops after one pass); an early checkpoint no longer runs on for padding |
+
+Waiting for the queue to end, because queued runs execute these two files when they score:
+`runs/diag/unseen.py` with a scorer of its own (241 -> 110 s, byte-equal to `unseen2.txt`) and
+`runs/diag/reach.py` with logits where they are read (45.6 -> 41.8 s, 0.3 GB less, byte-equal).
+
+Disproved or corrected by measurement: building the four wordings once in `unseen.py` saves 3 s of
+110; moving the batch scans into the workers saves 0.5 ms a batch; the compiled pass is compiled
+twice in a run, not four times. A mistake the review found is real and small: `hops.score` ends
+every token at the eighth pass also on a model that may run 100 (`build/es1/mistake1.py`: 1 turn of
+about 370 differs in two of `unseen.py`'s four wordings and in `chain-multi`); left as it is so
+that old and new figures compare.
+
 ## Earlier results (15 November: four passes, the first task list)
 
 Turns fully correct, with the model driving the real harness:

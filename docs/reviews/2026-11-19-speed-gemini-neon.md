@@ -3,7 +3,8 @@
 Asked for by the user on 19 November ("go ahead and spawn a Gemini neon to look for as many non-changing improvements as
 it can find for the model, focusing on training and scoring speed", D117) and run by the main session with
 `agy --model gemini-4-neon-xhigh --mode plan --sandbox` on the brief `2026-11-19-speed-brief.md`, read-only, without the
-GPU, from 20:39 to 21:14 local. The text below is Gemini's, unchanged but for links made relative. Its prototypes and
+GPU, from 20:39 to 21:14 local. The text below is Gemini's, unchanged but for links made relative and one space put into a code span
+(`GEN[name] (s.w)`) that the documentation check read as a link. Its prototypes and
 checks are in `build/review-speed/` (not tracked). Its timings were made on the CPU beside a training of ours, and its
 savings on the card are ESTIMATES: nothing here has been timed on the GPU yet. Each item is a candidate to build in a
 frozen copy, check in 64 bits against the tree and time on a free card before it is adopted. What was checked, built and
@@ -462,7 +463,7 @@ Sum the `(..., 64)` read vectors from `dM`, `sets`, and `near` (plus `q @ M.T` i
 
 **Change.**
 1. Replace `hops.score` in `unseen.py` with a 15-line gated-only scorer using `spoken` logits (only on `mask[:, 1:] > 0` positions!) and `model(idx, thr=0.5, deep=True, rest=True)` (for **E0 bit-exact** match to current `unseen.py`, or `head=False` if fixing the 8-pass cap bug in Section 5), benefiting directly from `T1` sparse `r >= 1`.
-2. Build all 4 ways' scripts in one loop over `i in range(n)` (4 separate `Script` instances advancing in lockstep from one `GEN[name](s.w)` call).
+2. Build all 4 ways' scripts in one loop over `i in range(n)` (4 separate `Script` instances advancing in lockstep from one `GEN[name] (s.w)` call).
 3. Either run `unseen.py` on GPU (~2 s inside the shared scoring process, `S4`, **E1** CPU→GPU rounding), **or** keep it on CPU (`CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=4`, **E0** bit-exact to prior CPU runs) launched in the background in `size-four.sh` concurrently with GPU `evaluate.py` (`~15 s` CPU completely hidden behind `evaluate.py`'s ~100 s -> **0.0 s wall time**!).
 
 **Why unchanged.**

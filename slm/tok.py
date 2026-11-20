@@ -18,7 +18,7 @@ OPS = (READ, WRITE, APPEND, LS, LOAD)
 HARNESS_ONLY = (PAD, BOS, USER, ASST, RES, ERR)  # only the harness may put these in the stream
 
 
-PIECE = re.compile(rb"[A-Za-z]+|[^A-Za-z]", re.S)
+LETTERS = re.compile(rb"[A-Za-z]+")
 # After one of these a word token reads with a space in front; after anything else it reads bare.
 SPACED = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,!?;:)]}%")
 
@@ -39,6 +39,9 @@ class Vocab:
         assert all(w.isascii() and w.isalpha() and w.islower() for w in self.words), "words must be lowercase a-z"
         self.ids = {w.encode(): VOCAB + i for i, w in enumerate(self.words)}
         assert len(self.ids) == len(self.words), "duplicate words"
+        # What `enc` writes for a run of letters that is a listed word, in either of the two spellings it takes: lowercase,
+        # or with a capital first letter (<cap> and the word). Any other run of letters is spelled in bytes.
+        self.spelt = {**{w: (i,) for w, i in self.ids.items()}, **{w.capitalize(): (CAP, i) for w, i in self.ids.items()}}
 
     def __len__(self):
         return len(self.words)
@@ -47,21 +50,27 @@ class Vocab:
         return word.encode() in self.ids
 
     def enc(self, text):
-        data, out = text.encode("utf-8"), []
+        """Every run of letters is looked up once (`spelt`); the bytes between runs are copied as they are. (Until 19
+        November every byte that is not a letter was a match of its own, and a run was lowered and capitalised to be
+        looked up: three quarters of the time the loader's workers spent making a batch. The same ids for every text:
+        build/es1, the check of the exact speed rewrites.)"""
+        data = text.encode("utf-8")
         if not self.ids:
             return list(data)
-        for m in PIECE.finditer(data):
-            t, at = m.group(), m.start()
-            wid = self.ids.get(t.lower()) if t in (t.lower(), t.capitalize()) else None
-            if wid is not None and at:
+        out, last, spelt = [], 0, self.spelt
+        for m in LETTERS.finditer(data):
+            at, end = m.span()
+            if at > last:
+                out.extend(data[last:at])
+            last = end
+            got = spelt.get(m.group())
+            if got is not None and at:
                 if data[at - 1] == 32 and at >= 2 and data[at - 2] in SPACED:
                     out.pop()  # the space is implied by the word token
                 elif data[at - 1] in SPACED:
-                    wid = None  # a word token here would read with a space that is not there
-            if wid is None:
-                out.extend(t)
-            else:
-                out.extend([wid] if t == t.lower() else [CAP, wid])
+                    got = None  # a word token here would read with a space that is not there
+            out.extend(m.group() if got is None else got)
+        out.extend(data[last:])
         return out
 
     def dec(self, ids, specials=True):

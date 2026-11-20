@@ -1216,8 +1216,8 @@ class SLM(nn.Module):
         has = lambda t, r: None if t is None else t[:, r] if r < t.shape[1] else t.new_full(t[:, 0].shape, -1)  # what the data gives pass r
         rows = None  # the tokens that go on after the first D passes, (K, 2): they are run by themselves (`beyond`)
         for r in range(top):
-            if r and not deep and not active.any():  # scoring: every token has stopped, and the passes left would change nothing
-                break
+            if r and not deep and not (active & real).any():  # scoring: every token has stopped, and the passes left would change nothing
+                break  # (padding is never read by a token before it, and its gate is never trained: until 19 November it could keep a pass running)
             if r and rest and not (active & real).any():  # padding is never read by a token before it, so only real tokens count
                 records += [(h, stop, torch.zeros_like(active))] * (D - r)
                 break
@@ -1429,10 +1429,13 @@ class SLM(nn.Module):
     def compile_conv(self, workers=1, whole=False):
         """Compile what training runs most (`torch.compile`).
 
-        By default one pass's blocks (`think`), a small graph that every pass and every batch
-        length shares the shape of: about 50 seconds of compiling the first time and 15 after
-        that (PyTorch keeps compiled graphs in its cache directory between runs), for about a
-        tenth more tokens a second on an RTX 4080.
+        By default one pass's blocks (`think`), a small graph that every pass shares: about 50
+        seconds of compiling the first time and 15 after that (PyTorch keeps compiled graphs in
+        its cache directory between runs), for about a tenth more tokens a second on an RTX 4080.
+        It is compiled twice in a run: for the first batch's shape, and at the second shape once
+        more with the sizes that changed left open, a graph every later shape shares (PyTorch's
+        automatic dynamic shapes; counted on 19 November, build/es1: two graphs for the four
+        lengths of --lens, not four).
         whole: the whole conversation pass (`forward` with `deep`), eight passes and every chunk's
         write unrolled into one graph per batch length: a quarter of the kernel launches and a
         quarter more tokens a second, after about ten minutes of compiling. For very long runs.
