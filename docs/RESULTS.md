@@ -3466,6 +3466,31 @@ every token at the eighth pass also on a model that may run 100 (`build/es1/mist
 about 370 differs in two of `unseen.py`'s four wordings and in `chain-multi`). It is to be fixed
 (the user: "Also fix the scorer even if it's only .3%"), with the compared runs scored again.
 
+**The training step compiled further, adopted (20 November, 08:50; `build/es1/es3/patches/` t03
+to t08, note N283; laps `runs/speed/e1/tree-chain-laps-2026-11-20.txt`).** Four parts of the step
+that still ran operation by operation are compiled (pass 0's chunk writes, the memory sets' pass
+and writes, the end of each pass past the eighth, the rows a pass reads back), and
+`--compile-rows` and `--compile-prelude` are on by default (`--no-compile-rows`,
+`--no-compile-prelude`); the compiled rows step runs in training only, so the in-run evaluations
+score as `evaluate.py` does. `--compile-graphs` is a new switch, off, not yet checked on the card.
+Equal to rounding in 64 bits (32 training and 43 scoring cases: gradients 1.4e-15, weights after
+three steps of AdamW 2.5e-14, scoring 0.0), 102 tests.
+
+Timed on the card with the workers' CPU lock held, 600 steps of each stage from the control's
+first-stage model, the same batches by construction (`--no-adapt`; medians of laps 3 to 6):
+
+| | the tree before | + the two switches | + the chain (the tree now) |
+| --- | --- | --- | --- |
+| first stage, thousands of tokens a second | 148.0 | 164.5 (+11%) | 176.5 (+19%) |
+| second stage | 122.0 | 138.0 (+14%) | 154.0 (+25%) |
+| peak GPU memory, first / second stage | 5.6 / 6.0 GB | 5.5 / 5.9 GB | 5.2 / 5.6 GB |
+| kernels launched a task step / a story step | 9,552 / 3,518 | | 6,757 / 2,690 |
+
+The loss follows the same path lap by lap (story batches agree to 0.01, task batches to 0.07,
+between the tree and the switches as between the tree and the chain). A first start of a code
+version compiles for one to three minutes; `--one-back` does not take the compiled rows step, and
+neither switch applies inside `--compile whole`.
+
 **The rest of the second review's exact rewrites, adopted (20 November; `build/es1/patches/`
 07 to 23, the worker's handoff N279; laps `build/lapsA/out2/`).** All are equal to rounding or to
 the bit in 64 bits (`runs/diag/es1_checks.py`: 32 training and 43 scoring cases; worst weights

@@ -876,6 +876,20 @@ class Overlay(nn.Module):
         add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
         return laid.index_add(0, rows.flatten(), add).view(B, K, dv)
 
+    @exact
+    def write_gathered(self, dM, rows, val, slow, v, scale):
+        """`write`, its read of the overlay a gather and a sum in place of embedding_bag (products and sum in 32 bits or more,
+        as embedding_bag adds them): for the compiled chunk write of training (`SLM.compile_conv`: `quick_write`), where it is
+        a few fused kernels each way, and embedding_bag's backward was 19 launches a chunk on the card (build/es1/es2, 20
+        November). The same numbers to rounding."""
+        B, K, dv = dM.shape
+        laid = dM.reshape(B * K, dv)
+        wide_ = torch.promote_types(laid.dtype, torch.float32)
+        back = (laid[rows.flatten()].view(*rows.shape, dv).to(wide_) * val.to(wide_)[..., None]).sum(-2).to(laid.dtype)
+        step = scale * (v - (slow + back))
+        add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
+        return laid.index_add(0, rows.flatten(), add).view(B, K, dv)
+
 
 class Loaded:
     """The memory sets a batch loads, compacted: (L, keys, dv) for the L sheets that are loaded, with the batch row and the
@@ -1130,16 +1144,26 @@ class SLM(nn.Module):
         `spent`, a list, collects the summed write gates, for the loss.
         """
         x, cis = self._open(idx)
-        y = x + self.passes[0]
-        for blk in self.loop:
-            y = blk(y, cis, self.c.chunk)
-        h, q, z = self.mem.query(y)
+        compiled = torch.is_grad_enabled() and self.quick is not None  # training on the card: the pass and the writes as compiled for
+        if compiled:                                                    # the conversations (build/es1/es2, 20 November): the same numbers to rounding
+            once = self.quick if self.quick_sets is None else self.quick_sets  # (`graphs`: the sets' shapes change, no graph recorded)
+            y, h, q, z = once(x, self.passes[0], torch.ones_like(idx, dtype=torch.bool)[..., None], cis)  # (`think`: every token runs)
+        else:
+            y = x + self.passes[0]
+            for blk in self.loop:
+                y = blk(y, cis, self.c.chunk)
+            h, q, z = self.mem.query(y)
         fold = lambda t: t.unflatten(1, (-1, self.c.chunk))
         kq, kz = fold(_shift(q)), self.mem.each(z, lambda t: fold(_shift(t)))
         v, g = map(fold, self.mem.record(h, idx != PAD))
         if spent is not None:
             spent.append(g.sum())
         dM = q.new_zeros(len(idx), self.c.expand or self.c.dk, self.c.dv)
+        if compiled and self.quick_write is not None and self.c.expand:  # `consolidate` as `plan` and the compiled `write` (`forward`'s pass 0)
+            plan = self.mem.plan(kq, kz, v, g)
+            for s in list(range(kq.shape[1])) * sweeps:
+                dM = self.quick_write(dM, *plan[s])
+            return dM
         for s in list(range(kq.shape[1])) * sweeps:
             dM = self.mem.consolidate(dM, kq[:, s], self.mem.each(kz, lambda t: t[:, s]), v[:, s], g[:, s])
         return dM
@@ -1241,6 +1265,14 @@ class SLM(nn.Module):
             got = place[b, aim[:, 0].clamp(min=0)] * self.aimed[0] + place[b, aim[:, 1].clamp(min=0)] * self.aimed[1]
             back = back + (got * ((aim[:, 0] >= 0) & o)[:, None]).to(h.dtype)
         return back
+
+    def fed_into(self, x, h, b, t, on, given, aim, place, feeds):
+        """x (B, T, d) with `_fed_rows` added at the rows (b, t): in one function, so that training compiles it as one graph
+        (`compile_conv`: `quick_fed`, open sizes; until 20 November about 24 launches a pass and three times that in the
+        backward: build/es1/es2)."""
+        return x.index_put((b, t), self._fed_rows(h, b, t, on, given, aim, place, feeds), accumulate=True)
+
+    quick_fed = None  # set by `compile_conv()`: `fed_into`, compiled
 
     def spots(self, place):
         """Every position's key for being pointed at: `spot` of what the prelude left there and,
@@ -1411,6 +1443,9 @@ class SLM(nn.Module):
         tie = 0 * sum(p.sum() for p in (self.fed, *((self.aimed,) if c.point else ()))) if c.feed and fed is not None else 0
         fold = lambda t: t.unflatten(1, (n, C))  # (B, T, .) -> (B, chunks, C, .)
         think = self.quick if deep and self.quick else self.think  # compiled for training's shapes only: scoring stays as written
+        if think is self.quick and self.quick_sets is not None and not torch.is_grad_enabled():  # (`graphs`: none recorded for scoring)
+            think = self.quick_sets
+        fed_into = self.quick_fed if deep and self.quick_fed else self.fed_into  # (training: `fed`)
         has = lambda t, r: None if t is None else t[:, r] if r < t.shape[1] else t.new_full(t[:, 0].shape, -1)  # what the data gives pass r
         rows = None  # the tokens that go on after the first D passes, (K, 2): they are run by themselves (`beyond`)
         dense = kept = None  # `split`: the rows that explore whole, and their sets
@@ -1441,7 +1476,8 @@ class SLM(nn.Module):
             on = active[..., None]
             lift = self.passes[min(r, D - 1)] + tie if r else self.passes[0]
             if parted:  # the rows that explore whole, then the others' running tokens alone
-                x, h, stop = self._split_pass(x, h, stop, dense, few, lift, cis, active, seen, sets, kept, load_at, near, shared, think)
+                x, h, stop = self._split_pass(x, h, stop, dense, few, lift, cis, active, seen, sets, kept, load_at, near, shared,
+                                              think if self.quick_sets is None else self.quick_sets)  # (`graphs`: rows that change)
             elif few is not None:  # the pass for the running tokens alone (`_rows_pass`)
                 x, h, stop = self._rows_pass(x, h, stop, few, lift, cis, seen, sets, load_at, near, shared)
             else:
@@ -1453,12 +1489,13 @@ class SLM(nn.Module):
                         spent.append(g.sum())
                     dM, seen = q.new_zeros(B, c.expand or c.dk, c.dv), []
                     plan = self.mem.plan(kq, kz, v, g) if overlay and c.expand else None
+                    write = self.quick_write if deep and self.quick_write is not None else self.mem.write  # (training: compiled)
                     for s in range(n):
                         seen.append(dM)
                         if sets is not None:  # sets loaded during this chunk join the overlay before it is consolidated
                             dM = sets.add_to(dM, s) if isinstance(sets, Loaded) else dM + torch.einsum("bs,bskv->bkv", (load_at // C == s).to(sets.dtype), sets)
                         if plan:
-                            dM = self.mem.write(dM, *plan[s])
+                            dM = write(dM, *plan[s])
                         elif overlay:
                             dM = self.mem.consolidate(dM, kq[:, s], kz[:, s], v[:, s], g[:, s])
                     seen = torch.stack(seen, 1)
@@ -1498,8 +1535,7 @@ class SLM(nn.Module):
             if c.feed and r < top - 1 and not (own and deep and far is None) and fed is not None:  # training: the rows the data reads back
                 if r < len(fed) and len(fed[r]):
                     b, t = fed[r].unbind(1)
-                    x = x.index_put((b, t), self._fed_rows(h, b, t, active, thoughts[b, r, :, t], None if points is None or not c.point else points[b, r, :, t], place, feeds),
-                                    accumulate=True)
+                    x = fed_into(x, h, b, t, active, thoughts[b, r, :, t], None if points is None or not c.point else points[b, r, :, t], place, feeds)
             elif c.feed and r < top - 1 and not (own and deep and far is None):
                 back = self.reread(h, table, active, None if thoughts is None else has(thoughts, r).transpose(1, 2), said, feeds)
                 if c.point:
@@ -1637,11 +1673,14 @@ class SLM(nn.Module):
         return new if on is None else torch.where(on[:, None], new, xk)
 
     quick_rows = None  # set by `compile_conv(rows=True)`: `_rows_step`, compiled
+    quick_write = None  # set by `compile_conv()`: `Overlay.write_gathered`, compiled: pass 0's write of a chunk, in training
 
     def _rows_go(self, xk, lift, ck, wins, sees, wi, wj, ww, b, t, own, laid, sets, load_at, pairs, inner, shared, on=None):
-        """A pass of tokens run by themselves: compiled (`quick_rows`) where it can be (training's sets, no `shared`), else as
-        written. -> (K, d)."""
-        if self.quick_rows is not None and shared is None and (sets is None or isinstance(sets, Loaded)) and isinstance(laid, torch.Tensor):
+        """A pass of tokens run by themselves: compiled (`quick_rows`) where it can be (training: its sets, no `shared`), else
+        as written; scoring runs it as written, as evaluate.py does (until 20 November the compiled step ran in a run's own
+        evaluations too: the same numbers to rounding). -> (K, d)."""
+        if self.quick_rows is not None and shared is None and (sets is None or isinstance(sets, Loaded)) and isinstance(laid, torch.Tensor) \
+                and torch.is_grad_enabled():
             pk, pl = pairs if pairs is not None else (None, None)
             return self.quick_rows(xk, lift, ck, wins, sees, wi, wj, ww, laid, own, None if pk is None else sets.compact, pk, pl, inner, on)
         y = self._rows_blocks(xk, lift, ck, wins, sees, wi, wj, ww, on)
@@ -1738,8 +1777,18 @@ class SLM(nn.Module):
         has = lambda g, r: None if g is None else g[b, r, :, t] if r < g.shape[1] else g.new_full((K, g.shape[2]), -1)  # (K, slots) or (K, 2)
         recs, more, heard, shown = [], 0, [], []
         last = thoughts.shape[1] if forced else top - 1  # the last pass there can be
+        after = self.quick_after if forced and said is None and aimed is None else None  # training: a pass's end compiled
         for r in range(start, last + 1):
             xk = self._rows_go(xk, lift, ck, wins, sees, wi, wj, ww, b, t, own, laid, sets, load_at, pairs, inner, shared, on)
+            if after is not None:  # (`_rows_after`: the same numbers to rounding)
+                fd = (feeds or self.feeds()) if c.feed and r < top - 1 else None
+                h, stop, went, xn = after(xk, on, has(thoughts, r), has(points, r) if c.point and fd is not None else None, place, b, fd)
+                recs.append((h, stop, on))
+                more = more + on.sum()
+                if count is not None:
+                    count.index_put_((b, t), on.to(count.dtype), accumulate=True)
+                on, xk = went, xn
+                continue
             h = self.norm(xk)
             stop = self.halt(h).squeeze(-1)
             recs.append((h, stop, on))
@@ -1762,6 +1811,29 @@ class SLM(nn.Module):
                 kept += [kept[-1].new_full(kept[-1].shape, -1).index_put((b, t), m.reshape(K, -1)) for m in mine]
         return x.index_put((b, t), xk.to(x.dtype)), more, (b, t, *(torch.stack(part) for part in zip(*recs)))
 
+    def _rows_after(self, xk, on, given, aim, place, b, feeds):
+        """The end of a forced pass of tokens run by themselves (`beyond` in training), in tensors alone, so that it is
+        compiled as one graph (`compile_conv`: `quick_after`, open sizes): the gate's logit, which tokens go on (those the data
+        has a further step for) and what the next pass reads back of the data's thought and place, as `reread` and
+        `_aim_rows` work it out from given ones. Run as written it was about 30 launches a pass, its backward twice that,
+        for up to 16 passes of a first-stage task batch (build/es1/es2, 20 November). xk (K, d) the states after the pass;
+        on (K,); given (K, slots), aim (K, 2) or None: the data's for this pass; feeds: `feeds()`, or None where nothing is
+        read back after this pass. -> h, stop logits (K,), on after the pass, xk with what is read back added."""
+        h = self.norm(xk)
+        stop = self.halt(h).squeeze(-1)
+        on = on & (given[:, 0] >= 0)
+        if feeds is not None:
+            has = (given >= 0) & on[:, None]
+            back = sum(F.embedding(given[:, k].clamp(min=0), feeds[k]) * has[:, k, None] for k in range(self.c.slots)).to(h.dtype)
+            if aim is not None:
+                at = aim.clamp(min=0)
+                got = place[b, at[:, 0]] * self.aimed[0] + place[b, at[:, 1]] * self.aimed[1]
+                back = back + (got * ((aim[:, 0] >= 0) & on)[:, None]).to(h.dtype)
+            xk = xk + back
+        return h, stop, on, xk
+
+    quick_after = None  # set by `compile_conv()`: `_rows_after`, compiled (open sizes)
+
     def think(self, x, lift, on, cis):
         """A pass's two blocks, and what the pass asks the memory. x (B, T, d); lift: the pass's own
         vector; on (B, T, 1): the tokens still running (stopped ones stay frozen).
@@ -1773,9 +1845,10 @@ class SLM(nn.Module):
         return (y, *self.mem.query(y))
 
     conv = None   # set by `compile_conv(whole=True)`: the conversation pass, compiled
+    quick_sets = None  # set by `compile_conv(graphs=True)`: `think` compiled without CUDA graphs, for the shapes that change
     quick = None  # set by `compile_conv()`: `think`, compiled
 
-    def compile_conv(self, workers=1, whole=False, rows=False, dynamic=None, prelude=False):
+    def compile_conv(self, workers=1, whole=False, rows=False, dynamic=None, prelude=False, graphs=False):
         """Compile what training runs most (`torch.compile`).
 
         By default one pass's blocks (`think`), a small graph that every pass shares: about 50
@@ -1788,6 +1861,11 @@ class SLM(nn.Module):
         whole: the whole conversation pass (`forward` with `deep`), eight passes and every chunk's
         write unrolled into one graph per batch length: a quarter of the kernel launches and a
         quarter more tokens a second, after about ten minutes of compiling. For very long runs.
+        graphs: the pass of training over every token (`quick`) replayed as CUDA graphs (torch.compile's mode
+        "reduce-overhead"): the same compiled kernels, forward and backward, each pass launched as one graph, a graph
+        recorded for each batch shape. The sets' pass, `_split_pass` and scoring, whose shapes change with every batch, keep
+        the same compiled pass without graphs (`quick_sets`). train.py marks each step's start
+        (`torch.compiler.cudagraph_mark_step_begin`). A switch, to be timed on the card (build/es1/es3, 20 November).
         The compiler's default is a worker for every core, each a process of its own: on a
         machine with 15 GB of memory that ended with the kernel killing the run."""
         import torch._inductor.config as inductor
@@ -1796,10 +1874,14 @@ class SLM(nn.Module):
         if whole:
             self.conv = torch.compile(self.forward, fullgraph=True)
         else:  # dynamic: True compiles one graph with open sizes from the start (the default compiles the first shape, then one with open sizes)
-            self.quick = torch.compile(self.think, fullgraph=True, dynamic=dynamic)
-        if prelude:  # the blocks before the loop, in training: a switch, to be timed on the card
+            self.quick = torch.compile(self.think, fullgraph=True, dynamic=dynamic, **({"mode": "reduce-overhead"} if graphs else {}))
+            self.quick_sets = torch.compile(self.think, fullgraph=True, dynamic=dynamic) if graphs else None  # (`graphs`: the same, without graphs)
+            self.quick_write = torch.compile(self.mem.write_gathered, dynamic=dynamic)  # pass 0's chunk writes (build/es1/es2)
+            self.quick_after = torch.compile(self._rows_after, dynamic=True)  # the end of each of `beyond`'s forced passes (build/es1/es2)
+            self.quick_fed = torch.compile(self.fed_into, dynamic=True)  # what each pass reads back at the data's rows (build/es1/es2)
+        if prelude and not whole:  # the blocks before the loop, in training (train.py's default from 20 November: --no-compile-prelude)
             self.quick_pre = torch.compile(self._prelude, fullgraph=True, dynamic=dynamic)
-        if rows:  # a pass of the tokens run by themselves (`beyond`, `_rows_pass`): one graph for any number of them; a switch, to be timed on the card
+        if rows and not whole:  # a pass of the tokens run by themselves in training (`beyond`, `_rows_pass`): one graph for any number of them (train.py's default from 20 November: --no-compile-rows)
             self.quick_rows = torch.compile(self._rows_step, dynamic=True)
 
     def loss(self, idx, weight, think, sheets=None, load_at=None, p_seq=0.5, p_think=0.25, delta=0.1, halt_weight=0.5, write_cost=0.0,

@@ -1,0 +1,53 @@
+The speed worker's chain on the tree (build/es1/es3/patches t03-t08 on HEAD 4f2357b, whose code was 572a79e's; = build/es1/es3/tree7), 20 November 2026, 08:23-08:46.
+Host: the workers' CPU lock held by the main session (build/lapsB/gap5.sh); nothing else on the card. A worker's check ran beside the profile of HEAD until 08:24:50 (its ms are disturbed; its kernel count is not); the laps ran alone.
+
+1. The step profile (build/es1/prof_step.py, fixed batches). HEAD as it trains by default before the adoption (one pass compiled, neither switch):
+least of the laps, ms (plain: one sync a step; phases: a sync between phases):
+  batch 1 task  (12, 2048)   plain     223 | phases     231 = prepare 2  forward 61  loss 50  backward 116  optimizer 2
+  batch 2 task  (12, 2048)   plain     206 | phases     208 = prepare 2  forward 48  loss 55  backward 101  optimizer 2
+  batch 3 task  (6, 4096)    plain     242 | phases     245 = prepare 2  forward 65  loss 56  backward 120  optimizer 2
+  batch 4 story (24, 1024)   plain      73 | phases      77 = prepare 2  forward 26  loss 7  backward 40  optimizer 1
+  batch 5 story (24, 1024)   plain      72 | phases      78 = prepare 2  forward 27  loss 7  backward 40  optimizer 1
+  kernels run on the card             9552  | all 9552
+  kernels run on the card             3518  | all 3518
+
+The chain with --compile-rows --compile-prelude (its defaults):
+least of the laps, ms (plain: one sync a step; phases: a sync between phases):
+  batch 1 task  (12, 2048)   plain     199 | phases     202 = prepare 2  forward 52  loss 47  backward 99  optimizer 2
+  batch 2 task  (12, 2048)   plain     189 | phases     193 = prepare 2  forward 45  loss 52  backward 91  optimizer 2
+  batch 3 task  (6, 4096)    plain     207 | phases     211 = prepare 2  forward 54  loss 52  backward 100  optimizer 2
+  batch 4 story (24, 1024)   plain      58 | phases      62 = prepare 2  forward 21  loss 8  backward 30  optimizer 1
+  batch 5 story (24, 1024)   plain      56 | phases      60 = prepare 2  forward 20  loss 7  backward 30  optimizer 1
+  kernels run on the card             6757  | all 6757
+  kernels run on the card             2690  | all 2690
+
+2. Training laps (runs/diag/laps.sh, 600 steps of each stage from the control's first-stage model runs/exp-mx8-sw, --no-adapt in all three so that
+   every folder draws the same batches: the task / story share of every lap is the same below). head = HEAD; headsw = HEAD with --compile-rows
+   --compile-prelude; chain = tree7 (both switches are its defaults; --compile-graphs off).
+--- stage 1: thousands of tokens a second over 100 steps, lap by lap; the median and the ratios are of laps 3 on
+         head-s1:   80  146  143  160  153  137 | median  148.0k | against the first  +0.0% (+0 +0 +0 +0) | peak 5.6 GB | last loss 0.7757 | load 3.15 at 08:28:22 | another job on the card 0% of the time | the first's batches
+       headsw-s1:   27  166  105  174  173  156 | median  164.5k | against the first +10.9% (-27 +9 +13 +14) | peak 5.5 GB | last loss 0.7745 | load 4.06 at 08:30:29 | another job on the card 0% of the time | the first's batches
+        chain-s1:   27  175  136  181  198  172 | median  176.5k | against the first +19.3% (-5 +13 +29 +26) | peak 5.2 GB | last loss 0.8344 | load 3.75 at 08:33:35 | another job on the card 0% of the time | the first's batches
+--- stage 2: thousands of tokens a second over 100 steps, lap by lap; the median and the ratios are of laps 3 on
+         head-s2:   80  125  121  120  123  125 | median  122.0k | against the first  +0.0% (+0 +0 +0 +0) | peak 6.0 GB | last loss 0.7919 | load 2.04 at 08:36:33 | another job on the card 0% of the time | the first's batches
+       headsw-s2:   19  143  136  138  138  148 | median  138.0k | against the first +13.7% (+12 +15 +12 +18) | peak 5.9 GB | last loss 0.8120 | load 2.16 at 08:38:58 | another job on the card 1% of the time | the first's batches
+        chain-s2:   26  151  153  147  155  156 | median  154.0k | against the first +25.4% (+26 +22 +26 +25) | peak 5.6 GB | last loss 0.7944 | load 1.49 at 08:42:53 | another job on the card 0% of the time | the first's batches
+laps over 08:46:03; load 1.74 1.81 2.38
+
+3. By batch type (runs/diag/laps_bytype.py build/lapsB/out7 head headsw chain):
+--- stage 1
+    head: laps (task/story, k tok/s) 39/61:80 51/49:146 57/43:143 48/52:160 45/55:153 59/41:137 | left out 0 | task batch 238 ms, story batch 90 ms | at 53 task / 47 story: 146k tok/s
+  headsw: laps (task/story, k tok/s) 39/61:27 51/49:166 57/43:105 48/52:174 45/55:173 59/41:156 | left out 1 | task batch 207 ms, story batch 86 ms | at 53 task / 47 story: 164k tok/s
+   chain: laps (task/story, k tok/s) 39/61:27 51/49:175 57/43:136 48/52:181 45/55:198 59/41:172 | left out 1 | task batch 193 ms, story batch 77 ms | at 53 task / 47 story: 178k tok/s
+--- stage 2
+    head: laps (task/story, k tok/s) 52/48:80 52/48:125 55/45:121 55/45:120 53/47:123 47/53:125 | left out 0 | task batch 244 ms, story batch 152 ms | at 53 task / 47 story: 122k tok/s
+  headsw: laps (task/story, k tok/s) 52/48:19 52/48:143 55/45:136 55/45:138 53/47:138 47/53:148 | left out 0 | task batch 257 ms, story batch 85 ms | at 53 task / 47 story: 140k tok/s
+   chain: laps (task/story, k tok/s) 52/48:26 52/48:151 55/45:153 55/45:147 53/47:155 47/53:156 | left out 0 | task batch 196 ms, story batch 123 ms | at 53 task / 47 story: 152k tok/s
+
+4. The loss lap by lap (step:loss): the same path; story batches agree to 0.001-0.01, task batches to 0.01-0.07, between head and headsw as between head and chain.
+head-s1    12100:2.3904 12200:2.3556 12300:0.7471 12400:0.8913 12500:2.3276 12600:0.7757 
+headsw-s1  12100:2.3933 12200:2.3546 12300:0.7410 12400:0.8554 12500:2.3368 12600:0.7745 
+chain-s1   12100:2.3914 12200:2.3552 12300:0.7162 12400:0.9575 12500:2.3261 12600:0.8344 
+head-s2    100:0.6987 200:2.2320 300:1.0065 400:2.2918 500:2.3525 600:0.7919 
+headsw-s2  100:0.6969 200:2.2320 300:0.9832 400:2.2924 500:2.3528 600:0.8120 
+chain-s2   100:0.6957 200:2.2323 300:0.9909 400:2.2914 500:2.3522 600:0.7944 

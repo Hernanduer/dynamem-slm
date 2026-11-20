@@ -252,6 +252,7 @@ Other `train.py` options (`train.py --help` has all of them with their defaults)
 | `--no-adapt` | Do not shift the task mix towards the tasks the model gets wrong |
 | `--head 32`, `--kv-heads 2`, `--mlp 408`, `--point 32`, `--no-feed` | A new model's shape: head width, heads of keys and values shared by the query heads, MLP width, pointer width, no thoughts read back |
 | `--compile whole`, `--no-compile` | One loop pass is compiled unless `--no-compile`; `whole` compiles the whole forward (ten minutes at every start) |
+| `--no-compile-rows`, `--no-compile-prelude`, `--compile-graphs` | On a GPU the pass of tokens run by themselves and the blocks before the loop are compiled for training too (the same numbers to rounding; one to three minutes at a code version's first start); `--compile-graphs` replays the pass over every token as CUDA graphs (not yet checked on the card) |
 | `--no-bf16` | 32-bit forward and backward on a GPU |
 | `--write-cost` | A charge for what the model writes to the overlay (tested, not adopted) |
 

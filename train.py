@@ -253,8 +253,9 @@ def main(argv=None, carried=None):
                     help="from the second pass on, the rows of a task batch that explore whole run as a pass over everything, the other rows' "
                          "running tokens by themselves (SLM.split): the same numbers; a sync a pass")
     ap.add_argument("--one-back", action="store_true", help="every read of a step's overlays shares one backward (Overlay.one_back): the same numbers")
-    ap.add_argument("--compile-rows", action="store_true", help="on a GPU: compile the pass of tokens run by themselves (`beyond`, the later passes of a "
-                                                                  "batch of stories) for any number of them (SLM.quick_rows)")
+    ap.add_argument("--compile-rows", action=argparse.BooleanOptionalAction, default=True,
+                    help="on a GPU: compile the pass of tokens run by themselves in training (`beyond`, the later passes of a batch of "
+                         "stories) for any number of them (SLM.quick_rows; the same numbers to rounding, timed 20 November)")
     ap.add_argument("--alone", type=float, default=SLM.alone,
                     help="a pass after the first is run for its running tokens by themselves where they are at most this share of the batch "
                          "(stories, scoring, and with --split-rows the rows that do not explore): the same numbers either way")
@@ -263,7 +264,10 @@ def main(argv=None, carried=None):
                          "token is calm, nor one where no token can be): fewer random numbers, so the draws after them move (a review's E2-2; the "
                          "same distribution, other draws)")
     ap.add_argument("--compile-dynamic", action="store_true", help="compile the pass with open sizes from the start: one graph for every batch length")
-    ap.add_argument("--compile-prelude", action="store_true", help="compile the blocks before the loop too, for training")
+    ap.add_argument("--compile-graphs", action="store_true", help="replay training's pass over every token as CUDA graphs (torch.compile "
+                    "mode reduce-overhead): the same kernels, fewer launches (SLM.compile_conv)")
+    ap.add_argument("--compile-prelude", action=argparse.BooleanOptionalAction, default=True,
+                    help="compile the blocks before the loop too, for training (the same numbers, timed 20 November)")
     ap.add_argument("--head-block", type=int, default=8192, help="rows the loss head scores at a time (slm.model.HEAD): the same numbers to rounding")
     ap.add_argument("--head-fold", action="store_true", help="the head takes each row's coefficient into its gradient once, inside the compiled "
                                                              "softmax (slm.model.HEAD): the same numbers to rounding")
@@ -324,7 +328,8 @@ def main(argv=None, carried=None):
     model.alone, model.split, model.mem.one_back = a.alone, a.split_rows, a.one_back
     HEAD.update(block=a.head_block, fold=a.head_fold)
     if a.compile != "off" and dev == "cuda" and model.quick is None and model.conv is None:  # (a carried model is compiled already)
-        model.compile_conv(whole=a.compile == "whole", rows=a.compile_rows, dynamic=True if a.compile_dynamic else None, prelude=a.compile_prelude)
+        model.compile_conv(whole=a.compile == "whole", rows=a.compile_rows, dynamic=True if a.compile_dynamic else None, prelude=a.compile_prelude,
+                           graphs=a.compile_graphs)
     assert model.n_params() <= 1_100_000, model.n_params()  # the target is about a million, not a hard cap
     print(f"{model.n_params():,} base weights, {len(tok):,} word tokens, on {dev}")
     if cfg.id_dim:
@@ -442,6 +447,8 @@ def main(argv=None, carried=None):
         # loop learns to be useful; then sequences that obey the halt gate are phased in until 70%.
         fresh = not a.resume or a.start_step  # a run carried on keeps its curriculum; a new run on old weights has none
         p_seq = 1 - (1 - a.p_seq) * min(1.0, max(0.0, (step / a.steps - 0.4) / 0.3)) if fresh else a.p_seq
+        if a.compile_graphs and dev == "cuda":  # a new step for the CUDA graphs: the last step's outputs may be written over
+            torch.compiler.cudagraph_mark_step_begin()
         with standing(model, plan.rows(model.vocab, model.id_scale if cfg.id_dim else None)) if a.swap else nullcontext(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
             loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
                                      write_cost=a.write_cost, thoughts=thoughts, p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
