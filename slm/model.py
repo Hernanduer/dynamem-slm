@@ -50,7 +50,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.attention.bias import causal_lower_right
 
-from .tok import BYTES, PAD, VOCAB, Vocab
+from .tok import ASST, BOS, BYTES, END, EOT, ERR, PAD, RES, USER, VOCAB, Vocab
 
 
 @dataclass
@@ -95,6 +95,15 @@ class Config:
     # from its original). THE place of its value for a new model (train.py --id-scale overrides it). A model keeps its own in its
     # state dict (the buffer `SLM.id_scale`): the test checkpoints of code-sp / code-sf, which have no such key here, load with theirs.
     id_scale: float = 1.0
+    # E1 (19 November, Gemini's review, D125; adopted 20 November): a position whose next token is given (the prompt, a tool's
+    # result: `fed_next`) runs pass 0 and stops, whatever the gate, the curriculum or an exploration draw says, in training,
+    # scoring and chat alike. Off here, as every checkpoint made before it is; a new model has it (train.py's `BASE`).
+    fed_once: bool = False
+    # E2 (20 November, the same review; adopted 20 November): at a pass after the first a running token reads the memory (the
+    # overlay, the sets, its chunk's own writes) only where a gate of its own opens (`SLM.reads`, d + 1 weights; `SLM._read_gate`);
+    # pass 0 always reads and writes. Where it stays shut the read is not made (a token a call, the passes run for tokens alone).
+    # Off here, as every checkpoint made before it is; a new model has it (train.py's `BASE`).
+    mem_gate: bool = False
 
     @property
     def hd(self):
@@ -144,6 +153,47 @@ def unit_tags(n):
 
 
 _CUTS = {}  # (threshold, device) -> its logit, for a threshold given as a number (`stop_cut`, a token a call)
+
+_TURN, _RESULT = (ASST, USER, EOT, BOS), (RES, ERR, END)  # the tokens that open or close a turn's part, and a result's (`fed_next`)
+
+
+def fed_next(idx):
+    """Where the next token is given, not the model's own (`Config.fed_once`): idx (B, T) -> (B, T) bool. Read from the
+    tokens alone, so that every caller of `forward` gets it, and as a token a call gets it (`given_now`): the model's own
+    tokens are those after an <asst> up to its <eot>, a call's (its op, arguments and <end>) among them, a result's
+    (<res> or <err>, its text and its <end>) not. So position t is fed when token t + 1 is not the model's own: in the
+    prompt (and the <asst> that ends it is not fed), at <eot>, at the <end> of a call (a result follows), inside a result
+    (and its <end> is not fed: the model goes on). The data's loss mask is the same (`slm.tasks`: a turn's head 0, a call
+    1, its result 0, the answer and <eot> 1; a story the same), checked over training and test batches (build/e1)."""
+    T = idx.shape[-1]
+    pos = torch.arange(T, device=idx.device).expand_as(idx)
+
+    def last(marks):  # the last of these tokens at or before each position (PAD where none)
+        at = torch.where(torch.isin(idx, torch.tensor(marks, device=idx.device)), pos, -1).cummax(-1).values
+        return torch.where(at >= 0, idx.gather(-1, at.clamp(min=0)), PAD)
+    res = last(_RESULT)
+    before = F.pad(res[..., :-1], (1, 0), value=PAD)
+    return ~((last(_TURN) == ASST) & ~_opens(idx, res, before))
+
+
+def _opens(tok, res, before):
+    """A result is open after this token, or opens with the next: the last of <res>/<err>/<end> so far (`res`) opens one,
+    or this token is the <end> of a call (an <end> where none was open before it, `before`)."""
+    held = lambda t: (t == RES) | (t == ERR)
+    return held(res) | ((tok == END) & ~held(before))
+
+
+def given_now(tok, st):
+    """`fed_next` a token a call: tok (B,), the state of `SLM.step` (it keeps the last turn and result tokens of each
+    stream) -> (B,) bool, True where the next token is given."""
+    turn, res = st.get("turn"), st.get("res")
+    if turn is None:
+        turn, res = torch.full_like(tok, PAD), torch.full_like(tok, PAD)
+    before = res
+    turn = torch.where(torch.isin(tok, torch.tensor(_TURN, device=tok.device)), tok, turn)
+    res = torch.where(torch.isin(tok, torch.tensor(_RESULT, device=tok.device)), tok, res)
+    st["turn"], st["res"] = turn, res
+    return ~((turn == ASST) & ~_opens(tok, res, before))
 
 
 def stop_cut(thr, device):
@@ -262,9 +312,9 @@ class Block(nn.Module):
         x = x + self.proj(att.transpose(1, 2).flatten(2))
         return x + self.out(F.gelu(self.fc(self.n2(x))))
 
-    def forward(self, x, cis, C):
+    def forward(self, x, cis, C, mlp=True):
         """Whole sequence at once: each chunk of C tokens attends to itself, causally, and to the
-        chunk before.
+        chunk before. mlp=False: the attention alone, x + its projection (`SLM.thin_mlp`: the MLP is `mlp`, for some tokens).
 
         No mask tensor is built. A sequence's first chunk has no chunk before it and is run on
         its own, causal over its own C keys. The others attend over 2C keys (the chunk before,
@@ -288,7 +338,13 @@ class Block(nn.Module):
                 bias = causal_lower_right(C, 2 * C)
             rest = F.scaled_dot_product_attention(q[:, :, 1:].transpose(1, 2).flatten(0, 1), k, v, attn_mask=bias, enable_gqa=shared)
             att = torch.cat((att, rest.unflatten(0, (B, n - 1)).transpose(1, 2)), 2)
+        if not mlp:
+            return x + self.proj(att.flatten(2, 3).transpose(1, 2).flatten(2))
         return self.finish(x, att.flatten(2, 3))
+
+    def mlp(self, x):
+        """The MLP of `finish`, with its residual: x is the state after the attention's projection was added."""
+        return x + self.out(F.gelu(self.fc(self.n2(x))))
 
     def step(self, x, cis, add):
         """One new token per stream. add: given the token's keys|values (B, g, 1, 2 * hd), files
@@ -1042,6 +1098,10 @@ class SLM(nn.Module):
         if c.feed:
             nn.init.zeros_(self.says.weight)
             nn.init.constant_(self.says.bias, -4.0)  # start out saying no thoughts
+        if c.mem_gate:  # (E2) made last, so that every other weight starts as it did; it starts open everywhere (`_read_gate`)
+            self.reads = nn.Linear(c.d, 1)
+            nn.init.zeros_(self.reads.weight)
+            nn.init.constant_(self.reads.bias, 3.0)
 
     @property
     def tok(self):
@@ -1381,7 +1441,7 @@ class SLM(nn.Module):
         return (got * has[..., None]).to(h.dtype)
 
     def forward(self, idx, overlay=True, thr=0.5, explore=None, deep=False, sets=None, load_at=None, spent=None, thoughts=None, said=None,
-                cis=None, points=None, aimed=None, rest=False, far=None, head=True, fed=None, keyed=True, count=None):
+                cis=None, points=None, aimed=None, rest=False, far=None, head=True, fed=None, keyed=True, count=None, once=None):
         """Teacher-forced pass over whole conversations. idx: (B, T), T a multiple of the chunk size.
 
         thr      a token halts once the gate's stop probability exceeds this; a float or (B, T).
@@ -1422,6 +1482,10 @@ class SLM(nn.Module):
                  as reading back every position, which adds nothing elsewhere. An empty list: nothing is read back at all.
         keyed    False: nothing in the batch is pointed at or scored on a place (no `points` rows): no key for being pointed
                  at is made, and None stands in its place.
+        once     (B, T) bool: positions that run pass 0 and stop, whatever `thr` and `explore` say. With `Config.fed_once`
+                 they are the positions whose next token is given (`fed_next`), worked out here where the caller gives none.
+                 In a training batch of tasks the passes after the first are then run for the running tokens alone
+                 (`_rows_pass`) where they are at most `alone_fed` of the batch.
         """
         c, (B, T), dev = self.c, idx.shape, idx.device
         C, n, table = c.chunk, idx.shape[1] // c.chunk, self.table() if head or not deep or thoughts is None else None
@@ -1434,6 +1498,8 @@ class SLM(nn.Module):
         if sets is not None and not overlay:
             sets = None
         active, real = torch.ones(B, T, dtype=torch.bool, device=dev), idx != PAD
+        if once is None and c.fed_once:
+            once = fed_next(idx)
         cut, passes, records = stop_cut(thr, dev), 0, []
         feeds = self.feeds() if c.feed and reads else None
         # With `fed`, what a pass reads back is added at the rows that have something; the weights that make it (`fed`, `aimed`)
@@ -1445,12 +1511,15 @@ class SLM(nn.Module):
         think = self.quick if deep and self.quick else self.think  # compiled for training's shapes only: scoring stays as written
         if think is self.quick and self.quick_sets is not None and not torch.is_grad_enabled():  # (`graphs`: none recorded for scoring)
             think = self.quick_sets
+        thin_pass = self.quick_thin if deep and self.quick_thin else self.thin_pass  # (`thin_fed`)
         fed_into = self.quick_fed if deep and self.quick_fed else self.fed_into  # (training: `fed`)
         has = lambda t, r: None if t is None else t[:, r] if r < t.shape[1] else t.new_full(t[:, 0].shape, -1)  # what the data gives pass r
         rows = None  # the tokens that go on after the first D passes, (K, 2): they are run by themselves (`beyond`)
         dense = kept = None  # `split`: the rows that explore whole, and their sets
+        going = None  # (`thin_once`) the tokens that ran pass 1, (b, t): the later passes' thin rows, with no look at the card
         for r in range(top):
             few = None  # the real tokens still running, (b, t), where the pass is run for them alone
+            thin = None  # (`thin_fed`) the tokens still running, (b, t), where only they work out the memory's key code
             parted = False  # the pass is run in two parts (`_split_pass`)
             if r and r < D and deep and not rest and self.split and explore is not None:  # a training batch of tasks
                 if dense is None:
@@ -1468,6 +1537,18 @@ class SLM(nn.Module):
                     break  # (until 19 November scoring looked at padding too, which could keep a pass running)
                 if r < D and len(b) <= max(64, B * T * self.alone):
                     few = (b, t)
+            elif r and r < D and deep and once is not None and not parted and (self.alone_fed or self.thin_fed) and not torch.compiler.is_compiling():
+                # A training batch of tasks with the fed positions held to pass 0 (`Config.fed_once`): only the tokens the model
+                # produces run on, a sixth of a batch where all of them explore (the first stage's curriculum).
+                if going is not None:  # the tokens that ran pass 1, kept (`thin_once`): those that stopped since are held as they are
+                    thin = going
+                else:
+                    b, t = active.nonzero(as_tuple=True)  # (padding is fed: it stopped with the prompt)
+                    if len(b) and len(b) <= max(64, B * T * self.alone_fed):  # (none running, which p_think's draw makes rare: the pass over everything, as before)
+                        few = (b, t)
+                    elif len(b) and self.thin_fed and c.expand:
+                        thin = (b, t)
+                        going = thin if self.thin_once else None
             if r >= D:
                 rows = far if deep else (active & real).nonzero()
                 if deep or len(rows) <= max(64, B * T // 32):
@@ -1481,7 +1562,10 @@ class SLM(nn.Module):
             elif few is not None:  # the pass for the running tokens alone (`_rows_pass`)
                 x, h, stop = self._rows_pass(x, h, stop, few, lift, cis, seen, sets, load_at, near, shared)
             else:
-                y, h, q, z = think(x, lift, on, cis)
+                if thin is not None:  # the blocks over everything, the key code of the running tokens alone (`thin_fed`)
+                    y, h, q, z = thin_pass(x, lift, cis, on, *thin)
+                else:
+                    y, h, q, z = think(x, lift, on, cis)
                 if r == 0:  # the overlay as each chunk sees it: everything written by the chunks before
                     kq, kz = fold(_shift(q)), self.mem.each(z, lambda t: fold(_shift(t)))  # write keys: the token before
                     v, g = map(fold, self.mem.record(h, real))
@@ -1512,6 +1596,8 @@ class SLM(nn.Module):
                 if near is not None:  # ... and the chunk's own writes so far: through `o` once
                     parts.append(self.mem.nearby(self.mem.each(z, one), *near[:3]).unflatten(0, (B, n)))
                 got = self.mem.out(fold(q), parts)
+                if r and c.mem_gate:  # (E2) a pass after the first: the read counts where the token's gate opens
+                    got = got * self._read_gate(y, on).unflatten(1, (n, C))
                 x = torch.where(on, y + got.flatten(1, 2), x)
                 h = self.norm(x)
                 stop = self.halt(h).squeeze(-1)
@@ -1532,6 +1618,8 @@ class SLM(nn.Module):
                 if explore is not None:
                     halt = halt & ~explore
                 active = active & ~halt
+            if not r and once is not None:  # the fed positions stop after pass 0 (`Config.fed_once`)
+                active = active & ~once
             if c.feed and r < top - 1 and not (own and deep and far is None) and fed is not None:  # training: the rows the data reads back
                 if r < len(fed) and len(fed[r]):
                     b, t = fed[r].unbind(1)
@@ -1655,10 +1743,12 @@ class SLM(nn.Module):
             parts.append(nearby_rows_scatter(self.mem, z, cut))
         return self.mem.out(q[0], parts)  # through `o` once
 
-    def _rows_step(self, xk, lift, ck, wins, sees, wi, wj, ww, laid, own, compact, pk, pl, cut, on=None):
+    def _rows_step(self, xk, lift, ck, wins, sees, wi, wj, ww, laid, own, compact, pk, pl, cut, on=None, gated=False):
         """`_rows_blocks` and `_rows_mem` for training's sets (`Loaded`: compact (L, keys, dv), pairs pk, pl) or none, in
         tensors alone, so that it can be compiled (`compile_conv(rows=True)`: `quick_rows`, one graph for any number of
-        tokens). -> the states after the pass, (K, d) (those not `on` as they were)."""
+        tokens). -> the states after the pass, (K, d) (those not `on` as they were). gated: with `Config.mem_gate`, in
+        training, the read counts where the token's gate opens (`_read_gate`); -> the states and the gate's numbers for the
+        loss (build/es1/es2, 20 November: until then the compiled step was not used with the gate)."""
         y = self._rows_blocks(xk, lift, ck, wins, sees, wi, wj, ww, on)
         _, q, z = self.mem.query(y[None])
         z = self.mem.each(z, lambda part: part[0])
@@ -1669,8 +1759,13 @@ class SLM(nn.Module):
             parts.append(got.new_zeros(len(xk), dv).index_add(0, pk, got))
         if cut is not None:
             parts.append(nearby_rows_scatter(self.mem, z, cut))
-        new = y + self.mem.out(q[0], parts)
-        return new if on is None else torch.where(on[:, None], new, xk)
+        got, counts = self.mem.out(q[0], parts), None
+        if gated:
+            gate, counts = self._read_gate_parts(y, None if on is None else on[:, None])
+            got = got * gate
+        new = y + got
+        new = new if on is None else torch.where(on[:, None], new, xk)
+        return (new, counts) if gated else new
 
     quick_rows = None  # set by `compile_conv(rows=True)`: `_rows_step`, compiled
     quick_write = None  # set by `compile_conv()`: `Overlay.write_gathered`, compiled: pass 0's write of a chunk, in training
@@ -1682,12 +1777,104 @@ class SLM(nn.Module):
         if self.quick_rows is not None and shared is None and (sets is None or isinstance(sets, Loaded)) and isinstance(laid, torch.Tensor) \
                 and torch.is_grad_enabled():
             pk, pl = pairs if pairs is not None else (None, None)
+            if self.c.mem_gate:  # (E2's gate: in training, inside the compiled step)
+                new, counts = self.quick_rows(xk, lift, ck, wins, sees, wi, wj, ww, laid, own, None if pk is None else sets.compact, pk, pl, inner, on, True)
+                if self._reads is not None:
+                    self._reads.append(counts)
+                return new
             return self.quick_rows(xk, lift, ck, wins, sees, wi, wj, ww, laid, own, None if pk is None else sets.compact, pk, pl, inner, on)
         y = self._rows_blocks(xk, lift, ck, wins, sees, wi, wj, ww, on)
-        new = y + self._rows_mem(y, b, t, own, laid, sets, load_at, pairs, inner, shared)
+        if not self.c.mem_gate:
+            new = y + self._rows_mem(y, b, t, own, laid, sets, load_at, pairs, inner, shared)
+        elif torch.is_grad_enabled():  # (E2) training: every read is made, and counts where the gate opens (its gradient needs them)
+            new = y + self._rows_mem(y, b, t, own, laid, sets, load_at, pairs, inner, shared) * self._read_gate(y, None if on is None else on[:, None])
+        else:  # (E2) the reads of the tokens whose gate opens, and no other
+            k = ((self._read_gate(y)[:, 0] > 0) & (True if on is None else on)).nonzero()[:, 0]
+            new = y
+            if len(k):
+                part = None if pairs is None else sets.pairs(b[k], t[k])
+                cut = None if inner is None else tuple(p.index_select(0, k) for p in inner)
+                yk = y.index_select(0, k)
+                new = y.index_copy(0, k, yk + self._rows_mem(yk, b[k], t[k], own[k], laid, sets, load_at, part, cut, shared))
         return new if on is None else torch.where(on[:, None], new, xk)
 
     alone = 1 / 32  # a pass after the first is run for its running tokens alone where they are at most this share of the batch (0: never)
+    alone_fed = 1 / 32  # the same in a training batch of tasks with `Config.fed_once` (train.py --alone-fed; 0: never there)
+    # Above it (code-e1b, 20 November): with `fed_once` a fifth of a task batch runs the passes after the first, and run alone
+    # each running token kept its own copy of its window's keys|values (`_windows`: 256 positions a token, 4.5 GB over the
+    # passes on the card at a fifth). There the pass runs its blocks over everything, as the dense pass does, and only the
+    # running tokens work out the memory's key code (`_thin_query`: the 168 x 4096 expansion and its top units, about half
+    # of a later pass's arithmetic); the reads are made as in the dense pass, from codes that are empty at the stopped
+    # tokens (train.py --thin-fed / --no-thin-fed). The same numbers either way.
+    thin_fed = True
+    # With `thin_fed`, the running tokens are looked up once, at pass 1, and kept for the passes after it (build/es1/es2, 20 November):
+    # until then each of passes 1-7 asked the card which tokens still ran (`nonzero`, a wait for the card each). A token that
+    # stops at a later pass stays in the rows, held as it is (`blocks_rows`' `on`, and the pass's `where`, as a pass over
+    # everything holds it): the same numbers to rounding (train.py --no-thin-once: a look each pass, as before).
+    thin_once = True
+
+    def _thin_query(self, y, b, t):
+        """`Overlay.query` of the states y (B, T, d) with the key code worked out for the tokens (b, t) alone; the others get
+        an empty code (unit 0 at weight 0), which every read turns into 0. -> h, q, (unit indices, unit weights)."""
+        h = self.mem.norm(y.to(self.mem.q.weight.dtype))
+        q = F.normalize(self.mem.q(h), dim=-1)
+        idx, val = self.mem.code(q[b, t])
+        shape = (*q.shape[:2], idx.shape[-1])
+        return h, q, (idx.new_zeros(shape).index_put((b, t), idx), val.new_zeros(shape).index_put((b, t), val))
+
+    def blocks(self, x, lift, on, cis):
+        """`think` without the memory's query (`thin_fed`): a pass's two blocks. -> the states after them."""
+        y = x + lift
+        for blk in self.loop:
+            y = torch.where(on, blk(y, cis, self.c.chunk), y)
+        return y
+
+    thin_mlp = False  # with `thin_fed`: the MLPs too run for the running tokens alone (`blocks_rows`; train.py --thin-mlp); the same numbers
+
+    def blocks_rows(self, x, lift, cis, b, t, on=None):
+        """`blocks` for the running tokens (b, t) (K,): every position's attention (its keys are needed), the MLPs for these
+        alone; the others stay as they were, as `blocks` leaves them. on (B, T, 1): the tokens still running, where (b, t)
+        holds some that have stopped (`thin_once`): those stay as they were too. -> the states after the blocks."""
+        y = x + lift
+        keep = None if on is None else on[b, t]
+        for blk in self.loop:
+            new = blk.mlp(blk(y, cis, self.c.chunk, mlp=False)[b, t])
+            y = y.index_put((b, t), new if keep is None else torch.where(keep, new, y[b, t]))
+        return y
+
+    def thin_pass(self, x, lift, cis, on, b, t):
+        """A pass after the first with `thin_fed`: its blocks (`blocks_rows` with `thin_mlp`, else `blocks`) and the memory's
+        query of the running tokens (`_thin_query`) in one function, compiled as one graph (`compile_conv`: `quick_thin`).
+        Until 20 November the query ran as written, 36 launches a pass on the card and twice that in its backward (build/es1/es2).
+        -> the states after the blocks, h, q, (unit indices, unit weights)."""
+        y = self.blocks_rows(x, lift, cis, b, t, on) if self.thin_mlp else self.blocks(x, lift, on, cis)
+        return (y, *self._thin_query(y, b, t))
+
+    quick_thin = None  # set by `compile_conv()`: `thin_pass`, compiled (open sizes)
+
+    _reads = None  # inside `loss` with `Config.mem_gate`: per pass after the first, (sum of read probabilities, reads, tokens running)
+
+    def _read_gate(self, y, on=None):
+        """`Config.mem_gate` (E2): whether a running token reads the memory after a pass's blocks, at a pass after the first.
+        y (..., d): the states after the blocks; on (..., 1) or None: the tokens running (for the loss's count). -> (..., 1):
+        1 to read, 0 not, from the gate's logit on the memory's norm of y (the h `Overlay.query` makes): open above 0. With
+        gradients it is the straight-through estimate (forward 1 or 0 exactly, backward the read probability's gradient),
+        and `loss` gets the read probabilities for its cost (train.py --read-cost)."""
+        gate, counts = self._read_gate_parts(y, on)
+        if counts is not None and self._reads is not None:
+            self._reads.append(counts)
+        return gate
+
+    def _read_gate_parts(self, y, on=None):
+        """`_read_gate` with the loss's numbers returned, not recorded: for a compiled step (`_rows_step`, gated), which keeps
+        no list. -> the gate (..., 1), and with gradients (sum of read probabilities, reads, tokens running), else None."""
+        g = self.reads(self.mem.norm(y.to(self.mem.q.weight.dtype)))
+        shut = (g > 0).to(y.dtype)
+        if not torch.is_grad_enabled():
+            return shut, None
+        p = torch.sigmoid(g)
+        w = torch.ones_like(p) if on is None else on.to(p.dtype)
+        return shut + (p - p.detach()).to(y.dtype), torch.stack(((p * w).sum(), (shut.to(p.dtype) * w).sum(), w.sum()))
 
     def _rows_pass(self, x, h, stop, few, lift, cis, seen, sets, load_at, near, shared=None):
         """One of the first `max_loops` passes, after the first, for the real tokens that still run (`few`, (b, t)) alone, where
@@ -1733,7 +1920,8 @@ class SLM(nn.Module):
             if near is not None:
                 one = lambda t: t.flatten(0, 1)
                 parts.append(self.mem.nearby((one(idx), one(val)), near[0], near[1].index_select(0, chunks), near[2].index_select(0, chunks), chunks).unflatten(0, (len(dense), n)))
-            xd = torch.where(on, y + self.mem.out(fold(q), parts).flatten(1, 2), xd)
+            got = self.mem.out(fold(q), parts).flatten(1, 2)
+            xd = torch.where(on, y + (got * self._read_gate(y, on) if c.mem_gate else got), xd)  # (E2: where the gate opens)
             hd = self.norm(xd)
             x, h, stop = x.index_copy(0, dense, xd), h.index_copy(0, dense, hd), stop.index_copy(0, dense, self.halt(hd).squeeze(-1))
         if few is not None:
@@ -1876,6 +2064,7 @@ class SLM(nn.Module):
         else:  # dynamic: True compiles one graph with open sizes from the start (the default compiles the first shape, then one with open sizes)
             self.quick = torch.compile(self.think, fullgraph=True, dynamic=dynamic, **({"mode": "reduce-overhead"} if graphs else {}))
             self.quick_sets = torch.compile(self.think, fullgraph=True, dynamic=dynamic) if graphs else None  # (`graphs`: the same, without graphs)
+            self.quick_thin = torch.compile(self.thin_pass, dynamic=True)  # (compiled at its first call: `thin_fed`; open sizes, for the running tokens)
             self.quick_write = torch.compile(self.mem.write_gathered, dynamic=dynamic)  # pass 0's chunk writes (build/es1/es2)
             self.quick_after = torch.compile(self._rows_after, dynamic=True)  # the end of each of `beyond`'s forced passes (build/es1/es2)
             self.quick_fed = torch.compile(self.fed_into, dynamic=True)  # what each pass reads back at the data's rows (build/es1/es2)
@@ -1886,7 +2075,7 @@ class SLM(nn.Module):
 
     def loss(self, idx, weight, think, sheets=None, load_at=None, p_seq=0.5, p_think=0.25, delta=0.1, halt_weight=0.5, write_cost=0.0,
              thoughts=None, p_chain=0.0, says_weight=0.5, slot_weight=1.0, block=None, sheets_used=None, regret=0.0, rest=False, loads=None,
-             points=None, point_rows=None, point_weight=1.0, calm=None, far=None, calm_cost=0.0, fed_rows=None):
+             points=None, point_rows=None, point_weight=1.0, calm=None, far=None, calm_cost=0.0, fed_rows=None, read_cost=0.0):
         """Training loss. weight: (B, T) per-target-token weight (0 on padding).
         think: (B, T) bool, positions whose next token the model must produce (the rest it only reads).
         sheets: (B, S, n * chunk) fact sheets whose memory sets the conversations load at load_at (B, S).
@@ -1974,13 +2163,22 @@ class SLM(nn.Module):
         none, nothing is read back, pointed at or reshuffled for a later slot (a batch of stories), and the weights that only
         those parts use get a gradient of zero, as they did when those parts ran on nothing (AdamW decays a weight whose
         gradient is zero and skips one that has none). The vectors and tables are made once a step (`_held`).
+        read_cost: with `Config.mem_gate` (E2), this times the mean probability with which the running tokens of the passes
+        after the first read the memory (`_read_gate`): a read has to earn its place. The statistics then hold "reads", the
+        share of those that read.
         """
         self._held = None if self.conv else {}  # (the whole pass compiled keeps to the plain path)
+        self._reads = [] if self.c.mem_gate else None
         try:
-            return self._loss(idx, weight, think, sheets, load_at, p_seq, p_think, delta, halt_weight, write_cost, thoughts, p_chain, says_weight, slot_weight, block,
-                              sheets_used, regret, rest, loads, points, point_rows, point_weight, calm, far, calm_cost, fed_rows)
+            loss, stats = self._loss(idx, weight, think, sheets, load_at, p_seq, p_think, delta, halt_weight, write_cost, thoughts, p_chain, says_weight, slot_weight, block,
+                                     sheets_used, regret, rest, loads, points, point_rows, point_weight, calm, far, calm_cost, fed_rows)
+            if self._reads:  # (E2) `read_cost` times the mean read probability of the running tokens at the passes after the first
+                p, opened, n = torch.stack(self._reads).sum(0)
+                loss = loss + read_cost * p / n.clamp(min=1)
+                stats["reads"] = (opened / n.clamp(min=1)).detach()  # the share of those that read
+            return loss, stats
         finally:
-            self._held = None
+            self._held = self._reads = None
 
     def _loss(self, idx, weight, think, sheets, load_at, p_seq, p_think, delta, halt_weight, write_cost, thoughts, p_chain, says_weight, slot_weight, block,
               sheets_used, regret, rest, loads, points, point_rows, point_weight, calm, far, calm_cost, fed_rows):
@@ -1992,6 +2190,9 @@ class SLM(nn.Module):
             explore = explore | ((at[:, 0, 0] >= 0) & (torch.rand(idx.shape, device=dev) < p_chain))
         if calm is not None:
             explore = explore & ~calm
+        once = fed_next(idx) if c.fed_once else None  # positions whose next token is given: pass 0 alone, never explored (`Config.fed_once`)
+        if once is not None:
+            explore = explore & ~once
         spent = []
         sets = None if sheets is None else compact_sets(self, sheets, load_at, spent, sheets_used, loads)  # `loads`: `slm.data.loads`, like `sheets_used`
         given = at if at is not None else torch.full((len(idx), D - 1, c.slots, idx.shape[1]), -1, device=dev)
@@ -2015,7 +2216,7 @@ class SLM(nn.Module):
         h, stop, ran, table, *keys = (self.conv if self.conv and far is None else self)(idx, explore=explore, deep=True, sets=sets, load_at=load_at, spent=mine, thoughts=given,
                                                          cis=rope(0, idx.shape[1], c.hd, dev), points=aim, **({"rest": True} if rest and not self.conv else {}),
                                                          **({} if far is None else {"far": far}),
-                                                         **({} if self.conv else {"head": not (c.words and c.small_emb), "fed": fed, "keyed": keyed}))
+                                                         **({} if self.conv else {"head": not (c.words and c.small_emb), "fed": fed, "keyed": keyed, "once": once}))
         idle = []  # weights that only parts not run here use: they get a gradient of zero, as when those parts ran on nothing
         if not keyed:
             idle += [self.spot.weight, self.aim.weight] + [p for name in ("after", "none", "aim_gain", "spot_gain", "aim_scale") if hasattr(self, name)
@@ -2099,6 +2300,8 @@ class SLM(nn.Module):
             last = ran.sum(0) - 1  # (B, T): the last pass a token ran (the passes a token runs are the first ones)
             left = (last - torch.arange(R, device=dev)[:, None, None])[:len(stop)]  # the passes it ran after pass r
             own = ran[:len(stop)] & (calm & real & (w > 0) & ~steps.any(0))  # every pass after which the gate decided for such a position
+            if once is not None:  # (not at a fed position: nothing is decided there, it stops after pass 0)
+                own = own & ~once
             went = ((left > 0) & own).to(stop.dtype)  # it went on after pass r, by its own gate
             net = (ce - ce.gather(0, last.clamp(min=0)[None]))[:len(stop)].detach() - calm_cost * left  # what going on bought, less the passes' cost
             quiet = wide(self.halt(h[:len(stop)].detach()).squeeze(-1))  # the gate's logit there, with no gradient into the layers
@@ -2162,6 +2365,8 @@ class SLM(nn.Module):
         streams: the logits of those alone (the streams that take the model's next token: `harness.run`), (len(head), V).
         st["each"], where the caller puts it ((B, 2), long): each stream's loop passes and tokens, added to as `passes` and
         `tokens` are (`evaluate.closed_loop` scores a column from some streams of another).
+        With `Config.fed_once` a token whose next token is given (`given_now`, from the tokens fed so far: st["turn"],
+        st["res"]) runs pass 0 alone, as `forward` runs it.
 
         What a token leaves for later ones to attend to or point at is computed once and kept in
         the state: each block's keys|values, (B, passes, g, 2 * chunk, 2 * hd), and with `point`
@@ -2224,6 +2429,7 @@ class SLM(nn.Module):
             here = F.rms_norm(x, x.shape[-1:])
             place, keys, origin = kept("place", here), kept("spot", self.spots(here)), st["pos"] - n  # the position the window starts at
         active, real = torch.ones(len(tok), 1, dtype=torch.bool, device=tok.device), (tok != PAD)[:, None]
+        once = given_now(tok, st)[:, None] if c.fed_once else None  # streams whose next token is given: pass 0 alone (`Config.fed_once`)
         cut = stop_cut(thr, tok.device).reshape(-1, 1)
         st["tokens"] = st["tokens"] + real.sum()
         if "each" in st:
@@ -2251,18 +2457,23 @@ class SLM(nn.Module):
                 if bare:  # (the memory adds nothing: `y + 0`)
                     x = x.index_copy(0, few, y.to(x.dtype))
                 else:
-                    h, q, code = self.mem.query(y)
-                    got = self.mem.pick(q[:, 0], self.mem.each(code, lambda part: part[:, 0]), st["dM"], few)[:, None]
-                    if c.near and overlay and near is not None:
-                        writes, weigh, err = near
-                        got = got + self.mem.o(self.mem.nearby_now(code, self.mem.each(writes, lambda part: part.index_select(0, few)), weigh.index_select(0, few), err.index_select(0, few)))
-                    x = x.index_copy(0, few, (y + got).to(x.dtype))
+                    k = (self._read_gate(y)[:, 0, 0] > 0).nonzero()[:, 0] if c.mem_gate else None  # (E2) the streams whose gate opens
+                    rd, yr = (few, y) if k is None else (few.index_select(0, k), y.index_select(0, k))
+                    if len(rd):
+                        h, q, code = self.mem.query(yr)
+                        got = self.mem.pick(q[:, 0], self.mem.each(code, lambda part: part[:, 0]), st["dM"], rd)[:, None]
+                        if c.near and overlay and near is not None:
+                            writes, weigh, err = near
+                            got = got + self.mem.o(self.mem.nearby_now(code, self.mem.each(writes, lambda part: part.index_select(0, rd)), weigh.index_select(0, rd), err.index_select(0, rd)))
+                        y = yr + got if k is None else y.index_copy(0, k, yr + got)
+                    x = x.index_copy(0, few, y.to(x.dtype))
             else:
                 y = x + self.passes[min(r, D - 1)]
                 for b, blk in enumerate(self.loop, first):
                     y = torch.where(on, blk.step(y, cis, held(b, r)), y)
                 filed.fill_(min(r + 1, D))
-                if not bare:
+                shut = None if not (r and c.mem_gate) or bare else self._read_gate(y)  # (E2) at a pass after the first: who reads
+                if not bare and (shut is None or shut.any()):
                     h, q, code = self.mem.query(y)
             if few is not None or bare:  # (no overlay: nothing is kept to be written, and nothing is read)
                 if bare and few is None:
@@ -2274,11 +2485,13 @@ class SLM(nn.Module):
                     st["near"] = self.mem.near_add(st.get("near"), new[1], new[3], self.mem.miss(new[0], new[1], new[2], st["dM"]), C)
                 st["buf"].append(new)
                 st["key"] = (q, code)  # a sparse code stays sparse: the chunk's write then touches its few rows only
-            if few is None and not bare:
+            if few is None and not bare and shut is not None and not shut.any():
+                x = torch.where(on, y, x)  # (E2) no stream reads at this pass
+            elif few is None and not bare:
                 got = self.mem.read(q, code, st["dM"])
                 if c.near and overlay and near is not None:
                     got = got + self.mem.o(self.mem.nearby_now(code, *near))
-                x = torch.where(on, y + got, x)
+                x = torch.where(on, y + (got if shut is None else got * shut), x)
             st["passes"] = st["passes"] + (active & real).sum()
             if "each" in st:
                 st["each"][:, 0] += (active & real)[:, 0]
@@ -2288,6 +2501,8 @@ class SLM(nn.Module):
                 active = active & self.onward(h, stop, cut) & real
             else:
                 active = active & ~(stop > cut)
+            if not r and once is not None:
+                active = active & ~once
             going = active[:, 0].nonzero()[:, 0]
             if c.feed and r < top - 1 and not len(going):  # every stream has stopped: no thought is read back and no place
                 if said is not None:

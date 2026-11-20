@@ -29,7 +29,8 @@ def split_model(words=("sun", "is", "yellow", "cat", "dog"), seed=0, **kw):
 def test_a_new_model_has_the_split_table_and_swap_training():
     """What train.py builds with no options: rows 80 wide, the last 32 a name tag of length `Config.id_scale`, and swap
     training of 64 rows a batch: 1,013,855 base weights, 9,728 more than the table of before (16 more numbers a row for
-    the 272 byte and protocol rows and through `word` and `word_in`); the tags and their length are buffers. --id-dim 0
+    the 272 byte and protocol rows and through `word` and `word_in`; from 20 November 1,014,024 with E2's read gate, d + 1
+    weights); the tags and their length are buffers. --id-dim 0
     is the tree before (64 wide, no swap); a checkpoint keeps its own table and refuses another."""
     from slm.tasks import SLOTS, STEPS
     from train import BASE, SWAP, TABLE, word_table
@@ -50,10 +51,11 @@ def test_a_new_model_has_the_split_table_and_swap_training():
             word_table(old=had, **bad)
     with pytest.raises(AssertionError):
         word_table(old=before, id_scale=1.0)
-    built = dict(**BASE, small_emb=True, expand=4096, words=len(WORDS), in_proj=True, head=32, kv_heads=2, mlp=408, max_loops=STEPS + 1, cap=100,
+    built = dict(**{**BASE, "mem_gate": False}, small_emb=True, expand=4096, words=len(WORDS), in_proj=True, head=32, kv_heads=2, mlp=408, max_loops=STEPS + 1, cap=100,
                  slots=SLOTS, feed=True, point=32, ahead=True, nowhere=True)
     new, old = SLM(Config(**built, **SPLIT)), SLM(Config(**built))
     assert old.n_params() == 1_004_127 and new.n_params() == 1_013_855 == 1_004_127 + VOCAB * 16 + 2 * 16 * 168
+    assert SLM(Config(**{**built, "mem_gate": True}, **SPLIT)).n_params() == 1_014_024 == 1_013_855 + 168 + 1  # what train.py builds from 20 November
     assert tuple(new.vocab.shape) == (len(WORDS), 48) and tuple(new.word_ids.shape) == (len(WORDS), 32) and float(new.id_scale) == s
     assert "id_scale" not in dict(new.named_parameters()) and {"word_ids", "id_scale"} <= dict(new.named_buffers()).keys()
     assert new.n_params() + new.vocab.numel() == sum(p.numel() for p in new.parameters())

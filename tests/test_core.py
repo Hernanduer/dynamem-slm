@@ -829,7 +829,8 @@ def test_the_base_model_has_two_blocks_before_the_loop_and_four_savings():
     or gives; and the model still runs the same over whole conversations and a token a call:
     outputs, passes, overlay, thoughts, places."""
     from train import BASE, reads_inside
-    assert BASE == dict(n_pre=2, dk=168, no_m=True, after_spot=True, qk_norm=True)  # normed attention from the night of 18 November: its own test is below
+    assert BASE == dict(n_pre=2, dk=168, no_m=True, after_spot=True, qk_norm=True, fed_once=True, mem_gate=True)  # normed attention from the night of 18 November: its own test is below
+    before = {k: v for k, v in BASE.items() if k not in ("fed_once", "mem_gate")}  # E1 and E2 from 20 November: their own tests are at the end
     # The read inside a chunk (`Config.near`, no weights: its own test is below) is not in what a new model is built with: it
     # comes in when the second stage begins (the user, 18 November), where there are expanded keys and unless --no-near;
     # a model that has it keeps it.
@@ -843,8 +844,8 @@ def test_the_base_model_has_two_blocks_before_the_loop_and_four_savings():
     assert n() - n(after_spot=True) == 2 * 32 * (168 - 32) == 8_704                 # read from a key of 32, not a state of 168
     assert n(dk=168, no_m=True, small_emb=True, after_spot=True) == 877_134         # the savings alone (3.8 points worse from scratch)
     assert n(n_pre=2, mlp=408) == 1_071_966                                         # the second block alone (1.1 better)
-    assert n(**{**BASE, "qk_norm": False}, small_emb=True, mlp=408) == 1_003_806   # both: what train.py built until the evening of 18 November
-    assert n(**BASE, small_emb=True, mlp=408) == 1_003_806 + 4 * 2 * 32 + 2 * 32 + 1 == 1_004_127  # with normed attention: what train.py built until 19 November (then the split table: tests/test_split.py)
+    assert n(**{**before, "qk_norm": False}, small_emb=True, mlp=408) == 1_003_806  # both: what train.py built until the evening of 18 November
+    assert n(**before, small_emb=True, mlp=408) == 1_003_806 + 4 * 2 * 32 + 2 * 32 + 1 == 1_004_127  # with normed attention: what train.py built until 19 November (then the split table: tests/test_split.py)
     with pytest.raises(AssertionError):
         SLM(small(small_emb=True))  # without a word list there is no projection for small byte vectors
 
@@ -2858,3 +2859,105 @@ def test_the_stop_gate_learns_on_story_tokens_from_the_passes_it_let_them_run():
     assert a[0] == b[0] and all(torch.equal(a[2][k], b[2][k]) for k in a[2])
     import train
     assert train.__doc__ and "--calm-cost" in Path(train.__file__).read_text()
+
+
+def prompted(B, T, words=50, seed=0):
+    """Conversations with the parts `fed_next` tells apart: a prompt, the model's answer with a tool call and the call's
+    result in it, the answer's end and a new prompt; padding at the end of the last row."""
+    from slm.tok import ASST, END, RES, USER
+    g = torch.Generator().manual_seed(seed)
+    idx = torch.randint(0, 256 + words, (B, T), generator=g)
+    idx[idx >= 256] += VOCAB - 256
+    idx[:, 0] = BOS
+    for b in range(B):
+        idx[b, 2 + b] = ASST  # a prompt of a few tokens, then the model's own
+        idx[b, T // 2:T // 2 + 6] = torch.tensor([END, RES, 70, 71, 72, END])  # a call's <end>, its result, the result's <end>
+        idx[b, T - 12:T - 9] = torch.tensor([EOT, USER, ASST])
+    idx[-1, T - 6:] = PAD
+    return idx
+
+
+def test_a_position_whose_next_token_is_given_is_told_from_the_tokens_alone():
+    """E1 (`Config.fed_once`): a position runs one pass where the next token is given (the prompt, a tool's result), not
+    the model's own. `fed_next` reads it from the tokens alone and agrees with the data's loss mask over test conversations
+    (tool calls and their results among them); `given_now` gives the same a token a call, as `step` reads it."""
+    from slm.data import as_tensor, fixed_convs
+    from slm.model import fed_next, given_now
+    from slm.tok import RES
+    conv = as_tensor(fixed_convs(12, 1024, 128, "test", WORDS), 1024, 128)[0].long()
+    idx, mask = conv[:, 0], conv[:, 1]
+    fed, real = fed_next(idx), idx != PAD
+    assert (idx == RES).any() and (fed & real).any() and (~fed & real).any()
+    assert torch.equal(fed[:, :-1][real[:, :-1]], (mask[:, 1:] == 0)[real[:, :-1]])
+    for idx in (idx, prompted(3, 64)):
+        st = {}
+        assert torch.equal(torch.stack([given_now(idx[:, t], st) for t in range(idx.shape[1])], 1), fed_next(idx))
+
+
+@pytest.mark.parametrize("cap, near, gate", [(0, False, 0.0), (0, True, 0.0), (8, False, 0.0), (0, False, 50.0)])
+def test_fed_once_and_the_read_gate_agree_between_training_and_inference(cap, near, gate):
+    """E1 and E2 (`Config.fed_once`, `Config.mem_gate`), a new model's from 20 November. Whole conversations and a token a
+    call give the same outputs and passes; a given position runs one pass (`count`), others more; with the gate's weights
+    drawn (`gate` 0: some tokens read at a later pass, some not) the reads matter, and a gate held open (`gate` 50) reads
+    as a model without it, whose weights are the same (the gate is made last)."""
+    from dataclasses import replace
+
+    from slm.model import fed_next
+    torch.manual_seed(0)
+    cfg = small(expand=256, active=8, words=50, in_proj=True, slots=1, feed=True, near=near, cap=cap, fed_once=True, mem_gate=True)
+    m = thoughtful(cfg)
+    with torch.no_grad():
+        m.reads.weight.normal_(std=0.5)
+        m.reads.bias.fill_(gate)
+    idx = prompted(3, 64)
+    count = torch.zeros_like(idx)
+    with torch.no_grad():
+        chunked, info = m(idx, count=count)
+    st = m.init_state(3, "cpu")
+    stepped = torch.stack([m.step(idx[:, t], st) for t in range(idx.shape[1])], 1)
+    assert torch.allclose(chunked, stepped, atol=1e-9) and info["passes"] == st["passes"] == count.sum()
+    fed, real = fed_next(idx), idx != PAD
+    assert (count[fed & real] == 1).all() and count[~fed & real].max() > 1 and (cap == 0 or count.max() > cfg.max_loops)
+    plain = thoughtful(replace(cfg, mem_gate=False))
+    plain.load_state_dict({k: v for k, v in m.state_dict().items() if not k.startswith("reads.")})
+    with torch.no_grad():
+        assert torch.allclose(plain(idx)[0], chunked, atol=1e-12) == (gate > 0)
+
+
+@pytest.mark.parametrize("p_seq", [1.0, 0.5])
+def test_the_thin_rows_and_the_rows_alone_give_the_pass_over_everything(p_seq):
+    """With `Config.fed_once` a training batch of tasks runs its later passes for the tokens the model produces: alone
+    (`alone_fed`), or with the blocks over everything and the key code (`thin_fed`), and the MLPs (`thin_mlp`), of the
+    running tokens alone. In 64 bits each gives the loss, the statistics (the gate's "reads" among them) and the gradients
+    of the pass over everything; the read's cost is `read_cost` times the mean read probability."""
+    from slm.model import fed_next
+    torch.manual_seed(0)
+    m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, fed_once=True, mem_gate=True))
+    with torch.no_grad():
+        m.reads.weight.normal_(std=0.5)
+        m.reads.bias.zero_()
+    idx = prompted(4, 64)
+    own = ~fed_next(idx) & (idx != PAD)
+    sheets, load_at = torch.randint(1, 256, (4, 2, 32)), torch.tensor([[5, 40], [20, -1], [-1, -1], [12, -1]])
+    weight, think = torch.rand(4, 64, dtype=torch.double) * own, own & (torch.rand(4, 64) < 0.5)
+    thoughts = torch.where((torch.rand(4, m.c.max_loops - 1, 2, 64) < 0.15) & own[:, None, None], torch.randint(0, 256, (4, m.c.max_loops - 1, 2, 64)), -1)
+    thin = []
+    m._thin_query = lambda *a: thin.append(1) or SLM._thin_query(m, *a)
+    got = {}
+    for name, alone, slim, mlp, cost in (("dense", 0.0, False, False, 1e-3), ("thin", 0.0, True, False, 1e-3), ("thin mlp", 0.0, True, True, 1e-3),
+                                         ("alone", 1.0, False, False, 1e-3), ("free", 0.0, False, False, 0.0)):
+        m.alone_fed, m.thin_fed, m.thin_mlp = alone, slim, mlp
+        m.zero_grad()
+        torch.manual_seed(1)  # the same positions explore every time
+        loss, stats = m.loss(idx, weight, think, sheets, load_at, p_seq, thoughts=thoughts, slot_weight=3.0, write_cost=0.3, read_cost=cost)
+        loss.backward()
+        got[name] = (loss.item(), {k: float(v) for k, v in stats.items()}, {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None})
+        assert bool(thin) == slim
+        thin.clear()
+    (x, s, g) = got["dense"]
+    assert 0.1 < s["reads"] < 0.9 and g["reads.weight"].abs().sum() > 0
+    for name in ("thin", "thin mlp", "alone"):
+        assert got[name][0] == pytest.approx(x, abs=1e-12) and got[name][2].keys() == g.keys(), name
+        assert all(got[name][1][k] == pytest.approx(v, abs=1e-12) for k, v in s.items()), name
+        assert all(torch.allclose(got[name][2][k], v, atol=1e-11 * max(1.0, v.abs().max().item())) for k, v in g.items()), name
+    assert 0 < x - got["free"][0] < 1e-3  # the cost: 1e-3 times a mean probability

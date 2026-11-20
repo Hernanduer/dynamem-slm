@@ -22,11 +22,13 @@ text files through a harness it is trained inside of. It is an experiment in fou
   another's idea and still be written by its own name.
 
 Only the base weights count toward the budget, and 1M is a target to stay close to, not a cap.
-`train.py` builds 1,013,855: two blocks before the loop, word tokens read through a projection
+`train.py` builds 1,014,024: two blocks before the loop, word tokens read through a projection
 of their own, eight passes, thoughts that are read back, a pointer whose keys hold what follows
 a place and which has a place for "nowhere", two heads of keys and values shared by the six
 query heads, a 168-wide memory query with no trained memory matrix beside the overlay, byte
-vectors as wide as the words' (80), and attention that scores normed queries and keys. Overlays,
+vectors as wide as the words' (80), attention that scores normed queries and keys, one pass for
+a token whose next token is given (the prompt, a tool's result), and at a later pass a read of the
+memory only where a gate of the token's own opens (169 weights). Overlays,
 memory sets and the vocabulary table (8,192 words x 48 learned numbers; the 32 of a word's name
 tag are made from its spelling) are memory. How the count got here is in `docs/RESULTS.md`,
 "Base weights over time".
@@ -218,7 +220,7 @@ context. A new model has a second projection, used only to read words (`Config.i
 Task data is generated on the fly and never stored; `--dump` writes a sample to look at. Stories
 come from a text file of stories separated by `<|endoftext|>` lines (TinyStories).
 
-**The base run.** `train.py` with no options trains a new model of 1,013,855 base weights
+**The base run.** `train.py` with no options trains a new model of 1,014,024 base weights
 (`train.BASE`, the split table `train.TABLE`, swap training) on the 8,192-word list
 (`slm/words.txt`) and the stories in `data/tinystories/`:
 36,000 steps of 24,576 tokens, in 16-bit, one loop pass compiled, in two stages under a cap of
@@ -247,6 +249,8 @@ Other `train.py` options (`train.py --help` has all of them with their defaults)
 | `--explore story=0` | The share of its forced passes a task keeps (stories keep none: a story token runs only the passes its gate lets it) |
 | `--halt-regret 4` | How much more a stop that costs counts in the stop gate's loss |
 | `--calm-cost 0.02` | The stop gate learns on story tokens from the passes it let them run: going on was right if it bought more than 0.1 nats and this many for each further pass. Nothing is forced, and the term's gradient stays out of the layers. 0 = the gate learns nothing from stories |
+| `--read-cost 1e-3` | What a read of the memory at a pass after the first costs in the loss, times its probability (a new model reads there only where its gate opens) |
+| `--no-thin-mlp`, `--no-thin-fed`, `--no-thin-once`, `--alone-fed` | In a batch of tasks the passes after the first work out the memory's key code and the MLPs for the running tokens alone (the same numbers to rounding) |
 | `--slot-weight`, `--point-weight` | How many times a thought's second token, and the place a pass points at, count in the loss |
 | `--boost if=12` | A test, not the recipe: more or less of a task than its training weight |
 | `--no-adapt` | Do not shift the task mix towards the tasks the model gets wrong |

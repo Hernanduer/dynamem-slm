@@ -19,6 +19,8 @@ starting at nothing. From 18 November a new model has two blocks before the loop
 savings, the read inside a chunk and normed attention (`BASE`): 1,004,127 base weights with
 the word list. From 19 November a word's row is a learned idea and a name tag made from its
 spelling, and training swaps words for fresh ones (`TABLE`, `SWAP`): 1,013,855 base weights.
+From 20 November a position whose next token is given runs one pass, and at a later pass a token
+reads the memory only where a gate of its own opens (`BASE`: E1, E2): 1,014,024 base weights.
 """
 import argparse
 import math
@@ -73,7 +75,11 @@ HERE = Path(__file__).resolve().parent
 # queries and keys, and the pointer's, are normed before they are scored, with a gain a unit; 321 weights, so 1,004,127.
 # From scratch on the mixed text (12,000 + 2,000 steps, README "Two reviews of the model's cost"): 95.5 / 95.8 on the two
 # test sets against 91.9 / 91.8, chains of 8-11 steps answered 95.6% against 83.8%, 6% slower in both stages.
-BASE = dict(n_pre=2, dk=168, no_m=True, after_spot=True, qk_norm=True)
+# E1 and E2 (the user, 20 November: "go ahead and adopt E1 and E2 in"; docs/reviews/2026-11-19-cot-gemini.md): a position whose
+# next token is given (the prompt, a tool's result) runs pass 0 alone, in training, scoring and chat (`fed_once`; no weights), and
+# at a pass after the first a running token reads the memory only where its own gate opens (`mem_gate`, `SLM.reads`: 169 weights,
+# so 1,014,024), the read's cost in the loss --read-cost. A checkpoint keeps its own (an older one has neither).
+BASE = dict(n_pre=2, dk=168, no_m=True, after_spot=True, qk_norm=True, fed_once=True, mem_gate=True)
 # The split table and swap training (the user, 19 November, on exp-mxh-sf-g0: "Yeah we should keep a variant of this"; D109).
 # A word's row is a learned idea of 48 numbers followed by a name tag of 32 made from its spelling (`slm.model.hash_id`), of a
 # fixed length (`Config.id_scale`, the one place of its value); bytes and protocol rows are learned whole, 80 wide. In every
@@ -259,6 +265,23 @@ def main(argv=None, carried=None):
     ap.add_argument("--alone", type=float, default=SLM.alone,
                     help="a pass after the first is run for its running tokens by themselves where they are at most this share of the batch "
                          "(stories, scoring, and with --split-rows the rows that do not explore): the same numbers either way")
+    ap.add_argument("--alone-fed", type=float, default=SLM.alone_fed,
+                    help="with a model's given positions held to one pass (Config.fed_once, a new model's): in a batch of tasks a pass after the "
+                         "first is run for its running tokens by themselves where they are at most this share of the batch (SLM.alone_fed; "
+                         "0: never): the same numbers either way")
+    ap.add_argument("--thin-fed", action=argparse.BooleanOptionalAction, default=SLM.thin_fed,
+                    help="with Config.fed_once: in a batch of tasks where more than --alone-fed of the tokens run a pass after the first, the "
+                         "pass's blocks run over everything and only the running tokens work out the memory's key code (SLM.thin_fed): the "
+                         "same numbers either way")
+    ap.add_argument("--thin-once", action=argparse.BooleanOptionalAction, default=SLM.thin_once,
+                    help="with --thin-fed: the running tokens are looked up once, at pass 1, and kept for passes 2-7, those that stop since "
+                         "held as they are (SLM.thin_once): six waits for the card fewer a step, the same numbers to rounding")
+    ap.add_argument("--thin-mlp", action=argparse.BooleanOptionalAction, default=True,
+                    help="with --thin-fed: the MLPs of those passes also run for the running tokens alone, the attention over everything "
+                         "(SLM.thin_mlp; as every scored run of E1 and E2 trained): the same numbers to rounding. Scoring keeps it off")
+    ap.add_argument("--read-cost", type=float, default=1e-3,
+                    help="with a model's read gate (Config.mem_gate, a new model's): the loss's cost of a read, times the mean read "
+                         "probability of the running tokens at the passes after the first")
     ap.add_argument("--calm-draws", action=argparse.BooleanOptionalAction, default=True,
                     help="draw `calm` for every batch, as before. --no-calm-draws: only where its draw is read (not a batch of stories, where every "
                          "token is calm, nor one where no token can be): fewer random numbers, so the draws after them move (a review's E2-2; the "
@@ -329,8 +352,10 @@ def main(argv=None, carried=None):
     model.mem.half = a.bf16
     model.mem.fast_crowd = True  # the write crowding as one sum a key: the same numbers, less work (the user, 18 November)
     model.mem.fast_near = True   # the read inside a chunk by matching keys, not from a table of the writes: the same numbers, less work and memory (the user, 18 November)
-    model.alone, model.split, model.mem.one_back = a.alone, a.split_rows, a.one_back
+    model.alone, model.split, model.mem.one_back, model.alone_fed, model.thin_fed, model.thin_mlp = a.alone, a.split_rows, a.one_back, a.alone_fed, a.thin_fed, a.thin_mlp
+    model.thin_once = a.thin_once
     HEAD.update(block=a.head_block, fold=a.head_fold)
+    assert not (cfg.mem_gate and dev == "cuda" and a.compile == "whole"), "a read gate (Config.mem_gate) counts its reads in Python: not in the whole pass compiled"
     if a.compile != "off" and dev == "cuda" and model.quick is None and model.conv is None:  # (a carried model is compiled already)
         model.compile_conv(workers=a.compile_workers, whole=a.compile == "whole", rows=a.compile_rows, dynamic=True if a.compile_dynamic else None, prelude=a.compile_prelude,
                            graphs=a.compile_graphs)
@@ -457,7 +482,7 @@ def main(argv=None, carried=None):
             loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
                                      write_cost=a.write_cost, thoughts=thoughts, p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
                                      points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
-                                     regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost, fed_rows=feeding)
+                                     regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost, fed_rows=feeding, read_cost=a.read_cost)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -469,7 +494,8 @@ def main(argv=None, carried=None):
                 torch.cuda.empty_cache()  # batches differ in shape; unused blocks would otherwise pile up
             now = time.time()  # the statistics are tensors: reading them here is the print's wait, not every step's
             print(f"step {step:6d}  loss {stats['tok']:.4f}  halt {stats['halt']:.3f}  says {stats['says']:.4f}  write {stats['write']:.2f}  lr {lr:.1e}  p_seq {p_seq:.2f}  "
-                  f"{seen / (now - t0) / 1e3:.0f}k tok/s, {(seen - lap[1]) / (now - lap[0]) / 1e3:.0f}k over the last 100"
+                  + (f"reads {stats['reads']:.3f}  " if "reads" in stats else "")
+                  + f"{seen / (now - t0) / 1e3:.0f}k tok/s, {(seen - lap[1]) / (now - lap[0]) / 1e3:.0f}k over the last 100"
                   + (f", peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GB" if dev == "cuda" else ""), flush=True)
             lap = (now, seen)
             if a.swap:
