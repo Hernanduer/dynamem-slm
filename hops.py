@@ -51,19 +51,20 @@ def score(model, data, labels, thr=0.5, batch=16):
     past the first `max_loops` passes, up to the model's cap (`SLM.beyond`). Until 19 November it
     was read from the pass with `deep`, which ends every token at pass `max_loops`: on a model with
     a cap of 100 a turn whose answer needs a later pass was scored on a cut answer (1 turn of about
-    370 on `exp-mxh-sf-g0`). The passes spent are still counted over the first `max_loops` passes
-    (`deep` is what records them)."""
+    370 on `exp-mxh-sf-g0`). The passes spent are counted in the same pass (`count`), every pass a
+    token runs; until 20 November they came from a third pass with `deep`, which counted the first
+    `max_loops` only."""
     dev, R, out = next(model.parameters()).device, model.c.max_loops, Counter()
     conv = data[0]
     for s in range(0, len(conv), batch):
         idx, mask, _, turn = conv[s:s + batch, :4].to(dev).long().unbind(1)
         told = mask[:, 1:] > 0  # positions whose next token the model has to produce
         forced, _, _, table, *_ = model(idx, thr=1.0, deep=True)
-        ran = model(idx, thr=thr, deep=True, rest=True)[2]  # which passes each token ran, the gate deciding (`rest`: the passes after every token has stopped change nothing read here)
-        gated = model(idx, thr=thr, head=False)[0]  # the gate's answer as the model is used: on past pass `max_loops` where the gate says so
+        ran = torch.zeros_like(idx)  # the passes each token runs, the gate deciding
+        gated = model(idx, thr=thr, head=False, count=ran)[0]  # the gate's answer as the model is used: on past pass `max_loops` where the gate says so
         b, t = told.nonzero().unbind(1)  # ... and only these positions are scored (until 19 November every position of every pass)
         wrong = [torch.zeros_like(told).index_put((b, t), F.linear(h[b, t], table).argmax(-1) != idx[b, t + 1]) for h in (*forced, gated)]
-        spent = ran[:, :, :-1].sum(0)
+        spent = ran[:, :-1]
         for b in range(len(idx)):
             bad = [set(turn[b, 1:][w[b]].tolist()) for w in wrong]
             for j, label in enumerate(labels[s + b], 1):

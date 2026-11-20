@@ -61,6 +61,7 @@ class Plan:
     eligible: torch.Tensor
     blind: torch.Tensor
     tag: torch.Tensor = None  # (k, id_dim): with the split table (`Config.id_dim`), each fresh row's name tag, a unit vector drawn as a hash is
+    whole: bool = False  # every row's a is 1 (`draw` with lo = hi = 1): `rows` takes the word's own vector as it is
 
     def remap(self, t):
         """Token ids (any shape, -1 = none) with the swapped words' ids replaced: one gather."""
@@ -71,22 +72,32 @@ class Plan:
         ideas, and each row is its idea so mixed followed by its fresh tag times `scale` (`SLM.id_scale`, the tags' fixed
         length): with a = 1 the idea is the word's own, to the bit, and the row differs from it in the tag alone."""
         v = vocab[self.words]
-        size = v.norm(dim=-1, keepdim=True)
-        hat = (v / size).detach()
-        u = self.u - (self.u * hat).sum(-1, keepdim=True) * hat
-        u = u / u.norm(dim=-1, keepdim=True)
-        a = self.a[:, None].to(v.dtype)
-        mix = a * v + (1 - a * a).sqrt() * size * u
+        if self.whole:  # a = 1 for every row (--swap-a 1,1, the recipe): the mix below is v plus nothing, to the bit, gradient and all
+            mix = v
+        else:
+            size = v.norm(dim=-1, keepdim=True)
+            hat = (v / size).detach()
+            u = self.u - (self.u * hat).sum(-1, keepdim=True) * hat
+            u = u / u.norm(dim=-1, keepdim=True)
+            a = self.a[:, None].to(v.dtype)
+            mix = a * v + (1 - a * a).sqrt() * size * u
         if self.tag is None:
             return mix
         assert scale is not None, "a split table's fresh rows need its id_scale"
         return torch.cat((mix, scale * self.tag.to(mix.dtype)), 1)
 
 
+SPREAD = 1024  # `firsts`: the columns the entries that are no word are spread over
+
+
 def firsts(B, W, cols, pos, dev):
     """(B, W + 1): the first position at which each word stands in each row, BIG where it does not. cols, pos (B, X): the
-    word's column (W for none) and the position of each entry."""
-    return torch.full((B, W + 1), BIG, dtype=torch.long, device=dev).scatter_reduce_(1, cols, pos, "amin")
+    word's column (W for none) and the position of each entry. The entries that are no word, most of them, are spread over
+    SPREAD columns past W, whose minima are thrown away: written to the one column W they all took their minimum in one
+    place, a million writes to B places on the card (19 November, build/es1: a review's T6). Column W itself is only ever
+    read sliced off (`draw`)."""
+    spread = torch.where(cols == W, W + torch.arange(cols.shape[1], device=dev) % SPREAD, cols)
+    return torch.full((B, W + SPREAD), BIG, dtype=torch.long, device=dev).scatter_reduce_(1, spread, pos, "amin")[:, :W + 1]
 
 
 def draw(idx, said, thoughts, sheets, load_at, words, k, lo, hi, gen, dw, asked_first=False, tag=0):
@@ -105,7 +116,9 @@ def draw(idx, said, thoughts, sheets, load_at, words, k, lo, hi, gen, dw, asked_
     asked = firsts(B, W, torch.where(said, c, W), pos, dev)  # ... and first asks for it
     in_tokens = ((shown < BIG) | (asked < BIG))[:, :W].any(0)
     if thoughts is not None:  # a thought filed at position t is said by the passes of t - 1: asked at t, as a token of mask 1 at t is
-        asked = asked.scatter_reduce_(1, col(thoughts).flatten(1), torch.arange(T, device=dev).expand_as(thoughts).flatten(1), "amin")
+        cols = col(thoughts).flatten(1)  # (the entries that are no word spread as `firsts` spreads them)
+        cols = torch.where(cols == W, W + 1 + torch.arange(cols.shape[1], device=dev) % SPREAD, cols)
+        asked = torch.cat((asked, asked.new_full((B, SPREAD), BIG)), 1).scatter_reduce_(1, cols, torch.arange(T, device=dev).expand_as(thoughts).flatten(1), "amin")[:, :W + 1]
     loaded = torch.full_like(shown, BIG)
     if sheets is not None and load_at is not None:  # a loaded sheet's words are in memory from its load on: shown there
         on = (load_at >= 0)[..., None]
@@ -128,7 +141,7 @@ def draw(idx, said, thoughts, sheets, load_at, words, k, lo, hi, gen, dw, asked_
     new = real & (at < BIG) & (loaded[:, top] >= at)
     blind = torch.zeros(B, T + 1, dtype=torch.bool, device=dev).scatter_(1, torch.where(new, at, T), True)[:, :T]
     tags = unit_tags(torch.randint(0, 65536, (k, tag), generator=gen, device=dev)) if tag else None
-    return Plan(top, real, a, u, lut, eligible, blind, tags)
+    return Plan(top, real, a, u, lut, eligible, blind, tags, lo == hi == 1)
 
 
 @contextmanager

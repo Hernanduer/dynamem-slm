@@ -1542,15 +1542,24 @@ def test_scoring_stops_once_every_token_has_stopped():
 
 def test_logits_are_asked_for_only_when_a_stream_takes_the_models_token():
     """While every stream is being fed queued tokens (a prompt, a tool's result) the harness asks
-    the model for no logits (`SLM.step` with `head=False`). Conversations must run exactly as
-    they do when it asks every time."""
+    the model for no logits (`SLM.step` with `head=False`), and while some are, for theirs alone
+    (`head` the streams, from 19 November). Conversations must run exactly as they do when it asks
+    for every stream's every time."""
     torch.manual_seed(0)
     m = lively(small(expand=256, active=8))
     prompts = [["ab", "what is in f"], ["a longer first question", "c"]]
 
     def go(always):
         asked, step = [], m.step
-        m.step = lambda *a, head=True, **kw: asked.append(head) or step(*a, head=head or always, **kw)
+
+        def asking(*a, head=True, **kw):
+            some = isinstance(head, torch.Tensor)
+            asked.append("some" if some else head)
+            if always:  # every stream's logits, and of them the ones asked for
+                out = step(*a, head=True, **kw)
+                return out[head] if some else out
+            return step(*a, head=head, **kw)
+        m.step = asking
         streams, state = [Stream(MemFS(), max_gen=6) for _ in prompts], m.init_state(len(prompts), "cpu")
         at, answers = [0] * len(prompts), [[] for _ in prompts]
 
@@ -1568,7 +1577,7 @@ def test_logits_are_asked_for_only_when_a_stream_takes_the_models_token():
     (answers, asked, state), (same, _, full) = go(False), go(True)
     assert answers == same and all(len(a) == 2 for a in answers) and any(text for a in answers for text, _, _ in a)
     assert state["pos"] == full["pos"] and torch.equal(state["dM"], full["dM"]) and state["passes"] == full["passes"]
-    assert asked.count(False) > 20 and asked.count(True) >= 12  # skipped through the prompts, asked for every token a stream wrote
+    assert asked.count(False) > 20 and asked.count(True) + asked.count("some") >= 12 and asked.count("some")  # skipped through the prompts, asked for every token a stream wrote
     assert m.step(torch.zeros(2, dtype=torch.long), state, head=False) is None
 
 
@@ -2240,7 +2249,7 @@ def test_the_passes_past_max_loops_are_the_same_run_for_a_few_tokens_or_for_all(
     """`Config.cap`: past the first `max_loops` passes a pass is run for the tokens that take it alone
     (`SLM.beyond`). Held against a model with the same weights that runs every pass over the
     whole conversation (max_loops = 12, its pass vectors 4-11 copies of the 4th): the scores,
-    the passes spent, the thoughts and places read back, the token-by-token pass, and the
+    the passes spent (in all and by token), the thoughts and places read back, the token-by-token pass, and the
     training loss of chains of thought of 11 steps with its gradients. `gate` moves the stop
     gate: of 192 tokens a few dozen go on past the fourth pass (they are run alone), or most
     (passes over everything, until few are left). Every pass says a thought here (the gate
@@ -2266,12 +2275,13 @@ def test_the_passes_past_max_loops_are_the_same_run_for_a_few_tokens_or_for_all(
     with torch.no_grad():
         got = []
         for m in (few, every):
-            said, aimed = [], []
-            logits, info = m(idx, sets=m.write_sets(sheets) if expand else None, load_at=load_at, said=said, aimed=aimed)
-            got.append((logits, info["passes"], said, aimed))
-        (la, pa, sa, aa), (lb, pb, sb, ab) = got
+            said, aimed, count = [], [], torch.zeros_like(idx)
+            logits, info = m(idx, sets=m.write_sets(sheets) if expand else None, load_at=load_at, said=said, aimed=aimed, count=count)
+            got.append((logits, info["passes"], said, aimed, count))
+        (la, pa, sa, aa, ca), (lb, pb, sb, ab, cb) = got
         assert (la - lb).abs().max() < 1e-4 and pa == pb
         assert all((x == y).all() for x, y in zip(sa, sb)) and all((x == y).all() for x, y in zip(aa, ab)) and len(sa) > D
+        assert (ca == cb).all() and ca.sum() == pa and ca.max() > D  # the passes of each token (`count`), those past max_loops too
         if not expand:
             st = few.init_state(B, "cpu")
             stepped = torch.stack([few.step(idx[:, t], st) for t in range(T)], 1)

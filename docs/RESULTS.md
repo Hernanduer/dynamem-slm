@@ -3183,6 +3183,48 @@ every token at the eighth pass also on a model that may run 100 (`build/es1/mist
 about 370 differs in two of `unseen.py`'s four wordings and in `chain-multi`). It is to be fixed
 (the user: "Also fix the scorer even if it's only .3%"), with the compared runs scored again.
 
+**The rest of the second review's exact rewrites, adopted (20 November; `build/es1/patches/`
+07 to 23, the worker's handoff N279; laps `build/lapsA/out2/`).** All are equal to rounding or to
+the bit in 64 bits (`runs/diag/es1_checks.py`: 32 training and 43 scoring cases; worst weights
+after three steps of AdamW 1.1e-13, scoring 9.2e-16) and were ported with the same proofs into the
+copies of the runs that wait.
+
+| what is on by default | where |
+| --- | --- |
+| the passes past the eighth: keys for the windows' places only, a token reads only its chunk's sets (T3) | `SLM.beyond` |
+| a later pass run for the tokens still running alone, where the pass looks at the card anyway: story batches, scoring (T1) | `SLM._rows_pass` |
+| thoughts and places read back only at the rows that have one; the vectors and the read table made once a step (T5) | `SLM._loss`, `slm.data.fed` |
+| the memory's output layer applied once to the sum of the reads (T9) | `Overlay.out` |
+| a token a call: one look at the card a pass, no memory work without the overlay, logits only for the streams that take a token | `SLM.step`, `slm.harness` |
+| the teacher-forced columns in one call; "files kept" run again only where the files differ | `evaluate.py`, `train.py` |
+| queries and keys normed in one call, small index copies made once, the swap's unused entries spread | `Block.keys`, `slm/swap.py` |
+| `hops.score` counts every pass a token runs, from the pass that gives the answer (two passes again) | `SLM.forward(count=)`, `hops.py` |
+
+Timed on the card from the control's first-stage model, 600 steps a lap, the same seed (the
+tree's code, then the patched; laps 3 to 6 of 100 steps):
+
+| | the tree before | with the rewrites |
+| --- | --- | --- |
+| first stage, thousands of tokens a second | 139 128 133 137 | 161 123 134 132 (about the same; another job was on the card for 59% of the tree's lap) |
+| second stage | 94 119 112 98 | 102 104 116 120 (about +6%; the two drew different batches, see below) |
+| peak GPU memory, first / second stage | 6.1 / 7.0 GB | 5.6 / 5.8 GB |
+| `evaluate.py` on the card, the control's model | 228 s | 180 s, the same file to the byte (another job shared the card in both) |
+| on the CPU, 2 threads: `unseen.py` / `evaluate.py --n 64` / `hops.py --n 16` | 110 / 197 / 80 s | 54 / 124 / 40 s, the same outputs |
+
+So the training step gains little by itself: in a first stage every token runs every pass, and
+the pass for the running tokens alone has nothing to leave out there. It is what the next change
+(positions whose next token is given run one pass) builds on. Behind switches, not yet timed
+(the bench for them waits for an idle card and did not get one): `--one-back`, `--split-rows`,
+`--compile-rows`, `--head-block`, `--head-fold`, `--compile-dynamic`, `--compile-prelude`, and
+`--then` (both stages in one process). `--no-calm-draws` changes the random draws and stays off.
+
+One consequence to keep in mind when runs are compared across this change: a fine-tune sets its
+task mix from an evaluation before its first step; on the card the rewritten code scores two
+turns of that evaluation differently in 16-bit arithmetic (one `mul` turn of 34, one `deref` turn
+of 204), the mix moves in the third digit, and the second stage then draws other batches (51 task
+batches in the first hundred where the tree draws 40). The first stage's batches are the same. A
+second stage on the new code is another draw than one on the old, as between two seeds.
+
 ## Earlier results (15 November: four passes, the first task list)
 
 Turns fully correct, with the model driving the real harness:

@@ -86,6 +86,13 @@ def pointed(conv):
     return (unpack(conv)[1][:, :, 0, 1:] != -1).nonzero()  # -2: a pass that should point at nothing (`slm.tasks.pack`)
 
 
+def fed(conv):
+    """(K, 3): batch row, pass and position of every place where the next pass reads back a thought or a place the data
+    gives, at the position that says it, for `SLM.loss` (`fed_rows`). Read from the batch on the CPU, as `pointed` is."""
+    thoughts, points = unpack(conv)
+    return ((thoughts[..., 1:] >= 0).any(2) | (points[:, :, 0, 1:] >= 0)).nonzero()
+
+
 def afar(conv, passes):
     """(K, 2): batch row and position of every token whose chain of thought has `passes` steps or
     more, at the position that says it: the tokens that go on after the passes every token runs

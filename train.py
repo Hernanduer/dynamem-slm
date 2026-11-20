@@ -30,9 +30,9 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from evaluate import ALL_LOOPS, ONE_LOOP, grouped, teacher_forced, text_loss
-from slm.data import afar, as_tensor, chunks_used, fixed_convs, fixed_stories, loader, loads, pointed
-from slm.model import SLM, Config, grow, load, save
+from evaluate import ALL_LOOPS, ONE_LOOP, grouped, teacher_forced, teacher_forced_many, text_loss
+from slm.data import afar, as_tensor, chunks_used, fed, fixed_convs, fixed_stories, loader, loads, pointed
+from slm.model import HEAD, SLM, Config, grow, load, save
 from slm.stories import Corpus
 from slm.swap import draw, standing
 import slm.tasks as tasks
@@ -126,7 +126,12 @@ def word_table(dw=None, id_dim=None, id_scale=None, swap=None, old=None, words=T
     return dw, id_dim, id_scale, (SWAP if id_dim else 0) if swap is None else swap
 
 
-def main():
+def main(argv=None, carried=None):
+    """A run of training. argv: its options (None: the command line's). carried: the model the run before ended with, in this
+    process (`--then`): it takes the place of the model this run builds from --resume, as the same object, so that what was
+    compiled for it is not compiled again. Everything else is made as a fresh process makes it: the checkpoint is read and a
+    model built from it (the random numbers drawn on the way are those of a fresh process), then its weights, which are the
+    carried model's to the bit, are put into the carried one."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="runs/v0")
     ap.add_argument("--steps", type=int, default=36000)
@@ -243,7 +248,31 @@ def main():
                          "again or left out past 7; its problems stay small (slm.tasks.FIT; the user, 19 November: the first stage's cap is "
                          "\"really only there to prevent run away looping in the initial learning\"). The evaluation's conversations are made "
                          "without it. --no-flex: at most 7, as before")
-    a = ap.parse_args()
+    # Exact rewrites of 19 November that only the card can time (build/es1): off unless given.
+    ap.add_argument("--split-rows", action="store_true",
+                    help="from the second pass on, the rows of a task batch that explore whole run as a pass over everything, the other rows' "
+                         "running tokens by themselves (SLM.split): the same numbers; a sync a pass")
+    ap.add_argument("--one-back", action="store_true", help="every read of a step's overlays shares one backward (Overlay.one_back): the same numbers")
+    ap.add_argument("--compile-rows", action="store_true", help="on a GPU: compile the pass of tokens run by themselves (`beyond`, the later passes of a "
+                                                                  "batch of stories) for any number of them (SLM.quick_rows)")
+    ap.add_argument("--alone", type=float, default=SLM.alone,
+                    help="a pass after the first is run for its running tokens by themselves where they are at most this share of the batch "
+                         "(stories, scoring, and with --split-rows the rows that do not explore): the same numbers either way")
+    ap.add_argument("--calm-draws", action=argparse.BooleanOptionalAction, default=True,
+                    help="draw `calm` for every batch, as before. --no-calm-draws: only where its draw is read (not a batch of stories, where every "
+                         "token is calm, nor one where no token can be): fewer random numbers, so the draws after them move (a review's E2-2; the "
+                         "same distribution, other draws)")
+    ap.add_argument("--compile-dynamic", action="store_true", help="compile the pass with open sizes from the start: one graph for every batch length")
+    ap.add_argument("--compile-prelude", action="store_true", help="compile the blocks before the loop too, for training")
+    ap.add_argument("--head-block", type=int, default=8192, help="rows the loss head scores at a time (slm.model.HEAD): the same numbers to rounding")
+    ap.add_argument("--head-fold", action="store_true", help="the head takes each row's coefficient into its gradient once, inside the compiled "
+                                                             "softmax (slm.model.HEAD): the same numbers to rounding")
+    ap.add_argument("--then", metavar="OPTIONS",
+                    help="when this run ends, run train.py with these options (one string) in this process, on this model: the second stage after the "
+                         "first, with no new process, compile or loader start; its --resume must be this run's checkpoint. The same numbers as "
+                         "a second process (19 November, build/es1)")
+    ap.add_argument("--then-log", metavar="FILE", help="with --then: where the second run's output goes (appended), as a second process's would")
+    a = ap.parse_args(argv)
 
     assert not a.start_step or a.resume, "--start-step continues a checkpoint: give --resume"
     torch.manual_seed(a.seed + a.start_step)
@@ -285,11 +314,17 @@ def main():
                 n = min(len(state[k]), len(fresh[k]))
                 state[k] = torch.cat((state[k][:n], fresh[k][n:]))
         model.load_state_dict({k: state[k] if k in state and state[k].shape == v.shape else v for k, v in fresh.items()})
+    if carried is not None:  # (`--then`): the carried model, as the one just built: the same weights, the same settings
+        assert old and all(torch.equal(v, carried.state_dict()[k]) for k, v in old.state_dict().items()), "--then: --resume must be the run's own last checkpoint"
+        carried.load_state_dict(model.state_dict())
+        carried.c, carried.tok, model = model.c, tok, carried
     model.mem.half = a.bf16
     model.mem.fast_crowd = True  # the write crowding as one sum a key: the same numbers, less work (the user, 18 November)
     model.mem.fast_near = True   # the read inside a chunk by matching keys, not from a table of the writes: the same numbers, less work and memory (the user, 18 November)
-    if a.compile != "off" and dev == "cuda":
-        model.compile_conv(whole=a.compile == "whole")
+    model.alone, model.split, model.mem.one_back = a.alone, a.split_rows, a.one_back
+    HEAD.update(block=a.head_block, fold=a.head_fold)
+    if a.compile != "off" and dev == "cuda" and model.quick is None and model.conv is None:  # (a carried model is compiled already)
+        model.compile_conv(whole=a.compile == "whole", rows=a.compile_rows, dynamic=True if a.compile_dynamic else None, prelude=a.compile_prelude)
     assert model.n_params() <= 1_100_000, model.n_params()  # the target is about a million, not a hard cap
     print(f"{model.n_params():,} base weights, {len(tok):,} word tokens, on {dev}")
     if cfg.id_dim:
@@ -343,6 +378,7 @@ def main():
     for name, share in (item.split("=") for item in a.explore):
         keep[KINDS.index(name)] = float(share)
     unforced = [KINDS.index("story")] if keep[KINDS.index("story")] == 0 else []  # whole batches are of this kind: see `rest` below
+    calmable = keep.cpu() < 1  # the tasks whose tokens can be drawn to obey the gate (`calm`), read on the CPU
     batches = loader(a.seed + a.start_step, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost)
     mix, errors = batches.dataset.mix.clone(), None  # the mix the run was given, and each task's error rate so far
     if a.flex and a.reach and cfg.cap > cfg.max_loops and not second:
@@ -373,6 +409,8 @@ def main():
         story = a.swap and bool(((conv[:, 2] == KINDS.index("story")) | (conv[:, 3] == 0)).all())  # for the swap's counts alone
         far = afar(conv, cfg.max_loops) if cfg.cap > cfg.max_loops else None  # the tokens whose chains go past the passes every token runs
         rest = bool(unforced) and bool(((conv[:, 2] == unforced[0]) | (conv[:, 3] == 0)).all())  # a batch of stories, none forced (turn 0: <bos>, padding)
+        quiet = bool(calmable[conv[:, 2].long()].any())  # some token can be calm; where none can, the draw below is kept and its all-false result not passed
+        feeding = fed(conv)  # where the data has a thought or a place for the next pass to read back, read on the CPU
         conv, sheets, load_at, rows = (t.to(dev, non_blocking=True) for t in (conv, sheets, load_at, rows))
         far = None if far is None else far.to(dev, non_blocking=True)
         thoughts, points = (t.long() for t in unpack(conv))
@@ -389,9 +427,12 @@ def main():
         if a.swap:  # a swapped word where a row first shows it is no target, not even at --ctx-weight: nothing before it says what it is
             weight = weight * ~plan.blind
         think = F.pad(mask[:, 1:], (0, 1)) > 0  # positions whose next token the model must produce
-        calm = torch.rand(tid.shape, device=dev) >= keep[tid.long()] if a.explore else None  # these obey the gate whatever is drawn
+        drawn = a.explore and (a.calm_draws or quiet and not rest)  # (--no-calm-draws: no draw where none is read)
+        calm = torch.rand(tid.shape, device=dev) >= keep[tid.long()] if drawn else torch.zeros(tid.shape, dtype=torch.bool, device=dev) if a.explore else None  # these obey the gate whatever is drawn
         if rest:  # and so does the <bos> that starts each row of such a batch: one forced token would keep every pass running
             calm = torch.ones_like(calm)
+        elif not quiet:  # a batch in which no token can be calm (tasks only, --explore story=0): nothing of `calm` is worked out (19 November)
+            calm = None
         # A run carried on without its optimizer state eases back in over 50 steps.
         ramp = 1.0 if restored else (step - a.start_step) / (50 if a.start_step else a.warmup)
         lr = a.lr * min(ramp, 0.1 + 0.45 * (1 + math.cos(math.pi * min(1.0, step / a.steps))))
@@ -405,7 +446,7 @@ def main():
             loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
                                      write_cost=a.write_cost, thoughts=thoughts, p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
                                      points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
-                                     regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost)
+                                     regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost, fed_rows=feeding)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -426,10 +467,12 @@ def main():
                 tally.zero_()
         if step % a.eval_every == 0 or step == last:
             model.eval()
-            score, loops = teacher_forced(model, held_out)
-            blind = grouped(teacher_forced(model, held_out, overlay=False)[0])
-            one, full = (grouped(teacher_forced(model, held_out, thr=t)[0]) for t in (ONE_LOOP, ALL_LOOPS))
-            strict = teacher_forced(model, held_out, chains=True)[0] if a.adapt and a.adapt_by == "chains" else score  # what the mix goes by
+            # The five columns in one call: the sets written once a batch, the turns with their chains counted from the pass that
+            # scores them without (the same numbers as a call a column; 19 November, build/es1)
+            chains = a.adapt and a.adapt_by == "chains"
+            got = teacher_forced_many(model, held_out, [dict(), dict(overlay=False), dict(thr=ONE_LOOP), dict(thr=ALL_LOOPS)] + [dict(chains=True)] * chains)
+            (score, loops), blind, one, full = got[0], *(grouped(r[0]) for r in got[1:4])
+            strict = got[4][0] if chains else score  # what the mix goes by
             new = grouped(teacher_forced(model, unseen)[0]) if unseen else None
             if stories:
                 nats, n = text_loss(model, held_stories)
@@ -452,6 +495,16 @@ def main():
             lap = (time.time(), seen)
         if step >= last:
             break
+    if a.then:  # the next run, in this process, on this model: this run's loader and optimizer are let go first
+        import contextlib
+        import gc
+        import shlex
+        del batches, opt
+        gc.collect()
+        if dev == "cuda":
+            torch.cuda.empty_cache()
+        with open(a.then_log, "a") if a.then_log else contextlib.nullcontext() as log, contextlib.redirect_stdout(log) if log else contextlib.nullcontext():
+            main(shlex.split(a.then), carried=model)
 
 
 if __name__ == "__main__":

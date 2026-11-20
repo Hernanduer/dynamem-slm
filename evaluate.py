@@ -41,32 +41,52 @@ def teacher_forced(model, data, overlay=True, thr=0.5, sweeps=1, chains=False):
     said 0.6% of the time after 10,000 steps, because by its answers the task looked learned.
     For a task that thinks, this is the score that tells whether it is. What counts as a chain
     not said: `chain_misses`."""
+    return teacher_forced_many(model, data, [dict(overlay=overlay, thr=thr, chains=chains)], sweeps)[0]
+
+
+@torch.no_grad()
+def teacher_forced_many(model, data, columns, sweeps=1):
+    """`teacher_forced` for several settings at once, columns: [{overlay, thr, chains}, ...] -> [(score, passes per token), ...]
+    in their order. A batch's memory sets are written once for all the columns that read them (a column without the overlay
+    reads none), and the columns that differ in `chains` alone are scored from one pass: collecting what a pass says does not
+    change it. The same numbers as `teacher_forced` column by column (19 November, build/es1: a review's S3 and T11)."""
     dev = next(model.parameters()).device
     conv, sheets, load_at = data
-    score, passes, tokens, batch = Counter(), 0, 0, max(1, 32768 // conv.shape[-1])
+    columns = [dict(dict(overlay=True, thr=0.5, chains=False), **col) for col in columns]
+    runs = list(dict.fromkeys((col["overlay"], col["thr"]) for col in columns))  # the passes to make, each scores its columns
+    score, passes, tokens = [Counter() for _ in columns], [0] * len(columns), [0] * len(columns)
+    batch = max(1, 32768 // conv.shape[-1])
     for s in range(0, len(conv), batch):
         part = conv[s:s + batch].to(dev).long()
         idx, mask, tid, turn = part[:, :4].unbind(1)
-        sets = model.write_sets(sheets[s:s + batch].to(dev).long(), sweeps)
-        said = [] if chains and model.c.feed else None
-        aimed = [] if chains and model.c.feed and model.c.point else None
-        at, blocks, info = spoken(model, idx, mask, overlay=overlay, thr=thr, sets=sets, load_at=load_at[s:s + batch].to(dev).long(), said=said, aimed=aimed)
-        passes, tokens = passes + info["passes"].item(), tokens + info["tokens"].item()
-        got = torch.cat([b.argmax(-1) for b in blocks]) if len(at) else at.new_zeros(0)
-        wrong = torch.zeros_like(mask[:, 1:], dtype=torch.bool).index_put((at[:, 0], at[:, 1]), got != idx[at[:, 0], at[:, 1] + 1])
-        if said:  # (pass, row, position, slot or end), at the position that says it
-            gold, spot = (t[..., 1:].permute(1, 0, 3, 2) for t in unpack(part))
-            did = [torch.stack(said)[:, :, :-1], torch.stack(aimed)[:, :, :-1] if aimed else None]
-            n = max(len(gold), len(did[0]))  # a model with a cap above its max_loops says as many passes of thoughts as its tokens ran, the data as many as its longest chain has
-            even = lambda t: None if t is None else torch.cat((t, t.new_full((n - len(t), *t.shape[1:]), -1)))
-            wrong |= chain_misses(even(gold), even(spot), *map(even, did))
-        key = (torch.arange(len(idx), device=dev)[:, None] * 32768 + turn)[:, 1:]  # one id per (row, turn)
-        bad = (torch.bincount(key[wrong], minlength=len(idx) * 32768) > 0).tolist()
-        start = (turn[:, 1:] != turn[:, :-1]) & (turn[:, 1:] > 0)
-        for k, t in zip(key[start].tolist(), tid[:, 1:][start].tolist()):
-            score[t, 0] += not bad[k]
-            score[t, 1] += 1
-    return score, passes / tokens
+        sets = model.write_sets(sheets[s:s + batch].to(dev).long(), sweeps) if any(overlay for overlay, _ in runs) else None
+        for overlay, thr in runs:
+            mine = [k for k, col in enumerate(columns) if (col["overlay"], col["thr"]) == (overlay, thr)]
+            chains = any(columns[k]["chains"] for k in mine)
+            said = [] if chains and model.c.feed else None
+            aimed = [] if chains and model.c.feed and model.c.point else None
+            at, blocks, info = spoken(model, idx, mask, overlay=overlay, thr=thr, sets=sets if overlay else None, load_at=load_at[s:s + batch].to(dev).long(),
+                                      said=said, aimed=aimed)
+            got = torch.cat([b.argmax(-1) for b in blocks]) if len(at) else at.new_zeros(0)
+            wrong = torch.zeros_like(mask[:, 1:], dtype=torch.bool).index_put((at[:, 0], at[:, 1]), got != idx[at[:, 0], at[:, 1] + 1])
+            missed = None
+            if said:  # (pass, row, position, slot or end), at the position that says it
+                gold, spot = (t[..., 1:].permute(1, 0, 3, 2) for t in unpack(part))
+                did = [torch.stack(said)[:, :, :-1], torch.stack(aimed)[:, :, :-1] if aimed else None]
+                n = max(len(gold), len(did[0]))  # a model with a cap above its max_loops says as many passes of thoughts as its tokens ran, the data as many as its longest chain has
+                even = lambda t: None if t is None else torch.cat((t, t.new_full((n - len(t), *t.shape[1:]), -1)))
+                missed = wrong | chain_misses(even(gold), even(spot), *map(even, did))
+            key = (torch.arange(len(idx), device=dev)[:, None] * 32768 + turn)[:, 1:]  # one id per (row, turn)
+            start = (turn[:, 1:] != turn[:, :-1]) & (turn[:, 1:] > 0)
+            turns = list(zip(key[start].tolist(), tid[:, 1:][start].tolist()))
+            for k in mine:
+                passes[k], tokens[k] = passes[k] + info["passes"].item(), tokens[k] + info["tokens"].item()
+                w = missed if columns[k]["chains"] and missed is not None else wrong
+                bad = (torch.bincount(key[w], minlength=len(idx) * 32768) > 0).tolist()
+                for key_, t in turns:
+                    score[k][t, 0] += not bad[key_]
+                    score[k][t, 1] += 1
+    return [(score[k], passes[k] / tokens[k]) for k in range(len(columns))]
 
 
 def chain_misses(gold, spot, said, aimed=None):
@@ -131,7 +151,7 @@ def text_loss(model, data, thr=0.5):
 
 
 @torch.no_grad()
-def closed_loop(model, convs, overlay=True, thr=0.5, carry=False):
+def closed_loop(model, convs, overlay=True, thr=0.5, carry=False, sets=None, each=None):
     """-> ({task id: [correct turns, turns]}, loop passes per token)
 
     carry: the files are the model's own from the first turn on. Without it every turn starts
@@ -141,24 +161,32 @@ def closed_loop(model, convs, overlay=True, thr=0.5, carry=False):
     without the model (a file the user has saved, changed or cleaned away: the generator does
     that) changes in the kept files too. Until 18 November it did not, and a model that never
     slipped could score 59.6% at most in this column (the turns before the first such change
-    of their conversation; `sum` 7%, `solve` 4%): the 57% of the 70,000-step run was that."""
+    of their conversation; `sum` 7%, `solve` 4%): the 57% of the 70,000-step run was that.
+
+    sets: the memory sets of these conversations (`memory_sets`), where the caller has them. each: a dict this fills with each
+    conversation's own: "score" (a Counter each), "kept" (every turn before the last left the expert's files: run with
+    `carry`, such a conversation goes exactly as it goes without, since its files are then the expert's at every turn) and
+    "count" (its loop passes and tokens, (n, 2))."""
     dev = next(model.parameters()).device
-    sets = [{} for _ in convs]  # every entry of every conversation's library, ingested up front
-    entries = [(i, head) for i, c in enumerate(convs) for head in c.sheets]
-    for s in range(0, len(entries), 256):
-        part = entries[s:s + 256]
-        sheets = pack_sheets([convs[i].sheets[head] for i, head in part], model.c.chunk, model.tok)
-        for (i, head), dM in zip(part, model.write_sets(torch.from_numpy(sheets).to(dev).long()[None])[0]):
-            sets[i][head] = dM
+    sets = memory_sets(model, convs, overlay) if sets is None else sets
     streams, state = [Stream(MemFS(), s, model.tok) for s in sets], model.init_state(len(convs), dev)
     at, scored, score = [0] * len(convs), [0] * len(convs), Counter()
+    if each is not None:
+        each.update(score=[Counter() for _ in convs], kept=[True] * len(convs))
+        state["each"] = torch.zeros(len(convs), 2, dtype=torch.long, device=dev)
 
     def on_idle(i, s):
         turns = convs[i].turns
         if scored[i] < at[i]:  # a turn just ended
             t = turns[at[i] - 1]
-            score[t.tid, 0] += model.tok.dec(s.answer) == t.answer and s.fs.files == t.fs_after and not s.truncated
+            right = model.tok.dec(s.answer) == t.answer and s.fs.files == t.fs_after and not s.truncated
+            score[t.tid, 0] += right
             score[t.tid, 1] += 1
+            if each is not None:
+                each["score"][i][t.tid, 0] += right
+                each["score"][i][t.tid, 1] += 1
+                if at[i] < len(turns) and s.fs.files != t.fs_after:  # a turn before the last left other files than the expert's
+                    each["kept"][i] = False
             scored[i] = at[i]
         if at[i] < len(turns):
             t = turns[at[i]]
@@ -173,7 +201,47 @@ def closed_loop(model, convs, overlay=True, thr=0.5, carry=False):
             at[i] += 1
 
     run(model, streams, state, on_idle, overlay, thr)
+    if each is not None:
+        each["count"] = state["each"].cpu()
     return score, (state["passes"] / state["tokens"]).item()
+
+
+def memory_sets(model, convs, overlay=True):
+    """Every entry of every conversation's library as a memory set, ingested up front (`closed_loop`): a dict a conversation.
+    Without the overlay a loaded set is added times zero (`harness.run`), so none is written: a zero stands in for each,
+    and the harness still finds the entry (19 November, build/es1: a review's S2)."""
+    dev = next(model.parameters()).device
+    sets = [{} for _ in convs]
+    entries = [(i, head) for i, c in enumerate(convs) for head in c.sheets]
+    if not overlay:
+        for i, head in entries:
+            sets[i][head] = torch.zeros((), device=dev)
+        return sets
+    for s in range(0, len(entries), 256):
+        part = entries[s:s + 256]
+        sheets = pack_sheets([convs[i].sheets[head] for i, head in part], model.c.chunk, model.tok)
+        for (i, head), dM in zip(part, model.write_sets(torch.from_numpy(sheets).to(dev).long()[None])[0]):
+            sets[i][head] = dM
+    return sets
+
+
+def files_kept(model, convs, thr, sets, cl):
+    """The column `closed_loop(carry=True)` gives, from `closed_loop`'s own (cl: its `each`): a conversation whose files were
+    the expert's after every turn before the last goes the same way with them kept, so only the others are run again (about
+    one in four, 19 November). -> (score, passes per token), as `closed_loop` returns them. (build/es1: a review's S3.)"""
+    again = [i for i, kept in enumerate(cl["kept"]) if not kept]
+    redo = {}
+    if again:
+        closed_loop(model, [convs[i] for i in again], True, thr, carry=True, sets=[sets[i] for i in again], each=redo)
+    score, count, j = Counter(), cl["count"].clone(), {i: k for k, i in enumerate(again)}
+    for i in range(len(convs)):
+        mine = redo["score"][j[i]] if i in j else cl["score"][i]
+        score.update(mine)
+        if i in j:
+            count[i] = redo["count"][j[i]]
+    passes, tokens = count.sum(0)
+    dev = next(model.parameters()).device
+    return score, (passes.to(dev) / tokens.to(dev)).item()
 
 
 def by_name(score):
@@ -211,13 +279,12 @@ def main():
     model = load(a.ckpt, dev)
     convs = fixed_convs(a.n, a.len, model.c.chunk, a.seed, model.tok)
     data = as_tensor(convs, a.len, model.c.chunk)
-    cols = {"teacher-forced": teacher_forced(model, data, True, a.thr),
-            "tf, one loop": teacher_forced(model, data, True, ONE_LOOP),
-            "tf, every loop": teacher_forced(model, data, True, ALL_LOOPS),
-            "tf, no overlay": teacher_forced(model, data, False, a.thr),
-            "closed-loop": closed_loop(model, convs, True, a.thr),
-            "cl, files kept": closed_loop(model, convs, True, a.thr, carry=True),
-            "cl, no overlay": closed_loop(model, convs, False, a.thr)}
+    tf = teacher_forced_many(model, data, [dict(thr=a.thr), dict(thr=ONE_LOOP), dict(thr=ALL_LOOPS), dict(overlay=False, thr=a.thr)])
+    sets, cl = memory_sets(model, convs), {}
+    cols = {"teacher-forced": tf[0], "tf, one loop": tf[1], "tf, every loop": tf[2], "tf, no overlay": tf[3],
+            "closed-loop": closed_loop(model, convs, True, a.thr, sets=sets, each=cl)}
+    cols["cl, files kept"] = files_kept(model, convs, a.thr, sets, cl)
+    cols["cl, no overlay"] = closed_loop(model, convs, False, a.thr)
     named = {c: by_name(s) for c, (s, _) in cols.items()}
     rows = KINDS
     print(f"{'task':18s}" + "".join(f"{c:>16s}" for c in cols) + f"{'turns':>8s}")

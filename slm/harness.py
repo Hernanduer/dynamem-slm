@@ -270,8 +270,10 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
         said, aimed = (None, None) if thoughts is None else ([], [])
         recent = state.setdefault("recent", deque(maxlen=2 * model.c.chunk))  # the tokens of the attention window, by position
         recent.append((state["pos"], toks))
-        need = any(not s.forced and not s.turn_done for s in streams)  # does any stream take the model's next token? Queued ones need no guess
-        logits = model.step(torch.tensor(toks, device=dev), state, overlay, thr, said, aimed, head=need)
+        takers = [i for i, s in enumerate(streams) if not s.forced and not s.turn_done]  # the streams that take the model's next token: queued ones need no guess
+        need = bool(takers)
+        some = need and not temp and len(takers) < len(streams)  # scored for those alone (a stream's guess is read only when it takes one: 19 November, build/es1)
+        logits = model.step(torch.tensor(toks, device=dev), state, overlay, thr, said, aimed, head=torch.tensor(takers, device=dev) if some else need)
         spots = torch.stack(aimed)[:, :, 0].transpose(0, 1).tolist() if aimed else None
         for i, passes in enumerate(torch.stack(said)[:, :, 0].transpose(0, 1).tolist() if said else ()):
             chain = [[t for t in item if t >= 0] for item in passes]
@@ -281,7 +283,10 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
             chain = [item for item, was in zip(chain, passes) if was[0] >= 0]
             if chain:
                 thoughts[i].append(chain)
-        if need:
+        if some:
+            for i, g in zip(takers, (logits + ban).argmax(-1).tolist()):
+                guess[i] = g
+        elif need:
             logits = logits + ban
             guess = (torch.multinomial(torch.softmax(logits / temp, -1), 1)[:, 0] if temp else logits.argmax(-1)).tolist()
 
