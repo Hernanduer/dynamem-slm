@@ -1966,6 +1966,7 @@ its control says nothing either way.
 | `exp-mxh-sh-g0` (at home) | the split table with the name tag at half length (`code-sf`, `--id-scale 0.5`; one change from `exp-mxh-sf-g0`; N270). Test sets par; a word with a known word's idea exactly is written 78.6% against 92.7% for known words, so the tree keeps 1.0 | 1,013,856 | not readable: other work ran on the machine beside most of the run | 6.0 / 6.9 GB | 96.4 / 96.8 |
 | `exp-mxh-dxb-g0` (at home) | the tree + a fresh word's idea in swap training composed by the model from its definition, through a projection of its own (`code-dx`, `--def-swap 0.5 --def-proj`; N272). Test sets and speed par; the composed idea of a never-defined word is no better than the define task's answer. Not proposed | 1,021,919 | at home about 133,000 in the first stage on the laps taken alone | 6.1 / 6.7 GB | 96.5 / 96.9 |
 | `exp-mxh-dxa-g0` (at home) | the same without new weights: the composed idea read through the scoring projection (`code-dx`, `--def-swap 0.5`; N274). 24 and 28 tasks down against 10 and 13 up, `concat` 95 -> 76 and 94 -> 79; the composed ideas as weak as with a projection of their own. Not a candidate | 1,013,855 | not usable: CPU work of ours ran beside it | 5.9 / 6.7 GB | 95.6 / 95.5 |
+| `exp-mxh-vl2-g0` (at home) | the tree + a `<vload>` call the model makes for a word it lacks (`code-vl2`, `--vload 0.25`: 9% of task turns call; the user: "I think vocab should be a choice of the model"; N277). The model calls for an unlisted word 96% of the time and then writes it exactly 72% (8% without the call); test sets about 1.5 points lower, 29 and 31 tasks down. A new task: the user's | 1,013,855 | 141,000 in the first stage; the second not usable (CPU work of ours beside it) | 5.9 / 6.8 GB | 94.5 / 95.1 |
 | `exp-mxh-di-g0` (at home) | the tree after the night with a first pass that names what is asked (the user's idea; `code-gi`; N254, N260). A first reading under the hard 7-pass limit: not adopted | 1,004,127 | at home 133,000 in the first stage, 94,000 in the second | 5.7 / 6.8 GB | 95.5 / 95.2 |
 | `exp-mxh-dp-g0` (at home) | the tree after the night with the three proposals waiting for the user together: 38 more trained wordings, a bare `false` in training, fewer recalls inside the view (`code-gp`; N256). Not adopted: the user's three decisions | 1,004,127 | at home 154,000 in the first stage; the second stage's lap was disturbed (85,000) | 5.7 / 6.8 GB | 96.7 / 96.8 |
 | `exp-mxh-p48-g0` (at home) | the tree after the night with the pointer's keys 48 wide (`--point 48`), the Colab run that never ran. Lower on both sets, 31 and 33 tasks down; not adopted (N252) | 1,014,799 | at home 155,000 in the first stage, 111,000 in the second | 6.1 / 6.6 GB | 94.6 / 94.4 |
@@ -3093,6 +3094,33 @@ what to whom (qa5, 1 -> 11); "Sandra" and "Daniel" are now written as answers (1
 "nephew" are still outside the list). So the missing words were one obstacle, the one that sent the
 model into story voice, and not the main one: the forms of these questions are still foreign to it.
 The spread is the binomial's: about 1.4 points for a benchmark.
+
+**A call the model makes for a word it lacks (19 November, `exp-mxh-vl2-g0`; note N277; the user:
+"I think vocab should be a choice of the model").** `code-vl2`: in a quarter of the task
+conversations some listed words are taken out of the active table: they stand in the prompt
+spelled in letters, the model says `<vload>` and the spelling, the harness answers with the word's
+token (or `<err>no word`), and the answer may then use the token. 9% of task turns hold a call;
+open text never does. (The first build crashed: a call pushed a place the answer's chain points at
+out of the pointer's window; `code-vl2` does not make such a call, `build/vl2/walk.py` checks every
+index of the real stream.)
+
+| `build/vl/vload_probe.py`: 16 words on no list, 12 question forms, the answer is the word | calls for the word | written exactly |
+| --- | --- | --- |
+| the control `exp-mxh-sf-g0`, the words in the store | 0 of 192 | 8.3% |
+| `exp-mxh-vl2-g0`, the words in the store | 185 of 192 (96.4%) | 72.4% (139; of those that called 139 of 185) |
+| `exp-mxh-vl2-g0`, the store empty | 185 of 192 | 1.6% |
+
+So the call is learned and it is what carries the answer: with the store empty the model asks the
+same and cannot write the word. Where it goes wrong with the word loaded it mostly answers with
+another thing of the prompt ("under the yard" for "under the exceptional") or calls for nothing
+first. False calls: 23 of 5,511 turns of 200 held-out conversations (0.42%), each for a string of
+letters the prompt holds. Where training never calls it does not either: 0 of 96 open-text requests
+with the word, 4 of 192 real user turns of the mixed text, and on bAbI 25 of the 205 store words in
+the prompts (1 item of 92 right, as before). The cost: test sets 94.5 / 95.1 against 96.3 / 96.4,
+inside the spread overall but broad (10 up, 29 down; 6 up, 31 down; none down ten points on both
+sets), stories 0.745 bits a character against 0.744, 1.34 passes a token against 1.31; a call turn
+is 20 tokens longer. The first stage ran at 141,000 tokens a second (the control 141,000); the
+second stage's speed is not usable (CPU work of ours ran beside it).
 
 **Exact speed rewrites, second review (19 November; the user: "spawn a Gemini neon to look for as
 many non-changing improvements as it can find for the model, focusing on training and scoring
