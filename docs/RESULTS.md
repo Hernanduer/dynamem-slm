@@ -1964,6 +1964,7 @@ its control says nothing either way.
 | `exp-mxh-sf-g0` (at home) | the split table with the name tag's length fixed at 1.0 (`code-sf` = `code-sp` + `train.py --id-scale`; otherwise `exp-mxh-st-g0`; N267). A word given a known word's idea and its own tag is written as well as a known word. Not adopted by me: put to the user (it costs `arith`) | 1,013,856 | at home about 136,000 in the first stage on the laps taken alone (13 of 120 laps shared the machine), 104,000-118,000 in the second | 5.8 / 6.8 GB | 96.3 / 96.4 |
 | `exp-mxh-sfd-g0` (at home) | `exp-mxh-sf-g0` + the define task (`code-def2`: a masked dictionary definition, the answer is the word; about 5% of task turns; N269). Writing the best yet; the idea the model makes from a definition is weak. Not proposed for adoption | 1,013,856 | at home about 137,000 in the first stage on the laps taken alone | 6.0 / 6.8 GB | 96.7 / 96.7 |
 | `exp-mxh-sh-g0` (at home) | the split table with the name tag at half length (`code-sf`, `--id-scale 0.5`; one change from `exp-mxh-sf-g0`; N270). Test sets par; a word with a known word's idea exactly is written 78.6% against 92.7% for known words, so the tree keeps 1.0 | 1,013,856 | not readable: other work ran on the machine beside most of the run | 6.0 / 6.9 GB | 96.4 / 96.8 |
+| `exp-mxh-dxb-g0` (at home) | the tree + a fresh word's idea in swap training composed by the model from its definition, through a projection of its own (`code-dx`, `--def-swap 0.5 --def-proj`; N272). Test sets and speed par; the composed idea of a never-defined word is no better than the define task's answer. Not proposed | 1,021,919 | at home about 133,000 in the first stage on the laps taken alone | 6.1 / 6.7 GB | 96.5 / 96.9 |
 | `exp-mxh-di-g0` (at home) | the tree after the night with a first pass that names what is asked (the user's idea; `code-gi`; N254, N260). A first reading under the hard 7-pass limit: not adopted | 1,004,127 | at home 133,000 in the first stage, 94,000 in the second | 5.7 / 6.8 GB | 95.5 / 95.2 |
 | `exp-mxh-dp-g0` (at home) | the tree after the night with the three proposals waiting for the user together: 38 more trained wordings, a bare `false` in training, fewer recalls inside the view (`code-gp`; N256). Not adopted: the user's three decisions | 1,004,127 | at home 154,000 in the first stage; the second stage's lap was disturbed (85,000) | 5.7 / 6.8 GB | 96.7 / 96.8 |
 | `exp-mxh-p48-g0` (at home) | the tree after the night with the pointer's keys 48 wide (`--point 48`), the Colab run that never ran. Lower on both sets, 31 and 33 tasks down; not adopted (N252) | 1,014,799 | at home 155,000 in the first stage, 111,000 in the second | 6.1 / 6.6 GB | 94.6 / 94.4 |
@@ -3036,6 +3037,29 @@ the memory of the 3,543 trained definitions; reading a definition never seen int
 of the table did not move. That needs more different defined words (1,838 now), not more turns.
 The other tasks lost nothing that shows to the larger share (22 and 30 tasks up, 8 down, with the
 extra steps).
+
+**An idea composed from the definition inside swap training (19 November, `exp-mxh-dxb-g0`; note
+N272).** `code-dx`: each swapped word that has a definition (and is not one of the 286 held out)
+gets, half the time, a fresh row whose idea the model composes from the definition (`encode_defs`:
+the prelude and the first loop pass, then a projection of its own to 48 numbers, +8,064 base
+weights), with the batch's loss through it and an anchor to the word's own idea. About 16 ideas a
+batch; 133,000 tokens a second against 136,000; test sets 96.5 / 96.9.
+
+| the new token's idea (story loss added for each replaced word, nats) | held out | trained |
+| --- | --- | --- |
+| the word's own | +1.89 | +1.90 |
+| the nearest other word's | +6.90 | +4.43 |
+| composed by the encoder | +13.54 | +12.18 |
+| the same, its own part made 1.45 times as large about the table's mean | +12.56 | +10.78 |
+| a random idea | +17.00 | +13.67 |
+
+No better than the define task's answers (+12.4 to +13.8 held out). The cause: the table's ideas
+share a large common part (two random words' ideas have cosine 0.39), and the encoder gives mostly
+that part: its ideas of two different words have cosine 0.69, and 0.82 with the table's mean
+direction, so the anchor is largely met by an average word. With both means taken away the trained
+words' composed ideas find their word (median place 20 of 4,096, from 126; in the first ten for
+42%). The 8,064 weights are not proposed. Next: an anchor the mean cannot meet, and more defined
+words.
 
 The outside benchmarks again, with their unlisted words given vectors this way at 0.85
 (`runs/diag/vocab/near_words.py`: the stem with the ending's shift where the list has the stem; a
