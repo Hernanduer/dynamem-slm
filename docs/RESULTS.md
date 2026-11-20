@@ -3195,10 +3195,22 @@ the newer, 12 down 5 or more on each, none up 5. Down 10 or more against E1: `wh
 98 -> 79, `color` 98 -> 87 and 99 -> 85, `concat` 97 -> 81 and 88 -> 77, `sum` 100 -> 75,
 `chain_multi` 98 -> 87, `numq` 100 -> 87, and `sort` 52 -> 38, the task the coda was expected to
 help. Forcing every pass brings none of them back. The stories gain 0.011 bits a character, more
-than the 0.008 between two seeds. So what is left is the coda as built: one of the three blocks
-before the loop moved behind it costs the answers that point into the context and helps the
-story text. Not a candidate as it stands; the next build for it is the pointer's places taken
-from the loop's first pass (no weights).
+than the 0.008 between two seeds. So what is left is the coda as built: the second of the two
+blocks before the loop moved behind it costs the answers that point into the context and helps
+the story text.
+
+Where it is lost (`build/e3/point_probe.py`, `copy_probe.py`, 256 conversations a set, against
+`exp-mx8-cot2-g0`): not in where the pointer points (top choice right 99.5 / 99.6% against 99.8 /
+99.8%; places missed at inference: `who` 0.4%, `color` 0.0%, as without the coda) but in what the
+place holds. With the place right, `color` says the wrong word 17.8 / 19.1% of the time against
+1.6 / 1.7%, and it is another fact's word of the right kind ("brown", the bucket's, for the
+truck's "white"). The block that moved is the one added on 16 November so that a place holds the
+word before it; the head read off the loop's state without the coda gives mostly the same wrong
+word, so the coda is not where it is lost. A second group has no pointing: `concat`, `sort` and
+the file names in `sum`'s calls go wrong from the fourth copied token on, which is copying by
+attention and wants the same kind of key. Not a candidate as it stands; the next build is a
+place taken from the state after the loop's first pass (`--place-pass0`, no weights), which
+should bring the first group back and not the second.
 
 **The memory's read gate alone on E1 (20 November, `exp-mx8-cot2-g0`; notes N286, N280; E2 of the
 review of the loop).** `runs/diag/code-cot2` is `code-e1b` with `--mem-gate`: at a pass after the
@@ -3231,7 +3243,7 @@ below (`sum`, `sub`, `add`, `ls`) is whole here: that loss is the coda's.
 `exp-mx8-cot3-g0`; notes N285, N280; E2 and E3 of the review of the loop, the stack's second
 run).** `runs/diag/code-cot3` is `code-e1b` with E2 (`--mem-gate`: at a pass after the first a
 running token reads the memory only where a gate of its own opens; a cost of 1e-3 a read) and E3
-(`--coda 1`: one of the three blocks before the loop moved behind it and run once on each token's
+(`--coda 1`: the second of the two blocks before the loop moved behind it and run once on each token's
 last state, reading the earlier tokens' last states), 1,014,024 base weights, from scratch as the
 control. The first stage was stopped once by the host-memory guard near step 5,100 (CPU jobs of
 the workers beside it) and went on from its checkpoint of step 5,000.
