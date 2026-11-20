@@ -1971,6 +1971,7 @@ its control says nothing either way.
 | `exp-mx8-e1f2-g0` (at home) | a second stage alone from `exp-mx8-sw` with positions whose next token is given held to one pass (`--fed-once`; E1 of the review of the loop, note N282). The control's scores at 1.05 passes a token (1.32); no task down 5 or more | 1,013,855 | second stage 114,000 (laps: about the base's) | 5.8 GB | 96.1 / 96.3 |
 | `exp-mx8-e1-g0` (at home) | from scratch with positions whose next token is given held to one pass (`--fed-once --thin-mlp`, code `runs/diag/code-e1b`; E1 of the review of the loop, the first layer of the stack; note N284). 1.05 passes a token (1.32); no task down 5 or more, `var_if` back at 97 / 99 | 1,013,855 | 149,000 / 120,000 | 4.8 / 5.0 GB | 97.1 / 97.0 |
 | `exp-mx8-cot2-g0` (at home) | from scratch with E1 and the memory's read gate (`--mem-gate`, E2; code `runs/diag/code-cot2`; note N286). The same scores as E1 alone with about 98% of the later-pass memory reads skipped; `arith` 82 -> 71 on the older set, `sort` 36 -> 56 on the newer; chains of 16+ steps 9 of 12 against 12 of 12 (open) | 1,014,024 | 159,000 / 117,000 | 4.9 / 5.1 GB | 97.1 / 97.0 |
+| `exp-mx8-cot4n-g0` (at home) | from scratch with E1, E2, U4 and U1 and no coda (the main session's variant: `runs/diag/code-cot4b` with the coda's flags off; note N289). Inside the spread of its base on the task turns (-0.5 / -0.7); stories 0.744 bits a character against 0.730; 1.09 passes a token against 1.06; `sum`, `sub`, `add` whole | 1,013,352 | 135,000 / 97,000 | 5.1 / 5.1 GB | 96.6 / 96.3 |
 | `exp-mx8-cot4b-g0` (at home) | from scratch with E1, E2, the coda mended, U4 (`--two-passes --anchor --halt-delta`) and U1 (`--ponder 0.03 --explore-hard 0.1`; code `runs/diag/code-cot4b`; note N288). +1.6 / +1.5 over the run below it (`who` 78 -> 93, `sort` 38 -> 50, `arith` 77 -> 90), still 1.5 under E1; `sum`, `sub`, `add` down 10-20; stories 0.735 bits a character against 0.718 | 1,013,352 | 124,000 / 93,000 | 7.0 / 5.8 GB | 95.5 / 95.6 |
 | `exp-mx8-cot3b-g0` (at home) | from scratch with E1, E2 and the coda mended (`--coda 1 --coda-gated`; code `runs/diag/code-cot3b`; note N287). The stop gate's gap is gone (first stage 83.7% gated, 83.5% with every pass) and the tool tasks are back, but `who`, `color`, `concat`, `sum`, `sort`, `chain_multi`, `numq` are down 10 or more against E1; stories 0.718 bits a character against 0.729. Not a candidate as built | 1,014,024 | 147,000 / 118,000 | 6.9 / 5.8 GB | 93.9 / 94.1 |
 | `exp-mx8-cot3-g0` (at home) | from scratch with E1, the memory's read gate (`--mem-gate`, E2) and the coda (`--coda 1`, E3; code `runs/diag/code-cot3`; the stack's second run; note N285). Not a candidate: the coda was trained on keys that use never shows, so the stop gate stops too early (first stage 72.2% gated against 85.5% with every pass); `sum`, `ls`, `sub`, `add`, `arith` down 10 or more against E1; chains and stories untouched | 1,014,024 | 136,000 / 117,000 (beside CPU jobs) | 6.9 / 5.8 GB | 93.8 / 94.7 |
@@ -3170,6 +3171,34 @@ that no longer think: `str` 84.0 -> 79.9, `passage` 96.5 -> 94.4. Overall +1.5 /
 edge of the spread between two seeds (about 2 points): no loss, and not yet a proven gain. The
 story loss jumped at the first stage's last evaluation (0.816 after 0.777) and came back in the
 second stage. The runs of the next layers of the stack are compared with this one.
+
+**The same two layers without the coda (20 November, `exp-mx8-cot4n-g0`; notes N289, N280; the
+main session's own variant, not in the review's order).** The frozen `runs/diag/code-cot4b` with
+the coda's flags left off: E1 + E2 + U4 + U1 (`--fed-once --thin-mlp --mem-gate --two-passes
+--anchor --halt-delta --ponder 0.03 --explore-hard 0.1`), 1,013,352 base weights. Run in a gap of
+the card, to see U4 and U1 on the base that scores 97.1 / 97.0.
+
+| | `exp-mx8-cot2-g0` (E1 + E2, its base) | `exp-mx8-cot4n-g0` (+ U4 + U1) | `exp-mx8-cot4b-g0` (the same on the mended coda) |
+| --- | --- | --- | --- |
+| test sets (older / newer / own) | 97.1 / 97.0 / 96.9 | 96.6 / 96.3 / 96.7 | 95.5 / 95.6 / 95.6 |
+| unseen wordings, every question | 98.3 / 98.0 / 98.4 / 97.6 | 97.4 / 98.0 / 97.4 / 96.8 | 95.4 / 95.4 / 95.6 / 95.1 |
+| chains of 8-11 / 12-15 / 16+ steps | 98.5 / 92.3 / 75.0 | 95.5 / 92.3 / 100 | 94.0 / 100 / 91.7 |
+| held-out stories, bits a character | 0.730 | 0.744 | 0.735 |
+| passes a token, the gate deciding | 1.06 | 1.09 | 1.08 |
+| first / second stage, minutes | 32.9 / 7.5 | 38.7 / 9.3 | 41.9 / 9.4 |
+| peak GPU memory | 4.9 / 5.1 GB | 5.1 / 5.1 GB | 7.0 / 5.8 GB |
+
+On the task turns the two layers move nothing that can be read: -0.5 / -0.7 against the base,
+inside the spread between two seeds (13 up and 19 down, 17 up and 20 down; -0.4 / -0.8 by task
+without the four tasks that swing). `var_if` 100 -> 76 and 98 -> 70 is such a swing (99 / 99 with
+the same layers on the coda); `sort` 56 -> 33 and `numq` 98 -> 81 fall on the newer set, `arith`
+71 -> 83 rises on the older. The stories are 0.014 bits a character worse, more than the 0.008
+between two seeds, and with the coda the same layers cost 0.017: the story cost is theirs, not
+the coda's. They also cost 18% of the first stage's time and 24% of the second's. The tool turns
+with numbers are whole here (`sum` 95 / 97, `sub` 93 / 84, `add` 91 / 90): their fall in the run
+on the coda is the coda's copying loss. So what these layers gained there (`who`, `var_if`,
+`numq`, `arith`, `sort`) was part of what the coda had taken; on a base that lost nothing they
+show no gain as a set. Which of the five options does what is not in these runs.
 
 **The stop gate's new target and the loop's three changes on top (20 November,
 `exp-mx8-cot4b-g0`; notes N288, N280; U1 and U4 of the review of the loop).**
