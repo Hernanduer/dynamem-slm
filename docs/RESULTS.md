@@ -1971,6 +1971,7 @@ its control says nothing either way.
 | `exp-mx8-e1f2-g0` (at home) | a second stage alone from `exp-mx8-sw` with positions whose next token is given held to one pass (`--fed-once`; E1 of the review of the loop, note N282). The control's scores at 1.05 passes a token (1.32); no task down 5 or more | 1,013,855 | second stage 114,000 (laps: about the base's) | 5.8 GB | 96.1 / 96.3 |
 | `exp-mx8-e1-g0` (at home) | from scratch with positions whose next token is given held to one pass (`--fed-once --thin-mlp`, code `runs/diag/code-e1b`; E1 of the review of the loop, the first layer of the stack; note N284). 1.05 passes a token (1.32); no task down 5 or more, `var_if` back at 97 / 99 | 1,013,855 | 149,000 / 120,000 | 4.8 / 5.0 GB | 97.1 / 97.0 |
 | `exp-mx8-cot2-g0` (at home) | from scratch with E1 and the memory's read gate (`--mem-gate`, E2; code `runs/diag/code-cot2`; note N286). The same scores as E1 alone with about 98% of the later-pass memory reads skipped; `arith` 82 -> 71 on the older set, `sort` 36 -> 56 on the newer; chains of 16+ steps 9 of 12 against 12 of 12 (open) | 1,014,024 | 159,000 / 117,000 | 4.9 / 5.1 GB | 97.1 / 97.0 |
+| `exp-mx8-cot3e-g0` (at home) | from scratch with E1, E2, the coda mended and a short causal convolution before the first block (`--coda 1 --coda-gated --canon 4`, `runs/diag/code-cot3es`; the user's idea; note N294). About half of the coda's loss on the task turns is back (`who` 86 / 92, `color` 90 / 92, `concat` 87 / 89, `sum` 98 / 98) and its story gain is kept (0.719); -2.0 / -1.4 against E1 + E2 | 1,043,088 | 165,000 / 144,000 | 6.7 / 5.6 GB | 95.1 / 95.6 |
 | `exp-mxc-cot2-g0` (on Colab, RTX PRO 6000) | the control of Colab's speed items and stack runs: E1 and E2 as `exp-mx8-cot2-g0`, trained from the sped copy `runs/diag/code-cot3ds` with both compile switches (note N292). The same model and seed as at home on another card: -0.3 / -0.1, `var_if`, `sort` and `numq` 10 to 17 points apart; stories 0.733. 18.4 + 5.0 minutes, of which about 6.6 compiling at the two starts on one compile worker | 1,014,024 | 387,000 / 303,000 | 4.7 / 4.7 GB | 96.8 / 96.9 |
 | `exp-mx8-cot3c-g0` (at home) | from scratch with E1, E2, the coda mended and a place taken from the loop's first pass (`--coda 1 --coda-gated --place-pass0`, trained from the sped copy `runs/diag/code-cot3ds`; note N291). The binding tasks are back (`who` 98, `color` 98, `concat` 92) but the tasks that follow a name to its value fall 10 to 37 points (`chain` 60, `deref` 69, `deref_alike` 68, `add` 76); stories 0.725. Not a candidate as built | 1,014,024 | 167,000 / 147,000 | 6.7 / 5.6 GB | 91.3 / 91.7 |
 | `exp-mx8-cot3d-g0` (at home) | from scratch with E1, E2 and the coda tied to the loop's last block (`--coda 1 --coda-gated --coda-tied`, `runs/diag/code-cot3d`; note N290). The binding loss of the coda as its own block is gone (`who` 99, `color` 98); inside the spread of E1 + E2 on the task turns (-0.6 / -0.5); stories 0.730, the base's figure: no story gain | 1,014,024 | 139,000 / 112,000 | 7.1 / 6.0 GB | 96.5 / 96.5 |
@@ -3174,6 +3175,47 @@ that no longer think: `str` 84.0 -> 79.9, `passage` 96.5 -> 94.4. Overall +1.5 /
 edge of the spread between two seeds (about 2 points): no loss, and not yet a proven gain. The
 story loss jumped at the first stage's last evaluation (0.816 after 0.777) and came back in the
 second stage. The runs of the next layers of the stack are compared with this one.
+
+**A short convolution before the first block (20 November, `exp-mx8-cot3e-g0`; notes N294, N280;
+the user's idea).** With the coda as its own block only one block stands before the loop, and
+the binding and copying tasks fell. The idea: a causal depthwise convolution of 4 taps over the
+token vectors, a d x d mix and a norm, right before that block, so that it gets the tokens just
+before each position without spending attention on them (the "Canon" or short-convolution
+layers of other small models). Built as `--canon 4` (`runs/diag/code-cot3e`, with the speed
+chain `code-cot3es`): the token vector plus the normed mix of the convolution, the norm's gain
+starting at 0 so that the model starts as the one without it; generation keeps the three token
+vectors before. 29,064 base weights (672 taps, 28,224 mix, 168 gain): 1,043,088.
+
+| | `exp-mx8-cot2-g0` (E1 + E2, no coda) | `exp-mx8-cot3b-g0` (the coda as its own block) | `exp-mx8-cot3e-g0` (+ the short convolution) |
+| --- | --- | --- | --- |
+| test sets (older / newer / own) | 97.1 / 97.0 / 96.9 | 93.9 / 94.1 / 94.0 | 95.1 / 95.6 / 95.8 |
+| the same with every pass forced | 97.0 / 97.1 | 93.2 / 93.9 | 94.8 / 95.1 |
+| unseen wordings, every question | 98.3 / 98.0 / 98.4 / 97.6 | 96.1 / 95.3 / 95.9 / 95.8 | 96.3 / 96.5 / 96.1 / 95.5 |
+| chains of 8-11 / 12-15 / 16+ steps | 98.5 / 92.3 / 75.0 | 94.0 / 88.5 / 100 | 97.0 / 100 / 100 |
+| `who` (older / newer set) | 98 / 98 | 78 / 79 | 86 / 92 |
+| `color` | 99 / 99 | 87 / 85 | 90 / 92 |
+| `concat` | 95 / 91 | 81 / 77 | 87 / 89 |
+| `sum` | 98 / 100 | 75 / 92 | 98 / 98 |
+| `sort` | 56 / 56 | 38 / 28 | 40 / 39 |
+| `chain_multi` | 96 / 97 | 87 / 87 | 84 / 75 |
+| held-out stories, bits a character | 0.730 | 0.718 | 0.719 |
+| passes a token, the gate deciding | 1.06 | 1.07 | 1.07 |
+| first / second stage, minutes | 32.9 / 7.5 | 35.7 / 7.8 | 33.0 / 8.0 |
+| peak GPU memory | 4.9 / 5.1 GB | 6.9 / 5.8 GB | 6.7 / 5.6 GB |
+
+About half of the coda's loss on the task turns comes back (+1.2 / +1.5 overall; 25 tasks up
+and 10 down on the older set, 29 and 13 on the newer): `sum` whole, `who`, `color` and `concat`
+about halfway to the base; `chain_multi` does not follow (87 -> 75 on the newer set). The
+coda's story gain is kept: 0.719 against 0.730, more than the 0.008 between two seeds. Against
+the base 2.0 / 1.4 points are still missing, at the edge of the 2 points between two seeds,
+with `who` on the older set, `sort`, `sub` (98 -> 86) and `chain_multi` 10 or more down. In the
+trained model the gain has opened from 0 to 0.18 on average, and of the four taps the one a
+token back is the largest (0.20 on average; the token itself 0.10, two back 0.11, three back
+0.06): the layer leans on the token before, as the idea says. So the coda as its own block is
+now a trade and no longer a loss: 0.011 bits a character on stories for about 1.7 points on
+the task turns and 29,064 weights. The run used the sped copy (laps 165,000 / 144,000 tokens a
+second against 147,000 / 118,000 for the coda alone on the unsped copy; a worker's CPU check
+ran beside it).
 
 **A place taken from the loop's first pass (20 November, `exp-mx8-cot3c-g0`; notes N291, N280).**
 The second remedy for the binding loss of the coda as its own block, also without new weights:
