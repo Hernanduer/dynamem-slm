@@ -2,9 +2,11 @@
 # the base of that evening (codec2 = the exact rewrites + qk_norm; codem2 = codec2 with one set of keys and values a
 # token in the loop), each against colab/exp-mxs-nq-g0 (95.5 / 95.8; 288k and 177k tokens a second in the two stages).
 # The tree has moved on since (six data and gate adoptions): these compare inside the code of that evening.
-# A write key of its own, a low-rank step from the query (Gemini M3):
-n exp-mxb-wr codec2 codec2-rec1 --qk-norm --write-rank 16
+# 20 November (the user: "Run the speed items there first"): the speed change first.
 # One set of keys and values a token in the loop (Gemini M2; N228): a speed change, read its tokens a second:
 n exp-mxb-m2 codem2 codem2-rec1 --qk-norm --static-kv
+# A write key of its own, a low-rank step from the query (Gemini M3):
+n exp-mxb-wr codec2 codec2-rec1 --qk-norm --write-rank 16
 # The pointer's keys 48 wide (Gemini I2). Also run at home on the tree of 19 November (exp-mxh-p48: tools/pm.sh grep exp-mxh-p48):
-n exp-mxb-p48 codec2 codec2-rec1 --qk-norm --point 48
+# NOT RUN on Colab (20 November, the main session): it ran at home on the tree, exp-mxh-p48-g0, 94.6 / 94.4 against 96.6 / 96.3, not adopted (N252):
+# n exp-mxb-p48 codec2 codec2-rec1 --qk-norm --point 48

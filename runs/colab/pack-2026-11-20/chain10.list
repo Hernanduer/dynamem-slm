@@ -1,0 +1,18 @@
+# 20 November 2026: the queue of the pack of 20 November (chain10.sh; runs/colab/pack-2026-11-20/README.md). EVERY LINE
+# IS COMMENTED OUT: the main session decides what runs (queue_cell.py takes the "# " off the lines it names).
+#   n NAME CODE EVAL EVAL-REC1 [first-stage options] :: [second-stage options]      (as size-six.sh at home, colab_w4.sh)
+#   lap NAME STEPS LABEL:CODE[:OPT,OPT] ...                                          (laps.sh from runs/exp-mx8-sw)
+# The control: E1 + E2 (--fed-once --thin-mlp --mem-gate) on the sped copy code-cot3ds, the two compile switches in both stages.
+# n exp-mxc-cot2 code-cot3ds code-t1-cot3ds code-t1-rec1-cot3ds --fed-once --thin-mlp --mem-gate --compile-rows --compile-prelude :: --near --thin-mlp --compile-rows --compile-prelude
+# The canon run (D128; build/lapsB/run-cot3e.sh): needs code-cot3es and its two scoring copies (a delta pack). From the
+# unsped code-cot3e instead: the same options without the two compile switches, in both stages.
+# n exp-mxc-cot3e code-cot3es code-t1-cot3es code-t1-rec1-cot3es --fed-once --thin-mlp --mem-gate --coda 1 --coda-gated --canon 4 --compile-rows --compile-prelude :: --near --thin-mlp --compile-rows --compile-prelude
+# U1 mended alone on E1 + E2 (build/lapsB/run-cot2m.sh; code-cot5b):
+# n exp-mxc-cot2m code-cot5b code-t1-cot5b code-t1-rec1-cot5b --fed-once --thin-mlp --mem-gate --ponder 0.1 --ponder-from-step --pass0-full calm --explore-hard 0.1 :: --near --thin-mlp
+# U4 alone on E1 + E2 (build/lapsB/run-cot4u.sh; code-cot4b):
+# n exp-mxc-cot4u code-cot4b code-t1-cot4b code-t1-rec1-cot4b --fed-once --thin-mlp --mem-gate --two-passes --anchor --halt-delta :: --near --thin-mlp
+# o-colab's addition, not in the brief: E3 + the pointer fallback on the sped copy (build/lapsB/run-cot3cs.sh, home run exp-mx8-cot3c).
+# n exp-mxc-cot3c code-cot3ds code-t1-cot3ds code-t1-rec1-cot3ds --fed-once --thin-mlp --mem-gate --coda 1 --coda-gated --place-pass0 --compile-rows --compile-prelude :: --near --thin-mlp --compile-rows --compile-prelude
+# Timing laps on the Colab card, the form of build/lapsB/gap1.sh (600 steps a stage from the home control's first stage):
+# (an example, the options of a LABEL joined by commas): 
+# lap laps-mxc-rows 600 base:code-cot3ds rows:code-cot3ds:--compile-rows,--compile-prelude

@@ -1,0 +1,10 @@
+# --- delta d1 (20 November 2026): timing laps of current code on the Colab card, o-sp2's list (build/lapsB/colab-laps.txt).
+# Each line is one job of chain10 (laps.sh, graphs.sh, then.sh); results on Drive e2e_out/slm/laps/NAME/. Commented out.
+# The --compile-graphs check of the tree first: until it passes, laps-tree leaves its "graphs" label out.
+# lap laps-graphs graphs
+# Stack laps: 600 steps a stage from the home first stage exp-mx8-cot2 (E1 + E2) on code-cot3ds, B for every label.
+# lap laps-stack 600 first:exp-mx8-cot2 all:--thin-mlp,--compile-rows,--compile-prelude,--no-adapt base:code-cot3ds oneback:code-cot3ds:--one-back split:code-cot3ds:--split-rows fold:code-cot3ds:--head-fold hb4k:code-cot3ds:--head-block,4096 hb16k:code-cot3ds:--head-block,16384 dyn:code-cot3ds:--compile-dynamic
+# Tree laps: 600 steps a stage from exp-mx8-sw on the tree at 4c563b7 (both compile switches its default).
+# lap laps-tree 600 first:exp-mx8-sw all:--no-adapt base:code-tree-4c563b7 graphs:code-tree-4c563b7:--compile-graphs oneback:code-tree-4c563b7:--one-back split:code-tree-4c563b7:--split-rows fold:code-tree-4c563b7:--head-fold hb4k:code-tree-4c563b7:--head-block,4096 hb16k:code-tree-4c563b7:--head-block,16384 dyn:code-tree-4c563b7:--compile-dynamic
+# --then: 600 + 600 steps from exp-mx8-sw on the tree, one process against two, cold and warm compile caches.
+# lap laps-then then
