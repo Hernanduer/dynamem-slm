@@ -1,0 +1,617 @@
+"""The overlay memory, `SLM.mem` of `slm.model` (registered there as `mem`, so a checkpoint's keys are those of before):
+`Overlay`, which owns addressing (`query`, `code`), recall (`read`, `pick`, `out`, the read inside a chunk: `inside`,
+`nearby`) and consolidation (`consolidate`, `plan`, `write`); the memory sets as training loads them (`Loaded`,
+`compact_sets`, `nearby_rows_scatter`); and the custom autograd operations the memory uses (`_Top`, `_Shared`, `_Pairs`).
+Moved here unchanged from slm/model.py (20 November: docs/reviews/2026-11-20-cleanup-astra.md, item 1); every name is
+still importable from `slm.model`. `BLOCK` is read here: a test that changes it changes `slm.memory.BLOCK`."""
+import functools
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .layers import RMSNorm, wide
+
+
+def exact(f):
+    """Run a memory method in full precision even when the caller is in 16-bit autocast, unless
+    the overlay has been told that half precision will do (`half`)."""
+    @functools.wraps(f)
+    def run(self, *args, **kw):
+        if self.half:
+            return f(self, *args, **kw)
+        with torch.autocast("cuda", enabled=False):
+            return f(self, *args, **kw)
+    return run
+
+
+class _Top(torch.autograd.Function):
+    """(q @ R.T).topk(k), with a backward that reads only the k chosen rows of R. The plain one
+    scatters the gradient into a (.., keys) tensor that is nearly all zeros and multiplies it by
+    the whole of R, which was a sixth of a training step's arithmetic."""
+
+    @staticmethod
+    def forward(ctx, q, R, k):
+        top, idx = (q @ R.T).topk(k, dim=-1)
+        ctx.save_for_backward(idx, R)
+        ctx.dtype = q.dtype
+        ctx.mark_non_differentiable(idx)
+        return top, idx
+
+    @staticmethod
+    def backward(ctx, g, _):
+        idx, R = ctx.saved_tensors
+        k = idx.shape[-1]
+        back = F.embedding_bag(idx.reshape(-1, k), R.to(g.dtype), per_sample_weights=g.reshape(-1, k).contiguous(), mode="sum")
+        return back.view(*idx.shape[:-1], R.shape[1]).to(ctx.dtype), None, None
+
+
+class _Shared(torch.autograd.Function):
+    """The table that every read of a training step's overlays shares (`SLM.forward`'s `seen`, all its chunks' overlays laid
+    end to end, (L, dv)), with one gradient for all of its reads (`Overlay.shared`).
+
+    Each read (a pass over every token, the read inside a chunk, a pass of a few tokens) is a plain `embedding_bag` of the
+    detached table, which gives the codes' weights their gradient as before, and adds this function's 0-d zero to its
+    output: the read's gradient is kept (a hook), and this function's backward, which autograd runs after every read's,
+    makes the table's gradient from all of them in one `embedding_bag` backward. Read the plain way, each read made a
+    gradient as large as the table (200 MB at training's batch: 4,096 keys by 64 for each of 192 chunks) and they were added
+    up, about 25 of them in a second-stage step (a review's T2, 19 November, build/es1). The same sums in another order.
+    Only public operations: the one backward is that of an `embedding_bag` of all the reads at once."""
+
+    @staticmethod
+    def forward(ctx, flat, bucket):
+        ctx.bucket, ctx.shape = bucket, flat.shape
+        ctx.save_for_backward(flat)
+        return flat.new_zeros(())
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, _):
+        (flat,), bucket = ctx.saved_tensors, ctx.bucket
+        if not bucket:
+            return None, None
+        rows, val, grad = (torch.cat(part) for part in zip(*bucket))
+        bucket.clear()
+        with torch.enable_grad():
+            table = flat.detach().requires_grad_()
+            got = F.embedding_bag(rows, table, per_sample_weights=val.to(table.dtype), mode="sum")
+            return torch.autograd.grad(got, table, grad.to(got.dtype))[0], None
+
+
+BLOCK = 1 << 22  # `_Pairs`: the pairs worked on at a time
+
+
+class _Pairs(torch.autograd.Function):
+    """`Overlay.overlap`'s sum over the pairs of a token's key and a write of its chunk that shares it.
+
+    val (K * active,): the tokens' code values; written (L,): the chunk's writes' values, listed by key (`keyed`);
+    start, n (K * active,): for each of the tokens' keys, where its writes begin in that list and how many are
+    wanted; listed (L,): the list's entries, whose remainder by C is the write's place. -> (K * C,).
+
+    How many pairs there are is the model's doing: 3-5 million a call at training's batch once codes have
+    spread, and 28 million in the first hundred steps of a training, when codes share most keys. As plain
+    operations the sum keeps three 64-bit indices and two values for every pair of every pass until the
+    backward pass (32 bytes a pair: a peak of 7.8 GB against the table's 6.6, `runs/colab/speed-near2`), and
+    even with two 32-bit indices a pair a training from scratch peaked above the table (7.3 GB against 6.8,
+    `runs/speed/near-tree`): the largest call needs 40-50 bytes a pair while it is worked out. So the pairs
+    are made BLOCK at a time, in the forward pass and again in the backward pass, and nothing is kept for a
+    pair: what a call costs does not depend on how many pairs it has. Their number is asked of the card once,
+    in the forward pass (`blocks`); the backward pass has it from there and does not wait."""
+
+    @staticmethod
+    def blocks(n, C):
+        """The tokens' keys cut into runs of about BLOCK pairs -> (the first key, the one after the last, the pairs
+        before the run, its pairs) for each run that has any. n <= C: a key has one write a token at most."""
+        ends = n.cumsum(0)
+        stop = (torch.searchsorted(ends, torch.arange(BLOCK, len(n) * C + BLOCK, BLOCK, device=n.device)) + 1).clamp(max=len(n))
+        if not len(stop):
+            return []
+        out, a, base = [], 0, 0
+        for b, upto in zip(*torch.stack((stop, ends.index_select(0, stop - 1))).tolist()):  # the one wait for the card
+            if upto > base:
+                out.append((a, b, base, upto - base))
+            a, base = b, upto
+        return out
+
+    @staticmethod
+    def run(block, first, n, listed, C, A):
+        """A run's pairs -> for each the token's key, its write's place in the list, and the place it adds to.
+        first: `start` less the pairs before each key, so that a pair's number plus it is its write's place."""
+        a, b, base, size = block
+        e = torch.repeat_interleave(torch.arange(a, b, device=n.device), n[a:b], output_size=size)
+        j = torch.arange(base, base + size, device=n.device) + first.index_select(0, e)
+        return e, j, torch.div(e, A, rounding_mode="floor") * C + listed.index_select(0, j) % C
+
+    @staticmethod
+    def forward(ctx, val, written, start, n, listed, C, A):
+        blocks, first = _Pairs.blocks(n, C), start - n.cumsum(0) + n
+        out = val.new_zeros(len(val) // A * C)
+        for block in blocks:
+            e, j, cell = _Pairs.run(block, first, n, listed, C, A)
+            out.index_add_(0, cell, val.index_select(0, e) * written.index_select(0, j))
+        ctx.save_for_backward(val, written, listed)
+        ctx.kept = start.int(), n.short(), blocks, C, A  # 6 bytes a key of a token: a list's place and a count are small numbers
+        return out
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        (val, written, listed), (start, n, blocks, C, A) = ctx.saved_tensors, ctx.kept
+        n = n.long()
+        first = start - n.cumsum(0) + n
+        to_val = torch.zeros_like(val) if ctx.needs_input_grad[0] else None
+        to_written = torch.zeros_like(written) if ctx.needs_input_grad[1] else None
+        for block in blocks:
+            e, j, cell = _Pairs.run(block, first, n, listed, C, A)
+            g = grad.index_select(0, cell)
+            if to_val is not None:
+                to_val.index_add_(0, e, g * written.index_select(0, j))
+            if to_written is not None:
+                to_written.index_add_(0, j, g * val.index_select(0, e))
+        return to_val, to_written, None, None, None, None, None
+
+
+class Overlay(nn.Module):
+    """Associative memory: a trained matrix M plus an overlay dM written during the conversation.
+
+    Read:  r_t = M q_t + dM z_t, added to the residual stream at the end of every loop pass. q is
+           the token's query; z is its key code, which is q itself or, with `expand`, a sparse
+           expansion of q (see `code`). dM is stored transposed, (keys, dv): one row per key unit.
+    Write: at a chunk boundary, each token t of the chunk binds the key of the token before it
+           (taken on that token's first pass) to value v_t. A later position in a similar context
+           then retrieves what followed last time. A learned gate scales each write.
+    """
+
+    half = False  # set by training in bf16: the memory's matrix products and top-k may run in 16 bits
+
+    def __init__(self, c):
+        super().__init__()
+        self.active = c.active
+        if c.expand:  # rebuilt from the seed on every load, so it is neither trained nor stored
+            rows = torch.randn(c.expand, c.dk, generator=torch.Generator().manual_seed(0))
+            self.register_buffer("R", F.normalize(rows, dim=-1), persistent=False)
+        self.norm = RMSNorm(c.d)
+        self.q = nn.Linear(c.d, c.dk, bias=False)
+        self.v = nn.Linear(c.d, c.dv, bias=False)
+        self.o = nn.Linear(c.dv, c.d, bias=False)
+        self.gate = nn.Linear(c.d, 1)
+        self.slow = not c.no_m  # without M a read is what the conversation wrote and nothing else: a written key returns its value
+        if self.slow:           # either way (the write stores v - M q, the read adds M q back), so M only speaks where nothing was written
+            self.M = nn.Parameter(torch.zeros(c.dv, c.dk))
+        self.eta = nn.Parameter(torch.zeros(()))  # write step size = 2 * sigmoid(eta)
+        nn.init.constant_(self.gate.bias, -1.0)
+
+    @exact
+    def query(self, x):
+        """-> normalised state h, query q, key code z."""
+        h = self.norm(x.to(self.q.weight.dtype))
+        q = F.normalize(self.q(h), dim=-1)
+        return h, q, self.code(q)
+
+    def code(self, q):
+        """Key code of a query. With `expand`, q is projected through a fixed random matrix and only
+        the `active` strongest units stay on. Similar queries still share units, unrelated ones
+        almost never do, so the overlay gets many more usable key directions at no parameter cost.
+        An expanded code is kept sparse, as (unit indices, unit weights), each (..., active).
+        """
+        if not hasattr(self, "R"):
+            return q
+        top, idx = _Top.apply(q, self.R, self.active + 1)
+        on = top[..., :-1] - top[..., -1:]  # height above the strongest unit left off: continuous in q
+        return idx[..., :-1], F.normalize(on, dim=-1)
+
+    @staticmethod
+    def each(z, f):
+        """Apply a reshaping f to a key code, whichever form it has."""
+        return tuple(f(part) for part in z) if isinstance(z, tuple) else f(z)
+
+    def dense(self, z):
+        """A key code as a vector over the whole key space."""
+        if not isinstance(z, tuple):
+            return z
+        idx, val = z
+        return val.new_zeros(*val.shape[:-1], len(self.R)).scatter(-1, idx, val)
+
+    def recall(self, z, dM, shared=None):
+        """dM z. z: codes (..., C, .); dM: (..., keys, dv), one overlay per leading index -> (..., C, dv).
+
+        A sparse code only touches its `active` rows of dM, so this is a weighted row lookup: all
+        the overlays are laid end to end as one table and each code indexes into its own.
+        shared: dM is the table of `shared` (`_Shared`): its gradient is made once, for all its reads.
+        """
+        if not isinstance(z, tuple):
+            return z @ dM
+        idx, val = z
+        keys, dv = dM.shape[-2:]
+        first = torch.arange(dM.numel() // (keys * dv), device=idx.device).view(*dM.shape[:-2], 1, 1) * keys
+        got = self.bag((idx + first).flatten(0, -2), dM.reshape(-1, dv), val.flatten(0, -2), shared)
+        return got.view(*val.shape[:-1], dv)
+
+    one_back = False  # set by training (train.py --one-back): every read of a step's overlays has one backward (`_Shared`)
+
+    def shared(self, seen):
+        """With `one_back`, where gradients are taken: the overlays `seen` as one table whose reads share one backward
+        (`_Shared`) -> what `recall` and `picked` take for it; else None."""
+        if not (self.one_back and torch.is_grad_enabled() and seen.requires_grad):
+            return None
+        bucket = []
+        return _Shared.apply(seen.reshape(-1, seen.shape[-1]), bucket), bucket
+
+    @staticmethod
+    def bag(rows, table, val, shared=None):
+        """embedding_bag(rows, table, val): the read every `recall` and `picked` is; with `shared` (`Overlay.shared`) the
+        table's gradient is left to `_Shared`."""
+        if shared is None:
+            return F.embedding_bag(rows, table, per_sample_weights=val, mode="sum")
+        token, bucket = shared
+        got = F.embedding_bag(rows, table.detach(), per_sample_weights=val, mode="sum")
+        if got.requires_grad:
+            got.register_hook(lambda grad: bucket.append((rows, val.detach(), grad)))
+        return got + token
+
+    @exact
+    def read(self, q, z, dM):
+        return self.o(q @ self.M.T + self.recall(z, dM) if self.slow else self.recall(z, dM))
+
+    @exact
+    def pick(self, q, z, dM, own):
+        """`read` for single tokens, each with an overlay of its own among dM (N, keys, dv):
+        q (K, dk), codes (K, .), own (K,) which overlay -> (K, d)."""
+        return self.o(q @ self.M.T + self.picked(z, dM, own) if self.slow else self.picked(z, dM, own))
+
+    def picked(self, z, dM, own, shared=None):
+        """`pick`'s read of the overlays, before `o`: (K, dv). shared: as `recall` takes it."""
+        if isinstance(z, tuple):  # the overlays laid end to end as one table (`recall`)
+            (idx, val), (keys, dv) = z, dM.shape[-2:]
+            return self.bag(idx + own[:, None] * keys, dM.reshape(-1, dv), val, shared)
+        return (z[:, None] @ dM[own])[:, 0]
+
+    @exact
+    def out(self, q, parts):
+        """`read` of several reads at once: what a token reads from the overlay, the sets loaded in its chunk and its chunk's
+        own writes, (..., dv) each, summed before the one output layer `o` (it has no bias: the same numbers to rounding as `o`
+        of each, added). Until 19 November `o` was taken of each (19 November, build/es1: a review's T9)."""
+        got = sum(parts[1:], parts[0])
+        return self.o(q @ self.M.T + got if self.slow else got)
+
+    fast_crowd = False  # set by training (train.py): `crowding` as one sum a key
+
+    def crowding(self, idx, val, g):
+        """How crowded the key direction of each write of a chunk is: sum_s |z_t . z_s| g_s over the
+        chunk's writes s, and at least 1. idx, val (N, C, active): the sparse codes; g (N, C, 1):
+        the write gates. -> (N, C, 1).
+
+        As written first, the codes are laid out as an (N, keys, C) table, a column a token,
+        and every token reads its rows of it: active * C numbers a token, and the table.
+        `fast_crowd` regroups the sum. A code's weights are not negative (`code`: heights above
+        the strongest unit left off), so no overlap z_t . z_s is, and the sum is z_t . b with
+        b = sum_s g_s z_s: the gated writes are added into the keys' bins once, and a token
+        reads its `active` bins. The same numbers to rounding (tests/test_core.py holds the two
+        against each other), 2% more tokens a second in training and half a gigabyte less
+        (17 November, proposed by a review). Training uses it from 18 November, as the runs
+        from the frozen copies did with `--fast-crowd`; scoring keeps the table, so that no
+        score of an earlier checkpoint moves by a rounding."""
+        N, C, A = idx.shape
+        if self.fast_crowd:
+            flat, w = idx.flatten(1), wide(val)
+            bins = w.new_zeros(N, len(self.R)).scatter_add(1, flat, (w * wide(g)).flatten(1))
+            return (bins.gather(1, flat).view(N, C, A) * w).sum(-1, keepdim=True).clamp(min=1.0)
+        codes = val.new_zeros(N, len(self.R), C).scatter(1, idx.transpose(1, 2), val.transpose(1, 2))  # one column per token
+        return (self.recall((idx, val), codes).abs() @ g).clamp(min=1.0)                               # recall gives z z^T
+
+    fast_near = False  # set by training (train.py): `inside` and `nearby` by matching keys (`overlap`)
+
+    def keyed(self, z):
+        """The writes of every chunk listed by key, for `overlap`. z: sparse codes (N, C, active).
+        -> the code entries as one number each (chunk, key, place in the chunk), in order; for
+        every (chunk, key) where its first entry stands in that order and how many it has; the
+        entries' values in that order; C and active."""
+        idx, val = z
+        N, C, A = idx.shape
+        key = (idx + torch.arange(N, device=idx.device).view(N, 1, 1) * len(self.R)) * C + torch.arange(C, device=idx.device).view(1, C, 1)
+        key, order = key.flatten().sort()  # a token's keys are all different, so no two entries are the same number
+        counts = torch.bincount(torch.div(key, C, rounding_mode="floor"), minlength=N * len(self.R))
+        return key, counts.cumsum(0) - counts, counts, wide(val).flatten().index_select(0, order), C, A
+
+    def overlap(self, idx, val, own, keyed, at=None):
+        """z_t . k_s of tokens t with the writes s of their chunk, found key by key.
+        idx, val (K, active): the tokens' codes; own (K,): the chunk of each; at (K,): the place
+        of each in its chunk, when only the writes before it are wanted (the others come back
+        as zeros). -> (K, C).
+
+        The numbers `recall(z, table)` reads from the table of `inside` (4,096 keys by 128
+        writes a chunk, nearly all of it zeros: a token reads 32 rows of 128 and four or five
+        in a hundred of what it reads is a write). Here a token's keys are looked up in the
+        list of its chunk's writes by key, and only the pairs that share a key are multiplied:
+        17,000-24,000 a chunk against 524,288 numbers read (the test set's conversations, a
+        model trained with the read), and half of that where only the writes before the token
+        count. The same products, added in another order (tests/test_core.py holds the two forms
+        against each other in 64 bits). Training uses it from 18 November (the user: "Take the
+        improved findings yes"); scoring and `step` keep the table, which is no slower there, so
+        that no score of an earlier checkpoint moves by a rounding."""
+        listed, first, counts, written, C, A = keyed
+        key = (idx + own[:, None] * len(self.R)).flatten()
+        start = first.index_select(0, key)
+        if at is None:
+            n = counts.index_select(0, key)  # the writes that share each of the tokens' keys
+        else:                                # ... those of them that stand before the token: a key's writes are listed by place
+            n = torch.searchsorted(listed, key * C + at.repeat_interleave(A)) - start
+        return _Pairs.apply(wide(val).flatten(), written, start, n, listed, C, A).view(len(idx), C)
+
+    @exact
+    def inside(self, kq, z, v, g, back):
+        """`near`: one chunk's own writes as the tokens inside it can read them, prepared once for
+        every pass. kq (N, C, dk), z sparse codes (N, C, active), v (N, C, dv), g (N, C, 1): the
+        chunk's writes, as `consolidate` takes them; back (N, C, dv): what each write's key
+        returns from the overlay as the chunk finds it.
+        -> the write keys as a table (N, keys, C), a weight for each reader and write (N, C, C),
+        and what each write adds along its key (N, C, dv): for `nearby`.
+
+        Why. The overlay is written when a chunk ends, so a fact told and asked for inside one
+        chunk of 128 tokens was not in it: the model answered "<load>", the call for an entry
+        that was never told (35% of such recalls right, against 70% for a fact told a chunk
+        earlier, in conversations of nothing else: 18 November). What the chunk will write is
+        known as soon as each token has had its first pass, so a token can read it then. With
+        the read, after 2,000 steps of training on it: 93%, and 91% a chunk earlier; the
+        tested model with the read only switched on: 81%. No weights.
+
+        What a token reads is what the overlay would return if the chunk had ended just
+        before it: `consolidate`'s step over the writes before the token, each divided by the
+        gated writes before the token that share its key. So nothing is read from a token
+        that comes later, the read is the same a token a call (`step`), and a chunk's last
+        token reads very nearly what the next chunk will find written."""
+        idx, val = z
+        N, C, _ = idx.shape
+        err = v - (kq @ self.M.T + back if self.slow else back)
+        g = wide(g)  # the sums in 32 bits, as `crowding` takes them
+        if self.fast_near:  # no table: the writes by key (`overlap`), which `nearby` takes in the table's place
+            table = self.keyed(z)
+            both = self.overlap(idx.flatten(0, 1), val.flatten(0, 1), torch.arange(N, device=idx.device).repeat_interleave(C), table).view(N, C, C)
+        else:
+            table = val.new_zeros(N, len(self.R), C).scatter(1, idx.transpose(1, 2), val.transpose(1, 2))  # one column per write
+            both = wide(self.recall(z, table))
+        upto = (both.abs() * g.transpose(1, 2)).cumsum(-1)  # [s, j]: the gated writes up to j that share s's key
+        crowd = F.pad(upto[..., :-1], (1, 0)).clamp(min=1.0)                       # [s, t]: ... before token t
+        weigh = (2 * torch.sigmoid(wide(self.eta)) * g / crowd).transpose(1, 2).tril(-1)  # [t, s]: nothing from itself or from later
+        return table, weigh, wide(err)
+
+    @exact
+    def inside_now(self, buf, errs):
+        """`inside` for the token being read (`SLM.step`): the writes its chunk has so far, as the
+        state keeps them (keys, codes, values, gates, a token each), and their errors.
+        -> the table (B, keys, n), the weights (B, 1, n), the errors (B, n, dv)."""
+        join = lambda parts: torch.cat(parts, 1)
+        _, kz, _, g = zip(*buf)
+        idx, val = map(join, zip(*kz))
+        g = wide(join(g))
+        table = val.new_zeros(len(val), len(self.R), val.shape[1]).scatter(1, idx.transpose(1, 2), val.transpose(1, 2))
+        crowd = (wide(self.recall((idx, val), table)).abs() @ g).clamp(min=1.0)
+        return table, (2 * torch.sigmoid(wide(self.eta)) * g / crowd).transpose(1, 2), wide(join(errs))
+
+    def near_add(self, kept, z, g, err, C):
+        """`SLM.step`: one more write of the chunk being read, for the tokens after it to read (`near_now`). kept: None
+        at a chunk's first token, else what this returned before. z: the write's sparse code (B, 1, active); g (B, 1, 1):
+        its gate; err (B, 1, dv): what it adds along its key (`miss`). -> kept: the codes, gates and errors of the
+        chunk's writes so far in buffers a chunk long, the sum of the gated codes a key unit (B, keys), and how many.
+
+        `inside_now` laid the writes out again for every token as a (B, keys, n) table, 2 MB a stream late in a chunk
+        and half a gigabyte for the 256 streams of a closed-loop scoring, to take a few rows of it. (18 November: a
+        review, docs/reviews/2026-11-18-model-performance-gemini-neon.md, C2.)"""
+        idx, val = z
+        if kept is None:
+            B, _, A = idx.shape
+            kept = [idx.new_zeros(B, C, A), val.new_zeros(B, C, A), wide(g).new_zeros(B, C, 1), wide(err).new_zeros(B, C, err.shape[-1]),
+                    wide(val).new_zeros(B, len(self.R)), 0]
+        n = kept[5]
+        kept[0][:, n], kept[1][:, n], kept[2][:, n], kept[3][:, n] = idx[:, 0], val[:, 0], wide(g[:, 0]), wide(err[:, 0])
+        kept[4].scatter_add_(1, idx[:, 0], wide(val[:, 0]) * wide(g[:, 0]))
+        kept[5] = n + 1
+        return kept
+
+    @exact
+    def near_now(self, kept):
+        """`inside` for the token being read (`SLM.step`), from `near_add`'s buffers: -> the codes of the writes its chunk
+        has so far (B, n, active), their weights (B, 1, n) and their errors (B, n, dv), for `nearby_now`.
+        The gated writes that share a write's key are counted from the one sum a key unit (the weights of a code
+        are not negative, so a sum of overlaps is the overlap with the sum: `crowding`'s short form)."""
+        idx, val, g, err, bins, n = kept
+        idx, val = idx[:, :n], val[:, :n]
+        crowd = (bins.gather(1, idx.flatten(1)).view_as(val) * wide(val)).sum(-1, keepdim=True).clamp(min=1.0)
+        return (idx, val), (2 * torch.sigmoid(wide(self.eta)) * g[:, :n] / crowd).transpose(1, 2), err[:, :n]
+
+    @exact
+    def nearby_now(self, z, writes, weigh, err):
+        """`nearby` for the token being read: its pass's code z (B, 1, active) against the writes of `near_now`
+        -> (B, 1, dv). The code is written out over the key units once (16 KB a stream) and each write takes its
+        own units of it."""
+        (qi, qv), (idx, val) = z, writes
+        dense = wide(qv).new_zeros(len(qi), len(self.R)).scatter_(1, qi[:, 0], wide(qv[:, 0]))
+        both = (dense.gather(1, idx.flatten(1)).view_as(val) * wide(val)).sum(-1)
+        return (both[:, None] * weigh) @ err
+
+    @exact
+    def miss(self, kq, z, v, dM):
+        """What a write adds along its key: its value less what the key returns already."""
+        return v - (kq @ self.M.T + self.recall(z, dM) if self.slow else self.recall(z, dM))
+
+    @exact
+    def nearby(self, z, table, weigh, err, chunks=None):
+        """What tokens read on a pass from their chunk's own writes (`inside`).
+        z: the pass's codes (N, C, active) -> (N, C, dv), to go through `o` like any read.
+        chunks (N,): with `fast_near`, which of `inside`'s chunks these are (`weigh`, `err` sliced to them), where not all."""
+        if isinstance(table, tuple):  # `fast_near`: the writes by key, and of them the ones before each token (`weigh` is zero for the rest)
+            (idx, val), (N, C) = z, weigh.shape[:2]
+            own, at = (torch.arange(N, device=idx.device) if chunks is None else chunks).repeat_interleave(C), torch.arange(C, device=idx.device).repeat(N)
+            return (self.overlap(idx.flatten(0, 1), val.flatten(0, 1), own, table, at).view(N, C, C) * weigh) @ err
+        assert chunks is None, "the table of the writes is for a whole batch"
+        return (wide(self.recall(z, table)) * weigh) @ err
+
+    @exact
+    def nearby_rows(self, z, table, weigh, err, own, at):
+        """`nearby` for single tokens: codes (K, active) of the tokens at place `at` (K,) of the
+        chunks `own` (K,) -> (K, dv)."""
+        idx, val = z
+        if isinstance(table, tuple):  # `fast_near`: the writes by key
+            return ((self.overlap(idx, val, own, table, at) * weigh[own, at])[:, None] @ err[own])[:, 0]
+        keys, C = table.shape[1:]
+        got = F.embedding_bag(idx + own[:, None] * keys, table.reshape(-1, C), per_sample_weights=val.to(table.dtype), mode="sum")
+        return ((wide(got) * weigh[own, at])[:, None] @ err[own])[:, 0]
+
+    @exact
+    def record(self, h, valid):
+        """What a token would write: its value, and a gate that is shut on padding."""
+        return self.v(h), torch.sigmoid(self.gate(h)) * valid[..., None]
+
+    @exact
+    def consolidate(self, dM, q, z, v, g):
+        """One preconditioned delta-rule step on sum_t g_t |v_t - (M q_t + dM z_t)|^2, for the write
+        keys (q, z) of one chunk.
+
+        Writing the error rather than the value makes a new binding replace an old one for the same
+        key. `crowd` counts the gated writes sharing a key direction and divides the step between
+        them, which keeps the step from overshooting when keys are correlated.
+
+        Sparse codes are written sparsely: each token only adds to its `active` rows of dM, and
+        the overlaps between codes come from row lookups too. Same result as writing them out in
+        full, about a third faster on long conversations.
+        """
+        err = v - (q @ self.M.T + self.recall(z, dM) if self.slow else self.recall(z, dM))
+        if not isinstance(z, tuple):
+            crowd = ((z @ z.transpose(1, 2)).abs() @ g).clamp(min=1.0)
+            return dM + z.transpose(1, 2) @ (2 * torch.sigmoid(self.eta) * g / crowd * err)
+        idx, val = z  # (B, C, active)
+        (B, K, dv), C = dM.shape, idx.shape[1]
+        crowd = self.crowding(idx, val, g)
+        step = 2 * torch.sigmoid(self.eta) * g / crowd * err
+        rows = idx + torch.arange(B, device=idx.device).view(B, 1, 1) * K
+        add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
+        return dM.reshape(B * K, dv).index_add(0, rows.flatten(), add).view(B, K, dv)
+
+    @exact
+    def plan(self, q, z, v, g):
+        """`consolidate` for all the chunks of a conversation, the part that does not depend on
+        the overlay: what each key returns from M, how crowded its direction is, and so how
+        large its step is. Done once for every chunk together, it leaves `write` little to do
+        chunk after chunk, which is where a training step spent a third of its operations.
+        q (B, n, C, dk), z sparse codes (B, n, C, active), v (B, n, C, dv), g (B, n, C, 1)
+        -> for each chunk: its keys' rows and weights, what M returns, the values, the step sizes."""
+        idx, val = z
+        (B, n, C, _), K = idx.shape, len(self.R)
+        one = lambda t: t.flatten(0, 1)  # every chunk a batch entry of its own
+        crowd = self.crowding(one(idx), one(val), one(g))
+        scale = (2 * torch.sigmoid(self.eta) * one(g) / crowd).unflatten(0, (B, n))
+        rows = idx + torch.arange(B, device=idx.device).view(B, 1, 1, 1) * K  # in the overlays laid end to end
+        return list(zip(*(t.unbind(1) for t in (rows, val, q @ self.M.T if self.slow else torch.zeros_like(v), v, scale))))
+
+    @exact
+    def write(self, dM, rows, val, slow, v, scale):
+        """One chunk's writes into dM (B, keys, dv), from what `plan` prepared: `consolidate`."""
+        B, K, dv = dM.shape
+        laid = dM.reshape(B * K, dv)
+        back = F.embedding_bag(rows.flatten(0, 1), laid, per_sample_weights=val.flatten(0, 1), mode="sum").view(B, -1, dv)
+        step = scale * (v - (slow + back))
+        add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
+        return laid.index_add(0, rows.flatten(), add).view(B, K, dv)
+
+    @exact
+    def write_gathered(self, dM, rows, val, slow, v, scale):
+        """`write`, its read of the overlay a gather and a sum in place of embedding_bag (products and sum in 32 bits or more,
+        as embedding_bag adds them): for the compiled chunk write of training (`SLM.compile_conv`: `quick_write`), where it is
+        a few fused kernels each way, and embedding_bag's backward was 19 launches a chunk on the card (build/es1/es2, 20
+        November). The same numbers to rounding."""
+        B, K, dv = dM.shape
+        laid = dM.reshape(B * K, dv)
+        wide_ = torch.promote_types(laid.dtype, torch.float32)
+        back = (laid[rows.flatten()].view(*rows.shape, dv).to(wide_) * val.to(wide_)[..., None]).sum(-2).to(laid.dtype)
+        step = scale * (v - (slow + back))
+        add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
+        return laid.index_add(0, rows.flatten(), add).view(B, K, dv)
+
+
+class Loaded:
+    """The memory sets a batch loads, compacted: (L, keys, dv) for the L sheets that are loaded, with the batch row and the
+    position of each. Laid out as (B, S, keys, dv) with S the most a row can load (16 at 4,096 tokens), three quarters of
+    it was empty, and it was added to the overlay with one product over all of it at every chunk and read whole at every
+    pass. Training's form; scoring keeps the dense one. (code-o1, 18 November: a review's C3.)"""
+
+    def __init__(self, compact, lb, lat, C, chunks):
+        """compact (L, keys, dv), lb and lat (L,): the sets, their batch rows and load positions, in the order of the chunks
+        they are loaded in; chunks: that chunk for each, a list (so that nothing here asks the card)."""
+        self.compact, self.lb, self.lat, self.C = compact, lb, lat, C
+        self.chunk = torch.div(lat, C, rounding_mode="floor")
+        self.at = {}  # chunk -> the run of sets loaded in it
+        for i, s in enumerate(chunks):
+            self.at[s] = (self.at.get(s, (i,))[0], i + 1)
+
+    def add_to(self, dM, s):
+        """The sets loaded during chunk s join their rows' overlays."""
+        if s not in self.at:
+            return dM
+        a, b = self.at[s]
+        return dM.index_add(0, self.lb[a:b], self.compact[a:b].to(dM.dtype))
+
+    def loaded(self, mem, z, n):
+        """`SLM._loaded`: what codes z (B, n, C, .) read from the sets loaded so far in their chunk -> (B, n, C, dv)."""
+        B, C = z[0].shape[0], self.C
+        got = mem.recall(mem.each(z, lambda t: t[self.lb, self.chunk]), self.compact)  # (L, C, dv)
+        live = torch.arange(C, device=self.lb.device) >= (self.lat % C)[:, None]
+        out = got.new_zeros(B, n, C, got.shape[-1])
+        return out.index_put((self.lb, self.chunk), got * live[..., None], accumulate=True)
+
+    def only(self, rows, B):
+        """The sets of the batch rows `rows` (some of the B, in order), with their rows numbered as places among `rows`: for
+        a pass run for those rows alone (`SLM._split_pass`). For the read of passes after the first (`loaded`), not `add_to`."""
+        pos = torch.full((B,), -1, dtype=torch.long, device=self.lb.device).index_copy(0, rows, torch.arange(len(rows), device=rows.device))
+        keep = (pos[self.lb] >= 0).nonzero()[:, 0]
+        out = Loaded.__new__(Loaded)
+        out.compact, out.lb, out.lat, out.C, out.at = self.compact.index_select(0, keep), pos[self.lb].index_select(0, keep), self.lat.index_select(0, keep), self.C, {}
+        out.chunk = self.chunk.index_select(0, keep)
+        return out
+
+    def pairs(self, b, t):
+        """For single tokens (b, t) (K,): the sets each reads in its chunk, as pairs (token, set), or None where none does
+        (the one look at the card, once for every pass of these tokens)."""
+        C = self.C
+        match = (self.lb[None] == b[:, None]) & (self.chunk[None] == torch.div(t, C, rounding_mode="floor")[:, None]) & ((t % C)[:, None] >= (self.lat % C)[None])
+        k, l = match.nonzero(as_tuple=True)
+        return (k, l) if len(k) else None
+
+    def loaded_pairs(self, z, pairs, K):
+        """`SLM._loaded_rows` for single tokens, whose sets `pairs` names: codes (K, active) -> (K, dv). Until 19 November
+        every token read every set the batch loads and the sets not in its chunk were multiplied by zero: L * K lookups a
+        pass, where a token reads none or one (build/es1: a review's T3)."""
+        (idx, val), (keys, dv), (k, l) = z, self.compact.shape[-2:], pairs
+        got = F.embedding_bag(idx[k] + l[:, None] * keys, self.compact.reshape(-1, dv), per_sample_weights=val[k].to(self.compact.dtype), mode="sum")
+        return got.new_zeros(K, dv).index_add(0, k, got)
+
+
+def compact_sets(model, sheets, load_at, spent, used, loads=None):
+    """The sets of a training batch as `Loaded`, or None where the batch loads none (a batch of stories).
+    loads (L, 3): the row, slot and position of every sheet the batch loads (`slm.data.loads`). Training reads it from
+    the batch while that is still on the CPU, as it does `used`; found here, it makes the host wait for the card."""
+    C = model.c.chunk
+    if loads is None:
+        loads = torch.cat(((load_at >= 0).nonzero(), load_at[load_at >= 0][:, None]), 1).cpu()
+    if not len(loads):
+        return None
+    loads = loads[torch.argsort(loads[:, 2] // C, stable=True)]  # by the chunk they are loaded in
+    keep, chunks = (loads[:, 0] * sheets.shape[1] + loads[:, 1]).tolist(), (loads[:, 2] // C).tolist()
+    lb, ls, lat = ((loads.long().pin_memory() if sheets.is_cuda else loads.long()).to(sheets.device, non_blocking=True)).unbind(1)  # one copy (until 19 November three)
+    compact = model.write_sets(sheets[lb, ls][:, None], spent=spent, used=None if used is None else [used[i] for i in keep])[:, 0]
+    return Loaded(compact, lb, lat, C, chunks)
+
+
+def nearby_rows_scatter(mem, z, cut):
+    """`Overlay.nearby_rows` for single tokens (`SLM._rows_mem`), without `_Pairs`: each token's code written out over the key
+    units once (16 KB) and its chunk's writes each take their own units of it, (K, C, active) numbers. cut: `SLM._rows_ready`'s
+    slices of `inside` for these tokens, made once for all their passes: the weights of their chunk's writes for each (K, C),
+    the writes' errors (K, C, dv) and codes (K, C, active). The writes at or after a token are weighed by zero, as `weigh`
+    holds. (code-o1, 18 November: a review's C2, change 1, compared every key of a token with every key of every write of its
+    chunk, (K, active, C, active), and sliced `inside` again at every pass; 19 November, build/es1: a review's T3, part 2.)"""
+    (idx, val), (weigh, err, widx, wval) = z, cut
+    K, C, A = widx.shape
+    with torch.autocast("cuda", enabled=False):
+        v = wide(val)
+        dense = v.new_zeros(K, len(mem.R)).scatter(1, idx, v)  # a token's keys are all different: nothing is added
+        both = (dense.gather(1, widx.flatten(1)).view(K, C, A) * wide(wval).to(v.dtype)).sum(-1)
+        return ((both * weigh)[:, None] @ err)[:, 0]

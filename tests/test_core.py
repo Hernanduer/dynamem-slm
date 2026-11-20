@@ -1000,7 +1000,7 @@ def test_the_read_inside_a_chunk_by_keys_is_the_same_number():
     run alone (`beyond`, `nearby_rows`); and the pairs made a few at a time (`_Pairs`, `BLOCK`)
     give the same numbers, with nothing kept for a pair until the backward pass, which is what
     the form was adopted with ("Work to reduce the memory usage")."""
-    import slm.model as code
+    import slm.memory as code
     from torch.nn.functional import normalize
     kw = dict(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, kv_heads=2,
               n_pre=2, no_m=True, small_emb=True, after_spot=True, near=True)

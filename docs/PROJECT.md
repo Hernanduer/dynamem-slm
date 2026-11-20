@@ -12,7 +12,9 @@ slm is a language model with about 1M base weights that takes text prompts, reas
 
 | Path | What it holds |
 | --- | --- |
-| `slm/model.py` | The model: prelude blocks, looped core, halt gate, thought slots and pointer, the block after the loop, overlay memory, vocabulary table |
+| `slm/model.py` | The model: prelude blocks, looped core, halt gate, thought slots and pointer, the block after the loop, vocabulary table |
+| `slm/memory.py` | The overlay memory (`Overlay`, the model's `mem`: addressing, recall, consolidation, the read inside a chunk), the memory sets as training loads them (`Loaded`, `compact_sets`) and the autograd operations they use (`_Top`, `_Shared`, `_Pairs`); its names are importable from `slm.model` too |
+| `slm/layers.py` | What the model and its memory share: `RMSNorm`, `wide` |
 | `slm/swap.py` | Swap training: up to 64 words a batch stand in the table as fresh words (their idea, a fresh name tag), their own rows as decoys |
 | `slm/tasks.py` | Training data: generators for logic, tool use, passage, memory and lookup tasks, with their chains of thought |
 | `slm/data.py`, `slm/stories.py` | Streaming of generated conversations and TinyStories into training; fixed evaluation sets |

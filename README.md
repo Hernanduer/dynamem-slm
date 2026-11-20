@@ -47,7 +47,9 @@ tag are made from its spelling) are memory. How the count got here is in `docs/R
 | `slm/tasks.py` | Training data: generators for logic, tool use, memory, and lookup tasks |
 | `slm/stories.py` | Training data: stories from a text corpus, wrapped as conversation turns |
 | `slm/data.py` | Streams generated conversations into training; builds fixed evaluation sets |
-| `slm/model.py` | The model: prelude blocks, looped core, halt gate, the block after the loop, overlay memory, vocabulary table |
+| `slm/model.py` | The model: prelude blocks, looped core, halt gate, the block after the loop, vocabulary table |
+| `slm/memory.py` | The overlay memory (`Overlay`: addressing, recall, consolidation) and the memory sets as training loads them |
+| `slm/layers.py` | What the model and its memory share: `RMSNorm`, `wide` |
 | `slm/swap.py` | Swap training: words of a batch stand in the table as fresh words, their own rows as decoys |
 | `train.py`, `evaluate.py`, `chat.py` | Training, scoring, and an interactive session |
 | `probe.py` | How many facts one overlay holds, and how many loaded sets coexist |
