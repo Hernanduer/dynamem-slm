@@ -3192,7 +3192,7 @@ width's: 6 / 2 at 32 and 7 / 1 at 32 both hold 86,016 a block, 7 / 1 at 24 holds
 
 On the task turns the three are inside what two seeds differ by (about 2 points overall, 10 or more on one task): the
 narrower layouts sit 0.2 to 0.6 under both trainings of the 6 / 2 model, and the tasks that move are the ones that swing
-between two trainings of one model (sort 56 -> 33-36 on the newer set, numq 98 -> 77 in one run and 99 in the other,
+between two trainings of one model (sort 56 -> 31-33 on the newer set, numq 98 -> 77 in one run and 99 in the other,
 var_if up). The stories are where it shows: both runs with 7 / 1 at 24 in the loop are 0.007 to 0.011 bits a character
 worse, at or just past the 0.008 between two seeds, and they agree with each other; the layout of the blocks before the
 loop makes no difference there (0.740 against 0.741). Keeping 6 / 2 at 32 before the loop buys nothing measurable for its
