@@ -51,6 +51,7 @@ tag are made from its spelling) are memory. How the count got here is in `docs/R
 | `slm/memory.py` | The overlay memory (`Overlay`: addressing, recall, consolidation) and the memory sets as training loads them |
 | `slm/layers.py` | What the model and its memory share: `RMSNorm`, `wide` |
 | `slm/swap.py` | Swap training: words of a batch stand in the table as fresh words, their own rows as decoys |
+| `slm/cache.py` | The window of `SLM.step`: which token stands in which slot of the cached keys and values, and the slide at a chunk's end |
 | `train.py`, `evaluate.py`, `chat.py` | Training, scoring, and an interactive session |
 | `probe.py` | How many facts one overlay holds, and how many loaded sets coexist |
 | `hops.py` | Whether the loop earns its passes: accuracy by number of reasoning steps, pass by pass |

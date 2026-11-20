@@ -52,6 +52,7 @@ from torch.nn.attention.bias import causal_lower_right
 from .layers import RMSNorm, wide
 from .memory import BLOCK, Loaded, Overlay, _Pairs, _Shared, _Top, compact_sets, exact, nearby_rows_scatter  # (moved: all still importable from here)
 from .tok import ASST, BOS, BYTES, END, EOT, ERR, PAD, RES, USER, VOCAB, Vocab
+from .cache import Window
 
 
 @dataclass
@@ -1910,69 +1911,25 @@ class SLM(nn.Module):
         With `Config.fed_once` a token whose next token is given (`given_now`, from the tokens fed so far: st["turn"],
         st["res"]) runs pass 0 alone, as `forward` runs it.
 
-        What a token leaves for later ones to attend to or point at is computed once and kept in
-        the state: each block's keys|values, (B, passes, g, 2 * chunk, 2 * hd), and with `point`
-        the prelude's state and its key for being pointed at, (B, 2 * chunk, .). Each is one
-        tensor, made at the first token and filled in place, a token a slot: the chunk before in
-        the first half, the chunk being read in the second. When a chunk ends, the second half
-        moves to the first.
-        With a `cap` above `max_loops` there is one more pass of keys|values: what a stopped
-        token shows every pass after the first `max_loops`, which is the same for all of them
-        (they share a pass vector). The few tokens that ran such passes showed them something
-        else, pass by pass: those keys|values are kept apart (`st["deep"]`: pass -> the
-        streams, the slot and each block's keys|values) and laid over the others when a later
-        token runs that pass. A hundred passes of every token of every stream would be
-        26 MB a stream.
+        What a token leaves for later ones to attend to or point at (each block's keys|values, and
+        with `point` the prelude's state and its key for being pointed at) is computed once and
+        kept in the state, a token a slot: `Window` (slm/cache.py) owns the slots, the passes
+        after the first `max_loops` that a few tokens ran (`st["deep"]`), the keys|values of the
+        passes a stream did not run, and the slide at a chunk's end.
         With a `coda` its blocks run once a token, on every stream's final state when the last
         stream has stopped, and keep one pass of keys|values each, after the loop's: a later
         token's coda reads this one's finished state, as `forward` reads it."""
-        c, kv, first, table = self.c, st["kv"], len(self.pre), self.table()
+        c, first, table = self.c, len(self.pre), self.table()
         B, C, D, top = len(tok), c.chunk, c.max_loops, c.top
-        n = st["pos"] % C + C * (st["pos"] >= C)  # the slot of this token: after the n the window holds
-
-        deep = st.setdefault("deep", {})
-
-        def held(b, r, some=None):  # for `Block.step`: block b's window on pass r, with this token filed in it
-            def add(new):           # some: the streams `new` is of, when not all of them (`few`)
-                if kv[b] is None:  # (a block before the loop or after it keeps one pass)
-                    kv[b] = new.new_zeros(B, 1 if b < first or b >= first + len(self.loop) else min(top, D + 1), new.shape[1], 2 * C, new.shape[-1])
-                if r < D:
-                    if some is None:
-                        kv[b][:, r, :, n] = new[:, :, 0]
-                        return kv[b][:, r, :, :n + 1].to(new.dtype)
-                    kv[b][:, r, :, n].index_copy_(0, some, new[:, :, 0].to(kv[b].dtype))
-                    return kv[b][:, r, :, :n + 1].index_select(0, some).to(new.dtype)
-                if some is None:
-                    win = kv[b][:, D, :, :n + 1].clone().to(new.dtype)  # a pass after the first D: what stopped tokens show it (a copy) ...
-                    for rows, slot, mine in deep.get(r, ()):            # ... the earlier tokens that ran it themselves ...
-                        if slot < n:
-                            win[rows, :, slot] = mine[b - first].to(new.dtype)
-                else:  # the same for these streams alone: a stream of an earlier token stands at `where` among them, or not at all
-                    win = kv[b][:, D, :, :n + 1].index_select(0, some).to(new.dtype)
-                    where = some.new_full((B,), -1).index_copy_(0, some, torch.arange(len(some), device=some.device))
-                    for rows, slot, mine in deep.get(r, ()):
-                        if slot < n and (where[rows] >= 0).any():
-                            win[where[rows][where[rows] >= 0], :, slot] = mine[b - first][where[rows] >= 0].to(new.dtype)
-                win[:, :, n] = new[:, :, 0]                         # ... and this one
-                if b == first:
-                    deep.setdefault(r, []).append((active[:, 0].nonzero()[:, 0], n, []))
-                deep[r][-1][2].append(new[:, :, 0] if some is not None else new[deep[r][-1][0], :, 0])
-                return win
-            return add
-
-        def kept(name, new):  # the same for one vector a token, (B, 1, .): -> the window's, (B, n + 1, .)
-            if st.get(name) is None:
-                st[name] = new.new_zeros(B, 2 * C, new.shape[-1])
-            st[name][:, n] = new[:, 0]
-            return st[name][:, :n + 1]
+        win = Window(st, B, C, D, top, first, len(self.loop), tok.device)  # this token's slot in every buffer of the window: `win.n`
 
         cis = rope(st["pos"], 1, c.hd, tok.device)
         x = F.embedding(tok, self.table(read=True))[:, None]
         for b, blk in enumerate(self.pre):
-            x = blk.step(x, cis, held(b, 0))
+            x = blk.step(x, cis, win.held(b, 0))
         if c.point:  # only the new token is projected: the rest of the window was, when it was new
             here = F.rms_norm(x, x.shape[-1:])
-            place, keys, origin = kept("place", here), kept("spot", self.spots(here)), st["pos"] - n  # the position the window starts at
+            place, keys, origin = win.kept("place", here), win.kept("spot", self.spots(here)), st["pos"] - win.n  # the position the window starts at
         active, real = torch.ones(len(tok), 1, dtype=torch.bool, device=tok.device), (tok != PAD)[:, None]
         once = given_now(tok, st)[:, None] if c.fed_once else None  # streams whose next token is given: pass 0 alone (`Config.fed_once`)
         cut = stop_cut(thr, tok.device).reshape(-1, 1)
@@ -1980,7 +1937,6 @@ class SLM(nn.Module):
         if "each" in st:
             st["each"][:, 1] += real[:, 0]
         heard, shown = len(said or ()), len(aimed or ())
-        filed = torch.zeros(B, dtype=torch.long, device=tok.device)  # how many of a stream's passes have their keys|values in the window
         bare = not overlay and not self.mem.slow  # no overlay and no trained M: every read of the memory is zero, and nothing is written
         going = None  # the streams still running, found once a pass, after its gates (`few`; until 19 November four looks at the card a pass)
         for r in range(top):
@@ -1996,9 +1952,8 @@ class SLM(nn.Module):
                 # pass, their frozen state plus the pass vector, is filed after the passes with the passes nobody ran.
                 y = x.index_select(0, few) + self.passes[min(r, D - 1)]
                 for b, blk in enumerate(self.loop, first):
-                    y = blk.step(y, cis, held(b, r, few))
-                if r < D:
-                    filed[few] = r + 1
+                    y = blk.step(y, cis, win.held(b, r, active, few))
+                win.ran(r, few)
                 if bare:  # (the memory adds nothing: `y + 0`)
                     x = x.index_copy(0, few, y.to(x.dtype))
                 else:
@@ -2015,8 +1970,8 @@ class SLM(nn.Module):
             else:
                 y = x + self.passes[min(r, D - 1)]
                 for b, blk in enumerate(self.loop, first):
-                    y = torch.where(on, blk.step(y, cis, held(b, r)), y)
-                filed.fill_(min(r + 1, D))
+                    y = torch.where(on, blk.step(y, cis, win.held(b, r, active)), y)
+                win.ran(r)
                 shut = None if not (r and c.mem_gate) or bare else self._read_gate(y)  # (E2) at a pass after the first: who reads
                 if not bare and (shut is None or shut.any()):
                     h, q, code = self.mem.query(y)
@@ -2058,19 +2013,19 @@ class SLM(nn.Module):
                 x = x + self.reread(h, table, active, said=said)
                 if c.point:  # the window is the conversation as far as this pass can see: its last position is this token
                     own = []
-                    x = x + self.repoint(h, place, keys, active, aimed=own, here=n)
+                    x = x + self.repoint(h, place, keys, active, aimed=own, here=win.n)
                     if aimed is not None:
                         aimed.append(torch.where(own[0] >= 0, own[0] + origin, -1))
         # Everyone has stopped, or the cap has ended it. The passes a stream did not run see its frozen state, so their keys|values
         # are filed directly, without the attention and MLP work: every stream's passes left as one batch, a call a block.
-        row, left = (torch.arange(kv[first].shape[1], device=tok.device) >= filed[:, None]).nonzero(as_tuple=True)
+        row, left = win.unfiled()
         if len(row):
             rest = x.index_select(0, row) + self.passes[left.clamp(max=D - 1), None]  # (stream and pass left, 1, d)
             for b, blk in enumerate(self.loop, first):  # their keys|values alone (`Block.kv`; until 19 November with their queries)
-                kv[b][:, :, :, n][row, left] = blk.kv(rest, cis)[:, :, 0].to(kv[b].dtype)
+                win.fill(b, row, left, blk.kv(rest, cis))
         if c.coda:  # every stream's final state through the blocks after the loop, its keys|values filed for the tokens after it
             for b, blk in enumerate(self.coda, first + len(self.loop)):
-                x = blk.step(x, cis, held(b, 0))
+                x = blk.step(x, cis, win.held(b, 0))
         for got, had in ((said, heard), (aimed, shown)):  # passes skipped because every stream had stopped said nothing: top - 1 a token
             if got is not None and len(got) > had:
                 got += [got[-1].new_full(got[-1].shape, -1)] * (top - 1 - (len(got) - had))
@@ -2082,14 +2037,7 @@ class SLM(nn.Module):
                 kz = tuple(map(join, zip(*kz))) if isinstance(kz[0], tuple) else join(kz)
                 st["dM"] = self.mem.consolidate(st["dM"], join(kq), kz, join(v), join(g))
             st["buf"], st["near"] = [], None
-            if n + 1 == 2 * C:  # both halves full: the chunk just read is the chunk before from here on
-                for w in (*kv, st.get("place"), st.get("spot")):
-                    if w is not None:
-                        w[..., :C, :] = w[..., C:, :]
-                for r in list(deep):  # ... and the tokens that ran later passes go with it, or out of the window
-                    deep[r] = [(rows, slot - C, mine) for rows, slot, mine in deep[r] if slot >= C]
-                    if not deep[r]:
-                        del deep[r]
+            win.slide()  # with both halves full, the chunk just read is the chunk before from here on
         if isinstance(head, torch.Tensor):  # the streams that take the model's next token alone
             return F.linear(self.norm(x.index_select(0, head)), table)[:, 0]
         return F.linear(self.norm(x), table)[:, 0] if head else None
