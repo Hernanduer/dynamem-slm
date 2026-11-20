@@ -3234,8 +3234,11 @@ and 17 down on the older set, 13 up and 23 down on the newer; `arith` 82 -> 71 o
 the only task down 5 or more, `sort` 36 -> 56 up on the newer. The far-memory rows move both ways
 and none by 10 points (`recall/far` 92.6 / 94.7 against 98.3 / 95.6; `recall_write/far` 95.6 /
 90.2 against 91.1 / 94.1). The open point is the longest chains: 9 of 12 turns of 16 or more steps
-against 12 of 12, with more passes spent on them (23.6 against 18.3): three turns, not a verdict,
-and the one place where later-pass reads would be used. The first stage ran at 159,000 tokens a
+against 12 of 12, with more passes spent on them (23.6 against 18.3): three turns, and the one
+place where later-pass reads would be used. Checked on the checkpoint (`build/e2/reach_gate.txt`):
+with the read gate forced open, or forced shut, the same 9 of 12 are right, and on 48 more chains
+of 16 or more steps the answer is right 97.9% (95.8% open, 95.8% shut) against 93.8% for E1's
+model: the gate is not what those three turns turn on. The first stage ran at 159,000 tokens a
 second against 149,000 (a worker's CPU job beside both). The tool arithmetic that falls in the run
 below (`sum`, `sub`, `add`, `ls`) is whole here: that loss is the coda's.
 
