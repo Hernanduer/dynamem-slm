@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from slm.harness import DirFS, MemFS, SetDir, Stream, execute, ingest, run
-from slm.model import SLM, Config, Overlay, grow, load, save
+from slm.model import SLM, Config, Overlay, grow, load, rope, save
 from slm.tasks import NOWHERE, POINT, QUIET, SLOTS, STEPS, World, bigger, both, chain, conversation, first, pack, t_add, t_arith, t_color, t_deref, t_deref_alike, t_mul, t_passage, t_sort, t_str, t_sub, t_where, t_who, task_name
 from slm.tok import APPEND, BOS, CAP, EOT, LS, PAD, READ, SEP, VOCAB, WRITE, Vocab, enc
 
@@ -64,7 +64,7 @@ def test_model_stays_close_to_a_million_base_weights():
     assert SLM(Config()).n_params() <= 1_000_000
     from train import BASE, TABLE
     for kw, most in (({}, 1_000_000), ({"in_proj": True}, 1_000_000), ({"in_proj": True, "head": 32}, 1_050_000),
-                     ({"in_proj": True, "head": 32, "kv_heads": 2, "mlp": 408, "small_emb": True, **BASE, **TABLE}, 1_050_000)):  # the last is what train.py builds
+                     ({"in_proj": True, "head": 32, "kv_heads": 2, "mlp": 384, "small_emb": True, **BASE, **TABLE}, 1_500_000)):  # the last is what train.py builds (the design: 1,400,104)
         m = SLM(Config(expand=4096, words=len(WORDS), **kw))
         assert m.n_params() <= most and m.n_params() + m.vocab.numel() == sum(p.numel() for p in m.parameters())
 
@@ -359,9 +359,21 @@ def plain_loss(m, idx, weight, think, p_seq, thoughts, slot_weight, sheets=None,
     whole = h
     y, w, R = idx[:, 1:], weight[:, 1:], len(h)
     lsm = torch.log_softmax(h[:, :, :-1] @ table.T, -1)                      # (R, B, T - 1, V)
-    ce = -lsm.gather(-1, y.expand(R, -1, -1)[..., None])[..., 0]
+    tsm = lsm
+    if m.c.coda:  # what a pass says as the token goes through the blocks after the loop, the tokens before it where each one's gate first said stop
+        xs, fin = keys.pop()
+        cis = rope(0, idx.shape[1], m.c.hd, idx.device)
+        keyed = fin.clone()
+        for b in range(len(idx)):
+            for t in range(idx.shape[1]):
+                for r in range(len(h)):
+                    if ran[r, b, t] and stop[r, b, t] > 0:
+                        keyed[b, t] = xs[r, b, t]
+                        break
+        tsm = torch.log_softmax(m.coda_passes(xs, keyed, cis)[:, :, :-1] @ table.T, -1)
+    ce = -tsm.gather(-1, y.expand(R, -1, -1)[..., None])[..., 0]
     step = at[..., :-1].permute(1, 0, 3, 2)                                  # (R - 1, B, T - 1, slots)
-    said = torch.cat((-lsm[:-1].gather(-1, torch.where(step[..., :1] >= 0, step[..., :1], y[..., None]))[..., 0], ce[-1:]))
+    said = torch.cat((torch.where(step[..., 0] >= 0, -lsm[:-1].gather(-1, step[..., :1].clamp(min=0))[..., 0], -tsm[:-1].gather(-1, y.expand(R - 1, -1, -1)[..., None])[..., 0]), ce[-1:]))
     for k in range(1, m.c.slots):
         more = torch.log_softmax(m.slot(h[:-1, :, :-1], k) @ table.T, -1).gather(-1, step[..., k:k + 1].clamp(min=0))[..., 0]
         said = said - slot_weight * torch.cat((more * (step[..., k] >= 0), torch.zeros_like(ce[-1:])))
@@ -829,8 +841,9 @@ def test_the_base_model_has_two_blocks_before_the_loop_and_four_savings():
     or gives; and the model still runs the same over whole conversations and a token a call:
     outputs, passes, overlay, thoughts, places."""
     from train import BASE, reads_inside
-    assert BASE == dict(n_pre=2, dk=168, no_m=True, after_spot=True, qk_norm=True, fed_once=True, mem_gate=True)  # normed attention from the night of 18 November: its own test is below
-    before = {k: v for k, v in BASE.items() if k not in ("fed_once", "mem_gate")}  # E1 and E2 from 20 November: their own tests are at the end
+    assert BASE == dict(n_pre=2, dk=160, no_m=True, after_spot=True, qk_norm=True, fed_once=True, mem_gate=True, d=192, relu2=True, loop_mlp=512, coda=1,
+                        coda_mlp=384, coda_n_head=2, coda_kv_heads=1)  # normed attention from the night of 18 November: its own test is below
+    before = dict(n_pre=2, dk=168, no_m=True, after_spot=True, qk_norm=True)  # E1, E2 and the design of 20 November: their own tests are at the end
     # The read inside a chunk (`Config.near`, no weights: its own test is below) is not in what a new model is built with: it
     # comes in when the second stage begins (the user, 18 November), where there are expanded keys and unless --no-near;
     # a model that has it keeps it.
@@ -2961,3 +2974,323 @@ def test_the_thin_rows_and_the_rows_alone_give_the_pass_over_everything(p_seq):
         assert all(got[name][1][k] == pytest.approx(v, abs=1e-12) for k, v in s.items()), name
         assert all(torch.allclose(got[name][2][k], v, atol=1e-11 * max(1.0, v.abs().max().item())) for k, v in g.items()), name
     assert 0 < x - got["free"][0] < 1e-3  # the cost: 1e-3 times a mean probability
+
+
+@pytest.mark.parametrize("coda, slots, p_seq, point, regret", [(1, 2, 0.5, 16, 4.0), (1, 1, 1.0, 0, 0), (2, 2, 0.5, 16, 0)])
+def test_the_loss_with_a_coda_is_the_plain_computation(coda, slots, p_seq, point, regret):
+    """With blocks after the loop (`Config.coda`) a pass that says the token is scored through them, its own state among the
+    final states of the tokens before it, each where its own gate first said stop, and the halt's targets compare those; a
+    pass that says a step of a chain is the loop's own. As written plainly."""
+    torch.manual_seed(0)
+    m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=slots, feed=True, point=point, coda=coda))
+    with torch.no_grad():
+        m.fed.normal_(std=0.5)
+        # a gate that says stop at some passes of some tokens, so that what the coda shows moves (a third say stop at pass 0; the
+        # keys of about 28% of the tokens move)
+        m.halt.weight.normal_(std=1.0), m.halt.bias.fill_(5.0)
+    points = places(3, m.c.max_loops - 1, 64, 16) if point else None
+    idx = torch.randint(0, 256 + 50, (3, 64))
+    idx[idx >= 256] += VOCAB - 256
+    idx[2, 40:] = PAD
+    sheets, load_at = torch.randint(1, 256, (3, 2, 32)), torch.tensor([[5, 40], [20, -1], [-1, -1]])
+    sheets[0, 1, 16:], sheets[1, 1], sheets[2] = PAD, PAD, PAD
+    weight, think = torch.rand(3, 64, dtype=torch.double) * (idx != PAD), torch.rand(3, 64) < 0.3
+    thoughts = torch.where(torch.rand(3, m.c.max_loops - 1, slots, 64) < 0.15, torch.randint(0, 256, (3, m.c.max_loops - 1, slots, 64)), -1)
+    got = []
+    for loss in (lambda: m.loss(idx, weight, think, sheets, load_at, p_seq, thoughts=thoughts, slot_weight=3.0, write_cost=0.3, block=50,
+                                points=points, point_weight=5.0, regret=regret)[0],
+                 lambda: plain_loss(m, idx, weight, think, p_seq, thoughts, 3.0, sheets, load_at, points, 5.0, regret)):
+        m.zero_grad()
+        torch.manual_seed(1)
+        out = loss()
+        out.backward()
+        got.append((out.item(), {name: p.grad.clone() for name, p in m.named_parameters() if p.grad is not None}))
+    assert got[0][0] == pytest.approx(got[1][0], abs=1e-12) and got[0][1].keys() == got[1][1].keys()
+    for name, grad in got[1][1].items():
+        assert torch.allclose(got[0][1][name], grad, atol=1e-11 * max(1.0, grad.abs().max().item())), name
+    assert any(name.startswith("coda.") and g.abs().sum() > 0 for name, g in got[0][1].items())
+
+
+def test_a_gated_coda_shows_in_training_what_inference_shows():
+    """(The gated coda) In a row where every token explores, training ran the tokens before a token past the pass at which
+    their gates said stop; inference would not have. With every gate saying stop at pass 0, what training scores at pass 0
+    through the coda is what inference says, to rounding; with the final states as keys (form C before `coda_gated`) it was not."""
+    torch.manual_seed(0)
+    m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, coda=1))
+    with torch.no_grad():
+        m.halt.weight.zero_(), m.halt.bias.fill_(5.0)  # every gate says stop at every pass
+    idx = torch.randint(0, 256 + 50, (2, 64))
+    idx[idx >= 256] += VOCAB - 256
+    cis = rope(0, 64, m.c.hd, idx.device)
+    with torch.no_grad():
+        h, stop, ran, table, *keys = m(idx, explore=torch.ones(2, 64, dtype=torch.bool), deep=True)
+        xs, fin = keys.pop()
+        assert ran.all()  # every token explored: every pass ran
+        held = m._coda_held(xs, fin, stop, ran)
+        assert torch.equal(held, xs[0])
+        states, _ = m(idx, head=False, thr=0.5)  # inference: every token stops after pass 0
+        assert torch.allclose(m.coda_passes(xs[:1], held, cis)[0], states, atol=1e-10)
+        assert (m.coda_passes(xs[:1], fin, cis)[0] - states).abs().max() > 1e-4  # training's final states: another context
+
+
+def test_a_gated_coda_at_mixed_stops_says_in_training_what_step_says():
+    """(The gated coda) One row in which every token explores, its tokens' gates saying stop first at pass 5, 2, 1, 0 or never
+    (a later token no later than one before it, so that the loop's own states are the same in training and at inference):
+    what training scores through the coda at each token's own stop pass is what `step` says at that token with the gate
+    deciding. The token's query and its own key are its state at that pass; the tokens before it are shown at their own
+    gates' stops. With the final states of training as keys (form C before `coda_gated`) it is not."""
+    torch.manual_seed(0)
+    D, T = 8, 80
+    m = thoughtful(Config(d=48, n_head=4, mlp=96, chunk=16, dk=32, dv=16, max_loops=D, expand=256, active=8, words=50, in_proj=True,
+                          slots=2, feed=True, point=16, coda=1))
+    stops = torch.tensor([D] * 16 + [5] * 16 + [2] * 16 + [1] * 16 + [0] * 16)  # D: never
+    sched = torch.where(torch.arange(D)[None] >= stops[:, None], 10.0, -10.0).double()  # (T, D): the gate's logit at each pass
+
+    class Forced(torch.nn.Module):  # the gate, made to say `sched`: a pass a call over the row, or (`at`) a pass a call for one token
+        at, r = None, 0
+
+        def forward(self, h):
+            r, self.r = self.r, self.r + 1
+            return (sched[:, r].view(1, T, 1) if self.at is None else sched[self.at, r].expand(*h.shape[:-1], 1)).to(h.dtype)
+
+    m.halt = Forced()
+    idx = torch.randint(0, 256 + 50, (1, T))
+    idx[idx >= 256] += VOCAB - 256
+    cis = rope(0, T, m.c.hd, idx.device)
+    with torch.no_grad():
+        h, stop, ran, table, *keys = m(idx, explore=torch.ones(1, T, dtype=torch.bool), deep=True)
+        xs, fin = keys.pop()
+        assert ran.all() and m.halt.r == D  # every token ran every pass, the gate asked once a pass
+        s, b, t = stops.clamp(max=D - 1), torch.zeros(T, dtype=torch.long), torch.arange(T)
+
+        def trained(final):  # as `_loss` scores the passes: pass 0 over the row, a later pass by rows (`_coda_rows`)
+            kvs = m._coda_finals(final, cis)
+            said = m.norm(m._coda_mixed(xs[0], kvs, cis))[0]
+            on = s > 0
+            said = said.index_put((t[on],), m.norm(m._coda_rows(xs[s[on], 0, t[on]], kvs, cis, b[on], t[on], s[on])))
+            return said @ table.T
+
+        st, stepped = m.init_state(1, "cpu"), []
+        for k in range(T):
+            m.halt.at, m.halt.r = k, 0
+            stepped.append(m.step(idx[:, k], st, thr=0.5)[0])
+        stepped = torch.stack(stepped)
+        assert int(st["passes"]) == int((s + 1).sum())  # each token stopped where its gate said
+        assert (trained(m._coda_held(xs, fin, stop, ran)) - stepped).abs().max() < 1e-10
+        assert (trained(fin) - stepped).abs().max() > 1e-4
+
+
+@pytest.mark.parametrize("coda, cap, near", [(1, 0, False), (1, 12, True), (2, 12, False)])
+def test_a_coda_reads_the_finished_states_and_training_equals_inference(coda, cap, near):
+    """Blocks after the loop: of the prelude's sizes the same weights as blocks before it; a token a call reads the final states of the tokens
+    before it, as the whole conversation does; and what a pass would say through them is the same whichever way it is run."""
+    from train import BASE, TABLE
+    big = dict(expand=4096, words=len(WORDS), in_proj=True, head=32, kv_heads=2, mlp=408, small_emb=True, **TABLE, max_loops=8, cap=100, slots=2, feed=True,
+               point=32, ahead=True, nowhere=True)
+    same = dict(coda_mlp=0, coda_n_head=0, coda_kv_heads=0)  # (the design's coda has sizes of its own)
+    assert SLM(Config(**dict(BASE, n_pre=2 - coda, coda=coda, **same), **big)).n_params() == SLM(Config(**dict(BASE, coda=0), **big)).n_params()
+    torch.manual_seed(0)
+    m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, cap=cap, coda=coda,
+                         n_pre=2 - coda, near=near))
+    with torch.no_grad():
+        m.halt.bias.fill_(-1.0 if cap else 0.0)
+        m.says.bias[-1] = -2.0
+    idx = torch.randint(0, 256 + 50, (3, 64))
+    idx[idx >= 256] += VOCAB - 256
+    with torch.no_grad():
+        whole, info = m(idx)
+        st = m.init_state(3, "cpu")
+        stepped = torch.stack([m.step(idx[:, t], st) for t in range(idx.shape[1])], 1)
+        assert torch.allclose(whole, stepped, atol=1e-9) and torch.allclose(info["dM"], st["dM"], atol=1e-9) and info["passes"] == st["passes"]
+        if cap:  # some tokens went on past max_loops (`beyond`), and said thoughts there
+            said = []
+            m(idx, said=said)
+            assert len(said) > m.c.max_loops - 1 and (torch.stack(said[m.c.max_loops - 1:])[..., 0] >= 0).any()
+        h, stop, ran, table, *keys = m(idx, deep=True)
+        xs, fin = keys[-1]
+        cis = rope(0, 64, m.c.hd, "cpu")
+        kvs = m._coda_finals(fin, cis)
+        assert torch.allclose(m._coda_mixed(fin, kvs, cis), m._coda(fin, cis), atol=1e-12)
+        b, t = torch.tensor([0, 0, 1, 2, 2]), torch.tensor([0, 17, 33, 40, 63])
+        for r, x in enumerate(xs):
+            assert torch.allclose(m._coda_rows(x[b, t], kvs, cis, b, t, torch.full_like(b, r)), m._coda_mixed(x, kvs, cis)[b, t], atol=1e-12)
+        rr, bb, tt = (torch.rand(len(xs), 3, 64) < 0.3).nonzero(as_tuple=True)  # rows of every pass at once, a position in several of them
+        want = torch.stack([m._coda_mixed(x, kvs, cis) for x in xs])[rr, bb, tt]
+        assert torch.allclose(m._coda_rows(xs[rr, bb, tt], kvs, cis, bb, tt, rr), want, atol=1e-12)
+        # a token's coda reads the finished state of the token before it, not its first pass's
+        bent = fin.clone()
+        bent[0, 20] += 1.0
+        assert not torch.allclose(m._coda(bent, cis)[0, 21], m._coda(fin, cis)[0, 21])
+
+
+@pytest.mark.parametrize("cap", [0, 12])
+def test_a_coda_on_fed_once_reads_a_fed_token_at_its_first_pass(cap):
+    """The coda on top of E1 (`fed_once`): a position whose next token is given runs pass 0 alone, so what the coda reads of it
+    is its state after pass 0, in the whole conversation and a token a call alike; the two agree; and the loss, whose later
+    passes go through the coda for the rows that ran them (the tokens the model produces), runs and reaches the coda."""
+    from slm.model import fed_next
+    from slm.tok import ASST, USER
+    torch.manual_seed(0)
+    m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, cap=cap, coda=1,
+                         n_pre=1, fed_once=True))
+    with torch.no_grad():
+        m.halt.bias.fill_(-1.0 if cap else 0.0)
+        m.says.bias[-1] = -2.0
+    idx = torch.randint(0, 256 + 50, (3, 64))
+    idx[idx >= 256] += VOCAB - 256
+    for at in (0, 20, 40):
+        idx[:, at], idx[:, at + 8], idx[:, at + 15] = USER, ASST, EOT  # a turn: the prompt is fed, the answer up to <eot> is the model's
+    once = fed_next(idx)
+    assert 0 < once.float().mean() < 1
+    with torch.no_grad():
+        whole, info = m(idx)
+        st = m.init_state(3, "cpu")
+        stepped = torch.stack([m.step(idx[:, t], st) for t in range(64)], 1)
+        assert torch.allclose(whole, stepped, atol=1e-9) and info["passes"] == st["passes"]
+        h, stop, ran, table, *keys = m(idx, deep=True)
+        xs, fin = keys[-1]
+        assert torch.equal(fin[once], xs[0][once]) and not ran[1:][:, once].any()
+    m.train()
+    weight, think = torch.ones(3, 64, dtype=torch.double), ~once
+    thoughts = torch.where(torch.rand(3, m.c.max_loops - 1 + (3 if cap else 0), 2, 64) < 0.1, torch.randint(0, 256, (3, m.c.max_loops - 1 + (3 if cap else 0), 2, 64)), -1)
+    loss, stats = m.loss(idx, weight, think, p_seq=0.5, thoughts=thoughts, slot_weight=3.0, regret=4.0)
+    loss.backward()
+    assert torch.isfinite(loss) and m.coda[0].fc.weight.grad.abs().sum() > 0
+
+
+def test_the_squared_relu_in_the_blocks_mlps():
+    """(`relu2`; the user, 20 November 2026) With the option a block's MLP is out(relu(fc(n2(x))) ** 2), in `mlp` and in
+    `finish`; whole conversations and a token a call agree, in the plain forward and with tokens run by themselves; a model
+    without the option keeps GELU."""
+    import torch.nn.functional as F
+    from slm.model import Block
+    torch.manual_seed(0)
+    b, g = Block(small(relu2=True)), Block(small())
+    assert g.act is F.gelu and b.act is not F.gelu
+    x = torch.randn(2, 5, 48)
+    assert torch.equal(b.mlp(x), x + b.out(F.relu(b.fc(b.n2(x))).square()))
+    assert torch.equal(g.mlp(x), x + g.out(F.gelu(g.fc(g.n2(x)))))
+    for kw in (dict(), dict(fed_once=True, mem_gate=True)):
+        torch.manual_seed(0)
+        m = lively(small(expand=256, active=8, relu2=True, **kw))
+        m.thin_mlp = bool(kw)  # (train.py --thin-mlp)
+        assert all(blk.act is not F.gelu for blk in list(m.pre) + list(m.loop))
+        idx = torch.randint(0, 256, (3, 64))
+        with torch.no_grad():
+            chunked, st_c = m(idx)
+        st = m.init_state(3, "cpu")
+        stepped = torch.stack([m.step(idx[:, t], st) for t in range(idx.shape[1])], 1)
+        assert torch.allclose(chunked, stepped, atol=1e-9) and torch.allclose(st_c["dM"], st["dM"], atol=1e-9) and st_c["passes"] == st["passes"]
+
+
+def test_the_design_of_20_november_each_group_of_blocks_with_its_own_size():
+    """(`loop_mlp`, `coda_mlp`, `coda_n_head`, `coda_kv_heads`; the user's design, 20 November 2026) Two blocks before the loop,
+    the loop's blocks with a wider MLP, an added block after the loop with fewer heads and its own MLP, the squared ReLU: the
+    shapes are those asked for, whole conversations and a token a call agree (plain, and with tokens run by themselves), and a
+    model without the fields is built as before."""
+    kw = dict(expand=256, active=8, n_pre=2, kv_heads=2, loop_mlp=128, coda=1, coda_mlp=64, coda_n_head=2, coda_kv_heads=1, relu2=True)
+    m = SLM(small(**kw))
+    assert [(b.h, b.g, b.hd, b.fc.out_features) for b in m.pre] == [(4, 2, 12, 96)] * 2
+    assert [(b.h, b.g, b.hd, b.fc.out_features) for b in m.loop] == [(4, 2, 12, 128)] * 2
+    assert [(b.h, b.g, b.hd, b.fc.out_features) for b in m.coda] == [(2, 1, 12, 64)]
+    assert tuple(m.coda[0].qkv.weight.shape) == (4 * 12, 48) and tuple(m.coda[0].proj.weight.shape) == (48, 2 * 12)
+    old = SLM(small(expand=256, active=8, n_pre=2, kv_heads=2, coda=1))
+    assert [(b.h, b.g, b.fc.out_features) for b in list(old.pre) + list(old.loop) + list(old.coda)] == [(4, 2, 96)] * 5
+    for extra in (dict(), dict(fed_once=True, mem_gate=True)):
+        torch.manual_seed(0)
+        m = lively(small(**kw, **extra))
+        m.thin_mlp = bool(extra)  # (train.py --thin-mlp)
+        idx = torch.randint(0, 256, (3, 64))
+        with torch.no_grad():
+            chunked, st_c = m(idx)
+        st = m.init_state(3, "cpu")
+        stepped = torch.stack([m.step(idx[:, t], st) for t in range(idx.shape[1])], 1)
+        assert torch.allclose(chunked, stepped, atol=1e-9) and torch.allclose(st_c["dM"], st["dM"], atol=1e-9) and st_c["passes"] == st["passes"]
+
+
+def test_the_design_of_20_november_its_loss_is_the_plain_computation():
+    """The loss of a model of the design's shape (a gated coda of its own size behind two blocks and the loop) is the one
+    written plainly, with gradients in every group of blocks."""
+    torch.manual_seed(0)
+    m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, n_pre=2, kv_heads=2, loop_mlp=128, coda=1,
+                         coda_mlp=64, coda_n_head=2, coda_kv_heads=1, relu2=True))
+    with torch.no_grad():
+        m.fed.normal_(std=0.5)
+        m.halt.weight.normal_(std=1.0), m.halt.bias.fill_(5.0)
+    points = places(3, m.c.max_loops - 1, 64, 16)
+    idx = torch.randint(0, 256 + 50, (3, 64))
+    idx[idx >= 256] += VOCAB - 256
+    idx[2, 40:] = PAD
+    sheets, load_at = torch.randint(1, 256, (3, 2, 32)), torch.tensor([[5, 40], [20, -1], [-1, -1]])
+    sheets[0, 1, 16:], sheets[1, 1], sheets[2] = PAD, PAD, PAD
+    weight, think = torch.rand(3, 64, dtype=torch.double) * (idx != PAD), torch.rand(3, 64) < 0.3
+    thoughts = torch.where(torch.rand(3, m.c.max_loops - 1, 2, 64) < 0.15, torch.randint(0, 256, (3, m.c.max_loops - 1, 2, 64)), -1)
+    got = []
+    for loss in (lambda: m.loss(idx, weight, think, sheets, load_at, 0.5, thoughts=thoughts, slot_weight=3.0, write_cost=0.3, block=50,
+                                points=points, point_weight=5.0, regret=4.0)[0],
+                 lambda: plain_loss(m, idx, weight, think, 0.5, thoughts, 3.0, sheets, load_at, points, 5.0, 4.0)):
+        m.zero_grad()
+        torch.manual_seed(1)
+        out = loss()
+        out.backward()
+        got.append((out.item(), {name: p.grad.clone() for name, p in m.named_parameters() if p.grad is not None}))
+    assert got[0][0] == pytest.approx(got[1][0], abs=1e-12) and got[0][1].keys() == got[1][1].keys()
+    for name, grad in got[1][1].items():
+        assert torch.allclose(got[0][1][name], grad, atol=1e-11 * max(1.0, grad.abs().max().item())), name
+    for group in ("pre.", "loop.", "coda."):
+        assert any(name.startswith(group) and g.abs().sum() > 0 for name, g in got[0][1].items()), group
+
+
+def test_muons_matrices_and_the_flat_then_falling_rate():
+    """(train.py's `MUON`, `wsd`) Muon gets the blocks' four matrices, the memory's three and the pointer's three, and none of
+    the tables, pass vectors or gates; the rate's factor is 1 until the last share of the steps, then a line down to 0.1."""
+    import train
+    m = SLM(small(expand=256, active=8, words=50, in_proj=True, small_emb=True, dw=16, id_dim=8, slots=2, feed=True, point=16, ahead=True, nowhere=True,
+                  after_spot=True, no_m=True, n_pre=2, coda=1, fed_once=True, mem_gate=True))
+    names = [name for name, p in m.named_parameters() if train.MUON.fullmatch(name)]
+    blocks = [f"{g}.{i}.{w}.weight" for g, n in (("pre", 2), ("loop", 2), ("coda", 1)) for i in range(n) for w in ("qkv", "proj", "fc", "out")]
+    assert sorted(names) == sorted(blocks + ["mem.q.weight", "mem.v.weight", "mem.o.weight", "spot.weight", "aim.weight", "after.weight"])
+    assert all(dict(m.named_parameters())[name].ndim == 2 for name in names)
+    for name in ("vocab", "word.weight", "word_in.weight", "emb.weight", "passes", "fed", "aimed", "halt.weight", "says.weight", "reads.weight", "mem.gate.weight"):
+        assert name in dict(m.named_parameters()) and not train.MUON.fullmatch(name), name
+    assert [train.wsd(s, 2000, 0.2) for s in (0, 1599, 1600, 1800, 2000)] == pytest.approx([1.0, 1.0, 1.0, 0.55, 0.1])
+    assert [train.wsd(s, 36000, 0.0) for s in (0, 12000, 35999)] == [1.0, 1.0, 1.0]
+
+
+def test_a_test_copys_checkpoint_loads_where_it_holds_the_adopted_coda(tmp_path):
+    """A checkpoint of the design's test copy (runs/diag/code-nd1) saved `coda_gated` and the other forms of E3's tests
+    (`coda_last`, `coda_tied`, `place_pass0`) with its Config. It loads, and computes as saved, where they hold this code's one
+    form (a gated coda: `coda_gated` == bool(coda), the others off); otherwise it is refused."""
+    torch.manual_seed(0)
+    m = SLM(small(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, coda=1, relu2=True, loop_mlp=128, coda_mlp=64,
+                  coda_n_head=2, coda_kv_heads=1))
+    m.tok = Vocab([f"w{chr(97 + i // 26)}{chr(97 + i % 26)}" for i in range(50)])
+    save(m, tmp_path)
+    idx = torch.randint(0, 256, (2, 64))
+    with torch.no_grad():
+        want = load(str(tmp_path / "model.pt"))(idx)[0]
+    ck = torch.load(tmp_path / "model.pt", weights_only=False)
+    for extra, ok in ((dict(coda_gated=True, coda_last=False, coda_tied=False, place_pass0=False), True), (dict(coda_gated=False), False),
+                      (dict(coda_gated=True, coda_tied=True), False), (dict(coda_gated=True, place_pass0=True), False),
+                      (dict(coda_gated=True, coda_last=True), False)):
+        torch.save(dict(ck, cfg={**ck["cfg"], **extra}), tmp_path / "model.pt")
+        if ok:
+            with torch.no_grad():
+                assert torch.equal(load(str(tmp_path / "model.pt"))(idx)[0], want)
+        else:
+            with pytest.raises(AssertionError):
+                load(str(tmp_path / "model.pt"))
+    plain = SLM(small(expand=256, active=8))  # a test copy's model without a coda: `coda_gated` off
+    (tmp_path / "plain").mkdir()
+    save(plain, tmp_path / "plain")
+    ck = torch.load(tmp_path / "plain" / "model.pt", weights_only=False)
+    with torch.no_grad():
+        want = load(str(tmp_path / "plain" / "model.pt"))(idx)[0]
+    for gated, ok in ((False, True), (True, False)):
+        torch.save(dict(ck, cfg={**ck["cfg"], "coda_gated": gated, "coda_last": False, "coda_tied": False, "place_pass0": False}), tmp_path / "plain" / "model.pt")
+        if ok:
+            with torch.no_grad():
+                assert torch.equal(load(str(tmp_path / "plain" / "model.pt"))(idx)[0], want)
+        else:
+            with pytest.raises(AssertionError):
+                load(str(tmp_path / "plain" / "model.pt"))

@@ -104,6 +104,20 @@ class Config:
     # pass 0 always reads and writes. Where it stays shut the read is not made (a token a call, the passes run for tokens alone).
     # Off here, as every checkpoint made before it is; a new model has it (train.py's `BASE`).
     mem_gate: bool = False
+    # The design of 20 November 2026 (the user's: "I want this to replace the entire design, so no flags or anything";
+    # docs/designs/2026-11-20-design-192.md, D143), a new model's (train.py's `BASE`). Off here, as every checkpoint made before
+    # it is:
+    relu2: bool = False       # the blocks' MLPs with a squared ReLU, F.relu(x).square(), in place of GELU; no weights
+    loop_mlp: int = 0         # a size for each group of blocks: the loop's MLPs, the coda's MLPs, query heads and heads of keys and
+    coda_mlp: int = 0         # values. 0 = as the blocks before the loop (`mlp`, `n_head`, `kv_heads`). A head is `hd` wide in every
+    coda_n_head: int = 0      # block
+    coda_kv_heads: int = 0
+    # The coda (E3 of docs/reviews/2026-11-19-cot-gemini.md; the design's "1 coda"): blocks of their own, added after the loop, run
+    # once on every token's final state before the head (`SLM._coda`): what a token says reads the final states of the tokens
+    # before it (theirs, not their first pass's). Training scores every pass a token runs through the coda, as the token would
+    # say it had it stopped there, and shows the coda the tokens before a token as inference leaves them: each at the pass
+    # where its own gate first said stop (`SLM._coda_held`; the test copies' --coda-gated, the one form this code has).
+    coda: int = 0
 
     @property
     def hd(self):
@@ -125,6 +139,11 @@ class RMSNorm(nn.Module):
 
 
 ID_SALT = b"slm-id-v1:"  # what a name tag's hash starts with (`hash_id`)
+
+
+def relu2(x):
+    """The squared ReLU (`Config.relu2`)."""
+    return F.relu(x).square()
 
 
 def hash_id(word, dim):
@@ -261,18 +280,20 @@ QK_TOP = 8.0  # `qk_norm`: the highest score two normed vectors start with
 
 
 class Block(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, group="pre"):  # group: "pre", "loop" or "coda" (each with a size of its own: `Config.loop_mlp`, ...)
         super().__init__()
-        self.h, self.hd = c.n_head, c.hd  # heads need not add up to d: attention has its own width
+        self.h, self.hd = (c.coda_n_head if group == "coda" else 0) or c.n_head, c.hd  # heads need not add up to d: attention has its own width
         # Grouped keys and values (`kv_heads`): g heads of them serve h query heads, query head i reading head i // (h / g).
         # A token then carries g keys and values, not h: less to project, to copy and to keep in the window at inference.
-        self.g = c.kv_heads or c.n_head
+        self.g = (c.coda_kv_heads if group == "coda" else 0) or c.kv_heads or self.h
         assert self.h % self.g == 0, "the query heads must divide evenly among the heads of keys and values"
         self.n1, self.n2 = RMSNorm(c.d), RMSNorm(c.d)
         self.qkv = nn.Linear(c.d, (self.h + 2 * self.g) * self.hd, bias=False)  # queries, then keys, then values
         self.proj = nn.Linear(self.h * self.hd, c.d, bias=False)
-        self.fc = nn.Linear(c.d, c.mlp, bias=False)
-        self.out = nn.Linear(c.mlp, c.d, bias=False)
+        mlp = (c.loop_mlp if group == "loop" else c.coda_mlp if group == "coda" else 0) or c.mlp
+        self.fc = nn.Linear(c.d, mlp, bias=False)
+        self.out = nn.Linear(mlp, c.d, bias=False)
+        self.act = relu2 if c.relu2 else F.gelu  # the MLP's activation (`Config.relu2`)
         self.qk = c.qk_norm
         if self.qk:  # `qk_norm`: a gain for each unit of a query head and of a key head. Two normed vectors score at most
             # gq * gk * sqrt(hd) under the kernel's division by sqrt(hd): QK_TOP to begin with
@@ -310,7 +331,7 @@ class Block(nn.Module):
 
     def finish(self, x, att):
         x = x + self.proj(att.transpose(1, 2).flatten(2))
-        return x + self.out(F.gelu(self.fc(self.n2(x))))
+        return x + self.out(self.act(self.fc(self.n2(x))))
 
     def forward(self, x, cis, C, mlp=True):
         """Whole sequence at once: each chunk of C tokens attends to itself, causally, and to the
@@ -344,7 +365,7 @@ class Block(nn.Module):
 
     def mlp(self, x):
         """The MLP of `finish`, with its residual: x is the state after the attention's projection was added."""
-        return x + self.out(F.gelu(self.fc(self.n2(x))))
+        return x + self.out(self.act(self.fc(self.n2(x))))
 
     def step(self, x, cis, add):
         """One new token per stream. add: given the token's keys|values (B, g, 1, 2 * hd), files
@@ -1056,7 +1077,9 @@ class SLM(nn.Module):
             if c.in_proj:
                 self.word_in = nn.Linear(c.dw, c.d, bias=False)
         self.pre = nn.ModuleList(Block(c) for _ in range(c.n_pre))
-        self.loop = nn.ModuleList(Block(c) for _ in range(c.n_loop))
+        self.loop = nn.ModuleList(Block(c, "loop") for _ in range(c.n_loop))
+        if c.coda:  # (a model without a coda builds as it did)
+            self.coda = nn.ModuleList(Block(c, "coda") for _ in range(c.coda))
         self.mem = Overlay(c)
         self.norm = RMSNorm(c.d)
         self.halt = nn.Linear(c.d, 1)
@@ -1083,7 +1106,7 @@ class SLM(nn.Module):
                 self.aim_gain, self.spot_gain = nn.Parameter(torch.ones(c.point)), nn.Parameter(torch.ones(c.point))
                 self.aim_scale = nn.Parameter(torch.tensor(math.log(4.0)))
         assert c.expand or not c.near, "the read inside a chunk is written for expanded keys"
-        depth = c.n_pre + c.n_loop * c.max_loops
+        depth = c.n_pre + c.coda + c.n_loop * c.max_loops
         for name, p in self.named_parameters():
             if p.ndim == 2 and name not in ("mem.M", "passes", "vocab", "fed", "aimed"):
                 nn.init.normal_(p, std=0.02 / math.sqrt(2 * depth) if name.endswith(("proj.weight", "out.weight")) else 0.02)
@@ -1193,6 +1216,96 @@ class SLM(nn.Module):
         return x
 
     quick_pre = None  # set by `compile_conv(prelude=True)`: `_prelude`, compiled (a switch, to be timed on the card: train.py --compile-prelude)
+
+    def _coda(self, x, cis):
+        """The blocks after the loop (`Config.coda`) over whole conversations: x (B, T, d), every token's final state, each
+        read with the final states of the tokens before it in its window, as the blocks before the loop read the input.
+        -> what the head scores, before its norm. `step` runs the same a token a call, once the token's last pass is done.
+
+        Why (docs/reviews/2026-11-19-cot-gemini.md, E3). In the loop a token at pass r reads the tokens before it as they
+        stand at pass r: at its first pass their first-pass states, whatever chain they ran after it. A token that stops
+        after its first pass never reads what the token before it found. The coda reads every token's finished state."""
+        for blk in self.coda:
+            x = blk(x, cis, self.c.chunk)
+        return x
+
+    def _coda_finals(self, x, cis):
+        """What the coda's blocks show a token of the tokens before it: each block's keys|values of the final states x
+        (B, T, d), (B, g, T, 2 * hd) a block, as `Block.keys` gives them to a token a call."""
+        kvs = []
+        for blk in self.coda:
+            kvs.append(blk.keys(x, cis)[1])
+            x = blk(x, cis, self.c.chunk)
+        return kvs
+
+    def _coda_held(self, xs, fin, stop, ran, thr=0.5):
+        """What the coda shows in training of the tokens before a token: each token's state after the first
+        pass it ran at which its gate said stop (at thr, scoring's), and where it never did, its final state fin (B, T, d).
+        xs (R, B, T, d): the states after each pass; stop, ran (R, B, T): the gate's logits and which passes ran. A token
+        that obeyed its gate stopped there, so this is its final state; one that explored ran past it, which inference
+        would not have done (exp-mx8-cot3, 20 November: shown pass 8 of the tokens before it, the gate learned to stop an
+        answer's later tokens at pass 0)."""
+        fire = ran & (stop > stop_cut(thr, stop.device))
+        first = fire.to(torch.uint8).argmax(0)  # (B, T): the first pass at which it fired (argmax gives the first of equals)
+        held = xs.gather(0, first[None, ..., None].expand(1, *fin.shape))[0]
+        return torch.where(fire.any(0)[..., None], held.to(fin.dtype), fin)
+
+    def _coda_mixed(self, u, kvs, cis):
+        """What every token would say through the coda had it stopped with the state u (B, T, d): u is its query and its own
+        key|value, and the tokens before it in its window show the final states' (`kvs`, `_coda_finals`). -> (B, T, d).
+        Where u is a token's final state this is `_coda` there (to rounding: the keys are laid out otherwise)."""
+        (B, T, d), C, dev = u.shape, self.c.chunk, u.device
+        n = T // C
+        i, j = torch.arange(C, device=dev)[:, None], torch.arange(C, device=dev)
+        see = torch.cat((torch.ones(C, C, dtype=torch.bool, device=dev), j < i, j == i), 1).repeat(n, 1, 1)  # (n, C, 3C): the chunk before, the
+        see[0, :, :C] = False                                                                               # chunk's finals before it, itself
+        see = see.expand(B, n, C, 3 * C).flatten(0, 1)[:, None]  # (B * n, 1, C, 3C); the first chunk has none before it
+        for blk, kv in zip(self.coda, kvs):
+            q, own = blk.keys(u, cis)
+            fin = kv.unflatten(2, (n, C))
+            before = torch.cat((torch.zeros_like(fin[:, :, :1]), fin[:, :, :-1]), 2)
+            k, v = torch.cat((before, fin, own.unflatten(2, (n, C)).to(fin.dtype)), 3).transpose(1, 2).flatten(0, 1).chunk(2, -1)  # (B * n, g, 3C, hd)
+            att = F.scaled_dot_product_attention(q.unflatten(2, (n, C)).transpose(1, 2).flatten(0, 1), k.to(q.dtype), v.to(q.dtype), attn_mask=see,
+                                                 enable_gqa=blk.g != blk.h)  # (B * n, h, C, hd)
+            u = blk.finish(u, att.unflatten(0, (B, n)).transpose(1, 2).flatten(2, 3))
+        return u
+
+    def _coda_rows(self, u, kvs, cis, b, t, r):
+        """`_coda_mixed` for the rows a pass runs: u (K, d), the states of the tokens at (b, t) (K,) after their pass r (K,);
+        a token may stand in several rows, a pass each. -> (K, d).
+        The rows go a chunk and a pass at a time: a group's queries attend over the final states of the chunk before and of
+        their own chunk up to themselves, which the group shares, and over their own keys, each row its own. No window is
+        copied a row (the pass of the running tokens alone did that, a window a token and a block, and on the card E1 ran
+        out of memory with it, 20 November): what is copied is a window a group and a padded query a row."""
+        C, (B, g, T, _), dev = self.c.chunk, kvs[0].shape, u.device
+        n = T // C
+        key, order = ((r * B + b) * n + torch.div(t, C, rounding_mode="floor")).sort(stable=True)
+        _, grp, count = torch.unique_consecutive(key, return_inverse=True, return_counts=True)
+        G, M = len(count), int(count.max())  # groups, and the most rows a group has
+        first = torch.cumsum(count, 0) - count
+        slot = torch.arange(len(key), device=dev) - first[grp]  # each row's place in its group
+        bs, ts, us = b[order], t[order], u[order]
+        gb, gc = bs[first], torch.div(ts[first], C, rounding_mode="floor")
+        at = (gc - 1)[:, None] * C + torch.arange(2 * C, device=dev)  # (G, 2C): the window, the chunk before and the group's own
+        tq = torch.full((G, M), -1, device=dev).index_put((grp, slot), ts)  # each query's position (-1: padding)
+        own = torch.eye(M, dtype=torch.bool, device=dev).expand(G, M, M)   # a row reads its own key alone (padding its own, of zeros)
+        see = torch.cat(((at >= 0)[:, None] & (at[:, None] < tq[..., None]), own), -1)[:, None]  # (G, 1, M, 2C + M)
+        for blk, kv in zip(self.coda, kvs):
+            q, new = blk.keys(us[None], cis[ts])  # the K rows as one row of K positions: (1, h, K, hd) and (1, g, K, 2 * hd)
+            win = kv.transpose(1, 2)[gb[:, None], at.clamp(min=0)].to(q.dtype)  # (G, 2C, g, 2 * hd): the final states'
+            mine = q.new_zeros(G, M, *new.shape[1::2]).index_put((grp, slot), new[0].transpose(0, 1))  # (G, M, g, 2 * hd)
+            k, v = torch.cat((win, mine), 1).transpose(1, 2).chunk(2, -1)  # (G, g, 2C + M, hd)
+            qq = q.new_zeros(G, M, *q.shape[1::2]).index_put((grp, slot), q[0].transpose(0, 1)).transpose(1, 2)  # (G, h, M, hd)
+            att = F.scaled_dot_product_attention(qq, k, v, attn_mask=see, enable_gqa=blk.g != blk.h).transpose(1, 2)[grp, slot]  # (K, h, hd)
+            us = blk.finish(us[:, None], att[:, :, None])[:, 0]
+        return torch.empty_like(us).index_copy(0, order, us)
+
+    def coda_passes(self, xs, fin, cis):
+        """Every pass of every token said through the coda, as it would say it had it stopped there (`_coda_mixed`): xs
+        (R, B, T, d), the states after each pass (`forward` with `deep` gives them, and fin, the final states) -> (R, B, T, d),
+        normed as the head reads them. For diagnostics that score each pass (hops.py)."""
+        kvs = self._coda_finals(fin, cis)
+        return torch.stack([self.norm(self._coda_mixed(x, kvs, cis)) for x in xs])
 
     def write_set(self, idx, sweeps=1, spent=None):
         """The overlay a blank model writes after reading idx (B, n * chunk): a memory set, (B, keys, dv).
@@ -1448,6 +1561,9 @@ class SLM(nn.Module):
         explore  (B, T) bool: positions that ignore the gate and run every pass (training).
         deep     return per-pass (final states, stop logits, ran) stacked on dim 0, the token
                  table and, with `point`, each position's key for being pointed at, for the loss.
+                 With a `coda`, last of all: (every pass's states before the norm (R, B, T, d), the
+                 final states (B, T, d)), and `far`'s records hold their states too.
+                 The states per pass are of the loop: what a token says goes through the coda (`loss`).
         sets     (B, S, keys, dv) memory sets, and load_at (B, S): the position from which each is
                  part of the overlay, the <end> of the call that loaded it (-1 = never loaded).
         thoughts (B, max_loops - 1, slots, T): with `feed`, the thoughts read back after each pass
@@ -1501,6 +1617,7 @@ class SLM(nn.Module):
         if once is None and c.fed_once:
             once = fed_next(idx)
         cut, passes, records = stop_cut(thr, dev), 0, []
+        xs = [] if deep and c.coda else None  # with a coda, every pass's states before the norm: what the coda reads (`loss`, `coda_passes`)
         feeds = self.feeds() if c.feed and reads else None
         # With `fed`, what a pass reads back is added at the rows that have something; the weights that make it (`fed`, `aimed`)
         # get their gradient there. Read back everywhere, they got a gradient (of zero, where nothing was read back) as soon as
@@ -1534,6 +1651,8 @@ class SLM(nn.Module):
                 if not len(b):  # every token has stopped, and the passes left would change nothing
                     if rest and deep:
                         records += [(h, stop, torch.zeros_like(active))] * (D - r)
+                        if xs is not None:
+                            xs += [x] * (D - r)
                     break  # (until 19 November scoring looked at padding too, which could keep a pass running)
                 if r < D and len(b) <= max(64, B * T * self.alone):
                     few = (b, t)
@@ -1603,6 +1722,8 @@ class SLM(nn.Module):
                 stop = self.halt(h).squeeze(-1)
             if deep:
                 records.append((h, stop, active))
+                if xs is not None:
+                    xs.append(x)
             passes = passes + (active & real).sum()
             if count is not None:
                 count += active & real
@@ -1634,11 +1755,14 @@ class SLM(nn.Module):
             x, more, late = self.beyond(x, rows, r, cis, seen, sets, load_at, cut, table, feeds, place, keys, thoughts, points, said, aimed, deep, near, shared,
                                         count)
             passes = passes + more
-        if deep:
-            return [torch.stack(part) for part in zip(*records)] + [table] + [keys] * bool(c.point) + [late] * (far is not None)
+        if deep:  # with a coda, last: every pass's states before the norm and the final states
+            return ([torch.stack(part) for part in zip(*records)] + [table] + [keys] * bool(c.point) + [late] * (far is not None)
+                    + ([(torch.stack(xs), x)] if c.coda else []))
         for kept in (said, aimed):  # passes skipped because every token had stopped said nothing
             if kept:
                 kept += [kept[-1].new_full(kept[-1].shape, -1)] * (D - 1 - len(kept))
+        if c.coda:  # what the head reads: every token's final state through the blocks after the loop
+            x = self._coda(x, cis)
         if not head:  # the final states and the table that scores them: a caller that wants a few positions scores those (`evaluate.spoken`)
             return self.norm(x), {"dM": dM, "passes": passes, "tokens": real.sum(), "table": table}
         return F.linear(self.norm(x), table), {"dM": dM, "passes": passes, "tokens": real.sum()}
@@ -1971,7 +2095,7 @@ class SLM(nn.Module):
             if after is not None:  # (`_rows_after`: the same numbers to rounding)
                 fd = (feeds or self.feeds()) if c.feed and r < top - 1 else None
                 h, stop, went, xn = after(xk, on, has(thoughts, r), has(points, r) if c.point and fd is not None else None, place, b, fd)
-                recs.append((h, stop, on))
+                recs.append((h, stop, on) + ((xk,) if forced and c.coda else ()))  # (with a coda, the states before the norm: `loss`)
                 more = more + on.sum()
                 if count is not None:
                     count.index_put_((b, t), on.to(count.dtype), accumulate=True)
@@ -1979,7 +2103,7 @@ class SLM(nn.Module):
                 continue
             h = self.norm(xk)
             stop = self.halt(h).squeeze(-1)
-            recs.append((h, stop, on))
+            recs.append((h, stop, on) + ((xk,) if forced and c.coda else ()))  # (with a coda, the states before the norm: `loss`)
             more = more + on.sum()
             if count is not None:
                 count.index_put_((b, t), on.to(count.dtype), accumulate=True)
@@ -2060,6 +2184,7 @@ class SLM(nn.Module):
         inductor.compile_threads = workers
         SOFT["fn"] = torch.compile(_soft, dynamic=True)  # one graph for any number of rows
         if whole:
+            assert not self.c.coda, "the whole pass compiled has not been tried with a coda"
             self.conv = torch.compile(self.forward, fullgraph=True)
         else:  # dynamic: True compiles one graph with open sizes from the start (the default compiles the first shape, then one with open sizes)
             self.quick = torch.compile(self.think, fullgraph=True, dynamic=dynamic, **({"mode": "reduce-overhead"} if graphs else {}))
@@ -2217,6 +2342,7 @@ class SLM(nn.Module):
                                                          cis=rope(0, idx.shape[1], c.hd, dev), points=aim, **({"rest": True} if rest and not self.conv else {}),
                                                          **({} if far is None else {"far": far}),
                                                          **({} if self.conv else {"head": not (c.words and c.small_emb), "fed": fed, "keyed": keyed, "once": once}))
+        coda = keys.pop() if c.coda else None  # with a coda: every pass's states before the norm and the final states
         idle = []  # weights that only parts not run here use: they get a gradient of zero, as when those parts ran on nothing
         if not keyed:
             idle += [self.spot.weight, self.aim.weight] + [p for name in ("after", "none", "aim_gain", "spot_gain", "aim_scale") if hasattr(self, name)
@@ -2235,12 +2361,29 @@ class SLM(nn.Module):
         token = ran.to(w.dtype) * ~steps           # ... and the passes that say the token itself, which share one weight
         coef = torch.where(steps, 1.0, token / token.sum(0).clamp(min=1)) * w / w.sum()  # d tok / d (that pass's loss there)
         tgt = torch.where(step[..., 0] >= 0, step[..., 0], y)
+        said = None  # with a coda: what each pass would say through it, normed, (R, B, T, d), where the loss looks
+        if coda is not None:
+            cis = rope(0, T, c.hd, dev)
+            # Pass 0 is run by every token: through the coda over everything. A later pass, for the rows the loss looks at that ran it
+            # (`_coda_rows`): with the fed positions held to pass 0 (`Config.fed_once`) the tokens the model produces, in a batch of
+            # stories the few that go on. The coda reads the tokens before a token where each one's gate stops (`_coda_held`).
+            xs = coda[0]
+            kvs = self._coda_finals(self._coda_held(xs, coda[1], stop, ran), cis)
+            said = torch.cat((self.norm(self._coda_mixed(xs[0], kvs, cis))[None].to(h.dtype), h[1:]))
+            cr, cb, ct = used[1:].nonzero(as_tuple=True)
+            if len(cr):
+                said = said.index_put((cr + 1, cb, ct), self.norm(self._coda_rows(xs[cr + 1, cb, ct], kvs, cis, cb, ct, cr + 1)).to(said.dtype))
+        # A pass that says the token itself is scored through the coda; a pass that says a step of a chain is the loop's own (it is read back by the next
+        # pass, and the slots read the loop's state)
+        h_tok = h if said is None else torch.where((step[..., 0] < 0)[..., None], said, h)
         N = R * B * T
         later = [] if bare else [((step[..., k] >= 0) & used).flatten() for k in range(1, c.slots)]  # a later slot is scored only where it holds something
         found = torch.cat([used.flatten()] + later).nonzero()[:, 0]  # the one wait: entry k * N + i is slot k of row i
         rows, slot = found % N, found // N
         flat = lambda t: t.flatten().index_select(0, rows)
-        hs, ts, cs, ys = h.flatten(0, 2).index_select(0, rows), flat(tgt), flat(coef), flat(y.expand(R, B, T))
+        hs, ts, cs, ys = h_tok.flatten(0, 2).index_select(0, rows), flat(tgt), flat(coef), flat(y.expand(R, B, T))
+        if said is not None and c.slots > 1:  # a later slot reads the loop's state, also where the first slot holds nothing
+            hs = torch.where((slot == 0)[:, None], hs, h.flatten(0, 2).index_select(0, rows))
         if c.slots > 1 and not bare:  # a later slot's rows stand last, slot by slot (`found`): those alone are reshuffled, by a gather (a review's C5)
             cut = torch.searchsorted(found, torch.arange(1, c.slots, device=dev) * N).tolist()
             part = list(hs.tensor_split(cut))
@@ -2249,18 +2392,34 @@ class SLM(nn.Module):
             ts = torch.where(slot == k, step[..., k].flatten().index_select(0, rows), ts)
             cs = torch.where(slot == k, slot_weight * cs, cs)
         if late is not None:  # the passes after the first R, of the few tokens with longer chains: every one of theirs is scored, with no wait
-            lb, lt, lh, lstop, lran = late  # rows and positions (K,), states (S, K, d), stop logits and which ran (S, K)
+            lb, lt, lh, lstop, lran, *lx = late  # rows and positions (K,), states (S, K, d), stop logits and which ran (S, K); with a coda the states before the norm
             S, K = lran.shape
             after = lambda g: F.pad(g[lb, R:, :, lt], (0, 0, 0, max(0, S - (g.shape[1] - R))), value=-1)[:, :S].transpose(0, 1)  # the data's for passes R, R + 1, ...
             lstep, lw = after(given), w[lb, lt]  # (S, K, slots); a pass of these counts in full: a step, or the one that says the token
             lcoef = lran * lw / w.sum()
             ltgt = torch.where(lstep[..., 0] >= 0, lstep[..., 0], y[lb, lt])
-            hs = torch.cat([hs, lh.flatten(0, 1)] + [self.slot(lh.flatten(0, 1), k) for k in range(1, c.slots)])
+            lh_tok = lh
+            if said is not None:  # every pass these ran, through the coda: for the pass that says the token, and for the halt's targets (below)
+                cs_, ck = lran.nonzero(as_tuple=True)
+                lsaid = lh.index_put((cs_, ck), self.norm(self._coda_rows(lx[0][cs_, ck], kvs, cis, lb[ck], lt[ck], R + cs_)).to(lh.dtype))
+                lh_tok = torch.where((lstep[..., 0] < 0)[..., None], lsaid, lh)
+            hs = torch.cat([hs, lh_tok.flatten(0, 1)] + [self.slot(lh.flatten(0, 1), k) for k in range(1, c.slots)])
             ts = torch.cat([ts, ltgt.flatten()] + [lstep[..., k].flatten().clamp(min=0) for k in range(1, c.slots)])
             cs = torch.cat([cs, lcoef.flatten()] + [slot_weight * (lcoef * (lstep[..., k] >= 0)).flatten() for k in range(1, c.slots)])
             ys = torch.cat([ys] + [y[lb, lt].expand(S, K).flatten()] * c.slots)
         two = (self._vectors(), self.word.weight) if c.words and c.small_emb else (table, None)  # the table as its two factors, where it has them
         tok, ce = _Head.apply(hs, *two, ys, ts, cs, HEAD["block"] if block is None else block)
+        if said is not None and not bare:  # the halt's targets at the passes of a chain: what the token would be through the coda, had it stopped there
+            fix = ((slot == 0) & (flat(step[..., 0]) >= 0)).nonzero()[:, 0]  # (the loss above scores those passes' own states on their steps)
+            got = [said.flatten(0, 2).index_select(0, rows.index_select(0, fix))]
+            if late is not None:
+                lfix = ((lstep[..., 0] >= 0) & lran).flatten().nonzero()[:, 0]
+                got.append(lsaid.flatten(0, 1).index_select(0, lfix))
+                fix = torch.cat((fix, len(found) + lfix))
+            if len(fix):
+                with torch.no_grad():
+                    yy = ys.index_select(0, fix)
+                    ce = ce.index_copy(0, fix, _Head.apply(torch.cat(got), *two, yy, yy, cs.new_zeros(len(fix)), HEAD["block"] if block is None else block)[1])
         lce = ce[len(found):len(found) + S * K].view(S, K) if late is not None else None
         ce = ce.new_zeros(c.slots * N).index_copy_(0, found, ce[:len(found)])[:N].view(R, B, T)  # for the halt targets: the first slot's rows
         if c.point and points is not None and keyed:  # few rows: the passes that point, each scored on the two ends of its stretch
@@ -2348,7 +2507,7 @@ class SLM(nn.Module):
         code = (torch.zeros(B, 1, c.active, dtype=torch.long, device=device), torch.zeros(B, 1, c.active, **kw)) if c.expand else torch.zeros(B, 1, c.dk, **kw)
         return {
             "pos": 0,                                   # tokens consumed
-            "kv": [None] * (len(self.pre) + len(self.loop)),  # each block's keys|values of the window's tokens: see `step`
+            "kv": [None] * (len(self.pre) + len(self.loop) + c.coda),  # each block's keys|values of the window's tokens: see `step`
             "dM": torch.zeros(B, c.expand or c.dk, c.dv, **kw),  # the overlay
             "key": (torch.zeros(B, 1, c.dk, **kw), code),  # previous token's query and key code, in the form `Overlay.code` gives
             "buf": [],                                  # this chunk's pending writes: keys, values, gates, per token
@@ -2380,7 +2539,10 @@ class SLM(nn.Module):
         else, pass by pass: those keys|values are kept apart (`st["deep"]`: pass -> the
         streams, the slot and each block's keys|values) and laid over the others when a later
         token runs that pass. A hundred passes of every token of every stream would be
-        26 MB a stream."""
+        26 MB a stream.
+        With a `coda` its blocks run once a token, on every stream's final state when the last
+        stream has stopped, and keep one pass of keys|values each, after the loop's: a later
+        token's coda reads this one's finished state, as `forward` reads it."""
         c, kv, first, table = self.c, st["kv"], len(self.pre), self.table()
         B, C, D, top = len(tok), c.chunk, c.max_loops, c.top
         n = st["pos"] % C + C * (st["pos"] >= C)  # the slot of this token: after the n the window holds
@@ -2389,8 +2551,8 @@ class SLM(nn.Module):
 
         def held(b, r, some=None):  # for `Block.step`: block b's window on pass r, with this token filed in it
             def add(new):           # some: the streams `new` is of, when not all of them (`few`)
-                if kv[b] is None:
-                    kv[b] = new.new_zeros(B, 1 if b < first else min(top, D + 1), new.shape[1], 2 * C, new.shape[-1])
+                if kv[b] is None:  # (a block before the loop or after it keeps one pass)
+                    kv[b] = new.new_zeros(B, 1 if b < first or b >= first + len(self.loop) else min(top, D + 1), new.shape[1], 2 * C, new.shape[-1])
                 if r < D:
                     if some is None:
                         kv[b][:, r, :, n] = new[:, :, 0]
@@ -2523,6 +2685,9 @@ class SLM(nn.Module):
             rest = x.index_select(0, row) + self.passes[left.clamp(max=D - 1), None]  # (stream and pass left, 1, d)
             for b, blk in enumerate(self.loop, first):  # their keys|values alone (`Block.kv`; until 19 November with their queries)
                 kv[b][:, :, :, n][row, left] = blk.kv(rest, cis)[:, :, 0].to(kv[b].dtype)
+        if c.coda:  # every stream's final state through the blocks after the loop, its keys|values filed for the tokens after it
+            for b, blk in enumerate(self.coda, first + len(self.loop)):
+                x = blk.step(x, cis, held(b, 0))
         for got, had in ((said, heard), (aimed, shown)):  # passes skipped because every stream had stopped said nothing: top - 1 a token
             if got is not None and len(got) > had:
                 got += [got[-1].new_full(got[-1].shape, -1)] * (top - 1 - (len(got) - had))
@@ -2592,8 +2757,10 @@ def load(path, device="cpu"):
     """Load model.pt, with the vocab.pt beside it if the model has word tokens."""
     ck = torch.load(path, map_location=device)
     gone = {k: v for k, v in ck["cfg"].items() if k not in Config.__dataclass_fields__}  # options that were tried and taken out again
+    coda = bool(ck["cfg"].get("coda"))  # the test copies' `coda_gated` (runs/diag/code-nd1): this code's one coda is the gated one
+    assert gone.pop("coda_gated", coda) == coda, f"{path} has a coda trained without its gate: load it with the code it was trained with"
     assert not any(gone.values()), f"{path} uses {sorted(k for k, v in gone.items() if v)}, which this code no longer has: load it with the code it was trained with"
-    model = SLM(Config(**{k: v for k, v in ck["cfg"].items() if k not in gone})).to(device)
+    model = SLM(Config(**{k: v for k, v in ck["cfg"].items() if k in Config.__dataclass_fields__})).to(device)
     if model.c.words:
         vocab = torch.load(os.path.join(os.path.dirname(path), "vocab.pt"), map_location=device)
         ck["model"]["vocab"], model.tok = vocab["vectors"], Vocab(vocab["words"])

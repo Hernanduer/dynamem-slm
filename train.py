@@ -3,7 +3,7 @@
     python train.py --out runs/v23                                   # a new model, the whole recipe
     python train.py --out runs/v23 --stop-at 12000                   # ... its first 12,000 steps
     python train.py --out runs/v23 --resume runs/v23/model.pt --start-step 12000     # ... carried on
-    python train.py --out runs/x --resume runs/v23/model.pt --steps 2000 --lr 3e-4 --warmup 100   # a fine-tune
+    python train.py --out runs/x --resume runs/v23/model.pt --steps 2000   # a fine-tune: the second stage
     python train.py --out runs/x --cap 0                             # eight passes and no more, one stage (the recipe until 17 November)
 
 With no options a run is the recipe of 17 November: the word list and the stories of this
@@ -21,9 +21,13 @@ the word list. From 19 November a word's row is a learned idea and a name tag ma
 spelling, and training swaps words for fresh ones (`TABLE`, `SWAP`): 1,013,855 base weights.
 From 20 November a position whose next token is given runs one pass, and at a later pass a token
 reads the memory only where a gate of its own opens (`BASE`: E1, E2): 1,014,024 base weights.
+From the user's design of 20 November (D143) a new model is 192 wide, with squared ReLUs and a block
+added after the loop (`BASE`): 1,400,104 base weights; every run trains its hidden matrices with Muon
+(`MUON`), the learning rate flat at 2e-3 in both stages and falling over the last 20% of the second (`wsd`).
 """
 import argparse
 import math
+import re
 import time
 from contextlib import nullcontext
 from dataclasses import replace
@@ -79,7 +83,12 @@ HERE = Path(__file__).resolve().parent
 # next token is given (the prompt, a tool's result) runs pass 0 alone, in training, scoring and chat (`fed_once`; no weights), and
 # at a pass after the first a running token reads the memory only where its own gate opens (`mem_gate`, `SLM.reads`: 169 weights,
 # so 1,014,024), the read's cost in the loss --read-cost. A checkpoint keeps its own (an older one has neither).
-BASE = dict(n_pre=2, dk=168, no_m=True, after_spot=True, qk_norm=True, fed_once=True, mem_gate=True)
+# The user's design of 20 November ("I want this to replace the entire design, so no flags or anything"; D143;
+# docs/designs/2026-11-20-design-192.md): 192 wide, memory keys of 160, the squared ReLU in every block's MLP; two blocks
+# before the loop (6 query heads over 2 of keys and values, 32 wide, MLPs of 384: --mlp), two looped (MLPs of 512) and one
+# block of its own added after the loop (2 / 1 heads, MLP 384; `Config.coda`, gated): 1,400,104 base weights with the word list.
+BASE = dict(n_pre=2, dk=160, no_m=True, after_spot=True, qk_norm=True, fed_once=True, mem_gate=True,
+            d=192, relu2=True, loop_mlp=512, coda=1, coda_mlp=384, coda_n_head=2, coda_kv_heads=1)
 # The split table and swap training (the user, 19 November, on exp-mxh-sf-g0: "Yeah we should keep a variant of this"; D109).
 # A word's row is a learned idea of 48 numbers followed by a name tag of 32 made from its spelling (`slm.model.hash_id`), of a
 # fixed length (`Config.id_scale`, the one place of its value); bytes and protocol rows are learned whole, 80 wide. In every
@@ -132,6 +141,44 @@ def word_table(dw=None, id_dim=None, id_scale=None, swap=None, old=None, words=T
     return dw, id_dim, id_scale, (SWAP if id_dim else 0) if swap is None else swap
 
 
+# The hidden matrices Muon trains (the user's design, 20 November): the blocks' four, the memory's three, the pointer's
+# three. NOT word, word_in, emb, vocab, the pass vectors or the gates, which have two dimensions too: AdamW trains those.
+MUON = re.compile(r"(pre|loop|coda)\.\d+\.(qkv|proj|fc|out)\.weight|mem\.(q|v|o)\.weight|(spot|aim|after)\.weight")
+
+
+class Both:
+    """Two optimizers stepped as one (AdamW and Muon); the learning rate is set through `param_groups`."""
+
+    def __init__(self, *opts):
+        self.opts = opts
+
+    @property
+    def param_groups(self):
+        return [g for o in self.opts for g in o.param_groups]
+
+    def step(self):
+        for o in self.opts:
+            o.step()
+
+    def zero_grad(self, set_to_none=True):
+        for o in self.opts:
+            o.zero_grad(set_to_none=set_to_none)
+
+    def state_dict(self):
+        return [o.state_dict() for o in self.opts]
+
+    def load_state_dict(self, states):
+        for o, s in zip(self.opts, states, strict=True):
+            o.load_state_dict(s)
+
+
+def wsd(step, steps, share):
+    """The learning rate's factor after the warm-up: 1 until the last `share` of `steps`, then a line down to 0.1 (the
+    user's design: "lr stays stable through stage 1 and stage 2 and only decays in final 20% of stage 2")."""
+    start = (1 - share) * steps
+    return 1.0 if step < start or share <= 0 else max(0.1, 0.1 + 0.9 * (steps - step) / (steps - start))
+
+
 def main(argv=None, carried=None):
     """A run of training. argv: its options (None: the command line's). carried: the model the run before ended with, in this
     process (`--then`): it takes the place of the model this run builds from --resume, as the same object, so that what was
@@ -145,7 +192,8 @@ def main(argv=None, carried=None):
     ap.add_argument("--lens", type=int, nargs="+", default=[512, 1024, 2048, 4096],
                     help="conversation lengths in tokens, one drawn per batch; multiples of the chunk size")
     ap.add_argument("--lr", type=float, default=2e-3)
-    ap.add_argument("--warmup", type=int, default=500)
+    ap.add_argument("--warmup", type=int, help="steps of the learning rate's warm-up. Default: 500; 100 for a fine-tune (--resume without "
+                                               "--start-step), which starts a fresh optimizer")
     ap.add_argument("--wd", type=float, default=0.05)
     ap.add_argument("--ctx-weight", type=float, default=0.1, help="loss weight on tokens the model only reads")
     ap.add_argument("--far-weight", type=float, default=4.0, help="loss weight on answers only the overlay can supply")
@@ -174,7 +222,8 @@ def main(argv=None, carried=None):
     ap.add_argument("--kv-heads", type=int, default=2,
                     help="new model: heads of keys and values shared by the 6 query heads (default 2: 1,003,806 base weights; 3 works "
                          "too; 0 = one for each query head)")
-    ap.add_argument("--mlp", type=int, default=408, help="new model: width of the MLPs (504 until 18 November, with one block before the loop)")
+    ap.add_argument("--mlp", type=int, default=384, help="new model: width of the MLPs of the blocks before the loop (the loop's and the "
+                                                       "coda's are `BASE`'s, 512 and 384)")
     ap.add_argument("--dw", type=int, help="new model: width of a token's own vector, a word's idea and its name tag together (default 80; 64 "
                                            "with --id-dim 0). A checkpoint keeps its own")
     ap.add_argument("--id-dim", type=int, help="new model: a word's row is a learned idea of dw - this many numbers followed by a name tag of "
@@ -326,6 +375,9 @@ def main(argv=None, carried=None):
     assert not a.reach or STEPS < a.reach < cap, "--reach is the longest chain of the second stage: more than 7 steps, and the cap has to be above it (--cap)"
     expand = 4096 if a.expand is None else a.expand
     second = bool(a.resume and not a.start_step)  # the second stage: longer chains, the read inside a chunk. A fine-tune is in it from the start
+    if a.warmup is None:
+        a.warmup = 100 if second else 500
+    fall = 0.2 if second else 0.2 * (1 - a.reach_from)  # the share of --steps the learning rate falls over: the second stage's last 20%
     dw, id_dim, id_scale, a.swap = word_table(a.dw, a.id_dim, a.id_scale, a.swap, old, bool(len(tok)))
     cfg = (replace(old.c, expand=old.c.expand if a.expand is None else a.expand, **think) if old else
            Config(**BASE, small_emb=bool(len(tok)), expand=expand, words=len(tok), in_proj=bool(len(tok)), head=a.head, kv_heads=a.kv_heads, mlp=a.mlp,
@@ -359,7 +411,7 @@ def main(argv=None, carried=None):
     if a.compile != "off" and dev == "cuda" and model.quick is None and model.conv is None:  # (a carried model is compiled already)
         model.compile_conv(workers=a.compile_workers, whole=a.compile == "whole", rows=a.compile_rows, dynamic=True if a.compile_dynamic else None, prelude=a.compile_prelude,
                            graphs=a.compile_graphs)
-    assert model.n_params() <= 1_100_000, model.n_params()  # the target is about a million, not a hard cap
+    assert model.n_params() <= 1_500_000, model.n_params()  # the target is about a million, not a hard cap (the design: 1,400,104)
     print(f"{model.n_params():,} base weights, {len(tok):,} word tokens, on {dev}")
     if cfg.id_dim:
         print(f"a word's row: a learned idea of {cfg.dw - cfg.id_dim} numbers and a name tag of {cfg.id_dim} from its spelling, of length "
@@ -374,10 +426,16 @@ def main(argv=None, carried=None):
         tally = torch.zeros(2, 5, device=dev)  # task batches, story batches: batches, real swaps, eligible words, word tokens, swapped tokens
         print(f"swap training: {a.swap} fresh rows a batch, a in [{lo}, {hi}], " + ("the words asked for first" if a.swap_asked else "--no-swap-asked"), flush=True)
 
-    decay = [p for name, p in model.named_parameters() if p.ndim >= 2 and name != "vocab"]
+    hidden = [(name, p) for name, p in model.named_parameters() if MUON.fullmatch(name)]  # Muon's matrices
+    decay = [p for name, p in model.named_parameters() if p.ndim >= 2 and name != "vocab" and not MUON.fullmatch(name)]
     rest = [p for name, p in model.named_parameters() if p.ndim < 2 or name == "vocab"]
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": a.wd}, {"params": rest, "weight_decay": 0.0}],
                             lr=a.lr, betas=(0.9, 0.95), fused=dev == "cuda")
+    assert hidden and all(p.ndim == 2 for _, p in hidden)
+    opt = Both(opt, torch.optim.Muon([p for _, p in hidden], lr=a.lr, weight_decay=a.wd, adjust_lr_fn="match_rms_adamw"))
+    print(f"Muon for {len(hidden)} hidden matrices ({sum(p.numel() for _, p in hidden):,} weights), AdamW for "
+          f"{sum(p.numel() for p in decay + rest):,} (with the word rows); the learning rate {a.lr:g} after a warm-up of {a.warmup} "
+          f"steps, falling to a tenth from step {(1 - fall) * a.steps:.0f} of {a.steps}", flush=True)
     last = a.stop_at or a.steps
     # The evaluation sets: the short chains' while a run is in its first stage, the longer chains' once it is in the second. A set
     # the run never asks is not made (until 19 November a first stage made the longer chains' too, and a second stage the short):
@@ -402,7 +460,8 @@ def main(argv=None, carried=None):
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     kept = Path(a.resume).with_name("optim.pt") if a.start_step else None  # the optimizer's running averages, if that run saved them
-    restored = bool(kept and kept.exists() and torch.load(kept, map_location="cpu")["step"] == a.start_step)
+    saved = torch.load(kept, map_location="cpu") if kept and kept.exists() else None
+    restored = bool(saved and saved["step"] == a.start_step and isinstance(saved["opt"], list))  # (AdamW's alone, of before the design: not)
     if restored:
         opt.load_state_dict(torch.load(kept, map_location=dev)["opt"])
 
@@ -469,7 +528,7 @@ def main(argv=None, carried=None):
             calm = None
         # A run carried on without its optimizer state eases back in over 50 steps.
         ramp = 1.0 if restored else (step - a.start_step) / (50 if a.start_step else a.warmup)
-        lr = a.lr * min(ramp, 0.1 + 0.45 * (1 + math.cos(math.pi * min(1.0, step / a.steps))))
+        lr = a.lr * min(ramp, wsd(step, a.steps, fall))
         for group in opt.param_groups:
             group["lr"] = lr
         # Curriculum, for a fresh model: every token loops for the first 40% of training, so the

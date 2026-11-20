@@ -22,7 +22,7 @@ import torch.nn.functional as F
 
 from probe import Script
 from slm.data import as_tensor
-from slm.model import load
+from slm.model import load, rope
 from slm.tasks import chain, deref, say
 
 
@@ -59,7 +59,9 @@ def score(model, data, labels, thr=0.5, batch=16):
     for s in range(0, len(conv), batch):
         idx, mask, _, turn = conv[s:s + batch, :4].to(dev).long().unbind(1)
         told = mask[:, 1:] > 0  # positions whose next token the model has to produce
-        forced, _, _, table, *_ = model(idx, thr=1.0, deep=True)
+        forced, _, _, table, *more = model(idx, thr=1.0, deep=True)
+        if model.c.coda:  # what a token says goes through the block after the loop: each pass as the token would say it had it stopped there
+            forced = model.coda_passes(*more[-1], rope(0, idx.shape[1], model.c.hd, dev))
         ran = torch.zeros_like(idx)  # the passes each token runs, the gate deciding
         gated = model(idx, thr=thr, head=False, count=ran)[0]  # the gate's answer as the model is used: on past pass `max_loops` where the gate says so
         b, t = told.nonzero().unbind(1)  # ... and only these positions are scored (until 19 November every position of every pass)

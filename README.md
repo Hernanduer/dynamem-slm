@@ -22,13 +22,16 @@ text files through a harness it is trained inside of. It is an experiment in fou
   another's idea and still be written by its own name.
 
 Only the base weights count toward the budget, and 1M is a target to stay close to, not a cap.
-`train.py` builds 1,014,024: two blocks before the loop, word tokens read through a projection
-of their own, eight passes, thoughts that are read back, a pointer whose keys hold what follows
-a place and which has a place for "nowhere", two heads of keys and values shared by the six
-query heads, a 168-wide memory query with no trained memory matrix beside the overlay, byte
-vectors as wide as the words' (80), attention that scores normed queries and keys, one pass for
-a token whose next token is given (the prompt, a tool's result), and at a later pass a read of the
-memory only where a gate of the token's own opens (169 weights). Overlays,
+`train.py` builds 1,400,104, the user's design of 20 November (`docs/designs/2026-11-20-design-192.md`):
+192 wide; two blocks before the loop (six query heads over two heads of keys and values, 32 wide,
+MLPs of 384), two looped blocks (MLPs of 512) and one block after the loop (two query heads over one,
+MLP 384) that every token's final state goes through to the head; squared ReLUs; word tokens read
+through a projection of their own, eight passes, thoughts that are read back, a pointer whose keys
+hold what follows a place and which has a place for "nowhere", a 160-wide memory query with no
+trained memory matrix beside the overlay, byte vectors as wide as the words' (80), attention that
+scores normed queries and keys, one pass for a token whose next token is given (the prompt, a
+tool's result), and at a later pass a read of the memory only where a gate of the token's own
+opens. Overlays,
 memory sets and the vocabulary table (8,192 words x 48 learned numbers; the 32 of a word's name
 tag are made from its spelling) are memory. How the count got here is in `docs/RESULTS.md`,
 "Base weights over time".
@@ -44,7 +47,7 @@ tag are made from its spelling) are memory. How the count got here is in `docs/R
 | `slm/tasks.py` | Training data: generators for logic, tool use, memory, and lookup tasks |
 | `slm/stories.py` | Training data: stories from a text corpus, wrapped as conversation turns |
 | `slm/data.py` | Streams generated conversations into training; builds fixed evaluation sets |
-| `slm/model.py` | The model: prelude blocks, looped core, halt gate, overlay memory, vocabulary table |
+| `slm/model.py` | The model: prelude blocks, looped core, halt gate, the block after the loop, overlay memory, vocabulary table |
 | `slm/swap.py` | Swap training: words of a batch stand in the table as fresh words, their own rows as decoys |
 | `train.py`, `evaluate.py`, `chat.py` | Training, scoring, and an interactive session |
 | `probe.py` | How many facts one overlay holds, and how many loaded sets coexist |
@@ -210,7 +213,7 @@ context. A new model has a second projection, used only to read words (`Config.i
     python -m slm.tasks --n 2 --words slm/words.txt   # print two training conversations
     python -m slm.tasks --n 1000 --dump data/sample.jsonl
     python train.py --out runs/v23                                  # a new model: the whole recipe, no options
-    python train.py --out runs/x --resume runs/v23/model.pt --steps 2000 --lr 3e-4 --warmup 100   # a fine-tune
+    python train.py --out runs/x --resume runs/v23/model.pt --steps 2000   # a fine-tune: the second stage
     python evaluate.py runs/v4/model.pt   # per-task scores; gate, overlay and loop ablations
     python probe.py runs/v4/model.pt      # memory capacity
     python hops.py runs/v4/model.pt       # chain questions by number of steps, after each loop pass
@@ -220,18 +223,20 @@ context. A new model has a second projection, used only to read words (`Config.i
 Task data is generated on the fly and never stored; `--dump` writes a sample to look at. Stories
 come from a text file of stories separated by `<|endoftext|>` lines (TinyStories).
 
-**The base run.** `train.py` with no options trains a new model of 1,014,024 base weights
+**The base run.** `train.py` with no options trains a new model of 1,400,104 base weights
 (`train.BASE`, the split table `train.TABLE`, swap training) on the 8,192-word list
 (`slm/words.txt`) and the stories in `data/tinystories/`:
 36,000 steps of 24,576 tokens, in 16-bit, one loop pass compiled, in two stages under a cap of
-100 passes. Until half the steps the chains of thought have up to 7 steps, on which the loop is
+100 passes. Muon trains the blocks', the memory's and the pointer's matrices (`train.MUON`), AdamW
+the rest; the learning rate is 2e-3 after a warm-up of 500 steps and falls in a line to a tenth
+over the last 20% of the second stage (`train.wsd`). Until half the steps the chains of thought have up to 7 steps, on which the loop is
 learned; then up to 24, and a token also reads what its own chunk has written. Tasks are drawn
 by their training weights (`slm.tasks.TRAIN`, no boosts) and the mix is adapted after every
 evaluation. A checkpoint from before a change of the model runs as it was.
 
 The short test schedule (what the tests of 18 November ran, from scratch on a mixed text):
-`--steps 36000 --stop-at 12000`, then `--resume RUN/model.pt --steps 2000 --lr 3e-4 --warmup 100`
-into a new folder, both with `--words` a 4,096-word list and `--stories data/mix/mix1-train.txt`. On that
+`--steps 36000 --stop-at 12000`, then `--resume RUN/model.pt --steps 2000` (a fresh optimizer, a
+warm-up of 100 steps, 2e-3 falling over the last 400) into a new folder, both with `--words` a 4,096-word list and `--stories data/mix/mix1-train.txt`. On that
 text, dialogues and instructions are given as the turns they are, and pages, lessons and loose lines are
 asked for as that (`slm.stories.PARTS`).
 
@@ -254,7 +259,8 @@ Other `train.py` options (`train.py --help` has all of them with their defaults)
 | `--slot-weight`, `--point-weight` | How many times a thought's second token, and the place a pass points at, count in the loss |
 | `--boost if=12` | A test, not the recipe: more or less of a task than its training weight |
 | `--no-adapt` | Do not shift the task mix towards the tasks the model gets wrong |
-| `--head 32`, `--kv-heads 2`, `--mlp 408`, `--point 32`, `--no-feed` | A new model's shape: head width, heads of keys and values shared by the query heads, MLP width, pointer width, no thoughts read back |
+| `--lr 2e-3`, `--warmup` | The learning rate, and its warm-up (500 steps; 100 in a fine-tune) |
+| `--head 32`, `--kv-heads 2`, `--mlp 384`, `--point 32`, `--no-feed` | A new model's shape: head width, heads of keys and values shared by the query heads, the MLP width of the blocks before the loop, pointer width, no thoughts read back |
 | `--compile whole`, `--no-compile` | One loop pass is compiled unless `--no-compile`; `whole` compiles the whole forward (ten minutes at every start) |
 | `--no-compile-rows`, `--no-compile-prelude`, `--compile-graphs` | On a GPU the pass of tokens run by themselves and the blocks before the loop are compiled for training too (the same numbers to rounding; one to three minutes at a code version's first start); `--compile-graphs` replays the pass over every token as CUDA graphs (its check passed on Colab's card on 20 November; not yet timed) |
 | `--compile-workers 8` | Processes that compile the kernels at a start (default 1, the home machine's limit). On a machine with memory to spare 8 take about a quarter off a cold start; a warm compile cache takes off far more (`TORCHINDUCTOR_CACHE_DIR`, on disk at home: `build/inductor-cache`) |
@@ -273,8 +279,9 @@ shown; it does not understand free-form English.
 
 ## Where it stands
 
-The base model is the one `train.py` builds. On the short test schedule it answers 96.6% and 96.3%
-of the turns of the two test sets (`exp-mxh-dh-g0`, 19 November 2026).
+The base model is the one `train.py` builds, the user's design of 20 November; its first run is
+`exp-mxc-nd1` (`tools/pm.sh show E075`). The base of 19 November answered 96.6% and 96.3% of the
+turns of the two test sets on the short test schedule (`exp-mxh-dh-g0`).
 
 Results are not kept in this file:
 
