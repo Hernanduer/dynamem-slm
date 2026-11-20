@@ -1971,6 +1971,7 @@ its control says nothing either way.
 | `exp-mx8-e1f2-g0` (at home) | a second stage alone from `exp-mx8-sw` with positions whose next token is given held to one pass (`--fed-once`; E1 of the review of the loop, note N282). The control's scores at 1.05 passes a token (1.32); no task down 5 or more | 1,013,855 | second stage 114,000 (laps: about the base's) | 5.8 GB | 96.1 / 96.3 |
 | `exp-mx8-e1-g0` (at home) | from scratch with positions whose next token is given held to one pass (`--fed-once --thin-mlp`, code `runs/diag/code-e1b`; E1 of the review of the loop, the first layer of the stack; note N284). 1.05 passes a token (1.32); no task down 5 or more, `var_if` back at 97 / 99 | 1,013,855 | 149,000 / 120,000 | 4.8 / 5.0 GB | 97.1 / 97.0 |
 | `exp-mx8-cot2-g0` (at home) | from scratch with E1 and the memory's read gate (`--mem-gate`, E2; code `runs/diag/code-cot2`; note N286). The same scores as E1 alone with about 98% of the later-pass memory reads skipped; `arith` 82 -> 71 on the older set, `sort` 36 -> 56 on the newer; chains of 16+ steps 9 of 12 against 12 of 12 (open) | 1,014,024 | 159,000 / 117,000 | 4.9 / 5.1 GB | 97.1 / 97.0 |
+| `exp-mx8-cot3c-g0` (at home) | from scratch with E1, E2, the coda mended and a place taken from the loop's first pass (`--coda 1 --coda-gated --place-pass0`, trained from the sped copy `runs/diag/code-cot3ds`; note N291). The binding tasks are back (`who` 98, `color` 98, `concat` 92) but the tasks that follow a name to its value fall 10 to 37 points (`chain` 60, `deref` 69, `deref_alike` 68, `add` 76); stories 0.725. Not a candidate as built | 1,014,024 | 167,000 / 147,000 | 6.7 / 5.6 GB | 91.3 / 91.7 |
 | `exp-mx8-cot3d-g0` (at home) | from scratch with E1, E2 and the coda tied to the loop's last block (`--coda 1 --coda-gated --coda-tied`, `runs/diag/code-cot3d`; note N290). The binding loss of the coda as its own block is gone (`who` 99, `color` 98); inside the spread of E1 + E2 on the task turns (-0.6 / -0.5); stories 0.730, the base's figure: no story gain | 1,014,024 | 139,000 / 112,000 | 7.1 / 6.0 GB | 96.5 / 96.5 |
 | `exp-mx8-cot4n-g0` (at home) | from scratch with E1, E2, U4 and U1 and no coda (the main session's variant: `runs/diag/code-cot4b` with the coda's flags off; note N289). Inside the spread of its base on the task turns (-0.5 / -0.7); stories 0.744 bits a character against 0.730; 1.09 passes a token against 1.06; `sum`, `sub`, `add` whole | 1,013,352 | 135,000 / 97,000 | 5.1 / 5.1 GB | 96.6 / 96.3 |
 | `exp-mx8-cot4b-g0` (at home) | from scratch with E1, E2, the coda mended, U4 (`--two-passes --anchor --halt-delta`) and U1 (`--ponder 0.03 --explore-hard 0.1`; code `runs/diag/code-cot4b`; note N288). +1.6 / +1.5 over the run below it (`who` 78 -> 93, `sort` 38 -> 50, `arith` 77 -> 90), still 1.5 under E1; `sum`, `sub`, `add` down 10-20; stories 0.735 bits a character against 0.718 | 1,013,352 | 124,000 / 93,000 | 7.0 / 5.8 GB | 95.5 / 95.6 |
@@ -3172,6 +3173,48 @@ that no longer think: `str` 84.0 -> 79.9, `passage` 96.5 -> 94.4. Overall +1.5 /
 edge of the spread between two seeds (about 2 points): no loss, and not yet a proven gain. The
 story loss jumped at the first stage's last evaluation (0.816 after 0.777) and came back in the
 second stage. The runs of the next layers of the stack are compared with this one.
+
+**A place taken from the loop's first pass (20 November, `exp-mx8-cot3c-g0`; notes N291, N280).**
+The second remedy for the binding loss of the coda as its own block, also without new weights:
+`--place-pass0` makes a place (what a pass that points at it reads back, and its key for being
+pointed at) the state the loop's first pass leaves there, not the state after the single block
+before the loop. E1 + E2 + the coda mended + this, 1,014,024 base weights, trained from
+`runs/diag/code-cot3ds` (the same model code with the speed chain).
+
+| | `exp-mx8-cot2-g0` (E1 + E2, no coda) | `exp-mx8-cot3b-g0` (the coda as its own block) | `exp-mx8-cot3c-g0` (+ the place from pass 0) |
+| --- | --- | --- | --- |
+| test sets (older / newer / own) | 97.1 / 97.0 / 96.9 | 93.9 / 94.1 / 94.0 | 91.3 / 91.7 / 91.6 |
+| the same with every pass forced | 97.0 / 97.1 | 93.2 / 93.9 | 89.4 / 89.6 |
+| unseen wordings, every question | 98.3 / 98.0 / 98.4 / 97.6 | 96.1 / 95.3 / 95.9 / 95.8 | 89.5 / 89.6 / 89.7 / 89.2 |
+| chains of 8-11 / 12-15 / 16+ steps | 98.5 / 92.3 / 75.0 | 94.0 / 88.5 / 100 | 83.6 / 92.3 / 100 |
+| `who` / `color` / `concat` (older set) | 98 / 99 / 95 | 78 / 87 / 81 | 98 / 98 / 92 |
+| `chain` / `deref` / `deref_alike` / `add` (older set) | 99 / 100 / 99 / 96 | 97 / 100 / 99 / 96 | 60 / 69 / 68 / 76 |
+| held-out stories, bits a character | 0.730 | 0.718 | 0.725 |
+| passes a token, the gate deciding | 1.06 | 1.07 | 1.07 |
+| first / second stage, minutes | 32.9 / 7.5 | 35.7 / 7.8 | 35.2 / 8.7 |
+| peak GPU memory | 4.9 / 5.1 GB | 6.9 / 5.8 GB | 6.7 / 5.6 GB |
+
+The remedy does what it was built for and takes something else instead. The binding tasks are
+back at the base's level on both sets (`who` 78 -> 98 and 79 -> 95, `color` 87 -> 98 and
+85 -> 96, `concat` 81 -> 92 on the older set): a place now holds the words before it. But every
+task that follows a name to its value falls far beyond the 10 points between two seeds, on both
+sets: `chain` 97 -> 60 and 98 -> 58, `deref` 100 -> 69 and 98 -> 72, `deref_alike` 99 -> 68 and
+97 -> 72, `deref_multi` 94 -> 84 and 99 -> 87, and the digit tasks with them (`add` 96 -> 76 and
+98 -> 71, `sub` 88 -> 77 on the older set, `sum` 92 -> 82 on the newer); `sort` falls further
+(38 -> 19 on the older set). Overall 2.6 / 2.4 points under the coda without the remedy and
+5.8 / 5.3 under the base. About half of the coda's story gain is kept (0.725 against 0.718 and
+0.730). Not a candidate as built. Whether the key or the value read back from the first pass is
+at fault is being measured.
+
+The run was the first of the stack from a sped copy. Its laps are 14% and 25% faster than the
+same model's on the unsped copy (167,000 / 147,000 tokens a second against 147,000 / 118,000),
+but the two stages took as long (35.2 + 8.7 minutes against 35.7 + 7.8): the compiled parts
+take longer to compile at each start. The first 100 steps ran at 12,000 and 15,000 tokens a
+second (58,000 to 65,000 on unsped copies), about 3.7 + 2.5 minutes of compiling against about
+0.7, with workers' CPU checks running beside both starts. With the CPU free (the tree's laps
+above) the first 100 steps run at 27,000 against 80,000, about 1.1 minutes more a stage. So on
+a test of 12,000 + 2,000 steps the sped code saves about 5.4 minutes of steps and pays 2.2 to
+6.2 at its two starts.
 
 **The coda tied to the loop's last block (20 November, `exp-mx8-cot3d-g0`; notes N290, N280).**
 A remedy for the coda's binding loss that adds no weights: `--coda 1 --coda-gated --coda-tied`
