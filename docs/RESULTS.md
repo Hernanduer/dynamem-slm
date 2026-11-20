@@ -1967,6 +1967,7 @@ its control says nothing either way.
 | `exp-mxh-dxb-g0` (at home) | the tree + a fresh word's idea in swap training composed by the model from its definition, through a projection of its own (`code-dx`, `--def-swap 0.5 --def-proj`; N272). Test sets and speed par; the composed idea of a never-defined word is no better than the define task's answer. Not proposed | 1,021,919 | at home about 133,000 in the first stage on the laps taken alone | 6.1 / 6.7 GB | 96.5 / 96.9 |
 | `exp-mxh-dxa-g0` (at home) | the same without new weights: the composed idea read through the scoring projection (`code-dx`, `--def-swap 0.5`; N274). 24 and 28 tasks down against 10 and 13 up, `concat` 95 -> 76 and 94 -> 79; the composed ideas as weak as with a projection of their own. Not a candidate | 1,013,855 | not usable: CPU work of ours ran beside it | 5.9 / 6.7 GB | 95.6 / 95.5 |
 | `exp-mxh-vl2-g0` (at home) | the tree + a `<vload>` call the model makes for a word it lacks (`code-vl2`, `--vload 0.25`: 9% of task turns call; the user: "I think vocab should be a choice of the model"; N277). The model calls for an unlisted word 96% of the time and then writes it exactly 72% (8% without the call); test sets about 1.5 points lower, 29 and 31 tasks down. A new task: the user's | 1,013,855 | 141,000 in the first stage; the second not usable (CPU work of ours beside it) | 5.9 / 6.8 GB | 94.5 / 95.1 |
+| `exp-mx8-sw-g0` (at home) | the tree on the long word list (8,193 words: `slm/words.txt` + "plural"), the control of the runs that follow (N281). Stories 0.732 bits a character (0.744 on the short list); `var_if` 15 lower on both sets | 1,013,855 | not usable (another job shared the card) | 6.0 / 7.0 GB | 95.6 / 95.7 |
 | `exp-mxh-di-g0` (at home) | the tree after the night with a first pass that names what is asked (the user's idea; `code-gi`; N254, N260). A first reading under the hard 7-pass limit: not adopted | 1,004,127 | at home 133,000 in the first stage, 94,000 in the second | 5.7 / 6.8 GB | 95.5 / 95.2 |
 | `exp-mxh-dp-g0` (at home) | the tree after the night with the three proposals waiting for the user together: 38 more trained wordings, a bare `false` in training, fewer recalls inside the view (`code-gp`; N256). Not adopted: the user's three decisions | 1,004,127 | at home 154,000 in the first stage; the second stage's lap was disturbed (85,000) | 5.7 / 6.8 GB | 96.7 / 96.8 |
 | `exp-mxh-p48-g0` (at home) | the tree after the night with the pointer's keys 48 wide (`--point 48`), the Colab run that never ran. Lower on both sets, 31 and 33 tasks down; not adopted (N252) | 1,014,799 | at home 155,000 in the first stage, 111,000 in the second | 6.1 / 6.6 GB | 94.6 / 94.4 |
@@ -3094,6 +3095,34 @@ what to whom (qa5, 1 -> 11); "Sandra" and "Daniel" are now written as answers (1
 "nephew" are still outside the list). So the missing words were one obstacle, the one that sent the
 model into story voice, and not the main one: the forms of these questions are still foreign to it.
 The spread is the binomial's: about 1.4 points for a benchmark.
+
+**The long word list (19 November, `exp-mx8-sw-g0`; note N281; the user: "Then yes, move to
+8192").** The tree's code with `--words runs/diag/words/8193-plural.txt` (`slm/words.txt` and
+"plural"; its first 4,096 words are the short list in order), the mixed text, 12,000 + 2,000 steps.
+From this run on `unseen2.txt` is by the fixed scorer (see below).
+
+| | `exp-mxh-sf-g0` (4,096 words) | `exp-mx8-sw-g0` (8,193 words) |
+| --- | --- | --- |
+| test sets (older / newer / own) | 96.3 / 96.4 / 96.8 | 95.6 / 95.7 / 95.8 |
+| held-out stories, bits a character | 0.744 | 0.732 |
+| unseen wordings, the first wording (fixed scorer) | 97.3 | 96.9 |
+| peak GPU memory (first / second stage) | 5.8 / 6.8 GB | 6.0 / 7.0 GB |
+
+By task: 18 up and 22 down on the older set, 18 up and 24 down on the newer; overall inside the
+spread between two seeds. `var_if` is 15 points lower on both sets (98 -> 83, 97 -> 84), more than
+one task moves between seeds: to be watched in the next runs on this list; `arith` (75 -> 58) and
+`sort`, `numq` fall on one set each. Stories gain, as fewer words are written in bytes. The run's
+speed is not usable: a job of another session shared the card in stretches.
+
+**The scorers' cut at the eighth pass (19 November, commit 72e6752; note N278; the user: "Also
+fix the scorer even if it's only .3%").** `runs/diag/unseen.py` and `hops.score` read the gate's
+answer from a pass that ends every token at the eighth pass; a model with a cap of 100 goes on
+where its gate says so. Both now read the answer as the model is used. On `exp-mxh-sf-g0` only the
+comparison question moves (95.7 / 89.4 / 95.7 / 94.7 -> 100.0 / 94.7 / 100.0 / 98.9 of 94 turns),
+every question 97.0 / 96.4 / 97.3 / 96.9 -> 97.3 / 96.8 / 97.6 / 97.3; in `hops.py` one turn of 212
+goes from right to wrong (a chain the model answers right at the eighth pass and wrong when it goes
+on). The compared runs are scored again into `unseen2-fix.txt` beside the old file
+(`exp-mxh-vl2-g0`: 95.7 -> 96.0 on the first wording).
 
 **A call the model makes for a word it lacks (19 November, `exp-mxh-vl2-g0`; note N277; the user:
 "I think vocab should be a choice of the model").** `code-vl2`: in a quarter of the task
