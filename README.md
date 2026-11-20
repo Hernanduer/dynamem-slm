@@ -48,6 +48,7 @@ tag are made from its spelling) are memory. How the count got here is in `docs/R
 | `slm/stories.py` | Training data: stories from a text corpus, wrapped as conversation turns |
 | `slm/data.py` | Streams generated conversations into training; builds fixed evaluation sets |
 | `slm/model.py` | The model: prelude blocks, looped core, halt gate, the block after the loop, vocabulary table |
+| `slm/objectives.py` | The training objective: what each pass is held to and how the loss scores it (`SLM.loss` is its entry point) |
 | `slm/memory.py` | The overlay memory (`Overlay`: addressing, recall, consolidation) and the memory sets as training loads them |
 | `slm/layers.py` | What the model and its memory are built of: `RMSNorm`, `wide`, the rotary phases, the transformer block |
 | `slm/head.py` | The loss head of training: every scored row against the word table, a block of rows at a time |

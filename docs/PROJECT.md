@@ -13,6 +13,7 @@ slm is a language model with about 1M base weights that takes text prompts, reas
 | Path | What it holds |
 | --- | --- |
 | `slm/model.py` | The model: prelude blocks, looped core, halt gate, thought slots and pointer, the block after the loop, vocabulary table |
+| `slm/objectives.py` | The training objective: the targets and the tokens that explore (`targets`), the training pass's result by name (`Passes`), the loss's terms and statistics (`objective`); `SLM.loss` is its entry point |
 | `slm/memory.py` | The overlay memory (`Overlay`, the model's `mem`: addressing, recall, consolidation, the read inside a chunk), the memory sets as training loads them (`Loaded`, `compact_sets`) and the autograd operations they use (`_Top`, `_Shared`, `_Pairs`); its names are importable from `slm.model` too |
 | `slm/layers.py` | What the model and its memory are built of: `RMSNorm`, `wide`, `relu2`, the rotary phases (`rope`), the transformer block (`Block`); importable from `slm.model` too |
 | `slm/head.py` | The loss head of training (`_Head`, a block of rows at a time; `_soft`, compiled on the card; the settings `HEAD`); importable from `slm.model` too |
