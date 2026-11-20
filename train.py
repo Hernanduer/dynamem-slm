@@ -268,6 +268,10 @@ def main(argv=None, carried=None):
                     "mode reduce-overhead): the same kernels, fewer launches (SLM.compile_conv)")
     ap.add_argument("--compile-prelude", action=argparse.BooleanOptionalAction, default=True,
                     help="compile the blocks before the loop too, for training (the same numbers, timed 20 November)")
+    ap.add_argument("--compile-workers", type=int, default=1,
+                    help="processes that compile the kernels at a start. 1 is the home machine's limit (each is a process of its own; one "
+                         "for every core ran 15 GB of memory out). Where memory is free, 8 take about a quarter off a cold start "
+                         "(Colab, 20 November: 3 min 48 s against 4 min 59 s for a start and 300 steps); 24 add nothing")
     ap.add_argument("--head-block", type=int, default=8192, help="rows the loss head scores at a time (slm.model.HEAD): the same numbers to rounding")
     ap.add_argument("--head-fold", action="store_true", help="the head takes each row's coefficient into its gradient once, inside the compiled "
                                                              "softmax (slm.model.HEAD): the same numbers to rounding")
@@ -328,7 +332,7 @@ def main(argv=None, carried=None):
     model.alone, model.split, model.mem.one_back = a.alone, a.split_rows, a.one_back
     HEAD.update(block=a.head_block, fold=a.head_fold)
     if a.compile != "off" and dev == "cuda" and model.quick is None and model.conv is None:  # (a carried model is compiled already)
-        model.compile_conv(whole=a.compile == "whole", rows=a.compile_rows, dynamic=True if a.compile_dynamic else None, prelude=a.compile_prelude,
+        model.compile_conv(workers=a.compile_workers, whole=a.compile == "whole", rows=a.compile_rows, dynamic=True if a.compile_dynamic else None, prelude=a.compile_prelude,
                            graphs=a.compile_graphs)
     assert model.n_params() <= 1_100_000, model.n_params()  # the target is about a million, not a hard cap
     print(f"{model.n_params():,} base weights, {len(tok):,} word tokens, on {dev}")

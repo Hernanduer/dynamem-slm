@@ -11,6 +11,8 @@ pull() { (cd /home/lucas/agents/weather && timeout 170 mise exec rclone@1.75.2 -
 touch $R/.seen $R/.failed-seen
 while [ $(date +%s) -lt $end ]; do
   pull gdrive:slm $R --max-depth 2 --include "/*.log" --include "/chain*.out" --include "/*/.scored" --include "/speed*/speed_all.out"
+  pull gdrive:slm/laps $R/laps --max-depth 2 --include "/*/*.log" --include "/*/order.txt" --include "/*/summary.txt" --include "/*/bytype.txt"  # (20 Nov: lap jobs write nothing else for an hour)
+  pull gdrive:slm/pack-2026-11-20 $R/pack-out --include "chain10.out" --include "chain10.list"
   for f in $R/*/.scored; do
     [ -e "$f" ] || continue
     n=$(basename $(dirname $f))
@@ -21,10 +23,10 @@ while [ $(date +%s) -lt $end ]; do
     echo "$n scored on Colab, pulled $(date +%H:%M:%S): rec1 $(grep '^all ' $R/$n/eval-code-rec1.txt | cut -c1-40) | var2 $(grep '^all ' $R/$n/eval-code-var2.txt | cut -c1-40)"
     exit 0
   done
-  bad=$(grep -h "FAILED" $R/chain*.out 2>/dev/null | grep -vxF -f $R/.failed-seen | head -1)
+  bad=$(grep -h "FAILED" $R/chain*.out $R/pack-out/chain10.out 2>/dev/null | grep -vxF -f $R/.failed-seen | head -1)
   [ -n "$bad" ] && { echo "$bad" >> $R/.failed-seen; echo "on Colab at $(date +%H:%M:%S): $bad"; exit 1; }
-  if [ -z "$(find $R -maxdepth 2 \( -name '*.log' -o -name 'speed_all.out' -o -name 'chain*.out' \) -newermt '-25 minutes' | head -1)" ]; then
-    echo "no copy from Colab for 25 minutes at $(date +%H:%M:%S): the runtime may have ended (last lines: $(tail -n 1 $R/chain4.out 2>/dev/null | cut -c1-120))"; exit 3
+  if [ -z "$(find $R -maxdepth 3 \( -name '*.log' -o -name 'speed_all.out' -o -name 'chain*.out' -o -name 'order.txt' \) -newermt '-25 minutes' | head -1)" ]; then
+    echo "no copy from Colab for 25 minutes at $(date +%H:%M:%S): the runtime may have ended (last lines: $(tail -n 1 $R/pack-out/chain10.out 2>/dev/null | cut -c1-120))"; exit 3
   fi
   sleep 120
 done

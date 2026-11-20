@@ -3510,6 +3510,30 @@ every token at the eighth pass also on a model that may run 100 (`build/es1/mist
 about 370 differs in two of `unseen.py`'s four wordings and in `chain-multi`). It is to be fixed
 (the user: "Also fix the scorer even if it's only .3%"), with the compared runs scored again.
 
+**Compiling at a start: workers and the cache (20 November, Colab; notes N293, N292, N291).**
+The compiled training step takes minutes to compile when a run starts, and on a test of
+12,000 + 2,000 steps that is a large share: the Colab control on current code
+(`exp-mxc-cot2`) spent about 6.6 of its 23.4 training minutes compiling at its two starts, and
+at home the first stack run from a sped copy took as long as the unsped one (above). Timed on
+Colab's card (RTX PRO 6000, 48 CPUs), the same code and options every lap
+(`runs/diag/code-cot3ds`, E1 + E2, both compile switches), a start and 300 steps:
+
+| | first stage | second stage |
+| --- | --- | --- |
+| cold cache, 1 compile worker (the default) | 299 s | 308 s |
+| cold cache, 8 workers | 228 s | 237 s |
+| cold cache, 24 workers | 229 s | 237 s |
+| warm cache, 8 workers | 87 s | 119 s |
+
+The 300 steps themselves take about 20 seconds. Eight workers take 71 seconds off a cold
+start (24%) and more add nothing: most of the compiling is tracing and code generation in the
+main process. A start whose graphs are in the compile cache costs a quarter to a third of a
+cold one. So: `train.py --compile-workers N` (default 1, the home machine's limit; 8 on
+Colab's queue from now on), and at home the compile cache is kept on disk
+(`build/inductor-cache`, through `TORCHINDUCTOR_CACHE_DIR`) and no longer cleared between
+runs, as it had to be in `/tmp`, which is memory there. A new code copy or a new set of
+options still starts cold.
+
 **The training step compiled further, adopted (20 November, 08:50; `build/es1/es3/patches/` t03
 to t08, note N283; laps `runs/speed/e1/tree-chain-laps-2026-11-20.txt`).** Four parts of the step
 that still ran operation by operation are compiled (pass 0's chunk writes, the memory sets' pass
