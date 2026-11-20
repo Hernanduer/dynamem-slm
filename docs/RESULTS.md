@@ -1965,6 +1965,7 @@ its control says nothing either way.
 | `exp-mxh-sfd-g0` (at home) | `exp-mxh-sf-g0` + the define task (`code-def2`: a masked dictionary definition, the answer is the word; about 5% of task turns; N269). Writing the best yet; the idea the model makes from a definition is weak. Not proposed for adoption | 1,013,856 | at home about 137,000 in the first stage on the laps taken alone | 6.0 / 6.8 GB | 96.7 / 96.7 |
 | `exp-mxh-sh-g0` (at home) | the split table with the name tag at half length (`code-sf`, `--id-scale 0.5`; one change from `exp-mxh-sf-g0`; N270). Test sets par; a word with a known word's idea exactly is written 78.6% against 92.7% for known words, so the tree keeps 1.0 | 1,013,856 | not readable: other work ran on the machine beside most of the run | 6.0 / 6.9 GB | 96.4 / 96.8 |
 | `exp-mxh-dxb-g0` (at home) | the tree + a fresh word's idea in swap training composed by the model from its definition, through a projection of its own (`code-dx`, `--def-swap 0.5 --def-proj`; N272). Test sets and speed par; the composed idea of a never-defined word is no better than the define task's answer. Not proposed | 1,021,919 | at home about 133,000 in the first stage on the laps taken alone | 6.1 / 6.7 GB | 96.5 / 96.9 |
+| `exp-mxh-dxa-g0` (at home) | the same without new weights: the composed idea read through the scoring projection (`code-dx`, `--def-swap 0.5`; N274). 24 and 28 tasks down against 10 and 13 up, `concat` 95 -> 76 and 94 -> 79; the composed ideas as weak as with a projection of their own. Not a candidate | 1,013,855 | not usable: CPU work of ours ran beside it | 5.9 / 6.7 GB | 95.6 / 95.5 |
 | `exp-mxh-di-g0` (at home) | the tree after the night with a first pass that names what is asked (the user's idea; `code-gi`; N254, N260). A first reading under the hard 7-pass limit: not adopted | 1,004,127 | at home 133,000 in the first stage, 94,000 in the second | 5.7 / 6.8 GB | 95.5 / 95.2 |
 | `exp-mxh-dp-g0` (at home) | the tree after the night with the three proposals waiting for the user together: 38 more trained wordings, a bare `false` in training, fewer recalls inside the view (`code-gp`; N256). Not adopted: the user's three decisions | 1,004,127 | at home 154,000 in the first stage; the second stage's lap was disturbed (85,000) | 5.7 / 6.8 GB | 96.7 / 96.8 |
 | `exp-mxh-p48-g0` (at home) | the tree after the night with the pointer's keys 48 wide (`--point 48`), the Colab run that never ran. Lower on both sets, 31 and 33 tasks down; not adopted (N252) | 1,014,799 | at home 155,000 in the first stage, 111,000 in the second | 6.1 / 6.6 GB | 94.6 / 94.4 |
@@ -3060,6 +3061,17 @@ direction, so the anchor is largely met by an average word. With both means take
 words' composed ideas find their word (median place 20 of 4,096, from 126; in the first ten for
 42%). The 8,064 weights are not proposed. Next: an anchor the mean cannot meet, and more defined
 words.
+
+*Without new weights (`exp-mxh-dxa-g0`, note N274).* The composed idea taken through the scoring
+projection that every word shares, in place of a projection of its own: test sets 95.6 / 95.5
+against 96.3 / 96.4 (inside the spread overall, but 24 and 28 tasks down against 10 and 13 up, and
+`concat` falls on both sets, 95 -> 76 and 94 -> 79: more than a task moves between seeds), stories
+0.752 bits a character against 0.744, the anchor ending at 1 - cos 0.31 / 0.30 (0.27 / 0.24 with a
+projection of its own). The ideas are no better: a never-defined word's composed idea costs +13.79
+nats a word (+13.54), a trained word's +12.05 (+12.18); the right word's median place is 1,106 of
+4,096 held out (1,039) and 175 trained (126). So the scoring projection cannot do both jobs: if
+composed ideas stay, they keep their own projection. Its speed is not usable (CPU work of ours ran
+beside it).
 
 The outside benchmarks again, with their unlisted words given vectors this way at 0.85
 (`runs/diag/vocab/near_words.py`: the stem with the ending's shift where the list has the stem; a
