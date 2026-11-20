@@ -1975,6 +1975,7 @@ its control says nothing either way.
 | `exp-mx8-hm1-g0` (at home) | E1 and E2 with the user's mixed head layout: 6 query heads over 2 heads of keys and values, of 32, in the two blocks before the loop, and 7 over 1, of 24, in the loop's blocks (`--loop-n-head 7 --loop-head 24 --loop-kv-heads 1`, `runs/diag/code-cot3dm`; note N299). 43,040 weights fewer. Task turns inside the spread of the 6 / 2 base (-0.5 / -0.3 against the home run, -0.2 / -0.2 against Colab's); unseen wordings 98.8 / 98.6 / 98.9 / 98.5; stories 0.740 against 0.730 / 0.733 | 970,984 | 204,500 / 159,000 | 4.3 / 4.4 GB | 96.6 / 96.7 |
 | `exp-mx8-h71-g0` (at home) | E1 and E2 with 7 query heads of 24 over one head of keys and values in every block (`--n-head 7 --head 24 --kv-heads 1`, `runs/diag/code-cot3dh`; an item of 17 November that had been timed and never scored; note N296). 86,080 weights fewer. On the task turns inside what two trainings of the 6 / 2 model differ by (-0.5 / -0.6 against the home run, -0.2 / -0.5 against Colab's); stories 0.741 against 0.730 / 0.733 | 927,944 | 193,000 / 147,000 | 4.3 / 4.2 GB | 96.6 / 96.4 |
 | `exp-mx8-cot3e-g0` (at home) | from scratch with E1, E2, the coda mended and a short causal convolution before the first block (`--coda 1 --coda-gated --canon 4`, `runs/diag/code-cot3es`; the user's idea; note N294). About half of the coda's loss on the task turns is back (`who` 86 / 92, `color` 90 / 92, `concat` 87 / 89, `sum` 98 / 98) and its story gain is kept (0.719); -2.0 / -1.4 against E1 + E2 | 1,043,088 | 165,000 / 144,000 | 6.7 / 5.6 GB | 95.1 / 95.6 |
+| `exp-mxc-nd1-g0` (on Colab, RTX PRO 6000) | THE USER'S DESIGN OF 20 NOVEMBER, first run (`docs/designs/2026-11-20-design-192.md`; the test copy `runs/diag/code-nd1`; note N303): d 192, dk 160, two blocks before the loop (MLP 384), two looped (MLP 512), an added coda block (2 / 1 heads, MLP 384), the squared ReLU, Muon with AdamW, the rate flat through both stages. Task turns as the old model's (-0.3 / -0.3 against the squared-ReLU run); stories 0.679 against 0.714 and 0.733; unseen wordings 97.8 / 97.2 / 97.9 / 97.4, about a point lower | 1,400,104 | 339,000 / 272,000 | 7.2 / 5.9 GB | 96.7 / 96.9 |
 | `exp-mxc-cot2m-g0` (on Colab, RTX PRO 6000) | E1 and E2 with U1 mended alone (`--ponder 0.1 --ponder-from-step --pass0-full calm --explore-hard 0.1`, the unsped `runs/diag/code-cot5b`; note N302). No cost on tasks or stories, unlike U1 as first built (stories 0.744): +0.2 / +0.5 against the Colab control, stories 0.728 against 0.733; what its gate does on story tokens is not read yet. The laps are the unsped copy's | 1,014,024 | 267,000 / 203,000 | 5.0 / 5.2 GB | 97.0 / 97.4 |
 | `exp-mxc-relu2-g0` (on Colab, RTX PRO 6000) | E1 and E2 with the squared ReLU, `F.relu(x).square()`, in the blocks' MLPs in place of GELU (the user's item; `--relu2`, `runs/diag/code-cot3dr`; note N300); one change from `exp-mxc-cot2-g0`, no weights. Task turns as the control's (+0.2 / +0.3); stories 0.714 against 0.733, more than twice the spread of two seeds; unseen wordings 98.8 / 98.9 / 98.7 / 98.7 | 1,014,024 | 399,500 / 324,500 | 4.7 / 4.8 GB | 97.0 / 97.2 |
 | `exp-mxc-cot2-g0` (on Colab, RTX PRO 6000) | the control of Colab's speed items and stack runs: E1 and E2 as `exp-mx8-cot2-g0`, trained from the sped copy `runs/diag/code-cot3ds` with both compile switches (note N292). The same model and seed as at home on another card: -0.3 / -0.1, `var_if`, `sort` and `numq` 10 to 17 points apart; stories 0.733. 18.4 + 5.0 minutes, of which about 6.6 compiling at the two starts on one compile worker | 1,014,024 | 387,000 / 303,000 | 4.7 / 4.7 GB | 96.8 / 96.9 |
@@ -3180,6 +3181,28 @@ that no longer think: `str` 84.0 -> 79.9, `passage` 96.5 -> 94.4. Overall +1.5 /
 edge of the spread between two seeds (about 2 points): no loss, and not yet a proven gain. The
 story loss jumped at the first stage's last evaluation (0.816 after 0.777) and came back in the
 second stage. The runs of the next layers of the stack are compared with this one.
+
+**The design of 20 November, first run (`exp-mxc-nd1-g0`, on Colab; note N303).** The user's new design
+(`docs/designs/2026-11-20-design-192.md`), which replaces the model: width 192 and memory keys of 160; two blocks before
+the loop with MLPs of 384, two looped blocks with 512, and a fifth block ADDED after the loop as a coda (2 query heads
+over 1 of keys and values, MLP 384; it feeds the next-token head only, each pass scored through it where the token's gate
+stops); the squared ReLU everywhere; Muon for the 26 hidden matrices with AdamW for the tables, vectors and gates; and
+the learning rate flat at 2e-3 through both stages, falling in a line over the last 20% of the second. 1,400,104 base
+weights (386,080 more; the user: "that's fine"). One run on the usual schedule, against the two runs of the old model on
+the same card:
+
+| | All tasks, older / newer set | Unseen wordings | Chains of 8-11 / 12-15 / 16+ steps | Stories, bits a character | Laps, tokens a second | Peak |
+|---|---|---|---|---|---|---|
+| The design (`exp-mxc-nd1-g0`) | 96.7 / 96.9 | 97.8 / 97.2 / 97.9 / 97.4 | 98.5 / 100 / 100 | 0.679 | 339k / 272k | 7.2 / 5.9 GB |
+| The old model with the squared ReLU (`exp-mxc-relu2-g0`) | 97.0 / 97.2 | 98.8 / 98.9 / 98.7 / 98.7 | 97.0 / 96.2 / 91.7 | 0.714 | 399.5k / 324.5k | 4.7 / 4.8 GB |
+| The old model (`exp-mxc-cot2-g0`) | 96.8 / 96.9 | 98.5 / 98.5 / 98.6 / 98.0 | - | 0.733 | 387k / 306k | 4.7 / 4.7 GB |
+
+The task turns are where the old model's are (by task the one move of 10 or more is sub 95 -> 76 on the newer set). The
+stories gain 0.035 bits a character over the best run before it, more than four times what two seeds differ by; the
+first stage ends at 91.7% of turns against 90.0 and 88.6, and the long chains are all right but for one. The unseen
+wordings are about a point under both controls: to watch. The second stage at 2e-3 (it ran at 3e-4 before) showed no
+trouble: its loss fell from 1.26 to 0.87 through the decay. It costs 15% of the speed and 2.5 GB at the peak. What gave
+the story gain is not known from this run: the size, the fifth block, the optimizer and the schedule changed together.
 
 **The squared ReLU in the blocks' MLPs (20 November, `exp-mxc-relu2-g0`, on Colab; note N300).** The user's item:
 `F.relu(x).square()` in place of GELU in the two places a block uses an activation, with nothing else changed (no
