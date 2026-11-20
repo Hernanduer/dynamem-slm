@@ -1,0 +1,43 @@
+The speed worker's patches es2 01-06 (runs/diag/code-es2 = code-e1b + the patches) and the two compile switches, 20 November 2026, 04:30-04:47.
+Host quiet: the workers' CPU lock held by the main session (build/lapsB/gap4.sh); load 1.2-1.6; nothing else on the card.
+
+1. The step profile (build/es1/prof_step.py, fixed batches) of code-es2 --fed-once --thin-mlp --compile-rows --compile-prelude:
+least of the laps, ms (plain: one sync a step; phases: a sync between phases):
+  batch 1 task  (12, 2048)   plain     150 | phases     154 = prepare 2  forward 38  loss 23  backward 90  optimizer 1
+  batch 2 task  (12, 2048)   plain     138 | phases     142 = prepare 2  forward 31  loss 26  backward 81  optimizer 1
+  batch 3 task  (6, 4096)    plain     156 | phases     159 = prepare 2  forward 40  loss 27  backward 89  optimizer 1
+  batch 4 story (24, 1024)   plain      50 | phases      53 = prepare 2  forward 17  loss 8  backward 25  optimizer 1
+  batch 5 story (24, 1024)   plain      50 | phases      53 = prepare 2  forward 17  loss 8  backward 26  optimizer 1
+USDT:2026-11-20 04:31:43 2840277:2840277 SyncActivityProfilerHandler.cpp:39] profiler_start
+  kernels run on the card             6556  | all 6556
+  GPU kernel time 192 ms of the step's 198 ms wall (97%; overlapping kernels counted twice)
+  kernels run on the card             2295  | all 2295
+  GPU kernel time 134 ms of the step's 110 ms wall (122%; overlapping kernels counted twice)
+   Before (the same profile): as the runs train 184 / 165 / 207 ms a task step, 64 / 64 a story step, 9,765 launches;
+   code-e1b with both switches 170 / 157 / 181 and 54 / 53, 8,564; code-es2 with patches 01-04 and both switches 164 / 147 / 169 and 53 / 53, 7,335.
+
+2. Training laps (runs/diag/laps.sh, 600 steps of each stage from the control's first-stage model; build/lapsB/out6):
+   base = code-e1b --fed-once --thin-mlp; rowspre = the same + --compile-rows --compile-prelude; es2 = code-es2 with the same as rowspre.
+--- stage 1: thousands of tokens a second over 100 steps, lap by lap; the median and the ratios are of laps 3 on
+         base-s1:   87  173  168  170  180  177 | median  173.5k | against the first  +0.0% (+0 +0 +0 +0) | peak 4.7 GB | last loss 2.3765 | load 1.25 at 04:31:50 | another job on the card 0% of the time
+      rowspre-s1:   35  189  220  196  146  179 | median  187.5k | against the first  +8.2% (+31 +15 -19 +1) | peak 4.6 GB | last loss 0.8845 | load 1.41 at 04:33:42 | another job on the card 0% of the time
+          es2-s1:   27  210  240  209  157  208 | median  208.5k | against the first +20.2% (+43 +23 -13 +18) | peak 4.3 GB | last loss 0.9218 | load 1.39 at 04:36:11 | another job on the card 0% of the time
+--- stage 2: thousands of tokens a second over 100 steps, lap by lap; the median and the ratios are of laps 3 on
+         base-s2:   71  124  132  136  137  134 | median  135.0k | against the first  +0.0% (+0 +0 +0 +0) | peak 4.9 GB | last loss 2.2780 | load 1.34 at 04:38:56 | another job on the card 2% of the time
+      rowspre-s2:   39  171  118  167  157  164 | median  160.5k | against the first +18.5% (-11 +23 +15 +22) | peak 4.8 GB | last loss 1.0075 | load 1.60 at 04:41:14 | another job on the card 0% of the time
+          es2-s2:   25  186  165  183  171  181 | median  176.0k | against the first +29.8% (+25 +35 +25 +35) | peak 4.5 GB | last loss 1.0047 | load 1.17 at 04:43:50 | another job on the card 0% of the time
+laps over 04:46:51; load 1.40 1.41 2.08
+
+3. THE BASE LAP DREW OTHER BATCHES than the two others (its loss at the print steps and its counts of task and story
+   batches a lap differ: the evaluation that sets the mix came out differently), so 'against the first' above is not lap by
+   lap. rowspre and es2 held the same batches: es2 over rowspre lap by lap +11 +9 +7 +8 +16% (stage 1), +9 +40 +10 +9 +10%
+   (stage 2; the +40 is a lap with a compile in rowspre). By the batch counts of every lap (build/lapsB/bytype.py: a least-
+   squares fit of seconds a task batch and a story batch over laps 2 on, 4-5 points, rough):
+--- stage 1
+    base: laps (task/story, k tok/s) 45/55:87 55/45:173 55/45:168 54/46:170 51/49:180 51/49:177 | left out 0 | task batch 222 ms, story batch 50 ms | at 53 task / 47 story: 174k tok/s
+ rowspre: laps (task/story, k tok/s) 65/35:35 56/44:189 44/56:220 54/46:196 57/43:146 62/38:179 | left out 1 | task batch 192 ms, story batch 49 ms | at 53 task / 47 story: 197k tok/s
+     es2: laps (task/story, k tok/s) 65/35:27 56/44:210 44/56:240 54/46:209 57/43:157 62/38:208 | left out 1 | task batch 156 ms, story batch 64 ms | at 53 task / 47 story: 218k tok/s
+--- stage 2
+    base: laps (task/story, k tok/s) 46/54:71 57/43:124 52/48:132 48/52:136 48/52:137 49/51:134 | left out 0 | task batch 281 ms, story batch 87 ms | at 53 task / 47 story: 129k tok/s
+ rowspre: laps (task/story, k tok/s) 55/45:39 43/57:171 58/42:118 47/53:167 50/50:157 48/52:164 | left out 1 | task batch 240 ms, story batch 69 ms | at 53 task / 47 story: 154k tok/s
+     es2: laps (task/story, k tok/s) 55/45:25 43/57:186 58/42:165 47/53:183 50/50:171 48/52:181 | left out 0 | task batch 200 ms, story batch 80 ms | at 53 task / 47 story: 171k tok/s

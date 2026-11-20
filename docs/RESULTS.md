@@ -1970,6 +1970,7 @@ its control says nothing either way.
 | `exp-mx8-sw-g0` (at home) | the tree on the long word list (8,193 words: `slm/words.txt` + "plural"), the control of the runs that follow (N281). Stories 0.732 bits a character (0.744 on the short list); `var_if` 15 lower on both sets | 1,013,855 | not usable (another job shared the card) | 6.0 / 7.0 GB | 95.6 / 95.7 |
 | `exp-mx8-e1f2-g0` (at home) | a second stage alone from `exp-mx8-sw` with positions whose next token is given held to one pass (`--fed-once`; E1 of the review of the loop, note N282). The control's scores at 1.05 passes a token (1.32); no task down 5 or more | 1,013,855 | second stage 114,000 (laps: about the base's) | 5.8 GB | 96.1 / 96.3 |
 | `exp-mx8-e1-g0` (at home) | from scratch with positions whose next token is given held to one pass (`--fed-once --thin-mlp`, code `runs/diag/code-e1b`; E1 of the review of the loop, the first layer of the stack; note N284). 1.05 passes a token (1.32); no task down 5 or more, `var_if` back at 97 / 99 | 1,013,855 | 149,000 / 120,000 | 4.8 / 5.0 GB | 97.1 / 97.0 |
+| `exp-mx8-cot2-g0` (at home) | from scratch with E1 and the memory's read gate (`--mem-gate`, E2; code `runs/diag/code-cot2`; note N286). The same scores as E1 alone with about 98% of the later-pass memory reads skipped; `arith` 82 -> 71 on the older set, `sort` 36 -> 56 on the newer; chains of 16+ steps 9 of 12 against 12 of 12 (open) | 1,014,024 | 159,000 / 117,000 | 4.9 / 5.1 GB | 97.1 / 97.0 |
 | `exp-mx8-cot3-g0` (at home) | from scratch with E1, the memory's read gate (`--mem-gate`, E2) and the coda (`--coda 1`, E3; code `runs/diag/code-cot3`; the stack's second run; note N285). Not a candidate: the coda was trained on keys that use never shows, so the stop gate stops too early (first stage 72.2% gated against 85.5% with every pass); `sum`, `ls`, `sub`, `add`, `arith` down 10 or more against E1; chains and stories untouched | 1,014,024 | 136,000 / 117,000 (beside CPU jobs) | 6.9 / 5.8 GB | 93.8 / 94.7 |
 | `exp-mxh-di-g0` (at home) | the tree after the night with a first pass that names what is asked (the user's idea; `code-gi`; N254, N260). A first reading under the hard 7-pass limit: not adopted | 1,004,127 | at home 133,000 in the first stage, 94,000 in the second | 5.7 / 6.8 GB | 95.5 / 95.2 |
 | `exp-mxh-dp-g0` (at home) | the tree after the night with the three proposals waiting for the user together: 38 more trained wordings, a bare `false` in training, fewer recalls inside the view (`code-gp`; N256). Not adopted: the user's three decisions | 1,004,127 | at home 154,000 in the first stage; the second stage's lap was disturbed (85,000) | 5.7 / 6.8 GB | 96.7 / 96.8 |
@@ -3167,6 +3168,33 @@ that no longer think: `str` 84.0 -> 79.9, `passage` 96.5 -> 94.4. Overall +1.5 /
 edge of the spread between two seeds (about 2 points): no loss, and not yet a proven gain. The
 story loss jumped at the first stage's last evaluation (0.816 after 0.777) and came back in the
 second stage. The runs of the next layers of the stack are compared with this one.
+
+**The memory's read gate alone on E1 (20 November, `exp-mx8-cot2-g0`; notes N286, N280; E2 of the
+review of the loop).** `runs/diag/code-cot2` is `code-e1b` with `--mem-gate`: at a pass after the
+first a running token reads the memory only where a gate of its own opens (a cost of 1e-3 a read);
+1,014,024 base weights, from scratch as the control. Run while the coda was being mended (below),
+to see E2 without it.
+
+| | `exp-mx8-sw-g0` (the control) | `exp-mx8-e1-g0` (E1) | `exp-mx8-cot2-g0` (E1 + E2) |
+| --- | --- | --- | --- |
+| test sets (older / newer / own) | 95.6 / 95.7 / 95.8 | 97.1 / 97.0 / 96.8 | 97.1 / 97.0 / 96.9 |
+| unseen wordings, every question | 96.9 / 96.3 / 96.4 / 96.6 | 98.3 / 98.0 / 98.2 / 98.0 | 98.3 / 98.0 / 98.4 / 97.6 |
+| chains of 8-11 / 12-15 / 16+ steps (67 / 26 / 12 turns) | 95.5 / 88.5 / 91.7 | 94.0 / 96.2 / 100 | 98.5 / 92.3 / 75.0 |
+| held-out stories, bits a character | 0.732 | 0.729 | 0.730 |
+| later-pass memory reads made | all | all | about 2% |
+| first / second stage, minutes | 54 / 10 | 35.0 / 7.6 | 32.9 / 7.5 |
+| peak GPU memory | 6.0 / 7.0 GB | 4.8 / 5.0 GB | 4.9 / 5.1 GB |
+
+The same scores as E1 alone, with the read gate nearly shut: the share of later-pass reads made
+fell from 0.86 at step 500 to 0.03 at step 3,000 and stays at 0.00-0.03. By task against E1: 17 up
+and 17 down on the older set, 13 up and 23 down on the newer; `arith` 82 -> 71 on the older set is
+the only task down 5 or more, `sort` 36 -> 56 up on the newer. The far-memory rows move both ways
+and none by 10 points (`recall/far` 92.6 / 94.7 against 98.3 / 95.6; `recall_write/far` 95.6 /
+90.2 against 91.1 / 94.1). The open point is the longest chains: 9 of 12 turns of 16 or more steps
+against 12 of 12, with more passes spent on them (23.6 against 18.3): three turns, not a verdict,
+and the one place where later-pass reads would be used. The first stage ran at 159,000 tokens a
+second against 149,000 (a worker's CPU job beside both). The tool arithmetic that falls in the run
+below (`sum`, `sub`, `add`, `ls`) is whole here: that loss is the coda's.
 
 **The memory's read gate and the coda on top: a flaw in the build (20 November,
 `exp-mx8-cot3-g0`; notes N285, N280; E2 and E3 of the review of the loop, the stack's second
