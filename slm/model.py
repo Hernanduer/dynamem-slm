@@ -47,9 +47,10 @@ from dataclasses import asdict, dataclass, replace
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn.attention.bias import causal_lower_right
 
 from .layers import RMSNorm, wide
+from .layers import QK_TOP, Block, relu2, rope  # (moved: all still importable from here)
+from .head import HEAD, SOFT, _Head, _soft  # (the same objects: `compile_conv` and train.py set their entries)
 from .memory import BLOCK, Loaded, Overlay, _Pairs, _Shared, _Top, compact_sets, exact, nearby_rows_scatter  # (moved: all still importable from here)
 from .tok import ASST, BOS, BYTES, END, EOT, ERR, PAD, RES, USER, VOCAB, Vocab
 from .cache import Window
@@ -132,11 +133,6 @@ class Config:
 
 
 ID_SALT = b"slm-id-v1:"  # what a name tag's hash starts with (`hash_id`)
-
-
-def relu2(x):
-    """The squared ReLU (`Config.relu2`)."""
-    return F.relu(x).square()
 
 
 def hash_id(word, dim):
@@ -225,220 +221,6 @@ def _shift(t):
 
 SPAN = 256  # how far after its first end a pass's second end may stand, at inference (training scores both ends over the whole
             # window). 32 until 18 November: `var_if` points at a digit in a statement and at one in the question, further apart
-
-_ROPE = {}  # the training pass's rotary tables, by (length, head width, device)
-
-
-_GROWN = {}  # (head width, device) -> the phases of positions 0..N-1, N doubled as a conversation read a token a call grows (`rope`)
-
-
-def rope(start, n, hd, device):
-    """Rotary phases for positions start..start+n-1, as (cos, sin) pairs (n, 1, 1, hd/2, 2).
-
-    Angles are computed in float64 because positions keep growing over a long conversation.
-    The table from position 0 (a whole conversation, in training) is kept on the device: building
-    it on the CPU and copying it over every step makes the host wait for the GPU. A token a call
-    (`SLM.step`) reads its position from a table kept the same way, made again twice as long when
-    a conversation outgrows it: the same numbers (each position's angle is its position times the
-    frequency in float64 either way), without making and copying one a token (19 November,
-    build/es1: a review's S2).
-    """
-    key = (n, hd, str(device))
-    if start and n == 1:
-        grown = _GROWN.get((hd, str(device)))
-        if grown is None or start >= len(grown):
-            size = 1024
-            while size <= start:
-                size *= 2
-            freq = 1.0 / (10000 ** (torch.arange(0, hd, 2, dtype=torch.float64) / hd))
-            ang = torch.arange(0, size, dtype=torch.float64)[:, None] * freq
-            grown = _GROWN[(hd, str(device))] = torch.stack((ang.cos(), ang.sin()), -1).float().to(device)[:, None, None]
-        return grown[start:start + 1]
-    if start or key not in _ROPE:
-        freq = 1.0 / (10000 ** (torch.arange(0, hd, 2, dtype=torch.float64) / hd))
-        ang = torch.arange(start, start + n, dtype=torch.float64)[:, None] * freq
-        cis = torch.stack((ang.cos(), ang.sin()), -1).float().to(device)[:, None, None]
-        if start:
-            return cis
-        _ROPE[key] = cis
-    return _ROPE[key]
-
-
-QK_TOP = 8.0  # `qk_norm`: the highest score two normed vectors start with
-
-
-class Block(nn.Module):
-    def __init__(self, c, group="pre"):  # group: "pre", "loop" or "coda" (each with a size of its own: `Config.loop_mlp`, ...)
-        super().__init__()
-        self.h, self.hd = (c.coda_n_head if group == "coda" else 0) or c.n_head, c.hd  # heads need not add up to d: attention has its own width
-        # Grouped keys and values (`kv_heads`): g heads of them serve h query heads, query head i reading head i // (h / g).
-        # A token then carries g keys and values, not h: less to project, to copy and to keep in the window at inference.
-        self.g = (c.coda_kv_heads if group == "coda" else 0) or c.kv_heads or self.h
-        assert self.h % self.g == 0, "the query heads must divide evenly among the heads of keys and values"
-        self.n1, self.n2 = RMSNorm(c.d), RMSNorm(c.d)
-        self.qkv = nn.Linear(c.d, (self.h + 2 * self.g) * self.hd, bias=False)  # queries, then keys, then values
-        self.proj = nn.Linear(self.h * self.hd, c.d, bias=False)
-        mlp = (c.loop_mlp if group == "loop" else c.coda_mlp if group == "coda" else 0) or c.mlp
-        self.fc = nn.Linear(c.d, mlp, bias=False)
-        self.out = nn.Linear(mlp, c.d, bias=False)
-        self.act = relu2 if c.relu2 else F.gelu  # the MLP's activation (`Config.relu2`)
-        self.qk = c.qk_norm
-        if self.qk:  # `qk_norm`: a gain for each unit of a query head and of a key head. Two normed vectors score at most
-            # gq * gk * sqrt(hd) under the kernel's division by sqrt(hd): QK_TOP to begin with
-            gain = math.sqrt(QK_TOP / math.sqrt(self.hd))
-            self.gq, self.gk = nn.Parameter(torch.full((self.hd,), gain)), nn.Parameter(torch.full((self.hd,), gain))
-
-    def keys(self, x, cis):
-        """-> queries (B, h, n, hd) and the tokens' keys|values (B, g, n, 2*hd)."""
-        (B, n, d), h, g = x.shape, self.h, self.g
-        qkv = self.qkv(self.n1(x)).view(B, n, 1, h + 2 * g, self.hd)
-        qk = wide(qkv[..., :h + g, :])
-        if self.qk:  # `qk_norm`: every head's query and key at unit size times its gains, so that a score is a matter of direction
-            # (one norm over every head, each by its own units, and the gains laid out a head each: until 19 November two norms
-            # and a copy to join them; build/es1, a review's T8)
-            qk = F.rms_norm(qk, (self.hd,), eps=1e-6) * torch.cat((self.gq.expand(h, -1), self.gk.expand(g, -1)))
-        a, b = qk.unflatten(-1, (-1, 2)).unbind(-1)  # each pair of units is turned by its position's angle,
-        cos, sin = cis.unbind(-1)                                            # q and k together; in 32 bits even when the rest is in 16
-        qk = torch.stack((a * cos - b * sin, a * sin + b * cos), -1).flatten(-2).to(qkv.dtype)[:, :, 0]
-        return qk[:, :, :h].transpose(1, 2), torch.cat((qk[:, :, h:], qkv[:, :, 0, h + g:]), -1).transpose(1, 2)
-
-    def kv(self, x, cis):
-        """`keys`' keys|values alone, (B, g, n, 2*hd): what tokens show the tokens that attend to them, without their queries.
-        The same numbers as `keys` gives them (the projection's rows for the keys and values, then the same norm and turn);
-        for the windows of tokens run by themselves (`SLM._windows`), where `keys` worked out every position's queries and
-        keys to keep a few windows (19 November, build/es1: a review's T3)."""
-        (B, n, d), h, g = x.shape, self.h, self.g
-        kv = F.linear(self.n1(x), self.qkv.weight[h * self.hd:]).view(B, n, 1, 2 * g, self.hd)
-        k = wide(kv[..., :g, :])
-        if self.qk:
-            k = F.rms_norm(k, (self.hd,), eps=1e-6) * self.gk
-        a, b = k.unflatten(-1, (-1, 2)).unbind(-1)
-        cos, sin = cis.unbind(-1)
-        k = torch.stack((a * cos - b * sin, a * sin + b * cos), -1).flatten(-2).to(kv.dtype)[:, :, 0]
-        return torch.cat((k, kv[:, :, 0, g:]), -1).transpose(1, 2)
-
-    def finish(self, x, att):
-        x = x + self.proj(att.transpose(1, 2).flatten(2))
-        return x + self.out(self.act(self.fc(self.n2(x))))
-
-    def forward(self, x, cis, C, mlp=True):
-        """Whole sequence at once: each chunk of C tokens attends to itself, causally, and to the
-        chunk before. mlp=False: the attention alone, x + its projection (`SLM.thin_mlp`: the MLP is `mlp`, for some tokens).
-
-        No mask tensor is built. A sequence's first chunk has no chunk before it and is run on
-        its own, causal over its own C keys. The others attend over 2C keys (the chunk before,
-        then their own) under a causal mask aligned to the lower right: query i sees keys up to
-        C + i. PyTorch's fused attention kernels apply both kinds themselves, where an explicit
-        mask (B * n, 1, C, 2C) takes a slower path: on an RTX 4080 a block's attention at
-        training shapes, forward and backward, took 1.65 ms with the mask and 1.1 ms this way,
-        and 0.55 ms for sheets of one chunk, which no longer attend over C keys of padding.
-        Compiled code (`SLM.compile_conv`) gets the second mask written out as a (C, 2C) table:
-        the compiler cannot trace the object that stands for it."""
-        B, n, shared = x.shape[0], x.shape[1] // C, self.g != self.h
-        q, kv = self.keys(x, cis)
-        q, kv = q.unflatten(2, (n, C)), kv.unflatten(2, (n, C))
-        k, v = kv[:, :, 0].chunk(2, -1)
-        att = F.scaled_dot_product_attention(q[:, :, 0], k, v, is_causal=True, enable_gqa=shared)[:, :, None]  # (B, h, 1, C, hd)
-        if n > 1:
-            k, v = torch.cat((kv[:, :, :-1], kv[:, :, 1:]), 3).transpose(1, 2).flatten(0, 1).chunk(2, -1)  # (B*(n-1), g, 2C, hd)
-            if torch.compiler.is_compiling():
-                bias = torch.arange(2 * C, device=x.device) - C <= torch.arange(C, device=x.device)[:, None]
-            else:
-                bias = causal_lower_right(C, 2 * C)
-            rest = F.scaled_dot_product_attention(q[:, :, 1:].transpose(1, 2).flatten(0, 1), k, v, attn_mask=bias, enable_gqa=shared)
-            att = torch.cat((att, rest.unflatten(0, (B, n - 1)).transpose(1, 2)), 2)
-        if not mlp:
-            return x + self.proj(att.flatten(2, 3).transpose(1, 2).flatten(2))
-        return self.finish(x, att.flatten(2, 3))
-
-    def mlp(self, x):
-        """The MLP of `finish`, with its residual: x is the state after the attention's projection was added."""
-        return x + self.out(self.act(self.fc(self.n2(x))))
-
-    def step(self, x, cis, add):
-        """One new token per stream. add: given the token's keys|values (B, g, 1, 2 * hd), files
-        them in the window and returns those of every token it attends to, itself last."""
-        q, new = self.keys(x, cis)
-        k, v = add(new).chunk(2, -1)
-        return self.finish(x, F.scaled_dot_product_attention(q, k, v, enable_gqa=self.g != self.h))
-
-
-def _soft(logits, yb, tb, cb, fold=False):
-    """What `_Head` needs of a block of logits (rows, V): the cross-entropy against yb (rows, 1), the sum of cb times the
-    cross-entropy against tb, and softmax - onehot(tb) in the logits' own dtype. One function so that it can be compiled
-    into one kernel (`SLM.compile_conv`): written out step by step it was six passes over a (rows, V) tensor a block
-    (a 32-bit copy, log-softmax, exp, a scatter, a 16-bit copy), two fifths of a first-stage training step. The softmax
-    is still taken in 32 bits; the one-hot is a comparison inside the kernel. (code-o1, 18 November: a review's
-    finding, docs/reviews/2026-11-18-model-performance-opus.md, C1.)"""
-    l = wide(logits)
-    lse = torch.logsumexp(l, -1, keepdim=True)
-    ce = (lse - l.gather(1, yb))[:, 0]
-    tot = ((lse - l.gather(1, tb)) * cb).sum()
-    g = (l - lse).exp_()  # in place: run uncompiled (the CPU, --compile off) it makes one copy of a block's logits more than the chain written out did
-    g -= (torch.arange(l.shape[1], device=l.device) == tb).to(g.dtype)
-    if fold:  # (`HEAD["fold"]`) the rows' coefficients taken in here, in 32 bits, before the gradient is cast to the logits' type
-        g *= cb
-    return ce, tot, g.to(logits.dtype)
-
-
-SOFT = {"fn": _soft}  # `compile_conv` puts the compiled function here; the CPU keeps the plain one
-# The head's settings for training, both to be timed on the card (train.py --head-block, --head-fold; 19 November, build/es1: a
-# review's T7). block: rows scored at a time (8192: a block's logits and their gradient are 145 MB at 4,432 words, more than the
-# RTX 4080's 64 MB L2 cache). fold: each row's coefficient is taken into the gradient inside `_soft` (one multiply, in 32 bits,
-# before the 16-bit cast) where it was taken three times after it on the products' sides: the same numbers to rounding.
-HEAD = {"block": 8192, "fold": False}
-
-
-class _Head(torch.autograd.Function):
-    """The cross-entropy of rows h (N, d), scored by `table` (V, d), against y and against tgt, and
-    S = sum_i coef_i * CE(tgt_i). -> (S, CE against y; no gradient, it only sets the halt targets).
-
-    The gradient of S is formed here, `block` rows at a time, and kept; backward only scales it.
-    So no (N, vocabulary) tensor outlives its block, and the head is run once: keeping the logits
-    for backward took a third more memory, and computing them again there a second pass.
-
-    proj (d, dw), with `table` then (V, dw): the scoring table is table @ proj.T, every token's own vector through the
-    one projection (`SLM.vectors`, `small_emb`), and the rows are scored in those dw dimensions: h @ proj first, a small
-    product, so that the two products with a (rows, V) side are dw wide, not d. The same numbers, associated the other
-    way. (code-o1: a review's C4. Tried on 17 November as --fast-head, when the copies of the logits that `_soft` now
-    saves hid the gain.)"""
-
-    @staticmethod
-    def forward(ctx, h, table, proj, y, tgt, coef, block):
-        kw = {"dtype": torch.promote_types(h.dtype, torch.float32), "device": h.device}  # the softmax is not taken in 16 bits
-        ce, gh, gt, total = torch.empty(len(h), **kw), torch.empty_like(h), torch.zeros(table.shape, **kw), torch.zeros((), **kw)
-        gp = None if proj is None else torch.zeros(proj.shape, **kw)
-        low, soft, fold = None, SOFT["fn"] if h.is_cuda else _soft, HEAD["fold"]
-        for s in range(0, len(h), block):
-            hb, yb, tb, cb = h[s:s + block], y[s:s + block, None], tgt[s:s + block, None], wide(coef[s:s + block, None])
-            # the rows in the vectors' own dimensions, and their logits: the table and the projection cast to the products' type
-            # once (`low`), as autocast cast them at every block (the same numbers)
-            z = hb if proj is None else F.linear(hb, (proj if low is None else lowp).T)
-            logits = F.linear(z, table if low is None else low)
-            if low is None:
-                low, lowp = table.to(logits.dtype), None if proj is None else proj.to(logits.dtype)
-            ceb, tot, g = soft(logits, yb, tb, cb, fold)  # g: softmax - target, d CE / d logits (with `fold`, times the rows' coefficients)
-            ce[s:s + block] = ceb
-            total += tot
-            gz = g @ low                            # d S / d z, less the rows' coefficients: those go on the small side
-            if fold:
-                gh[s:s + block] = gz if proj is None else gz @ lowp.T
-                gt += wide(g.T @ z.to(g.dtype))
-                if proj is not None:
-                    gp += wide(hb.to(g.dtype).T @ gz)
-                continue
-            gh[s:s + block] = cb * (gz if proj is None else gz @ lowp.T)
-            gt += wide(g.T @ (z * cb).to(g.dtype))
-            if proj is not None:
-                gp += wide((hb * cb).to(g.dtype).T @ gz)
-        ctx.save_for_backward(gh, gt.to(table.dtype), *(() if proj is None else (gp.to(proj.dtype),)))
-        ctx.mark_non_differentiable(ce)
-        return total, ce
-
-    @staticmethod
-    def backward(ctx, g, _):
-        gh, gt, *gp = ctx.saved_tensors
-        return gh * g, gt * g, gp[0] * g if gp else None, None, None, None, None
 
 
 class SLM(nn.Module):

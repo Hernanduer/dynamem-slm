@@ -1,0 +1,86 @@
+"""The loss head of training (`SLM.loss`): every scored row against the word table, a block of rows at a time, with the
+gradient formed on the way (`_Head`); a block's softmax chain as one function that `SLM.compile_conv` compiles (`_soft`,
+kept in `SOFT`); the head's settings (`HEAD`, set by train.py). Moved out of `slm.model` on 20 November; every name is
+still importable from there, and `SOFT` and `HEAD` are the same dicts there."""
+import torch
+import torch.nn.functional as F
+
+from .layers import wide
+
+
+def _soft(logits, yb, tb, cb, fold=False):
+    """What `_Head` needs of a block of logits (rows, V): the cross-entropy against yb (rows, 1), the sum of cb times the
+    cross-entropy against tb, and softmax - onehot(tb) in the logits' own dtype. One function so that it can be compiled
+    into one kernel (`SLM.compile_conv`): written out step by step it was six passes over a (rows, V) tensor a block
+    (a 32-bit copy, log-softmax, exp, a scatter, a 16-bit copy), two fifths of a first-stage training step. The softmax
+    is still taken in 32 bits; the one-hot is a comparison inside the kernel. (code-o1, 18 November: a review's
+    finding, docs/reviews/2026-11-18-model-performance-opus.md, C1.)"""
+    l = wide(logits)
+    lse = torch.logsumexp(l, -1, keepdim=True)
+    ce = (lse - l.gather(1, yb))[:, 0]
+    tot = ((lse - l.gather(1, tb)) * cb).sum()
+    g = (l - lse).exp_()  # in place: run uncompiled (the CPU, --compile off) it makes one copy of a block's logits more than the chain written out did
+    g -= (torch.arange(l.shape[1], device=l.device) == tb).to(g.dtype)
+    if fold:  # (`HEAD["fold"]`) the rows' coefficients taken in here, in 32 bits, before the gradient is cast to the logits' type
+        g *= cb
+    return ce, tot, g.to(logits.dtype)
+
+
+SOFT = {"fn": _soft}  # `compile_conv` puts the compiled function here; the CPU keeps the plain one
+# The head's settings for training, both to be timed on the card (train.py --head-block, --head-fold; 19 November, build/es1: a
+# review's T7). block: rows scored at a time (8192: a block's logits and their gradient are 145 MB at 4,432 words, more than the
+# RTX 4080's 64 MB L2 cache). fold: each row's coefficient is taken into the gradient inside `_soft` (one multiply, in 32 bits,
+# before the 16-bit cast) where it was taken three times after it on the products' sides: the same numbers to rounding.
+HEAD = {"block": 8192, "fold": False}
+
+
+class _Head(torch.autograd.Function):
+    """The cross-entropy of rows h (N, d), scored by `table` (V, d), against y and against tgt, and
+    S = sum_i coef_i * CE(tgt_i). -> (S, CE against y; no gradient, it only sets the halt targets).
+
+    The gradient of S is formed here, `block` rows at a time, and kept; backward only scales it.
+    So no (N, vocabulary) tensor outlives its block, and the head is run once: keeping the logits
+    for backward took a third more memory, and computing them again there a second pass.
+
+    proj (d, dw), with `table` then (V, dw): the scoring table is table @ proj.T, every token's own vector through the
+    one projection (`SLM.vectors`, `small_emb`), and the rows are scored in those dw dimensions: h @ proj first, a small
+    product, so that the two products with a (rows, V) side are dw wide, not d. The same numbers, associated the other
+    way. (code-o1: a review's C4. Tried on 17 November as --fast-head, when the copies of the logits that `_soft` now
+    saves hid the gain.)"""
+
+    @staticmethod
+    def forward(ctx, h, table, proj, y, tgt, coef, block):
+        kw = {"dtype": torch.promote_types(h.dtype, torch.float32), "device": h.device}  # the softmax is not taken in 16 bits
+        ce, gh, gt, total = torch.empty(len(h), **kw), torch.empty_like(h), torch.zeros(table.shape, **kw), torch.zeros((), **kw)
+        gp = None if proj is None else torch.zeros(proj.shape, **kw)
+        low, soft, fold = None, SOFT["fn"] if h.is_cuda else _soft, HEAD["fold"]
+        for s in range(0, len(h), block):
+            hb, yb, tb, cb = h[s:s + block], y[s:s + block, None], tgt[s:s + block, None], wide(coef[s:s + block, None])
+            # the rows in the vectors' own dimensions, and their logits: the table and the projection cast to the products' type
+            # once (`low`), as autocast cast them at every block (the same numbers)
+            z = hb if proj is None else F.linear(hb, (proj if low is None else lowp).T)
+            logits = F.linear(z, table if low is None else low)
+            if low is None:
+                low, lowp = table.to(logits.dtype), None if proj is None else proj.to(logits.dtype)
+            ceb, tot, g = soft(logits, yb, tb, cb, fold)  # g: softmax - target, d CE / d logits (with `fold`, times the rows' coefficients)
+            ce[s:s + block] = ceb
+            total += tot
+            gz = g @ low                            # d S / d z, less the rows' coefficients: those go on the small side
+            if fold:
+                gh[s:s + block] = gz if proj is None else gz @ lowp.T
+                gt += wide(g.T @ z.to(g.dtype))
+                if proj is not None:
+                    gp += wide(hb.to(g.dtype).T @ gz)
+                continue
+            gh[s:s + block] = cb * (gz if proj is None else gz @ lowp.T)
+            gt += wide(g.T @ (z * cb).to(g.dtype))
+            if proj is not None:
+                gp += wide((hb * cb).to(g.dtype).T @ gz)
+        ctx.save_for_backward(gh, gt.to(table.dtype), *(() if proj is None else (gp.to(proj.dtype),)))
+        ctx.mark_non_differentiable(ce)
+        return total, ce
+
+    @staticmethod
+    def backward(ctx, g, _):
+        gh, gt, *gp = ctx.saved_tensors
+        return gh * g, gt * g, gp[0] * g if gp else None, None, None, None, None

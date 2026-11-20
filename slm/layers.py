@@ -1,8 +1,13 @@
-"""What the model (`slm.model`) and its memory (`slm.memory`) are both built of: the RMS norm, and `wide`, the rule that a
-softmax or a gate's loss is taken in at least 32 bits."""
+"""What the model (`slm.model`) and its memory (`slm.memory`) are built of: the RMS norm, `wide` (the rule that a softmax or
+a gate's loss is taken in at least 32 bits), the squared ReLU, the rotary phases (`rope`) and the transformer block
+(`Block`: attention over its chunk and the chunk before, the MLP, and the same a token a call). Moved out of `slm.model`
+on 20 November; every name is still importable from there."""
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.attention.bias import causal_lower_right
 
 
 class RMSNorm(nn.Module):
@@ -17,3 +22,145 @@ class RMSNorm(nn.Module):
 def wide(t):
     """t in at least 32 bits: a softmax or a gate's loss is not taken in 16."""
     return t.to(torch.promote_types(t.dtype, torch.float32))
+
+
+def relu2(x):
+    """The squared ReLU (`Config.relu2`)."""
+    return F.relu(x).square()
+
+
+_ROPE = {}  # the training pass's rotary tables, by (length, head width, device)
+
+
+_GROWN = {}  # (head width, device) -> the phases of positions 0..N-1, N doubled as a conversation read a token a call grows (`rope`)
+
+
+def rope(start, n, hd, device):
+    """Rotary phases for positions start..start+n-1, as (cos, sin) pairs (n, 1, 1, hd/2, 2).
+
+    Angles are computed in float64 because positions keep growing over a long conversation.
+    The table from position 0 (a whole conversation, in training) is kept on the device: building
+    it on the CPU and copying it over every step makes the host wait for the GPU. A token a call
+    (`SLM.step`) reads its position from a table kept the same way, made again twice as long when
+    a conversation outgrows it: the same numbers (each position's angle is its position times the
+    frequency in float64 either way), without making and copying one a token (19 November,
+    build/es1: a review's S2).
+    """
+    key = (n, hd, str(device))
+    if start and n == 1:
+        grown = _GROWN.get((hd, str(device)))
+        if grown is None or start >= len(grown):
+            size = 1024
+            while size <= start:
+                size *= 2
+            freq = 1.0 / (10000 ** (torch.arange(0, hd, 2, dtype=torch.float64) / hd))
+            ang = torch.arange(0, size, dtype=torch.float64)[:, None] * freq
+            grown = _GROWN[(hd, str(device))] = torch.stack((ang.cos(), ang.sin()), -1).float().to(device)[:, None, None]
+        return grown[start:start + 1]
+    if start or key not in _ROPE:
+        freq = 1.0 / (10000 ** (torch.arange(0, hd, 2, dtype=torch.float64) / hd))
+        ang = torch.arange(start, start + n, dtype=torch.float64)[:, None] * freq
+        cis = torch.stack((ang.cos(), ang.sin()), -1).float().to(device)[:, None, None]
+        if start:
+            return cis
+        _ROPE[key] = cis
+    return _ROPE[key]
+
+
+QK_TOP = 8.0  # `qk_norm`: the highest score two normed vectors start with
+
+
+class Block(nn.Module):
+    def __init__(self, c, group="pre"):  # group: "pre", "loop" or "coda" (each with a size of its own: `Config.loop_mlp`, ...)
+        super().__init__()
+        self.h, self.hd = (c.coda_n_head if group == "coda" else 0) or c.n_head, c.hd  # heads need not add up to d: attention has its own width
+        # Grouped keys and values (`kv_heads`): g heads of them serve h query heads, query head i reading head i // (h / g).
+        # A token then carries g keys and values, not h: less to project, to copy and to keep in the window at inference.
+        self.g = (c.coda_kv_heads if group == "coda" else 0) or c.kv_heads or self.h
+        assert self.h % self.g == 0, "the query heads must divide evenly among the heads of keys and values"
+        self.n1, self.n2 = RMSNorm(c.d), RMSNorm(c.d)
+        self.qkv = nn.Linear(c.d, (self.h + 2 * self.g) * self.hd, bias=False)  # queries, then keys, then values
+        self.proj = nn.Linear(self.h * self.hd, c.d, bias=False)
+        mlp = (c.loop_mlp if group == "loop" else c.coda_mlp if group == "coda" else 0) or c.mlp
+        self.fc = nn.Linear(c.d, mlp, bias=False)
+        self.out = nn.Linear(mlp, c.d, bias=False)
+        self.act = relu2 if c.relu2 else F.gelu  # the MLP's activation (`Config.relu2`)
+        self.qk = c.qk_norm
+        if self.qk:  # `qk_norm`: a gain for each unit of a query head and of a key head. Two normed vectors score at most
+            # gq * gk * sqrt(hd) under the kernel's division by sqrt(hd): QK_TOP to begin with
+            gain = math.sqrt(QK_TOP / math.sqrt(self.hd))
+            self.gq, self.gk = nn.Parameter(torch.full((self.hd,), gain)), nn.Parameter(torch.full((self.hd,), gain))
+
+    def keys(self, x, cis):
+        """-> queries (B, h, n, hd) and the tokens' keys|values (B, g, n, 2*hd)."""
+        (B, n, d), h, g = x.shape, self.h, self.g
+        qkv = self.qkv(self.n1(x)).view(B, n, 1, h + 2 * g, self.hd)
+        qk = wide(qkv[..., :h + g, :])
+        if self.qk:  # `qk_norm`: every head's query and key at unit size times its gains, so that a score is a matter of direction
+            # (one norm over every head, each by its own units, and the gains laid out a head each: until 19 November two norms
+            # and a copy to join them; build/es1, a review's T8)
+            qk = F.rms_norm(qk, (self.hd,), eps=1e-6) * torch.cat((self.gq.expand(h, -1), self.gk.expand(g, -1)))
+        a, b = qk.unflatten(-1, (-1, 2)).unbind(-1)  # each pair of units is turned by its position's angle,
+        cos, sin = cis.unbind(-1)                                            # q and k together; in 32 bits even when the rest is in 16
+        qk = torch.stack((a * cos - b * sin, a * sin + b * cos), -1).flatten(-2).to(qkv.dtype)[:, :, 0]
+        return qk[:, :, :h].transpose(1, 2), torch.cat((qk[:, :, h:], qkv[:, :, 0, h + g:]), -1).transpose(1, 2)
+
+    def kv(self, x, cis):
+        """`keys`' keys|values alone, (B, g, n, 2*hd): what tokens show the tokens that attend to them, without their queries.
+        The same numbers as `keys` gives them (the projection's rows for the keys and values, then the same norm and turn);
+        for the windows of tokens run by themselves (`SLM._windows`), where `keys` worked out every position's queries and
+        keys to keep a few windows (19 November, build/es1: a review's T3)."""
+        (B, n, d), h, g = x.shape, self.h, self.g
+        kv = F.linear(self.n1(x), self.qkv.weight[h * self.hd:]).view(B, n, 1, 2 * g, self.hd)
+        k = wide(kv[..., :g, :])
+        if self.qk:
+            k = F.rms_norm(k, (self.hd,), eps=1e-6) * self.gk
+        a, b = k.unflatten(-1, (-1, 2)).unbind(-1)
+        cos, sin = cis.unbind(-1)
+        k = torch.stack((a * cos - b * sin, a * sin + b * cos), -1).flatten(-2).to(kv.dtype)[:, :, 0]
+        return torch.cat((k, kv[:, :, 0, g:]), -1).transpose(1, 2)
+
+    def finish(self, x, att):
+        x = x + self.proj(att.transpose(1, 2).flatten(2))
+        return x + self.out(self.act(self.fc(self.n2(x))))
+
+    def forward(self, x, cis, C, mlp=True):
+        """Whole sequence at once: each chunk of C tokens attends to itself, causally, and to the
+        chunk before. mlp=False: the attention alone, x + its projection (`SLM.thin_mlp`: the MLP is `mlp`, for some tokens).
+
+        No mask tensor is built. A sequence's first chunk has no chunk before it and is run on
+        its own, causal over its own C keys. The others attend over 2C keys (the chunk before,
+        then their own) under a causal mask aligned to the lower right: query i sees keys up to
+        C + i. PyTorch's fused attention kernels apply both kinds themselves, where an explicit
+        mask (B * n, 1, C, 2C) takes a slower path: on an RTX 4080 a block's attention at
+        training shapes, forward and backward, took 1.65 ms with the mask and 1.1 ms this way,
+        and 0.55 ms for sheets of one chunk, which no longer attend over C keys of padding.
+        Compiled code (`SLM.compile_conv`) gets the second mask written out as a (C, 2C) table:
+        the compiler cannot trace the object that stands for it."""
+        B, n, shared = x.shape[0], x.shape[1] // C, self.g != self.h
+        q, kv = self.keys(x, cis)
+        q, kv = q.unflatten(2, (n, C)), kv.unflatten(2, (n, C))
+        k, v = kv[:, :, 0].chunk(2, -1)
+        att = F.scaled_dot_product_attention(q[:, :, 0], k, v, is_causal=True, enable_gqa=shared)[:, :, None]  # (B, h, 1, C, hd)
+        if n > 1:
+            k, v = torch.cat((kv[:, :, :-1], kv[:, :, 1:]), 3).transpose(1, 2).flatten(0, 1).chunk(2, -1)  # (B*(n-1), g, 2C, hd)
+            if torch.compiler.is_compiling():
+                bias = torch.arange(2 * C, device=x.device) - C <= torch.arange(C, device=x.device)[:, None]
+            else:
+                bias = causal_lower_right(C, 2 * C)
+            rest = F.scaled_dot_product_attention(q[:, :, 1:].transpose(1, 2).flatten(0, 1), k, v, attn_mask=bias, enable_gqa=shared)
+            att = torch.cat((att, rest.unflatten(0, (B, n - 1)).transpose(1, 2)), 2)
+        if not mlp:
+            return x + self.proj(att.flatten(2, 3).transpose(1, 2).flatten(2))
+        return self.finish(x, att.flatten(2, 3))
+
+    def mlp(self, x):
+        """The MLP of `finish`, with its residual: x is the state after the attention's projection was added."""
+        return x + self.out(self.act(self.fc(self.n2(x))))
+
+    def step(self, x, cis, add):
+        """One new token per stream. add: given the token's keys|values (B, g, 1, 2 * hd), files
+        them in the window and returns those of every token it attends to, itself last."""
+        q, new = self.keys(x, cis)
+        k, v = add(new).chunk(2, -1)
+        return self.finish(x, F.scaled_dot_product_attention(q, k, v, enable_gqa=self.g != self.h))

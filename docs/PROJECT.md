@@ -14,7 +14,8 @@ slm is a language model with about 1M base weights that takes text prompts, reas
 | --- | --- |
 | `slm/model.py` | The model: prelude blocks, looped core, halt gate, thought slots and pointer, the block after the loop, vocabulary table |
 | `slm/memory.py` | The overlay memory (`Overlay`, the model's `mem`: addressing, recall, consolidation, the read inside a chunk), the memory sets as training loads them (`Loaded`, `compact_sets`) and the autograd operations they use (`_Top`, `_Shared`, `_Pairs`); its names are importable from `slm.model` too |
-| `slm/layers.py` | What the model and its memory share: `RMSNorm`, `wide` |
+| `slm/layers.py` | What the model and its memory are built of: `RMSNorm`, `wide`, `relu2`, the rotary phases (`rope`), the transformer block (`Block`); importable from `slm.model` too |
+| `slm/head.py` | The loss head of training (`_Head`, a block of rows at a time; `_soft`, compiled on the card; the settings `HEAD`); importable from `slm.model` too |
 | `slm/swap.py` | Swap training: up to 64 words a batch stand in the table as fresh words (their idea, a fresh name tag), their own rows as decoys |
 | `slm/cache.py` | The window of `SLM.step` (`Window`): which token stands in which slot of the keys and values and the pointer's buffers, the later passes a few tokens ran (`st["deep"]`), the passes a stream did not run, the slide at a chunk's end |
 | `slm/tasks.py` | Training data: generators for logic, tool use, passage, memory and lookup tasks, with their chains of thought |
