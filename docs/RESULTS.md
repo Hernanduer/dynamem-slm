@@ -1971,6 +1971,7 @@ its control says nothing either way.
 | `exp-mx8-e1f2-g0` (at home) | a second stage alone from `exp-mx8-sw` with positions whose next token is given held to one pass (`--fed-once`; E1 of the review of the loop, note N282). The control's scores at 1.05 passes a token (1.32); no task down 5 or more | 1,013,855 | second stage 114,000 (laps: about the base's) | 5.8 GB | 96.1 / 96.3 |
 | `exp-mx8-e1-g0` (at home) | from scratch with positions whose next token is given held to one pass (`--fed-once --thin-mlp`, code `runs/diag/code-e1b`; E1 of the review of the loop, the first layer of the stack; note N284). 1.05 passes a token (1.32); no task down 5 or more, `var_if` back at 97 / 99 | 1,013,855 | 149,000 / 120,000 | 4.8 / 5.0 GB | 97.1 / 97.0 |
 | `exp-mx8-cot2-g0` (at home) | from scratch with E1 and the memory's read gate (`--mem-gate`, E2; code `runs/diag/code-cot2`; note N286). The same scores as E1 alone with about 98% of the later-pass memory reads skipped; `arith` 82 -> 71 on the older set, `sort` 36 -> 56 on the newer; chains of 16+ steps 9 of 12 against 12 of 12 (open) | 1,014,024 | 159,000 / 117,000 | 4.9 / 5.1 GB | 97.1 / 97.0 |
+| `exp-mx8-hm1-g0` (at home) | E1 and E2 with the user's mixed head layout: 6 query heads over 2 heads of keys and values, of 32, in the two blocks before the loop, and 7 over 1, of 24, in the loop's blocks (`--loop-n-head 7 --loop-head 24 --loop-kv-heads 1`, `runs/diag/code-cot3dm`; note N299). 43,040 weights fewer. Task turns inside the spread of the 6 / 2 base (-0.5 / -0.3 against the home run, -0.2 / -0.2 against Colab's); unseen wordings 98.8 / 98.6 / 98.9 / 98.5; stories 0.740 against 0.730 / 0.733 | 970,984 | 204,500 / 159,000 | 4.3 / 4.4 GB | 96.6 / 96.7 |
 | `exp-mx8-h71-g0` (at home) | E1 and E2 with 7 query heads of 24 over one head of keys and values in every block (`--n-head 7 --head 24 --kv-heads 1`, `runs/diag/code-cot3dh`; an item of 17 November that had been timed and never scored; note N296). 86,080 weights fewer. On the task turns inside what two trainings of the 6 / 2 model differ by (-0.5 / -0.6 against the home run, -0.2 / -0.5 against Colab's); stories 0.741 against 0.730 / 0.733 | 927,944 | 193,000 / 147,000 | 4.3 / 4.2 GB | 96.6 / 96.4 |
 | `exp-mx8-cot3e-g0` (at home) | from scratch with E1, E2, the coda mended and a short causal convolution before the first block (`--coda 1 --coda-gated --canon 4`, `runs/diag/code-cot3es`; the user's idea; note N294). About half of the coda's loss on the task turns is back (`who` 86 / 92, `color` 90 / 92, `concat` 87 / 89, `sum` 98 / 98) and its story gain is kept (0.719); -2.0 / -1.4 against E1 + E2 | 1,043,088 | 165,000 / 144,000 | 6.7 / 5.6 GB | 95.1 / 95.6 |
 | `exp-mxc-cot2-g0` (on Colab, RTX PRO 6000) | the control of Colab's speed items and stack runs: E1 and E2 as `exp-mx8-cot2-g0`, trained from the sped copy `runs/diag/code-cot3ds` with both compile switches (note N292). The same model and seed as at home on another card: -0.3 / -0.1, `var_if`, `sort` and `numq` 10 to 17 points apart; stories 0.733. 18.4 + 5.0 minutes, of which about 6.6 compiling at the two starts on one compile worker | 1,014,024 | 387,000 / 303,000 | 4.7 / 4.7 GB | 96.8 / 96.9 |
@@ -3176,6 +3177,31 @@ that no longer think: `str` 84.0 -> 79.9, `passage` 96.5 -> 94.4. Overall +1.5 /
 edge of the spread between two seeds (about 2 points): no loss, and not yet a proven gain. The
 story loss jumped at the first stage's last evaluation (0.816 after 0.777) and came back in the
 second stage. The runs of the next layers of the stack are compared with this one.
+
+**Head layouts: narrower heads in the loop (20 November, `exp-mx8-h71-g0`, `exp-mx8-hm1-g0`; notes N296, N299).** The
+user's question was whether 7 query heads over one head of keys and values had ever replaced 6 over 2: it had been timed
+on 17 November and never scored. A block's attention holds (2h + 2g) x width x 168 weights, so the saving is the head
+width's: 6 / 2 at 32 and 7 / 1 at 32 both hold 86,016 a block, 7 / 1 at 24 holds 64,512. Three layouts of the same model
+(E1 + E2), each trained once on the same schedule:
+
+| Layout | Base weights | All tasks, older / newer set | Unseen wordings | Stories, bits a character |
+|---|---|---|---|---|
+| 6 / 2 at 32 in every block (home; Colab) | 1,014,024 | 97.1 / 97.0; 96.8 / 96.9 | 98.3 / 98.0 / 98.4 / 97.6; 98.5 / 98.5 / 98.6 / 98.0 | 0.730; 0.733 |
+| 6 / 2 at 32 before the loop, 7 / 1 at 24 in it (the user's design) | 970,984 | 96.6 / 96.7 | 98.8 / 98.6 / 98.9 / 98.5 | 0.740 |
+| 7 / 1 at 24 in every block | 927,944 | 96.6 / 96.4 | 98.3 / 98.1 / 98.1 / 98.0 | 0.741 |
+
+On the task turns the three are inside what two seeds differ by (about 2 points overall, 10 or more on one task): the
+narrower layouts sit 0.2 to 0.6 under both trainings of the 6 / 2 model, and the tasks that move are the ones that swing
+between two trainings of one model (sort 56 -> 33-36 on the newer set, numq 98 -> 77 in one run and 99 in the other,
+var_if up). The stories are where it shows: both runs with 7 / 1 at 24 in the loop are 0.007 to 0.011 bits a character
+worse, at or just past the 0.008 between two seeds, and they agree with each other; the layout of the blocks before the
+loop makes no difference there (0.740 against 0.741). Keeping 6 / 2 at 32 before the loop buys nothing measurable for its
+43,040 weights but for the unseen wordings. The 32-number name tag is carried by one head of keys and values of 24 as well
+as by two of 32: unseen words written exactly, of 180 questions, 168 (7 / 1), 156 (mixed), 159 (6 / 2); known words 167,
+159, 161. So a narrower loop frees 43,040 or 86,080 weights for about 0.01 bits a character on stories; whether that pays
+depends on where the weights go. Laps at home 204.5k / 159k tokens a second (mixed) and 193k / 147k (7 / 1), peak 4.3 /
+4.4 GB, both beside workers' CPU jobs at times: no speed claim between them. Not adopted; the options live in
+`runs/diag/code-cot3dh` (`--n-head`) and `runs/diag/code-cot3dm` (the loop's own layout, `build/hm/port_mixed.py`).
 
 **A short convolution before the first block (20 November, `exp-mx8-cot3e-g0`; notes N294, N280;
 the user's idea).** With the coda as its own block only one block stands before the loop, and
