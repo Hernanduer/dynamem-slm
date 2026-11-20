@@ -9,15 +9,17 @@ from before the wordings were one table: it made the numbers of note N089.)
 
     PYTHONPATH=. python runs/diag/unseen.py CKPT [conversations per wording, default 64]
 
-The model drives (its own thoughts, the gate deciding)."""
+The model drives (its own thoughts, the gate deciding). Run from a code folder (its slm/tasks.py asks the questions); the
+scoring is here, not `hops.score`, so that the folder's own hops.py does not matter."""
 import random
 import re
 import sys
+from collections import Counter
 
 import torch
+import torch.nn.functional as F
 
 import slm.tasks as T
-from hops import score
 from probe import Script
 from slm.data import as_tensor
 from slm.model import load
@@ -59,6 +61,32 @@ def fill(model, way, n):
         scripts.append(s.conv())
         labels.append(row)
     return score(model, as_tensor(scripts, 1024, model.c.chunk), labels), rows
+
+
+@torch.no_grad()
+def score(model, data, labels, thr=0.5, batch=16):
+    """`hops.score`'s "gate" column, the one this probe reads: is each turn right with the gate deciding, as `hops.score`
+    finds it (a pass over the conversation with `deep`, the eight passes and no more). -> per label: right turns ("gate")
+    and turns ("n").
+
+    Not `hops.score` itself (until 19 November): it also ran every token through every pass, for its other columns, and
+    scored every position at every pass against the whole table; this probe read none of that. Here the pass looks after
+    each pass whether a token is still running (`rest`: the passes after the last one change nothing that is read), and
+    only the positions whose next token is to be produced are scored. The same right and wrong turns (build/es1)."""
+    dev, out = next(model.parameters()).device, Counter()
+    conv = data[0]
+    for s in range(0, len(conv), batch):
+        idx, mask, _, turn = conv[s:s + batch, :4].to(dev).long().unbind(1)
+        told = mask[:, 1:] > 0  # positions whose next token the model has to produce
+        h, _, _, table, *_ = model(idx, thr=thr, deep=True, rest=True)
+        b, t = told.nonzero().unbind(1)
+        wrong = torch.zeros_like(told).index_put((b, t), F.linear(h[-1][b, t], table).argmax(-1) != idx[b, t + 1])
+        for i in range(len(idx)):
+            bad = set(turn[i, 1:][wrong[i]].tolist())
+            for j, label in enumerate(labels[s + i], 1):
+                out[label, "gate"] += j not in bad
+                out[label, "n"] += 1
+    return out
 
 
 ckpt, n = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 64

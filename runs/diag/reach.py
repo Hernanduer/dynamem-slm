@@ -47,8 +47,13 @@ for path in a.ckpt:
             part = conv[s:s + 16].to(dev).long()
             idx, mask, tid, turn = part[:, :4].unbind(1)
             said, aimed = [], []
-            logits, info = model(idx, sets=model.write_sets(sheets[s:s + 16].to(dev).long()), load_at=load_at[s:s + 16].to(dev).long(), said=said, aimed=aimed)
-            wrong = (logits[:, :-1].argmax(-1) != idx[:, 1:]) & (mask[:, 1:] > 0)
+            # The final states, scored only where a token is to be produced (as evaluate.spoken does; until 19 November the whole
+            # (16, 1024, words) logits, 280 MB, of which a sixth was read).
+            states, info = model(idx, sets=model.write_sets(sheets[s:s + 16].to(dev).long()), load_at=load_at[s:s + 16].to(dev).long(), said=said, aimed=aimed,
+                                 head=False)
+            b_, t_ = (mask[:, 1:] > 0).nonzero().unbind(1)
+            wrong = torch.zeros_like(mask[:, 1:], dtype=torch.bool).index_put(
+                (b_, t_), torch.nn.functional.linear(states[b_, t_], info["table"]).argmax(-1) != idx[b_, t_ + 1])
             gold, spot = (t[..., 1:].permute(1, 0, 3, 2) for t in unpack(part))
             did = [torch.stack(said)[:, :, :-1], torch.stack(aimed)[:, :, :-1]]
             n = max(len(gold), len(did[0]))
