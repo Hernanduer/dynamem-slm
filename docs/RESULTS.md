@@ -3141,16 +3141,18 @@ after three AdamW steps; 29 scoring cases).
 | `hops.score` scores only the positions it reads | `hops.py --n 16` 50.4 -> 41.6 s, byte-equal |
 | scoring's early stop counts real tokens only | none on a trained model (its padding stops after one pass); an early checkpoint no longer runs on for padding |
 
-Waiting for the queue to end, because queued runs execute these two files when they score:
-`runs/diag/unseen.py` with a scorer of its own (241 -> 110 s, byte-equal to `unseen2.txt`) and
-`runs/diag/reach.py` with logits where they are read (45.6 -> 41.8 s, 0.3 GB less, byte-equal).
+Adopted the same evening (the user: "adopt all speedups immediately when bit identical"), with the
+run scripts' shorter waits (`runs/diag/size-six.sh`, `exp-one8.sh`): `runs/diag/unseen.py` with a
+scorer of its own (241 -> 110 s, byte-equal to `unseen2.txt`, also from two frozen scoring
+folders) and `runs/diag/reach.py` with logits where they are read (45.6 -> 41.8 s, 0.3 GB less,
+byte-equal).
 
 Disproved or corrected by measurement: building the four wordings once in `unseen.py` saves 3 s of
 110; moving the batch scans into the workers saves 0.5 ms a batch; the compiled pass is compiled
 twice in a run, not four times. A mistake the review found is real and small: `hops.score` ends
 every token at the eighth pass also on a model that may run 100 (`build/es1/mistake1.py`: 1 turn of
-about 370 differs in two of `unseen.py`'s four wordings and in `chain-multi`); left as it is so
-that old and new figures compare.
+about 370 differs in two of `unseen.py`'s four wordings and in `chain-multi`). It is to be fixed
+(the user: "Also fix the scorer even if it's only .3%"), with the compared runs scored again.
 
 ## Earlier results (15 November: four passes, the first task list)
 
