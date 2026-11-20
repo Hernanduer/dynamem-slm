@@ -20,6 +20,8 @@
 # the lap during which another job was on the card (the machine is shared: a lap waits up to 3 minutes for a free card).
 R=/home/lucas/agents/slm; PY=$R/.venv/bin/python; ST=$R/data/mix/mix1-train.txt
 OUT=$1; FIRST=$2; STEPS=$3; shift 3
+case "$OUT" in /*) ;; *) OUT=$PWD/$OUT ;; esac      # a lap runs from inside its code folder: both paths must be whole
+case "$FIRST" in /*) ;; *) FIRST=$PWD/$FIRST ;; esac
 [ -e "$OUT" ] && { echo "$OUT exists"; exit 2; }
 for f in model.pt vocab.pt optim.pt; do [ -f "$FIRST/$f" ] || { echo "no $FIRST/$f"; exit 2; }; done
 at=$($PY -c "import torch; print(torch.load('$FIRST/optim.pt', map_location='cpu')['step'])") || exit 2
