@@ -16,7 +16,8 @@
 # (for changes that leave the random draws alone): the laps are compared one by one.
 # It refuses to start, and stops between laps, if another train.py is running. Printed at the end, a stage: every lap in
 # thousands of tokens a second, the median of laps 3 on, the same against the first LABEL lap by lap, the peak, the loss of
-# the last step line (equal across folders if the change is exact) and the host's load when the lap began.
+# the last step line (equal across folders if the change is exact), the host's load when the lap began and the share of
+# the lap during which another job was on the card (the machine is shared: a lap waits up to 3 minutes for a free card).
 R=/home/lucas/agents/slm; PY=$R/.venv/bin/python; ST=$R/data/mix/mix1-train.txt
 OUT=$1; FIRST=$2; STEPS=$3; shift 3
 [ -e "$OUT" ] && { echo "$OUT exists"; exit 2; }
@@ -30,6 +31,13 @@ for spec in "$@"; do
 done
 mkdir -p "$OUT" || exit 2
 : > "$OUT/order.txt"
+others() {  # compute processes on the card that are not a train.py of ours (the machine is shared with the user's other sessions)
+  k=0
+  for p in $(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null); do
+    grep -qa 'train.py' /proc/$p/cmdline 2>/dev/null || k=$((k + 1))
+  done
+  echo $k
+}
 for stage in 1 2; do
   for spec in "$@"; do
     label=${spec%%:*}; rest=${spec#*:}; c=${rest%%:*}; x=; case "$rest" in *:*) x=${rest#*:} ;; esac
@@ -43,9 +51,12 @@ for stage in 1 2; do
     else
       opts="--resume $FIRST/model.pt --steps 2000 --stop-at $STEPS --lr 3e-4 --warmup 100 --near"
     fi
+    w=0; while [ "$(others)" -gt 0 ] && [ $w -lt 60 ]; do sleep 3; w=$((w + 1)); done  # another job on the card: up to 3 minutes for it to end
     echo "$n $(cut -d' ' -f1-3 /proc/loadavg) $(date +%H:%M:%S)" >> "$OUT/order.txt"
+    (while sleep 3; do echo "$(others)"; done > "$OUT/$n.gpu") & G=$!  # what else is on the card while the lap runs (our train.py is counted out)
     t0=$(date +%s)
     (cd "$C" && $PY train.py --out "$OUT/$n" --seed 0 --stories $ST $opts $x > "$OUT/$n.log" 2>&1); rc=$?
+    kill $G 2>/dev/null
     echo "$n: exit $rc in $(( $(date +%s) - t0 )) s"
     rm -rf "$OUT/$n"
   done
@@ -66,6 +77,11 @@ for stage in "12":
         peak = re.search(r"peak ([0-9.]+) GB", lines[-1]); loss = re.search(r"loss +([0-9.]+)", lines[-1])
         med = statistics.median(laps[2:])
         pair = [100.0 * a / b - 100 for a, b in zip(laps[2:], first[2:])]
+        try:
+            g = [int(x) for x in open(f"{out}/{name}.gpu").read().split()]
+            shared = f"{100 * sum(x > 0 for x in g) // max(len(g), 1)}% of the time"
+        except OSError:
+            shared = "?"
         print(f"{name:>16}: {' '.join(f'{x:4d}' for x in laps)} | median {med:6.1f}k | against the first {statistics.median(pair):+5.1f}% "
-              f"({' '.join(f'{p:+.0f}' for p in pair)}) | peak {peak.group(1) if peak else '?'} GB | last loss {loss.group(1) if loss else '?'} | load {l1} at {t}")
+              f"({' '.join(f'{p:+.0f}' for p in pair)}) | peak {peak.group(1) if peak else '?'} GB | last loss {loss.group(1) if loss else '?'} | load {l1} at {t} | another job on the card {shared}")
 PYEOF
