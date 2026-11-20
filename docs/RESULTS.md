@@ -3018,6 +3018,25 @@ answer vector itself cannot be a row: it lives in the scoring space and harms ev
 The task is not the way to a word's idea and is not proposed for adoption; next is the idea
 composed from the definition inside swap training, with the whole loss's gradient through it.
 
+**More training for the define task (19 November, `exp-mxh-sfd-m1`; note N271; the user: "it just
+needs more training but the ideas are working", D110).** `exp-mxh-sfd-g0` carried on 4,000 steps
+with definitions at about 18% of task turns (5% before).
+
+| | before | after |
+| --- | --- | --- |
+| trained words named exactly | 10.7% | 44.3% |
+| trained words: median place of the right word, of 4,096 | 40 | 2 |
+| words never defined in training, named exactly | 0.7% | 0.7% |
+| those words: median place of the right word | 438 | 426 |
+| those words: the model's answer as a new word's idea, nats a word | +13.0 to +13.8 | +12.4 to +13.3 |
+| older / newer test set (4,000 more steps of everything) | 96.7 / 96.7 | 97.6 / 97.9 |
+
+The task was under-trained for the words it trains, and four times the turns show it. What grew is
+the memory of the 3,543 trained definitions; reading a definition never seen into the right place
+of the table did not move. That needs more different defined words (1,838 now), not more turns.
+The other tasks lost nothing that shows to the larger share (22 and 30 tasks up, 8 down, with the
+extra steps).
+
 The outside benchmarks again, with their unlisted words given vectors this way at 0.85
 (`runs/diag/vocab/near_words.py`: the stem with the ending's shift where the list has the stem; a
 table written by hand for the four small benchmarks, standing in for a thesaurus; a known person's
