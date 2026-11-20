@@ -3183,6 +3183,46 @@ edge of the spread between two seeds (about 2 points): no loss, and not yet a pr
 story loss jumped at the first stage's last evaluation (0.816 after 0.777) and came back in the
 second stage. The runs of the next layers of the stack are compared with this one.
 
+**The design's fixes and the split of `slm/model.py` (20 November, commits `83272a8` to `deaae64`; the review
+`docs/reviews/2026-11-20-design-bugs-perf.md`; the user: "validate they're errors first" and "Just take all of these
+at once").** Two bugs, both confirmed before they were fixed. On every batch without places (every story batch, about
+half of training) `spot`, `aim` and `after` had a gradient of exactly zero, and torch's Muon still moved them a full
+step along their old momentum (measured: as far as a real step, still after 400 such steps; AdamW's steps fade). They now
+have no gradient there, and Muon leaves them alone; no other Muon matrix had it. And the second stage started a fresh
+optimizer with a warm-up of 100 steps: it now carries the first stage's (`--no-carry-optim` starts a fresh one). Not
+taken, as the design asks for them: the initialisation's scale (0.02, not scaled by the width) and Muon's treatment of
+the fused qkv matrix. The performance items are all in: the coda's last block no longer runs for nothing, a batch in
+which no token ran a later pass takes the plain coda, the coda's functions are compiled, the chain steps' coda rows run
+without gradients, Muon's step is batched by shape (`--muon-fused`, the default), and the running tokens' query is
+normed alone. `slm/model.py` was split into `memory.py`, `layers.py`, `cache.py`, `head.py` and `objectives.py` (2,770
+lines to 1,738), with every name still importable from `slm.model`. Proofs: the fixes against the test copy the run
+trained from, as written, loss 0.0 and gradients 1.3e-15, and the tree's training loop equal to the fixed copy's to the
+bit over 3 + 3 steps on the CPU with the optimizer carried; each move of the split equal to the tree before it as written
+(0.0), `step` equal to `forward` to the bit on the design's checkpoint, and one traced pass over the moves of layers,
+cache and memory at the trace's own floor. The last move (the objective) has the as-written check and the tests only:
+its step-for-step check was stopped (the user found the proofs too slow).
+
+Speed and memory (home card, timing laps of 100 steps from the design's first stage `exp-mxc-nd1`, the same batches,
+the median of laps 3 on; no other job on the card or the CPU, host load 1.0 to 1.8):
+
+| | First stage, tokens a second | Second stage | Peak |
+|---|---|---|---|
+| The design before the fixes (`bd076ab`) | 172.0k | 139.5k | 5.6 / 5.9 GB |
+| The tree with the fixes and the split (`deaae64`) | 174.5k (+1.7% lap by lap) | 142.5k (+0.7%) | 5.5 / 5.8 GB |
+
+The gain is small: the coda and Muon's step are a small part of a step. Muon's step alone (the 26 matrices, random
+gradients, `build/laps3/muon_step_time.py`): torch's 8.1 ms, the batched one 6.2, compiled 4.2, of steps of 80 to 260
+ms, so `--compile-muon` stays a switch. The losses differ, as they must: the fixes change the training. An earlier set of
+laps (`build/laps3/out`) ran beside two workers' CPU checks and is not used.
+
+The read inside a chunk, for a Triton kernel (Gemini's C5 of 18 November; the user: "we'll take a look at it once we
+merge everything here"). 300 steps of the second stage on the home card, the card waited for around each call of the
+read (`build/tri/read_share.py`; this makes the step about 5% slower, so the shares are at most these). Task batches:
+261 ms a step, the read 8.9% of it, and the part a kernel would replace (the keys looked up and the pairs summed,
+forward and backward) 7.7%. Story batches: 81 ms, 5.7% and 4.3%. All steps, by time: 8.2% and 7.0%. The read runs in
+the second stage only, about a fifth of a run's time (18.3 + 5.0 minutes on Colab), so a kernel that made it free would
+save about 1.5% of a run. Not built.
+
 **E1 and E2 adopted (20 November, commit `b4a2281`; the user: "go ahead and adopt E1 and E2 in").** `train.py` with no
 options now trains what `exp-mx8-cot2-g0` and `exp-mxc-cot2-g0` tested: a position whose next token is given runs one
 pass, and at a later pass a token reads the memory only where a gate of its own opens (169 weights: 1,014,024). The
@@ -3202,11 +3242,11 @@ of laps 3 on; a worker's CPU check ran beside them, host load 3 to 4.4, no other
 
 The tree is as fast as the copy that was tested. Against the tree before the adoption (176.5k / 154.0k, peak 5.2 / 5.6
 GB, laps of 19 November from another first stage, so indicative only) it is faster and lighter, since the given
-positions no longer run the later passes. One thing is open: in these laps the loss of the two differs by 0.003 to 0.006
-on story batches and by 0.03 to 0.05 on task batches after 300 to 600 steps, where earlier pairs of copies proved equal
-differed by at most 0.007. On the CPU they are equal as written, so this is either rounding on the card growing through
-the exploring tokens' draws or a difference in the training loop the model checks do not reach; the step-for-step check
-of the training loop that the design's port into the tree runs will say which.
+positions no longer run the later passes. In these laps the loss of the two differs by 0.003 to 0.006 on story batches
+and by 0.03 to 0.05 on task batches after 300 to 600 steps, where earlier pairs of copies proved equal differed by at
+most 0.007. That is rounding on the card, not the code: the training loop of the tree and of its test copy, run step for
+step on the CPU through both stages (3 + 3 steps, when the design went into the tree), gives the same loss, gradient
+norms, weights and optimizer state to the bit, and the card does not repeat itself to the bit from one run to the next.
 
 **The design of 20 November, first run (`exp-mxc-nd1-g0`, on Colab; note N303).** The user's new design
 (`docs/designs/2026-11-20-design-192.md`), which replaces the model: width 192 and memory keys of 160; two blocks before
