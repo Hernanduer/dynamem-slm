@@ -3183,6 +3183,31 @@ edge of the spread between two seeds (about 2 points): no loss, and not yet a pr
 story loss jumped at the first stage's last evaluation (0.816 after 0.777) and came back in the
 second stage. The runs of the next layers of the stack are compared with this one.
 
+**E1 and E2 adopted (20 November, commit `b4a2281`; the user: "go ahead and adopt E1 and E2 in").** `train.py` with no
+options now trains what `exp-mx8-cot2-g0` and `exp-mxc-cot2-g0` tested: a position whose next token is given runs one
+pass, and at a later pass a token reads the memory only where a gate of its own opens (169 weights: 1,014,024). The
+switches `--fed-once` and `--mem-gate` are gone; older checkpoints keep their own behaviour. Proved on the CPU against the
+copy the scored runs trained from (`runs/diag/code-cot3ds` with its flags): the loss, statistics, gradients, weights
+after AdamW and scoring equal as written (0.0), and to rounding with every compiled part traced; an older checkpoint and
+an E1 + E2 checkpoint give their outputs to the bit. Scores: 97.1 / 97.0 against the control's 95.6 / 95.7, stories
+0.730 against 0.732 (at home), and 96.8 / 96.9, 0.733 on Colab.
+
+Speed and memory (home card, timing laps of 100 steps from the first stage `exp-mx8-cot2`, the same batches, the median
+of laps 3 on; a worker's CPU check ran beside them, host load 3 to 4.4, no other job on the card):
+
+| | First stage, tokens a second | Second stage | Peak |
+|---|---|---|---|
+| The test copy with its flags (`code-cot3ds`) | 206.0k | 162.0k | 4.5 / 4.7 GB |
+| The tree as adopted, no options | 210.5k (+2.1% lap by lap) | 161.0k (+1.6% lap by lap) | 4.5 / 4.8 GB |
+
+The tree is as fast as the copy that was tested. Against the tree before the adoption (176.5k / 154.0k, peak 5.2 / 5.6
+GB, laps of 19 November from another first stage, so indicative only) it is faster and lighter, since the given
+positions no longer run the later passes. One thing is open: in these laps the loss of the two differs by 0.003 to 0.006
+on story batches and by 0.03 to 0.05 on task batches after 300 to 600 steps, where earlier pairs of copies proved equal
+differed by at most 0.007. On the CPU they are equal as written, so this is either rounding on the card growing through
+the exploring tokens' draws or a difference in the training loop the model checks do not reach; the step-for-step check
+of the training loop that the design's port into the tree runs will say which.
+
 **The design of 20 November, first run (`exp-mxc-nd1-g0`, on Colab; note N303).** The user's new design
 (`docs/designs/2026-11-20-design-192.md`), which replaces the model: width 192 and memory keys of 160; two blocks before
 the loop with MLPs of 384, two looped blocks with 512, and a fifth block ADDED after the loop as a coda (2 query heads
