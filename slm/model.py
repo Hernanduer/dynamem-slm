@@ -600,6 +600,7 @@ class SLM(nn.Module):
         return x
 
     quick_pre = None  # set by `compile_conv(prelude=True)`: `_prelude`, compiled (a switch, to be timed on the card: train.py --compile-prelude)
+    quick_coda = quick_finals = quick_mixed = None  # set by `compile_conv(coda=True)`: `_coda`, `_coda_finals`, `_coda_mixed`, compiled (training's)
 
     def _coda(self, x, cis):
         """The blocks after the loop (`Config.coda`) over whole conversations: x (B, T, d), every token's final state, each
@@ -615,11 +616,15 @@ class SLM(nn.Module):
 
     def _coda_finals(self, x, cis):
         """What the coda's blocks show a token of the tokens before it: each block's keys|values of the final states x
-        (B, T, d), (B, g, T, 2 * hd) a block, as `Block.keys` gives them to a token a call."""
+        (B, T, d), (B, g, T, 2 * hd) a block, as `Block.keys` gives them to a token a call.
+        The keys|values alone (`Block.kv`), and a block run over every token only where a block after it reads what it gives:
+        until 20 November the queries were made and dropped, and the last block (with one coda block, the only one) ran over
+        every token for nothing (a review of that day, part 2, item 1)."""
         kvs = []
-        for blk in self.coda:
-            kvs.append(blk.keys(x, cis)[1])
-            x = blk(x, cis, self.c.chunk)
+        for i, blk in enumerate(self.coda):
+            kvs.append(blk.kv(x, cis))
+            if i + 1 < len(self.coda):
+                x = blk(x, cis, self.c.chunk)
         return kvs
 
     def _coda_held(self, xs, fin, stop, ran, thr=0.5):
@@ -640,10 +645,7 @@ class SLM(nn.Module):
         Where u is a token's final state this is `_coda` there (to rounding: the keys are laid out otherwise)."""
         (B, T, d), C, dev = u.shape, self.c.chunk, u.device
         n = T // C
-        i, j = torch.arange(C, device=dev)[:, None], torch.arange(C, device=dev)
-        see = torch.cat((torch.ones(C, C, dtype=torch.bool, device=dev), j < i, j == i), 1).repeat(n, 1, 1)  # (n, C, 3C): the chunk before, the
-        see[0, :, :C] = False                                                                               # chunk's finals before it, itself
-        see = see.expand(B, n, C, 3 * C).flatten(0, 1)[:, None]  # (B * n, 1, C, 3C); the first chunk has none before it
+        see = self._coda_see(B, n, C, dev)  # (B * n, 1, C, 3C)
         for blk, kv in zip(self.coda, kvs):
             q, own = blk.keys(u, cis)
             fin = kv.unflatten(2, (n, C))
@@ -653,6 +655,23 @@ class SLM(nn.Module):
                                                  enable_gqa=blk.g != blk.h)  # (B * n, h, C, hd)
             u = blk.finish(u, att.unflatten(0, (B, n)).transpose(1, 2).flatten(2, 3))
         return u
+
+    _sees = {}  # `_coda_see`'s masks, kept a shape each: (B, n, C, device) -> (B * n, 1, C, 3C). They depend on nothing else
+
+    def _coda_see(self, B, n, C, dev):
+        """`_coda_mixed`'s mask, (B * n, 1, C, 3C): a query sees the chunk before its own, its chunk's final states before it,
+        and itself; the first chunk has none before it. Made once a shape and kept (20 November, a review's part 2, item 3: it
+        was made again at every call); a compiled graph makes it in the graph."""
+        key, compiling = (B, n, C, dev), torch.compiler.is_compiling()
+        if not compiling and key in self._sees:
+            return self._sees[key]
+        i, j = torch.arange(C, device=dev)[:, None], torch.arange(C, device=dev)
+        see = torch.cat((torch.ones(C, C, dtype=torch.bool, device=dev), j < i, j == i), 1).repeat(n, 1, 1)  # (n, C, 3C): the chunk before, the
+        see[0, :, :C] = False                                                                               # chunk's finals before it, itself
+        see = see.expand(B, n, C, 3 * C).flatten(0, 1)[:, None]  # (B * n, 1, C, 3C); the first chunk has none before it
+        if not compiling:
+            self._sees[key] = see
+        return see
 
     def _coda_rows(self, u, kvs, cis, b, t, r):
         """`_coda_mixed` for the rows a pass runs: u (K, d), the states of the tokens at (b, t) (K,) after their pass r (K,);
@@ -1098,7 +1117,7 @@ class SLM(nn.Module):
                     parts.append(sets.loaded(self.mem, z, n) if isinstance(sets, Loaded) else self._loaded(z, sets, load_at, n))
                 if near is not None:  # ... and the chunk's own writes so far: through `o` once
                     parts.append(self.mem.nearby(self.mem.each(z, one), *near[:3]).unflatten(0, (B, n)))
-                got = self.mem.out(fold(q), parts)
+                got = self.mem.out(None if q is None else fold(q), parts)  # (None: a thin pass without M, `_thin_query`)
                 if r and c.mem_gate:  # (E2) a pass after the first: the read counts where the token's gate opens
                     got = got * self._read_gate(y, on).unflatten(1, (n, C))
                 x = torch.where(on, y + got.flatten(1, 2), x)
@@ -1140,8 +1159,11 @@ class SLM(nn.Module):
                                         count)
             passes = passes + more
         if deep:  # with a coda, last: every pass's states before the norm and the final states
+            # Where those are all one tensor (a batch of stories in which every token stopped after its first pass: every pass's states and
+            # the final ones are the states after pass 0), a view of it stands for the passes, not a stack of copies; `_loss` sees that
+            # (20 November, a review's part 2, item 2)
             return ([torch.stack(part) for part in zip(*records)] + [table] + [keys] * bool(c.point) + [late] * (far is not None)
-                    + ([(torch.stack(xs), x)] if c.coda else []))
+                    + ([(x[None].expand(len(xs), *x.shape) if all(s is x for s in xs) else torch.stack(xs), x)] if c.coda else []))
         for kept in (said, aimed):  # passes skipped because every token had stopped said nothing
             if kept:
                 kept += [kept[-1].new_full(kept[-1].shape, -1)] * (D - 1 - len(kept))
@@ -1323,11 +1345,18 @@ class SLM(nn.Module):
 
     def _thin_query(self, y, b, t):
         """`Overlay.query` of the states y (B, T, d) with the key code worked out for the tokens (b, t) alone; the others get
-        an empty code (unit 0 at weight 0), which every read turns into 0. -> h, q, (unit indices, unit weights)."""
-        h = self.mem.norm(y.to(self.mem.q.weight.dtype))
-        q = F.normalize(self.mem.q(h), dim=-1)
-        idx, val = self.mem.code(q[b, t])
-        shape = (*q.shape[:2], idx.shape[-1])
+        an empty code (unit 0 at weight 0), which every read turns into 0. -> h, q, (unit indices, unit weights).
+        Without M (`no_m`: `Overlay.out` reads no query) the norm and the query are made for the tokens (b, t) alone too, and h
+        and q come back as None (`forward` norms the states itself after the read): until 20 November both were made for every
+        token (a review of that day, part 2, the bonus)."""
+        if self.mem.slow:
+            h = self.mem.norm(y.to(self.mem.q.weight.dtype))
+            q = F.normalize(self.mem.q(h), dim=-1)
+            idx, val = self.mem.code(q[b, t])
+        else:
+            h = q = None
+            idx, val = self.mem.code(F.normalize(self.mem.q(self.mem.norm(y[b, t].to(self.mem.q.weight.dtype))), dim=-1))
+        shape = (*y.shape[:2], idx.shape[-1])
         return h, q, (idx.new_zeros(shape).index_put((b, t), idx), val.new_zeros(shape).index_put((b, t), val))
 
     def blocks(self, x, lift, on, cis):
@@ -1544,7 +1573,7 @@ class SLM(nn.Module):
     quick_sets = None  # set by `compile_conv(graphs=True)`: `think` compiled without CUDA graphs, for the shapes that change
     quick = None  # set by `compile_conv()`: `think`, compiled
 
-    def compile_conv(self, workers=1, whole=False, rows=False, dynamic=None, prelude=False, graphs=False):
+    def compile_conv(self, workers=1, whole=False, rows=False, dynamic=None, prelude=False, graphs=False, coda=False):
         """Compile what training runs most (`torch.compile`).
 
         By default one pass's blocks (`think`), a small graph that every pass shares: about 50
@@ -1581,6 +1610,11 @@ class SLM(nn.Module):
             self.quick_pre = torch.compile(self._prelude, fullgraph=True, dynamic=dynamic)
         if rows and not whole:  # a pass of the tokens run by themselves in training (`beyond`, `_rows_pass`): one graph for any number of them (train.py's default from 20 November: --no-compile-rows)
             self.quick_rows = torch.compile(self._rows_step, dynamic=True)
+        if coda and self.c.coda and not whole:  # the blocks after the loop, in training (`_loss`): over everything, the finals' keys|values, the
+            # mixed attention (train.py's default from 20 November: --no-compile-coda; until then none of the coda was compiled, a review's part 2, item 3)
+            self.quick_coda = torch.compile(self._coda, fullgraph=True, dynamic=dynamic)
+            self.quick_finals = torch.compile(self._coda_finals, fullgraph=True, dynamic=dynamic)
+            self.quick_mixed = torch.compile(self._coda_mixed, fullgraph=True, dynamic=dynamic)
 
     def loss(self, idx, weight, think, sheets=None, load_at=None, p_seq=0.5, p_think=0.25, delta=0.1, halt_weight=0.5, write_cost=0.0,
              thoughts=None, p_chain=0.0, says_weight=0.5, slot_weight=1.0, block=None, sheets_used=None, regret=0.0, rest=False, loads=None,
@@ -1727,10 +1761,11 @@ class SLM(nn.Module):
                                                          **({} if far is None else {"far": far}),
                                                          **({} if self.conv else {"head": not (c.words and c.small_emb), "fed": fed, "keyed": keyed, "once": once}))
         coda = keys.pop() if c.coda else None  # with a coda: every pass's states before the norm and the final states
-        idle = []  # weights that only parts not run here use: they get a gradient of zero, as when those parts ran on nothing
-        if not keyed:
-            idle += [self.spot.weight, self.aim.weight] + [p for name in ("after", "none", "aim_gain", "spot_gain", "aim_scale") if hasattr(self, name)
-                                                           for p in ((getattr(self, name).weight,) if name == "after" else (getattr(self, name),))]
+        idle = []  # weights that only parts not run here use: they get a gradient of zero, as when those parts ran on nothing (AdamW's)
+        if not keyed:  # (the pointer's matrices spot, aim and after are Muon's: they get none, which Muon skips. Muon normalises its update,
+            # so a gradient of zero moved them a full step along their old momentum, in every batch of stories: 20 November, a review's
+            # part 1, item 1)
+            idle += [p for name in ("none", "aim_gain", "spot_gain", "aim_scale") if hasattr(self, name) for p in (getattr(self, name),)]
         late = keys.pop() if far is not None else None  # the passes after the first `max_loops`, of the tokens in `far`
         spent += mine
         tokens = (idx != PAD).sum() + (0 if sheets is None else (sheets != PAD).sum())
@@ -1748,15 +1783,30 @@ class SLM(nn.Module):
         said = None  # with a coda: what each pass would say through it, normed, (R, B, T, d), where the loss looks
         if coda is not None:
             cis = rope(0, T, c.hd, dev)
+            quick = torch.is_grad_enabled()  # (training: the coda's functions compiled, where `compile_conv(coda=True)` compiled them)
+            finals = self.quick_finals if quick and self.quick_finals else self._coda_finals
             # Pass 0 is run by every token: through the coda over everything. A later pass, for the rows the loss looks at that ran it
             # (`_coda_rows`): with the fed positions held to pass 0 (`Config.fed_once`) the tokens the model produces, in a batch of
             # stories the few that go on. The coda reads the tokens before a token where each one's gate stops (`_coda_held`).
-            xs = coda[0]
-            kvs = self._coda_finals(self._coda_held(xs, coda[1], stop, ran), cis)
-            said = torch.cat((self.norm(self._coda_mixed(xs[0], kvs, cis))[None].to(h.dtype), h[1:]))
-            cr, cb, ct = used[1:].nonzero(as_tuple=True)
-            if len(cr):
-                said = said.index_put((cr + 1, cb, ct), self.norm(self._coda_rows(xs[cr + 1, cb, ct], kvs, cis, cb, ct, cr + 1)).to(said.dtype))
+            xs, fin = coda
+            if xs.stride(0) == 0:  # every pass's states are the final ones, one tensor (`forward`: no token ran a pass after the first). The
+                # state each token held is then its final state, and pass 0 said through the coda is the coda over everything: `_coda`, the
+                # same numbers to rounding (the keys laid out as `_coda` lays them), with no keys|values of the finals made apart and no
+                # attention over 3C keys under a mask (20 November, a review's part 2, item 2: most batches of stories)
+                kvs, said = None, (self.quick_coda if quick and self.quick_coda else self._coda)(fin, cis)
+            else:
+                kvs = finals(self._coda_held(xs, fin, stop, ran), cis)
+                said = (self.quick_mixed if quick and self.quick_mixed else self._coda_mixed)(xs[0], kvs, cis)
+            said = torch.cat((self.norm(said)[None].to(h.dtype), h[1:]))
+            # A pass that says a step of a chain is read through the coda only for the halt's targets, with no gradient (below): its rows
+            # run without one (20 November, a review's part 2, item 4; with one, all they brought back was zeros)
+            for chain in (False, True):
+                cr, cb, ct = (used[1:] & ((step[1:, ..., 0] >= 0) == chain)).nonzero(as_tuple=True)
+                if len(cr):
+                    kvs = finals(fin, cis) if kvs is None else kvs
+                    with torch.set_grad_enabled(quick and not chain):
+                        got = self.norm(self._coda_rows(xs[cr + 1, cb, ct], kvs, cis, cb, ct, cr + 1)).to(said.dtype)
+                    said = said.index_put((cr + 1, cb, ct), got)
         # A pass that says the token itself is scored through the coda; a pass that says a step of a chain is the loop's own (it is read back by the next
         # pass, and the slots read the loop's state)
         h_tok = h if said is None else torch.where((step[..., 0] < 0)[..., None], said, h)
@@ -1784,8 +1834,14 @@ class SLM(nn.Module):
             ltgt = torch.where(lstep[..., 0] >= 0, lstep[..., 0], y[lb, lt])
             lh_tok = lh
             if said is not None:  # every pass these ran, through the coda: for the pass that says the token, and for the halt's targets (below)
-                cs_, ck = lran.nonzero(as_tuple=True)
-                lsaid = lh.index_put((cs_, ck), self.norm(self._coda_rows(lx[0][cs_, ck], kvs, cis, lb[ck], lt[ck], R + cs_)).to(lh.dtype))
+                lsaid = lh
+                for chain in (False, True):  # (a pass that says a step of a chain: for the halt's targets alone, with no gradient, as above)
+                    cs_, ck = (lran & ((lstep[..., 0] >= 0) == chain)).nonzero(as_tuple=True)
+                    if len(cs_):
+                        kvs = finals(fin, cis) if kvs is None else kvs
+                        with torch.set_grad_enabled(quick and not chain):
+                            got = self.norm(self._coda_rows(lx[0][cs_, ck], kvs, cis, lb[ck], lt[ck], R + cs_)).to(lh.dtype)
+                        lsaid = lsaid.index_put((cs_, ck), got)
                 lh_tok = torch.where((lstep[..., 0] < 0)[..., None], lsaid, lh)
             hs = torch.cat([hs, lh_tok.flatten(0, 1)] + [self.slot(lh.flatten(0, 1), k) for k in range(1, c.slots)])
             ts = torch.cat([ts, ltgt.flatten()] + [lstep[..., k].flatten().clamp(min=0) for k in range(1, c.slots)])

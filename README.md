@@ -238,8 +238,8 @@ by their training weights (`slm.tasks.TRAIN`, no boosts) and the mix is adapted 
 evaluation. A checkpoint from before a change of the model runs as it was.
 
 The short test schedule (what the tests of 18 November ran, from scratch on a mixed text):
-`--steps 36000 --stop-at 12000`, then `--resume RUN/model.pt --steps 2000` (a fresh optimizer, a
-warm-up of 100 steps, 2e-3 falling over the last 400) into a new folder, both with `--words` a 4,096-word list and `--stories data/mix/mix1-train.txt`. On that
+`--steps 36000 --stop-at 12000`, then `--resume RUN/model.pt --steps 2000` (the first stage's
+optimizer carried on from `optim.pt` beside the checkpoint, no warm-up, 2e-3 falling over the last 400) into a new folder, both with `--words` a 4,096-word list and `--stories data/mix/mix1-train.txt`. On that
 text, dialogues and instructions are given as the turns they are, and pages, lessons and loose lines are
 asked for as that (`slm.stories.PARTS`).
 
@@ -262,7 +262,7 @@ Other `train.py` options (`train.py --help` has all of them with their defaults)
 | `--slot-weight`, `--point-weight` | How many times a thought's second token, and the place a pass points at, count in the loss |
 | `--boost if=12` | A test, not the recipe: more or less of a task than its training weight |
 | `--no-adapt` | Do not shift the task mix towards the tasks the model gets wrong |
-| `--lr 2e-3`, `--warmup` | The learning rate, and its warm-up (500 steps; 100 in a fine-tune) |
+| `--lr 2e-3`, `--warmup`, `--no-carry-optim` | The learning rate, and its warm-up (500 steps; none in a second stage, which carries the first stage's optimizer; 100 where it starts a fresh one) |
 | `--head 32`, `--kv-heads 2`, `--mlp 384`, `--point 32`, `--no-feed` | A new model's shape: head width, heads of keys and values shared by the query heads, the MLP width of the blocks before the loop, pointer width, no thoughts read back |
 | `--compile whole`, `--no-compile` | One loop pass is compiled unless `--no-compile`; `whole` compiles the whole forward (ten minutes at every start) |
 | `--no-compile-rows`, `--no-compile-prelude`, `--compile-graphs` | On a GPU the pass of tokens run by themselves and the blocks before the loop are compiled for training too (the same numbers to rounding; one to three minutes at a code version's first start); `--compile-graphs` replays the pass over every token as CUDA graphs (its check passed on Colab's card on 20 November; not yet timed) |

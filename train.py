@@ -35,6 +35,8 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from torch.optim._muon import _adjust_lr
+from torch.optim.optimizer import _to_scalar
 
 from evaluate import ALL_LOOPS, ONE_LOOP, grouped, teacher_forced, teacher_forced_many, text_loss
 from slm.data import afar, as_tensor, chunks_used, fed, fixed_convs, fixed_stories, loader, loads, pointed
@@ -172,6 +174,89 @@ class Both:
             o.load_state_dict(s)
 
 
+def orthogonal(stacks, coefficients, steps, eps):
+    """(--muon-fused) torch.optim.Muon's Newton-Schulz (`torch.optim._muon._zeropower_via_newtonschulz`) for stacks of matrices of
+    one shape, (N, A, B) each: in bfloat16 as torch's, a matrix with more rows than columns transposed, each divided by its own
+    norm (at least eps), then `steps` times X <- a X + (b G + c G G) X with G = X X^T. -> the stacks, (N, A, B), bfloat16."""
+    a, b, c = coefficients
+    outs = []
+    for g in stacks:
+        x, tall = g.bfloat16(), g.size(-2) > g.size(-1)
+        if tall:
+            x = x.mT
+        x = x / x.norm(dim=(-2, -1), keepdim=True).clamp(min=eps)
+        for _ in range(steps):
+            gram = x @ x.mT
+            x = torch.baddbmm(x, torch.baddbmm(gram, gram, gram, beta=b, alpha=c), x, beta=a)
+        outs.append(x.mT if tall else x)
+    return outs
+
+
+class Muon(torch.optim.Muon):
+    """(--muon-fused) torch.optim.Muon with the same step in a few launches (20 November, a review's part 2, item 5: torch's step
+    loops over the matrices, about 22 launches each). Every matrix's momentum and nesterov in one call each, the decoupled
+    weight decay in one, Newton-Schulz on the matrices of one shape as one batch (`orthogonal`; compiled with `compiled`), the
+    step a shape at a time. The state is torch's (a momentum buffer a matrix): either optimizer loads the other's. A matrix with
+    no gradient is left exactly as it is, as torch's step leaves it: no momentum, no decay, no step. The same numbers as torch's
+    to rounding: a product of a batch is not always added up in the order of a product of one matrix."""
+
+    def __init__(self, params, compiled=False, **kw):
+        super().__init__(params, **kw)
+        self.orth = torch.compile(orthogonal, fullgraph=True, dynamic=False) if compiled else orthogonal
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        assert closure is None, "Muon (--muon-fused): no closure"
+        for group in self.param_groups:
+            ps = [p for p in group["params"] if p.grad is not None]
+            if not ps:
+                continue
+            for p in ps:
+                if "momentum_buffer" not in self.state[p]:
+                    self.state[p]["momentum_buffer"] = torch.zeros_like(p.grad, memory_format=torch.preserve_format)
+            grads, bufs = [p.grad for p in ps], [self.state[p]["momentum_buffer"] for p in ps]
+            lr, m = _to_scalar(group["lr"]), group["momentum"]
+            torch._foreach_lerp_(bufs, grads, 1 - m)
+            ups = torch._foreach_lerp(grads, bufs, m) if group["nesterov"] else bufs
+            torch._foreach_mul_(ps, 1 - lr * group["weight_decay"])
+            shapes = {}  # (shape, its adjusted rate) -> the matrices of it
+            for i, p in enumerate(ps):
+                shapes.setdefault((p.shape, _adjust_lr(lr, group["adjust_lr_fn"], p.shape)), []).append(i)
+            outs = self.orth([torch.stack([ups[i] for i in ix]) for ix in shapes.values()], group["ns_coefficients"], group["ns_steps"], group["eps"])
+            for ((_, rate), ix), o in zip(shapes.items(), outs):
+                mine = [ps[i] for i in ix]
+                torch._foreach_add_(mine, list(o.to(mine[0].dtype, memory_format=torch.contiguous_format).unbind(0)), alpha=-rate)
+
+
+def fits(opt, saved):
+    """(a second stage, --carry-optim) Why the optimizer state `saved` (optim.pt's "opt") is not this run's optimizer's, or None
+    where it fits: AdamW and Muon, each of its kind, the same groups of the same numbers of weights, every running average of its
+    weight's shape."""
+    if not isinstance(saved, list) or len(saved) != len(opt.opts):
+        return "it holds AdamW's state alone (a checkpoint from before the design)"
+    for o, s in zip(opt.opts, saved):
+        name = type(o).__name__
+        if not all(set(g) == set(o.param_groups[0]) for g in s["param_groups"]):
+            return f"its {name}'s groups are not a {name}'s"
+        sizes, held = [len(g["params"]) for g in o.param_groups], [len(g["params"]) for g in s["param_groups"]]
+        if sizes != held:
+            return f"its {name} has groups of {held} weights, this run's of {sizes}"
+        for p, i in zip([p for g in o.param_groups for p in g["params"]], [i for g in s["param_groups"] for i in g["params"]]):
+            for k, v in s["state"].get(i, {}).items():
+                if torch.is_tensor(v) and v.ndim and v.shape != p.shape:
+                    return f"its {name}'s {k} is of shape {tuple(v.shape)} for a weight of shape {tuple(p.shape)}"
+    return None
+
+
+def carry(opt, saved):
+    """(a second stage, --carry-optim) The first stage's optimizer state `saved` (it `fits`) loaded into this run's `opt`. Only the
+    state is carried: the settings (the rate, decay, betas, ...) stay this run's (`load_state_dict` would take the saved ones)."""
+    settings = [{k: v for k, v in g.items() if k != "params"} for g in opt.param_groups]
+    opt.load_state_dict(saved)
+    for g, mine in zip(opt.param_groups, settings, strict=True):
+        g.update(mine)
+
+
 def wsd(step, steps, share):
     """The learning rate's factor after the warm-up: 1 until the last `share` of `steps`, then a line down to 0.1 (the
     user's design: "lr stays stable through stage 1 and stage 2 and only decays in final 20% of stage 2")."""
@@ -211,6 +296,10 @@ def main(argv=None, carried=None):
     ap.add_argument("--resume", help="checkpoint to continue from (weights, and its vocabulary if it has one)")
     ap.add_argument("--start-step", type=int, default=0,
                     help="with --resume: the checkpoint's step, to carry on that run (its learning-rate schedule and curriculum) rather than start a new one")
+    ap.add_argument("--carry-optim", action=argparse.BooleanOptionalAction, default=True,
+                    help="a second stage (--resume without --start-step) carries the first stage's optimizer from the optim.pt beside the "
+                         "checkpoint, with no warm-up: the rate is --lr from the first step (20 November). Where it is missing or does not "
+                         "fit (an older checkpoint), a fresh optimizer with the warm-up. --no-carry-optim: a fresh one always")
     ap.add_argument("--stop-at", type=int, default=0, help="stop after this step, with the schedule still laid out for --steps")
     ap.add_argument("--expand", type=int, help="size of the overlay's expanded key space (0 = off). Default: 4096 for a new model, a checkpoint's own")
     ap.add_argument("--words", default=str(HERE / "slm" / "words.txt"),
@@ -340,6 +429,12 @@ def main(argv=None, carried=None):
                     "mode reduce-overhead): the same kernels, fewer launches (SLM.compile_conv)")
     ap.add_argument("--compile-prelude", action=argparse.BooleanOptionalAction, default=True,
                     help="compile the blocks before the loop too, for training (the same numbers, timed 20 November)")
+    ap.add_argument("--compile-coda", action=argparse.BooleanOptionalAction, default=True,
+                    help="compile the blocks after the loop too, for training (SLM.quick_coda, quick_finals, quick_mixed; 20 November)")
+    ap.add_argument("--muon-fused", action=argparse.BooleanOptionalAction, default=True,
+                    help="Muon's step with torch.optim.Muon's math in a few launches (train.Muon: the matrices of one shape as one batch; "
+                         "20 November). --no-muon-fused: torch.optim.Muon's own step")
+    ap.add_argument("--compile-muon", action="store_true", help="with --muon-fused, on a GPU: its Newton-Schulz compiled too (a switch, to be timed on the card)")
     ap.add_argument("--compile-workers", type=int, default=1,
                     help="processes that compile the kernels at a start. 1 is the home machine's limit (each is a process of its own; one "
                          "for every core ran 15 GB of memory out). Where memory is free, 8 take about a quarter off a cold start "
@@ -410,7 +505,7 @@ def main(argv=None, carried=None):
     assert not (cfg.mem_gate and dev == "cuda" and a.compile == "whole"), "a read gate (Config.mem_gate) counts its reads in Python: not in the whole pass compiled"
     if a.compile != "off" and dev == "cuda" and model.quick is None and model.conv is None:  # (a carried model is compiled already)
         model.compile_conv(workers=a.compile_workers, whole=a.compile == "whole", rows=a.compile_rows, dynamic=True if a.compile_dynamic else None, prelude=a.compile_prelude,
-                           graphs=a.compile_graphs)
+                           graphs=a.compile_graphs, coda=a.compile_coda)
     assert model.n_params() <= 1_500_000, model.n_params()  # the target is about a million, not a hard cap (the design: 1,400,104)
     print(f"{model.n_params():,} base weights, {len(tok):,} word tokens, on {dev}")
     if cfg.id_dim:
@@ -432,7 +527,9 @@ def main(argv=None, carried=None):
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": a.wd}, {"params": rest, "weight_decay": 0.0}],
                             lr=a.lr, betas=(0.9, 0.95), fused=dev == "cuda")
     assert hidden and all(p.ndim == 2 for _, p in hidden)
-    opt = Both(opt, torch.optim.Muon([p for _, p in hidden], lr=a.lr, weight_decay=a.wd, adjust_lr_fn="match_rms_adamw"))
+    muon = dict(lr=a.lr, weight_decay=a.wd, adjust_lr_fn="match_rms_adamw")
+    opt = Both(opt, Muon([p for _, p in hidden], compiled=a.compile_muon and dev == "cuda" and a.compile != "off", **muon) if a.muon_fused else
+               torch.optim.Muon([p for _, p in hidden], **muon))  # (--muon-fused: torch's step in few launches)
     print(f"Muon for {len(hidden)} hidden matrices ({sum(p.numel() for _, p in hidden):,} weights), AdamW for "
           f"{sum(p.numel() for p in decay + rest):,} (with the word rows); the learning rate {a.lr:g} after a warm-up of {a.warmup} "
           f"steps, falling to a tenth from step {(1 - fall) * a.steps:.0f} of {a.steps}", flush=True)
@@ -459,11 +556,21 @@ def main(argv=None, carried=None):
         held_stories, story_chars = fixed_stories(Corpus(a.stories_eval or a.stories.replace("train", "valid")), 256, 512, cfg.chunk, tok)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    kept = Path(a.resume).with_name("optim.pt") if a.start_step else None  # the optimizer's running averages, if that run saved them
+    kept = Path(a.resume).with_name("optim.pt") if a.start_step or second and a.carry_optim else None  # the optimizer's running averages, if that run saved them
     saved = torch.load(kept, map_location="cpu") if kept and kept.exists() else None
     restored = bool(saved and saved["step"] == a.start_step and isinstance(saved["opt"], list))  # (AdamW's alone, of before the design: not)
     if restored:
         opt.load_state_dict(torch.load(kept, map_location=dev)["opt"])
+    if second and a.carry_optim:  # a second stage carries the first stage's optimizer as it ended, at the checkpoint's step (20 November: until
+        # then it began with empty averages, no momentum and a fresh warm-up; a review of that day, part 1, item 2)
+        at = torch.load(a.resume, map_location="cpu").get("step")
+        why = ("there is none beside the checkpoint" if saved is None else fits(opt, saved["opt"]) if saved["step"] == at else
+               f"it is of step {saved['step']} and the checkpoint of step {at}")
+        if why is None:
+            carry(opt, torch.load(kept, map_location=dev)["opt"])
+            restored = True
+        print(f"the optimizer carried from {kept} (step {at}): no warm-up, the rate {a.lr:g} from the first step" if why is None else
+              f"a fresh optimizer, with a warm-up of {a.warmup} steps: {kept}: {why}", flush=True)
 
     t0, seen, lap = time.time(), 0, (time.time(), 0)
     boost = {**TRAIN, **{name: int(weight) for name, weight in (item.split("=") for item in a.boost)}}
@@ -526,7 +633,7 @@ def main(argv=None, carried=None):
             calm = torch.ones_like(calm)
         elif not quiet:  # a batch in which no token can be calm (tasks only, --explore story=0): nothing of `calm` is worked out (19 November)
             calm = None
-        # A run carried on without its optimizer state eases back in over 50 steps.
+        # A run carried on without its optimizer state eases back in over 50 steps (one with it, and the second stage with --carry-optim, does not).
         ramp = 1.0 if restored else (step - a.start_step) / (50 if a.start_step else a.warmup)
         lr = a.lr * min(ramp, wsd(step, a.steps, fall))
         for group in opt.param_groups:

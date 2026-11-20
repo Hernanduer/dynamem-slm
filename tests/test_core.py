@@ -3294,3 +3294,152 @@ def test_a_test_copys_checkpoint_loads_where_it_holds_the_adopted_coda(tmp_path)
         else:
             with pytest.raises(AssertionError):
                 load(str(tmp_path / "plain" / "model.pt"))
+
+
+def test_a_coda_s_finals_its_calm_batches_and_its_chain_rows_take_less_work_for_the_same_numbers():
+    """(20 November, a review's part 2, items 1, 2, 4) The coda's keys|values of the final states are each block's `Block.keys`
+    of its input, the blocks run in turn; in a batch of stories in which every token stops after its first pass `forward` gives
+    the passes' states as a view of the final states, and the loss and every gradient are those of the passes' states as a
+    stack (the mixed attention over the finals), to rounding; and a loss with chains (whose chain rows of the coda now run
+    without a gradient) is still the plain computation (`test_the_loss_with_a_coda_is_the_plain_computation`)."""
+    torch.manual_seed(0)
+    m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, n_pre=2, kv_heads=2, coda=2,
+                         coda_mlp=64, coda_n_head=2, coda_kv_heads=1, relu2=True, no_m=True, fed_once=True))
+    x, cis = torch.randn(2, 64, 48, dtype=torch.double), rope(0, 64, m.c.hd, "cpu")
+    want, y = [], x
+    for blk in m.coda:
+        want.append(blk.keys(y, cis)[1])
+        y = blk(y, cis, m.c.chunk)
+    assert all(torch.allclose(g, w, atol=1e-12) for g, w in zip(m._coda_finals(x, cis), want, strict=True))
+    with torch.no_grad():
+        m.halt.bias.fill_(30.0)  # every token stops after its first pass
+    idx = torch.randint(0, 256 + 50, (3, 64))
+    idx[idx >= 256] += VOCAB - 256
+    idx[2, 40:] = PAD
+    weight, think = torch.rand(3, 64, dtype=torch.double) * (idx != PAD), torch.zeros(3, 64, dtype=torch.bool)
+    calm = torch.ones(3, 64, dtype=torch.bool)
+    forward, got, views = m.forward, [], []
+
+    def stacked(*a, **kw):  # the passes' states as a stack, as before
+        out = forward(*a, **kw)
+        views.append(out[-1][0].stride(0) == 0)
+        return out[:-1] + [(out[-1][0].contiguous(), out[-1][1])]
+    for f in (forward, stacked):
+        m.forward = f
+        m.zero_grad()
+        torch.manual_seed(1)
+        loss, _ = m.loss(idx, weight, think, p_seq=0.0, p_think=0.0, regret=4.0, rest=True, calm=calm, calm_cost=0.02, fed_rows=torch.zeros(0, 3, dtype=torch.long),
+                         point_rows=torch.zeros(0, 3, dtype=torch.long))
+        loss.backward()
+        got.append((loss.item(), {name: p.grad.clone() for name, p in m.named_parameters() if p.grad is not None}))
+    m.forward = forward
+    assert views == [True]
+    assert got[0][0] == pytest.approx(got[1][0], rel=1e-12) and got[0][1].keys() == got[1][1].keys()
+    for name, grad in got[1][1].items():
+        assert torch.allclose(got[0][1][name], grad, atol=1e-12 * max(1.0, grad.abs().max().item())), name
+
+
+def test_the_fused_muon_step_is_torchs():
+    """(train.py --muon-fused; 20 November) `train.Muon` against torch.optim.Muon over 25 steps, with train.py's settings, on
+    matrices of several shapes (two of one shape, wide and tall ones), one of which has no gradient on every third step: the same
+    weights to rounding (Newton-Schulz in bfloat16, a batch's products against single ones), a matrix with no gradient left
+    exactly as it was, and the state saved by either loads in the other."""
+    import train
+    torch.manual_seed(0)
+    shapes = [(32, 48), (32, 48), (64, 32), (16, 16), (48, 96)]
+    ws = [torch.randn(s) * 0.05 for s in shapes]
+    pt, pf = [torch.nn.Parameter(w.clone()) for w in ws], [torch.nn.Parameter(w.clone()) for w in ws]
+    kw = dict(lr=2e-3, weight_decay=0.1, adjust_lr_fn="match_rms_adamw")
+    ot, of = torch.optim.Muon(pt, **kw), train.Muon(pf, **kw)
+    moved = 0.0
+    for step in range(25):
+        for a, b in zip(pt, pf):
+            a.grad = None
+            b.grad = None
+        for i, (a, b) in enumerate(zip(pt, pf)):
+            if i == 2 and step % 3 == 2:
+                continue  # no gradient: left as it is
+            g = torch.randn(a.shape)
+            a.grad, b.grad = g.clone(), g.clone()
+        held = pf[2].detach().clone()
+        ot.step()
+        of.step()
+        if step % 3 == 2:
+            assert torch.equal(pf[2].detach(), held)
+        moved = max(moved, max((a - w).abs().max().item() for a, w in zip(pt, ws)))
+    worst = max((a - b).abs().max().item() for a, b in zip(pt, pf))
+    assert worst <= 1e-2 * moved, (worst, moved)
+    for a, b in zip(pt, pf):
+        assert torch.equal(ot.state[a]["momentum_buffer"], of.state[b]["momentum_buffer"])
+    again = train.Muon([torch.nn.Parameter(w.clone()) for w in ws], **kw)
+    again.load_state_dict(ot.state_dict())
+    back = torch.optim.Muon([torch.nn.Parameter(w.clone()) for w in ws], **kw)
+    back.load_state_dict(of.state_dict())
+    for o in (again, back):
+        assert all(torch.equal(o.state[p]["momentum_buffer"], ot.state[q]["momentum_buffer"]) for p, q in zip(o.param_groups[0]["params"], pt))
+
+
+def test_the_pointers_matrices_get_no_gradient_where_nothing_is_pointed_at():
+    """(Muon's spot, aim, after; 20 November, a review's part 1, item 1) After the backward of a batch without places (a batch of
+    stories) and of one with them, no weight Muon trains has a gradient that is zero and not None: the pointer's three get none
+    where nothing was pointed at (AdamW's weights of the pointer the zero, as before), real ones where something was."""
+    import train
+    from slm.tok import ASST, USER
+    torch.manual_seed(0)
+    m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, small_emb=True, dw=16, id_dim=8, slots=2, feed=True, point=16, ahead=True,
+                         nowhere=True, after_spot=True, no_m=True, n_pre=2, coda=1, fed_once=True, mem_gate=True))
+    muon = [(name, p) for name, p in m.named_parameters() if train.MUON.fullmatch(name)]
+    pointer = {"spot.weight", "aim.weight", "after.weight"}
+    idx = torch.randint(0, 256 + 50, (3, 64))
+    idx[idx >= 256] += VOCAB - 256
+    idx[:, 0], idx[:, 9] = USER, ASST
+    weight = torch.rand(3, 64, dtype=torch.double) * (idx != PAD)
+    none = torch.zeros(0, 3, dtype=torch.long)
+    story = dict(think=torch.zeros(3, 64, dtype=torch.bool), p_seq=0.0, rest=True, calm=torch.ones(3, 64, dtype=torch.bool), fed_rows=none, point_rows=none)
+    task = dict(think=torch.rand(3, 64) < 0.5, p_seq=0.5, thoughts=torch.where(torch.rand(3, m.c.max_loops - 1, 2, 64) < 0.15, torch.randint(0, 256, (3, m.c.max_loops - 1, 2, 64)), -1),
+                points=places(3, m.c.max_loops - 1, 64, 16))
+    for kind, batch in (("story", story), ("task", task)):
+        m.zero_grad(set_to_none=True)
+        torch.manual_seed(1)
+        loss, _ = m.loss(idx, weight, regret=4.0, calm_cost=0.02, read_cost=1e-3, **batch)
+        loss.backward()
+        for name, p in muon:
+            assert p.grad is None or p.grad.any(), (kind, name)
+            assert (p.grad is None) == (kind == "story" and name in pointer), (kind, name)
+        adamw = [getattr(m, n) for n in ("none", "aim_gain", "spot_gain", "aim_scale") if hasattr(m, n)]
+        assert adamw and all(p.grad is not None and bool(p.grad.any()) == (kind == "task") for p in adamw), kind
+
+
+def test_a_second_stage_carries_the_optimizer_where_it_fits():
+    """(train.py --carry-optim, the default; 20 November, a review's part 1, item 2) The state of AdamW and Muon as train.py
+    builds them, saved after two steps, fits the second stage's optimizers and loads equal to what was saved (this run's
+    settings kept); a state of AdamW alone, of other groups or of other shapes does not fit, and says why."""
+    import train
+    torch.manual_seed(0)
+
+    def build(model, wd=0.05):
+        hidden = [p for name, p in model.named_parameters() if train.MUON.fullmatch(name)]
+        decay = [p for name, p in model.named_parameters() if p.ndim >= 2 and name != "vocab" and not train.MUON.fullmatch(name)]
+        rest = [p for name, p in model.named_parameters() if p.ndim < 2 or name == "vocab"]
+        opt = torch.optim.AdamW([{"params": decay, "weight_decay": wd}, {"params": rest, "weight_decay": 0.0}], lr=2e-3, betas=(0.9, 0.95))
+        return train.Both(opt, train.Muon(hidden, lr=2e-3, weight_decay=wd, adjust_lr_fn="match_rms_adamw"))
+    kw = dict(words=50, in_proj=True, small_emb=True, dw=16, id_dim=8, slots=2, feed=True, point=16, after_spot=True, no_m=True, n_pre=2, coda=1)
+    first = SLM(small(**kw))
+    opt = build(first)
+    for _ in range(2):
+        for p in first.parameters():
+            p.grad = torch.randn_like(p)
+        opt.step()
+    saved = opt.state_dict()
+    again = build(SLM(small(**kw)), wd=0.1)
+    assert train.fits(again, saved) is None
+    train.carry(again, saved)
+    old = [p for g in opt.param_groups for p in g["params"]]
+    new = [p for g in again.param_groups for p in g["params"]]
+    states = lambda o, ps: [o.opts[0].state[p] if p in o.opts[0].state else o.opts[1].state[p] for p in ps]
+    for a, b in zip(states(opt, old), states(again, new), strict=True):
+        assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+    assert [g["weight_decay"] for g in again.param_groups] == [0.1, 0.0, 0.1]  # this run's settings
+    assert "AdamW's state alone" in train.fits(build(SLM(small(**kw))), saved[0])
+    assert "groups of" in train.fits(build(SLM(small(**dict(kw, coda=0)))), saved)
+    assert "of shape" in train.fits(build(SLM(small(**dict(kw, kv_heads=2)))), saved)
