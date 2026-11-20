@@ -65,22 +65,22 @@ def fill(model, way, n):
 
 @torch.no_grad()
 def score(model, data, labels, thr=0.5, batch=16):
-    """`hops.score`'s "gate" column, the one this probe reads: is each turn right with the gate deciding, as `hops.score`
-    finds it (a pass over the conversation with `deep`, the eight passes and no more). -> per label: right turns ("gate")
-    and turns ("n").
+    """Is each turn right with the gate deciding, as the model is used: a pass over the conversation in which a token
+    whose gate and thought say go on runs past the eighth pass, up to the model's cap (`SLM.beyond`), as `evaluate.py`'s
+    columns and a conversation do. -> per label: right turns ("gate") and turns ("n").
 
-    Not `hops.score` itself (until 19 November): it also ran every token through every pass, for its other columns, and
-    scored every position at every pass against the whole table; this probe read none of that. Here the pass looks after
-    each pass whether a token is still running (`rest`: the passes after the last one change nothing that is read), and
-    only the positions whose next token is to be produced are scored. The same right and wrong turns (build/es1)."""
+    Until 19 November this was `hops.score`'s "gate" column, read from a pass with `deep`, which ends every token at the
+    eighth pass: on a model with a cap of 100 a turn whose answer needs a later pass was scored on a cut answer (1 turn
+    of about 370 on `exp-mxh-sf-g0`; the user: "fix the scorer even if it's only .3%"). Only the positions whose next
+    token is to be produced are scored, and the pass ends when no real token is still running."""
     dev, out = next(model.parameters()).device, Counter()
     conv = data[0]
     for s in range(0, len(conv), batch):
         idx, mask, _, turn = conv[s:s + batch, :4].to(dev).long().unbind(1)
         told = mask[:, 1:] > 0  # positions whose next token the model has to produce
-        h, _, _, table, *_ = model(idx, thr=thr, deep=True, rest=True)
+        states, info = model(idx, thr=thr, head=False)
         b, t = told.nonzero().unbind(1)
-        wrong = torch.zeros_like(told).index_put((b, t), F.linear(h[-1][b, t], table).argmax(-1) != idx[b, t + 1])
+        wrong = torch.zeros_like(told).index_put((b, t), F.linear(states[b, t], info["table"]).argmax(-1) != idx[b, t + 1])
         for i in range(len(idx)):
             bad = set(turn[i, 1:][wrong[i]].tolist())
             for j, label in enumerate(labels[s + i], 1):
