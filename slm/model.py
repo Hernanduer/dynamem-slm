@@ -51,6 +51,7 @@ import torch.nn.functional as F
 from .layers import RMSNorm, wide
 from .layers import QK_TOP, Block, relu2, rope  # (moved: all still importable from here)
 from .head import HEAD, SOFT, _Head, _soft  # (the same objects: `compile_conv` and train.py set their entries)
+from .memory import Pending
 from .memory import BLOCK, Loaded, Overlay, _Pairs, _Shared, _Top, compact_sets, exact, nearby_rows_scatter  # (moved: all still importable from here)
 from .tok import ASST, BOS, BYTES, END, EOT, ERR, PAD, RES, USER, VOCAB, Vocab
 from .cache import Window
@@ -1725,14 +1726,10 @@ class SLM(nn.Module):
                 {"tok": tok.detach(), "halt": halt.detach(), "says": says.detach(), "write": write.detach()})
 
     def init_state(self, B, device):
-        c, kw = self.c, {"device": device, "dtype": self.emb.weight.dtype}
-        code = (torch.zeros(B, 1, c.active, dtype=torch.long, device=device), torch.zeros(B, 1, c.active, **kw)) if c.expand else torch.zeros(B, 1, c.dk, **kw)
         return {
             "pos": 0,                                   # tokens consumed
-            **Window.fresh(len(self.pre) + len(self.loop) + c.coda),  # the window's entries (slm/cache.py)
-            "dM": torch.zeros(B, c.expand or c.dk, c.dv, **kw),  # the overlay
-            "key": (torch.zeros(B, 1, c.dk, **kw), code),  # previous token's query and key code, in the form `Overlay.code` gives
-            "buf": [],                                  # this chunk's pending writes: keys, values, gates, per token
+            **Window.fresh(len(self.pre) + len(self.loop) + self.c.coda),  # the window's entries (slm/cache.py)
+            **Pending.fresh(self.c, B, device, self.emb.weight.dtype),  # the memory's: the overlay, the key before, the chunk's writes (slm/memory.py)
             "passes": 0,                                # loop passes spent on real tokens, for reporting
             "tokens": 0,                                # real (non-padding) tokens consumed
         }
@@ -1753,13 +1750,16 @@ class SLM(nn.Module):
         with `point` the prelude's state and its key for being pointed at) is computed once and
         kept in the state, a token a slot: `Window` (slm/cache.py) owns the slots, the passes
         after the first `max_loops` that a few tokens ran (`st["deep"]`), the keys|values of the
-        passes a stream did not run, and the slide at a chunk's end.
+        passes a stream did not run, and the slide at a chunk's end. What a token reads and writes of the memory is kept in
+        the state too: `Pending` (slm/memory.py) owns the overlay, the chunk's writes so far, the read of them inside the
+        chunk (`Config.near`) and their fold into the overlay at the chunk's end; `step` keeps the order of the passes.
         With a `coda` its blocks run once a token, on every stream's final state when the last
         stream has stopped, and keep one pass of keys|values each, after the loop's: a later
         token's coda reads this one's finished state, as `forward` reads it."""
         c, first, table = self.c, len(self.pre), self.table()
         B, C, D, top = len(tok), c.chunk, c.max_loops, c.top
         win = Window(st, B, C, D, top, first, len(self.loop), tok.device)  # this token's slot in every buffer of the window: `win.n`
+        pend = Pending(self.mem, st, C, overlay, c.near)  # the overlay, the chunk's writes, and what this token reads of them
 
         cis = rope(st["pos"], 1, c.hd, tok.device)
         x = F.embedding(tok, self.table(read=True))[:, None]
@@ -1799,10 +1799,7 @@ class SLM(nn.Module):
                     rd, yr = (few, y) if k is None else (few.index_select(0, k), y.index_select(0, k))
                     if len(rd):
                         h, q, code = self.mem.query(yr)
-                        got = self.mem.pick(q[:, 0], self.mem.each(code, lambda part: part[:, 0]), st["dM"], rd)[:, None]
-                        if c.near and overlay and near is not None:
-                            writes, weigh, err = near
-                            got = got + self.mem.o(self.mem.nearby_now(code, self.mem.each(writes, lambda part: part.index_select(0, rd)), weigh.index_select(0, rd), err.index_select(0, rd)))
+                        got = pend.pick(q, code, rd)
                         y = yr + got if k is None else y.index_copy(0, k, yr + got)
                     x = x.index_copy(0, few, y.to(x.dtype))
             else:
@@ -1817,18 +1814,11 @@ class SLM(nn.Module):
                 if bare and few is None:
                     x = torch.where(on, y, x)
             elif r == 0:
-                new = (*st["key"], *self.mem.record(h, real))
-                if c.near and overlay:  # what the chunk's tokens so far would write, for this token to read (`Overlay.inside`)
-                    near = self.mem.near_now(st["near"]) if st.get("near") else None
-                    st["near"] = self.mem.near_add(st.get("near"), new[1], new[3], self.mem.miss(new[0], new[1], new[2], st["dM"]), C)
-                st["buf"].append(new)
-                st["key"] = (q, code)  # a sparse code stays sparse: the chunk's write then touches its few rows only
+                pend.file(h, q, code, real)  # this token's write, kept for the chunk's end
             if few is None and not bare and shut is not None and not shut.any():
                 x = torch.where(on, y, x)  # (E2) no stream reads at this pass
             elif few is None and not bare:
-                got = self.mem.read(q, code, st["dM"])
-                if c.near and overlay and near is not None:
-                    got = got + self.mem.o(self.mem.nearby_now(code, *near))
+                got = pend.read(q, code)
                 x = torch.where(on, y + (got if shut is None else got * shut), x)
             st["passes"] = st["passes"] + (active & real).sum()
             if "each" in st:
@@ -1869,12 +1859,7 @@ class SLM(nn.Module):
                 got += [got[-1].new_full(got[-1].shape, -1)] * (top - 1 - (len(got) - had))
         st["pos"] += 1
         if st["pos"] % C == 0:  # chunk full: fold it into the overlay and slide the windows
-            if overlay:
-                join = lambda parts: torch.cat(parts, 1)
-                kq, kz, v, g = zip(*st["buf"])
-                kz = tuple(map(join, zip(*kz))) if isinstance(kz[0], tuple) else join(kz)
-                st["dM"] = self.mem.consolidate(st["dM"], join(kq), kz, join(v), join(g))
-            st["buf"], st["near"] = [], None
+            pend.end()
             win.slide()  # with both halves full, the chunk just read is the chunk before from here on
         if isinstance(head, torch.Tensor):  # the streams that take the model's next token alone
             return F.linear(self.norm(x.index_select(0, head)), table)[:, 0]

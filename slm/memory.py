@@ -1,7 +1,8 @@
 """The overlay memory, `SLM.mem` of `slm.model` (registered there as `mem`, so a checkpoint's keys are those of before):
 `Overlay`, which owns addressing (`query`, `code`), recall (`read`, `pick`, `out`, the read inside a chunk: `inside`,
 `nearby`) and consolidation (`consolidate`, `plan`, `write`); the memory sets as training loads them (`Loaded`,
-`compact_sets`, `nearby_rows_scatter`); and the custom autograd operations the memory uses (`_Top`, `_Shared`, `_Pairs`).
+`compact_sets`, `nearby_rows_scatter`); the memory of `SLM.step`, a token a call (`Pending`); and the custom autograd
+operations the memory uses (`_Top`, `_Shared`, `_Pairs`).
 Moved here unchanged from slm/model.py (20 November: docs/reviews/2026-11-20-cleanup-astra.md, item 1); every name is
 still importable from `slm.model`. `BLOCK` is read here: a test that changes it changes `slm.memory.BLOCK`."""
 import functools
@@ -526,6 +527,72 @@ class Overlay(nn.Module):
         step = scale * (v - (slow + back))
         add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
         return laid.index_add(0, rows.flatten(), add).view(B, K, dv)
+
+
+class Pending:
+    """`SLM.step`'s memory for one call, one token a stream, kept in the state of `SLM.init_state` (its entries "dM", "key",
+    "buf" and "near" are this class's; `fresh` makes the first three): the overlay; the query and key code of each stream's
+    token before, to which this token's value is bound; the chunk's writes so far, folded into the overlay at its end
+    (`end`); and with `Config.near` what they would write, for a later token of the chunk to read (`Overlay.near_add`).
+    `SLM.step` keeps the order of the passes: `file` at pass 0, `read` or `pick` at a pass, `end` after a chunk's last
+    token. Moved out of `SLM.step` on 20 November: the same operations, in the same order."""
+
+    def __init__(self, mem, st, C, overlay, near):
+        """mem: the model's `Overlay`; st: the state; C: the chunk; overlay: whether the overlay is kept (False: nothing
+        is written, and nothing read inside the chunk); near: `Config.near`."""
+        self.mem, self.st, self.C, self.overlay = mem, st, C, overlay
+        self.inside = near and overlay  # this token reads what the chunk's tokens before it would write (`Overlay.inside`) ...
+        self.near = None                # ... as `Overlay.near_now` gives it, from pass 0 (`file`) on
+
+    @staticmethod
+    def fresh(c, B, device, dtype):
+        """The memory's entries of a new state of B streams (`SLM.init_state`), for a model of config c; "near" is added
+        at the first token that reads inside its chunk."""
+        kw = {"device": device, "dtype": dtype}
+        code = (torch.zeros(B, 1, c.active, dtype=torch.long, device=device), torch.zeros(B, 1, c.active, **kw)) if c.expand else torch.zeros(B, 1, c.dk, **kw)
+        return {
+            "dM": torch.zeros(B, c.expand or c.dk, c.dv, **kw),  # the overlay
+            "key": (torch.zeros(B, 1, c.dk, **kw), code),  # previous token's query and key code, in the form `Overlay.code` gives
+            "buf": [],                                  # this chunk's pending writes: keys, values, gates, per token
+        }
+
+    def file(self, h, q, code, real):
+        """Pass 0: what this token writes (from h, the normed state `Overlay.query` gave; a shut gate where not `real`),
+        bound to the key of the token before it and kept for the chunk's end; its own query and code q, code are the key
+        of the next token's write. With `inside`, what the chunk's tokens before it would write is taken first."""
+        mem, st = self.mem, self.st
+        new = (*st["key"], *mem.record(h, real))
+        if self.inside:  # what the chunk's tokens so far would write, for this token to read (`Overlay.inside`)
+            self.near = mem.near_now(st["near"]) if st.get("near") else None
+            st["near"] = mem.near_add(st.get("near"), new[1], new[3], mem.miss(new[0], new[1], new[2], st["dM"]), self.C)
+        st["buf"].append(new)
+        st["key"] = (q, code)  # a sparse code stays sparse: the chunk's write then touches its few rows only
+
+    def read(self, q, code):
+        """A pass's read, every stream: the overlay, and with `inside` the chunk's earlier writes -> (B, 1, d)."""
+        got = self.mem.read(q, code, self.st["dM"])
+        if self.near is not None:
+            got = got + self.mem.o(self.mem.nearby_now(code, *self.near))
+        return got
+
+    def pick(self, q, code, rows):
+        """`read` for the streams `rows` alone (a pass that the others did not run): q, code theirs -> (len(rows), 1, d)."""
+        mem = self.mem
+        got = mem.pick(q[:, 0], mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]
+        if self.near is not None:
+            writes, weigh, err = self.near
+            got = got + mem.o(mem.nearby_now(code, mem.each(writes, lambda part: part.index_select(0, rows)), weigh.index_select(0, rows), err.index_select(0, rows)))
+        return got
+
+    def end(self):
+        """At a chunk's end: its writes folded into the overlay (one `Overlay.consolidate` step), and a new chunk begun."""
+        st = self.st
+        if self.overlay:
+            join = lambda parts: torch.cat(parts, 1)
+            kq, kz, v, g = zip(*st["buf"])
+            kz = tuple(map(join, zip(*kz))) if isinstance(kz[0], tuple) else join(kz)
+            st["dM"] = self.mem.consolidate(st["dM"], join(kq), kz, join(v), join(g))
+        st["buf"], st["near"] = [], None
 
 
 class Loaded:
