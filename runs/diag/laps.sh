@@ -18,6 +18,8 @@
 # thousands of tokens a second, the median of laps 3 on, the same against the first LABEL lap by lap, the peak, the loss of
 # the last step line (equal across folders if the change is exact), the host's load when the lap began and the share of
 # the lap during which another job was on the card (the machine is shared: a lap waits up to 3 minutes for a free card).
+# It also says when a lap drew other batches than the first LABEL's (20 November: the mix-setting evaluation came out
+# differently between two starts of the same code); such a lap is compared by its batch counts, not lap by lap.
 R=/home/lucas/agents/slm; PY=$R/.venv/bin/python; ST=$R/data/mix/mix1-train.txt
 OUT=$1; FIRST=$2; STEPS=$3; shift 3
 case "$OUT" in /*) ;; *) OUT=$PWD/$OUT ;; esac      # a lap runs from inside its code folder: both paths must be whole
@@ -68,7 +70,7 @@ import re, statistics, sys
 out = sys.argv[1]
 runs = [l.split() for l in open(out + "/order.txt")]
 for stage in "12":
-    first = None
+    first = None; fsig = None
     print(f"--- stage {stage}: thousands of tokens a second over 100 steps, lap by lap; the median and the ratios are of laps 3 on")
     for name, l1, l5, l15, t in runs:
         if not name.endswith("-s" + stage): continue
@@ -76,6 +78,11 @@ for stage in "12":
         laps = [int(m.group(1)) for l in lines for m in [re.search(r"(\d+)k over the last 100", l)] if m]
         if len(laps) < 3: print(f"{name}: {len(laps)} step lines: no laps (see {out}/{name}.log)"); continue
         if first is None: first = laps
+        # the task and story batches of every 100 steps (the swap line): two laps that differ here drew other batches (the
+        # evaluation that sets the mix can come out differently between two starts), and their ratios are not lap by lap
+        sig = re.findall(r"swap: task batches (\d+):.*?story batches (\d+):", open(f"{out}/{name}.log", errors="replace").read())
+        if fsig is None: fsig = sig
+        same = "batches ?" if not sig else "the first's batches" if sig == fsig else "OTHER BATCHES than the first: compare by runs/diag/laps_bytype.py"
         peak = re.search(r"peak ([0-9.]+) GB", lines[-1]); loss = re.search(r"loss +([0-9.]+)", lines[-1])
         med = statistics.median(laps[2:])
         pair = [100.0 * a / b - 100 for a, b in zip(laps[2:], first[2:])]
@@ -85,5 +92,5 @@ for stage in "12":
         except OSError:
             shared = "?"
         print(f"{name:>16}: {' '.join(f'{x:4d}' for x in laps)} | median {med:6.1f}k | against the first {statistics.median(pair):+5.1f}% "
-              f"({' '.join(f'{p:+.0f}' for p in pair)}) | peak {peak.group(1) if peak else '?'} GB | last loss {loss.group(1) if loss else '?'} | load {l1} at {t} | another job on the card {shared}")
+              f"({' '.join(f'{p:+.0f}' for p in pair)}) | peak {peak.group(1) if peak else '?'} GB | last loss {loss.group(1) if loss else '?'} | load {l1} at {t} | another job on the card {shared} | {same}")
 PYEOF
