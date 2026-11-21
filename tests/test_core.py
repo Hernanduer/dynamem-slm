@@ -2825,6 +2825,32 @@ def test_scoring_runs_only_what_it_needs():
     assert torch.allclose(some, whole[at[:, 0], at[:, 1]], atol=1e-9)  # the logits for the token after each asked position
 
 
+def test_a_list_with_endings_gives_a_regular_form_as_its_word_and_the_ending():
+    """(slm/tok.py, 21 November, D173; the user: "build the middle path along with a 16k table") A word list may end with
+    endings ("-s", "-ed", "-ing", "-er", "-est", "-ly"): a run of letters that is no listed word but a listed word with an
+    ending by the plain rules of spelling (`inflect`) is the word's token and the ending's, and decodes to itself; a form
+    the list holds whole stays one token; anything else is bytes, as before. A list without endings is as it was."""
+    from slm.tok import CAP, ENDINGS, inflect
+    rules = {("stop", "-ed"): "stopped", ("make", "-ing"): "making", ("see", "-ing"): "seeing", ("die", "-ing"): "dying",
+             ("be", "-ing"): "being", ("cry", "-ed"): "cried", ("cry", "-s"): "cries", ("play", "-ed"): "played", ("box", "-s"): "boxes",
+             ("big", "-er"): "bigger", ("nice", "-est"): "nicest", ("happy", "-ly"): "happily", ("gentle", "-ly"): "gently",
+             ("visit", "-ed"): "visited", ("rain", "-ing"): "raining", ("show", "-ed"): "showed", ("hope", "-ed"): "hoped"}
+    assert {k: inflect(*k) for k in rules} == rules
+    v = Vocab("the dog walk happy big cat run be stop cats".split() + list(ENDINGS))
+    e = {x: v.ids[x.encode()] for x in ENDINGS}
+    dog, walk, cats = v.ids[b"dog"], v.ids[b"walk"], v.ids[b"cats"]
+    assert v.enc("dogs") == [dog, e["-s"]] and v.enc("Walked") == [CAP, walk, e["-ed"]] and v.enc("cats") == [cats]  # listed whole: one
+    for text in ["The dogs walked happily.", "Dogs ran; the cat stopped running, bigger than big.", "being looked at",
+                 "dogss walkeds", "a.dogs x2walked", "Happier cats, Bigger dogs!\nwalking"]:
+        assert v.dec(v.enc(text)) == text, text
+    assert v.plain == "the dog walk happy big cat run be stop cats".split() and len(v) == 16 and set(v.ending.values()) == set(ENDINGS)
+    assert not v.bare("dogs") and v.bare("dogz") and v.dec([e["-ing"]]) == "ing"  # an ending after no word: its letters
+    grown = Vocab(v.words + ["frog"])  # words after the endings (slm.model.grow): the same ids, and the new word takes endings
+    assert grown.enc("frogs") == [VOCAB + 16, e["-s"]] and grown.enc("dogs") == v.enc("dogs")
+    old = Vocab("the dog".split())
+    assert old.plain is old.words and old.bare("dogs") and old.enc("the dogs") == [VOCAB, 32, *b"dogs"] and not old.ending
+
+
 def test_dialogues_and_instructions_are_given_as_the_turns_they_are(monkeypatch):
     """Open text beside stories (the mixed corpus), from the night of 18 November: a dialogue is
     a turn for every two of its lines, either speaker answered, and an instruction is the

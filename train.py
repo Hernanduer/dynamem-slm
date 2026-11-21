@@ -615,6 +615,10 @@ def main(argv=None, carried=None):
         assert cfg.id_dim or lo < 1, "--swap on a table without name tags: a fresh row at a = 1 is its word's own row; give --swap-a below 1"
         assert not (dev == "cuda" and a.compile == "whole"), "--swap has not been tried with --compile whole"
         swapper = torch.Generator(device=dev)  # seeded from the run's seed and the step, batch by batch: a run carried on draws as it would have
+        fixed = None  # a list's endings ("-s", ...) are never swapped (slm.tok.ENDINGS)
+        if tok.ending:
+            fixed = torch.zeros(len(tok), dtype=torch.bool, device=dev)
+            fixed[[i - VOCAB for i in tok.ending]] = True
         tally = torch.zeros(2, 5, device=dev)  # task batches, story batches: batches, real swaps, eligible words, word tokens, swapped tokens
         print(f"swap training: {a.swap} fresh rows a batch, a in [{lo}, {hi}], " + ("the words asked for first" if a.swap_asked else "--no-swap-asked"), flush=True)
 
@@ -769,7 +773,7 @@ def main(argv=None, carried=None):
                 # (no thoughts given where none is a token, as in a batch of stories, nor sheets where none is loaded: the same plan, without
                 # their scatters of -1s: a third review of the speed, item E)
                 plan = draw(idx, mask > 0, thoughts if got["thinks"] else None, sheets if len(held) else None, load_at if len(held) else None,
-                            len(tok), a.swap, lo, hi, swapper, cfg.dw - cfg.id_dim, a.swap_asked, cfg.id_dim)
+                            len(tok), a.swap, lo, hi, swapper, cfg.dw - cfg.id_dim, a.swap_asked, cfg.id_dim, fixed)
                 words = (idx >= VOCAB).sum()
                 idx = plan.remap(idx)  # (the thoughts and sheets only where the draw had them: elsewhere they are all -1s and PAD, which it keeps as they are)
                 thoughts, sheets = (plan.remap(t) if had else t for t, had in ((thoughts, got["thinks"]), (sheets, len(held))))

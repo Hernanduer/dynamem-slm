@@ -100,7 +100,7 @@ def firsts(B, W, cols, pos, dev):
     return torch.full((B, W + SPREAD), BIG, dtype=torch.long, device=dev).scatter_reduce_(1, spread, pos, "amin")[:, :W + 1]
 
 
-def draw(idx, said, thoughts, sheets, load_at, words, k, lo, hi, gen, dw, asked_first=False, tag=0):
+def draw(idx, said, thoughts, sheets, load_at, words, k, lo, hi, gen, dw, asked_first=False, tag=0, fixed=None):
     """The swap for one batch (see the module's text). idx (B, T) token ids; said (B, T) bool, the positions whose token
     the model must produce (loss mask 1); thoughts (B, passes, slots, T) the thoughts the data has for each position, -1
     none, or None; sheets (B, S, L) the fact sheets each row loads and load_at (B, S) from where (-1 never), or None;
@@ -108,7 +108,8 @@ def draw(idx, said, thoughts, sheets, load_at, words, k, lo, hi, gen, dw, asked_
     asked_first: the eligible words the batch also asks for come before the other eligible words (the same draws: only
     the order of the picks changes). dw: the width of what is mixed (with the split table, the idea part); tag: with the
     split table the width of a name tag, drawn fresh for each row after everything else (so the rest is drawn as without
-    it). All on the batch's device, with no wait for it."""
+    it). fixed: (words,) bool, the columns never swapped (a list's endings, `slm.tok.ENDINGS`: "-s" is no word to stand in
+    for), or None. All on the batch's device, with no wait for it."""
     (B, T), W, dev = idx.shape, words, idx.device
     col = lambda t: torch.where((t >= VOCAB) & (t < VOCAB + W), t - VOCAB, W)  # a word's column, W for anything else
     c, pos = col(idx), torch.arange(T, device=dev).expand(B, T)
@@ -126,6 +127,8 @@ def draw(idx, said, thoughts, sheets, load_at, words, k, lo, hi, gen, dw, asked_
     shown, asked, loaded = shown[:, :W], asked[:, :W], loaded[:, :W]
     first = torch.minimum(shown, loaded)
     eligible = in_tokens & ((asked == BIG) | (first < asked)).all(0)
+    if fixed is not None:
+        eligible = eligible & ~fixed
     absent = ((first == BIG) & (asked == BIG)).all(0)  # nowhere in the batch: a decoy may be made from it
     key = torch.rand(W, generator=gen, device=dev)
     prio = torch.where(eligible, key + 4, torch.where(absent, key + 2, key))  # eligible first, then absent words

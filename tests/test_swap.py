@@ -269,3 +269,21 @@ def test_the_workers_scan_reads_what_training_read_and_draws_nothing(batches):
                 for f in ("words", "real", "a", "u", "lut", "eligible", "blind", "tag"):
                     assert torch.equal(getattr(full, f), getattr(none, f)), f
                 assert full.whole == none.whole
+
+
+def test_a_lists_endings_are_never_swapped(batches):
+    """(21 November, D173) A list with endings ("-s", slm.tok.ENDINGS) gives `draw` their columns as `fixed`: an ending is
+    no word to stand in for, so it is never eligible; the other words are drawn as without it (the same generator draws)."""
+    for batch in batches[:3]:
+        plan, _, _ = swapped(batch)
+        took = plan.words[plan.real]
+        assert len(took) >= 4
+        fixed = torch.zeros(W, dtype=torch.bool)
+        fixed[took[:3]] = True
+        conv, sheets, load_at = batch
+        idx, thoughts = conv[:, 0].long(), unpack(conv)[0].long()
+        again = draw(idx, conv[:, 1] > 0, thoughts, sheets.long(), load_at, W, K, 0.5, 0.95, torch.Generator().manual_seed(0), 64, True, 0,
+                     fixed=fixed)
+        assert torch.equal(again.eligible, plan.eligible & ~fixed)
+        assert not set(again.words[again.real].tolist()) & set(took[:3].tolist())
+        assert set(took[3:].tolist()) <= set(again.words[again.real].tolist())

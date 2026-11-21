@@ -443,14 +443,14 @@ class World:
         """A random string that is not a vocabulary word, so it is always spelled in bytes."""
         while True:
             s = rstr(self.r, lo, hi)
-            if s not in self.tok and ok(s):
+            if self.tok.bare(s) and ok(s):  # (with endings, "cats" is no listed word and still no bytes: cat -s)
                 return s
 
     def word(self):
         """Mostly a pool word; sometimes any word of the vocabulary, or a string that is no word."""
         k = self.r.random()
         if k < 0.75:
-            return self.r.choice(self.tok.words if k > 0.6 and len(self.tok) else WORDS)
+            return self.r.choice(self.tok.plain if k > 0.6 and len(self.tok) else WORDS)
         return self.plain(2, 6)
 
     def open(self, kind, short):
@@ -476,7 +476,7 @@ class World:
             return short
         key = id(self.tok), kind, SPLIT, SPAN
         if key not in _open:
-            many = self.tok.words[slice(*SPAN)] if kind == "word" else [x for x in MANY[kind] if x in self.tok]
+            many = self.tok.plain[slice(*SPAN)] if kind == "word" else [x for x in MANY[kind] if x in self.tok]
             _open[key] = self.tok, tuple(x for x in many if len(x) > 1 and x not in STOP
                                          and (SPLIT != "held" or held(x) and x not in TAUGHT))
         return _open[key][1]
@@ -506,7 +506,7 @@ class World:
     def attr(self, wide=False):
         """What a fact is about: mostly a pool attribute, sometimes (`wide`: mostly) any word of
         the vocabulary."""
-        return self.r.choice(self.tok.words if self.r.random() < (0.9 if wide else 0.3) and len(self.tok) else ATTRS)
+        return self.r.choice(self.tok.plain if self.r.random() < (0.9 if wide else 0.3) and len(self.tok) else ATTRS)
 
     def value(self, attr=None):
         """A fact's value. Now and then it repeats what another fact says about the same attribute,
