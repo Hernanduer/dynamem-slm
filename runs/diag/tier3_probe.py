@@ -15,8 +15,7 @@ chain before it, for a model whose passes it can read).
 
     word_math   by the steps of the problem; the last result alone (its digits, every one right)
     mem_math    by where the number is (a fact told out of view, an entry the turn loads) and by the question (if, yes / no,
-                sum); its passes by kind: the remembered digit and the carry (pointing at the question's digit), the column
-                worked (pointing nowhere), yes / no."""
+                sum); the recalled expression and final answer; its passes by kind (start carry, column, yes / no)."""
 import argparse
 import random
 from collections import Counter
@@ -36,7 +35,7 @@ def kinds(t):
     if T.task_name(t.tid) == "word_math":
         steps = t.answer.count("=")
         return [f"{steps} step{'s' * (steps > 1)}"]
-    form = "sum" if t.answer.isdigit() else "yes / no" if t.answer in ("yes", "no") else "if"
+    form = "sum" if " = " in t.answer else "yes / no" if t.answer.endswith((", yes", ", no")) else "if"
     return ["loaded" if LOAD in t.toks else "far fact", form]
 
 
@@ -92,6 +91,14 @@ def main():
                         tail = len(t.answer) - len(t.answer.rsplit("= ", 1)[1])
                         pos = [start - len(t.toks) - 1 + t.start + k for k in range(tail, len(t.answer))]
                         last_ok[name] += not wrong[b][pos].any().item()
+                    else:  # mem_math: the final answer (after '= ' or ', ') and the recalled expression before it
+                        sep = "= " if " = " in t.answer else ", "
+                        prefix = t.answer.rsplit(sep, 1)[0] + sep
+                        pre_toks = len(tok.enc(prefix))
+                        ans_toks = len(t.toks) - t.start - 1
+                        base_pos = start - len(t.toks) - 1 + t.start
+                        last_ok["mem_math_expr"] += not wrong[b][base_pos : base_pos + pre_toks].any().item()
+                        last_ok[name] += not wrong[b][base_pos + pre_toks : base_pos + ans_toks].any().item()
                     for r in range(m):  # pass by pass, by what the pass has to do
                         here = item[r, b] & mine
                         if not here.any():
@@ -99,7 +106,7 @@ def main():
                         for p in here.nonzero()[:, 0].tolist():
                             text = tok.dec(gold[r, b, p][gold[r, b, p] >= 0].tolist()).strip()
                             if name == "mem_math":
-                                k = "yes / no" if text in ("yes", "no") else "remembered digit" if aim[r, b, p] else "column"
+                                k = "yes / no" if text in ("yes", "no") else "the carry it starts with" if r == 0 else "column"
                             else:
                                 k = "the carry it starts with" if r == 0 else "column"
                             for key in ((name, "all"), (name, k)):
@@ -116,6 +123,8 @@ def main():
             line = f"  {name:9s} answers right {100 * right[name, 'all'] / n:.1f}% of {n}"
             if name == "word_math":
                 line += f", the last result {100 * last_ok[name] / n:.1f}%"
+            else:
+                line += f", recalled expr {100 * last_ok['mem_math_expr'] / n:.1f}%, final result {100 * last_ok[name] / n:.1f}%"
             print(line)
             cells = [f"{k[1]} {100 * right[k] / total[k]:.1f}% ({total[k]})" for k in sorted(total) if k[0] == name and k[1] != "all"]
             print("            " + "   ".join(cells))

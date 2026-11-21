@@ -4794,15 +4794,14 @@ def test_word_problems_write_each_step_and_work_it_a_column_a_pass():
     assert seen["*"] > 80 and seen["start"] > seen["*"] and seen["placed"] > 80 and seen["a later step"] > 1000, seen
 
 
-def test_a_number_from_memory_is_said_a_digit_a_pass_and_worked_with_the_question_s():
-    """(D176: "Memory + Reasoning bridge") `t_mem_math`: a question about a number only memory has, a fact told before the
+def test_a_number_from_memory_is_written_first_and_worked_with_the_question_s():
+    """(D176 + exp-mix5-s2k / N324) `t_mem_math`: a question about a number only memory has, a fact told before the
     attention window or an entry not loaded yet (the turn loads it, and no turn before it did), compared with a number in
-    the question (and an `if` answered), or added to it. The chain: a column in two passes, from the right: one says the
-    remembered digit and the carry and points at the question's digit of the column (or at the operator where n has none),
-    the next says the column's digit and what it carries or borrows, pointing nowhere. What the last column borrows is the
-    comparison; a sum's digits each have the chain up to their column. Chains are kept whole, the pairs are the split's."""
+    the question (and an `if` answered), or added to it. The answer writes the recalled expression first (`a + b = c`,
+    `a < b, yes`, `a > b, red`) so memory is recalled left-to-right on pass 0, then the result uses `worked` (for sums)
+    or `lesser` (+ yes/no for `if`) pointing at `a` and `b` in the answer. Chains are kept whole, pairs are the split's."""
     import slm.tasks as T
-    from slm.tok import ASST, BYTES, ENDINGS, LOAD
+    from slm.tok import BYTES, ENDINGS, LOAD
     seen = Counter()
     for split, tok in (("train", WORDS), ("train", Vocab(WORDS.words + list(ENDINGS))), ("train", BYTES), ("held", WORDS)):
         T.SPLIT = split
@@ -4814,9 +4813,10 @@ def test_a_number_from_memory_is_said_a_digit_a_pass_and_worked_with_the_questio
                     dec = lambda ids: tok.dec(list(ids))
                     if task_name(t.tid) == "mem_math":
                         m = re.search(r"(?:(\S+) (\S+) ([<>+]) (\d+)|(\d+) ([<>+]) (\S+) (\S+))", t.plain)
-                        head, attr, op, n = (m[1], m[2], m[3], int(m[4])) if m[1] else (m[7], m[8], m[6], int(m[5]))
+                        left = bool(m[1])
+                        head, attr, op, n = (m[1], m[2], m[3], int(m[4])) if left else (m[7], m[8], m[6], int(m[5]))
                         attr = attr.rstrip("?.")  # (`is 30 < tom age?`)
-                        key, sn = f"{head} {attr}", str(n)
+                        key = f"{head} {attr}"
                         if LOAD in t.toks:  # an entry no turn has loaded before: its number is in the sheet the turn loads
                             assert head not in loaded and [e for e, _ in t.loads] == [head]
                             v = int(dict(line[len(head) + 1:].rsplit(" is ", 1) for line in conv.sheets[head].split("\n"))[attr])
@@ -4828,36 +4828,49 @@ def test_a_number_from_memory_is_said_a_digit_a_pass_and_worked_with_the_questio
                             assert told and all(s + len(u.toks) - 1 < (q // 128 - 1) * 128 for s, u in told), key
                             v = int(re.fullmatch(r"remember (.+) is (\S+)", [u for _, u in told if task_name(u.tid) == "remember"][-1].plain)[2])
                             seen["far"] += 1
-                        L = max(len(str(v)), len(sn))
+                        a, b = (v, n) if left else (n, v)
+                        sa, sb = str(a), str(b)
+                        L = max(len(sa), len(sb))
                         assert v < 1000 and n < 1000 and _kept(v, n) == (split == "held")
-                        form = "sum" if op == "+" else "holds" if t.answer in ("yes", "no") else "if"
+                        form = "sum" if op == "+" else "holds" if t.answer.endswith((", yes", ", no")) else "if"
                         chains = sorted(t.trace.items())
                         assert chains and all(T.fits(len(c)) for _, c in chains)
-                        chain, spots = t.trace[0], t.spots[0]
                         if form == "sum":
-                            assert t.answer == str(v + n) and [k for k, _ in chains] == list(range(len(t.answer)))
+                            res = str(a + b)
+                            assert t.answer == f"{a} + {b} = {res}"
+                            r0 = len(f"{a} + {b} = ")
+                            assert [k for k, _ in chains] == list(range(r0, r0 + len(res)))
+                            for pos_k, ch in chains:
+                                assert all(t.start <= i <= j < t.start + pos_k for i, j in t.spots[pos_k])
+                                d, _ = _column_chain(t, ch, t.spots[pos_k], a, "+", b, 0, dec)
+                                assert str(d) == t.answer[pos_k]
                         else:
-                            holds = v < n if (op == "<") == bool(m[1]) else v > n
-                            assert v != n and [k for k, _ in chains] == [0] and len(chain) == 2 * L + (form == "if")
-                            assert t.answer == ("yes" if holds else "no") if form == "holds" else chain[-1] == tuple(tok.enc("yes" if holds else "no")[:SLOTS])
-                        carry = 0
-                        for j in range(L):
-                            (i, k), quiet = spots[2 * j], spots[2 * j + 1]
-                            assert i == k and quiet == QUIET and dec(chain[2 * j]) == f"{v // 10 ** j % 10}{carry}" and 0 < i < t.toks.index(ASST)
-                            if j < len(sn):
-                                assert dec([t.toks[i]]) == sn[len(sn) - 1 - j]
-                            else:  # n has no digit here: the operator (`+`/`<`/`>`), as `worked` does
-                                assert dec([t.toks[i]]) == op
-                            total = v // 10 ** j % 10 + (n // 10 ** j % 10 + carry if form == "sum" else -(n // 10 ** j % 10) - carry)
-                            carry = int(total > 9) if form == "sum" else int(total < 0)
-                            assert dec(chain[2 * j + 1]) == f"{total % 10}{carry}"
-                        if form == "sum":
-                            assert len(chain) == 2 * L + carry and (not carry or dec(chain[-1]) == "10")
-                            for k, c in chains:  # each digit: the chain up to its own column, whose digit is the last said
-                                col = len(t.answer) - 1 - k
-                                assert c == chain[:2 * col + 2] and dec(c[-1])[0] == t.answer[k] and t.spots[k] == spots[:2 * col + 2]
-                        else:
-                            assert carry == int(v < n)  # the last borrow: whether the remembered number is the smaller
+                            holds = a < b if op == "<" else a > b
+                            prefix = f"{a} {op} {b}, "
+                            assert v != n and t.answer.startswith(prefix)
+                            tail = t.answer[len(prefix):]
+                            res_at = len(tok.enc(prefix))
+                            assert [k for k, _ in chains] == [res_at]
+                            chain, spots = t.trace[res_at], t.spots[res_at]
+                            assert len(chain) == len(spots) == L + 1 + (form == "if")
+                            assert tail == ("yes" if holds else "no") if form == "holds" else chain[-1] == tuple(tok.enc("yes" if holds else "no")[:SLOTS])
+                            assert dec(chain[0]) == "0"
+                            carry = 0
+                            for j in range(L):
+                                i1, i2 = spots[j]
+                                assert i1 == (t.start + len(sa) - 1 - j if j < len(sa) else t.start - 1)
+                                assert i2 == (t.start + len(sa) + 3 + len(sb) - 1 - j if j < len(sb) else t.start + len(sa) + 2)
+                                assert 0 < i1 < i2 < t.start + res_at
+                                if j < len(sa):
+                                    assert dec([t.toks[i1]]) == sa[len(sa) - 1 - j]
+                                if j < len(sb):
+                                    assert dec([t.toks[i2]]) == sb[len(sb) - 1 - j]
+                                diff = a // 10 ** j % 10 - (b // 10 ** j % 10 + carry)
+                                carry = int(diff < 0)
+                                assert dec(chain[j + 1]) == f"{diff % 10}{carry}"
+                            assert carry == int(a < b)
+                            if form == "if":
+                                assert spots[-1] == QUIET
                         seen[form] += 1
                     loaded |= {e for e, _ in t.loads}
                     ends.append((at, t))

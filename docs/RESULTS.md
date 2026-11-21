@@ -3392,7 +3392,16 @@ added to `OVERLAY_ONLY` (so `--far-weight 4` applies to its answers, matching `r
 missing-digit pointer sentinel moved from `there[0] - 1` (which hit `<user>` at pos 0 in 3.8% of turns) to the prompt's
 operator (`+`/`<`/`>`), matching `worked`; `word_math` story operands capped to 2-99 (`STORY_DIGITS = (1, 2, 2)`,
 grouped products `2-50 * 2-9`, keeping all intermediate and final values < 1,000); irregulars `scarf` and `reindeer`
-dropped from `COUNTED`. All 12 pinned pre-D176 draw digests unchanged. No training run yet; `slm-v2-mix` should use
+dropped from `COUNTED`. All 12 pinned pre-D176 draw digests unchanged.
+2,000-step GPU smoke of `d630076` (`exp-mix5-s2k`, N324, RTX 4080, 5m26s, 210-244k tok/s, peak 4.9 GB, `1,400,104` base
+weights): all 15 held-out sources dropped cleanly (`stories` 0.973 -> 0.887 bpc, `esnli` 0.876 -> 0.789, `squad2` 0.945
+-> 0.737, `simplewiki` 1.911 -> 1.804); overall eval at 2k: `all 57.0%`, `memory/far 74.8%` (`exp-mx8-nd2`: 65.1%),
+`lookup 62.7%` (57.4%). `word_math` self-answer pointing was already 90.8% (train) / 89.0% (held) and story-parsing token
+accuracy 90.2%, while `mem_math`'s units-first overlay recall (`recalled`) stayed at chance (`r0` v_digit: 0.0% far,
+11.1% loaded) with E2's `mem_gate` shut 93.5% of the time on `r = 2, 4` (`6.5%` / `6.2%` open) despite `<load>` at 85.2%.
+`t_mem_math` was therefore switched (per user) to the write-first scratchpad layout (`a + b = c`, `a < b, yes`,
+`a > b, red`): recalls `v` left-to-right on pass 0, then runs `written` / `lesser` pointing directly into the written
+answer (at most 5 passes, no late-pass overlay read needed). `slm-v2-mix` should use
 `--stories data/mix/mix5-train.txt --words runs/diag/words/16384-endings.txt`.
 
 **A third review of the design's speed, adopted (21 November; the review `docs/reviews/2026-11-20-design-perf-3.md`,

@@ -2777,16 +2777,16 @@ def t_word_math(w):
     second step's chain points at the first step's result, written out (the test checks it).
 
     Why the work is written. A step after the first works on a number that stands nowhere in the prompt. Its digits could
-    be said as thoughts and read back (as `t_mem_math` must, its number being in memory alone), but a pass reads back
-    only what the pass just before it said and pointed at (`SLM.reread`, `repoint`), two tokens and one place a pass. Two
-    steps interleaved column by column (column j of a + b, then column j of (a + b) - c) need three things to go on from
-    a column to the next: the first step's carry, the second step's and the first step's digit, so one of them would have
-    to live in the state unsaid; and that is what the docstrings say fails: a number said and then compared without its
-    digits in hand stayed at chance (`t_var_if`, exp-boost-vif), a digit a pass had to find for itself while it pointed was
-    42% (`columns`). Written out, every column of every step is the layout that is learned (`add`, `sub`, `sum`, `mul`:
-    every pass 97-100%), and what is new is the reading: which numbers, which operation (`gives him 7 more`: +; `gave 3
-    to Sam`: -; `3 bags with 12 in each`: 12 * 3), in which order, which the answer's tokens show and the loss sees.
-    A product is written with the number in each group first and the groups (one digit) second, as `mul` asks it.
+    be said as thoughts and read back, but a pass reads back only what the pass just before it said and pointed at
+    (`SLM.reread`, `repoint`), two tokens and one place a pass. Two steps interleaved column by column (column j of a + b,
+    then column j of (a + b) - c) need three things to go on from a column to the next: the first step's carry, the second
+    step's and the first step's digit, so one of them would have to live in the state unsaid; and that is what the
+    docstrings say fails: a number said and then compared without its digits in hand stayed at chance (`t_var_if`,
+    exp-boost-vif), a digit a pass had to find for itself while it pointed was 42% (`columns`). Written out, every column
+    of every step is the layout that is learned (`add`, `sub`, `sum`, `mul`: every pass 97-100%), and what is new is the
+    reading: which numbers, which operation (`gives him 7 more`: +; `gave 3 to Sam`: -; `3 bags with 12 in each`: 12 * 3),
+    in which order, which the answer's tokens show and the loss sees. A product is written with the number in each group
+    first and the groups (one digit) second, as `mul` asks it.
 
     Untested: whether a model learns it, and the reading at all; pointing into the answer's own tokens (every other chain
     points into the prompt or a tool's result; the pointer's window holds them, `SLM.aims`); whether chains on digits of
@@ -2820,29 +2820,13 @@ def t_word_math(w):
     return prompt, policy
 
 
-def recalled(v, n, add, there, sign):
-    """The chain of `t_mem_math`: v, a number in memory, and n, one in the question whose digits stand at the tokens
-    there = (first, last) of the turn (with its operator at `sign`), worked from the right a column in two passes.
-    -> (what each pass says, where it points, what the last column carries or borrows)."""
-    says, aims, c = [], [], 0
-    for j in range(max(len(str(v)), len(str(n)))):
-        vj, nj = v // 10 ** j % 10, n // 10 ** j % 10
-        says.append(f"{vj}{c}")  # the digit memory gives, and the carry: pointing at n's digit (or the operator, as `worked`)
-        aims.append((there[1] - j,) * 2 if j < len(str(n)) else (sign,) * 2)
-        t = vj + nj + c if add else vj - nj - c
-        c = int(t > 9) if add else int(t < 0)
-        says.append(f"{t % 10}{c}")  # the column worked from what was read back: its digit, and what it carries or borrows
-        aims.append(QUIET)
-    return says, aims, c
-
-
 def t_mem_math(w):
     """A number from memory, then worked with one in the question (D176: Gemini's "Memory + Reasoning bridge ... Right now
     memory and looping are 100% disjoint in training"; until then no chain of thought used a fact recalled from memory):
 
-        (remember tom age is 42, two chunks or more before)   if tom age > 30 say red else say blue   -> red
-        is 30 < kim pin?                                         -> <load>kim<end><res>ok<end> yes
-        what is tom age + 25?                                    -> 67
+        (remember tom age is 42, two chunks or more before)   if tom age > 30 say red else say blue   -> 42 > 30, red
+        is 30 < kim pin?                                         -> <load>kim<end><res>ok<end> 30 < 476, yes
+        what is tom age + 25?                                    -> 42 + 25 = 67
 
     The number is in memory alone: a fact the user stated whose every mention has left the attention window (before the
     chunk before the one the answer starts in, as `build_turn` judges `recall/far`), or an entry of the library no turn
@@ -2850,26 +2834,13 @@ def t_mem_math(w):
     a value is a number one time in three, of any attribute, so no attribute had to be added and no draw changes).
     Comparisons four in ten, comparisons alone (yes / no) two, sums four; the fact on either side.
 
-    The chain of thought, from the right, a column in two passes (`recalled`):
-        pass A of column j says v's digit there (memory alone can give it) and the carry or borrow so far, and points at
-               n's digit of that column in the question (at the operator `+`/`<`/`>` where n has none, as `worked` does);
-        pass B of column j has all three in its hands, read back (`SLM.reread`, `repoint`): the digit and the carry said
-               by A, n's digit at the place A pointed at; it says the column's digit and what it carries or borrows.
-    The next A reads B's carry back, says it again beside the next digit of v, and so on. A comparison is the sign of v - n,
-    as in `lesser` and `t_var_if`: what the last column borrows says whether v is the smaller; an `if` has a pass more for
-    yes / no, then the word. A sum's digits each have the chain up to their own column's B, the first digit the whole of it
-    and, where the last column carries, a pass more that says the 1 (as `worked`). At most 2 * 3 + 1 = 7 passes.
-
-    Why so. A pass reads back the thought and the place of the pass just before it, and nothing earlier (`SLM.reread`), and
-    a column is learned when its two digits and the carry are in a pass's hands, read back, and what it says is worked out
-    from them alone (`columns`, `t_var_if`). With v said a digit a pass, beside the carry, and n's digit pointed at in the
-    same pass, the next pass has exactly that. The number said whole first (as `recall` answers it) and then compared was
-    tried in `t_var_if` (the number in two digits, then the signs) and the comparison stayed at chance (exp-boost-vif).
-
-    Untested: all of it in a model; above all whether the loop can recall a number's digits from the right (units first),
-    a digit a pass, from the overlay: `recall` says a number from the left, and how a number is written into memory was
-    learned for that. If it is not learned, the fallback is to write the number in the answer before working with it
-    (`t_word_math`'s layout), which only asks memory what `recall` asks."""
+    Why the answer writes the recalled expression first (21 November, exp-mix5-s2k / N324). The first form (`recalled`)
+    asked the loop to pull the remembered number's digits right-to-left (units first) across passes r = 0, 2, 4 without
+    writing it out. At 2,000 steps `recall/far` was 74.8%, `lookup` 62.7% and `mem_math`'s `<load>` call 85.2%, yet
+    units-first recall stayed at chance (r0: 11.1% loaded, 0.0% far) and E2's `mem_gate` stayed shut 93.5% of the time on
+    r = 2, 4, while `word_math`'s self-answer pointing was already 90.8%. Writing `a op b` first recalls `v` left-to-right
+    on pass 0 (matching how the overlay is written) and then runs the proven `written` (`sum`) or `lesser` (`holds` / `if`)
+    chain pointing directly into `a` and `b` in the answer (at most 5 passes, no late-pass overlay read needed)."""
     r = w.r
     short = lambda x: x.isdigit() and len(x) <= 3
     told = []
@@ -2892,38 +2863,36 @@ def t_mem_math(w):
     else:
         return None
     left, op = r.random() < 0.5, "+" if form == "sum" else r.choice("<>")
+    a, b = (v, n) if left else (n, v)
     said_ = f"{k} {op} {n}" if left else f"{n} {op} {k}"
-    holds = (v < n) == ((op == "<") == left)
+    holds = a < b if op == "<" else a > b
     if form == "sum":
-        prompt, answer = ask(w, "sum", said_), str(v + n)
+        prompt, answer = ask(w, "sum", said_), f"{a} + {b} = {a + b}"
     elif form == "holds":
-        prompt, answer = ask(w, "holds", said_), yn(holds)
+        prompt, answer = ask(w, "holds", said_), f"{a} {op} {b}, {yn(holds)}"
     else:
         x, y = r.sample([x for x in w.open("word", WORDS) if x not in (head, attr)], 2)
-        prompt, answer = ask(w, "if", said_, x, y), x if holds else y
-    said_pos = prompt.lower().index(said_.lower())
-    n_at = said_pos + (len(k) + 3 if left else 0)
-    op_at = said_pos + (len(k) + 1 if left else len(str(n)) + 1)
-    if not fits(2 * max(len(str(v)), len(str(n))) + 1):
+        prompt, answer = ask(w, "if", said_, x, y), f"{a} {op} {b}, {x if holds else y}"
+    if not fits(max(len(str(a)), len(str(b))) + 2):
         return None
 
     def policy(env):
         if load:
             env.load(head)
-        there = env.asked(prompt, n_at, n)
-        op_spot = env.asked(prompt, op_at, op)
-        if not there or there[1] - there[0] + 1 != len(str(n)) or not op_spot:
+        start = env.base + len(env.toks)  # where `answer` starts in the turn: after <asst> and any <load> call + result
+        if form == "sum":
+            _, chains = written(w, answer, 0, a, b, "+")
+            for chain, tok_k, where in chains:
+                env.think(chain, tok_k, [(start + i, start + j) for i, j in where])
             return answer
-        says, aims, c = recalled(v, n, form == "sum", there, op_spot[0])
-        if form != "sum":
+        pa = place(w, answer, 0, a)
+        pb = place(w, answer, len(f"{a} {op} "), b)
+        cols = lesser(a, b, pa and (start + pa[0], start + pa[1]), pb and (start + pb[0], start + pb[1]))
+        res_at = len(w.tok.enc(f"{a} {op} {b}, "))
+        if cols:
             last = [yn(holds)] * (form == "if")
-            env.think(says + last, 0, aims + [QUIET] * len(last))
-            return answer
-        if c:
-            says, aims = says + [f"{c}0"], aims + [QUIET]
-        for i in range(len(answer)):  # the digit of column q is said by pass 2q + 1 (the carried 1 by the last)
-            q = len(answer) - 1 - i
-            env.think(says[:2 * q + 2], i, aims[:2 * q + 2])
+            if fits(len(cols[0]) + len(last)):
+                env.think(cols[0] + last, res_at, cols[1] + [QUIET] * len(last))
         return answer
     return prompt, policy
 
