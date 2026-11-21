@@ -131,9 +131,10 @@ class Block(nn.Module):
         x = x + self.proj(att.transpose(1, 2).flatten(2))
         return x + self.out(self.act(self.fc(self.n2(x))))
 
-    def forward(self, x, cis, C, mlp=True):
+    def forward(self, x, cis, C, mlp=True, keep=False):
         """Whole sequence at once: each chunk of C tokens attends to itself, causally, and to the
         chunk before. mlp=False: the attention alone, x + its projection (`SLM.thin_mlp`: the MLP is `mlp`, for some tokens).
+        keep (with the MLP): -> (the output, the tokens' keys|values (B, g, T, 2 * hd), as `keys` gave them: `SLM._coda_kv`).
 
         No mask tensor is built. A sequence's first chunk has no chunk before it and is run on
         its own, causal over its own C keys. The others attend over 2C keys (the chunk before,
@@ -169,7 +170,8 @@ class Block(nn.Module):
             att = torch.cat((att, rest.unflatten(0, (B, n - 1)).transpose(1, 2)), 2)
         if not mlp:
             return x + self.proj(att.flatten(2, 3).transpose(1, 2).flatten(2))
-        return self.finish(x, att.flatten(2, 3))
+        x = self.finish(x, att.flatten(2, 3))
+        return (x, kv.flatten(2, 3)) if keep else x
 
     def mlp(self, x):
         """The MLP of `finish`, with its residual: x is the state after the attention's projection was added."""

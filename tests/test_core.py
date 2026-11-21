@@ -3327,6 +3327,159 @@ def test_muons_matrices_and_the_flat_then_falling_rate():
     assert [train.wsd(s, 36000, 0.0) for s in (0, 12000, 35999)] == [1.0, 1.0, 1.0]
 
 
+def test_the_coda_s_held_states_name_the_pass_each_token_is_held_at():
+    """(slm/model.py `_coda_held`, where=True; a review of 20 November's changes, finding 8) The pass of the first R whose state each
+    token is held at: the first its gate fired at, else its last; -1 for a token of `late` that did not fire in the first R (held at
+    a later pass or at its final state). The held states are where=False's, and where a pass is named, that pass's state."""
+    from slm.model import stop_cut
+    torch.manual_seed(0)
+    m = SLM(small(coda=1)).double()
+    R, B, T, S, K, d = 4, 2, 32, 3, 4, 48
+    nran = torch.randint(1, R + 1, (B, T))
+    lb, lt = torch.tensor([0, 0, 1, 1]), torch.tensor([3, 9, 4, 30])
+    nran[lb, lt] = R  # the tokens that go on past the first R passes ran all of them
+    ran = torch.arange(R)[:, None, None] < nran
+    xs, stop = torch.randn(R, B, T, d, dtype=torch.double), 2 * torch.randn(R, B, T, dtype=torch.double)
+    stop[:, lb[:3], lt[:3]] = -5.0  # three of them do not fire in the first R, one of those three ...
+    stop[1, lb[2], lt[2]] = 5.0  # ... fires at pass 1 after all
+    lnum = torch.tensor([1, 3, 2, 3])
+    lran, lx, lstop = torch.arange(S)[:, None] < lnum, torch.randn(S, K, d, dtype=torch.double), 2 * torch.randn(S, K, dtype=torch.double)
+    fin = xs.gather(0, (nran - 1)[None, ..., None].expand(1, B, T, d))[0].index_put((lb, lt), lx[lnum - 1, torch.arange(K)])
+    late = (lb, lt, lstop, lran, lx)
+    held, at = m._coda_held(xs, fin, stop, ran, late=late, where=True)
+    assert torch.equal(held, m._coda_held(xs, fin, stop, ran, late=late))
+    cut, far = stop_cut(0.5, "cpu"), set(zip(lb.tolist(), lt.tolist()))
+    for b in range(B):
+        for t in range(T):
+            fired = [r for r in range(nran[b, t]) if stop[r, b, t] > cut]
+            want = fired[0] if fired else -1 if (b, t) in far else nran[b, t].item() - 1
+            assert at[b, t] == want, (b, t)
+            if want >= 0:
+                assert torch.equal(held[b, t], xs[want, b, t]), (b, t)
+    assert at[lb[2], lt[2]] == 1 and (at == -1).sum() == 2 and ((at >= 0) & (at < nran - 1)).any() and ((at == nran - 1) & (nran > 1)).any()
+
+
+@pytest.mark.parametrize("coda, far, bare", [(1, False, False), (2, True, False), (1, True, True)])
+def test_said_through_the_coda_is_each_rows_pass_said_by_itself(coda, far, bare):
+    """(slm/objectives.py `said`; a review of 20 November's changes, findings 5 and 8) A row of a pass that says the token says through
+    the coda what the token would say had it stopped with its state there, the tokens before it held where their gates stop (the
+    mixed attention over the held states' keys|values: `_coda_mixed`, `_coda_finals`), for the passes after the first R too; a row
+    of a chain's step gives that for the halt's targets, with no gradient (none in a `bare` batch); a later slot's row is the loop's
+    own; the gradients are the plain computation's. The coda runs once over the held states, each block once, its keys|values
+    taken from that run; where every row says a chain's step, nothing runs with a gradient."""
+    from slm.objectives import said
+    torch.manual_seed(0)
+    m = lively(small(coda=coda, coda_n_head=2, coda_kv_heads=1, slots=2))
+    R, B, T, S, K, d = 3, 2, 64, 2, 3, 48
+    cis, N = rope(0, T, m.c.hd, "cpu"), R * B * T
+    nran = torch.randint(1, R + 1, (B, T))
+    lb, lt = torch.tensor([0, 1, 1]), torch.tensor([7, 20, 50])
+    if far:
+        nran[lb, lt] = R
+    ran = torch.arange(R)[:, None, None] < nran
+    xs = torch.randn(R, B, T, d, dtype=torch.double, requires_grad=True)
+    stop = 2 * torch.randn(R, B, T, dtype=torch.double)
+    step = torch.where(torch.rand(R, B, T, 2) < 0.3, torch.randint(0, 50, (R, B, T, 2)), -1)
+    used = ran & (torch.rand(R, B, T) < 0.8)
+    found = torch.cat([used.flatten()] + ([] if bare else [((step[..., 1] >= 0) & used).flatten()])).nonzero()[:, 0]
+    rows, slot, F = found % N, found // N, len(found)
+    fin = xs.gather(0, (nran - 1)[None, ..., None].expand(1, B, T, d))[0]
+    late = lstep = lx = None
+    if far:
+        lran = torch.arange(S)[:, None] < torch.tensor([1, 2, 2])
+        lx, lstop = torch.randn(S, K, d, dtype=torch.double, requires_grad=True), 2 * torch.randn(S, K, dtype=torch.double)
+        lstep = torch.where(torch.rand(S, K, 2) < 0.4, torch.randint(0, 50, (S, K, 2)), -1)
+        late = (lb, lt, None, lstop, lran, lx)
+        fin = fin.index_put((lb, lt), lx[lran.sum(0) - 1, torch.arange(K)])
+    hs = torch.randn(F + 2 * S * K * far, d, dtype=torch.double, requires_grad=True)
+    runs = Counter()
+    for i, blk in enumerate(m.coda):  # each block's runs over every token and its keys|values made alone
+        for f in ("forward", "kv"):
+            blk.__dict__[f] = lambda *a, _o=getattr(blk, f), _k=(i, f), **kw: (runs.update([_k]), _o(*a, **kw))[1]
+    out, fix, got = said(m, (xs, fin), hs, rows, slot, step, stop, ran, cis, bare, late, lstep)
+    for blk in m.coda:
+        del blk.forward, blk.kv
+    assert runs == Counter({(i, "forward"): 1 for i in range(coda)})
+    # the plain computation: every pass of every token through the coda, the held states' keys|values made apart
+    held, at = m._coda_held(xs, fin, stop, ran, late=None if late is None else (lb, lt, lstop, lran, lx), where=True)
+    kvs = m._coda_finals(held, cis)
+    say = lambda u: m.norm(m._coda_mixed(u, kvs, cis))  # noqa: E731
+    r, b, t = rows // (B * T), rows % (B * T) // T, rows % T
+    per = torch.stack([say(x) for x in xs])[r, b, t]
+    lper = torch.stack([say(fin.index_put((lb, lt), lx[s]))[lb, lt] for s in range(S)]) if far else None  # (S, K, d)
+
+    def check(step, out, fix, got):  # what said gave for the passes' steps `step` against the plain computation's, values and gradients
+        tok = step[r, b, t, 0] < 0
+        want, chain = [torch.where(((slot == 0) & tok)[:, None], per, hs[:F])], (slot == 0) & ~tok
+        wfix, wgot = [chain.nonzero()[:, 0]], [per[chain]]
+        if far:
+            ltok = lstep[..., 0] < 0
+            want.append(torch.where((lran & ltok)[..., None], lper, hs[F:F + S * K].view(S, K, d)).flatten(0, 1))
+            lchain = (lran & ~ltok).flatten()
+            wfix.append(F + lchain.nonzero()[:, 0])
+            wgot.append(lper.flatten(0, 1)[lchain])
+        want = torch.cat(want + [hs[F + S * K * far:]])
+        assert out.shape == hs.shape and torch.allclose(out, want, atol=1e-12)
+        assert not torch.equal(out, hs) and torch.equal(out[:F][slot > 0], hs[:F][slot > 0])
+        if bare:
+            assert fix is None and got is None
+        else:
+            assert len(fix) and torch.equal(fix, torch.cat(wfix)) and torch.allclose(got, torch.cat(wgot), atol=1e-12) and not got.requires_grad
+        w = torch.randn_like(want)
+        params = [xs, hs] + [lx] * far + list(m.coda.parameters()) + list(m.norm.parameters())
+        zero = lambda gs: [torch.zeros_like(p) if g is None else g for p, g in zip(params, gs)]  # noqa: E731
+        g1 = zero(torch.autograd.grad((out * w).sum(), params, allow_unused=True, retain_graph=True))
+        g2 = zero(torch.autograd.grad((want * w).sum(), params, allow_unused=True, retain_graph=True))
+        assert all(torch.allclose(a, c, atol=1e-11) for a, c in zip(g1, g2)) and g1[0].abs().sum() > 0 and all(g.abs().sum() > 0 for g in g1[3:])
+    check(step, out, fix, got)
+    # every pass a token is held at says a chain's step, every other the token: the keys|values with a gradient (the rows that say the
+    # token read them), what the coda says over the held states without one (only the halt's targets read it)
+    steps = torch.cat((torch.where(torch.arange(R)[:, None, None] == at, 5, -1)[..., None], step[..., 1:]), -1)
+    check(steps, *said(m, (xs, fin), hs, rows, slot, steps, stop, ran, cis, bare, late, lstep))
+    if not bare:  # every row a chain's step: the run over the held states without a gradient, and nothing with one
+        modes = []
+        for name in ("_coda_kv", "_coda_finals"):
+            m.__dict__[name] = lambda x, c, _o=getattr(m, name): (modes.append(torch.is_grad_enabled()), _o(x, c))[1]
+        steps = torch.cat((step[..., :1].clamp(min=0), step[..., 1:]), -1)
+        out, fix, got = said(m, (xs, fin), hs, rows, slot, steps, stop, ran, cis, bare, late, None if lstep is None else lstep.clamp(min=0))
+        del m._coda_kv, m._coda_finals
+        assert modes == [False] and out is hs and len(fix) and not got.requires_grad
+
+
+def test_the_coda_rows_compiled_take_one_graph_for_any_number_of_rows_groups_and_queries():
+    """(slm/model.py `_coda_rows`, quick; a review of 20 November's changes, findings 2 and 8) Compiled, the rows of the coda pad a
+    size of one with copies and mark each size that varies open: one graph serves many rows in groups of several, one group, one
+    row, a row a group, though the first call had as many groups as the batch has rows (a graph a grad mode); the numbers and the
+    gradients are those of the rows run as written."""
+    torch.manual_seed(0)
+    m = SLM(small(coda=1, coda_n_head=2, coda_kv_heads=1)).double()
+    B, T = 3, 64
+    cis = rope(0, T, m.c.hd, "cpu")
+    kvs = m._coda_finals(torch.randn(B, T, 48, dtype=torch.double), cis)
+    graphs = []
+
+    def count(gm, example):
+        graphs.append(torch.is_grad_enabled())
+        return gm.forward
+    torch._dynamo.reset()
+    m.quick_coda_rows = torch.compile(m._coda_rows_run, backend=count, fullgraph=True)
+    calls = [([0, 0, 0, 0, 1, 1, 2, 2, 2, 2, 2], [1, 2, 3, 4, 20, 21, 40, 41, 42, 43, 44]),  # three groups (B of them), of up to five
+             ([1, 1, 1], [17, 18, 19]), ([2], [33]), ([0, 1, 2], [5, 30, 60]), ([0, 0, 1, 1, 2, 2, 0, 1], [1, 2, 3, 4, 5, 6, 40, 50])]
+    for grad in (True, False):
+        for b, t in calls:
+            b, t = torch.tensor(b), torch.tensor(t)
+            r = torch.ones_like(b)
+            u = torch.randn(len(b), 48, dtype=torch.double, requires_grad=grad)  # (as `objectives.said` gives them)
+            with torch.set_grad_enabled(grad):
+                got, want = m._coda_rows(u, kvs, cis, b, t, r, quick=True), m._coda_rows(u, kvs, cis, b, t, r)
+            assert torch.allclose(got, want, atol=1e-12)
+            if grad:
+                w = torch.randn_like(got)
+                assert torch.allclose(*(torch.autograd.grad((x * w).sum(), u)[0] for x in (got, want)), atol=1e-12)
+    torch._dynamo.reset()
+    assert graphs == [True, False]
+
+
 def test_a_test_copys_checkpoint_loads_where_it_holds_the_adopted_coda(tmp_path):
     """A checkpoint of the design's test copy (runs/diag/code-nd1) saved `coda_gated` and the other forms of E3's tests
     (`coda_last`, `coda_tied`, `place_pass0`) with its Config. It loads, and computes as saved, where they hold this code's one

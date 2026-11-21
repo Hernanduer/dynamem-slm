@@ -384,7 +384,7 @@ class SLM(nn.Module):
         return x
 
     quick_pre = None  # set by `compile_conv(prelude=True)`: `_prelude`, compiled (a switch, to be timed on the card: train.py --compile-prelude)
-    quick_coda = quick_finals = quick_mixed = None  # set by `compile_conv(coda=True)`: `_coda`, `_coda_finals`, `_coda_mixed`, compiled (training's)
+    quick_coda_kv = quick_coda_rows = None  # set by `compile_conv(coda=True)`: `_coda_kv`, `_coda_rows_run`, compiled (training's)
 
     def _coda(self, x, cis):
         """The blocks after the loop (`Config.coda`) over whole conversations: x (B, T, d), every token's final state, each
@@ -397,6 +397,17 @@ class SLM(nn.Module):
         for blk in self.coda:
             x = blk(x, cis, self.c.chunk)
         return x
+
+    def _coda_kv(self, x, cis):
+        """`_coda`, and each block's keys|values of what it read, (B, g, T, 2 * hd) a block, as `Block.keys` gives them:
+        training reads both of the held states (`slm.objectives.said`), in one run. Until the evening of 20 November that was
+        `_coda` and `_coda_finals`, two runs: every block but the last ran twice, and the first's keys|values were made twice
+        (a review of that day's changes, finding 5)."""
+        kvs = []
+        for blk in self.coda:
+            x, kv = blk(x, cis, self.c.chunk, keep=True)
+            kvs.append(kv)
+        return x, kvs
 
     def _coda_finals(self, x, cis):
         """What the coda's blocks show a token of the tokens before it: each block's keys|values of the final states x
@@ -411,7 +422,7 @@ class SLM(nn.Module):
                 x = blk(x, cis, self.c.chunk)
         return kvs
 
-    def _coda_held(self, xs, fin, stop, ran, thr=0.5, late=None):
+    def _coda_held(self, xs, fin, stop, ran, thr=0.5, late=None, where=False):
         """What the coda shows in training of the tokens before a token: each token's state after the first
         pass it ran at which its gate said stop (at thr, scoring's), and where it never did, its final state fin (B, T, d).
         xs (R, B, T, d): the states after each pass; stop, ran (R, B, T): the gate's logits and which passes ran. A token
@@ -422,20 +433,28 @@ class SLM(nn.Module):
         with longer chains (`beyond`). A pass there ends a token in inference where `onward` says so (`step`: its gate
         at the threshold, at most 0, or no thought said, which is where its chain ends): one of these tokens that did not
         stop in the first R passes is held at the first of its later passes at which its gate said stop. Until 20 November
-        they were held at their final states (a review's part 1, a note); every other token is held as before."""
+        they were held at their final states (a review's part 1, a note); every other token is held as before.
+        where: also the pass of the R whose state each token is held at, (B, T), -1 for none: the first that fired, else its last
+        (fin is that pass's state: a token that stopped is left as it was, nothing more read into it); none for the tokens of
+        `late` held at a later pass or at their final state, which those passes made (`slm.objectives`: what a token says at that
+        pass through the coda is the coda over the held states there)."""
         cut = stop_cut(thr, stop.device)
         fire = ran & (stop > cut)
         first = fire.to(torch.uint8).argmax(0)  # (B, T): the first pass at which it fired (argmax gives the first of equals)
         held = xs.gather(0, first[None, ..., None].expand(1, *fin.shape))[0]
-        held = torch.where(fire.any(0)[..., None], held.to(fin.dtype), fin)
-        if late is None:
-            return held
-        b, t, lstop, lran, lx = late
-        lfire = lran & (lstop > cut.clamp(max=0))  # (S, K): `onward`'s stop
-        s = lfire.to(torch.uint8).argmax(0)  # (K,): the first later pass at which it fired
-        go = lfire.any(0) & ~fire[:, b, t].any(0) & (s < lran.sum(0) - 1)  # stopped by its gate in a later pass before its last (its last: fin)
-        at = lx.gather(0, s[None, :, None].expand(1, *lx.shape[1:]))[0]
-        return held.index_put((b, t), torch.where(go[:, None], at.to(fin.dtype), held[b, t]))
+        fired = fire.any(0)
+        held = torch.where(fired[..., None], held.to(fin.dtype), fin)
+        at = torch.where(fired, first, ran.sum(0) - 1) if where else None  # (the passes a token runs are the first ones)
+        if late is not None:
+            b, t, lstop, lran, lx = late
+            lfire = lran & (lstop > cut.clamp(max=0))  # (S, K): `onward`'s stop
+            s = lfire.to(torch.uint8).argmax(0)  # (K,): the first later pass at which it fired
+            go = lfire.any(0) & ~fired[b, t] & (s < lran.sum(0) - 1)  # stopped by its gate in a later pass before its last (its last: fin)
+            got = lx.gather(0, s[None, :, None].expand(1, *lx.shape[1:]))[0]
+            held = held.index_put((b, t), torch.where(go[:, None], got.to(fin.dtype), held[b, t]))
+            if where:
+                at = at.index_put((b, t), torch.where(fired[b, t], first[b, t], -1))
+        return (held, at) if where else held
 
     def _coda_mixed(self, u, kvs, cis):
         """What every token would say through the coda had it stopped with the state u (B, T, d): u is its query and its own
@@ -471,28 +490,57 @@ class SLM(nn.Module):
             self._sees[key] = see
         return see
 
-    def _coda_rows(self, u, kvs, cis, b, t, r):
+    def _coda_rows(self, u, kvs, cis, b, t, r, quick=False):
         """`_coda_mixed` for the rows a pass runs: u (K, d), the states of the tokens at (b, t) (K,) after their pass r (K,);
         a token may stand in several rows, a pass each. -> (K, d).
         The rows go a chunk and a pass at a time: a group's queries attend over the final states of the chunk before and of
         their own chunk up to themselves, which the group shares, and over their own keys, each row its own. No window is
         copied a row (the pass of the running tokens alone did that, a window a token and a block, and on the card E1 ran
-        out of memory with it, 20 November): what is copied is a window a group and a padded query a row."""
+        out of memory with it, 20 November): what is copied is a window a group and a padded query a row.
+        Here the groups are laid out, with one wait for their number and size (until 20 November two, and the blocks ran as
+        written: a review's part 2, item 1); the blocks are `_coda_rows_run`, compiled with open sizes in training (quick:
+        `compile_conv(coda=True)`'s `quick_coda_rows`). Compiled, a size of one is padded to two (a row run twice, a group of
+        padding, a query of padding), so that the graph made for open sizes serves every call: by copies, laid out as any other
+        call's, and every size that varies marked open, each apart from the others (a stride of 0, from `expand`, made a graph
+        of its own, and so did two sizes equal by chance at the first call when they parted: a review of 20 November's
+        changes, finding 2)."""
         C, (B, g, T, _), dev = self.c.chunk, kvs[0].shape, u.device
-        n = T // C
+        quick = quick and self.quick_coda_rows is not None
+        if quick and len(b) == 1:
+            return self._coda_rows(u.repeat(2, 1), kvs, cis, b.repeat(2), t.repeat(2), r.repeat(2), quick)[:1]
+        n, K = T // C, len(b)
         key, order = ((r * B + b) * n + torch.div(t, C, rounding_mode="floor")).sort(stable=True)
-        _, grp, count = torch.unique_consecutive(key, return_inverse=True, return_counts=True)
-        G, M = len(count), int(count.max())  # groups, and the most rows a group has
-        first = torch.cumsum(count, 0) - count
-        slot = torch.arange(len(key), device=dev) - first[grp]  # each row's place in its group
-        bs, ts, us = b[order], t[order], u[order]
+        at = torch.arange(K, device=dev)
+        new = torch.cat((key.new_ones(1, dtype=torch.bool), key[1:] != key[:-1]))  # a group's first row
+        grp = new.cumsum(0) - 1  # each row's group
+        start = torch.where(new, at, 0).cummax(0).values  # the first row of each row's group
+        slot = at - start  # each row's place in its group
+        G, M = torch.stack((grp[-1] + 1, slot.max() + 1)).tolist()  # groups, and the most rows a group has: the one wait
+        first = torch.zeros(G, dtype=torch.long, device=dev).index_put((grp,), start)  # (every row of a group writes the same)
+        bs, ts = b[order], t[order]
         gb, gc = bs[first], torch.div(ts[first], C, rounding_mode="floor")
         at = (gc - 1)[:, None] * C + torch.arange(2 * C, device=dev)  # (G, 2C): the window, the chunk before and the group's own
         tq = torch.full((G, M), -1, device=dev).index_put((grp, slot), ts)  # each query's position (-1: padding)
+        if quick and G == 1:  # a group of padding
+            gb, at, tq = gb.repeat(2), at.repeat(2, 1), torch.cat((tq, torch.full_like(tq, -1)))
+        if quick and M == 1:  # a query of padding a group
+            tq = torch.cat((tq, torch.full_like(tq, -1)), 1)
+        ci, run = cis[ts], self._coda_rows_run
+        if quick:
+            run = self.quick_coda_rows
+            for x, dims in ((u, 0), (ci, 0), (order, 0), (grp, 0), (slot, 0), (gb, 0), (at, 0), (tq, (0, 1)), *((kv, (0, 2)) for kv in kvs)):
+                torch._dynamo.maybe_mark_dynamic(x, dims)
+        return run(u, kvs, ci, order, grp, slot, gb, at, tq)
+
+    def _coda_rows_run(self, u, kvs, ci, order, grp, slot, gb, at, tq):
+        """`_coda_rows`' blocks, for its groups: u (K, d), the rows; order (K,), the rows by group; ci (K, hd / 2, 2), grp, slot
+        (K,): each row's turn (its position's in the rotary table), group and place in it, in that order; gb (G,), at (G, 2C):
+        each group's row of the batch and window; tq (G, M): each query's position (-1: padding). -> (K, d), in u's order."""
+        (G, M), dev, us = tq.shape, u.device, u[order]
         own = torch.eye(M, dtype=torch.bool, device=dev).expand(G, M, M)   # a row reads its own key alone (padding its own, of zeros)
         see = torch.cat(((at >= 0)[:, None] & (at[:, None] < tq[..., None]), own), -1)[:, None]  # (G, 1, M, 2C + M)
         for blk, kv in zip(self.coda, kvs):
-            q, new = blk.keys(us[None], cis[ts])  # the K rows as one row of K positions: (1, h, K, hd) and (1, g, K, 2 * hd)
+            q, new = blk.keys(us[None], ci)  # the K rows as one row of K positions: (1, h, K, hd) and (1, g, K, 2 * hd)
             win = kv.transpose(1, 2)[gb[:, None], at.clamp(min=0)].to(q.dtype)  # (G, 2C, g, 2 * hd): the final states'
             mine = q.new_zeros(G, M, *new.shape[1::2]).index_put((grp, slot), new[0].transpose(0, 1))  # (G, M, g, 2 * hd)
             k, v = torch.cat((win, mine), 1).transpose(1, 2).chunk(2, -1)  # (G, g, 2C + M, hd)
@@ -1438,11 +1486,12 @@ class SLM(nn.Module):
             self.quick_pre = torch.compile(self._prelude, fullgraph=True, dynamic=dynamic)
         if rows and not whole:  # a pass of the tokens run by themselves in training (`beyond`, `_rows_pass`): one graph for any number of them (train.py's default from 20 November: --no-compile-rows)
             self.quick_rows = torch.compile(self._rows_step, dynamic=True)
-        if coda and self.c.coda and not whole:  # the blocks after the loop, in training (`slm.objectives`): over everything, the finals' keys|values, the
-            # mixed attention (train.py's default from 20 November: --no-compile-coda; until then none of the coda was compiled, a review's part 2, item 3)
-            self.quick_coda = torch.compile(self._coda, fullgraph=True, dynamic=dynamic)
-            self.quick_finals = torch.compile(self._coda_finals, fullgraph=True, dynamic=dynamic)
-            self.quick_mixed = torch.compile(self._coda_mixed, fullgraph=True, dynamic=dynamic)
+        if coda and self.c.coda and not whole:  # the blocks after the loop, in training (`slm.objectives`): over the held states with their keys|values
+            # (one run), the rows of the other passes (open sizes: one graph for any number of rows and groups). Until 20 November none of the coda was
+            # compiled (a review's part 2, item 3), and until the evening of that day the rows ran as written and every pass 0 ran a mixed attention
+            # over 3C keys under a mask (the second review's part 2, item 1)
+            self.quick_coda_kv = torch.compile(self._coda_kv, fullgraph=True, dynamic=dynamic)
+            self.quick_coda_rows = torch.compile(self._coda_rows_run, fullgraph=True)  # (`_coda_rows` marks the sizes that vary)
 
     def loss(self, idx, weight, think, sheets=None, load_at=None, p_seq=0.5, p_think=0.25, delta=0.1, halt_weight=0.5, write_cost=0.0,
              thoughts=None, p_chain=0.0, says_weight=0.5, slot_weight=1.0, block=None, sheets_used=None, regret=0.0, rest=False, loads=None,

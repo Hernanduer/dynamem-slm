@@ -461,7 +461,7 @@ def main(argv=None, carried=None):
     ap.add_argument("--compile-prelude", action=argparse.BooleanOptionalAction, default=True,
                     help="compile the blocks before the loop too, for training (the same numbers, timed 20 November)")
     ap.add_argument("--compile-coda", action=argparse.BooleanOptionalAction, default=True,
-                    help="compile the blocks after the loop too, for training (SLM.quick_coda, quick_finals, quick_mixed; 20 November)")
+                    help="compile the blocks after the loop too, for training (SLM.quick_coda_kv, quick_coda_rows; 20 November)")
     ap.add_argument("--muon-fused", action=argparse.BooleanOptionalAction, default=True,
                     help="Muon's step with torch.optim.Muon's math in a few launches (train.Muon: the matrices of one shape as one batch; "
                          "20 November). --no-muon-fused: torch.optim.Muon's own step")
