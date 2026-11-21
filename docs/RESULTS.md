@@ -3344,12 +3344,13 @@ and the gate as "a word given with no byte" (`build/mix4/`): e-SNLI 200,000 (cap
 32,935 (18,063), SQuAD v2 9,088 texts / 59,709 questions (20,813 answered "it does not say"), BoolQ 4,017, TinyHelen wiki
 8,228 (5,690), Simple English Wikipedia 65,989 (2,177), Cosmopedia 39,894 (17,213; its builder's cap of 40,000),
 TinyStories-Instruct 99,433; no sequence of 13 words shared with the six benchmarks; 279M tokens laid out
-(`build/mixw/shares-mix4.txt`). Shares proposed (main's, for the user to adopt; `SHARES[1109135]`) and passes in 26,000
-steps: TinyStories 9 (0.40), SimpleStories 15 (0.90), TinyStories-Instruct 6 (0.68), TinyDialogues 20 (1.95), instructions
+(`build/mixw/shares-mix4.txt`). Shares proposed by main and adopted by the user with FairytaleQA at 2 (D175: "Drop
+fairytale to 2%, adopt the rest"; `SHARES[1109135]`, weights that sum to 99) and passes in 26,000 steps: TinyStories 9 (0.40), SimpleStories 15 (0.90), TinyStories-Instruct 6 (0.68), TinyDialogues 20 (1.95), instructions
 14 (5.35), pages 2 / lessons 2.5 (1.2 / 1.4), Cosmopedia 4 (0.45), TinyHelen wiki 1.1 (1.9), Simple Wikipedia 2.5 (0.33),
-FairytaleQA 3 (7.6), e-SNLI 12 (3.5), SQuAD v2 5 (4.5), BoolQ 1 (4.6), QASC 1 (4.4), SocialIQA 1.9 (5.0); drawn within
-0.4 points (`drawn-mix4.txt`), every marked text as its turns (`marks-mix4.txt`). `mix4-held.json`: 16 held-out sets. No
-run yet; its run is slm-v2-mix, `--words runs/diag/words/16384-endings.txt --stories data/mix/mix4-train.txt`.
+FairytaleQA 2 (5.1), e-SNLI 12 (3.5), SQuAD v2 5 (4.5), BoolQ 1 (4.6), QASC 1 (4.4), SocialIQA 1.9 (5.0); drawn within
+0.7 points (`drawn-mix4.txt`), every marked text as its turns (`marks-mix4.txt`). `mix4-held.json`: 16 held-out sets. No
+run yet; its run is slm-v2-mix, `--words runs/diag/words/16384-endings.txt --stories data/mix/mix4-train.txt`. Capital-word
+rows and the hybrid (frequent forms whole) are shelved (D175; the backlog).
 
 **A third review of the design's speed, adopted (21 November; the review `docs/reviews/2026-11-20-design-perf-3.md`,
 the review of its patches `docs/reviews/2026-11-20-perf3-patches-review.md`; D157-D160; the user: "Have these investigated

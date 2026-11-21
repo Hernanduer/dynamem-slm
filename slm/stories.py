@@ -56,7 +56,7 @@ PARTS = {700181: ((299980, "story"), (449980, "story"), (560005, "talk"), (61146
 SHARES = {700181: ((25.0, 232.4), (20.0, 342.7), (25.0, 322.0), (20.0, 174.1), (3.75, 471.7), (4.25, 358.7), (2.0, 142.0)),
           # mix2 (D167): the same, less a point from each kind of story and one from Tatoeba, now 10,000 texts, for 3% of
           # FairytaleQA, 3,480 texts of a passage and its questions (only 32.8 of a text's 433 tokens are answered: the rest is
-          # read); its tokens a text from build/mixw/shares-mix2.txt. Proposed by main, to be adopted by the user.
+          # read); its tokens a text from build/mixw/shares-mix2.txt. Proposed by main, adopted by the user (D168).
           652632: ((24.0, 232.4), (19.0, 342.7), (25.0, 322.0), (20.0, 172.1), (3.75, 471.4), (4.25, 358.8), (1.0, 141.5), (3.0, 432.9)),
           # mix3 (D170, D171): mix2 less Tatoeba, with e-SNLI, QASC, SocialIQA, TinyHelen's wiki, Simple English Wikipedia,
           # Cosmopedia's young_children (openstax, stanford) and TinyStories-Instruct; tokens a text from build/mixw/shares-mix3.txt.
@@ -67,8 +67,9 @@ SHARES = {700181: ((25.0, 232.4), (20.0, 342.7), (25.0, 322.0), (20.0, 174.1), (
           # mix4 (D174): mix3's sources gated again with the list they are trained with (runs/diag/words/16384-endings.txt, D173),
           # SQuAD v2 and BoolQ in; tokens a text with that list (build/mixw/shares-mix4.txt). Gemini's groups where the data allows
           # (stories 30, dialogues 20, instructions 14, SQuAD v2 + BoolQ 6), a small source at about 5 passes at most (FairytaleQA
-          # kept at its adopted 3%); QA 23.9%, the rest to the explanations. Proposed by main, to be adopted by the user.
-          1109135: ((9.0, 242.0), (15.0, 356.9), (20.0, 297.3), (14.0, 165.8), (2.0, 444.4), (2.5, 335.4), (3.0, 361.2), (12.0, 54.3), (1.0, 104.6), (1.9, 37.1), (5.0, 386.8), (1.0, 173.2), (1.1, 231.0), (2.5, 365.7), (4.0, 710.7), (6.0, 282.4))}
+          # at 2%); QA 22.9%, the rest to the explanations. Proposed by main and adopted by the user, FairytaleQA at 2 (D175: "Drop
+          # fairytale to 2%, adopt the rest"): the shares are weights, so the 99 they sum to are drawn as a whole.
+          1109135: ((9.0, 242.0), (15.0, 356.9), (20.0, 297.3), (14.0, 165.8), (2.0, 444.4), (2.5, 335.4), (2.0, 361.2), (12.0, 54.3), (1.0, 104.6), (1.9, 37.1), (5.0, 386.8), (1.0, 173.2), (1.1, 231.0), (2.5, 365.7), (4.0, 710.7), (6.0, 282.4))}
 DRAW = {n: [sum(s / t for s, t in shares[:k + 1]) for k in range(len(shares))] for n, shares in SHARES.items()}  # cumulative
 # A text that marks its turns (mix2, 21 November: the instructions with their reply apart, FairytaleQA's questions over a
 # passage): a line `<|reply|>` ends what the user says, a line `<|user|>` begins the user's next turn (`marked`).

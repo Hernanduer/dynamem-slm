@@ -2928,7 +2928,7 @@ def test_open_text_is_drawn_by_each_source_s_share_of_the_tokens_and_marked_turn
         got[bisect.bisect(ends, S.pick(r, Sized()))] += 1
     weight = [share / tokens for share, tokens in S.SHARES[700181]]
     assert all(abs(got[k] / n - weight[k] / sum(weight)) < 0.01 for k in range(7)), got
-    assert all(sum(share for share, _ in shares) == 100 and len(shares) == len(S.PARTS[n]) and S.PARTS[n][-1][0] == n for n, shares in S.SHARES.items())
+    assert all(99 <= sum(share for share, _ in shares) <= 100 and len(shares) == len(S.PARTS[n]) and S.PARTS[n][-1][0] == n for n, shares in S.SHARES.items())  # (weights: mix4's sum to 99, D175)
     assert [how for _, how in S.PARTS[652632]][-2:] == ["lines", "qa"]  # mix2: FairytaleQA last
     assert S.marked("Tell me a thing.\nA thing.") is None
     ask = "Tell what drink goes with a food.\nChicken with cheese\nand rice\n<|reply|>\nA cold glass of milk.\nOr some juice."
