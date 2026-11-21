@@ -176,29 +176,31 @@ class Both:
 
 def orthogonal(stacks, coefficients, steps, eps):
     """(--muon-fused) torch.optim.Muon's Newton-Schulz (`torch.optim._muon._zeropower_via_newtonschulz`) for stacks of matrices of
-    one shape, (N, A, B) each: in bfloat16 as torch's, a matrix with more rows than columns transposed, each divided by its own
-    norm (at least eps), then `steps` times X <- a X + (b G + c G G) X with G = X X^T. -> the stacks, (N, A, B), bfloat16."""
+    one shape, (N, A, B) each, with no more rows than columns (`Muon.step` transposes the others, as torch's does): in bfloat16 as
+    torch's, each divided by its own norm (at least eps), then `steps` times X <- a X + (b G + c G G) X with G = X X^T.
+    -> the stacks, (N, A, B), bfloat16. A matrix padded with zero rows and columns gives its own result padded with zeros: the
+    zeros add nothing to its norm or to G, G's rows and columns of padding are zero, so are X's after every step."""
     a, b, c = coefficients
     outs = []
     for g in stacks:
-        x, tall = g.bfloat16(), g.size(-2) > g.size(-1)
-        if tall:
-            x = x.mT
+        x = g.bfloat16()
         x = x / x.norm(dim=(-2, -1), keepdim=True).clamp(min=eps)
         for _ in range(steps):
             gram = x @ x.mT
             x = torch.baddbmm(x, torch.baddbmm(gram, gram, gram, beta=b, alpha=c), x, beta=a)
-        outs.append(x.mT if tall else x)
+        outs.append(x)
     return outs
 
 
 class Muon(torch.optim.Muon):
     """(--muon-fused) torch.optim.Muon with the same step in a few launches (20 November, a review's part 2, item 5: torch's step
     loops over the matrices, about 22 launches each). Every matrix's momentum and nesterov in one call each, the decoupled
-    weight decay in one, Newton-Schulz on the matrices of one shape as one batch (`orthogonal`; compiled with `compiled`), the
-    step a shape at a time. The state is torch's (a momentum buffer a matrix): either optimizer loads the other's. A matrix with
-    no gradient is left exactly as it is, as torch's step leaves it: no momentum, no decay, no step. The same numbers as torch's
-    to rounding: a product of a batch is not always added up in the order of a product of one matrix."""
+    weight decay in one, Newton-Schulz on every matrix of a group as one batch (`orthogonal`; compiled with `compiled`): each
+    in bfloat16, a matrix with more rows than columns transposed as torch's, padded with zeros to the largest (until the
+    evening of 20 November a batch a shape, 12 batches for the design's 26 matrices: a second review's part 2, item 4), the
+    step at each matrix's own rate. The state is torch's (a momentum buffer a matrix): either optimizer loads the other's.
+    A matrix with no gradient is left exactly as it is, as torch's step leaves it: no momentum, no decay, no step. The same
+    numbers as torch's to rounding: a product of a batch is not always added up in the order of a product of one matrix."""
 
     def __init__(self, params, compiled=False, **kw):
         super().__init__(params, **kw)
@@ -219,13 +221,18 @@ class Muon(torch.optim.Muon):
             torch._foreach_lerp_(bufs, grads, 1 - m)
             ups = torch._foreach_lerp(grads, bufs, m) if group["nesterov"] else bufs
             torch._foreach_mul_(ps, 1 - lr * group["weight_decay"])
-            shapes = {}  # (shape, its adjusted rate) -> the matrices of it
+            tall = [p.size(0) > p.size(1) for p in ps]
+            sizes = [(p.size(1), p.size(0)) if t else tuple(p.shape) for p, t in zip(ps, tall)]  # as Newton-Schulz takes them
+            batch = ps[0].new_zeros((len(ps), max(a for a, _ in sizes), max(b for _, b in sizes)), dtype=torch.bfloat16)
+            into = [batch[i, :a, :b] for i, (a, b) in enumerate(sizes)]
+            torch._foreach_copy_(into, [u.mT if t else u for u, t in zip(ups, tall)])  # (cast to bfloat16 here, as torch's casts)
+            out = self.orth([batch], group["ns_coefficients"], group["ns_steps"], group["eps"])[0].to(ps[0].dtype)
+            rates = {}  # each matrix's adjusted rate -> the matrices of it
             for i, p in enumerate(ps):
-                shapes.setdefault((p.shape, _adjust_lr(lr, group["adjust_lr_fn"], p.shape)), []).append(i)
-            outs = self.orth([torch.stack([ups[i] for i in ix]) for ix in shapes.values()], group["ns_coefficients"], group["ns_steps"], group["eps"])
-            for ((_, rate), ix), o in zip(shapes.items(), outs):
-                mine = [ps[i] for i in ix]
-                torch._foreach_add_(mine, list(o.to(mine[0].dtype, memory_format=torch.contiguous_format).unbind(0)), alpha=-rate)
+                rates.setdefault(_adjust_lr(lr, group["adjust_lr_fn"], p.shape), []).append(i)
+            mine = [out[i, :a, :b].mT if t else out[i, :a, :b] for i, ((a, b), t) in enumerate(zip(sizes, tall))]  # each its own, unpadded
+            for rate, ix in rates.items():
+                torch._foreach_add_([ps[i] for i in ix], [mine[i] for i in ix], alpha=-rate)
 
 
 def fits(opt, saved):

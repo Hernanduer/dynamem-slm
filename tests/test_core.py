@@ -3339,6 +3339,47 @@ def test_a_coda_s_finals_its_calm_batches_and_its_chain_rows_take_less_work_for_
         assert torch.allclose(got[0][1][name], grad, atol=1e-12 * max(1.0, grad.abs().max().item())), name
 
 
+def test_newton_schulz_of_a_matrix_padded_with_zeros_is_its_own_padded():
+    """(train.py --muon-fused; 20 November, a second review's part 2, item 4) `Muon.step` runs every matrix's Newton-Schulz in one
+    batch, each padded with zero rows and columns to the largest: a padded matrix gives its own result, its padding exactly zero."""
+    import train
+    torch.manual_seed(0)
+    g = torch.randn(24, 40)
+    padded = torch.zeros(1, 32, 56)
+    padded[0, :24, :40] = g
+    ns = ((3.4445, -4.7750, 2.0315), 5, 1e-7)
+    alone, both = train.orthogonal([g[None]], *ns)[0][0], train.orthogonal([padded], *ns)[0][0]
+    assert torch.equal(both[24:], torch.zeros_like(both[24:])) and torch.equal(both[:, 40:], torch.zeros_like(both[:, 40:]))
+    assert (both[:24, :40].float() - alone.float()).abs().max() <= 1e-2 * alone.float().abs().max()
+
+
+def test_the_fused_muon_step_runs_newton_schulz_once_for_every_matrix():
+    """(train.py --muon-fused; 20 November, a second review's part 2, item 4, and finding 8) `Muon.step` hands Newton-Schulz
+    (`orthogonal`) one batch a step: every matrix with a gradient, a tall one transposed, padded with zeros to the largest
+    rows and columns; the weights are torch.optim.Muon's to rounding, a matrix with no gradient left as it was."""
+    import train
+    torch.manual_seed(0)
+    shapes = [(32, 48), (64, 32), (16, 16), (48, 96), (40, 24)]  # (as Newton-Schulz takes them: 32x48, 32x64, 16x16, 48x96, 24x40)
+    ws = [torch.randn(s) * 0.05 for s in shapes]
+    pt, pf = [torch.nn.Parameter(w.clone()) for w in ws], [torch.nn.Parameter(w.clone()) for w in ws]
+    kw = dict(lr=2e-3, weight_decay=0.1, adjust_lr_fn="match_rms_adamw")
+    ot, of = torch.optim.Muon(pt, **kw), train.Muon(pf, **kw)
+    calls, orth = [], of.orth
+    of.orth = lambda stacks, *a: calls.append([s.shape for s in stacks]) or orth(stacks, *a)
+    moved = 0.0
+    for step in range(6):
+        held = pf[1].detach().clone()
+        for i, (a, b) in enumerate(zip(pt, pf)):
+            g = None if i == 1 and step % 3 == 2 else torch.randn(a.shape)  # (one matrix with no gradient every third step)
+            a.grad, b.grad = g, None if g is None else g.clone()
+        ot.step()
+        of.step()
+        assert calls == [[torch.Size((4 if s % 3 == 2 else 5, 48, 96))] for s in range(step + 1)]
+        assert step % 3 != 2 or torch.equal(pf[1].detach(), held)
+        moved = max(moved, max((a - w).abs().max().item() for a, w in zip(pt, ws)))
+    assert max((a - b).abs().max().item() for a, b in zip(pt, pf)) <= 1e-2 * moved
+
+
 def test_the_fused_muon_step_is_torchs():
     """(train.py --muon-fused; 20 November) `train.Muon` against torch.optim.Muon over 25 steps, with train.py's settings, on
     matrices of several shapes (two of one shape, wide and tall ones), one of which has no gradient on every third step: the same
