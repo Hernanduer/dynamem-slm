@@ -1622,6 +1622,52 @@ def test_attention_without_a_mask_tensor_is_the_masked_attention():
     assert torch.equal(table, (j < C) | (j - C <= i)) and torch.equal(table, causal_lower_right(C, 2 * C)._materialize())
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the flash kernel: on the card")
+def test_attention_on_the_card_in_16_bits_is_the_masked_attention():
+    """(slm/layers.py; 20 November, a second review's part 2, item 3, and finding 8) On the card in 16 bits (bfloat16 and
+    float16) a block's chunks after the first attend through the flash kernel, its causal mask aligned to the lower right
+    (grouped keys and values as they are): the kernel is dispatched for them, uncompiled and compiled, forward and backward
+    (two calls a block each way: the first chunk's and the rest's), and the output and the gradients of the input and of
+    every weight are those of the mask written out, to 16-bit rounding. With the flash kernel turned off (`sdpa_kernel`)
+    it is not called, and the numbers are the same."""
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    from torch.profiler import ProfilerActivity, profile
+    from slm.model import Block, rope
+    torch.manual_seed(0)
+    cfg, B, n = small(head=16, kv_heads=2, qk_norm=True), 3, 4  # (the kernel takes heads of a multiple of 8 units)
+    C, blk = cfg.chunk, Block(cfg).cuda()
+    x, cis = torch.randn(B, n * C, cfg.d, device="cuda"), rope(0, n * C, cfg.hd, "cuda")
+    ref = Block(cfg).double().cuda()
+    ref.load_state_dict(blk.state_dict())
+    xr = x.double().requires_grad_()
+    want = ref(xr, cis, C)
+    want.square().sum().backward()
+    wants = {name: p.grad for name, p in ref.named_parameters()}
+
+    def run(f, dt):
+        blk.zero_grad()
+        xx = x.clone().requires_grad_()
+        with torch.autocast("cuda", dt):
+            got = f(xx, cis, C)
+        got.float().square().sum().backward()
+        assert (got.double() - want).abs().max() <= 2e-2 * want.abs().max()
+        assert (xx.grad.double() - xr.grad).abs().max() <= 3e-2 * xr.grad.abs().max()
+        for name, p in blk.named_parameters():
+            assert (p.grad.double() - wants[name]).abs().max() <= 3e-2 * wants[name].abs().max(), name
+
+    def flash(f, dt):  # -> the flash kernel's calls, forward and backward, in a run (compiled: after its first)
+        run(f, dt)
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            run(f, dt)
+        ops = Counter(e.name for e in prof.events())
+        return ops["aten::_scaled_dot_product_flash_attention"], ops["aten::_scaled_dot_product_flash_attention_backward"]
+    for dt in (torch.bfloat16, torch.float16):
+        for f in (blk, torch.compile(blk, fullgraph=True)):
+            assert flash(f, dt) == (2, 2), (dt, f is blk)
+        with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+            assert flash(blk, dt) == (0, 0), dt
+
+
 def test_a_batch_in_which_nothing_is_forced_ends_when_every_token_has_stopped():
     """Training runs every pass over every token, stopped or not. Told that no real position of
     a batch is forced (`rest`: a batch of stories), the conversation pass ends once every token

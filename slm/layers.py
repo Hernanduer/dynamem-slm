@@ -24,6 +24,13 @@ def wide(t):
     return t.to(torch.promote_types(t.dtype, torch.float32))
 
 
+@torch.compiler.assume_constant_result
+def _flash_on():
+    """torch.backends.cuda.flash_sdp_enabled() (off under `sdpa_kernel` without FLASH_ATTENTION, or `enable_flash_sdp(False)`),
+    which the compiler cannot trace: compiled code reads it when traced and keeps that value (`Block.forward`)."""
+    return torch.backends.cuda.flash_sdp_enabled()
+
+
 def relu2(x):
     """The squared ReLU (`Config.relu2`)."""
     return F.relu(x).square()
@@ -135,8 +142,9 @@ class Block(nn.Module):
         mask (B * n, 1, C, 2C) takes a slower path: on an RTX 4080 a block's attention at
         training shapes, forward and backward, took 1.65 ms with the mask and 1.1 ms this way,
         and 0.55 ms for sheets of one chunk, which no longer attend over C keys of padding.
-        Compiled code (`SLM.compile_conv`) gets the second mask written out as a (C, 2C) table:
-        the compiler cannot trace the object that stands for it."""
+        On the card in 16 bits the second kind is the flash kernel called directly, compiled or not (the op that the
+        object standing for the mask calls uncompiled, which the compiler cannot trace); elsewhere compiled code
+        (`SLM.compile_conv`) gets that mask written out as a (C, 2C) table."""
         B, n, shared = x.shape[0], x.shape[1] // C, self.g != self.h
         q, kv = self.keys(x, cis)
         q, kv = q.unflatten(2, (n, C)), kv.unflatten(2, (n, C))
@@ -144,11 +152,20 @@ class Block(nn.Module):
         att = F.scaled_dot_product_attention(q[:, :, 0], k, v, is_causal=True, enable_gqa=shared)[:, :, None]  # (B, h, 1, C, hd)
         if n > 1:
             k, v = torch.cat((kv[:, :, :-1], kv[:, :, 1:]), 3).transpose(1, 2).flatten(0, 1).chunk(2, -1)  # (B*(n-1), g, 2C, hd)
-            if torch.compiler.is_compiling():
+            qr = q[:, :, 1:].transpose(1, 2).flatten(0, 1)  # (B*(n-1), h, C, hd)
+            if qr.is_cuda and qr.dtype in (torch.float16, torch.bfloat16) and self.hd % 8 == 0 and self.hd <= 128 \
+                    and torch.cuda.get_device_properties(qr.device).major >= 8 and _flash_on():
+                # the flash kernel itself (cards from sm80), its is_causal aligned to the lower right (the op that
+                # `causal_lower_right` calls uncompiled), the grouped keys and values as they are: compiled, the mask written
+                # out took a slower kernel (20 November, a review's part 2, item 3: 1.08 ms against 0.73 a block, both ways).
+                # Only where torch's own dispatch would take it: the flash kernel allowed (`_flash_on`), heads of at most 128
+                # units (sm86-sm89 cards such as the RTX 4080 have no backward for 193-224; a review's finding 8)
+                rest = torch.ops.aten._scaled_dot_product_flash_attention(qr, k, v, 0.0, is_causal=True, scale=1 / math.sqrt(self.hd))[0]
+            elif torch.compiler.is_compiling():  # (the CPU, 32 and 64 bits)
                 bias = torch.arange(2 * C, device=x.device) - C <= torch.arange(C, device=x.device)[:, None]
+                rest = F.scaled_dot_product_attention(qr, k, v, attn_mask=bias, enable_gqa=shared)
             else:
-                bias = causal_lower_right(C, 2 * C)
-            rest = F.scaled_dot_product_attention(q[:, :, 1:].transpose(1, 2).flatten(0, 1), k, v, attn_mask=bias, enable_gqa=shared)
+                rest = F.scaled_dot_product_attention(qr, k, v, attn_mask=causal_lower_right(C, 2 * C), enable_gqa=shared)
             att = torch.cat((att, rest.unflatten(0, (B, n - 1)).transpose(1, 2)), 2)
         if not mlp:
             return x + self.proj(att.flatten(2, 3).transpose(1, 2).flatten(2))
