@@ -3227,6 +3227,32 @@ letter string of the prompt. bAbI (a test only): 1 of 28 right with the store, 2
 The first stage ended at 91.0% of turns (the control 90.3%). Speed: 207.5k tokens a second in the first stage (the
 control's log 211.0k); the second stage's 155.0k ran beside five workers' CPU checks.
 
+**The trainer's schedule of slm-v2, and a run carried on as the run that did not stop (21 November; D164, D165; the user:
+"fix the bug and adjust the lr so it follows the mentioned characteristics, plus I think the trainer needs a change so that
+it resumes at a given step accurately as well since right now the random scattering of the data is upset by the
+resume").** The bug: p_seq's curriculum (the rows that obey the stop gate, from 40% to 70% of the steps) was laid over
+`--steps`, and every run since the two stages has been a first stage stopped at 12,000 of 36,000 (`runs/diag/size-seven.sh`):
+p_seq stayed 1 for the whole first stage (`exp-mx8-nd2.log`, step 11,900), so the gate first steered rows in the second
+stage. Now: `train.py` with no options is D164's schedule, 26,000 steps, the second stage after step 14,000 (`--second-at`,
+`--reach-from` 7/13), p_seq's curriculum over the first stage (1 to step 5,600, 0.5 from 9,800: `train.curriculum`), the
+rate 2e-3 after 500 steps of warm-up, flat to step 22,000, then in a line to 0.05 of it (1e-4) at step 26,000 (`--fall`,
+`--floor`; a fine-tune's fall stays its last 20%). The resume: until now each loader worker drew one stream seeded by the
+seed plus `--start-step`, so a run carried on saw other batches than the run that did not stop, and `--workers` changed
+them; a new mix or the second stage's reach began at whatever batch the workers had reached; the mix and its error rates
+were worked out again from nothing; the trainer's generator was seeded again; and a run with its optimizer carried on with
+no warm-up, so one stopped inside its warm-up went on at the full rate (the schedule and the optimizer had been carried
+since 20 November). Now each batch is drawn by the seed and its step (`slm.data.Batches`), the second stage's chains begin
+with step 14,001's batch, a batch is drawn with the mix of the evaluation before its step (a worker that is ahead waits for
+it), the evaluations take nothing from training's random draws, an evaluation at a `--stop-at` between two leaves the mix,
+and `optim.pt` keeps the random generators, the mix, the error rates and the warm-up. The check (`build/wsd/check.sh`,
+`check2.sh`; the CPU, one thread, 8 steps with an evaluation and a new mix every 2, the second stage after step 4, the fall
+over steps 6-8): carried on from step 3 (between two evaluations, 2 workers then 1) and from step 4 (an evaluation, 1 worker
+then 3), the final model, word table and optim.pt equal those of the run that did not stop to the bit, and so does every
+step's loss and statistics; with the code before (`build/perf5/all2`) none of the steps after the stop is equal, from the
+first. Every run's batches are drawn differently from those of the runs before, so slm-v2's control shares no draws with the
+older controls. The four parts of a run (to 14,000, 16,000, 22,000 with `--adapt-by answers`, and the fall to 26,000), each
+carried on from the one before and each a branch point, are `runs/diag/v2-run.sh`.
+
 **A third review of the design's speed, adopted (21 November; the review `docs/reviews/2026-11-20-design-perf-3.md`,
 the review of its patches `docs/reviews/2026-11-20-perf3-patches-review.md`; D157-D160; the user: "Have these investigated
 same as the prior performance improvements", "Proof them all at once").** Six items, each built as a patch against `0b22fae`
@@ -3253,7 +3279,7 @@ call, the path F leaves as it was: 4.7 ms a token before and after). One proof o
 `build/perf5/proof`): 162 tests; as written in 64 bits, training loss 0.0, gradients 1.3e-15, scoring 0.0 at both settings
 of the open tasks; three steps of each stage on one thread equal to rounding (the first step's loss to the bit, a gradient
 norm 8.123 against 8.115 at the second stage's second step); closed-loop scoring of 32 conversations equal in every column.
-Adopted as the tree and tagged `slm-v2` with the trainer's schedule below (D161).
+Adopted as the tree (`742e579`), and tagged `slm-v2` with the trainer's schedule above (D161).
 
 **A second review's bugs and speed (20 November, evening; commits `5dbf8e3` to `38490a7`; the reviews
 `docs/reviews/2026-11-20-design-bugs-perf-2.md` and, of the changes, `docs/reviews/2026-11-20-changes-gemini-neon.md`;

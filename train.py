@@ -1,14 +1,14 @@
 """Train the model on freshly generated conversations.
 
     python train.py --out runs/v23                                   # a new model, the whole recipe
-    python train.py --out runs/v23 --stop-at 12000                   # ... its first 12,000 steps
-    python train.py --out runs/v23 --resume runs/v23/model.pt --start-step 12000     # ... carried on
+    python train.py --out runs/v23 --stop-at 14000                   # ... its first stage (14,000 steps)
+    python train.py --out runs/v23 --resume runs/v23/model.pt --start-step 14000     # ... carried on as if it had not stopped
     python train.py --out runs/x --resume runs/v23/model.pt --steps 2000   # a fine-tune: the second stage
     python train.py --out runs/x --cap 0                             # eight passes and no more, one stage (the recipe until 17 November)
 
 With no options a run is the recipe of 17 November: the word list and the stories of this
-folder, 36,000 steps, the task mix of `slm.tasks` (its training weights, no boosts), adapted after
-every evaluation, and two stages: until half the steps the small problems of chains of up to 7 steps,
+folder, 26,000 steps (D164), the task mix of `slm.tasks` (its training weights, no boosts), adapted after
+every evaluation, and two stages: until step 14,000 the small problems of chains of up to 7 steps,
 on which the loop is learned, then chains as long as a question has room for (24 steps),
 under a cap of 100 passes that is a backstop and not a length (the user, 17 November). From
 19 November the first stage keeps a chain of its small problems whole up to 24 passes (`--flex`),
@@ -24,6 +24,10 @@ reads the memory only where a gate of its own opens (`BASE`: E1, E2): 1,014,024 
 From the user's design of 20 November (D143) a new model is 192 wide, with squared ReLUs and a block
 added after the loop (`BASE`): 1,400,104 base weights; every run trains its hidden matrices with Muon
 (`MUON`), the learning rate flat at 2e-3 in both stages and falling over the last 20% of the second (`wsd`).
+From 21 November (D164, D165) the schedule is 14,000 steps of the first stage, with p_seq's curriculum laid over them
+(`curriculum`), 12,000 of the second, and the rate's fall over the last 4,000, in a line to 0.05 of it; and a run
+stopped at any step and carried on with --start-step is given the batches, the mix and the random draws of the run
+that did not stop (the batches are drawn by their steps, `slm.data.Batches`; optim.pt keeps the rest).
 """
 import argparse
 import math
@@ -267,15 +271,17 @@ def carry(opt, saved):
     opt.load_state_dict([{**s, "param_groups": mine(o, s)} for o, s in zip(opt.opts, saved, strict=True)])
 
 
-def stages(resume, start_step, steps, reach_from):
-    """-> whether a run is a fine-tune (`fine_tune`), whether it is in the second stage from its first step, and the share of
-    --steps its learning rate falls over (`wsd`). A fine-tune is in the second stage from its start, and its rate falls over the
-    last 20%; a run carried on (--start-step) from a step past the first stage's share of --steps (`reach_from`) is in it too,
-    as the run that did not stop is there, and its rate falls as that run's: over the last 20% of the second stage. Until 20
-    November, evening, such a run began in the first stage again: its short chains (the evaluation, the reach, --flex, --adapt
-    by them), and the second stage begun a second time at its first step (a review of the changes, finding 4)."""
+def stages(resume, start_step, steps, second_at, fall=None):
+    """-> whether a run is a fine-tune (`fine_tune`), whether it is in the second stage from its first step, and the steps its
+    learning rate falls over at the end of `steps` (`wsd`). A fine-tune is in the second stage from its start, and by default
+    its rate falls over its last 20%. A run on the schedule, new or carried on (--start-step), is in the second stage after
+    step `second_at`, and by default its rate falls over the last 2/13 of `steps`: 4,000 of 26,000 (D164). A run carried on
+    from a step past `second_at` is in the second stage from its first step, as the run that did not stop is there (until 20
+    November, evening, such a run began in the first stage again: a review of the changes, finding 4)."""
     tune = fine_tune(resume, start_step)
-    return tune, tune or start_step > reach_from * steps, 0.2 if tune else 0.2 * (1 - reach_from)
+    if fall is None:
+        fall = round(0.2 * steps) if tune else round(steps * 2 / 13)
+    return tune, tune or start_step > second_at, fall
 
 
 def fine_tune(resume, start_step):
@@ -287,11 +293,33 @@ def fine_tune(resume, start_step):
     return bool(resume) and (not start_step or bool(torch.load(resume, map_location="cpu").get("tune")))
 
 
-def wsd(step, steps, share):
-    """The learning rate's factor after the warm-up: 1 until the last `share` of `steps`, then a line down to 0.1 (the
-    user's design: "lr stays stable through stage 1 and stage 2 and only decays in final 20% of stage 2")."""
-    start = (1 - share) * steps
-    return 1.0 if step < start or share <= 0 else max(0.1, 0.1 + 0.9 * (steps - step) / (steps - start))
+def wsd(step, steps, fall, floor=0.05):
+    """The learning rate's factor after the warm-up: 1 until the last `fall` steps of `steps`, then a line down to `floor` at
+    step `steps` (the user's design: "lr stays stable through stage 1 and stage 2 and only decays in final 20% of stage 2";
+    D164, 21 November: the last 4,000 of 26,000 steps, from 2e-3 to 1e-4. Until then a share of the steps, down to 0.1)."""
+    start = steps - fall
+    return 1.0 if fall <= 0 or step <= start else max(floor, floor + (1 - floor) * (steps - step) / fall)
+
+
+def curriculum(step, first, p_seq):
+    """The share of a new run's task rows in which every token runs every pass, at `step` of a first stage of `first` steps:
+    1 for its first 40%, so the loop learns to be useful; then the rows that obey the stop gate come in, in a line to
+    1 - `p_seq` of them at 70%, held from there on (D164: from step 5,600 to 9,800 of 14,000). Until 21 November it was laid
+    over --steps, the whole schedule, so a first stage stopped at 12,000 of 36,000 never left 1 (D164, item 3)."""
+    return 1 - (1 - p_seq) * min(1.0, max(0.0, (step / max(first, 1) - 0.4) / 0.3))
+
+
+def rng_state(dev):
+    """The trainer's random generators (the CPU's and the card's): saved with the optimizer, so that a run carried on draws
+    as the run that did not stop (`calm`, the rows that explore, `SLM.loss`'s own draws)."""
+    return {"cpu": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state() if dev == "cuda" else None}
+
+
+def set_rng_state(state, dev):
+    """Puts back what `rng_state` saved, the card's where both are on one."""
+    torch.set_rng_state(state["cpu"])
+    if dev == "cuda" and state.get("cuda") is not None:
+        torch.cuda.set_rng_state(state["cuda"])
 
 
 def main(argv=None, carried=None):
@@ -302,7 +330,9 @@ def main(argv=None, carried=None):
     carried model's to the bit, are put into the carried one."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="runs/v0")
-    ap.add_argument("--steps", type=int, default=36000)
+    ap.add_argument("--steps", type=int, default=26000,
+                    help="the steps the schedule is laid out for: the first stage, the second, and the rate's fall at the end of it "
+                         "(D164: 14,000 + 8,000 + 4,000). --stop-at ends a run before it; --start-step carries one on")
     ap.add_argument("--batch-tokens", type=int, default=24576, help="tokens per batch")
     ap.add_argument("--lens", type=int, nargs="+", default=[512, 1024, 2048, 4096],
                     help="conversation lengths in tokens, one drawn per batch; multiples of the chunk size")
@@ -326,7 +356,8 @@ def main(argv=None, carried=None):
     ap.add_argument("--resume", help="checkpoint to continue from (weights, and its vocabulary if it has one)")
     ap.add_argument("--start-step", type=int, default=0,
                     help="with --resume: the checkpoint's step, to carry on that run (its learning-rate schedule and curriculum, or a fine-tune's: "
-                         "the checkpoint says which) rather than start a new one")
+                         "the checkpoint says which) rather than start a new one: with the optim.pt saved beside it, the batches, mix, "
+                         "optimizer and random draws of the run that did not stop, to the bit on the CPU (21 November)")
     ap.add_argument("--carry-optim", action=argparse.BooleanOptionalAction, default=True,
                     help="a second stage (--resume without --start-step) carries the first stage's optimizer from the optim.pt beside the "
                          "checkpoint, with no warm-up: the rate is --lr from the first step (20 November). Where it is missing or does not "
@@ -414,10 +445,16 @@ def main(argv=None, carried=None):
                     help="the most steps a chain of thought has in the data of the second stage (slm.tasks.REACH); what bounds a chain "
                          "then is the room of a question (about 20 steps). 0 = one stage: chains of up to 7 steps. Default: 24 where the "
                          "model has a cap above its 8 passes, else 0")
-    ap.add_argument("--reach-from", type=float, default=0.5,
-                    help="with --reach: the share of the steps after which the second stage begins. Until then the data is the first "
-                         "stage's, on which the loop is learned. A run started from a checkpoint without --start-step is a fine-tune "
-                         "of a model that has the loop: it is the second stage from its first step")
+    ap.add_argument("--reach-from", type=float, default=7 / 13,
+                    help="the share of --steps after which the second stage begins (default 7/13: step 14,000 of 26,000, D164). Until "
+                         "then the data is the first stage's, on which the loop is learned, and p_seq's curriculum runs (`curriculum`). "
+                         "A run started from a checkpoint without --start-step is a fine-tune of a model that has the loop: it is the "
+                         "second stage from its first step")
+    ap.add_argument("--second-at", type=int, help="the step after which the second stage begins, in place of --reach-from's share")
+    ap.add_argument("--fall", type=int, help="the steps at the end of --steps over which the rate falls in a line to --floor of --lr. "
+                                             "Default: 2/13 of --steps (4,000 of 26,000, D164); a fine-tune's, the last 20%% of its "
+                                             "--steps. 0: no fall")
+    ap.add_argument("--floor", type=float, default=0.05, help="the rate's factor at the last step of the fall (D164: 2e-3 to 1e-4)")
     ap.add_argument("--flex", action=argparse.BooleanOptionalAction, default=True,
                     help="with --reach: the first stage keeps a chain of thought whole up to --reach passes where it used to be cut, drawn "
                          "again or left out past 7; its problems stay small (slm.tasks.FIT; the user, 19 November: the first stage's cap is "
@@ -501,8 +538,10 @@ def main(argv=None, carried=None):
     assert not a.reach or STEPS < a.reach < cap, "--reach is the longest chain of the second stage: more than 7 steps, and the cap has to be above it (--cap)"
     expand = 4096 if a.expand is None else a.expand
     # The second stage: longer chains, the read inside a chunk. A fine-tune is in it from the start, and so is a run carried on past
-    # where it begins. The learning rate falls over the second stage's last 20% of --steps (`fall`).
-    tune, second, fall = stages(a.resume, a.start_step, a.steps, a.reach_from)
+    # where it begins. The learning rate falls over the last `fall` steps (`wsd`).
+    second_at = round(a.reach_from * a.steps) if a.second_at is None else a.second_at
+    tune, second, fall = stages(a.resume, a.start_step, a.steps, second_at, a.fall)
+    assert 0 <= fall <= a.steps and 0 < a.floor <= 1, "--fall: at most --steps; --floor: in (0, 1]"
     if a.warmup is None:
         a.warmup = 100 if tune else 500
     dw, id_dim, id_scale, a.swap = word_table(a.dw, a.id_dim, a.id_scale, a.swap, old, bool(len(tok)))
@@ -582,18 +621,24 @@ def main(argv=None, carried=None):
                   f"a fresh optimizer: {kept}: {why}", flush=True)
         elif why is not None:
             print(f"a fresh optimizer, the rate eased back in over 50 steps: {kept}: {why}", flush=True)
-    span = 50 if a.start_step else a.warmup  # the warm-up of a fresh optimizer (a run carried on without its state eases back in)
+    # The warm-up. A new run's is its first --warmup steps (none where a second stage carries the first stage's optimizer); a run
+    # carried on with its optimizer's state keeps the warm-up of the run it carries on (optim.pt's "warm"; until 21 November it
+    # had none, so a run stopped inside its warm-up went on at the full rate); one without that state eases back in over 50 steps.
+    ease = 50 if a.start_step and not restored else 0
+    warm = 0 if ease else (saved or {}).get("warm", 0) if a.start_step else 0 if restored else a.warmup
     print(f"Muon for {len(hidden)} hidden matrices ({sum(p.numel() for _, p in hidden):,} weights), AdamW for "
           f"{sum(p.numel() for p in decay + rest):,} (with the word rows); the learning rate {a.lr:g} "
-          + ("from the first step (the optimizer carried)" if restored else "from the first step (--warmup 0)" if not span else f"after a warm-up of {span} steps")
-          + f", falling to a tenth from step {(1 - fall) * a.steps:.0f} of {a.steps}", flush=True)
+          + (f"eased back in over {ease} steps" if ease else f"after a warm-up to step {warm}" if warm > a.start_step else
+             "from the first step" + (" (the optimizer carried)" if restored else " (--warmup 0)"))
+          + (f", falling in a line from step {a.steps - fall} to {a.floor:g} of it at step {a.steps}" if fall else f", flat to step {a.steps}")
+          + ("" if tune else f"; the second stage after step {second_at}"), flush=True)
     last = a.stop_at or a.steps
     # The evaluation sets: the short chains' while a run is in its first stage, the longer chains' once it is in the second. A set
     # the run never asks is not made (until 19 November a first stage made the longer chains' too, and a second stage the short):
     # each is made from its own seeds, so what the others are does not depend on it.
     held_out = None if second and a.reach else as_tensor(fixed_convs(262144 // max(a.lens), max(a.lens), cfg.chunk, tok=tok), max(a.lens), cfg.chunk)
     held_long = None  # the same conversations' seeds with the second stage's longer chains: what a run is scored on once it is there
-    if a.reach and (second or last > a.reach_from * a.steps):  # ... where the run reaches the second stage
+    if a.reach and (second or last > second_at):  # ... where the run reaches the second stage
         tasks.REACH = a.reach
         held_long = as_tensor(fixed_convs(262144 // max(a.lens), max(a.lens), cfg.chunk, tok=tok), max(a.lens), cfg.chunk)
         tasks.REACH = STEPS  # before any loader starts: the stream begins with the first stage's data
@@ -619,30 +664,52 @@ def main(argv=None, carried=None):
     calmable = keep.cpu() < 1  # the tasks whose tokens can be drawn to obey the gate (`calm`), read on the CPU
     # what each step reads from its batch on the CPU, read in the loader's workers (a third review of the speed, item E): after the draws
     scan = Scan(cfg.chunk, cfg.max_loops if cfg.cap > cfg.max_loops else None, bool(a.swap), unforced[0] if unforced else None, calmable)
-    batches = loader(a.seed + a.start_step, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost, scan)
-    mix, errors = batches.dataset.mix.clone(), None  # the mix the run was given, and each task's error rate so far
+    # The batches of the steps from --start-step + 1 on, each drawn by the seed and its step (`Batches`, 21 November)
+    batches = loader(a.seed, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost, scan, start=a.start_step)
+    data = batches.dataset  # (what the workers read: shared memory, or set here before they start)
+    mix, errors = data.mix.clone(), None  # the mix the run was given, and each task's error rate so far
     if a.flex and a.reach and cfg.cap > cfg.max_loops and not second:
         # The first stage's chains are kept whole up to the second stage's reach, its problems drawn by REACH as before (19 November).
         # Only the workers read it, as they read the reach: every conversation of the evaluation above was made without it, and from the
         # second stage on REACH is the reach itself, so the data there is what it was.
-        batches.dataset.fit.fill_(a.reach)
+        data.fit.fill_(a.reach)
         print(f"the first stage keeps chains of thought whole up to {a.reach} passes (--flex)", flush=True)
-    if second and a.reach:
-        batches.dataset.reach.fill_(a.reach)  # the workers read it from shared memory, as they read the mix
-        held_out = held_long
-    if a.adapt and old:  # a trained model's mix is set before the first step, not at the first evaluation
-        model.eval()
-        errors, times = remix(teacher_forced(model, held_out, chains=a.adapt_by == "chains")[0], hi=a.adapt_max)
-        model.train()
-        batches.dataset.mix.copy_(mix * times)
-    for step, (conv, sheets, load_at, got) in enumerate(batches, a.start_step + 1):
-        if not second and step > a.reach_from * a.steps:
+    if a.reach:
+        data.stage2 = (0 if second else second_at, a.reach)  # the batches of the steps after it have the second stage's chains
+        if second:
+            held_out = held_long
+    if a.adapt:
+        data.every = a.eval_every  # a batch is drawn with the mix of the evaluation before its step
+    # A run carried on (--start-step) takes up the run that did not stop: the mix and error rates its last evaluation left, and the
+    # state of the trainer's random generators (with the batches, drawn by their steps, and the optimizer above). `exact`: why not.
+    exact = None
+    if a.start_step:
+        exact = ("there is no optim.pt beside the checkpoint" if saved is None else f"its optim.pt is of step {saved['step']}"
+                 if saved["step"] != a.start_step else "its optim.pt is from before 21 November (no generators, mix or error rates in it)"
+                 if "rng" not in saved else "its optimizer's state does not fit this run's" if not restored else None)
+    if a.adapt and old:
+        if a.start_step and exact is None:
+            errors = saved["errors"]
+            data.mix.copy_(saved["mix"])
+        else:  # a trained model's mix is set before the first step, not at the first evaluation
+            model.eval()
+            errors, times = remix(teacher_forced(model, held_out, chains=a.adapt_by == "chains")[0], hi=a.adapt_max)
+            model.train()
+            data.mix.copy_(mix * times)
+    it = iter(batches)  # (the loader's start draws a number from the CPU's generator: before the state below is put back)
+    if a.start_step:
+        if exact is None:
+            set_rng_state(saved["rng"], dev)
+        print(f"carried on from step {a.start_step}: " + ("the batches, mix and random draws of the run that did not stop" if exact is None else
+                                                          f"the batches of the run that did not stop, but not its other draws: {exact}"), flush=True)
+    for step, (conv, sheets, load_at, got) in enumerate(it, a.start_step + 1):
+        assert got["step"] == step, f"the loader gave the batch of step {got['step']} at step {step}"
+        if not second and step > second_at:
             second, had = True, model.c.near
             model.c.near = reads_inside(a.near, cfg.expand, second, had)  # (read by `forward` at every call: nothing is built for it)
             if a.reach:
-                batches.dataset.reach.fill_(a.reach)
                 held_out, errors = held_long, None  # the error rates so far are of the short chains' test
-            print(f"step {step}: the second stage." + f" Chains of thought of up to {a.reach} steps from here on (the batches already made come first), "
+            print(f"step {step}: the second stage." + f" Chains of thought of up to {a.reach} steps from here on, "
                   f"and the evaluation is of conversations that have them." * bool(a.reach)
                   + " A token reads what its own chunk has written from here on." * (model.c.near and not had), flush=True)
         # read from the batch on the CPU, in the loader's worker (`Scan`); the copies below are queued, not waited for
@@ -676,15 +743,15 @@ def main(argv=None, carried=None):
             calm = torch.ones_like(calm)
         elif not quiet:  # a batch in which no token can be calm (tasks only, --explore story=0): nothing of `calm` is worked out (19 November)
             calm = None
-        # A run carried on without its optimizer state eases back in over 50 steps (one with it, and the second stage with --carry-optim, does not).
-        ramp = 1.0 if restored or not span else (step - a.start_step) / span  # (--warmup 0: none)
-        lr = a.lr * min(ramp, wsd(step, a.steps, fall))
+        # the warm-up, or the ease back in of a run carried on without its optimizer's state (above)
+        ramp = min(1.0, (step - a.start_step) / ease) if ease else min(1.0, step / warm) if warm else 1.0
+        lr = a.lr * min(ramp, wsd(step, a.steps, fall, a.floor))
         for group in opt.param_groups:
             group["lr"] = lr
-        # Curriculum, for a fresh model: every token loops for the first 40% of training, so the
-        # loop learns to be useful; then sequences that obey the halt gate are phased in until 70%.
+        # Curriculum, for a fresh model: every token loops for the first 40% of the first stage, so the loop learns to be
+        # useful; then sequences that obey the halt gate are phased in until 70% of it (`curriculum`).
         fresh = not tune  # a run carried on keeps its curriculum; a new run on old weights (a fine-tune, carried on or not) has none
-        p_seq = 1 - (1 - a.p_seq) * min(1.0, max(0.0, (step / a.steps - 0.4) / 0.3)) if fresh else a.p_seq
+        p_seq = curriculum(step, second_at, a.p_seq) if fresh else a.p_seq
         if a.compile_graphs and dev == "cuda":  # a new step for the CUDA graphs: the last step's outputs may be written over
             torch.compiler.cudagraph_mark_step_begin()
         with standing(model, plan.rows(model.vocab, model.id_scale if cfg.id_dim else None)) if a.swap else nullcontext(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
@@ -712,6 +779,7 @@ def main(argv=None, carried=None):
                                              f"{s / max(w, 1):.1%} of word tokens" for kind, (b, r, e, w, s) in zip(("task", "story"), tally.tolist())), flush=True)
                 tally.zero_()
         if step % a.eval_every == 0 or step == last:
+            drawn = rng_state(dev)  # (the evaluation takes nothing from training's random draws: their state is put back after it)
             model.eval()
             # The five columns in one call: the sets written once a batch, the turns with their chains counted from the pass that
             # scores them without (the same numbers as a call a column; 19 November, build/es1)
@@ -724,28 +792,35 @@ def main(argv=None, carried=None):
                 nats, n = text_loss(model, held_stories)
                 print(f"  eval stories: {nats / n:.3f} nats/token, {nats / story_chars / math.log(2):.3f} bits/character", flush=True)
             model.train()
+            set_rng_state(drawn, dev)
             print("  eval turns correct: " + "  ".join(f"{k} {v:.1%}" for k, v in grouped(score).items())
                   + f"  | loops/token {loops:.2f}  | far, no overlay {blind['memory/far']:.1%}\n"
                   + f"       logic/all with one loop {one['logic']:.1%}/{one['all']:.1%}, with every loop {full['logic']:.1%}/{full['all']:.1%}"
                   + (f", on the held split {new['logic']:.1%}/{new['all']:.1%}" if new else ""), flush=True)
-            if a.adapt:
+            # The mix moves at the evaluations every --eval-every steps alone: one at a --stop-at between them leaves it, so that a
+            # run carried on from there is given what the run that did not stop had
+            if a.adapt and step % a.eval_every == 0:
                 errors, times = remix(strict, errors, hi=a.adapt_max)
-                batches.dataset.mix.copy_(mix * times)  # the workers read it from shared memory
+                data.mix.copy_(mix * times)  # the workers read it from shared memory ...
+                data.mix_at.fill_(step)      # ... for the batches of the steps after this one, which wait for it
                 print("  mix: " + "  ".join(f"{TASKS[i][0]} x{times[i]:.1f}" for i in times.argsort(descending=True)[:8].tolist())
                       + f"  | {int((times < 0.5).sum())} tasks under x0.5", flush=True)
             save(model, out, step=step, tune=tune)  # (tune: a fine-tune, for --start-step)
-            torch.save({"step": step, "opt": opt.state_dict()}, out / "optim.pt")  # lets --start-step carry on exactly
+            # what --start-step needs to carry on exactly: the optimizer, the random generators, the mix, the error rates, the warm-up
+            torch.save({"step": step, "opt": opt.state_dict(), "rng": rng_state(dev), "mix": data.mix.clone(), "errors": errors,
+                        "warm": warm}, out / "optim.pt")
             if dev == "cuda":
                 torch.cuda.empty_cache()  # evaluation's batch shapes would otherwise stay reserved
                 torch.cuda.reset_peak_memory_stats()  # the peak printed with each step is training's
             lap = (time.time(), seen)
         if step >= last:
             break
+    data.mix_at.fill_(2**62)  # (no worker waits for a mix any more: they are let go)
     if a.then:  # the next run, in this process, on this model: this run's loader and optimizer are let go first
         import contextlib
         import gc
         import shlex
-        del batches, opt
+        del batches, it, data, opt
         gc.collect()
         if dev == "cuda":
             torch.cuda.empty_cache()

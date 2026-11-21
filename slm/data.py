@@ -1,6 +1,7 @@
 """Packed conversations as tensors: an endless training stream and fixed evaluation sets."""
 import random
-from itertools import accumulate
+import time
+from itertools import accumulate, count
 
 import numpy as np
 import torch
@@ -22,22 +23,43 @@ class Batches(IterableDataset):
     train.py --adapt). `reach` is shared the same way: the most steps a chain of thought may
     have (`slm.tasks.REACH`), which training raises when its first stage is over. And `fit`: the
     most passes a chain may take and be kept whole (`slm.tasks.FIT`, 0 = REACH), which training's
-    first stage sets to the second stage's reach (19 November, train.py --flex)."""
+    first stage sets to the second stage's reach (19 November, train.py --flex).
 
-    def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None, scan=None):
-        self.seed, self.tokens, self.lens, self.chunk, self.tok, self.scan = seed, tokens, lens, chunk, tok, scan
+    Each batch is drawn by a generator of its own, seeded by `seed` and the training step it is for: the steps from `start` + 1
+    on, in the order the loader yields them (worker w of W makes the steps start + 1 + w, then + W each time; the batch's step
+    is the scan's "step"). So a run carried on from step S (train.py --start-step S) is given the batches that the run that did
+    not stop had from step S + 1, and the number of workers changes nothing. What changes during a run is read by the step
+    too: `stage2` (step, reach), from after that step chains of up to `reach` steps (the second stage); and with `every` (the
+    evaluations' interval of an adapting run) a batch is drawn with the mix that the evaluation before its step set (`mix_at`,
+    the step of the evaluation that set `mix`: a worker that is ahead waits for it), not with whatever mix the worker had
+    when it got there. (21 November, the user: "the random scattering of the data is upset by the resume". Until then each
+    worker drew one stream seeded by the seed plus --start-step, so a run carried on saw other batches; --workers changed
+    them; and a new mix or the second stage's reach began a few batches late, at whatever batch the workers had reached.)"""
+
+    def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None, scan=None, start=0):
+        self.seed, self.tokens, self.lens, self.chunk, self.tok, self.scan, self.start = seed, tokens, lens, chunk, tok, scan, start
         cum = boosted(boost) if boost else CUM
         self.mix = torch.tensor([b - a for a, b in zip([0] + cum, cum)], dtype=torch.float64).share_memory_()
         self.stories, self.p_story = stories, p_story if stories is not None else 0.0
         self.reach = torch.tensor([tasks.REACH]).share_memory_()
         self.fit = torch.tensor([tasks.FIT or 0]).share_memory_()
+        self.mix_at = torch.tensor([start], dtype=torch.int64).share_memory_()
+        self.every = 0      # train.py: --eval-every where the mix adapts (0: the mix never changes)
+        self.stage2 = None  # train.py: (the step after which the second stage begins, its reach)
 
     def __iter__(self):
         info = get_worker_info()
-        r = random.Random(f"{self.seed}-{info.id if info else 0}")
-        while True:
+        w, W = (info.id, info.num_workers) if info else (0, 1)
+        for step in count(self.start + 1 + w, W):
+            r = random.Random(f"{self.seed}-{step}")
+            if self.every:  # the mix of the last evaluation before this step
+                need = max(self.start, (step - 1) // self.every * self.every)
+                while int(self.mix_at) < need:
+                    assert info, f"the batch of step {step} needs the mix of step {need}'s evaluation, and there is no other process to set it"
+                    time.sleep(0.002)
             n = r.choice(self.lens)
-            tasks.REACH, tasks.FIT = int(self.reach), int(self.fit) or None
+            second = self.stage2 is not None and step > self.stage2[0]
+            tasks.REACH, tasks.FIT = self.stage2[1] if second else int(self.reach), int(self.fit) or None
             if r.random() < self.p_story:
                 n = min(n, 1024)  # a story is a few hundred tokens; longer rows add nothing
                 convs = [story_conv(r, self.stories, n, self.tok) for _ in range(self.tokens // n)]
@@ -45,7 +67,7 @@ class Batches(IterableDataset):
                 cum = list(accumulate(self.mix.tolist()))
                 convs = [conversation(r, n, self.chunk, self.tok, cum, narrow=tasks.NARROW, near=tasks.NEAR) for _ in range(self.tokens // n)]  # some about a few things only
             batch = as_tensor(convs, n, self.chunk, most_sheets(n))
-            yield batch if self.scan is None else (*batch, self.scan(*batch))  # (after the draws: none of them is changed)
+            yield batch if self.scan is None else (*batch, {**self.scan(*batch), "step": step})  # (after the draws: none of them is changed)
 
 
 class Scan:
@@ -78,11 +100,11 @@ def most_sheets(max_len):
     return max(2, max_len // 256)
 
 
-def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None, scan=None):
-    """Yields batches as `as_tensor` builds them, encoded in vocabulary `tok`. `boost` replaces the
-    sampling weight of some tasks for this stream, as in {"chain": 24}. With `scan` (a `Scan`), each
-    batch comes with what it reads from it, a fourth entry."""
-    return DataLoader(Batches(seed, tokens, lens, chunk, tok, stories, p_story, boost, scan), batch_size=None, num_workers=workers,
+def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None, scan=None, start=0):
+    """Yields batches as `as_tensor` builds them, encoded in vocabulary `tok`, those of the steps from `start` + 1 on (`Batches`).
+    `boost` replaces the sampling weight of some tasks for this stream, as in {"chain": 24}. With `scan` (a `Scan`), each
+    batch comes with what it reads from it, a fourth entry, and its step."""
+    return DataLoader(Batches(seed, tokens, lens, chunk, tok, stories, p_story, boost, scan, start), batch_size=None, num_workers=workers,
                       pin_memory=True, prefetch_factor=4, persistent_workers=True)
 
 

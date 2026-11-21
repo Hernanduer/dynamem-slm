@@ -231,17 +231,22 @@ come from a text file of stories separated by `<|endoftext|>` lines (TinyStories
 **The base run.** `train.py` with no options trains a new model of 1,400,104 base weights
 (`train.BASE`, the split table `train.TABLE`, swap training) on the 8,192-word list
 (`slm/words.txt`) and the stories in `data/tinystories/`:
-36,000 steps of 24,576 tokens, in 16-bit, one loop pass compiled, in two stages under a cap of
-100 passes. Muon trains the blocks', the memory's and the pointer's matrices (`train.MUON`), AdamW
-the rest; the learning rate is 2e-3 after a warm-up of 500 steps and falls in a line to a tenth
-over the last 20% of the second stage (`train.wsd`). Until half the steps the chains of thought have up to 7 steps, on which the loop is
-learned; then up to 24, and a token also reads what its own chunk has written. Tasks are drawn
+26,000 steps of 24,576 tokens, in 16-bit, one loop pass compiled, in two stages under a cap of
+100 passes (D164). Muon trains the blocks', the memory's and the pointer's matrices (`train.MUON`), AdamW
+the rest; the learning rate is 2e-3 after a warm-up of 500 steps, flat to step 22,000, then falls in a line to
+0.05 of it (1e-4) at step 26,000 (`train.wsd`). Until step 14,000 the chains of thought have up to 7 steps, on which
+the loop is learned, and the rows that obey the stop gate come in from 40% to 70% of those steps (`train.curriculum`);
+then chains of up to 24, and a token also reads what its own chunk has written. A run can be stopped at any step
+(`--stop-at`) and carried on (`--resume RUN/model.pt --start-step N`, with the `optim.pt` beside it): it gets the
+batches, task mix, optimizer and random draws of the run that did not stop (equal to the bit on the CPU). Tasks are drawn
 by their training weights (`slm.tasks.TRAIN`, no boosts) and the mix is adapted after every
 evaluation. A checkpoint from before a change of the model runs as it was.
 
-The short test schedule (what the tests of 18 November ran, from scratch on a mixed text):
-`--steps 36000 --stop-at 12000`, then `--resume RUN/model.pt --steps 2000` (the first stage's
-optimizer carried on from `optim.pt` beside the checkpoint, no warm-up, 2e-3 falling over the last 400) into a new folder, both with `--words` a 4,096-word list and `--stories data/mix/mix1-train.txt`. On that
+The runs from 21 November (`runs/diag/v2-run.sh`, on a mixed text): the schedule in four parts, each carried on from
+the one before, whose checkpoints are the branch points: 14,000 steps (the first stage), to 16,000, to 22,000 (with
+`--adapt-by answers`), and the fall to 26,000, all with `--words` the 8,192-word list and
+`--stories data/mix/mix1-train.txt`. The short test schedule before (the tests of 18-20 November):
+`--steps 36000 --stop-at 12000`, then `--resume RUN/model.pt --steps 2000`. On that
 text, dialogues and instructions are given as the turns they are, and pages, lessons and loose lines are
 asked for as that (`slm.stories.PARTS`).
 
@@ -252,9 +257,10 @@ Other `train.py` options (`train.py --help` has all of them with their defaults)
 
 | Option | What it does |
 | --- | --- |
-| `--start-step N`, `--stop-at N` | Carry a stopped run on from step N with its schedule and optimizer state; stop at step N on the schedule of the full `--steps` |
+| `--start-step N`, `--stop-at N` | Carry a stopped run on from step N as the run that did not stop (its batches, mix, optimizer, random draws); stop at step N on the schedule of the full `--steps` |
+| `--second-at N`, `--fall N`, `--floor F` | The second stage after step N (default 14,000 of 26,000); the rate's fall over the last N steps (4,000), down to F of it (0.05) |
 | `--cap 100` | The most passes a token can take, a backstop (0 = eight and no more) |
-| `--reach 24`, `--reach-from 0.5` | The second stage: chains of up to this many steps, from that share of the steps on (0 = one stage) |
+| `--reach 24`, `--reach-from 0.54` | The second stage: chains of up to this many steps (0 = one stage), from that share of the steps on (7/13; `--second-at` gives the step) |
 | `--near`, `--no-near` | The read inside a chunk comes in with the second stage unless `--no-near` |
 | `--explore story=0` | The share of its forced passes a task keeps (stories keep none: a story token runs only the passes its gate lets it) |
 | `--halt-regret 4` | How much more a stop that costs counts in the stop gate's loss |

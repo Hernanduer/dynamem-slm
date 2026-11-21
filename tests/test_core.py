@@ -3323,8 +3323,8 @@ def test_muons_matrices_and_the_flat_then_falling_rate():
     assert all(dict(m.named_parameters())[name].ndim == 2 for name in names)
     for name in ("vocab", "word.weight", "word_in.weight", "emb.weight", "passes", "fed", "aimed", "halt.weight", "says.weight", "reads.weight", "mem.gate.weight"):
         assert name in dict(m.named_parameters()) and not train.MUON.fullmatch(name), name
-    assert [train.wsd(s, 2000, 0.2) for s in (0, 1599, 1600, 1800, 2000)] == pytest.approx([1.0, 1.0, 1.0, 0.55, 0.1])
-    assert [train.wsd(s, 36000, 0.0) for s in (0, 12000, 35999)] == [1.0, 1.0, 1.0]
+    assert [train.wsd(s, 2000, 400, 0.1) for s in (0, 1599, 1600, 1800, 2000)] == pytest.approx([1.0, 1.0, 1.0, 0.55, 0.1])
+    assert [train.wsd(s, 36000, 0) for s in (0, 12000, 35999)] == [1.0, 1.0, 1.0]
 
 
 def test_the_coda_s_held_states_name_the_pass_each_token_is_held_at():
@@ -4178,7 +4178,65 @@ def test_a_fine_tune_carried_on_stays_a_fine_tune(tmp_path):
     assert train.fine_tune(p, 0) and not train.fine_tune(p, 3)
     save(m, tmp_path, step=3)
     assert not train.fine_tune(p, 3) and not train.fine_tune(None, 0)
-    assert train.wsd(5, 6, 0.2) < 1.0 == train.wsd(5, 6, 0.1)  # (the fall a first stage's share would give: step 5 not yet down)
+    assert train.stages(p, 3, 26, 14) == (False, False, 4)  # (a first stage carried on: the schedule's fall, 2/13 of the steps)
+    save(m, tmp_path, step=3, tune=True)
+    assert train.stages(p, 3, 10, 5) == (True, True, 2)  # (a fine-tune carried on: its last 20%, the second stage from its start)
+
+
+def test_the_schedule_of_d164():
+    """(train.py, 21 November: D164, D165) The second stage after step 14,000 of 26,000 (--reach-from's 7/13); p_seq's
+    curriculum laid over the first stage: 1 to step 5,600, in a line to 0.5 at 9,800 (until then over all the steps, so a first
+    stage stopped at 12,000 of 36,000 never left 1); the rate flat to step 22,000, then in a line to 0.05 of it at 26,000."""
+    import train
+    assert round(7 / 13 * 26000) == 14000 and train.stages(None, 0, 26000, 14000) == (False, False, 4000)
+    assert train.stages(None, 14000, 26000, 14000)[1] is False and train.stages(None, 14001, 26000, 14000)[1] is True
+    assert [train.wsd(s, 26000, 4000) for s in (1, 22000, 22001, 24000, 26000)] == pytest.approx([1, 1, 1 - 0.95 / 4000, 0.525, 0.05])
+    assert [train.curriculum(s, 14000, 0.5) for s in (1, 5600, 7700, 9800, 14000, 20000)] == pytest.approx([1, 1, 0.75, 0.5, 0.5, 0.5])
+    assert train.curriculum(12000, 36000 // 2, 0.5) == pytest.approx(5 / 9)  # (the old one-run layout, its stage of 18,000: ramping)
+
+
+def test_batches_are_drawn_by_their_steps(monkeypatch):
+    """(slm/data.py `Batches`, 21 November, D165: "the random scattering of the data is upset by the resume") A batch is drawn
+    by the seed and its step: a stream that starts after step S gives the batches a stream from the start gives from S + 1,
+    whatever the number of workers (worker w of W makes steps start + 1 + w, + W, ...), and says its step; the second stage's
+    reach begins with the batch after its step; with `every`, a batch waits for the mix of the evaluation before its step."""
+    from types import SimpleNamespace
+    import slm.data as D
+    import slm.tasks as T
+    from slm.data import Batches
+    monkeypatch.setattr(T, "REACH", T.REACH)  # (a stream in this process sets the two as it draws)
+    monkeypatch.setattr(T, "FIT", T.FIT)
+    first_reach, first_fit = T.REACH, T.FIT
+    same = lambda x, y: len(x) == len(y) and all(torch.equal(u, v) for u, v in zip(x, y))
+    first = iter(Batches(5, 1024, [512], 128, WORDS))
+    whole = [next(first) for _ in range(6)]  # the steps 1-6
+    assert not same(whole[0], whole[1])
+    later = iter(Batches(5, 1024, [512], 128, WORDS, start=3))
+    assert same(next(later), whole[3]) and same(next(later), whole[4])
+    told = iter(Batches(5, 1024, [512], 128, WORDS, scan=lambda *b: {}, start=2))
+    assert [next(told)[3]["step"] for _ in range(3)] == [3, 4, 5]
+    monkeypatch.setattr(D, "get_worker_info", lambda: SimpleNamespace(id=1, num_workers=2))
+    odd = iter(Batches(5, 1024, [512], 128, WORDS))  # the second of two workers: the steps 2, 4, 6
+    assert all(same(next(odd), whole[k]) for k in (1, 3, 5))
+    monkeypatch.setattr(D, "get_worker_info", lambda: None)
+    staged = Batches(5, 1024, [512], 128, WORDS)
+    staged.stage2 = (2, 24)
+    reach, s = [], iter(staged)
+    for _ in range(3):
+        next(s)
+        reach.append(T.REACH)
+    assert reach == [int(staged.reach)] * 2 + [24]
+    T.REACH, T.FIT = first_reach, first_fit  # (as train.py has them before a loader starts: a Batches made now reads them)
+    waits = Batches(5, 1024, [512], 128, WORDS, start=2)
+    waits.every = 2
+    s = iter(waits)
+    next(s), next(s)  # the steps 3 and 4: the mix of step 2's evaluation, which the run starts with
+    with pytest.raises(AssertionError, match="step 5 needs the mix of step 4"):
+        next(s)  # (in a worker it waits for the trainer to set it; with no worker there is nobody to)
+    waits.mix_at.fill_(4)
+    s = iter(waits)
+    assert same(next(s), whole[2]) and same(next(s), whole[3])  # (the steps 3 and 4 again; step 5 may now be drawn too)
+    next(s)
 
 
 def test_a_model_in_16_bits_without_autocast_runs():
@@ -4203,18 +4261,19 @@ def test_a_model_in_16_bits_without_autocast_runs():
 
 def test_a_run_carried_on_past_the_first_stage_is_in_the_second(tmp_path):
     """(train.py, 20 November, evening: a review of the changes, finding 4) A single run (not a fine-tune) carried on with
-    --start-step from a step past the first stage's share of --steps is in the second stage from its first step, as the run
+    --start-step from a step past the first stage's end (`second_at`) is in the second stage from its first step, as the run
     that did not stop is (its long chains, no first-stage --flex, the stage not begun again), with that run's fall of the
-    rate; at or before the share it begins the second stage when that run does. A fine-tune is in it from its start."""
+    rate; at or before it, it begins the second stage when that run does. A fine-tune is in it from its start, and its fall
+    is its last 20% (21 November: the fall in steps, the schedule's by default 2/13 of them)."""
     import train
     m, p = SLM(small()), str(tmp_path / "model.pt")
     save(m, tmp_path, step=60, tune=False)
-    assert train.stages(p, 60, 100, 0.5) == (False, True, 0.2 * 0.5)  # (step 61 on: the second stage, falling from step 90)
-    assert train.stages(p, 50, 100, 0.5) == (False, False, 0.2 * 0.5)  # (the stage begins at step 51, as in the run that did not stop)
-    assert train.stages(p, 40, 100, 0.5)[:2] == (False, False) and train.stages(p, 0, 100, 0.5) == (True, True, 0.2)
+    assert train.stages(p, 60, 100, 50, 10) == (False, True, 10)  # (step 61 on: the second stage, falling from step 90)
+    assert train.stages(p, 50, 100, 50, 10) == (False, False, 10)  # (the stage begins at step 51, as in the run that did not stop)
+    assert train.stages(p, 40, 100, 50)[:2] == (False, False) and train.stages(p, 0, 100, 50) == (True, True, 20)
     save(m, tmp_path, step=60, tune=True)
-    assert train.stages(p, 60, 100, 0.5) == train.stages(p, 30, 100, 0.5) == (True, True, 0.2)
-    assert train.stages(None, 0, 100, 0.5) == (False, False, 0.2 * 0.5)
+    assert train.stages(p, 60, 100, 50) == train.stages(p, 30, 100, 50) == (True, True, 20)
+    assert train.stages(None, 0, 100, 50) == (False, False, round(100 * 2 / 13))
 
 
 def test_carry_places_the_state_by_this_runs_settings():
