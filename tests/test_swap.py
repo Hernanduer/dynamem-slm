@@ -213,3 +213,59 @@ def test_fresh_rows_train_their_words_and_are_never_kept(batches, tmp_path, spli
     vocab, ck = torch.load(tmp_path / "vocab.pt"), torch.load(tmp_path / "model.pt")
     assert vocab["vectors"].shape == (W, m.c.dw - m.c.id_dim) and set(ck["model"]) == {k for k in m.state_dict() if k != "vocab"}
     assert torch.equal(load(tmp_path / "model.pt").vectors(), m.vectors())
+
+
+def test_the_workers_scan_reads_what_training_read_and_draws_nothing(batches):
+    """(20 November: a third review of the speed, item E) What a training step reads from its batch on the CPU is read in the
+    loader's workers (`slm.data.Scan`), from the batch as drawn: the same fields as train.py's own reads (written out below as
+    it had them), for task batches of both stages and for batches of stories; a stream with the scan draws the same batches
+    as one without, in the same order. And `draw` given no thoughts where none is a token, and no sheets where none is loaded
+    (a batch of stories), makes the plan it makes from them: every field to the bit."""
+    from slm.data import Scan, afar, chunks_used, fed, loads, pointed
+    from slm.tasks import KINDS
+    story = "Once upon a time there was a dog.\nThe dog had a ball.\nIt ran and ran in the park all day long, and then it slept."
+    corpus = [story, story.upper(), story[::-1]]
+    keep = torch.ones(len(KINDS))
+    keep[KINDS.index("story")] = 0.0  # train.py --explore story=0: batches of stories are `rest`
+    tasks.REACH, tasks.FIT = STEPS, None
+    try:
+        plain = Batches(3, 2048, [256, 512], 128, WORDS, corpus, 0.5)
+        settings = [dict(chunk=128, passes=3, swap=True, unforced=KINDS.index("story"), calmable=keep < 1),
+                    dict(chunk=128, passes=None, swap=False, unforced=None, calmable=torch.ones(len(KINDS), dtype=torch.bool))]
+        streams = [iter(plain)] + [iter(Batches(3, 2048, [256, 512], 128, WORDS, corpus, 0.5, scan=Scan(**s))) for s in settings]
+        mixed = []
+        for _ in range(8):
+            a, *withs = (next(it) for it in streams)
+            assert all(len(w) == 4 and all(torch.equal(x, y) for x, y in zip(a, w[:3])) for w in withs)  # the same draws
+            mixed.append((a, [w[3] for w in withs]))
+    finally:
+        tasks.REACH, tasks.FIT = STEPS, None
+    kinds = [bool(((conv[:, 2] == KINDS.index("story")) | (conv[:, 3] == 0)).all()) for (conv, _, _), _ in mixed]
+    assert any(kinds) and not all(kinds), "stories and tasks both"
+    for batch, gots in [(b, [Scan(**s)(*b) for s in settings]) for b in batches] + mixed:
+        conv, sheets, load_at = batch
+        for s, got in zip(settings, gots):
+            unforced, calmable = [s["unforced"]] if s["unforced"] is not None else [], s["calmable"]  # train.py's reads until then:
+            used, rows, held = chunks_used(sheets, s["chunk"]), pointed(conv), loads(load_at)
+            story = s["swap"] and bool(((conv[:, 2] == KINDS.index("story")) | (conv[:, 3] == 0)).all())
+            far = afar(conv, s["passes"]) if s["passes"] is not None else None
+            rest = bool(unforced) and bool(((conv[:, 2] == unforced[0]) | (conv[:, 3] == 0)).all())
+            quiet = bool(calmable[conv[:, 2].long()].any())
+            feeding = fed(conv)
+            assert got["used"] == used and got["story"] == story and got["rest"] == rest and got["quiet"] == quiet
+            assert all(torch.equal(got[k], t) for k, t in (("rows", rows), ("held", held), ("feeding", feeding)))
+            assert (got["far"] is None) == (far is None) and (far is None or torch.equal(got["far"], far))
+            assert got["thinks"] == bool((unpack(conv)[0] >= 0).any())
+    stories = [b for b, gots in mixed if gots[0]["rest"]]
+    assert stories and all(not gots[0]["thinks"] and len(gots[0]["held"]) == 0 for b, gots in mixed if gots[0]["rest"])
+    for batch in stories + [b for b in batches if bool((unpack(b[0])[0] >= 0).any())][:1]:
+        conv, sheets, load_at = batch
+        idx, thoughts = conv[:, 0].long(), unpack(conv)[0].long()
+        bare = torch.full_like(thoughts, -1), torch.full_like(load_at, -1)  # (on a task batch: none of its thoughts, none of its loads)
+        for th, at in ((thoughts, load_at),) if (thoughts < 0).all() else ((bare[0], bare[1]),):
+            for asked_first in (True, False):
+                full = draw(idx, conv[:, 1] > 0, th, sheets.long(), at, W, K, 0.5, 0.95, torch.Generator().manual_seed(1), 64, asked_first, 16)
+                none = draw(idx, conv[:, 1] > 0, None, None, None, W, K, 0.5, 0.95, torch.Generator().manual_seed(1), 64, asked_first, 16)
+                for f in ("words", "real", "a", "u", "lut", "eligible", "blind", "tag"):
+                    assert torch.equal(getattr(full, f), getattr(none, f)), f
+                assert full.whole == none.whole

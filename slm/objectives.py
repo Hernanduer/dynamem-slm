@@ -123,7 +123,7 @@ def said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, lstep):
         u = xs[r.index_select(0, i).clamp(max=R - 1), ib.index_select(0, i), it.index_select(0, i)]
         if late is not None:  # (a row of a pass after the first R: its state there)
             u = torch.where((i < len(rows))[:, None], u, lx.flatten(0, 1).index_select(0, (i - len(rows)).clamp(0, S * K - 1)).to(u.dtype))
-        return model.norm(model._coda_rows(u, kvs, cis, ib.index_select(0, i), it.index_select(0, i), r.index_select(0, i), quick)).to(hs.dtype)
+        return model.norm(model._coda_rows(u, kvs, cis, ib.index_select(0, i), it.index_select(0, i), quick)).to(hs.dtype)
 
     def kept(i):  # what the rows i say through the coda over the held states
         return out.index_select(0, bt.index_select(0, i)) if len(i) else hs.new_zeros(0, hs.shape[1])
@@ -173,10 +173,13 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
     rows, slot = found % N, found // N
     flat = lambda t: t.flatten().index_select(0, rows)
     hs, ts, cs, ys = h.flatten(0, 2).index_select(0, rows), flat(tgt), flat(coef), flat(y.expand(R, B, T))  # (with a coda: `said`, below)
+    n0 = len(found)  # the first slot's rows, `used` in its order: all of `found` but a later slot's, which stand last (`says` reads their states)
     if c.slots > 1 and not bare:  # a later slot's rows stand last, slot by slot (`found`): those alone are reshuffled, by a gather (a review's C5)
         cut = torch.searchsorted(found, torch.arange(1, c.slots, device=dev) * N).tolist()
+        n0 = cut[0]
         part = list(hs.tensor_split(cut))
         hs = torch.cat([part[0]] + [p.index_select(1, model.order[k]) * model.flip[k] for k, p in enumerate(part[1:], 1)])
+    used0 = rows[:n0], hs[:n0]  # (`says`: hs is replaced below, never written into, and its first slot's part stays the loop's states of those rows)
     for k in range(1, c.slots):
         ts = torch.where(slot == k, step[..., k].flatten().index_select(0, rows), ts)
         cs = torch.where(slot == k, slot_weight * cs, cs)
@@ -259,16 +262,19 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
     says = tok.new_zeros(())
     if c.feed and at is not None:  # which slots of which passes hold a thought, wherever the loss looks
         n = R if opened else R - 1  # a pass is asked where another can follow it and read the thought back
-        want, m = (step[:n] >= 0).to(stop.dtype), used[:n].to(stop.dtype)
+        # Asked where the loss looks (`used`) and nowhere else: the first slot's rows of `found`, those of the first n passes (all of
+        # them with a cap above R). Until 20 November every row of the n passes was asked and most counted 0 (a third review's item B)
+        at0, h0 = used0
+        want, m = (step >= 0).flatten(0, 2).index_select(0, at0).to(stop.dtype), (at0 < n * B * T).to(stop.dtype)
         if c.point:
             # With a place for "nowhere" a pass that should point at nothing still POINTS, as far as this gate goes: whether
             # there is a place is the pointer's to say (`nulls`). Left to the gate, which reads the pass's state alone, a listed
             # file was found 51% of the time although the pointer had its place above "nowhere" every time (17 November).
             points_at = lambda a: a != -1 if c.nowhere else a >= 0
-            want = torch.cat((want, points_at(first(aim)[:, :n, 0]).transpose(0, 1)[..., None].to(stop.dtype)), -1)
+            want = torch.cat((want, points_at(first(aim)[:, :, 0]).transpose(0, 1).flatten().index_select(0, at0)[:, None].to(stop.dtype)), -1)
         weigh = lambda each, want: torch.cat((each[..., :1], slot_weight * (each[..., 1:] * want[..., :1])[..., :c.slots - 1],
                                               point_weight * (each[..., 1:] * want[..., :1])[..., c.slots - 1:]), -1).sum(-1)
-        each = F.binary_cross_entropy_with_logits(wide(model.says(h[:n])), want, reduction="none")
+        each = F.binary_cross_entropy_with_logits(wide(model.says(h0)), want, reduction="none")
         num, den = (weigh(each, want) * m).sum(), m.sum()  # a later slot, and pointing, are asked about only where there is a thought
         if late is not None:
             want = (lstep >= 0).to(stop.dtype)

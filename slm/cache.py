@@ -38,13 +38,21 @@ class Window:
         carried on (`chat.py`'s /load)."""
         return any(isinstance(kv, list) for kv in st["kv"])
 
-    def __init__(self, st, B, C, D, top, first, loops, device):
+    def __init__(self, st, B, C, D, top, first, loops, device, L=1):
         """st: the state; B: the streams; C: the chunk; D: `max_loops`; top: the most passes a token can take; first, loops:
-        the number of the first loop block among the blocks, and how many there are; device: the tokens'."""
+        the number of the first loop block among the blocks, and how many there are; device: the tokens'. L: the tokens of
+        this call a stream, in slots n..n+L-1 of one chunk (`SLM.prefill`'s run: `run`, `kept`, `rest`, `slide`); else one."""
         self.st, self.kv, self.deep = st, st["kv"], st.setdefault("deep", {})
-        self.B, self.C, self.D, self.top, self.first, self.loops = B, C, D, top, first, loops
+        self.B, self.C, self.D, self.top, self.first, self.loops, self.L = B, C, D, top, first, loops, L
         self.n = st["pos"] % C + C * (st["pos"] >= C)  # the slot of this token: after the n the window holds
         self.filed = torch.zeros(B, dtype=torch.long, device=device)  # how many of a stream's passes have their keys|values in the window
+
+    def _made(self, b, new):
+        """Block b's keys|values, made at the first token (a block before the loop or after it keeps one pass)."""
+        kv, first, D = self.kv, self.first, self.D
+        if kv[b] is None:
+            kv[b] = new.new_zeros(self.B, 1 if b < first or b >= first + self.loops else min(self.top, D + 1), new.shape[1], 2 * self.C, new.shape[-1])
+        return kv[b]
 
     def held(self, b, r, active=None, some=None):
         """For `Block.step`: block b's window on pass r, with this token filed in it. active (B, 1): the streams that run the
@@ -52,8 +60,7 @@ class Window:
         kv, deep, B, C, D, first, n = self.kv, self.deep, self.B, self.C, self.D, self.first, self.n
 
         def add(new):
-            if kv[b] is None:  # (a block before the loop or after it keeps one pass)
-                kv[b] = new.new_zeros(B, 1 if b < first or b >= first + self.loops else min(self.top, D + 1), new.shape[1], 2 * C, new.shape[-1])
+            self._made(b, new)
             if r < D:
                 if some is None:
                     kv[b][:, r, :, n] = new[:, :, 0]
@@ -78,13 +85,29 @@ class Window:
             return win
         return add
 
+    def run(self, b):
+        """`held` for `SLM.prefill`'s run of L tokens a stream, pass 0 of every stream: block b's window with their
+        keys|values (B, g, L, 2 * hd) filed in slots n..n+L-1, (B, g, n + L, 2 * hd)."""
+        n, L = self.n, self.L
+
+        def add(new):
+            kv = self._made(b, new)
+            kv[:, 0, :, n:n + L] = new
+            return kv[:, 0, :, :n + L].to(new.dtype)
+        return add
+
+    def rest(self, b, new):
+        """`fill` for `SLM.prefill`'s run, which ran pass 0 alone: loop block b's keys|values of every other pass of every
+        stream, (B, passes - 1, g, L, 2 * hd), filed in the run's slots."""
+        self.kv[b][:, 1:, :, self.n:self.n + self.L] = new.to(self.kv[b].dtype)
+
     def kept(self, name, new):
-        """`held` for one vector a token, (B, 1, .), kept as st[name]: -> the window's, (B, n + 1, .)."""
-        st, n = self.st, self.n
+        """`held` for one vector a token, (B, L, .), kept as st[name]: -> the window's, (B, n + L, .)."""
+        st, n, L = self.st, self.n, self.L
         if st.get(name) is None:
             st[name] = new.new_zeros(self.B, 2 * self.C, new.shape[-1])
-        st[name][:, n] = new[:, 0]
-        return st[name][:, :n + 1]
+        st[name][:, n:n + L] = new
+        return st[name][:, :n + L]
 
     def ran(self, r, some=None):
         """The loop blocks have filed pass r for the streams `some` (all of them where None)."""
@@ -104,7 +127,7 @@ class Window:
     def slide(self):
         """At a chunk's end: when both halves are full, the chunk just read is the chunk before from here on."""
         C, deep = self.C, self.deep
-        if self.n + 1 == 2 * C:
+        if self.n + self.L == 2 * C:
             for w in (*self.kv, self.st.get("place"), self.st.get("spot")):
                 if w is not None:
                     w[..., :C, :] = w[..., C:, :]

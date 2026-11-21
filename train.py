@@ -39,7 +39,7 @@ from torch.optim._muon import _adjust_lr
 from torch.optim.optimizer import _to_scalar
 
 from evaluate import ALL_LOOPS, ONE_LOOP, grouped, teacher_forced, teacher_forced_many, text_loss
-from slm.data import afar, as_tensor, chunks_used, fed, fixed_convs, fixed_stories, loader, loads, pointed
+from slm.data import Scan, as_tensor, fixed_convs, fixed_stories, loader
 from slm.model import HEAD, SLM, Config, grow, load, save
 from slm.stories import Corpus
 from slm.swap import draw, standing
@@ -617,7 +617,9 @@ def main(argv=None, carried=None):
         keep[KINDS.index(name)] = float(share)
     unforced = [KINDS.index("story")] if keep[KINDS.index("story")] == 0 else []  # whole batches are of this kind: see `rest` below
     calmable = keep.cpu() < 1  # the tasks whose tokens can be drawn to obey the gate (`calm`), read on the CPU
-    batches = loader(a.seed + a.start_step, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost)
+    # what each step reads from its batch on the CPU, read in the loader's workers (a third review of the speed, item E): after the draws
+    scan = Scan(cfg.chunk, cfg.max_loops if cfg.cap > cfg.max_loops else None, bool(a.swap), unforced[0] if unforced else None, calmable)
+    batches = loader(a.seed + a.start_step, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost, scan)
     mix, errors = batches.dataset.mix.clone(), None  # the mix the run was given, and each task's error rate so far
     if a.flex and a.reach and cfg.cap > cfg.max_loops and not second:
         # The first stage's chains are kept whole up to the second stage's reach, its problems drawn by REACH as before (19 November).
@@ -633,7 +635,7 @@ def main(argv=None, carried=None):
         errors, times = remix(teacher_forced(model, held_out, chains=a.adapt_by == "chains")[0], hi=a.adapt_max)
         model.train()
         batches.dataset.mix.copy_(mix * times)
-    for step, (conv, sheets, load_at) in enumerate(batches, a.start_step + 1):
+    for step, (conv, sheets, load_at, got) in enumerate(batches, a.start_step + 1):
         if not second and step > a.reach_from * a.steps:
             second, had = True, model.c.near
             model.c.near = reads_inside(a.near, cfg.expand, second, had)  # (read by `forward` at every call: nothing is built for it)
@@ -643,12 +645,11 @@ def main(argv=None, carried=None):
             print(f"step {step}: the second stage." + f" Chains of thought of up to {a.reach} steps from here on (the batches already made come first), "
                   f"and the evaluation is of conversations that have them." * bool(a.reach)
                   + " A token reads what its own chunk has written from here on." * (model.c.near and not had), flush=True)
-        used, rows, held = chunks_used(sheets, cfg.chunk), pointed(conv), loads(load_at)  # read while the batch is on the CPU; the copies below are queued, not waited for
-        story = a.swap and bool(((conv[:, 2] == KINDS.index("story")) | (conv[:, 3] == 0)).all())  # for the swap's counts alone
-        far = afar(conv, cfg.max_loops) if cfg.cap > cfg.max_loops else None  # the tokens whose chains go past the passes every token runs
-        rest = bool(unforced) and bool(((conv[:, 2] == unforced[0]) | (conv[:, 3] == 0)).all())  # a batch of stories, none forced (turn 0: <bos>, padding)
-        quiet = bool(calmable[conv[:, 2].long()].any())  # some token can be calm; where none can, the draw below is kept and its all-false result not passed
-        feeding = fed(conv)  # where the data has a thought or a place for the next pass to read back, read on the CPU
+        # read from the batch on the CPU, in the loader's worker (`Scan`); the copies below are queued, not waited for
+        used, rows, held, feeding = got["used"], got["rows"], got["held"], got["feeding"]  # (`feeding`: thoughts or places the next pass reads back)
+        story, far = got["story"], got["far"]  # (`story`: for the swap's counts alone; `far`: the tokens whose chains go past the passes every token runs)
+        rest = got["rest"]  # a batch of stories, none forced (turn 0: <bos>, padding)
+        quiet = got["quiet"]  # some token can be calm; where none can, the draw below is kept and its all-false result not passed
         conv, sheets, load_at, rows = (t.to(dev, non_blocking=True) for t in (conv, sheets, load_at, rows))
         far = None if far is None else far.to(dev, non_blocking=True)
         thoughts, points = (t.long() for t in unpack(conv))
@@ -656,9 +657,13 @@ def main(argv=None, carried=None):
         if a.swap:  # the words this batch shows before it asks for them get fresh ids, everywhere the batch holds token ids
             swapper.manual_seed(1_000_003 * a.seed + step)
             sheets = sheets.long()
-            plan = draw(idx, mask > 0, thoughts, sheets, load_at, len(tok), a.swap, lo, hi, swapper, cfg.dw - cfg.id_dim, a.swap_asked, cfg.id_dim)
+            # (no thoughts given where none is a token, as in a batch of stories, nor sheets where none is loaded: the same plan, without
+            # their scatters of -1s: a third review of the speed, item E)
+            plan = draw(idx, mask > 0, thoughts if got["thinks"] else None, sheets if len(held) else None, load_at if len(held) else None,
+                        len(tok), a.swap, lo, hi, swapper, cfg.dw - cfg.id_dim, a.swap_asked, cfg.id_dim)
             words = (idx >= VOCAB).sum()
-            idx, thoughts, sheets = (plan.remap(t) for t in (idx, thoughts, sheets))
+            idx = plan.remap(idx)  # (the thoughts and sheets only where the draw had them: elsewhere they are all -1s and PAD, which it keeps as they are)
+            thoughts, sheets = (plan.remap(t) if had else t for t, had in ((thoughts, got["thinks"]), (sheets, len(held))))
             tally[int(story)] += torch.stack([t.float() for t in (words.new_ones(()), plan.real.sum(), plan.eligible.sum(), words, (idx >= VOCAB + len(tok)).sum())])
         hard = torch.where(torch.isin(tid, overlay_only), a.far_weight, 1.0)
         weight = (mask * hard + a.ctx_weight * (1 - mask)) * (idx != PAD)

@@ -39,38 +39,39 @@ def relu2(x):
 _ROPE = {}  # the training pass's rotary tables, by (length, head width, device)
 
 
-_GROWN = {}  # (head width, device) -> the phases of positions 0..N-1, N doubled as a conversation read a token a call grows (`rope`)
+_GROWN = {}  # (head width, device) -> the phases of positions 0..N-1, N doubled as a conversation read as it comes grows (`rope`)
 
 
-def rope(start, n, hd, device):
+def rope(start, n, hd, device, grown=False):
     """Rotary phases for positions start..start+n-1, as (cos, sin) pairs (n, 1, 1, hd/2, 2).
 
     Angles are computed in float64 because positions keep growing over a long conversation.
     The table from position 0 (a whole conversation, in training) is kept on the device: building
-    it on the CPU and copying it over every step makes the host wait for the GPU. A token a call
-    (`SLM.step`) reads its position from a table kept the same way, made again twice as long when
-    a conversation outgrows it: the same numbers (each position's angle is its position times the
-    frequency in float64 either way), without making and copying one a token (19 November,
-    build/es1: a review's S2).
+    it on the CPU and copying it over every step makes the host wait for the GPU. A conversation
+    read as it comes (grown=True: `SLM.step` a token a call, `SLM.prefill` a run of tokens) reads
+    its positions from a table kept the same way, made again twice as long when a conversation
+    outgrows it: the same numbers (each position's angle is its position times the frequency in
+    float64 either way), without making and copying one a call (19 November, build/es1: a
+    review's S2). Any start after 0 is taken from it too. Until 20 November a run of more than one
+    token was not: from a later position its phases were made on the CPU and copied every call,
+    and from position 0 each new length of prompt left a table in `_ROPE` (a review of that day,
+    docs/reviews/2026-11-20-perf3-patches-review.md, part 1).
     """
-    key = (n, hd, str(device))
-    if start and n == 1:
-        grown = _GROWN.get((hd, str(device)))
-        if grown is None or start >= len(grown):
+    if grown or start:
+        table = _GROWN.get((hd, str(device)))
+        if table is None or start + n > len(table):
             size = 1024
-            while size <= start:
+            while size < start + n:
                 size *= 2
             freq = 1.0 / (10000 ** (torch.arange(0, hd, 2, dtype=torch.float64) / hd))
             ang = torch.arange(0, size, dtype=torch.float64)[:, None] * freq
-            grown = _GROWN[(hd, str(device))] = torch.stack((ang.cos(), ang.sin()), -1).float().to(device)[:, None, None]
-        return grown[start:start + 1]
-    if start or key not in _ROPE:
+            table = _GROWN[(hd, str(device))] = torch.stack((ang.cos(), ang.sin()), -1).float().to(device)[:, None, None]
+        return table[start:start + n]
+    key = (n, hd, str(device))
+    if key not in _ROPE:
         freq = 1.0 / (10000 ** (torch.arange(0, hd, 2, dtype=torch.float64) / hd))
-        ang = torch.arange(start, start + n, dtype=torch.float64)[:, None] * freq
-        cis = torch.stack((ang.cos(), ang.sin()), -1).float().to(device)[:, None, None]
-        if start:
-            return cis
-        _ROPE[key] = cis
+        ang = torch.arange(0, n, dtype=torch.float64)[:, None] * freq
+        _ROPE[key] = torch.stack((ang.cos(), ang.sin()), -1).float().to(device)[:, None, None]
     return _ROPE[key]
 
 
@@ -179,7 +180,11 @@ class Block(nn.Module):
 
     def step(self, x, cis, add):
         """One new token per stream. add: given the token's keys|values (B, g, 1, 2 * hd), files
-        them in the window and returns those of every token it attends to, itself last."""
+        them in the window and returns those of every token it attends to, itself last.
+        A run of n tokens a stream (`SLM.prefill`) the same way: their keys|values (B, g, n, 2 * hd) filed, and each token
+        attends to the window up to itself (the causal mask aligned to the lower right)."""
         q, new = self.keys(x, cis)
         k, v = add(new).chunk(2, -1)
-        return self.finish(x, F.scaled_dot_product_attention(q, k, v, enable_gqa=self.g != self.h))
+        n = q.shape[2]
+        mask = causal_lower_right(n, k.shape[2]) if n > 1 else None
+        return self.finish(x, F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=self.g != self.h))

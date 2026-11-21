@@ -242,7 +242,10 @@ class Stream:
 def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, max_steps=100_000, thoughts=None):
     """Step the model until every stream is idle. Streams advance in lockstep, one token per step.
 
-    on_idle(i, stream) is called whenever stream i has no turn in progress; it may start the next.
+    on_idle(i, stream) is called whenever stream i has no turn in progress; it may start the next. A stream it leaves idle
+    is fed padding. While the others are fed a run of queued tokens in one call (`SLM.prefill`) it is asked again only after
+    the run: an on_idle that leaves an idle stream idle when asked again (`evaluate.closed_loop`'s, once a conversation's
+    turns are done) sees the conversations go as they go a token a step.
     thr is the halt threshold: a token stops looping once the gate's stop probability exceeds it.
     temp 0 takes the likeliest token every time; above 0 it samples at that temperature, which
     suits open-ended text such as stories and hurts exact work such as tool calls.
@@ -256,17 +259,41 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
     ban = torch.zeros(VOCAB + model.c.words, device=dev)
     ban[[t for t in range(256, VOCAB) if t in HARNESS_ONLY or t > LOAD and not (t == CAP and model.c.words)]] = float("-inf")
     guess = [PAD] * len(streams)
-    for _ in range(max_steps):
+    steps = 0
+
+    def live():  # the sets waiting (one the model just asked for, or one `on_idle` queued) are live from the next token on
+        for i, s in enumerate(streams):
+            while s.pending:
+                state["dM"][i] += s.pending.pop().to(dev) * overlay
+    while steps < max_steps:
         if on_idle:
             for i, s in enumerate(streams):
                 if s.idle:
                     on_idle(i, s)
         if all(s.idle for s in streams):
             return
+        live()  # (before a run fed in one call, as a token a step has them: until 20 November after it)
+        going = [s for s in streams if not s.idle]
+        many = min(min(len(s.forced) for s in going) - 1, max_steps - steps)  # tokens every stream still going has queued before its last
+        if many > 0 and model.c.fed_once:
+            # A run of them in one call (`SLM.prefill`), where a token a step took them with no stream taking the model's next
+            # token and no thought said (they run pass 0 alone): the same tokens, the same state to rounding. An idle stream is fed
+            # padding, as `Stream.next_token` feeds it. Until 20 November the run was taken over the idle streams too, which
+            # have nothing queued: once one conversation had ended no run was fed in one call (a review of that day, part 1).
+            rows = [list(s.forced)[:many] if not s.idle else [PAD] * many for s in streams]
+            pos = state["pos"]
+            took = model.prefill(torch.tensor(rows, device=dev), state, overlay)
+            if took:
+                recent = state.setdefault("recent", deque(maxlen=2 * model.c.chunk))
+                for j in range(took):
+                    recent.append((pos + j, [row[j] for row in rows]))
+                    for s in going:
+                        s.forced.popleft()
+                steps += took
+                continue
+        steps += 1
         toks = [s.next_token(g) for s, g in zip(streams, guess)]
-        for i, s in enumerate(streams):  # a set the model just asked for is live from this token on
-            while s.pending:
-                state["dM"][i] += s.pending.pop().to(dev) * overlay
+        live()  # (a set the model just asked for is live from this token on)
         said, aimed = (None, None) if thoughts is None else ([], [])
         recent = state.setdefault("recent", deque(maxlen=2 * model.c.chunk))  # the tokens of the attention window, by position
         recent.append((state["pos"], toks))

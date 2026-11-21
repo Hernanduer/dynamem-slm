@@ -47,6 +47,28 @@ class _Top(torch.autograd.Function):
         return back.view(*idx.shape[:-1], R.shape[1]).to(ctx.dtype), None, None
 
 
+class _Lay(torch.autograd.Function):
+    """t (B, n, ...) -> its n slices along dim 1 (`Overlay.plan`'s chunks), each a tensor of its own: contiguous, at no
+    offset, not a view, as `clone` makes them, the values copied as they are. Made with two copies whatever n is (the slices
+    laid end to end, then all copied out at once: `_foreach_copy_`, one launch on the card) in place of n `clone`s, a launch
+    each (128 a step at 4,096 tokens a row: a third review of the speed, item E, 20 November). The gradient comes back as
+    unbind's: the slices' gradients stacked on dim 1, those not given zero (in training the last chunk's, which `SLM.forward`
+    does not write: zeros made here, not left to autograd)."""
+
+    @staticmethod
+    def forward(ctx, t):
+        parts = t.transpose(0, 1).contiguous().unbind(0)
+        out = [torch.empty_like(p, memory_format=torch.contiguous_format) for p in parts]
+        torch._foreach_copy_(out, parts)
+        ctx.set_materialize_grads(False)
+        return tuple(out)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        like = next((g for g in grads if g is not None), None)
+        return None if like is None else torch.stack([torch.zeros_like(like) if g is None else g for g in grads], 1)
+
+
 class _Shared(torch.autograd.Function):
     """The table that every read of a training step's overlays shares (`SLM.forward`'s `seen`, all its chunks' overlays laid
     end to end, (L, dv)), with one gradient for all of its reads (`Overlay.shared`).
@@ -432,6 +454,49 @@ class Overlay(nn.Module):
         both = (dense.gather(1, idx.flatten(1)).view_as(val) * wide(val)).sum(-1)
         return (both[:, None] * weigh) @ err
 
+    def near_run(self, kept, z, g, err, C):
+        """`near_add` for a run of L writes a stream at once (`SLM.prefill`): z (B, L, active), g (B, L, 1), err (B, L, dv),
+        the writes of places n..n+L-1 of the chunk. -> kept, and the writes before the run and their sum a key unit (B, keys)
+        as the run found them, for `nearby_run`."""
+        idx, val = z
+        B, L, A = idx.shape
+        if kept is None:
+            kept = [idx.new_zeros(B, C, A), val.new_zeros(B, C, A), wide(g).new_zeros(B, C, 1), wide(err).new_zeros(B, C, err.shape[-1]),
+                    wide(val).new_zeros(B, len(self.R)), 0]
+        n, before = kept[5], kept[4].clone()
+        kept[0][:, n:n + L], kept[1][:, n:n + L], kept[2][:, n:n + L], kept[3][:, n:n + L] = idx, val, wide(g), wide(err)
+        kept[4].scatter_add_(1, idx.flatten(1), (wide(val) * wide(g)).flatten(1))  # (a token's keys are all different: `near_add`'s adds, in its order)
+        kept[5] = n + L
+        return kept, (n, before)
+
+    @exact
+    def nearby_run(self, z, kept, n0, before, most=1 << 22):
+        """`near_now` and `nearby_now` for a run of L tokens a stream (`SLM.prefill`): each reads the writes of its chunk
+        before it, those before the run (n0) and the run's own before it, each divided by the gated writes before the token
+        that share its key. z: the run's codes (B, L, active); kept: `near_run`'s, with the run's writes in it; before: the
+        sum a key unit as the run found it. -> (B, L, dv). The sums a key unit each token found are laid out for the run,
+        (L, keys) a stream, so the streams are taken a few at a time (at most `most` numbers a table)."""
+        (qi, qv), (idx, val, g, err, _, P) = z, kept
+        B, L, A = qi.shape
+        keys, mine = len(self.R), slice(n0, P - 1)
+        widx, wval, wg, werr = idx[:, :P], wide(val[:, :P]), g[:, :P], err[:, :P]
+        seen = torch.arange(P, device=qi.device) < n0 + torch.arange(L, device=qi.device)[:, None]  # (L, P): the writes before each token
+        scale, out = 2 * torch.sigmoid(wide(self.eta)), wval.new_zeros(B, L, err.shape[-1])
+        each = max(1, most // (L * max(keys, P * A)))
+        for s in range(0, B, each):
+            e = slice(s, s + each)
+            b = len(widx[e])
+            adds = wval.new_zeros(b, L - 1, keys).scatter_add_(2, idx[e, mine], wval[e, mine] * wg[e, mine])  # the run's writes, a token's a row
+            # (added, as `near_add` adds them: a code's keys are all different (`Overlay.code`'s topk), so this is the scatter's numbers)
+            bins = torch.cat((before[e, None], adds), 1).cumsum(1)  # (b, L, keys): the sum a key unit each token of the run found
+            at = widx[e].flatten(1)[:, None].expand(b, L, P * A)
+            crowd = (bins.gather(2, at).view(b, L, P, A) * wval[e, None]).sum(-1).clamp(min=1.0)
+            weigh = (scale * wg[e].transpose(1, 2) / crowd).masked_fill(~seen, 0)
+            dense = wval.new_zeros(b, L, keys).scatter_(2, qi[e], wide(qv[e]))
+            both = (dense.gather(2, at).view(b, L, P, A) * wval[e, None]).sum(-1)
+            out[e] = (both * weigh) @ werr[e]
+        return out
+
     @exact
     def miss(self, kq, z, v, dM):
         """What a write adds along its key: its value less what the key returns already."""
@@ -524,8 +589,9 @@ class Overlay(nn.Module):
         # chunks until PyTorch's limit, then ran as written (20 November, a review's part 1, item 1); cut from one stacked tensor,
         # the slices were views at offsets, and it was compiled again for the first chunk's offset and for the stack's size (that
         # evening: a review of the changes, finding 3). The gradients come back laid out as before (unbind's: stacked on dim 1), so
-        # every sum after them adds in the same order. Without M (`slow`) nothing is taken: None.
-        lay = lambda t: [x.clone(memory_format=torch.contiguous_format) for x in t.unbind(1)]
+        # every sum after them adds in the same order. Without M (`slow`) nothing is taken: None. Copied out two launches a
+        # tensor (`_Lay`), not a launch a chunk (a third review of the speed, item E).
+        lay = _Lay.apply
         return list(zip(*map(lay, (rows, val)), lay(q @ self.M.T) if self.slow else (None,) * n, *map(lay, (v, scale))))
 
     @exact
@@ -622,6 +688,26 @@ class Pending:
         if self.near is not None:
             writes, weigh, err = self.near
             got = got + mem.o(mem.nearby_now(code, mem.each(writes, lambda part: part.index_select(0, rows)), weigh.index_select(0, rows), err.index_select(0, rows)))
+        return got
+
+    def file_run(self, h, q, code, real):
+        """`file` for a run of L tokens a stream (`SLM.prefill`): h, q, code (B, L, .), real (B, L). Each token's write is bound
+        to the key of the token before it (the run's first to the state's), and the run's writes are kept as one entry of the
+        chunk's, which `end` joins by position as it joins a token's."""
+        mem, st = self.mem, self.st
+        kq, kz = st["key"]
+        shift = lambda was, now: torch.cat((was, now[:, :-1]), 1)
+        new = (shift(kq, q), tuple(map(shift, kz, code)) if isinstance(code, tuple) else shift(kz, code), *mem.record(h, real))
+        if self.inside:  # the run's writes for its own tokens and the chunk's after it to read (`Overlay.near_run`)
+            st["near"], self.near = mem.near_run(st.get("near"), new[1], new[3], mem.miss(new[0], new[1], new[2], st["dM"]), self.C)
+        st["buf"].append(new)
+        st["key"] = (q[:, -1:].clone(), mem.each(code, lambda part: part[:, -1:].clone()))
+
+    def read_run(self, q, code):
+        """`read` for `file_run`'s run: the overlay, and with `inside` each token's chunk's writes before it -> (B, L, d)."""
+        got = self.mem.read(q, code, self.st["dM"])
+        if self.near is not None and self.st["near"][5] > 1:  # (a chunk's first token alone reads nothing of it)
+            got = got + self.mem.o(self.mem.nearby_run(code, self.st["near"], *self.near))
         return got
 
     def end(self):

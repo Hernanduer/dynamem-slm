@@ -24,8 +24,8 @@ class Batches(IterableDataset):
     most passes a chain may take and be kept whole (`slm.tasks.FIT`, 0 = REACH), which training's
     first stage sets to the second stage's reach (19 November, train.py --flex)."""
 
-    def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None):
-        self.seed, self.tokens, self.lens, self.chunk, self.tok = seed, tokens, lens, chunk, tok
+    def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None, scan=None):
+        self.seed, self.tokens, self.lens, self.chunk, self.tok, self.scan = seed, tokens, lens, chunk, tok, scan
         cum = boosted(boost) if boost else CUM
         self.mix = torch.tensor([b - a for a, b in zip([0] + cum, cum)], dtype=torch.float64).share_memory_()
         self.stories, self.p_story = stories, p_story if stories is not None else 0.0
@@ -44,7 +44,32 @@ class Batches(IterableDataset):
             else:
                 cum = list(accumulate(self.mix.tolist()))
                 convs = [conversation(r, n, self.chunk, self.tok, cum, narrow=tasks.NARROW, near=tasks.NEAR) for _ in range(self.tokens // n)]  # some about a few things only
-            yield as_tensor(convs, n, self.chunk, most_sheets(n))
+            batch = as_tensor(convs, n, self.chunk, most_sheets(n))
+            yield batch if self.scan is None else (*batch, self.scan(*batch))  # (after the draws: none of them is changed)
+
+
+class Scan:
+    """What training reads from a batch on the CPU before it is on the card (train.py), read in the loader's workers while
+    the card runs the steps before: the main process had read it before every step, eight scans of up to two million
+    numbers in the thread that launches the card's work (a third review of the speed, item E, 20 November). The same
+    functions on the same batch: the same numbers. Settings fixed for the run: chunk, the size of a chunk; passes, the
+    passes every token runs where a chain may go past them (`afar`), else None; swap, whether the swap's counts are kept
+    (train.py --swap); unforced, the kind whose whole batches no token is forced in (--explore story=0), else None;
+    calmable (kinds,) bool, the kinds whose tokens can be drawn to obey the gate."""
+
+    def __init__(self, chunk, passes=None, swap=False, unforced=None, calmable=None):
+        self.chunk, self.passes, self.swap, self.unforced, self.calmable = chunk, passes, swap, unforced, calmable
+
+    def __call__(self, conv, sheets, load_at):
+        """-> dict: used (`chunks_used`), rows (`pointed`), held (`loads`), story (a batch of stories, for the swap's counts),
+        far (`afar`), rest (a batch of the unforced kind, none forced), quiet (some token can be calm), feeding (`fed`), and
+        thinks (some thought of the data is a token: where none is, the swap's draw is given no thoughts, as none is a word)."""
+        kind, turn = conv[:, 2], conv[:, 3]
+        return dict(used=chunks_used(sheets, self.chunk), rows=pointed(conv), held=loads(load_at),
+                    story=self.swap and bool(((kind == tasks.KINDS.index("story")) | (turn == 0)).all()),
+                    far=None if self.passes is None else afar(conv, self.passes),
+                    rest=self.unforced is not None and bool(((kind == self.unforced) | (turn == 0)).all()),
+                    quiet=bool(self.calmable[kind.long()].any()), feeding=fed(conv), thinks=bool((unpack(conv)[0] >= 0).any()))
 
 
 def most_sheets(max_len):
@@ -53,10 +78,11 @@ def most_sheets(max_len):
     return max(2, max_len // 256)
 
 
-def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None):
+def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None, scan=None):
     """Yields batches as `as_tensor` builds them, encoded in vocabulary `tok`. `boost` replaces the
-    sampling weight of some tasks for this stream, as in {"chain": 24}."""
-    return DataLoader(Batches(seed, tokens, lens, chunk, tok, stories, p_story, boost), batch_size=None, num_workers=workers,
+    sampling weight of some tasks for this stream, as in {"chain": 24}. With `scan` (a `Scan`), each
+    batch comes with what it reads from it, a fourth entry."""
+    return DataLoader(Batches(seed, tokens, lens, chunk, tok, stories, p_story, boost, scan), batch_size=None, num_workers=workers,
                       pin_memory=True, prefetch_factor=4, persistent_workers=True)
 
 

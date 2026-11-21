@@ -3227,6 +3227,34 @@ letter string of the prompt. bAbI (a test only): 1 of 28 right with the store, 2
 The first stage ended at 91.0% of turns (the control 90.3%). Speed: 207.5k tokens a second in the first stage (the
 control's log 211.0k); the second stage's 155.0k ran beside five workers' CPU checks.
 
+**A third review of the design's speed, adopted (21 November; the review `docs/reviews/2026-11-20-design-perf-3.md`,
+the review of its patches `docs/reviews/2026-11-20-perf3-patches-review.md`; D157-D160; the user: "Have these investigated
+same as the prior performance improvements", "Proof them all at once").** Six items, each built as a patch against `0b22fae`
+and timed alone on 1,000-step laps from `exp-mxc-nd1` with the same batches (`build/perf4`, 20 November, 22:00-23:00), then
+the kept ones with the fixes the review of the patches asked for timed again as merged (`build/perf5`, 21 November,
+09:07-09:38, host load 0.7-2.1, no other job on the card), the median of laps 3 on and the mean lap-by-lap ratio:
+
+| Item | Stage | First laps (alone) | Again, with the fixes |
+|---|---|---|---|
+| A: the thin_fed tail fused, the norm and halt over the running tokens, no scatter for the last loop block (`build/a4/thin3.patch` + `build/fx1/A-fix.patch`: no graphs of one row) | 1 / 2 | +2.5% / +0.3% | -0.5% (stage 1) |
+| B: story batches' records not padded to 8 passes, `says` scored on used rows only (`build/b4/obj3.patch`) | 1 | +3.9% | in the merge |
+| C: the coda's rows grouped without the pass, tiles of 64 (`build/b4/coda3.patch`; tiles of 128: +1.3%) | 1 | +3.6% | in the merge |
+| D, Ds: the second stage's reads inside a chunk packed by chunk, half the work, without syncs | 2 | -1.4%, -0.9% | dropped |
+| E: no 128 clones in `Overlay.plan`, the batch scans in the loader's workers, no dead swap scatters (`build/e4/host3.patch` + `build/fx1/E-fix.patch`) | 1 | +1.0% | -1.1% (stage 1) |
+| F: a prompt or a tool's result fed in one call (`SLM.prefill`, `harness.run`; `build/f4/prefill.patch` + `build/fx2/F-fix.patch`) | inference | | below |
+| A, B, C, E and F merged | 1 / 2 | 233.0k against 219.5k (+2.6%) / 174.0k against 167.0k (+4.2%) | 234.5k against 219.0k (+5.6%) / 175.5k against 168.0k (+3.9%) |
+
+The merge's peak: 4.7 to 4.5 GB in the first stage, 4.9 to 4.7 in the second. A and E alone are level on this morning's
+laps: the gain is the five together. Inference: closed-loop scoring of 128 conversations, three runs each, on the card
+20.99 / 20.60 / 20.40 s to 20.06 / 19.85 / 19.77 s, on the CPU (4 threads) 30.43 / 29.83 / 29.64 s to 29.46 / 29.48 /
+29.39 s, the same 3,328 turns right; a chat prompt of 199 tokens on the CPU 0.414-0.426 s to 0.024-0.025 s; 512 given tokens
+on the CPU 1.94-1.98 ms a token a call, 0.078-0.082 ms a token in one prefill call (the card's laps feed a prompt a token a
+call, the path F leaves as it was: 4.7 ms a token before and after). One proof of the merge against the base (D159;
+`build/perf5/proof`): 162 tests; as written in 64 bits, training loss 0.0, gradients 1.3e-15, scoring 0.0 at both settings
+of the open tasks; three steps of each stage on one thread equal to rounding (the first step's loss to the bit, a gradient
+norm 8.123 against 8.115 at the second stage's second step); closed-loop scoring of 32 conversations equal in every column.
+Adopted as the tree and tagged `slm-v2` with the trainer's schedule below (D161).
+
 **A second review's bugs and speed (20 November, evening; commits `5dbf8e3` to `38490a7`; the reviews
 `docs/reviews/2026-11-20-design-bugs-perf-2.md` and, of the changes, `docs/reviews/2026-11-20-changes-gemini-neon.md`;
 the user: "all bug fixes go in first, performance are then done on short performance samples at the part where they
