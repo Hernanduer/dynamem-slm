@@ -3643,6 +3643,66 @@ def test_the_fused_muon_step_is_torchs():
         assert all(torch.equal(o.state[p]["momentum_buffer"], ot.state[q]["momentum_buffer"]) for p, q in zip(o.param_groups[0]["params"], pt))
 
 
+def _same_state(a, b):
+    """Two states of `SLM.step` (dicts, lists, tuples of tensors and numbers) equal to the bit."""
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same_state(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)):
+        return type(a) is type(b) and len(a) == len(b) and all(_same_state(x, y) for x, y in zip(a, b))
+    if isinstance(a, torch.Tensor):
+        return isinstance(b, torch.Tensor) and a.dtype == b.dtype and a.shape == b.shape and torch.equal(a, b)
+    return a == b
+
+
+def test_a_step_without_logits_leaves_the_state_a_step_with_them_leaves():
+    """(slm/model.py `SLM.step`; 20 November, a second review's part 2, item 6) With a coda, a step that wants no logits
+    (head=False: a prompt fed) files the last coda block's keys|values alone, without its queries, attention and MLP: the
+    window and everything else in the state are those of a step that wants them, to the bit, with one coda block and two,
+    over tokens that run passes past `max_loops`; the logits of the steps after are the same."""
+    for coda in (1, 2):
+        torch.manual_seed(0)
+        m = SLM(Config(d=48, n_head=4, kv_heads=2, mlp=96, chunk=16, dk=32, dv=16, slots=2, feed=True, point=16, ahead=True, nowhere=True,
+                       expand=256, active=8, words=50, in_proj=True, coda=coda, max_loops=4, cap=12)).double().eval()
+        with torch.no_grad():
+            for p in m.parameters():
+                if p.ndim >= 1:
+                    torch.nn.init.normal_(p, std=0.3 if p.ndim == 1 else 0.6 / p.shape[-1] ** 0.5)
+            m.halt.bias.sub_(0.2)  # (some tokens go on past max_loops: `st["deep"]`)
+            m.says.bias[0] += 50
+        idx = torch.randint(0, 250, (5, 48), generator=torch.Generator().manual_seed(1))
+        quiet, loud = m.init_state(5, "cpu"), m.init_state(5, "cpu")
+        deep, logits = False, 0
+        for t in range(idx.shape[1]):
+            fed = t < 40 and t % 4 != 3  # (a prompt, with a token now and then that wants logits)
+            got, want = m.step(idx[:, t], quiet, head=not fed), m.step(idx[:, t], loud)
+            assert (got is None) if fed else torch.equal(got, want)
+            logits += not fed
+            deep = deep or bool(loud.get("deep"))
+            assert _same_state(quiet, loud), (coda, t)
+        assert deep and logits > 15 and len(quiet["kv"]) == len(m.pre) + len(m.loop) + coda
+
+
+def test_where_the_next_token_is_given_is_worked_out_with_no_copy_to_the_card(monkeypatch):
+    """(slm/model.py `fed_next`, `given_now`; 20 November, a second review's finding 6) The tokens that open or close a turn's
+    part or a result are found by comparisons, not `torch.isin` of a tensor made of them a call (a copy to the card each):
+    the same as `torch.isin`, over whole sequences (`fed_next`) and a token a call (`given_now`)."""
+    import slm.model as sm
+    torch.manual_seed(0)
+    marks = torch.tensor(sorted({*sm._TURN, *sm._RESULT, PAD}))
+    idx = torch.where(torch.rand(6, 300) < 0.3, marks[torch.randint(0, len(marks), (6, 300))], torch.randint(0, 256, (6, 300)))
+    with monkeypatch.context() as mp:
+        mp.setattr(sm, "_isin", lambda tok, these: torch.isin(tok, torch.tensor(these)))
+        want = sm.fed_next(idx)
+    st = {}
+
+    def no_tensors(*a, **kw):
+        raise AssertionError("a tensor made from numbers")
+    monkeypatch.setattr(torch, "tensor", no_tensors)
+    got = sm.fed_next(idx)
+    now = torch.stack([sm.given_now(idx[:, t], st) for t in range(idx.shape[1])], 1)
+    assert torch.equal(got, want) and torch.equal(now, want) and want.any() and not want.all()
+
+
 def test_the_pointers_matrices_get_no_gradient_where_nothing_is_pointed_at():
     """(Muon's spot, aim, after; 20 November, a review's part 1, item 1) After the backward of a batch without places (a batch of
     stories) and of one with them, no weight Muon trains has a gradient that is zero and not None: the pointer's three get none

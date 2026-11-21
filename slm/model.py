@@ -167,6 +167,15 @@ _CUTS = {}  # (threshold, device) -> its logit, for a threshold given as a numbe
 _TURN, _RESULT = (ASST, USER, EOT, BOS), (RES, ERR, END)  # the tokens that open or close a turn's part, and a result's (`fed_next`)
 
 
+def _isin(tok, marks):
+    """`torch.isin(tok, marks)` for a few tokens given as numbers (`_TURN`, `_RESULT`), as comparisons: no tensor of them
+    goes to the card (`fed_next`, `given_now`: until 20 November two copies a call each; a review of that day, finding 6)."""
+    out = tok == marks[0]
+    for m in marks[1:]:
+        out = out | (tok == m)
+    return out
+
+
 def fed_next(idx):
     """Where the next token is given, not the model's own (`Config.fed_once`): idx (B, T) -> (B, T) bool. Read from the
     tokens alone, so that every caller of `forward` gets it, and as a token a call gets it (`given_now`): the model's own
@@ -179,7 +188,7 @@ def fed_next(idx):
     pos = torch.arange(T, device=idx.device).expand_as(idx)
 
     def last(marks):  # the last of these tokens at or before each position (PAD where none)
-        at = torch.where(torch.isin(idx, torch.tensor(marks, device=idx.device)), pos, -1).cummax(-1).values
+        at = torch.where(_isin(idx, marks), pos, -1).cummax(-1).values
         return torch.where(at >= 0, idx.gather(-1, at.clamp(min=0)), PAD)
     res = last(_RESULT)
     before = F.pad(res[..., :-1], (1, 0), value=PAD)
@@ -200,8 +209,8 @@ def given_now(tok, st):
     if turn is None:
         turn, res = torch.full_like(tok, PAD), torch.full_like(tok, PAD)
     before = res
-    turn = torch.where(torch.isin(tok, torch.tensor(_TURN, device=tok.device)), tok, turn)
-    res = torch.where(torch.isin(tok, torch.tensor(_RESULT, device=tok.device)), tok, res)
+    turn = torch.where(_isin(tok, _TURN), tok, turn)
+    res = torch.where(_isin(tok, _RESULT), tok, res)
     st["turn"], st["res"] = turn, res
     return ~((turn == ASST) & ~_opens(tok, res, before))
 
@@ -1759,8 +1768,12 @@ class SLM(nn.Module):
             for b, blk in enumerate(self.loop, first):  # their keys|values alone (`Block.kv`; until 19 November with their queries)
                 win.fill(b, row, left, blk.kv(rest, cis))
         if c.coda:  # every stream's final state through the blocks after the loop, its keys|values filed for the tokens after it
+            last = first + len(self.loop) + c.coda - 1 if head is False else None  # no logits wanted (a prompt fed): the last block files its keys|values alone
             for b, blk in enumerate(self.coda, first + len(self.loop)):
-                x = blk.step(x, cis, win.held(b, 0))
+                if b == last:  # (`keys`, not `kv`: the same numbers as `step` files. Its queries, attention and MLP made only the logits)
+                    win.held(b, 0)(blk.keys(x, cis)[1])
+                else:
+                    x = blk.step(x, cis, win.held(b, 0))
         for got, had in ((said, heard), (aimed, shown)):  # passes skipped because every stream had stopped said nothing: top - 1 a token
             if got is not None and len(got) > had:
                 got += [got[-1].new_full(got[-1].shape, -1)] * (top - 1 - (len(got) - had))

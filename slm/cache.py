@@ -73,7 +73,7 @@ class Window:
                         win[where[rows][where[rows] >= 0], :, slot] = mine[b - first][where[rows] >= 0].to(new.dtype)
             win[:, :, n] = new[:, :, 0]                         # ... and this one
             if b == first:
-                deep.setdefault(r, []).append((active[:, 0].nonzero()[:, 0], n, []))
+                deep.setdefault(r, []).append((active[:, 0].nonzero()[:, 0] if some is None else some, n, []))  # (`some` are those streams)
             deep[r][-1][2].append(new[:, :, 0] if some is not None else new[deep[r][-1][0], :, 0])
             return win
         return add
