@@ -4239,6 +4239,89 @@ def test_batches_are_drawn_by_their_steps(monkeypatch):
     next(s)
 
 
+def test_mix_fits_checks_shape_base_weights_and_adapt_by():
+    """(train.py `mix_fits`, 21 November) Resuming with --start-step carries saved mix and errors only when the task list,
+    base weights (--boost) and --adapt-by match; older optim.pt files without `base_mix` / `adapt_by` still pass."""
+    import train
+    base = torch.ones(4, dtype=torch.float64)
+    saved = {"mix": base * 2, "base_mix": base.clone(), "adapt_by": "chains"}
+    assert train.mix_fits(saved, base, "chains") is None
+    assert train.mix_fits({"mix": base * 2}, base, "answers") is None  # older optim.pt without the two keys
+    assert "4 tasks" in train.mix_fits(saved, torch.ones(5, dtype=torch.float64), "chains")
+    assert "--boost" in train.mix_fits(saved, torch.tensor([2., 1., 1., 1.], dtype=torch.float64), "chains")
+    assert "--adapt-by changed" in train.mix_fits(saved, base, "answers")
+
+
+def test_resume_edge_cases(tmp_path, monkeypatch, capsys):
+    """(train.py, 21 November) Tightened --start-step resume: (1) start_step >= last exits cleanly without running an extra
+    step; (2) resuming at start_step == second_at skips building dead Stage-1 held_out; (3) switching --adapt-by on resume
+    recomputes the mix and errors under the new criterion; (4) an exception mid-loop still releases worker `mix_at`."""
+    import slm.data as D
+    import slm.tasks as T
+    import train
+    monkeypatch.setattr(T, "REACH", T.REACH)
+    monkeypatch.setattr(T, "FIT", T.FIT)
+    monkeypatch.setattr(T, "SPLIT", T.SPLIT)
+    calls = []
+    real_convs = D.fixed_convs
+    def tiny_convs(n, max_len, chunk, seed="eval", tok=WORDS):
+        calls.append((seed, T.REACH, T.SPLIT))
+        return real_convs(min(n, 2), max_len, chunk, seed, tok)
+    monkeypatch.setattr(train, "fixed_convs", tiny_convs)
+    monkeypatch.setattr(train.torch.cuda, "is_available", lambda: False)
+    base_args = ["--steps", "4", "--second-at", "2", "--fall", "1", "--eval-every", "2", "--batch-tokens", "512",
+                 "--lens", "256", "--workers", "1", "--stories", "", "--words", "", "--no-compile", "--seed", "0"]
+    run1 = tmp_path / "r1"
+    train.main(["--out", str(run1), "--stop-at", "2", *base_args])
+    opt1 = torch.load(run1 / "optim.pt", map_location="cpu", weights_only=False)
+    assert opt1["step"] == 2 and opt1["adapt_by"] == "chains" and "base_mix" in opt1
+
+    # (1) start_step >= last: returns immediately without touching checkpoints or building eval sets
+    calls.clear()
+    train.main(["--out", str(run1), "--resume", str(run1 / "model.pt"), "--start-step", "2", "--stop-at", "2", *base_args])
+    assert not calls and "nothing to do" in capsys.readouterr().out
+    assert torch.load(run1 / "optim.pt", map_location="cpu", weights_only=False)["step"] == 2
+    nexts = []  # ... and a run chained after it (--then) still goes, from its own --resume
+    monkeypatch.setattr(train, "then", lambda a, carried: nexts.append((a.then, carried)))
+    train.main(["--out", str(run1), "--resume", str(run1 / "model.pt"), "--start-step", "2", "--stop-at", "2", "--then", "NEXT", *base_args])
+    assert nexts == [("NEXT", None)] and not calls
+
+    # (2) start_step == second_at: skips Stage-1 held_out (builds only Stage-2 held_long, REACH=24), carries exact mix
+    calls.clear()
+    run2 = tmp_path / "r2"
+    train.main(["--out", str(run2), "--resume", str(run1 / "model.pt"), "--start-step", "2", "--stop-at", "3", *base_args])
+    assert calls == [("eval", 24, "train")]  # no Stage-1 REACH=7 held_out built
+    assert "the batches, mix and random draws" in capsys.readouterr().out
+
+    # (3) switching --adapt-by chains -> answers on resume recomputes mix under answers instead of restoring chains mix
+    run3 = tmp_path / "r3"
+    seen_chains = []
+    real_tf = train.teacher_forced
+    def spy_tf(*a, **kw):
+        seen_chains.append(kw.get("chains"))
+        return real_tf(*a, **kw)
+    monkeypatch.setattr(train, "teacher_forced", spy_tf)
+    train.main(["--out", str(run3), "--resume", str(run1 / "model.pt"), "--start-step", "2", "--stop-at", "3",
+                "--adapt-by", "answers", *base_args])
+    out3 = capsys.readouterr().out
+    assert seen_chains == [False] and "task mix recomputed: --adapt-by changed (chains -> answers)" in out3
+    assert torch.load(run3 / "optim.pt", map_location="cpu", weights_only=False)["adapt_by"] == "answers"
+    monkeypatch.setattr(train, "teacher_forced", real_tf)
+
+    # (4) exception inside the loop still releases data.mix_at via finally so workers never hang
+    held_data = []
+    real_loader = train.loader
+    def spy_loader(*a, **kw):
+        ld = real_loader(*a, **kw)
+        held_data.append(ld.dataset)
+        return ld
+    monkeypatch.setattr(train, "loader", spy_loader)
+    monkeypatch.setattr(train.SLM, "loss", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        train.main(["--out", str(tmp_path / "r4"), "--stop-at", "1", *base_args])
+    assert len(held_data) == 1 and int(held_data[0].mix_at) == 2**62
+
+
 def test_a_model_in_16_bits_without_autocast_runs():
     """(20 November, evening: a review of the changes, finding 1) A model cast to bfloat16 or float16 (`.to(dtype)`, no
     autocast) runs `forward` and `step`, with expanded keys and without, where the write crowding is taken as written

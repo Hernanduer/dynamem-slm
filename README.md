@@ -238,7 +238,8 @@ the rest; the learning rate is 2e-3 after a warm-up of 500 steps, flat to step 2
 the loop is learned, and the rows that obey the stop gate come in from 40% to 70% of those steps (`train.curriculum`);
 then chains of up to 24, and a token also reads what its own chunk has written. A run can be stopped at any step
 (`--stop-at`) and carried on (`--resume RUN/model.pt --start-step N`, with the `optim.pt` beside it): it gets the
-batches, task mix, optimizer and random draws of the run that did not stop (equal to the bit on the CPU). Tasks are drawn
+batches, task mix, optimizer and random draws of the run that did not stop (equal to the bit on the CPU); where `--adapt-by`, the
+tasks or `--boost` differ, the task mix is worked out anew from the checkpoint before the first step. Tasks are drawn
 by their training weights (`slm.tasks.TRAIN`, no boosts) and the mix is adapted after every
 evaluation. A checkpoint from before a change of the model runs as it was.
 
@@ -248,7 +249,8 @@ the one before, whose checkpoints are the branch points: 14,000 steps (the first
 `--stories data/mix/mix1-train.txt`. The short test schedule before (the tests of 18-20 November):
 `--steps 36000 --stop-at 12000`, then `--resume RUN/model.pt --steps 2000`. On that
 text, dialogues and instructions are given as the turns they are, and pages, lessons and loose lines are
-asked for as that (`slm.stories.PARTS`).
+asked for as that (`slm.stories.PARTS`). Every evaluation also scores each source's held-out text (`--held`, the
+`-held.json` beside the corpus, as `data/mix/mix1-held.json`).
 
 `train.py --gpu-gb` (default 11) caps the GPU memory a run may hold: a run that grows past the
 card's own memory slows more than tenfold instead of failing.
