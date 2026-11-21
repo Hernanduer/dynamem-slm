@@ -3372,7 +3372,28 @@ times as often); every weighted task has scored turns in the run's evaluation se
 mix of the others is unchanged. Probe: `runs/diag/tier3_probe.py` (answers, the last result, passes said and pointed; on
 exp-mx8-nd2, never trained on them: word_math 0.0% of 93, mem_math 2.6% of 38). Untested: whether a model learns the
 reading of a story, and whether the loop can recall a number's digits from the right (`recall` says them from the left;
-the fallback is to write the number in the answer first). mem_math is not in `OVERLAY_ONLY` (no --far-weight).
+the fallback is to write the number in the answer first).
+
+**mix5 and Tier 3 cleanup on `v2/mix` (21 November, Gemini audit + user adoption: "Okay drop helen wiki and replace it
+with the other two ... fixing the missing proper noun is important on the wiki pages, plus conversion to standard ASCII.
+Cosmopedia sounds useful ... Go ahead and work on that branch and fix the problems you've mentioned here").** Audit of
+`mix4` and Tier 3 (`build/mix5/`): (1) TinyHelen wiki dropped: 5,007 of 8,228 articles (60.9%) held upstream 2-letter
+ALLCAPS entity redactions ("NE city", "LO city", "FR country"). Its 1.1% share moves to Simple English Wikipedia (2.5 ->
+3.1%, 0.44 passes in 26k) and e-SNLI (12.0 -> 12.5%, 3.72 passes). (2) Simple English Wikipedia rebuilt from raw parquet
+(`data/mix5-src/simplewiki-train.txt`, 64,036 train / 1,000 held): 3,134 articles with stripped upstream Wikimedia
+templates ("is a video game character...", ", is a mountain...") repaired by prepending the title; 535 unfixable broken
+openings and 4,352 articles still non-ASCII after Latin/symbol ASCII conversion dropped (0 broken openings, 0 non-ASCII,
+0 bench hits). (3) Cosmopedia cleaned to standard ASCII (`data/mix5-src/cosmopedia-train.txt`, 39,290 train / 810 held;
+601 unconvertible non-ASCII texts dropped, 0 bench hits). Assembled as `data/mix/mix5-train.txt` (1,098,349 texts and
+empty last, 971.4 MB, md5 `52e182764b3f92a56a4223a148e02aac`, 275.6M tokens under `16384-endings.txt`; `SHARES[1098350]`,
+drawn within 0.6 points of asked in `build/mixw/drawn-mix5.txt`, 0 markers left in `marks-mix5.txt`; 15 held-out sets in
+`data/mix/mix5-held.json`, `helen-wiki` removed). (4) Tier 3 fixes (`slm/tasks.py`, `tests/test_core.py`): `mem_math`
+added to `OVERLAY_ONLY` (so `--far-weight 4` applies to its answers, matching `recall/far` and `lookup`); `mem_math`'s
+missing-digit pointer sentinel moved from `there[0] - 1` (which hit `<user>` at pos 0 in 3.8% of turns) to the prompt's
+operator (`+`/`<`/`>`), matching `worked`; `word_math` story operands capped to 2-99 (`STORY_DIGITS = (1, 2, 2)`,
+grouped products `2-50 * 2-9`, keeping all intermediate and final values < 1,000); irregulars `scarf` and `reindeer`
+dropped from `COUNTED`. All 12 pinned pre-D176 draw digests unchanged. No training run yet; `slm-v2-mix` should use
+`--stories data/mix/mix5-train.txt --words runs/diag/words/16384-endings.txt`.
 
 **A third review of the design's speed, adopted (21 November; the review `docs/reviews/2026-11-20-design-perf-3.md`,
 the review of its patches `docs/reviews/2026-11-20-perf3-patches-review.md`; D157-D160; the user: "Have these investigated

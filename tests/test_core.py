@@ -4677,7 +4677,7 @@ def test_the_tasks_of_d176_leave_every_other_draw_as_it_was():
     names = [t[0] for t in T.TASKS]
     assert names[-2:] == ["word_math", "mem_math"] and [t[2] for t in T.TASKS[-2:]] == [0, 0] and T.CUM[-1] == 196
     assert T.KINDS[len(names):] == ["recall/far", "recall_write/far", "lookup/again", "lookup/miss", "story"]
-    assert [T.KINDS[i] for i in T.OVERLAY_ONLY] == ["recall/far", "recall_write/far", "lookup", "lookup/again"]
+    assert [T.KINDS[i] for i in T.OVERLAY_ONLY] == ["recall/far", "recall_write/far", "lookup", "lookup/again", "mem_math"]
     assert T.TRAIN["word_math"] == 3 and T.TRAIN["mem_math"] == 4 and T.boosted(T.TRAIN)[-1] == T.boosted(old)[-1] + 7
     score = Counter({(i, col): (10 if col else 1 if name == "sub" else 9) for i, (name, _, w) in enumerate(T.TASKS) if w for col in (0, 1)})
     errors, times = train.remix(score)  # every task the evaluation asks right 9 times in 10, `sub` once
@@ -4750,10 +4750,11 @@ def test_word_problems_write_each_step_and_work_it_a_column_a_pass():
                     *story, question = t.plain.split(". ")
                     nums = [int(x) for x in re.findall(r"\d+", " ".join(story))]
                     mul = steps[0][1] == "*"
-                    assert 1 <= len(steps) <= 3 and len(nums) == len(steps) + 1 and min(nums) >= 2 and len(story) == len(steps) + (not mul)
-                    assert (steps[0][0], steps[0][2]) == ((nums[1], nums[0]) if mul else (nums[0], nums[1])) and (not mul or 2 <= nums[0] <= 9)
+                    assert "scarf" not in T.COUNTED and "reindeer" not in T.COUNTED
+                    assert 1 <= len(steps) <= 3 and len(nums) == len(steps) + 1 and 2 <= min(nums) and max(nums) <= 99 and len(story) == len(steps) + (not mul)
+                    assert (steps[0][0], steps[0][2]) == ((nums[1], nums[0]) if mul else (nums[0], nums[1])) and (not mul or (2 <= nums[0] <= 9 and nums[1] <= 50))
                     for k, (x, op, y, z) in enumerate(steps):
-                        assert z == (x + y if op == "+" else x - y if op == "-" else x * y) >= 0 and _kept(x, y) == (split == "held")
+                        assert 0 <= z < 1000 and z == (x + y if op == "+" else x - y if op == "-" else x * y) and _kept(x, y) == (split == "held")
                         if k:
                             assert x == steps[k - 1][3] and y == nums[k + 1] and op in "+-"
                         if op != "*":
@@ -4797,7 +4798,7 @@ def test_a_number_from_memory_is_said_a_digit_a_pass_and_worked_with_the_questio
     """(D176: "Memory + Reasoning bridge") `t_mem_math`: a question about a number only memory has, a fact told before the
     attention window or an entry not loaded yet (the turn loads it, and no turn before it did), compared with a number in
     the question (and an `if` answered), or added to it. The chain: a column in two passes, from the right: one says the
-    remembered digit and the carry and points at the question's digit of the column (or at the token before the number),
+    remembered digit and the carry and points at the question's digit of the column (or at the operator where n has none),
     the next says the column's digit and what it carries or borrows, pointing nowhere. What the last column borrows is the
     comparison; a sum's digits each have the chain up to their column. Chains are kept whole, the pairs are the split's."""
     import slm.tasks as T
@@ -4839,15 +4840,14 @@ def test_a_number_from_memory_is_said_a_digit_a_pass_and_worked_with_the_questio
                             holds = v < n if (op == "<") == bool(m[1]) else v > n
                             assert v != n and [k for k, _ in chains] == [0] and len(chain) == 2 * L + (form == "if")
                             assert t.answer == ("yes" if holds else "no") if form == "holds" else chain[-1] == tuple(tok.enc("yes" if holds else "no")[:SLOTS])
-                        first, carry = None, 0
+                        carry = 0
                         for j in range(L):
                             (i, k), quiet = spots[2 * j], spots[2 * j + 1]
-                            assert i == k and quiet == QUIET and dec(chain[2 * j]) == f"{v // 10 ** j % 10}{carry}" and i < t.toks.index(ASST)
+                            assert i == k and quiet == QUIET and dec(chain[2 * j]) == f"{v // 10 ** j % 10}{carry}" and 0 < i < t.toks.index(ASST)
                             if j < len(sn):
                                 assert dec([t.toks[i]]) == sn[len(sn) - 1 - j]
-                                first = i
-                            else:  # n has no digit here: the token before it
-                                assert i == first - 1 and not dec([t.toks[i]]).strip().isdigit()
+                            else:  # n has no digit here: the operator (`+`/`<`/`>`), as `worked` does
+                                assert dec([t.toks[i]]) == op
                             total = v // 10 ** j % 10 + (n // 10 ** j % 10 + carry if form == "sum" else -(n // 10 ** j % 10) - carry)
                             carry = int(total > 9) if form == "sum" else int(total < 0)
                             assert dec(chain[2 * j + 1]) == f"{total % 10}{carry}"

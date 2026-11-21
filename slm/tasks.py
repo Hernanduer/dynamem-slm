@@ -2683,7 +2683,7 @@ COUNTED = frozenset(THINGS) | frozenset("""
     marker mask melon mirror mitten monkey mop motorcycle muffin mug mule mushroom nail napkin necklace newspaper notebook nut
     octopus onion ornament otter owl oyster package pan pancake panda parrot peach peanut pear pebble pen pencil penguin penny photo
     picture pie pig pigeon pill pillow pin pizza plant plate pony pot prize pumpkin puppet puppy purse puzzle rabbit radio radish
-    raincoat rake reindeer ribbon robot rock rocket sandwich sausage scarf screw seal seed shell shield ship shirt shoe shovel shrimp
+    raincoat rake ribbon robot rock rocket sandwich sausage screw seal seed shell shield ship shirt shoe shovel shrimp
     skunk snack snail snake sock spider spoon squirrel stamp statue stick sticker stone suitcase sunflower swan sweater sword taxi
     teaspoon tent ticket tiger tire tool towel tray tree trophy truck trumpet turkey twig umbrella vase violin wagon wand wheel worm
     wrapper yacht zebra""".split())
@@ -2701,6 +2701,7 @@ PLACED = {"start": ("There are {a} {xs} {s}.", "{a} {xs} are {s}."),
           "-": ("{P} takes {b} away.", "{P} takes {b} of them.", "Then {P} takes {b} out.")}
 STEPPED = (0.15, 0.55, 0.3)  # how often a word problem takes one, two and three steps (the user: "multi step, not one step")
 GROUPED = 1 / 3              # ... and how often it starts with things in groups: a product by one digit, as `mul` asks it
+STORY_DIGITS = (1, 2, 2)     # story quantities stay realistic (2-99, mostly 2-digit; products 2-50 * 2-9) so results stay <= 999
 _counted = {}                # (id of a list `World.open` gives) -> (the list, its words in COUNTED)
 
 
@@ -2714,27 +2715,30 @@ def countable(w):
 
 def reckon(r):
     """The steps of a word problem: [(x, op, y)], each after the first worked on what the one before it came to. A start
-    and one to three steps (STEPPED), or things in groups (`a * b`, b of one digit: `t_mul`'s) and up to two more. No number
-    in the story is below 2, nothing comes out below zero, and every pair of numbers worked is one `aside` lets this split
-    have (a sum, a difference or a product kept out of `add`, `sub` or `mul` is kept out here too). None where a step finds
-    no number that fits, or a chain of thought would not be kept whole (`fits`): the caller draws again."""
+    and one to three steps (STEPPED), or things in groups (`a * b`, a in 2-50, b in 2-9) and up to two more. Story
+    operands stay in 2-99 (STORY_DIGITS), nothing comes out below zero or above 999, and every pair of numbers worked is
+    one `aside` lets this split have (a sum, a difference or a product kept out of `add`, `sub` or `mul` is kept out here
+    too). None where a step finds no number that fits, or a chain of thought would not be kept whole (`fits`): the caller
+    draws again."""
     n, x, steps = r.choices((1, 2, 3), STEPPED)[0], 0, []
     if r.random() < GROUPED:
         while not steps:
-            a, b = r.randint(2, 99), r.randint(2, 9)
+            a, b = r.randint(2, 50), r.randint(2, 9)
             if aside(a, b):
                 steps, x = [(a, "*", b)], a * b
     else:
-        a, b = operands(r)
-        while min(a, b) < 2:
-            a, b = operands(r)
-        op = r.choice("+-")
-        a, b = (b, a) if op == "-" and a < b else (a, b)
-        steps, x = [(a, op, b)], a + b if op == "+" else a - b
+        while not steps:
+            a = r.randint(2, 10 ** r.choice(STORY_DIGITS) - 1)
+            b = r.randint(2, 10 ** r.choice(STORY_DIGITS) - 1)
+            if aside(a, b):
+                op = r.choice("+-")
+                a, b = (b, a) if op == "-" and a < b else (a, b)
+                steps, x = [(a, op, b)], a + b if op == "+" else a - b
     while len(steps) < n:
         op = r.choice("+-") if x >= 2 else "+"
         for _ in range(100):
-            y = r.randint(2, min(x, 10 ** r.choice(DIGITS) - 1) if op == "-" else 10 ** r.choice(DIGITS) - 1)
+            hi = 10 ** r.choice(STORY_DIGITS) - 1
+            y = r.randint(2, min(x, hi) if op == "-" else hi)
             if aside(x, y):
                 break
         else:
@@ -2816,15 +2820,15 @@ def t_word_math(w):
     return prompt, policy
 
 
-def recalled(v, n, add, there):
+def recalled(v, n, add, there, sign):
     """The chain of `t_mem_math`: v, a number in memory, and n, one in the question whose digits stand at the tokens
-    there = (first, last) of the turn, worked from the right a column in two passes. -> (what each pass says, where it
-    points, what the last column carries or borrows)."""
+    there = (first, last) of the turn (with its operator at `sign`), worked from the right a column in two passes.
+    -> (what each pass says, where it points, what the last column carries or borrows)."""
     says, aims, c = [], [], 0
     for j in range(max(len(str(v)), len(str(n)))):
         vj, nj = v // 10 ** j % 10, n // 10 ** j % 10
-        says.append(f"{vj}{c}")  # the digit memory gives, and the carry: pointing at n's digit (or the token before n)
-        aims.append((there[1] - j,) * 2 if j < len(str(n)) else (there[0] - 1,) * 2)
+        says.append(f"{vj}{c}")  # the digit memory gives, and the carry: pointing at n's digit (or the operator, as `worked`)
+        aims.append((there[1] - j,) * 2 if j < len(str(n)) else (sign,) * 2)
         t = vj + nj + c if add else vj - nj - c
         c = int(t > 9) if add else int(t < 0)
         says.append(f"{t % 10}{c}")  # the column worked from what was read back: its digit, and what it carries or borrows
@@ -2848,7 +2852,7 @@ def t_mem_math(w):
 
     The chain of thought, from the right, a column in two passes (`recalled`):
         pass A of column j says v's digit there (memory alone can give it) and the carry or borrow so far, and points at
-               n's digit of that column in the question (at the token before n where n has none);
+               n's digit of that column in the question (at the operator `+`/`<`/`>` where n has none, as `worked` does);
         pass B of column j has all three in its hands, read back (`SLM.reread`, `repoint`): the digit and the carry said
                by A, n's digit at the place A pointed at; it says the column's digit and what it carries or borrows.
     The next A reads B's carry back, says it again beside the next digit of v, and so on. A comparison is the sign of v - n,
@@ -2897,17 +2901,20 @@ def t_mem_math(w):
     else:
         x, y = r.sample([x for x in w.open("word", WORDS) if x not in (head, attr)], 2)
         prompt, answer = ask(w, "if", said_, x, y), x if holds else y
-    m = re.search(rf"(?<!\d){n}(?!\d)", prompt)
+    said_pos = prompt.lower().index(said_.lower())
+    n_at = said_pos + (len(k) + 3 if left else 0)
+    op_at = said_pos + (len(k) + 1 if left else len(str(n)) + 1)
     if not fits(2 * max(len(str(v)), len(str(n))) + 1):
         return None
 
     def policy(env):
         if load:
             env.load(head)
-        there = env.asked(prompt, m.start(), n)
-        if not there or there[1] - there[0] + 1 != len(str(n)):
+        there = env.asked(prompt, n_at, n)
+        op_spot = env.asked(prompt, op_at, op)
+        if not there or there[1] - there[0] + 1 != len(str(n)) or not op_spot:
             return answer
-        says, aims, c = recalled(v, n, form == "sum", there)
+        says, aims, c = recalled(v, n, form == "sum", there, op_spot[0])
         if form != "sum":
             last = [yn(holds)] * (form == "if")
             env.think(says + last, 0, aims + [QUIET] * len(last))
@@ -2971,7 +2978,7 @@ RECALL = [t[0] for t in TASKS].index("recall")
 # "lookup/again": the entry is already loaded. "lookup/miss": the entry lacks the attribute.
 # "story": text from a corpus rather than a task (see stories.py).
 KINDS = [t[0] for t in TASKS] + ["recall/far", "recall_write/far", "lookup/again", "lookup/miss", "story"]
-OVERLAY_ONLY = [KINDS.index(k) for k in ("recall/far", "recall_write/far", "lookup", "lookup/again")]
+OVERLAY_ONLY = [KINDS.index(k) for k in ("recall/far", "recall_write/far", "lookup", "lookup/again", "mem_math")]
 
 
 def task_name(tid):
