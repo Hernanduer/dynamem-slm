@@ -3318,6 +3318,39 @@ QA cannot fill to e-SNLI and the explanations (grounded QA 18.4% against Gemini'
 Drawn, within 0.6 points of each (`drawn-mix3.txt`); every marked text gives its turns, no marker left in a turn
 (`marks-mix3.txt`). `data/mix/mix3-held.json`: 14 held-out sets (Tatoeba's out). No run yet.
 
+**Regular endings as tokens with a 16,384-entry list, and mix4 gated with it (21 November, branch `v2/mix`; D173, D174;
+the user: "Agree, build the middle path along with a 16k table", then "Together only, not needed as separate").** A word
+list may end with the endings `-s -ed -ing -er -est -ly` (`slm.tok.ENDINGS`): a run of letters that is no listed word but
+a listed word with an ending by the plain rules of spelling (`slm.tok.inflect`) is the word's token and the ending's
+("dogs": dog -s, "Walked": <cap> walk -ed) and decodes to itself; every form is made when the list is read, so encoding is
+still one lookup a run; tasks draw from the words alone, letter tasks from strings that are no word with an ending
+either, and swap training never swaps an ending. A list without endings is as before (every older test unchanged). The
+list (`runs/diag/words/16384-endings.txt`, `build/words16/build_list.py`): the 8,193 words in their order but 2,661 that
+are regular forms (-s 1,337, -ed 822, -ing 266, -ly 127, -er 61, -est 48: friends, looked, toys, older, suddenly), 231
+stems added, 10,615 new words by their count in mix3, then the endings. A form splits where WordNet has the stem in the
+part of speech the ending wants and does not have the form as a word of its own (news, evening, teacher, lovely stay
+whole), the stem is at most 200 times rarer, and it is no word of grammar (his, does, after) nor a task's pool word.
+Measured (`build/words16/measure.log`; tokens per 100 characters, the 8k list / 16k without endings / 16k with them):
+TinyStories 28.3 / 28.2 / 29.9, TinyDialogues 37.0 / 33.5 / 34.0, Cosmopedia 33.1 / 25.1 / 26.4, FairytaleQA 34.6 / 29.6 /
+28.7; on mix3's shares -9% / -5% tokens against the 8k list, on mix1's -5% / 0%; task text 1.000 / 1.036. Letters
+spelled in bytes, 8k -> 16k with endings: TinyDialogues 13.8 -> 1.9%, Cosmopedia 30.9 -> 4.1%. Passages of at most 300
+tokens passing the 90% gate: SQuAD v2 27 -> 9,059, BoolQ 128 -> 4,721. On the card (`build/words16/laps-output.txt`,
+two runs of each from scratch, steps 500-1,000, undisturbed): 225.8k -> 219.8k tokens a second, 2.6% slower a token
+(repeats 1.2-1.4% apart), peak 6.4 -> 6.8 GB, base weights unchanged (1,400,104). Capitals are still a token of their
+own: 9.0% of mix3's tokens with the new list are <cap> (0.4% before "I"); the 300 most frequent capitalised words cover
+86% of them (not built). mix4 (`data/mix/mix4-train.txt`, 1,109,134 texts and the empty last, md5
+c7a0fe1d4afdfc60cedc3adceedbeb99; `build/mix4/main/mix4_text.py`): mix3's sources rebuilt by a worker with the new list
+and the gate as "a word given with no byte" (`build/mix4/`): e-SNLI 200,000 (cap), QASC 6,919 (mix3: 980), SocialIQA
+32,935 (18,063), SQuAD v2 9,088 texts / 59,709 questions (20,813 answered "it does not say"), BoolQ 4,017, TinyHelen wiki
+8,228 (5,690), Simple English Wikipedia 65,989 (2,177), Cosmopedia 39,894 (17,213; its builder's cap of 40,000),
+TinyStories-Instruct 99,433; no sequence of 13 words shared with the six benchmarks; 279M tokens laid out
+(`build/mixw/shares-mix4.txt`). Shares proposed (main's, for the user to adopt; `SHARES[1109135]`) and passes in 26,000
+steps: TinyStories 9 (0.40), SimpleStories 15 (0.90), TinyStories-Instruct 6 (0.68), TinyDialogues 20 (1.95), instructions
+14 (5.35), pages 2 / lessons 2.5 (1.2 / 1.4), Cosmopedia 4 (0.45), TinyHelen wiki 1.1 (1.9), Simple Wikipedia 2.5 (0.33),
+FairytaleQA 3 (7.6), e-SNLI 12 (3.5), SQuAD v2 5 (4.5), BoolQ 1 (4.6), QASC 1 (4.4), SocialIQA 1.9 (5.0); drawn within
+0.4 points (`drawn-mix4.txt`), every marked text as its turns (`marks-mix4.txt`). `mix4-held.json`: 16 held-out sets. No
+run yet; its run is slm-v2-mix, `--words runs/diag/words/16384-endings.txt --stories data/mix/mix4-train.txt`.
+
 **A third review of the design's speed, adopted (21 November; the review `docs/reviews/2026-11-20-design-perf-3.md`,
 the review of its patches `docs/reviews/2026-11-20-perf3-patches-review.md`; D157-D160; the user: "Have these investigated
 same as the prior performance improvements", "Proof them all at once").** Six items, each built as a patch against `0b22fae`

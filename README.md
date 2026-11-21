@@ -252,7 +252,8 @@ text, dialogues and instructions are given as the turns they are, and pages, les
 asked for as that (`slm.stories.PARTS`). Branch `v2/mix` (D167, under test): each source is drawn by its share of
 the tokens (`slm.stories.SHARES`), `data/mix/mix2-train.txt` marks its turns (`<|reply|>`, `<|user|>`) and adds
 FairytaleQA, `data/mix/mix3-train.txt` adds e-SNLI, QASC, SocialIQA, wiki articles, Cosmopedia and TinyStories-Instruct
-(Tatoeba out), and every evaluation scores each source's held-out text (`--held`, the `-held.json` beside the corpus).
+(Tatoeba out), `data/mix/mix4-train.txt` the same and SQuAD v2 and BoolQ, gated with the 16,384-entry list whose
+regular endings are tokens of their own (`slm.tok.ENDINGS`, `runs/diag/words/16384-endings.txt`), and every evaluation scores each source's held-out text (`--held`, the `-held.json` beside the corpus).
 
 `train.py --gpu-gb` (default 11) caps the GPU memory a run may hold: a run that grows past the
 card's own memory slows more than tenfold instead of failing.

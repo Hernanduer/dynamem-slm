@@ -45,7 +45,8 @@ COMMON = 400  # words listed before this rank are too common to make a topic
 # text 623,069, was found by reading the texts around it.)
 PARTS = {700181: ((299980, "story"), (449980, "story"), (560005, "talk"), (611463, "ask"), (623069, "page"), (640180, "lesson"), (700181, "lines")),
          652632: ((299980, "story"), (449980, "story"), (560005, "talk"), (610434, "ask"), (622040, "page"), (639151, "lesson"), (649151, "lines"), (652632, "qa")),
-         986231: ((299980, "story"), (449980, "story"), (560005, "talk"), (610434, "ask"), (622040, "page"), (639151, "lesson"), (642631, "qa"), (842631, "qa"), (843611, "qa"), (861674, "qa"), (867364, "page"), (869541, "page"), (886754, "lesson"), (986231, "story"))}  # TinyStories; SimpleStories; TinyDialogues; TinyHelen's instructions, its film talk and books in pieces, its textbooks in pieces; Tatoeba's sentences, 12 a text (the file's last text is empty: 700,180 texts)
+         986231: ((299980, "story"), (449980, "story"), (560005, "talk"), (610434, "ask"), (622040, "page"), (639151, "lesson"), (642631, "qa"), (842631, "qa"), (843611, "qa"), (861674, "qa"), (867364, "page"), (869541, "page"), (886754, "lesson"), (986231, "story")),
+         1109135: ((299980, "story"), (449980, "story"), (560005, "talk"), (610434, "ask"), (622040, "page"), (639151, "lesson"), (642631, "qa"), (842631, "qa"), (849550, "qa"), (882485, "qa"), (891573, "qa"), (895590, "qa"), (903818, "page"), (969807, "page"), (1009701, "lesson"), (1109135, "story"))}  # TinyStories; SimpleStories; TinyDialogues; TinyHelen's instructions, its film talk and books in pieces, its textbooks in pieces; Tatoeba's sentences, 12 a text (the file's last text is empty: 700,180 texts)
 # Each part's share of the open text's tokens, and its tokens a text as `story_conv` lays a text out (21 November, D167; the
 # user: "Rebalance bucket sampling ... e.g., ~25% TinyStories, 20% SimpleStories, 25% TinyDialogues, 18-20% TinyHelen
 # instructions, 8% lessons/pages, <=2% Tatoeba"). A text is drawn from a part drawn by share / tokens a text, then evenly
@@ -62,7 +63,12 @@ SHARES = {700181: ((25.0, 232.4), (20.0, 342.7), (25.0, 322.0), (20.0, 174.1), (
           # Gemini's groups where the data allows (stories 30, dialogues 20, instructions 14); a small source at about 5 passes in
           # 26,000 steps at most (FairytaleQA kept at its adopted 3%); what SQuAD v2, BoolQ and the small QA sets cannot fill
           # goes to e-SNLI (to 14%) and the explanations (to 17.5%). Proposed by main, to be adopted by the user.
-          986231: ((9.0, 232.4), (15.0, 342.7), (20.0, 322.0), (14.0, 172.1), (2.6, 471.4), (3.5, 358.8), (3.0, 428.2), (14.0, 54.9), (0.2, 120.8), (1.2, 41.7), (1.5, 248.3), (1.0, 300.2), (9.0, 784.5), (6.0, 273.0))}
+          986231: ((9.0, 232.4), (15.0, 342.7), (20.0, 322.0), (14.0, 172.1), (2.6, 471.4), (3.5, 358.8), (3.0, 428.2), (14.0, 54.9), (0.2, 120.8), (1.2, 41.7), (1.5, 248.3), (1.0, 300.2), (9.0, 784.5), (6.0, 273.0)),
+          # mix4 (D174): mix3's sources gated again with the list they are trained with (runs/diag/words/16384-endings.txt, D173),
+          # SQuAD v2 and BoolQ in; tokens a text with that list (build/mixw/shares-mix4.txt). Gemini's groups where the data allows
+          # (stories 30, dialogues 20, instructions 14, SQuAD v2 + BoolQ 6), a small source at about 5 passes at most (FairytaleQA
+          # kept at its adopted 3%); QA 23.9%, the rest to the explanations. Proposed by main, to be adopted by the user.
+          1109135: ((9.0, 242.0), (15.0, 356.9), (20.0, 297.3), (14.0, 165.8), (2.0, 444.4), (2.5, 335.4), (3.0, 361.2), (12.0, 54.3), (1.0, 104.6), (1.9, 37.1), (5.0, 386.8), (1.0, 173.2), (1.1, 231.0), (2.5, 365.7), (4.0, 710.7), (6.0, 282.4))}
 DRAW = {n: [sum(s / t for s, t in shares[:k + 1]) for k in range(len(shares))] for n, shares in SHARES.items()}  # cumulative
 # A text that marks its turns (mix2, 21 November: the instructions with their reply apart, FairytaleQA's questions over a
 # passage): a line `<|reply|>` ends what the user says, a line `<|user|>` begins the user's next turn (`marked`).
