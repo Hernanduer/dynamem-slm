@@ -3253,6 +3253,32 @@ first. Every run's batches are drawn differently from those of the runs before, 
 older controls. The four parts of a run (to 14,000, 16,000, 22,000 with `--adapt-by answers`, and the fall to 26,000), each
 carried on from the one before and each a branch point, are `runs/diag/v2-run.sh`.
 
+**The open text rebalanced by source, each source's held-out text scored, and mix2 (21 November, branch `v2/mix`; D167;
+the user: "Rebalance bucket sampling in slm/stories.py ... and track multi-source held-out bpc", "Next corpus (mix2): Add an
+explicit instruction/output separator ..., drop or shrink Tatoeba, and add general reading-comprehension QA ... (e.g.,
+FairytaleQA)").** Measured on mix1 (`build/mixw/shares-mix1.txt`, 2,000 texts a source, tokens as `story_conv` lays a
+text out): drawn evenly over the file, the sources' shares of the open text's tokens were 37.6 / 27.7% stories
+(TinyStories / SimpleStories), 19.1% TinyDialogues, 4.8% instructions, 2.9 / 3.3% pages / lessons and 4.6% Tatoeba; the
+letters spelled in bytes 0.4% of TinyStories' tokens against 8.0-14.5% of the others' (0.1% Tatoeba); and `--stories-eval`
+(`mix1-valid.txt`) is TinyStories' own validation file. Now (`slm.stories.SHARES`, `pick`) a source is drawn by its share
+over its tokens a text, then a text evenly within it: on mix1 25 / 20 / 25 / 20 / 3.75 + 4.25 / 2% (the user's example),
+drawn 25.7 / 20.4 / 24.7 / 19.6 / 3.4 + 4.3 / 1.9% (`drawn-mix1.txt`, 3,000 rows). In a 26,000-step run that is 7.1 passes
+over the instructions (1.7 drawn evenly) and 2.3 over the dialogues, 1.2 over each kind of story. `train.py --held`
+(default: `-held.json` beside the `--stories` file) scores each source's held-out file at every evaluation, laid out as
+training lays that source out, 64 rows of 512 tokens each: 0.32 s an evaluation on the card for mix1's six (the
+TinyStories set of 256 rows 0.21 s), about 8 s a run. mix2 (`data/mix/mix2-train.txt`, built by a worker,
+`build/mix2/`): mix1's sources byte for byte (md5 checked) but the instructions, rebuilt from TinyHelen's records with a
+line `<|reply|>` before the reply (every 50th held out: 1,029), Tatoeba cut to its first 10,000 texts, and FairytaleQA's
+training split (Apache-2.0, checked at its source; 3,480 texts: a passage and its questions, `<|reply|>` before an
+answer, `<|user|>` before the next question; validation split held out, test split kept apart). The instructions cut in
+the wrong place: 5,212 of 51,458 on mix1 (10.1%, every one of the 1,963 inputs of several lines among them), 0 on mix2;
+`marks-mix2.txt`: 50,429 instructions and all 8,548 questions given as their marked turns, one instruction (the second
+piece of a record cut in two) by the old rule, no marker left in a turn. No sequence of 13 words is shared with the six
+benchmarks; MCTest, reading over children's stories, tests the skill FairytaleQA trains, and is to be read so. A
+FairytaleQA text is 433 tokens of which 32.8 are answered (the rest is read, with no loss). Shares proposed for mix2
+(main's, for the user to adopt): 24 / 19 / 25 / 20 / 3.75 + 4.25 / 1% Tatoeba / 3% FairytaleQA, drawn 24.5 / 19.6 / 24.7 /
+19.9 / 3.5 + 4.1 / 1.0 / 2.9% (`drawn-mix2.txt`): 6.4 passes over FairytaleQA, 2.3 over Tatoeba's 10,000. No run yet.
+
 **A third review of the design's speed, adopted (21 November; the review `docs/reviews/2026-11-20-design-perf-3.md`,
 the review of its patches `docs/reviews/2026-11-20-perf3-patches-review.md`; D157-D160; the user: "Have these investigated
 same as the prior performance improvements", "Proof them all at once").** Six items, each built as a patch against `0b22fae`

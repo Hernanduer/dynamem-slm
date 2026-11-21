@@ -248,7 +248,9 @@ the one before, whose checkpoints are the branch points: 14,000 steps (the first
 `--stories data/mix/mix1-train.txt`. The short test schedule before (the tests of 18-20 November):
 `--steps 36000 --stop-at 12000`, then `--resume RUN/model.pt --steps 2000`. On that
 text, dialogues and instructions are given as the turns they are, and pages, lessons and loose lines are
-asked for as that (`slm.stories.PARTS`).
+asked for as that (`slm.stories.PARTS`). Branch `v2/mix` (D167, under test): each source is drawn by its share of
+the tokens (`slm.stories.SHARES`), `data/mix/mix2-train.txt` marks its turns (`<|reply|>`, `<|user|>`) and adds
+FairytaleQA, and every evaluation scores each source's held-out text (`--held`, the `-held.json` beside the corpus).
 
 `train.py --gpu-gb` (default 11) caps the GPU memory a run may hold: a run that grows past the
 card's own memory slows more than tenfold instead of failing.

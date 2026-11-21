@@ -43,14 +43,19 @@ COMMON = 400  # words listed before this rank are too common to make a topic
 # textbooks, of 60,000 texts of 12 sentences that have nothing to do with each other and of 11,606 pieces of books and
 # of film talk, so that it did not ask for a story only. (The manifest counts the last three together: the first textbook,
 # text 623,069, was found by reading the texts around it.)
-PARTS = {700181: ((299980, "story"), (449980, "story"), (560005, "talk"), (611463, "ask"), (623069, "page"), (640180, "lesson"), (700181, "lines"))}  # TinyStories; SimpleStories; TinyDialogues; TinyHelen's instructions, its film talk and books in pieces, its textbooks in pieces; Tatoeba's sentences, 12 a text (the file's last text is empty: 700,180 texts)
+PARTS = {700181: ((299980, "story"), (449980, "story"), (560005, "talk"), (611463, "ask"), (623069, "page"), (640180, "lesson"), (700181, "lines")),
+         652632: ((299980, "story"), (449980, "story"), (560005, "talk"), (610434, "ask"), (622040, "page"), (639151, "lesson"), (649151, "lines"), (652632, "qa"))}  # TinyStories; SimpleStories; TinyDialogues; TinyHelen's instructions, its film talk and books in pieces, its textbooks in pieces; Tatoeba's sentences, 12 a text (the file's last text is empty: 700,180 texts)
 # Each part's share of the open text's tokens, and its tokens a text as `story_conv` lays a text out (21 November, D167; the
 # user: "Rebalance bucket sampling ... e.g., ~25% TinyStories, 20% SimpleStories, 25% TinyDialogues, 18-20% TinyHelen
 # instructions, 8% lessons/pages, <=2% Tatoeba"). A text is drawn from a part drawn by share / tokens a text, then evenly
 # within it (`pick`). Until then texts were drawn evenly over the file, so a part's share of the tokens was its share of
 # the texts times its length: 37.6, 27.7, 19.1, 4.8, 2.9, 3.3 and 4.6% (build/mixw/shares-mix1.txt, 2,000 texts a part;
 # its tokens a text below). Pages and lessons share their 8% as they shared their tokens before.
-SHARES = {700181: ((25.0, 232.4), (20.0, 342.7), (25.0, 322.0), (20.0, 174.1), (3.75, 471.7), (4.25, 358.7), (2.0, 142.0))}
+SHARES = {700181: ((25.0, 232.4), (20.0, 342.7), (25.0, 322.0), (20.0, 174.1), (3.75, 471.7), (4.25, 358.7), (2.0, 142.0)),
+          # mix2 (D167): the same, less a point from each kind of story and one from Tatoeba, now 10,000 texts, for 3% of
+          # FairytaleQA, 3,480 texts of a passage and its questions (only 32.8 of a text's 433 tokens are answered: the rest is
+          # read); its tokens a text from build/mixw/shares-mix2.txt. Proposed by main, to be adopted by the user.
+          652632: ((24.0, 232.4), (19.0, 342.7), (25.0, 322.0), (20.0, 172.1), (3.75, 471.4), (4.25, 358.8), (1.0, 141.5), (3.0, 432.9))}
 DRAW = {n: [sum(s / t for s, t in shares[:k + 1]) for k in range(len(shares))] for n, shares in SHARES.items()}  # cumulative
 # A text that marks its turns (mix2, 21 November: the instructions with their reply apart, FairytaleQA's questions over a
 # passage): a line `<|reply|>` ends what the user says, a line `<|user|>` begins the user's next turn (`marked`).
