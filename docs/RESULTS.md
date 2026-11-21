@@ -3399,9 +3399,14 @@ weights): all 15 held-out sources dropped cleanly (`stories` 0.973 -> 0.887 bpc,
 `lookup 62.7%` (57.4%). `word_math` self-answer pointing was already 90.8% (train) / 89.0% (held) and story-parsing token
 accuracy 90.2%, while `mem_math`'s units-first overlay recall (`recalled`) stayed at chance (`r0` v_digit: 0.0% far,
 11.1% loaded) with E2's `mem_gate` shut 93.5% of the time on `r = 2, 4` (`6.5%` / `6.2%` open) despite `<load>` at 85.2%.
-`t_mem_math` was therefore switched (per user) to the write-first scratchpad layout (`a + b = c`, `a < b, yes`,
-`a > b, red`): recalls `v` left-to-right on pass 0, then runs `written` / `lesser` pointing directly into the written
-answer (at most 5 passes, no late-pass overlay read needed). `slm-v2-mix` should use
+`t_mem_math` was therefore switched (per user, `15afa62`, D179) to the write-first scratchpad layout (`a + b = c`,
+`a < b, yes`, `a > b, red`): recalls `v` left-to-right on pass 0, then runs `written` / `lesser` pointing directly into
+the written answer (at most 5 passes, no late-pass overlay read needed). Verification 2,000-step smoke (`exp-mix5-s2k2`,
+N326, seed 0, same 2k steps): `mem_math` passes said jumped 5x from `7.9%` -> `40.5%` (held `9.6%` -> `41.0%`), pointer
+`62.4%` -> `77.8%`, recalled expression exact `39.7%` (`50.0%` on loaded sheets, symmetric left `48.4%` / right `51.9%`),
+final result `65.8%` (held `64.7%`); `word_math` also gained from the shared self-answer layout (column passes said
+`23.3%` -> `34.9%`, last result `2.4%` -> `8.3%`, pointed `92.3%` / `92.9%` held); overall eval `56.7%` (`held` `57.7%`
+vs `55.3%`), stories `0.889 bpc`. `slm-v2-mix` is ready to run from `15afa62` with
 `--stories data/mix/mix5-train.txt --words runs/diag/words/16384-endings.txt`.
 
 **A third review of the design's speed, adopted (21 November; the review `docs/reviews/2026-11-20-design-perf-3.md`,
