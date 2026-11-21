@@ -3352,6 +3352,28 @@ FairytaleQA 2 (5.1), e-SNLI 12 (3.5), SQuAD v2 5 (4.5), BoolQ 1 (4.6), QASC 1 (4
 run yet; its run is slm-v2-mix, `--words runs/diag/words/16384-endings.txt --stories data/mix/mix4-train.txt`. Capital-word
 rows and the hybrid (frequent forms whole) are shelved (D175; the backlog).
 
+**Word problems and a bridge from memory to the loop (21 November, branch `v2/mix`; D176, D177; the user: "okay add
+them both now", "word problems should definitely be multi step, not one step").** Two tasks of Gemini's third tier, built
+by a worker (w-tier3, `build/tier3/STATE.txt`). `word_math`: a story of one to three steps over add, sub and mul (15 / 55
+/ 30%, a third starting with things in groups) whose answer writes the work, "Lily had 963 hats. Lily lost 34. Lily gives
+82 to Anna. Anna takes 697 of them. how many hats has Lily got now?" -> `963 - 34 = 929, 929 - 82 = 847, 847 - 697 =
+150`; every result has `worked`'s chain, its passes pointing at the column's two digits in the step's own `x op y` in the
+answer, so a later step's chain points at the result the step before wrote (interleaving the steps in thoughts would need
+three values carried a column, and a pass reads back two tokens of the pass before). `mem_math`: a number of up to three
+digits that is in memory alone (a fact told whose every mention has left the attention window, about 30%, or a library
+entry no turn has loaded, which the turn loads, 70%), compared with or added to one in the question ("if tom age > 30
+say red else say blue", "what is 800 + ship pet?"); its chain works from the right, a column in two passes: one says the
+remembered digit and the carry and points at the question's digit, the next says the column's digit and its carry, then
+yes / no for an `if` (7 passes at most). Both are appended to `TASKS` with evaluation weight 0 (the evaluation sets and
+every existing draw unchanged: digests pinned in a test, for bytes, the 8k and the 16k endings lists) and drawn in
+training by `TRAIN` (word_math 3, mem_math 4: proposed, for the user to adopt; 1-2.5% and 1.0-1.3% of turns).
+`train.py`'s `remix` keeps a multiplier of 1 for a task with no scored turn (it was counted all wrong: drawn up to five
+times as often); every weighted task has scored turns in the run's evaluation set (fewest: sort, 26 of 6,989), so the
+mix of the others is unchanged. Probe: `runs/diag/tier3_probe.py` (answers, the last result, passes said and pointed; on
+exp-mx8-nd2, never trained on them: word_math 0.0% of 93, mem_math 2.6% of 38). Untested: whether a model learns the
+reading of a story, and whether the loop can recall a number's digits from the right (`recall` says them from the left;
+the fallback is to write the number in the answer first). mem_math is not in `OVERLAY_ONLY` (no --far-weight).
+
 **A third review of the design's speed, adopted (21 November; the review `docs/reviews/2026-11-20-design-perf-3.md`,
 the review of its patches `docs/reviews/2026-11-20-perf3-patches-review.md`; D157-D160; the user: "Have these investigated
 same as the prior performance improvements", "Proof them all at once").** Six items, each built as a patch against `0b22fae`

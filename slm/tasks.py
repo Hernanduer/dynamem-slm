@@ -27,7 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from .harness import MemFS, execute, load_set
-from .tok import APPEND, ASST, BOS, BYTES, END, EOT, ERR, LOAD, LS, PAD, READ, RES, SEP, USER, WRITE, Vocab
+from .tok import APPEND, ASST, BOS, BYTES, END, EOT, ERR, LOAD, LS, PAD, READ, RES, SEP, USER, WRITE, Vocab, inflect
 
 WORDS = ("cat dog sun moon tree rock fish bird red blue green gold salt milk rain snow wind fire lake hill "
          "road ship door lamp book cup map box pen ink egg rice tea jam nut fig oak elm ant bee owl fox hen "
@@ -191,6 +191,11 @@ WORDED = {  # a question -> the ways it is asked, the first first. {} is what it
                "tell me what {} is.", "{}, tell me.", "{} is what?",  # code-gn2's
                "what did i say {} is?", "{}, what is it?"),  # UNSEEN's
     "keep": ("write {0} to {1}", "save {0} in {1}", "put {0} in {1}", "write {0} into {1}", "store {0} in {1}"),
+    # word problems (`t_word_math`): {0} the things counted, {1} who has them, or where they are
+    "have now": ("how many {0} does {1} have now?", "how many {0} does {1} have?", "how many {0} has {1} got now?", "tell me how many {0} {1} has now.",
+                 "{1} has how many {0} now?", "how many {0} does {1} have in the end?"),
+    "there now": ("how many {0} are {1} now?", "how many {0} are there now?", "how many {0} are there in the end?", "tell me how many {0} are {1} now.",
+                  "count the {0} {1} now.", "how many {0} are {1}?"),
 }
 UNSEEN = {}  # Until 19 November: two more ways for each of 14 kinds (true, is a, gives, with, most, has, likes, color, where, var, sum,
 # cmp, read, recall) that training never drew, so that `runs/diag/unseen.py` could ask whether a model reads a question or knows
@@ -431,6 +436,7 @@ class World:
         self.given = {}    # attribute -> values facts have given it so far
         self.named = set()  # the file names that have stood in the conversation: in a prompt, a call or a result
         self.training = False  # set by `conversation`: this is a conversation of the training stream (`t_bool`)
+        self.at = None     # set by `build_turn`: (where the turn being built starts in the conversation, the chunk), for `t_mem_math`
         for _ in range(entries):
             head = r.choice(self.open("name", NAMES)) if r.random() < 0.4 else self.word()
             many = r.random() < 0.2  # a long sheet, which takes several chunks to write
@@ -2658,6 +2664,263 @@ def t_recall_write(w):
     return ask(w, "keep", k, f), policy
 
 
+# ---- arithmetic in words, and on a number from memory (21 November, D176) -------------------------
+# Two of Gemini's third tier, which the user took ("okay add them both now"): word problems over `add`, `sub` and `mul`
+# ("word problems should definitely be multi step, not one step"), and a bridge from memory to the loop. Both have
+# evaluation weight 0 (`TASKS`): the evaluation sets are drawn as they were, and training draws them by `TRAIN`.
+
+# Things that are counted: the things of the long list (`MANY`) whose plural, as `inflect` makes it, is a word of the plural
+# list read off the story corpus (runs/diag/words/8193-plural.txt), less by hand what is not counted (water, time, a lesson),
+# people, and places; and the short list. So a plural is always spelled right: no "mouses", "leafs" or "sheeps".
+COUNTED = frozenset(THINGS) | frozenset("""
+    acorn alligator anchor ant apple apron arrow avocado backpack badge bag ball balloon banana barrel baseball basket battery bead
+    bean bear bee beetle bell belt bicycle bike bird biscuit blanket blouse blueberry boat bone book bottle bowl box bracelet brick
+    brush bucket buckle bug bulb bunny butterfly button cake camera candle cap car card carrot cart cat caterpillar chair cheetah
+    cherry chicken clock coat coin comb cookie costume crab cracker cricket crocodile crown crystal cube cup cupcake cushion desk
+    diamond dinosaur dish dog doll dolphin dove drum duck egg envelope eraser fan feather flag flower flute folder football fork fox
+    frog gem gift giraffe glass glove goat gorilla grape guitar hammer hanger hat helicopter helmet hippo hoop horn horse insect
+    jacket jar jeep jewel jug kangaroo kayak key kite kitten lamb lamp lemon leopard lime lizard lock lollipop magazine magnet marble
+    marker mask melon mirror mitten monkey mop motorcycle muffin mug mule mushroom nail napkin necklace newspaper notebook nut
+    octopus onion ornament otter owl oyster package pan pancake panda parrot peach peanut pear pebble pen pencil penguin penny photo
+    picture pie pig pigeon pill pillow pin pizza plant plate pony pot prize pumpkin puppet puppy purse puzzle rabbit radio radish
+    raincoat rake reindeer ribbon robot rock rocket sandwich sausage scarf screw seal seed shell shield ship shirt shoe shovel shrimp
+    skunk snack snail snake sock spider spoon squirrel stamp statue stick sticker stone suitcase sunflower swan sweater sword taxi
+    teaspoon tent ticket tiger tire tool towel tray tree trophy truck trumpet turkey twig umbrella vase violin wagon wand wheel worm
+    wrapper yacht zebra""".split())
+GROUPS = ("bag", "box", "basket", "jar", "bowl", "pack", "row")  # what things come in, so many in each
+# The sentences of a word problem: about what somebody has ({P}; {Q} somebody else), or what is somewhere ({s}, a place of SPOTS).
+# {a} the number to start from, {b} the one a step adds, takes away, or (with "*") the groups of {a}; {xs} the things, {gs} the
+# groups. No word here is one the held-out split draws (`held`), and every one is a word of the lists.
+OWNED = {"start": ("{P} has {a} {xs}.", "{P} had {a} {xs}.", "{P} got {a} {xs}."),
+         "*": ("{P} has {b} {gs} with {a} {xs} in each.", "{P} got {b} {gs} of {a} {xs}.", "{P} has {b} {gs}, and each has {a} {xs} in it."),
+         "+": ("{Q} gives {P} {b} more.", "{P} finds {b} more.", "Then {P} gets {b} more.", "{Q} gave {P} {b} more {xs}.", "{P} buys {b} more."),
+         "-": ("{P} gives {b} to {Q}.", "{P} loses {b} of them.", "Then {P} gave {b} {xs} to {Q}.", "{Q} takes {b} of them.", "{P} lost {b}.")}
+PLACED = {"start": ("There are {a} {xs} {s}.", "{a} {xs} are {s}."),
+          "*": ("There are {b} {gs} {s} with {a} {xs} in each.", "There are {b} {gs} {s}, and each has {a} {xs}."),
+          "+": ("{P} puts {b} more {s}.", "{P} adds {b} more.", "Then {P} puts in {b} more."),
+          "-": ("{P} takes {b} away.", "{P} takes {b} of them.", "Then {P} takes {b} out.")}
+STEPPED = (0.15, 0.55, 0.3)  # how often a word problem takes one, two and three steps (the user: "multi step, not one step")
+GROUPED = 1 / 3              # ... and how often it starts with things in groups: a product by one digit, as `mul` asks it
+_counted = {}                # (id of a list `World.open` gives) -> (the list, its words in COUNTED)
+
+
+def countable(w):
+    """Things to count: those of `w.open("thing", THINGS)` that are COUNTED (all of the short list are)."""
+    pool = w.open("thing", THINGS)
+    if id(pool) not in _counted:
+        _counted[id(pool)] = pool, tuple(x for x in pool if x in COUNTED)
+    return _counted[id(pool)][1]
+
+
+def reckon(r):
+    """The steps of a word problem: [(x, op, y)], each after the first worked on what the one before it came to. A start
+    and one to three steps (STEPPED), or things in groups (`a * b`, b of one digit: `t_mul`'s) and up to two more. No number
+    in the story is below 2, nothing comes out below zero, and every pair of numbers worked is one `aside` lets this split
+    have (a sum, a difference or a product kept out of `add`, `sub` or `mul` is kept out here too). None where a step finds
+    no number that fits, or a chain of thought would not be kept whole (`fits`): the caller draws again."""
+    n, x, steps = r.choices((1, 2, 3), STEPPED)[0], 0, []
+    if r.random() < GROUPED:
+        while not steps:
+            a, b = r.randint(2, 99), r.randint(2, 9)
+            if aside(a, b):
+                steps, x = [(a, "*", b)], a * b
+    else:
+        a, b = operands(r)
+        while min(a, b) < 2:
+            a, b = operands(r)
+        op = r.choice("+-")
+        a, b = (b, a) if op == "-" and a < b else (a, b)
+        steps, x = [(a, op, b)], a + b if op == "+" else a - b
+    while len(steps) < n:
+        op = r.choice("+-") if x >= 2 else "+"
+        for _ in range(100):
+            y = r.randint(2, min(x, 10 ** r.choice(DIGITS) - 1) if op == "-" else 10 ** r.choice(DIGITS) - 1)
+            if aside(x, y):
+                break
+        else:
+            return None
+        steps.append((x, op, y))
+        x = x + y if op == "+" else x - y
+    rest = lambda j: (0, 0)
+    return steps if all(fits(len(chain)) for x, op, y in steps for chain, _, _ in worked(x, y, op, rest, rest)[1]) else None
+
+
+def written(w, text, at, a, b, op):
+    """`columns` for `a op b = c` written at character `at` of `text` (an answer): the chains of thought of the digits of c,
+    whose passes point at the digits of a and b where they stand in `text` (or at the sign, for a number with no digit in
+    that column). -> (c, [(chain, the token of `text` it is for, the tokens of `text` its passes point at)])."""
+    sa, sb = str(a), str(b)
+    sign = place(w, text, at + len(sa) + 1, op)
+    here = lambda s, start: lambda j: place(w, text, start + len(s) - 1 - j, s[len(s) - 1 - j]) if j < len(s) else sign
+    c, chains = worked(a, b, op, here(sa, at), here(sb, at + len(sa) + 3))
+    first = len(w.tok.enc(text[:at + len(f"{sa} {op} {sb} = ")]))  # c's first token
+    return c, [(chain, first + k, where) for chain, k, where in chains]
+
+
+def t_word_math(w):
+    """Arithmetic word problems of one to three steps (D176; the user: "word problems should definitely be multi step, not
+    one step"):
+
+        Tom has 5 apples. Ann gives Tom 7 more. Then Tom gave 3 apples to Sam. How many apples does Tom have now?
+            -> 5 + 7 = 12, 12 - 3 = 9
+        There are 3 bags in the park with 12 balls in each. Kim takes 5 away. how many balls are there now?
+            -> 12 * 3 = 36, 36 - 5 = 31
+
+    The answer writes the work: each step as `x op y = z`, the first on the story's numbers, every later one on what the
+    step before came to, and the last result is the answer to the question. Each result is worked as `add`, `sub` and `mul`
+    work theirs (`columns`, `worked`): a pass a column, which points at the two digits of the column, where they stand in
+    the step's own `x op y` a few tokens back in the answer, and says the digit and the carry of the column before. So the
+    second step's chain points at the first step's result, written out (the test checks it).
+
+    Why the work is written. A step after the first works on a number that stands nowhere in the prompt. Its digits could
+    be said as thoughts and read back (as `t_mem_math` must, its number being in memory alone), but a pass reads back
+    only what the pass just before it said and pointed at (`SLM.reread`, `repoint`), two tokens and one place a pass. Two
+    steps interleaved column by column (column j of a + b, then column j of (a + b) - c) need three things to go on from
+    a column to the next: the first step's carry, the second step's and the first step's digit, so one of them would have
+    to live in the state unsaid; and that is what the docstrings say fails: a number said and then compared without its
+    digits in hand stayed at chance (`t_var_if`, exp-boost-vif), a digit a pass had to find for itself while it pointed was
+    42% (`columns`). Written out, every column of every step is the layout that is learned (`add`, `sub`, `sum`, `mul`:
+    every pass 97-100%), and what is new is the reading: which numbers, which operation (`gives him 7 more`: +; `gave 3
+    to Sam`: -; `3 bags with 12 in each`: 12 * 3), in which order, which the answer's tokens show and the loss sees.
+    A product is written with the number in each group first and the groups (one digit) second, as `mul` asks it.
+
+    Untested: whether a model learns it, and the reading at all; pointing into the answer's own tokens (every other chain
+    points into the prompt or a tool's result; the pointer's window holds them, `SLM.aims`); whether chains on digits of
+    four (sums of two numbers of three digits, then more) are worked as well as those of three, which `add` has.
+    Names and things are drawn as the other questions draw theirs (`World.open`: the held-out split's words with SPLIT
+    "held"); a thing is one that is counted (COUNTED), in its plural."""
+    r = w.r
+    steps = None
+    while steps is None:
+        steps = reckon(r)
+    p, q = r.sample(w.open("name", PEOPLE), 2)
+    xs, g = inflect(r.choice(countable(w)), "-s"), r.choice(GROUPS)
+    s, owned = r.choice([x for x in SPOTS if g not in x.split()]), r.random() < 0.6
+    lines = OWNED if owned else PLACED
+    told = lambda kind, **kw: r.choice(lines[kind]).format(P=cap(p), Q=cap(q), xs=xs, gs=inflect(g, "-s"), s=s, **kw)
+    (a, op, b), rest = steps[0], steps[1:]
+    body = [told("*", a=a, b=b)] if op == "*" else [told("start", a=a), told(op, b=b)]
+    body = " ".join(body + [told(op, b=y) for _, op, y in rest]) + " "
+    prompt = ask(w, "have now", xs, cap(p), body=body, capital=0.5) if owned else ask(w, "there now", xs, s, body=body, capital=0.5)
+    work = [f"{x} {op} {y} = {x + y if op == '+' else x - y if op == '-' else x * y}" for x, op, y in steps]
+    answer = ", ".join(work)
+
+    def policy(env):
+        at = 0
+        for line, (x, op, y) in zip(work, steps):
+            _, chains = written(w, answer, at, x, y, op)
+            for chain, k, where in chains:
+                env.think(chain, k, [(env.base + i, env.base + j) for i, j in where])
+            at += len(line) + 2
+        return answer
+    return prompt, policy
+
+
+def recalled(v, n, add, there):
+    """The chain of `t_mem_math`: v, a number in memory, and n, one in the question whose digits stand at the tokens
+    there = (first, last) of the turn, worked from the right a column in two passes. -> (what each pass says, where it
+    points, what the last column carries or borrows)."""
+    says, aims, c = [], [], 0
+    for j in range(max(len(str(v)), len(str(n)))):
+        vj, nj = v // 10 ** j % 10, n // 10 ** j % 10
+        says.append(f"{vj}{c}")  # the digit memory gives, and the carry: pointing at n's digit (or the token before n)
+        aims.append((there[1] - j,) * 2 if j < len(str(n)) else (there[0] - 1,) * 2)
+        t = vj + nj + c if add else vj - nj - c
+        c = int(t > 9) if add else int(t < 0)
+        says.append(f"{t % 10}{c}")  # the column worked from what was read back: its digit, and what it carries or borrows
+        aims.append(QUIET)
+    return says, aims, c
+
+
+def t_mem_math(w):
+    """A number from memory, then worked with one in the question (D176: Gemini's "Memory + Reasoning bridge ... Right now
+    memory and looping are 100% disjoint in training"; until then no chain of thought used a fact recalled from memory):
+
+        (remember tom age is 42, two chunks or more before)   if tom age > 30 say red else say blue   -> red
+        is 30 < kim pin?                                         -> <load>kim<end><res>ok<end> yes
+        what is tom age + 25?                                    -> 67
+
+    The number is in memory alone: a fact the user stated whose every mention has left the attention window (before the
+    chunk before the one the answer starts in, as `build_turn` judges `recall/far`), or an entry of the library no turn
+    has loaded yet, which the turn loads first (`lookup`'s policy). Facts and entries of up to three digits (`World.value`:
+    a value is a number one time in three, of any attribute, so no attribute had to be added and no draw changes).
+    Comparisons four in ten, comparisons alone (yes / no) two, sums four; the fact on either side.
+
+    The chain of thought, from the right, a column in two passes (`recalled`):
+        pass A of column j says v's digit there (memory alone can give it) and the carry or borrow so far, and points at
+               n's digit of that column in the question (at the token before n where n has none);
+        pass B of column j has all three in its hands, read back (`SLM.reread`, `repoint`): the digit and the carry said
+               by A, n's digit at the place A pointed at; it says the column's digit and what it carries or borrows.
+    The next A reads B's carry back, says it again beside the next digit of v, and so on. A comparison is the sign of v - n,
+    as in `lesser` and `t_var_if`: what the last column borrows says whether v is the smaller; an `if` has a pass more for
+    yes / no, then the word. A sum's digits each have the chain up to their own column's B, the first digit the whole of it
+    and, where the last column carries, a pass more that says the 1 (as `worked`). At most 2 * 3 + 1 = 7 passes.
+
+    Why so. A pass reads back the thought and the place of the pass just before it, and nothing earlier (`SLM.reread`), and
+    a column is learned when its two digits and the carry are in a pass's hands, read back, and what it says is worked out
+    from them alone (`columns`, `t_var_if`). With v said a digit a pass, beside the carry, and n's digit pointed at in the
+    same pass, the next pass has exactly that. The number said whole first (as `recall` answers it) and then compared was
+    tried in `t_var_if` (the number in two digits, then the signs) and the comparison stayed at chance (exp-boost-vif).
+
+    Untested: all of it in a model; above all whether the loop can recall a number's digits from the right (units first),
+    a digit a pass, from the overlay: `recall` says a number from the left, and how a number is written into memory was
+    learned for that. If it is not learned, the fallback is to write the number in the answer before working with it
+    (`t_word_math`'s layout), which only asks memory what `recall` asks."""
+    r = w.r
+    short = lambda x: x.isdigit() and len(x) <= 3
+    told = []
+    if w.at:  # a fact out of the window wherever the answer starts: its last mention before the chunk before the one that
+        pos, chunk = w.at  # holds the <asst> (the token that says the answer's first, at pos + 2 or later)
+        told = [k for k in sorted(w.facts) if k in w.seen and short(w.facts[k]) and w.seen[k] // chunk < (pos + 2) // chunk - 1]
+    shelf = [f"{h} {a}" for h in sorted(set(w.library) - w.loaded) for a in sorted(w.library[h])
+             if short(w.library[h][a]) and f"{h} {a}" not in w.facts]
+    if not told and not shelf:
+        return None
+    load = not told or (shelf and r.random() < 0.5)
+    k = r.choice(shelf) if load else min(told, key=w.seen.get) if r.random() < 0.5 else r.choice(told)
+    head, attr = k.split()
+    v, form = int(w.library[head][attr] if load else w.facts[k]), r.choices(("if", "holds", "sum"), (4, 2, 4))[0]
+    for _ in range(100):  # a number of up to three digits; for a comparison mostly near v, and never v
+        n = (v + r.choice((-1, 1)) * r.randint(1, 9 if r.random() < 0.7 else 99) if form != "sum" and r.random() < 0.6
+             else r.randint(0, 10 ** r.choice(DIGITS) - 1))
+        if 0 <= n <= 999 and (form == "sum" or n != v) and aside(v, n):  # a pair of numbers in eight is the held-out split's
+            break
+    else:
+        return None
+    left, op = r.random() < 0.5, "+" if form == "sum" else r.choice("<>")
+    said_ = f"{k} {op} {n}" if left else f"{n} {op} {k}"
+    holds = (v < n) == ((op == "<") == left)
+    if form == "sum":
+        prompt, answer = ask(w, "sum", said_), str(v + n)
+    elif form == "holds":
+        prompt, answer = ask(w, "holds", said_), yn(holds)
+    else:
+        x, y = r.sample([x for x in w.open("word", WORDS) if x not in (head, attr)], 2)
+        prompt, answer = ask(w, "if", said_, x, y), x if holds else y
+    m = re.search(rf"(?<!\d){n}(?!\d)", prompt)
+    if not fits(2 * max(len(str(v)), len(str(n))) + 1):
+        return None
+
+    def policy(env):
+        if load:
+            env.load(head)
+        there = env.asked(prompt, m.start(), n)
+        if not there or there[1] - there[0] + 1 != len(str(n)):
+            return answer
+        says, aims, c = recalled(v, n, form == "sum", there)
+        if form != "sum":
+            last = [yn(holds)] * (form == "if")
+            env.think(says + last, 0, aims + [QUIET] * len(last))
+            return answer
+        if c:
+            says, aims = says + [f"{c}0"], aims + [QUIET]
+        for i in range(len(answer)):  # the digit of column q is said by pass 2q + 1 (the carried 1 by the last)
+            q = len(answer) - 1 - i
+            env.think(says[:2 * q + 2], i, aims[:2 * q + 2])
+        return answer
+    return prompt, policy
+
+
 TASKS = [  # (name, generator, sampling weight of the evaluation sets: fixed, so that scores compare from model to model)
     ("bool", t_bool, 4), ("chain", t_chain, 8), ("order", t_order, 2), ("bigger", t_bigger, 3), ("arith", t_arith, 2),
     ("add", t_add, 1), ("sub", t_sub, 1), ("mul", t_mul, 1), ("str", t_str, 4), ("sort", t_sort, 1),
@@ -2671,6 +2934,8 @@ TASKS = [  # (name, generator, sampling weight of the evaluation sets: fixed, so
     ("solve", t_solve, 3), ("evalto", t_evalto, 3),
     ("remember", t_remember, 8), ("recall", t_recall, 16), ("recall_write", t_recall_write, 5),
     ("lookup", t_lookup, 14),
+    # weight 0 (D176): the evaluation sets, CUM and every conversation drawn by them are what they were; training draws these by TRAIN
+    ("word_math", t_word_math, 0), ("mem_math", t_mem_math, 0),
 ]
 CUM = list(accumulate(t[2] for t in TASKS))
 # The weights training draws by, where they are not the ones above (`train.py`; the evaluation sets keep the weights above).
@@ -2689,7 +2954,10 @@ CUM = list(accumulate(t[2] for t in TASKS))
 # not kept to force it: "if we already know something can be learned then there's no reason to play a balancing act
 # forcing it to be", and of runs of 14,000 steps: "it's inconclusive what the real effect is. It just takes steps away
 # from the other trainings."
-TRAIN = {"add": 2, "sub": 2, "mul": 4, "chain_multi": 8, "if": 4, "arith": 4, "order": 4}
+# word_math and mem_math (D176): weight 0 in TASKS, so training alone draws them, at the weights proposed with them (for the
+# user to decide): 3 and 4 of 218, 1.4% and 1.8% of the draws. A mem_math turn needs a number in memory (a fact out of view
+# or an entry not loaded yet); where there is none another task is drawn, and about 1.0-1.3% of the turns are mem_math.
+TRAIN = {"add": 2, "sub": 2, "mul": 4, "chain_multi": 8, "if": 4, "arith": 4, "order": 4, "word_math": 3, "mem_math": 4}
 
 
 def boosted(weights):
@@ -2738,6 +3006,7 @@ def build_turn(w, i, pos, chunk):
     name, fn, _ = TASKS[i]
     w.touch = w.kind = w.q = None
     w.trace, w.spots = {}, {}
+    w.at = pos, chunk  # (`t_mem_math` asks for a fact only once it has left the attention window)
     w.tidy()
     out = fn(w)
     if out is None:

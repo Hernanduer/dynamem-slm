@@ -2181,9 +2181,10 @@ def test_training_draws_by_weights_and_has_no_boosts():
     from slm.tasks import CUM, TASKS, TRAIN, boosted
     weight = {name: w for name, _, w in TASKS}
     assert (TRAIN["add"], TRAIN["sub"], TRAIN["mul"], TRAIN["chain_multi"]) == (2, 2, 4, 8)
-    assert TRAIN["if"] == TRAIN["arith"] == TRAIN["order"] == 4 and len(TRAIN) == 7  # comparing: 2% of the turns each
+    assert TRAIN["if"] == TRAIN["arith"] == TRAIN["order"] == 4 and len(TRAIN) == 9  # comparing: 2% of the turns each
     assert "chain_and" not in TRAIN and "chain_not" not in TRAIN and (weight["chain_and"], weight["chain_not"]) == (6, 3)
-    assert max({**weight, **TRAIN}.values()) <= 16 and all(TRAIN[k] <= 4 * weight[k] for k in TRAIN)
+    assert max({**weight, **TRAIN}.values()) <= 16 and all(TRAIN[k] <= 4 * weight[k] for k in TRAIN if weight[k])
+    assert (weight["word_math"], weight["mem_math"], TRAIN["word_math"], TRAIN["mem_math"]) == (0, 0, 3, 4)  # (D176) drawn in training alone
     assert CUM[-1] == sum(weight.values()) == 196 and boosted(TRAIN)[-1] == 196 + sum(TRAIN[k] - weight[k] for k in TRAIN)  # (186 until the three logic tasks of 18 November: 3 + 4 + 3)
 
 
@@ -4635,3 +4636,232 @@ def test_a_run_read_as_it_comes_takes_its_phases_from_the_grown_table(monkeypatc
         assert not start or torch.equal(layers.rope(start, n, hd, "cpu"), got)
     assert not layers._ROPE and len(layers._GROWN[(hd, "cpu")]) == 8192  # (1024, made again twice as long as runs outgrew it)
     assert torch.equal(layers.rope(0, 64, hd, "cpu"), alone(0, 64)) and list(layers._ROPE) == [(64, hd, "cpu")]
+
+
+def _drawn(convs):
+    """A digest of conversations: every turn's task, prompt, answer, tokens, mask, chains, places, loads; the sheets."""
+    import hashlib
+    import json
+    h = hashlib.sha256()
+    for c in convs:
+        for t in c.turns:
+            h.update(json.dumps([task_name(t.tid), t.prompt, t.answer, t.toks, t.mask, sorted((k, [list(x) for x in v]) for k, v in t.trace.items()),
+                                 sorted((k, [list(x) for x in v]) for k, v in t.spots.items()), t.loads, t.start, t.plain]).encode())
+        h.update(json.dumps([sorted(c.sheets.items()), sorted(c.loads.items())]).encode())
+    return h.hexdigest()[:16]
+
+
+def test_the_tasks_of_d176_leave_every_other_draw_as_it_was():
+    """(D176, 21 November) `word_math` and `mem_math` stand at the end of TASKS with evaluation weight 0: the evaluation sets
+    (seeds "eval", "test", the held split's "unseen") are the same conversations token for token as before them, and so is
+    a training stream drawn by the old training weights; the digests were taken from the code before the two were added.
+    Training draws them by TRAIN. The kinds after the tasks moved up by two, and what is found by name is what it was; the
+    mix that adapts (train.py `remix`) leaves a task the evaluation never asks at its weight."""
+    import slm.tasks as T
+    import train
+    from slm.data import fixed_convs
+    from slm.tok import BYTES, ENDINGS
+    want = {"bytes": ("480ec17ae83a5fa7", "73f1a508b624568e", "9907354f92befb0c", "4c124b9f5bdb1b98"),
+            "words": ("70688bd5b0d6e1a8", "b8e4f654849cf213", "8215946c1f14133a", "373ac3900b87da6e"),
+            "endings": ("67ab7d07f930f5d1", "b8e4f654849cf213", "8215946c1f14133a", "373ac3900b87da6e")}
+    old = {"add": 2, "sub": 2, "mul": 4, "chain_multi": 8, "if": 4, "arith": 4, "order": 4}  # TRAIN before D176
+    for name, tok in (("bytes", BYTES), ("words", WORDS), ("endings", Vocab(WORDS.words + list(ENDINGS)))):
+        got = [_drawn(fixed_convs(8, 1024, 128, seed, tok)) for seed in ("eval", "test")]
+        T.SPLIT = "held"
+        try:
+            got.append(_drawn(fixed_convs(8, 1024, 128, "unseen", tok)))
+        finally:
+            T.SPLIT = "train"
+        got.append(_drawn([conversation(random.Random(f"stream-{i}"), 1024, 128, tok, T.boosted(old), narrow=T.NARROW, near=T.NEAR) for i in range(8)]))
+        assert tuple(got) == want[name], (name, got)
+    names = [t[0] for t in T.TASKS]
+    assert names[-2:] == ["word_math", "mem_math"] and [t[2] for t in T.TASKS[-2:]] == [0, 0] and T.CUM[-1] == 196
+    assert T.KINDS[len(names):] == ["recall/far", "recall_write/far", "lookup/again", "lookup/miss", "story"]
+    assert [T.KINDS[i] for i in T.OVERLAY_ONLY] == ["recall/far", "recall_write/far", "lookup", "lookup/again"]
+    assert T.TRAIN["word_math"] == 3 and T.TRAIN["mem_math"] == 4 and T.boosted(T.TRAIN)[-1] == T.boosted(old)[-1] + 7
+    score = Counter({(i, col): (10 if col else 1 if name == "sub" else 9) for i, (name, _, w) in enumerate(T.TASKS) if w for col in (0, 1)})
+    errors, times = train.remix(score)  # every task the evaluation asks right 9 times in 10, `sub` once
+    assert times[names.index("word_math")] == times[names.index("mem_math")] == 1.0 and times[names.index("sub")] == 5.0 > 1 > times[names.index("add")]
+
+
+def _kept(*xs):
+    """Whether training never asks this pair of numbers (`slm.tasks.aside`): the held-out split's, in either order."""
+    import zlib
+    return zlib.crc32(" ".join(map(str, sorted(xs))).encode()) % 8 == 0
+
+
+def _only(**weights):
+    """Cumulative weights that draw these tasks alone (or beside the others' training weights, with `rest`)."""
+    import slm.tasks as T
+    rest = weights.pop("rest", None)
+    return T.boosted({**({name: 0 for name, _, _ in T.TASKS} if rest is None else rest), **weights})
+
+
+def _column_chain(t, chain, spots, x, op, y, e, dec):
+    """Checks the chain of a digit of `x op y = z`, written at character e of the answer (a token a character), as
+    `test_sums_are_thought_out_a_column_a_pass` does: worked from the places its passes point at. -> (the digit of its last
+    pass, the places of x's digits its passes pointed at, by column)."""
+    sx, sy, base = str(x), str(y), t.start
+    sign = base + e + len(sx) + 1
+    cols = len(sx) if op == "*" else max(len(sx), len(sy))
+    assert dec(chain[0]) == "0" and len(chain) == len(spots) >= 2
+    carry, column, xs = 0, [], {}
+    for k in range(1, len(chain)):
+        d, c = map(int, dec(chain[k]))
+        i, j = spots[k - 1]
+        if k <= cols:
+            col = k - 1
+            assert i == (base + e + len(sx) - 1 - col if col < len(sx) else sign)
+            assert j == (base + e + len(sx) + 3 + len(sy) - 1 - (0 if op == "*" else col) if op == "*" or col < len(sy) else sign)
+            up, low = x // 10 ** col % 10, y if op == "*" else y // 10 ** col % 10
+            assert dec([t.toks[i]]) == (str(up) if col < len(sx) else op) and dec([t.toks[j]]) == (str(low) if op == "*" or col < len(sy) else op)
+            total = up * low + carry if op == "*" else up + low + carry if op == "+" else up - low - carry
+            assert (d, c) == (total % 10, total // 10 if op == "*" else int(not 0 <= total <= 9))
+            carry, column = c, column + [(i, j, d)]
+            if col < len(sx):
+                xs[col] = i
+        elif k == cols + 1 and carry and op in "+*":  # what the last column carries, in a pass of its own
+            assert (d, c) == (carry, 0) and spots[k] == spots[k - 1]
+            carry = 0
+        else:  # a difference stepping back down over the columns that came to nothing
+            assert op == "-" and column[-1][2] == 0 and c == 0 and (*spots[k], d) == column[2 * len(column) - 1 - k]
+    return d, xs
+
+
+def test_word_problems_write_each_step_and_work_it_a_column_a_pass():
+    """(D176; the user: "word problems should definitely be multi step, not one step") `t_word_math`: one to three steps,
+    most of them two or more, told in sentences; the answer writes each step, `x op y = z`, the first on the story's
+    numbers in the order told (a product: the number in each group, then the groups), each later one on the result before
+    it, and nothing comes out below zero. Every digit of every result has the chain of `columns`, pointing at the digits
+    of the step written just before it in the answer: so a second step's chain points at the first step's result. Chains
+    are kept whole (`fits`), the pairs worked are the split's (`aside`), and the words are the held split's with SPLIT
+    "held"; with each of the word lists, an ending list's too."""
+    import slm.tasks as T
+    from slm.tok import BYTES, ENDINGS, inflect
+    seen = Counter()
+    for split, tok in (("train", WORDS), ("train", Vocab(WORDS.words + list(ENDINGS))), ("train", BYTES), ("held", WORDS)):
+        T.SPLIT = split
+        try:
+            for i in range(8):
+                for t in conversation(random.Random(f"wm-{split}-{len(tok)}-{i}"), 1024, 128, tok, _only(word_math=1)).turns:
+                    assert task_name(t.tid) == "word_math"
+                    dec = lambda ids: tok.dec(list(ids))
+                    steps = [(int(x), op, int(y), int(z)) for x, op, y, z in (re.fullmatch(r"(\d+) ([-+*]) (\d+) = (\d+)", s).groups() for s in t.answer.split(", "))]
+                    *story, question = t.plain.split(". ")
+                    nums = [int(x) for x in re.findall(r"\d+", " ".join(story))]
+                    mul = steps[0][1] == "*"
+                    assert 1 <= len(steps) <= 3 and len(nums) == len(steps) + 1 and min(nums) >= 2 and len(story) == len(steps) + (not mul)
+                    assert (steps[0][0], steps[0][2]) == ((nums[1], nums[0]) if mul else (nums[0], nums[1])) and (not mul or 2 <= nums[0] <= 9)
+                    for k, (x, op, y, z) in enumerate(steps):
+                        assert z == (x + y if op == "+" else x - y if op == "-" else x * y) >= 0 and _kept(x, y) == (split == "held")
+                        if k:
+                            assert x == steps[k - 1][3] and y == nums[k + 1] and op in "+-"
+                        if op != "*":
+                            assert (" more" in story[k + (not mul)]) == (op == "+"), story
+                    m = re.fullmatch(r"how many (\S+) (?:does (\S+) have now\?|are (.+) now\?)", question)
+                    xs, who = m[1], m[2]
+                    assert xs in story[0] and (who is None or who in story[0])
+                    if split == "held":  # the words a question takes from the lists are the held split's
+                        stem = next(x for x in T.COUNTED if inflect(x, "-s") == xs)
+                        assert T.held(stem) and stem not in T.TAUGHT and (who is None or T.held(who.lower()) and who.lower() not in T.TAUGHT), (stem, who)
+                    # the chains: every digit of every result, a column a pass, on the step written just before it
+                    e, digits = 0, {}
+                    for k, (x, op, y, z) in enumerate(steps):
+                        r0 = e + len(f"{x} {op} {y} = ")
+                        for q in range(len(str(z))):
+                            digits[r0 + q] = (k, e)
+                        e = r0 + len(str(z)) + 2
+                    assert set(t.trace) == set(t.spots) == set(digits) and t.answer == ", ".join(f"{x} {op} {y} = {z}" for x, op, y, z in steps)
+                    for at, chain in t.trace.items():
+                        k, e = digits[at]
+                        x, op, y, z = steps[k]
+                        assert T.fits(len(chain)) and all(t.start <= i <= j < t.start + at for i, j in t.spots[at])
+                        d, xs_at = _column_chain(t, chain, t.spots[at], x, op, y, e, dec)
+                        assert str(d) == t.answer[at]
+                        if k:  # a later step reads what the step before came to: its digits, where they are written in this step
+                            was = str(steps[k - 1][3])
+                            assert xs_at and all(dec([t.toks[i]]) == was[len(was) - 1 - c] for c, i in xs_at.items())
+                            assert all(i >= t.start + e for i in xs_at.values()) and e > 0  # (after the step before, its result)
+                            seen["a later step"] += 1
+                            seen["a later step, every digit"] += len(xs_at) == len(was)
+                    seen[f"{len(steps)} steps"] += 1
+                    seen["*" if mul else "start"] += 1
+                    seen["owned" if who else "placed"] += 1
+        finally:
+            T.SPLIT = "train"
+    assert seen["1 steps"] > 20 and seen["2 steps"] + seen["3 steps"] > 3.5 * seen["1 steps"] and seen["3 steps"] > seen["1 steps"], seen  # four in five of two steps or three
+    assert seen["*"] > 80 and seen["start"] > seen["*"] and seen["placed"] > 80 and seen["a later step"] > 1000, seen
+
+
+def test_a_number_from_memory_is_said_a_digit_a_pass_and_worked_with_the_question_s():
+    """(D176: "Memory + Reasoning bridge") `t_mem_math`: a question about a number only memory has, a fact told before the
+    attention window or an entry not loaded yet (the turn loads it, and no turn before it did), compared with a number in
+    the question (and an `if` answered), or added to it. The chain: a column in two passes, from the right: one says the
+    remembered digit and the carry and points at the question's digit of the column (or at the token before the number),
+    the next says the column's digit and what it carries or borrows, pointing nowhere. What the last column borrows is the
+    comparison; a sum's digits each have the chain up to their column. Chains are kept whole, the pairs are the split's."""
+    import slm.tasks as T
+    from slm.tok import ASST, BYTES, ENDINGS, LOAD
+    seen = Counter()
+    for split, tok in (("train", WORDS), ("train", Vocab(WORDS.words + list(ENDINGS))), ("train", BYTES), ("held", WORDS)):
+        T.SPLIT = split
+        try:
+            for i in range(10):
+                conv = conversation(random.Random(f"mm-{split}-{len(tok)}-{i}"), 2048, 128, tok, _only(mem_math=60, rest=T.TRAIN))
+                at, ends, loaded = 1, [], set()  # where each turn starts; the turns before; the entries loaded so far
+                for t in conv.turns:
+                    dec = lambda ids: tok.dec(list(ids))
+                    if task_name(t.tid) == "mem_math":
+                        m = re.search(r"(?:(\S+) (\S+) ([<>+]) (\d+)|(\d+) ([<>+]) (\S+) (\S+))", t.plain)
+                        head, attr, op, n = (m[1], m[2], m[3], int(m[4])) if m[1] else (m[7], m[8], m[6], int(m[5]))
+                        attr = attr.rstrip("?.")  # (`is 30 < tom age?`)
+                        key, sn = f"{head} {attr}", str(n)
+                        if LOAD in t.toks:  # an entry no turn has loaded before: its number is in the sheet the turn loads
+                            assert head not in loaded and [e for e, _ in t.loads] == [head]
+                            v = int(dict(line[len(head) + 1:].rsplit(" is ", 1) for line in conv.sheets[head].split("\n"))[attr])
+                            seen["loaded"] += 1
+                        else:  # a fact told before: every turn that names it ends before the window of the token that says the answer
+                            told = [(s, u) for s, u in ends if task_name(u.tid).split("/")[0] in ("remember", "recall", "recall_write")
+                                    and re.search(rf"(?<!\S){re.escape(key)}(?![^\s?.,])", u.plain)]
+                            q = at + t.start - 1
+                            assert told and all(s + len(u.toks) - 1 < (q // 128 - 1) * 128 for s, u in told), key
+                            v = int(re.fullmatch(r"remember (.+) is (\S+)", [u for _, u in told if task_name(u.tid) == "remember"][-1].plain)[2])
+                            seen["far"] += 1
+                        L = max(len(str(v)), len(sn))
+                        assert v < 1000 and n < 1000 and _kept(v, n) == (split == "held")
+                        form = "sum" if op == "+" else "holds" if t.answer in ("yes", "no") else "if"
+                        chains = sorted(t.trace.items())
+                        assert chains and all(T.fits(len(c)) for _, c in chains)
+                        chain, spots = t.trace[0], t.spots[0]
+                        if form == "sum":
+                            assert t.answer == str(v + n) and [k for k, _ in chains] == list(range(len(t.answer)))
+                        else:
+                            holds = v < n if (op == "<") == bool(m[1]) else v > n
+                            assert v != n and [k for k, _ in chains] == [0] and len(chain) == 2 * L + (form == "if")
+                            assert t.answer == ("yes" if holds else "no") if form == "holds" else chain[-1] == tuple(tok.enc("yes" if holds else "no")[:SLOTS])
+                        first, carry = None, 0
+                        for j in range(L):
+                            (i, k), quiet = spots[2 * j], spots[2 * j + 1]
+                            assert i == k and quiet == QUIET and dec(chain[2 * j]) == f"{v // 10 ** j % 10}{carry}" and i < t.toks.index(ASST)
+                            if j < len(sn):
+                                assert dec([t.toks[i]]) == sn[len(sn) - 1 - j]
+                                first = i
+                            else:  # n has no digit here: the token before it
+                                assert i == first - 1 and not dec([t.toks[i]]).strip().isdigit()
+                            total = v // 10 ** j % 10 + (n // 10 ** j % 10 + carry if form == "sum" else -(n // 10 ** j % 10) - carry)
+                            carry = int(total > 9) if form == "sum" else int(total < 0)
+                            assert dec(chain[2 * j + 1]) == f"{total % 10}{carry}"
+                        if form == "sum":
+                            assert len(chain) == 2 * L + carry and (not carry or dec(chain[-1]) == "10")
+                            for k, c in chains:  # each digit: the chain up to its own column, whose digit is the last said
+                                col = len(t.answer) - 1 - k
+                                assert c == chain[:2 * col + 2] and dec(c[-1])[0] == t.answer[k] and t.spots[k] == spots[:2 * col + 2]
+                        else:
+                            assert carry == int(v < n)  # the last borrow: whether the remembered number is the smaller
+                        seen[form] += 1
+                    loaded |= {e for e, _ in t.loads}
+                    ends.append((at, t))
+                    at += len(t.toks)
+        finally:
+            T.SPLIT = "train"
+    assert seen["far"] > 30 and seen["loaded"] > 60 and seen["sum"] > 40 and seen["if"] > 40 and seen["holds"] > 20, seen

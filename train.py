@@ -60,7 +60,10 @@ def remix(score, before=None, lo=0.3, hi=5.0):
     Tasks the model has are shown a third as often and the ones it gets wrong up to five times
     as often, which is where the examples do something. While everything is still wrong the
     multipliers are all near one. `before`: the error rates from the last evaluation; the new
-    ones are averaged with them, because a small task has only a hundred held-out turns."""
+    ones are averaged with them, because a small task has only a hundred held-out turns.
+    A task the evaluation never asks (weight 0 in `TASKS`: `word_math`, `mem_math`, D176) has no
+    error rate to go by and keeps its weight: counted as all wrong, it would be drawn up to five
+    times as often (--adapt-max) from the first evaluation on."""
     right, n = torch.zeros(len(TASKS), dtype=torch.float64), torch.zeros(len(TASKS), dtype=torch.float64)
     names = [t[0] for t in TASKS]
     for (kind, col), count in score.items():
@@ -71,7 +74,7 @@ def remix(score, before=None, lo=0.3, hi=5.0):
         errors = (errors + before) / 2
     weight = torch.tensor([float(t[2]) for t in TASKS], dtype=torch.float64)
     mean = (errors * weight).sum() / weight.sum()
-    return errors, ((errors + 0.01) / (mean + 0.01)).clamp(lo, hi)
+    return errors, torch.where(n > 0, ((errors + 0.01) / (mean + 0.01)).clamp(lo, hi), 1.0)
 
 
 HERE = Path(__file__).resolve().parent
