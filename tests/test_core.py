@@ -2884,6 +2884,39 @@ def test_dialogues_and_instructions_are_given_as_the_turns_they_are(monkeypatch)
 
 
 
+def test_open_text_is_drawn_by_each_source_s_share_of_the_tokens_and_marked_turns_are_split_where_marked(tmp_path):
+    """(slm/stories.py, 21 November, D167) mix1's sources are drawn by their shares of the tokens (`SHARES`: a part by share
+    over tokens a text, `DRAW`, then a text evenly within it); a corpus with no shares is drawn evenly, as before. A text that
+    marks its turns (mix2: `<|reply|>` after what the user says, `<|user|>` before the user's next turn) is split where it
+    marks them, an instruction with an input of several lines and FairytaleQA's questions over a passage alike, and a
+    held-out file of one source gives every text as the source's `how`."""
+    import bisect
+    import slm.stories as S
+
+    class Sized:
+        def __len__(self):
+            return 700181
+    r, got, n = random.Random(0), Counter(), 40000
+    ends = [end for end, _ in S.PARTS[700181]]
+    for _ in range(n):
+        got[bisect.bisect(ends, S.pick(r, Sized()))] += 1
+    weight = [share / tokens for share, tokens in S.SHARES[700181]]
+    assert all(abs(got[k] / n - weight[k] / sum(weight)) < 0.01 for k in range(7)), got
+    assert sum(share for share, _ in S.SHARES[700181]) == 100
+    assert S.marked("Tell me a thing.\nA thing.") is None
+    ask = "Tell what drink goes with a food.\nChicken with cheese\nand rice\n<|reply|>\nA cold glass of milk.\nOr some juice."
+    assert S.pairs(r, ask, "ask", WORDS) == [("Tell what drink goes with a food.\nChicken with cheese\nand rice", "A cold glass of milk.\nOr some juice.")]
+    qa = "Once a fox lived in a wood.\nIt was hungry.\nWho lived in the wood?\n<|reply|>\nA fox.\n<|user|>\nWas it full?\n<|reply|>\nNo, it was hungry."
+    turns = [("Once a fox lived in a wood.\nIt was hungry.\nWho lived in the wood?", "A fox."), ("Was it full?", "No, it was hungry.")]
+    assert S.pairs(r, qa, "qa", WORDS) == turns and S.marked(qa + "\n<|user|>\nAnd then?") == turns  # (a question with no answer: left out)
+    f = tmp_path / "held.txt"
+    f.write_text(f"{qa}\n<|endoftext|>\n{qa}\n<|endoftext|>\n")
+    held = S.Corpus(str(f), "qa")
+    assert S.given(held, 0) == "qa" and held[0] == qa and S.Corpus(str(f)).how is None
+    conv = S.story_conv(random.Random(1), held, 512, WORDS)
+    assert [(t.prompt, t.answer) for t in conv.turns[:2]] == turns
+
+
 def test_the_stop_gate_learns_on_story_tokens_from_the_passes_it_let_them_run():
     """`SLM.loss(calm_cost=)`, which `train.py` gives 0.02 (the user, 18 November: "No forcing
     ... a slight malus on passes for every pass, but if they still get the right answer they
