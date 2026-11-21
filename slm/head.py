@@ -26,7 +26,16 @@ def _soft(logits, yb, tb, cb, fold=False):
     return ce, tot, g.to(logits.dtype)
 
 
-SOFT = {"fn": _soft}  # `compile_conv` puts the compiled function here; the CPU keeps the plain one
+def _ce(logits, yb, tb, cb):
+    """`_soft`'s two losses alone, for a call of `_Head` that wants no gradient (under no_grad: the halt's targets at the passes
+    of a chain, `slm.objectives`, and scoring): the same expressions, without the softmax's gradient (rows, V) that `_Head`
+    would then multiply out three times for nothing (20 November, a second review's part 2, item 5)."""
+    l = wide(logits)
+    lse = torch.logsumexp(l, -1, keepdim=True)
+    return (lse - l.gather(1, yb))[:, 0], ((lse - l.gather(1, tb)) * cb).sum()
+
+
+SOFT = {"fn": _soft, "ce": _ce}  # `compile_conv` puts the compiled functions here; the CPU keeps the plain ones
 # The head's settings for training, both to be timed on the card (train.py --head-block, --head-fold; 19 November, build/es1: a
 # review's T7). block: rows scored at a time (8192: a block's logits and their gradient are 145 MB at 4,432 words, more than the
 # RTX 4080's 64 MB L2 cache). fold: each row's coefficient is taken into the gradient inside `_soft` (one multiply, in 32 bits,
@@ -51,9 +60,21 @@ class _Head(torch.autograd.Function):
     @staticmethod
     def forward(ctx, h, table, proj, y, tgt, coef, block):
         kw = {"dtype": torch.promote_types(h.dtype, torch.float32), "device": h.device}  # the softmax is not taken in 16 bits
-        ce, gh, gt, total = torch.empty(len(h), **kw), torch.empty_like(h), torch.zeros(table.shape, **kw), torch.zeros((), **kw)
+        ce, total, low = torch.empty(len(h), **kw), torch.zeros((), **kw), None
+        if not any(ctx.needs_input_grad[:3]):  # no gradient wanted (no_grad): the two losses alone, the same numbers
+            only = SOFT["ce"] if h.is_cuda else _ce
+            for s in range(0, len(h), block):
+                z = h[s:s + block] if proj is None else F.linear(h[s:s + block], (proj if low is None else lowp).T)
+                logits = F.linear(z, table if low is None else low)
+                if low is None:
+                    low, lowp = table.to(logits.dtype), None if proj is None else proj.to(logits.dtype)
+                ce[s:s + block], tot = only(logits, y[s:s + block, None], tgt[s:s + block, None], wide(coef[s:s + block, None]))
+                total += tot
+            ctx.mark_non_differentiable(total, ce)  # (both: nothing is saved for `backward`, which gives no gradient to the rest)
+            return total, ce
+        gh, gt = torch.empty_like(h), torch.zeros(table.shape, **kw)
         gp = None if proj is None else torch.zeros(proj.shape, **kw)
-        low, soft, fold = None, SOFT["fn"] if h.is_cuda else _soft, HEAD["fold"]
+        soft, fold = SOFT["fn"] if h.is_cuda else _soft, HEAD["fold"]
         for s in range(0, len(h), block):
             hb, yb, tb, cb = h[s:s + block], y[s:s + block, None], tgt[s:s + block, None], wide(coef[s:s + block, None])
             # the rows in the vectors' own dimensions, and their logits: the table and the projection cast to the products' type

@@ -798,6 +798,30 @@ def test_chain_questions_cannot_be_answered_from_their_two_ends():
     assert right / n < 0.62 and hard / n > 0.35
 
 
+def test_the_head_without_gradients_gives_the_same_losses(monkeypatch):
+    """(slm/head.py; 20 November, a second review's part 2, item 5) `_Head` under no_grad works out the two losses alone
+    (`_ce`), not the gradient it would form on the way: the same numbers to the bit as with it, with the projection and
+    without, over blocks. So it does wherever h, the table and the projection want no gradient, the coefficients wanting one
+    or not (their gradient is None either way): neither loss then has a gradient (a review's finding 7: `backward` failed)."""
+    import slm.head
+    from slm.head import _Head
+    torch.manual_seed(0)
+    V, d, dw, K = 50, 12, 8, 70
+    table, proj, h = torch.randn(V, dw, dtype=torch.double), torch.randn(d, dw, dtype=torch.double), torch.randn(K, d, dtype=torch.double)
+    y, tgt, coef = torch.randint(0, V, (K,)), torch.randint(0, V, (K,)), torch.rand(K, dtype=torch.double)
+    ran, ce = [], slm.head._ce
+    monkeypatch.setattr(slm.head, "_ce", lambda *a: ran.append(1) or ce(*a))
+    for two in ((table, proj), (table @ proj.T, None)):
+        full = _Head.apply(h.clone().requires_grad_(), *two, y, tgt, coef, 32)
+        assert not ran and full[0].requires_grad  # (a gradient wanted: the full pass)
+        with torch.no_grad():
+            alone = _Head.apply(h, *two, y, tgt, coef, 32)
+        assert len(ran) == 3 and all(torch.equal(a.detach(), b) for a, b in zip(full, alone))  # (70 rows in blocks of 32)
+        frozen = _Head.apply(h, *two, y, tgt, coef.clone().requires_grad_(), 32)
+        assert len(ran) == 6 and not any(a.requires_grad for a in frozen) and all(torch.equal(a, b) for a, b in zip(frozen, alone))
+        ran.clear()
+
+
 def test_grouped_keys_and_values_are_shared_by_groups_of_query_heads():
     """With `kv_heads` a token has fewer heads of keys and values than of queries: query head i
     reads head i // (h / g). A block built so must compute what a block with a head of keys and

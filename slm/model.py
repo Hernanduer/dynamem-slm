@@ -50,7 +50,7 @@ import torch.nn.functional as F
 
 from .layers import RMSNorm, wide
 from .layers import QK_TOP, Block, relu2, rope  # (moved: all still importable from here)
-from .head import HEAD, SOFT, _Head, _soft  # (the same objects: `compile_conv` and train.py set their entries)
+from .head import HEAD, SOFT, _Head, _ce, _soft  # (the same objects: `compile_conv` and train.py set their entries)
 from .memory import Pending
 from .memory import BLOCK, Loaded, Overlay, _Pairs, _Shared, _Top, compact_sets, exact, nearby_rows_scatter  # (moved: all still importable from here)
 from .objectives import Passes, objective, targets
@@ -1395,6 +1395,7 @@ class SLM(nn.Module):
         import torch._inductor.config as inductor
         inductor.compile_threads = workers
         SOFT["fn"] = torch.compile(_soft, dynamic=True)  # one graph for any number of rows
+        SOFT["ce"] = torch.compile(_ce, dynamic=True)  # (the losses alone, where no gradient is wanted)
         if whole:
             assert not self.c.coda, "the whole pass compiled has not been tried with a coda"
             self.conv = torch.compile(self.forward, fullgraph=True)
