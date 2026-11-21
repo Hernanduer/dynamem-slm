@@ -450,6 +450,21 @@ class Overlay(nn.Module):
         return (wide(self.recall(z, table)) * weigh) @ err
 
     @exact
+    def nearby_at(self, z, table, weigh, err, own, at):
+        """`nearby` for some tokens alone (`SLM._thin_read`): codes (K, active) of the tokens at place `at` (K,) of the chunks
+        `own` (K,), no two at one place -> (K, dv). Their overlaps with their chunks' writes (K, C) are laid into the (N, C, C)
+        of every chunk, zero at the other tokens, and the product with the writes' errors is `nearby`'s: the same numbers for
+        these tokens. `nearby_rows` takes each token's own copy of its chunk's errors (err[own], (K, C, dv): 129 MB a pass at
+        a second-stage task batch), which made it slower than `nearby` over every token (20 November: a review, part 2, item 2)."""
+        idx, val = z
+        if isinstance(table, tuple):  # `fast_near`: the writes by key
+            both = self.overlap(idx, val, own, table, at)
+        else:
+            both = wide(self.picked(z, table, own))  # `recall`'s lookup of those tokens' rows in the table of the writes
+        full = both.new_zeros(weigh.shape).index_put((own, at), both)
+        return ((full * weigh) @ err)[own, at]
+
+    @exact
     def nearby_rows(self, z, table, weigh, err, own, at):
         """`nearby` for single tokens: codes (K, active) of the tokens at place `at` (K,) of the
         chunks `own` (K,) -> (K, dv)."""

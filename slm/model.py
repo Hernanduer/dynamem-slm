@@ -834,10 +834,11 @@ class SLM(nn.Module):
         has = lambda t, r: None if t is None else t[:, r] if r < t.shape[1] else t.new_full(t[:, 0].shape, -1)  # what the data gives pass r
         rows = None  # the tokens that go on after the first D passes, (K, 2): they are run by themselves (`beyond`)
         dense = kept = None  # `split`: the rows that explore whole, and their sets
-        going = None  # (`thin_once`) the tokens that ran pass 1, (b, t): the later passes' thin rows, with no look at the card
+        going = None  # (`thin_once`) the tokens that ran pass 1, (b, t), and their sets: the later passes' thin rows, with no look at the card
         for r in range(top):
             few = None  # the real tokens still running, (b, t), where the pass is run for them alone
-            thin = None  # (`thin_fed`) the tokens still running, (b, t), where only they work out the memory's key code
+            thin = None  # (`thin_fed`) the tokens still running, (b, t), where only they work out the memory's key code and read it
+            thin_sets = None  # ... and the loaded sets each of them reads (`Loaded.pairs`; None: none)
             parted = False  # the pass is run in two parts (`_split_pass`)
             if r and r < D and deep and not rest and self.split and explore is not None:  # a training batch of tasks
                 if dense is None:
@@ -861,14 +862,14 @@ class SLM(nn.Module):
                 # A training batch of tasks with the fed positions held to pass 0 (`Config.fed_once`): only the tokens the model
                 # produces run on, a sixth of a batch where all of them explore (the first stage's curriculum).
                 if going is not None:  # the tokens that ran pass 1, kept (`thin_once`): those that stopped since are held as they are
-                    thin = going
+                    thin, thin_sets = going
                 else:
                     b, t = active.nonzero(as_tuple=True)  # (padding is fed: it stopped with the prompt)
                     if len(b) and len(b) <= max(64, B * T * self.alone_fed):  # (none running, which p_think's draw makes rare: the pass over everything, as before)
                         few = (b, t)
                     elif len(b) and self.thin_fed and c.expand:
-                        thin = (b, t)
-                        going = thin if self.thin_once else None
+                        thin, thin_sets = (b, t), sets.pairs(b, t) if isinstance(sets, Loaded) else None  # (a look at the card, with the one above)
+                        going = (thin, thin_sets) if self.thin_once else None
             if r >= D:
                 rows = far if deep else (active & real).nonzero()
                 if deep or len(rows) <= max(64, B * T // 32):
@@ -882,8 +883,8 @@ class SLM(nn.Module):
             elif few is not None:  # the pass for the running tokens alone (`_rows_pass`)
                 x, h, stop = self._rows_pass(x, h, stop, few, lift, cis, seen, sets, load_at, near, shared)
             else:
-                if thin is not None:  # the blocks over everything, the key code of the running tokens alone (`thin_fed`)
-                    y, h, q, z = thin_pass(x, lift, cis, on, *thin)
+                if thin is not None:  # the blocks over everything; the key code and the reads of the running tokens alone (`thin_fed`)
+                    y, h, q, z = thin_pass(x, lift, cis, on, *thin)  # (h, q, z: of those tokens, (K, .))
                 else:
                     y, h, q, z = think(x, lift, on, cis)
                 if r == 0:  # the overlay as each chunk sees it: everything written by the chunks before
@@ -910,16 +911,19 @@ class SLM(nn.Module):
                         if sets is not None:
                             back = back + (sets.loaded(self.mem, kz, n) if isinstance(sets, Loaded) else self._loaded(kz, sets, load_at, n))
                         near = (*self.mem.inside(one(kq), self.mem.each(kz, one), one(v), one(g), one(back)), self.mem.each(kz, one))  # ... and the writes' codes, for `beyond`
-                z = self.mem.each(z, fold)
-                parts = [self.mem.recall(z, seen, shared)]  # what the overlay as each chunk sees it returns, ...
-                if sets is not None:  # ... the sets loaded in the chunk so far, ...
-                    parts.append(sets.loaded(self.mem, z, n) if isinstance(sets, Loaded) else self._loaded(z, sets, load_at, n))
-                if near is not None:  # ... and the chunk's own writes so far: through `o` once
-                    parts.append(self.mem.nearby(self.mem.each(z, one), *near[:3]).unflatten(0, (B, n)))
-                got = self.mem.out(None if q is None else fold(q), parts)  # (None: a thin pass without M, `_thin_query`)
-                if r and c.mem_gate:  # (E2) a pass after the first: the read counts where the token's gate opens
-                    got = got * self._read_gate(y, on).unflatten(1, (n, C))
-                x = torch.where(on, y + got.flatten(1, 2), x)
+                if thin is not None:
+                    x = self._thin_read(x, y, h, q, z, *thin, active, seen, shared, sets, load_at, thin_sets, near)
+                else:
+                    z = self.mem.each(z, fold)
+                    parts = [self.mem.recall(z, seen, shared)]  # what the overlay as each chunk sees it returns, ...
+                    if sets is not None:  # ... the sets loaded in the chunk so far, ...
+                        parts.append(sets.loaded(self.mem, z, n) if isinstance(sets, Loaded) else self._loaded(z, sets, load_at, n))
+                    if near is not None:  # ... and the chunk's own writes so far: through `o` once
+                        parts.append(self.mem.nearby(self.mem.each(z, one), *near[:3]).unflatten(0, (B, n)))
+                    got = self.mem.out(fold(q), parts)
+                    if r and c.mem_gate:  # (E2) a pass after the first: the read counts where the token's gate opens
+                        got = got * self._read_gate(y, on).unflatten(1, (n, C))
+                    x = torch.where(on, y + got.flatten(1, 2), x)
                 h = self.norm(x)
                 stop = self.halt(h).squeeze(-1)
             if deep:
@@ -1079,7 +1083,7 @@ class SLM(nn.Module):
         training, the read counts where the token's gate opens (`_read_gate`); -> the states and the gate's numbers for the
         loss (build/es1/es2, 20 November: until then the compiled step was not used with the gate)."""
         y = self._rows_blocks(xk, lift, ck, wins, sees, wi, wj, ww, on)
-        _, q, z = self.mem.query(y[None])
+        h, q, z = self.mem.query(y[None])
         z = self.mem.each(z, lambda part: part[0])
         parts = [self.mem.picked(z, laid, own)]
         if pk is not None:
@@ -1090,7 +1094,7 @@ class SLM(nn.Module):
             parts.append(nearby_rows_scatter(self.mem, z, cut))
         got, counts = self.mem.out(q[0], parts), None
         if gated:
-            gate, counts = self._read_gate_parts(y, None if on is None else on[:, None])
+            gate, counts = self._read_gate_parts(y, None if on is None else on[:, None], h[0])  # (the norm `query` made)
             got = got * gate
         new = y + got
         new = new if on is None else torch.where(on[:, None], new, xk)
@@ -1133,8 +1137,8 @@ class SLM(nn.Module):
     # each running token kept its own copy of its window's keys|values (`_windows`: 256 positions a token, 4.5 GB over the
     # passes on the card at a fifth). There the pass runs its blocks over everything, as the dense pass does, and only the
     # running tokens work out the memory's key code (`_thin_query`: the 168 x 4096 expansion and its top units, about half
-    # of a later pass's arithmetic); the reads are made as in the dense pass, from codes that are empty at the stopped
-    # tokens (train.py --thin-fed / --no-thin-fed). The same numbers either way.
+    # of a later pass's arithmetic) and read the memory (`_thin_read`; until 20 November the reads ran over every token, from
+    # codes that were empty at the stopped tokens) (train.py --thin-fed / --no-thin-fed). The same numbers either way.
     thin_fed = True
     # With `thin_fed`, the running tokens are looked up once, at pass 1, and kept for the passes after it (build/es1/es2, 20 November):
     # until then each of passes 1-7 asked the card which tokens still ran (`nonzero`, a wait for the card each). A token that
@@ -1143,20 +1147,40 @@ class SLM(nn.Module):
     thin_once = True
 
     def _thin_query(self, y, b, t):
-        """`Overlay.query` of the states y (B, T, d) with the key code worked out for the tokens (b, t) alone; the others get
-        an empty code (unit 0 at weight 0), which every read turns into 0. -> h, q, (unit indices, unit weights).
-        Without M (`no_m`: `Overlay.out` reads no query) the norm and the query are made for the tokens (b, t) alone too, and h
-        and q come back as None (`forward` norms the states itself after the read): until 20 November both were made for every
-        token (a review of that day, part 2, the bonus)."""
-        if self.mem.slow:
-            h = self.mem.norm(y.to(self.mem.q.weight.dtype))
-            q = F.normalize(self.mem.q(h), dim=-1)
-            idx, val = self.mem.code(q[b, t])
-        else:
-            h = q = None
-            idx, val = self.mem.code(F.normalize(self.mem.q(self.mem.norm(y[b, t].to(self.mem.q.weight.dtype))), dim=-1))
-        shape = (*y.shape[:2], idx.shape[-1])
-        return h, q, (idx.new_zeros(shape).index_put((b, t), idx), val.new_zeros(shape).index_put((b, t), val))
+        """`Overlay.query` of the tokens (b, t) (K,) of the states y (B, T, d) alone. -> their h (K, d) with `Config.mem_gate`
+        (the read gate reads it, `_thin_read`), else None; their q (K, dk) with M, else None (`Overlay.out` reads no query
+        without it); their key code (unit indices, unit weights), (K, active) each, which `_thin_read` reads with.
+        Until 20 November the code was scattered back over every token, an empty one (unit 0 at weight 0) at the stopped
+        tokens, and every read of the pass went through all of them; with M the norm and the query were made for every token
+        (a review of that day, part 2, item 2 and the bonus)."""
+        h = self.mem.norm(y[b, t].to(self.mem.q.weight.dtype))
+        q = F.normalize(self.mem.q(h), dim=-1)
+        return h if self.c.mem_gate else None, q if self.mem.slow else None, self.mem.code(q)
+
+    def _thin_read(self, x, y, h, q, z, b, t, active, seen, shared, sets, load_at, pairs, near):
+        """The memory's read of a pass with `thin_fed`, after its blocks (`thin_pass`), for its rows (b, t) (K,) alone, as the
+        pass over everything reads for them (`forward`): their overlays (`Overlay.picked`, in place of `recall` over every
+        token), the sets loaded in their chunk (`Loaded.loaded_pairs`, `pairs`: `Loaded.pairs` of the rows, or `_loaded_rows`),
+        their chunk's own writes (`Overlay.nearby_at`), through `o` once (`Overlay.out`), times the read gate (`Config.mem_gate`,
+        from the h `_thin_query` made); rows that have stopped (`thin_once`) and every other token stay as they were.
+        h, q, z: `_thin_query`'s, (K, .). -> x after the pass (B, T, d).
+        Until 20 November the reads ran over every token, from codes scattered back over all of them that were empty at the
+        stopped tokens (a sixth of a task batch running): the same numbers (a review of that day, part 2, item 2)."""
+        n, C = seen.shape[1], self.c.chunk
+        own, at = b * n + torch.div(t, C, rounding_mode="floor"), t % C
+        parts = [self.mem.picked(z, seen.flatten(0, 1), own, shared)]
+        if isinstance(sets, Loaded):
+            if pairs is not None:  # (none: no row reads a set in its chunk, where every token's read of them is a 0)
+                parts.append(sets.loaded_pairs(z, pairs, len(b)))
+        elif sets is not None:
+            parts.append(self._loaded_rows(z, sets, load_at, b, t))
+        if near is not None:
+            parts.append(self.mem.nearby_at(z, *near[:3], own, at))
+        got = self.mem.out(q, parts)
+        yk, on = y[b, t], active[b, t][:, None]
+        if self.c.mem_gate:  # (E2) the read counts where the token's gate opens
+            got = got * self._read_gate(yk, on, h)
+        return x.index_put((b, t), torch.where(on, yk + got, x[b, t]).to(x.dtype))
 
     def blocks(self, x, lift, on, cis):
         """`think` without the memory's query (`thin_fed`): a pass's two blocks. -> the states after them."""
@@ -1182,7 +1206,7 @@ class SLM(nn.Module):
         """A pass after the first with `thin_fed`: its blocks (`blocks_rows` with `thin_mlp`, else `blocks`) and the memory's
         query of the running tokens (`_thin_query`) in one function, compiled as one graph (`compile_conv`: `quick_thin`).
         Until 20 November the query ran as written, 36 launches a pass on the card and twice that in its backward (build/es1/es2).
-        -> the states after the blocks, h, q, (unit indices, unit weights)."""
+        -> the states after the blocks, and of the tokens (b, t): h, q, (unit indices, unit weights) (`_thin_query`)."""
         y = self.blocks_rows(x, lift, cis, b, t, on) if self.thin_mlp else self.blocks(x, lift, on, cis)
         return (y, *self._thin_query(y, b, t))
 
@@ -1190,21 +1214,22 @@ class SLM(nn.Module):
 
     _reads = None  # inside `loss` with `Config.mem_gate`: per pass after the first, (sum of read probabilities, reads, tokens running)
 
-    def _read_gate(self, y, on=None):
+    def _read_gate(self, y, on=None, h=None):
         """`Config.mem_gate` (E2): whether a running token reads the memory after a pass's blocks, at a pass after the first.
         y (..., d): the states after the blocks; on (..., 1) or None: the tokens running (for the loss's count). -> (..., 1):
         1 to read, 0 not, from the gate's logit on the memory's norm of y (the h `Overlay.query` makes): open above 0. With
         gradients it is the straight-through estimate (forward 1 or 0 exactly, backward the read probability's gradient),
-        and `loss` gets the read probabilities for its cost (train.py --read-cost)."""
-        gate, counts = self._read_gate_parts(y, on)
+        and `loss` gets the read probabilities for its cost (train.py --read-cost). h: that norm, where the caller has it
+        (`_thin_read`, `_rows_step`; until 20 November it was made twice)."""
+        gate, counts = self._read_gate_parts(y, on, h)
         if counts is not None and self._reads is not None:
             self._reads.append(counts)
         return gate
 
-    def _read_gate_parts(self, y, on=None):
+    def _read_gate_parts(self, y, on=None, h=None):
         """`_read_gate` with the loss's numbers returned, not recorded: for a compiled step (`_rows_step`, gated), which keeps
         no list. -> the gate (..., 1), and with gradients (sum of read probabilities, reads, tokens running), else None."""
-        g = self.reads(self.mem.norm(y.to(self.mem.q.weight.dtype)))
+        g = self.reads(self.mem.norm(y.to(self.mem.q.weight.dtype)) if h is None else h)
         shut = (g > 0).to(y.dtype)
         if not torch.is_grad_enabled():
             return shut, None

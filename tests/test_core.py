@@ -3521,6 +3521,75 @@ def test_the_pointers_matrices_get_no_gradient_where_nothing_is_pointed_at():
         assert adamw and all(p.grad is not None and bool(p.grad.any()) == (kind == "task") for p in adamw), kind
 
 
+@pytest.mark.parametrize("no_m, coda, one_back", [(True, 1, True), (False, 0, False)])
+def test_the_thin_passes_read_for_their_running_tokens_what_the_pass_over_everything_reads(no_m, coda, one_back, monkeypatch):
+    """(slm/model.py `_thin_read`, `_thin_query`, `_read_gate(h=...)`, slm/memory.py `Overlay.nearby_at`; 20 November, a second
+    review's part 2, item 2, and finding 8) With `thin_fed` a training batch of tasks reads the memory at its later passes
+    for the running tokens alone (more than 64 of them: not `alone_fed`'s rows): their overlays, the sets loaded in their
+    chunk (`Loaded.loaded_pairs`), their chunk's own writes (`nearby_at`), the read gate from the norm `_thin_query` made.
+    In 64 bits, with M and without (the overlays read with one backward, `one_back`, and not), the chunk's writes by key, as a table and not read, the sets loaded (`Loaded`), dense
+    (`forward`'s sets) and none: the loss, the statistics and every gradient (the dense sets' among them) are those of the
+    pass over every token."""
+    from slm.memory import Loaded
+    from slm.tok import ASST, USER
+    calls, inside = Counter(), [0]
+
+    def spy(cls, name):
+        f = getattr(cls, name)
+
+        def counted(self, *a, **kw):
+            calls[name] += 1 if name == "_thin_read" else inside[0]  # (the others: their calls inside `_thin_read`)
+            if name == "_read_gate":
+                calls["gate with h"] += inside[0] and (a[2] if len(a) > 2 else kw.get("h")) is not None
+            inside[0] += name == "_thin_read"
+            try:
+                return f(self, *a, **kw)
+            finally:
+                inside[0] -= name == "_thin_read"
+        monkeypatch.setattr(cls, name, counted)
+    for cls, name in ((SLM, "_thin_read"), (Overlay, "nearby_at"), (Loaded, "loaded_pairs"), (SLM, "_read_gate")):
+        spy(cls, name)
+    B, T = 4, 64
+    idx = torch.randint(10, 50, (B, T), generator=torch.Generator().manual_seed(0))
+    idx[:, 0], idx[:, 1] = USER, ASST  # (every token after the prompt is the model's own: about 250 run on)
+    weight, think = torch.rand(B, T, dtype=torch.double), torch.ones(B, T, dtype=torch.bool)
+    sheets, load_at = torch.randint(10, 50, (B, 2, 16)), torch.tensor([[3, 18], [3, 40], [20, -1], [-1, -1]])
+    for near in ("fast", "table", None):
+        torch.manual_seed(0)
+        m = SLM(Config(d=32, n_head=4, mlp=64, n_pre=1, max_loops=4, chunk=16, dk=24, dv=16, expand=64, active=8, fed_once=True, no_m=no_m,
+                       near=near is not None, mem_gate=True, coda=coda)).double()
+        m.mem.fast_near, m.mem.one_back, m.alone_fed = near == "fast", one_back, 0.0
+        with torch.no_grad():
+            m.halt.weight.normal_(0, 0.5), m.halt.bias.fill_(-0.5)
+            m.reads.weight.normal_(0, 0.5), m.reads.bias.fill_(0.2)
+            if m.mem.slow:
+                m.mem.M.normal_(std=0.1)
+        for sets in ("loaded", "dense", None):
+            dense = torch.randn(B, 2, 64, 16, dtype=torch.double)
+            got = []
+            for thin in (True, False):
+                m.thin_fed, d = thin, dense.clone().requires_grad_()
+                m.zero_grad()
+                calls.clear()
+                torch.manual_seed(1)
+                if sets == "dense":
+                    out = m(idx, explore=torch.rand(B, T) < 0.5, deep=True, sets=d, load_at=load_at)
+                    loss, stats = out[0].square().mean() + out[1].square().mean(), {}
+                else:
+                    loss, stats = m.loss(idx, weight, think, *((sheets, load_at) if sets else (None, None)), 0.5, p_think=0.25, read_cost=1e-3)
+                loss.backward()
+                grads = {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
+                got.append((loss.item(), {k: float(v) for k, v in stats.items()}, {**grads, **({"sets": d.grad} if sets == "dense" else {})}))
+                case = (near, sets, thin)
+                assert (calls["_thin_read"] > 0) == thin and calls["gate with h"] == calls["_read_gate"] == calls["_thin_read"], (case, calls)
+                assert calls["nearby_at"] == (calls["_thin_read"] if near else 0), (case, calls)
+                assert (calls["loaded_pairs"] > 0) == (thin and sets == "loaded"), (case, calls)
+            (x, s, g), (x1, s1, g1) = got[1], got[0]
+            assert x1 == pytest.approx(x, abs=1e-12) and s1.keys() == s.keys() and g1.keys() == g.keys(), (near, sets)
+            assert all(s1[k] == pytest.approx(v, abs=1e-12) for k, v in s.items()), (near, sets)
+            assert all(torch.allclose(g1[k], v, atol=1e-11 * max(1.0, v.abs().max().item())) for k, v in g.items()), (near, sets)
+
+
 def test_a_second_stage_carries_the_optimizer_where_it_fits():
     """(train.py --carry-optim, the default; 20 November, a review's part 1, item 2) The state of AdamW and Muon as train.py
     builds them, saved after two steps, fits the second stage's optimizers and loads equal to what was saved (this run's
