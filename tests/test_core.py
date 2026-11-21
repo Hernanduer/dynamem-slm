@@ -4252,6 +4252,30 @@ def test_mix_fits_checks_shape_base_weights_and_adapt_by():
     assert "--adapt-by changed" in train.mix_fits(saved, base, "answers")
 
 
+def test_a_run_scores_each_source_s_held_out_text(tmp_path, monkeypatch, capsys):
+    """(train.py --held, 21 November, D167 / D168) A run on a corpus with a `-held.json` beside it scores each source's
+    held-out file at every evaluation, each laid out as its `how` says (`slm.stories.Corpus(path, how)`). Until this test the
+    held-out code reached main without the Corpus that takes a `how`, and a run with a held-out list stopped at its start."""
+    import json
+    import slm.tasks as T
+    import train
+    monkeypatch.setattr(T, "REACH", T.REACH)
+    monkeypatch.setattr(T, "FIT", T.FIT)
+    monkeypatch.setattr(train, "fixed_convs", lambda n, max_len, chunk, seed="eval", tok=WORDS, real=train.fixed_convs: real(2, max_len, chunk, seed, tok))
+    monkeypatch.setattr(train, "fixed_stories", lambda corpus, n, *a, real=train.fixed_stories: real(corpus, min(n, 2), *a))
+    monkeypatch.setattr(train.torch.cuda, "is_available", lambda: False)
+    story, talk = "Once upon a time there was a dog.\nThe dog had a ball.", "Mom: Hi.\nChild: Hello!\nMom: Look.\nChild: A bird!"
+    (tmp_path / "mix-train.txt").write_text("".join(f"{t}\n<|endoftext|>\n" for t in [story, talk] * 20))
+    (tmp_path / "mix-valid.txt").write_text("".join(f"{story}\n<|endoftext|>\n" for _ in range(8)))
+    (tmp_path / "talk.txt").write_text("".join(f"{talk}\n<|endoftext|>\n" for _ in range(8)))
+    (tmp_path / "mix-held.json").write_text(json.dumps({"talk": {"file": "talk.txt", "how": "talk"}}))
+    train.main(["--out", str(tmp_path / "r"), "--steps", "2", "--eval-every", "2", "--batch-tokens", "512", "--lens", "256",
+                "--workers", "1", "--stories", str(tmp_path / "mix-train.txt"), "--p-story", "1", "--words", "", "--no-compile",
+                "--seed", "0", "--held-rows", "2"])
+    out = capsys.readouterr().out
+    assert "held-out text of 1 sources, 2 rows each" in out and "eval held-out bits/character: talk " in out
+
+
 def test_resume_edge_cases(tmp_path, monkeypatch, capsys):
     """(train.py, 21 November) Tightened --start-step resume: (1) start_step >= last exits cleanly without running an extra
     step; (2) resuming at start_step == second_at skips building dead Stage-1 held_out; (3) switching --adapt-by on resume

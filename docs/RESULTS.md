@@ -3260,7 +3260,10 @@ TinyStories' own validation file, so training never showed how a run does on dia
 file at every evaluation, laid out as training lays that source out, 64 rows of 512 tokens each, in bits a character:
 SimpleStories, TinyDialogues, TinyHelen's book, conversation and textbook pieces, Tatoeba. 0.32 s an evaluation on the card
 for the six (the TinyStories set of 256 rows: 0.21 s), about 8 s a run; training and its draws are unchanged. It joined
-slm-v2 before the control ran: the tag moved to this commit's successor (the trainer of 7ecb3cb is unchanged otherwise).
+slm-v2 before the control ran: the tag moved to this commit's successor (the trainer of 7ecb3cb is unchanged otherwise). Its first commit on main
+(be59e82) lacked the `Corpus` that takes a `how` (it came with the shares on `v2/mix`), so a run with a held-out list
+stopped at its start; found by a smoke run of the next branch, fixed with a test that runs the trainer on a held-out list
+before any run used the tag.
 
 **A resume made tighter: Gemini's patch, reviewed and adopted (21 November; D169; the user: "Gemini has a patch to apply
 as well for fixing some other issues ... worth reviewing to check it over first").** Four changes to `train.py` (patch

@@ -56,7 +56,10 @@ ITEM = re.compile(r"\d+[.)]|[-*•] ")  # a line of a list
 
 def given(corpus, i):
     """How text i of the corpus is given: "talk" (lines said in turn), "ask" (an instruction and what it gets), or as what
-    is asked for: "story", "page" (a piece of a book), "lesson", "lines" (sentences, each for itself)."""
+    is asked for: "story", "page" (a piece of a book), "lesson", "lines" (sentences, each for itself). A corpus made with
+    `how` (a held-out file of one source, train.py --held) gives every text so."""
+    if getattr(corpus, "how", None):
+        return corpus.how
     for end, how in PARTS.get(len(corpus), ()):
         if i < end:
             return how
@@ -105,8 +108,8 @@ class Corpus:
     """Random access to the stories of one file. The index of story offsets is built on first use
     and kept next to the file."""
 
-    def __init__(self, path):
-        self.path, self._map = path, None
+    def __init__(self, path, how=None):
+        self.path, self._map, self.how = path, None, how  # how: every text given so (`given`), else by its part
         if not os.path.exists(path + ".idx.npy"):
             with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
                 cuts, at = [0], m.find(END)
