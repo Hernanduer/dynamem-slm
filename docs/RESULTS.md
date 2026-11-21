@@ -1978,6 +1978,7 @@ its control says nothing either way.
 | `exp-mx8-cot3e-g0` (at home) | from scratch with E1, E2, the coda mended and a short causal convolution before the first block (`--coda 1 --coda-gated --canon 4`, `runs/diag/code-cot3es`; the user's idea; note N294). About half of the coda's loss on the task turns is back (`who` 86 / 92, `color` 90 / 92, `concat` 87 / 89, `sum` 98 / 98) and its story gain is kept (0.719); -2.0 / -1.4 against E1 + E2 | 1,043,088 | 165,000 / 144,000 | 6.7 / 5.6 GB | 95.1 / 95.6 |
 | `exp-mxc-nd1-g0` (on Colab, RTX PRO 6000) | THE USER'S DESIGN OF 20 NOVEMBER, first run (`docs/designs/2026-11-20-design-192.md`; the test copy `runs/diag/code-nd1`; note N303): d 192, dk 160, two blocks before the loop (MLP 384), two looped (MLP 512), an added coda block (2 / 1 heads, MLP 384), the squared ReLU, Muon with AdamW, the rate flat through both stages. Task turns as the old model's (-0.3 / -0.3 against the squared-ReLU run); stories 0.679 against 0.714 and 0.733; unseen wordings 97.8 / 97.2 / 97.9 / 97.4, about a point lower | 1,400,104 | 339,000 / 272,000 | 7.2 / 5.9 GB | 96.7 / 96.9 |
 | `exp-mx8-nd2-g0` (at home) | THE NEW CONTROL (the user, D152): the design of 20 November as the tree trains it at `e53a0bf`, with both reviews' bug fixes and the six speed changes (`runs/diag/code-nd2`; note N308). Task turns 97.1 / 97.3 against the design's first run's 96.7 / 96.9 (Colab, with the bugs) and the old model's 97.1 / 97.0; stories 0.676 against 0.679 and 0.730; unseen wordings 97.4 / 97.7 / 97.7 / 97.2 | 1,400,104 | 211,500 / 175,000 | 6.3 / 5.0 GB | 97.1 / 97.3 |
+| `exp-mx8-nd2-vl` (at home) | the new control + the `<vload>` call in task turns and in open text (`--vload 0.25 --vload-text 0.3`, `runs/diag/code-nd2-data`; D155; note N310). For a word in the store the model calls 100% and writes it exactly 82.8% (the old model 96.4% / 72.4%); open-text requests with the word call 90 of 90 (the old model 0 of 96). Task turns -0.5 / -0.7 against the control (23 and 31 tasks down, none by 10); stories 0.682 against 0.676 | 1,400,104 | 207,500 / 155,000 (the second stage beside five workers' checks) | 6.3 / 4.9 GB | 96.6 / 96.6 |
 | `exp-mxc-cot2m-g0` (on Colab, RTX PRO 6000) | E1 and E2 with U1 mended alone (`--ponder 0.1 --ponder-from-step --pass0-full calm --explore-hard 0.1`, the unsped `runs/diag/code-cot5b`; note N302). No cost on tasks or stories, unlike U1 as first built (stories 0.744): +0.2 / +0.5 against the Colab control, stories 0.728 against 0.733; what its gate does on story tokens is not read yet. The laps are the unsped copy's | 1,014,024 | 267,000 / 203,000 | 5.0 / 5.2 GB | 97.0 / 97.4 |
 | `exp-mxc-relu2-g0` (on Colab, RTX PRO 6000) | E1 and E2 with the squared ReLU, `F.relu(x).square()`, in the blocks' MLPs in place of GELU (the user's item; `--relu2`, `runs/diag/code-cot3dr`; note N300); one change from `exp-mxc-cot2-g0`, no weights. Task turns as the control's (+0.2 / +0.3); stories 0.714 against 0.733, more than twice the spread of two seeds; unseen wordings 98.8 / 98.9 / 98.7 / 98.7 | 1,014,024 | 399,500 / 324,500 | 4.7 / 4.8 GB | 97.0 / 97.2 |
 | `exp-mxc-cot2-g0` (on Colab, RTX PRO 6000) | the control of Colab's speed items and stack runs: E1 and E2 as `exp-mx8-cot2-g0`, trained from the sped copy `runs/diag/code-cot3ds` with both compile switches (note N292). The same model and seed as at home on another card: -0.3 / -0.1, `var_if`, `sort` and `numq` 10 to 17 points apart; stories 0.733. 18.4 + 5.0 minutes, of which about 6.6 compiling at the two starts on one compile worker | 1,014,024 | 387,000 / 303,000 | 4.7 / 4.7 GB | 96.8 / 96.9 |
@@ -3203,6 +3204,28 @@ that can be told apart, and the design trains at home faster than the old model 
 shared at times) with 4.7 GB at the peak for most of the first stage (6.3 GB while every token loops, in the first 1,000
 steps). The first stage ends at 90.3% of turns (91.7 on Colab). The unseen wordings stay about half a point under the old
 model's. The chains of 16 and more passes are 12 turns: one wrong.
+
+**The `<vload>` call on the design (`exp-mx8-nd2-vl-g0`, at home; note N310; the user: "Put together the new data work we
+had put aside earlier", D155).** The call the model makes for a word it lacks (D112) and its use in open text (D124), ported
+onto the tree (`runs/diag/code-nd2-data`, the switches off = the tree to the bit) and trained as the control is, with
+`--vload 0.25 --vload-text 0.3`; scored by the control's copies; the probe `build/dv/vload_probe.py`.
+
+| | All tasks, older / newer set | Unseen wordings | Chains of 8-11 / 12-15 / 16+ | Stories | Calls for a word in the store / then exactly right | Store empty: right | Open-text requests that call |
+|---|---|---|---|---|---|---|---|
+| `<vload>` on the design | 96.6 / 96.6 | 97.0 / 97.1 / 96.7 / 96.7 | 98.5 / 100 / 91.7 | 0.682 | 180 of 180 / 82.8% | 13.9% | 90 of 90 |
+| The control (`exp-mx8-nd2-g0`) | 97.1 / 97.3 | 97.4 / 97.7 / 97.7 / 97.2 | 97.0 / 100 / 91.7 | 0.676 | no call | | |
+| `<vload>` on the old model (`exp-mxh-vl2-g0`) | 94.5 / 95.1 (its control 96.3 / 96.4) | | | 0.745 | 185 of 192 / 72.4% | 1.6% | 0 of 96 |
+
+By task against the control: older set 12 up, 23 down, mean -0.3 (arith 82 -> 94; add 98 -> 91, deref_multi 98 -> 92); newer
+set 8 up, 31 down, mean -1.0 (sort 53 -> 44); none down by 10 or more. The cost is half the old model's (-1.7 on both sets
+then) and inside the spread of two seeds overall, but its breadth says it is small and real, as then. In open text the call
+is now learned: 191 of 192 real user turns with a word in bytes call (the old model 4), 154 of them asking for every word the
+rule asks for, in order, and nothing else; after a call for a store word in an open-text request, the word's token is
+written in 36 of 90 replies. False calls in 200 held-out conversations: 21 of 5,603 turns (0.37%; 0.42% before), each for a
+letter string of the prompt. bAbI (a test only): 1 of 28 right with the store, 2 without, as before. With the store empty,
+13.9% of the store-word turns are still right (the word copied from the prompt's letters), against 1.6% on the old model.
+The first stage ended at 91.0% of turns (the control 90.3%). Speed: 207.5k tokens a second in the first stage (the
+control's log 211.0k); the second stage's 155.0k ran beside five workers' CPU checks.
 
 **A second review's bugs and speed (20 November, evening; commits `5dbf8e3` to `38490a7`; the reviews
 `docs/reviews/2026-11-20-design-bugs-perf-2.md` and, of the changes, `docs/reviews/2026-11-20-changes-gemini-neon.md`;
