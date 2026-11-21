@@ -30,6 +30,7 @@ stopped at any step and carried on with --start-step is given the batches, the m
 that did not stop (the batches are drawn by their steps, `slm.data.Batches`; optim.pt keeps the rest).
 """
 import argparse
+import json
 import math
 import re
 import time
@@ -411,6 +412,10 @@ def main(argv=None, carried=None):
                     help="text corpus of stories to train on next to the tasks (default: data/tinystories/TinyStoriesV2-GPT4-train.txt); '' = the tasks alone")
     ap.add_argument("--stories-eval", help="held-out stories (default: the corpus path with 'train' replaced by 'valid')")
     ap.add_argument("--p-story", type=float, default=0.5, help="share of batches that hold stories")
+    ap.add_argument("--held", help="held-out text of every source of the open text, scored at each evaluation in bits a character: a JSON "
+                                   "{name: {\"file\": PATH, \"how\": HOW}} (PATH relative to it; HOW as slm.stories.given says). Default: the "
+                                   "--stories file's -held.json beside it, where there is one (data/mix/mix1-held.json). '' = none")
+    ap.add_argument("--held-rows", type=int, default=64, help="rows of 512 tokens each held-out source is scored on (--stories-eval's: 256)")
     ap.add_argument("--lean", action="store_true", help="does nothing now: the loss never keeps its logits (older run scripts pass it)")
     ap.add_argument("--compile", nargs="?", const="pass", default="pass", choices=("pass", "whole", "off"),
                     help="what torch.compile compiles on a GPU. `pass` (the default): one loop pass's blocks, about 50 s of compiling (15 s once "
@@ -653,6 +658,17 @@ def main(argv=None, carried=None):
     stories = Corpus(a.stories) if a.stories else None
     if stories:
         held_stories, story_chars = fixed_stories(Corpus(a.stories_eval or a.stories.replace("train", "valid")), 256, 512, cfg.chunk, tok)
+    # Each source's held-out text, as training lays its texts out (21 November, D167: --stories-eval is TinyStories' alone, so
+    # training never saw how it does on dialogues, instructions or lessons). The --stories-eval file is scored above, whole.
+    held_sets, spec = [], a.held if a.held is not None else re.sub(r"-train\.txt$", "-held.json", a.stories) if a.stories else ""
+    assert a.held is None or not spec or Path(spec).exists(), f"no held-out sets at {spec}"
+    if spec and spec != a.stories and Path(spec).exists():
+        whole = Path(a.stories_eval or a.stories.replace("train", "valid")).resolve() if stories else None
+        for name, d in json.loads(Path(spec).read_text()).items():
+            f = (Path(spec).parent / d["file"]).resolve()
+            if f != whole:
+                held_sets.append((name, *fixed_stories(Corpus(str(f), d["how"]), a.held_rows, 512, cfg.chunk, tok)))
+        print(f"held-out text of {len(held_sets)} sources, {a.held_rows} rows each: {spec}", flush=True)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     t0, seen, lap = time.time(), 0, (time.time(), 0)
@@ -791,6 +807,9 @@ def main(argv=None, carried=None):
             if stories:
                 nats, n = text_loss(model, held_stories)
                 print(f"  eval stories: {nats / n:.3f} nats/token, {nats / story_chars / math.log(2):.3f} bits/character", flush=True)
+            if held_sets:
+                print("  eval held-out bits/character: " + "  ".join(f"{name} {text_loss(model, d)[0] / c / math.log(2):.3f}"
+                                                                    for name, d, c in held_sets), flush=True)
             model.train()
             set_rng_state(drawn, dev)
             print("  eval turns correct: " + "  ".join(f"{k} {v:.1%}" for k, v in grouped(score).items())
