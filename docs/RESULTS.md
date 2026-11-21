@@ -3183,6 +3183,37 @@ edge of the spread between two seeds (about 2 points): no loss, and not yet a pr
 story loss jumped at the first stage's last evaluation (0.816 after 0.777) and came back in the
 second stage. The runs of the next layers of the stack are compared with this one.
 
+**A second review's bugs and speed (20 November, evening; commits `5dbf8e3` to `38490a7`; the reviews
+`docs/reviews/2026-11-20-design-bugs-perf-2.md` and, of the changes, `docs/reviews/2026-11-20-changes-gemini-neon.md`;
+the user: "all bug fixes go in first, performance are then done on short performance samples at the part where they
+matter most (1000 steps a piece ...)").** The bugs, each confirmed first: the memory's write graph reached PyTorch's
+limit of 8 graphs in the first steps and ran as written (now 2 graphs); the read and write gates took their sigmoid
+in bf16, where a logit of 6.5 is exactly 1 with no gradient (now 32 bits); a fine-tune or a single run carried on with
+`--start-step` restarted its schedule or its first stage (now carried on as the uninterrupted run would be, to the bit
+on one thread); far tokens were held for the coda at their last state where `step` holds them where their gate stopped
+them. The review of the changes found five faults in them, all fixed before timing (a model cast to 16 bits, graphs
+still used up, the resume of a single run past its second stage, padding that recompiled, the coda run twice). Then
+each speed change alone against the bug-fixed tree, timing laps of 1,000 steps from the design's first stage
+`exp-mxc-nd1` with the same batches, the median of laps 3 on, at the stage where it matters (host load under 2.6, no
+other job on the card):
+
+| Change (commit) | Stage | Tokens a second | Peak |
+|---|---|---|---|
+| The tree with the bug fixes (`3be94fa`) | 1 / 2 | 192.5k / 145.5k | 5.4 / 5.7 GB |
+| The coda once over the held states (`52673e4`) | 1 | 208.0k (+9.0% lap by lap) | 5.1 GB |
+| Muon's Newton-Schulz in one padded batch (`e6fd38e`) | 1 | +2.5% (against `5dbf8e3`) | the same |
+| The flash kernel called directly (`8fecfd8`) | 1 | +2.2% (against `5dbf8e3`) | the same |
+| The loss head without gradients (`717a9a1`) | 1 | +1.2% (against `5dbf8e3`; within the laps' spread) | the same |
+| thin_fed's reads over the running tokens (`a8ac015`) | 2 | 154.5k (+6.3%) | 5.3 GB |
+| All six (`38490a7`) | 1 / 2 | 229.0k (+17.4%) / 172.0k (+19.0%) | 4.7 / 4.9 GB |
+
+Every change is exact or equal to rounding (64 bits, all six together against the base: loss 0.0, gradients 1.2e-15,
+scoring 3.3e-16). The loss head's gain is too small for these laps (2.7 to 1.0 ms a call alone); it is exact and kept.
+Inference (`38490a7`, closed-loop scoring of 128 conversations on the card, three runs each): 22.1-22.3 s to 21.8-21.9
+s, a prompt's prefill 5.3 to 5.0 ms a token, the same 3,328 turns right. Its three parts that are only equal to
+rounding (the coda for some streams, `blk.kv`, `Window.fill` once; the user: "Equal to rounding is fine, take them.")
+were built and timed, and were slower (22.3-22.6 s): left out, so scoring and `step` stay bit-identical to before.
+
 **The design's fixes and the split of `slm/model.py` (20 November, commits `83272a8` to `deaae64`; the review
 `docs/reviews/2026-11-20-design-bugs-perf.md`; the user: "validate they're errors first" and "Just take all of these
 at once").** Two bugs, both confirmed before they were fixed. On every batch without places (every story batch, about
