@@ -250,11 +250,25 @@ def fits(opt, saved):
 
 def carry(opt, saved):
     """(a second stage, --carry-optim) The first stage's optimizer state `saved` (it `fits`) loaded into this run's `opt`. Only the
-    state is carried: the settings (the rate, decay, betas, ...) stay this run's (`load_state_dict` would take the saved ones)."""
-    settings = [{k: v for k, v in g.items() if k != "params"} for g in opt.param_groups]
-    opt.load_state_dict(saved)
-    for g, mine in zip(opt.param_groups, settings, strict=True):
-        g.update(mine)
+    state is carried: the settings (the rate, decay, betas, fused, ...) stay this run's (`load_state_dict` would take the saved ones).
+    They are put into the saved groups before the load, as torch places each state by the groups it loads (AdamW's `step`: as a
+    float32 on the weight's device where fused): set after it, a state was placed by the saved run's, and a fused AdamW given an
+    unfused run's state kept its `step` as saved, of its type and where it was loaded (20 November, evening: a review of the
+    changes, finding 4). The running averages go to the weights' device, so `saved` may be loaded on the CPU."""
+    mine = lambda o, s: [{**{k: v for k, v in g.items() if k != "params"}, "params": sg["params"]}
+                         for g, sg in zip(o.param_groups, s["param_groups"], strict=True)]
+    opt.load_state_dict([{**s, "param_groups": mine(o, s)} for o, s in zip(opt.opts, saved, strict=True)])
+
+
+def stages(resume, start_step, steps, reach_from):
+    """-> whether a run is a fine-tune (`fine_tune`), whether it is in the second stage from its first step, and the share of
+    --steps its learning rate falls over (`wsd`). A fine-tune is in the second stage from its start, and its rate falls over the
+    last 20%; a run carried on (--start-step) from a step past the first stage's share of --steps (`reach_from`) is in it too,
+    as the run that did not stop is there, and its rate falls as that run's: over the last 20% of the second stage. Until 20
+    November, evening, such a run began in the first stage again: its short chains (the evaluation, the reach, --flex, --adapt
+    by them), and the second stage begun a second time at its first step (a review of the changes, finding 4)."""
+    tune = fine_tune(resume, start_step)
+    return tune, tune or start_step > reach_from * steps, 0.2 if tune else 0.2 * (1 - reach_from)
 
 
 def fine_tune(resume, start_step):
@@ -479,11 +493,11 @@ def main(argv=None, carried=None):
     think = dict(max_loops=STEPS + 1, cap=cap, slots=SLOTS, feed=not a.no_feed, point=point, ahead=bool(point), nowhere=bool(point))
     assert not a.reach or STEPS < a.reach < cap, "--reach is the longest chain of the second stage: more than 7 steps, and the cap has to be above it (--cap)"
     expand = 4096 if a.expand is None else a.expand
-    tune = fine_tune(a.resume, a.start_step)
-    second = tune  # the second stage: longer chains, the read inside a chunk. A fine-tune is in it from the start
+    # The second stage: longer chains, the read inside a chunk. A fine-tune is in it from the start, and so is a run carried on past
+    # where it begins. The learning rate falls over the second stage's last 20% of --steps (`fall`).
+    tune, second, fall = stages(a.resume, a.start_step, a.steps, a.reach_from)
     if a.warmup is None:
-        a.warmup = 100 if second else 500
-    fall = 0.2 if second else 0.2 * (1 - a.reach_from)  # the share of --steps the learning rate falls over: the second stage's last 20%
+        a.warmup = 100 if tune else 500
     dw, id_dim, id_scale, a.swap = word_table(a.dw, a.id_dim, a.id_scale, a.swap, old, bool(len(tok)))
     cfg = (replace(old.c, expand=old.c.expand if a.expand is None else a.expand, **think) if old else
            Config(**BASE, small_emb=bool(len(tok)), expand=expand, words=len(tok), in_proj=bool(len(tok)), head=a.head, kv_heads=a.kv_heads, mlp=a.mlp,
@@ -554,11 +568,11 @@ def main(argv=None, carried=None):
         why = ("there is none beside the checkpoint" if saved is None else fits(opt, saved["opt"]) if saved["step"] == at else
                f"it is of step {saved['step']} and the checkpoint of step {at}")
         if why is None:
-            carry(opt, torch.load(kept, map_location=dev)["opt"])
+            carry(opt, saved["opt"])  # (loaded on the CPU above: `carry` places it on this run's device, by this run's settings)
             restored = True
-        if not a.start_step:  # a fine-tune's start says what it carried; a run carried on, only what is amiss
+        if not a.start_step:  # a fine-tune's start says what it carried; a run carried on, only what is amiss (the warm-up: the next line)
             print(f"the optimizer carried from {kept} (step {at}): no warm-up, the rate {a.lr:g} from the first step" if why is None else
-                  f"a fresh optimizer, with a warm-up of {a.warmup} steps: {kept}: {why}", flush=True)
+                  f"a fresh optimizer: {kept}: {why}", flush=True)
         elif why is not None:
             print(f"a fresh optimizer, the rate eased back in over 50 steps: {kept}: {why}", flush=True)
     span = 50 if a.start_step else a.warmup  # the warm-up of a fresh optimizer (a run carried on without its state eases back in)

@@ -3461,8 +3461,9 @@ def test_the_first_write_into_zeros_and_the_plan_laid_out_alike():
     g = torch.rand(B, n, C, 1, dtype=torch.double, requires_grad=True)
     plans, fewer = mem.plan(q, z, v, g), mem.plan(q[:, :2], mem.each(z, lambda t: t[:, :2]), v[:, :2], g[:, :2])
     assert len(plans) == n and all(p[2] is None for p in plans)
-    for k in (0, 1, 3, 4):  # rows, the codes' weights, the values, the step sizes
+    for k in (0, 1, 3, 4):  # rows, the codes' weights, the values, the step sizes: each a tensor of its own (not a view, at no offset)
         assert all(p[k].is_contiguous() and p[k].stride() == plans[0][k].stride() == fewer[0][k].stride() for p in plans)
+        assert all(p[k]._base is None and p[k].storage_offset() == 0 for p in plans + fewer)
     assert all(torch.equal(p[k], t[:, s]) for s, p in enumerate(plans) for k, t in ((1, z[1]), (3, v)))
     zero = torch.zeros(B, 256, 16, dtype=torch.double)
     outs = []
@@ -3472,6 +3473,7 @@ def test_the_first_write_into_zeros_and_the_plan_laid_out_alike():
     for got, grads in outs[1:]:
         assert torch.equal(got, outs[0][0]) and all(torch.equal(a, b) for a, b in zip(grads, outs[0][1]))
     assert float(outs[0][0].detach().abs().sum()) > 0 and float(outs[0][1][1].abs().sum()) > 0
+    assert outs[2][0]._base is None  # `write_first` gives no view, as the compiled write's next call takes its own result
 
 
 def test_the_read_and_write_gates_take_their_sigmoid_in_32_bits():
@@ -3535,3 +3537,69 @@ def test_a_fine_tune_carried_on_stays_a_fine_tune(tmp_path):
     save(m, tmp_path, step=3)
     assert not train.fine_tune(p, 3) and not train.fine_tune(None, 0)
     assert train.wsd(5, 6, 0.2) < 1.0 == train.wsd(5, 6, 0.1)  # (the fall a first stage's share would give: step 5 not yet down)
+
+
+def test_a_model_in_16_bits_without_autocast_runs():
+    """(20 November, evening: a review of the changes, finding 1) A model cast to bfloat16 or float16 (`.to(dtype)`, no
+    autocast) runs `forward` and `step`, with expanded keys and without, where the write crowding is taken as written
+    (`fast_crowd` off, as scoring has it) and with the dense keys' `consolidate`: the write gate is in 32 bits (`record`),
+    and those took it in a product with 16-bit numbers. It ran before the gate was widened; from then until this, it failed."""
+    for dt in (torch.bfloat16, torch.float16):
+        for expand in (64, 0):
+            torch.manual_seed(0)
+            m = SLM(small(expand=expand, active=4, no_m=True)).to(dt).eval()
+            m.mem.half = True
+            idx = torch.randint(10, 50, (2, 32))
+            with torch.no_grad():
+                y, _ = m(idx)
+                st = m.init_state(2, "cpu")
+                for t in range(20):  # past a chunk's end (16): its writes consolidated into the overlay
+                    got = m.step(idx[:, t], st)
+            assert y.dtype == dt and torch.isfinite(y.float()).all(), (dt, expand)
+            assert st["dM"].dtype == dt and torch.isfinite(st["dM"].float()).all() and float(st["dM"].float().abs().sum()) > 0, (dt, expand)
+
+
+def test_a_run_carried_on_past_the_first_stage_is_in_the_second(tmp_path):
+    """(train.py, 20 November, evening: a review of the changes, finding 4) A single run (not a fine-tune) carried on with
+    --start-step from a step past the first stage's share of --steps is in the second stage from its first step, as the run
+    that did not stop is (its long chains, no first-stage --flex, the stage not begun again), with that run's fall of the
+    rate; at or before the share it begins the second stage when that run does. A fine-tune is in it from its start."""
+    import train
+    m, p = SLM(small()), str(tmp_path / "model.pt")
+    save(m, tmp_path, step=60, tune=False)
+    assert train.stages(p, 60, 100, 0.5) == (False, True, 0.2 * 0.5)  # (step 61 on: the second stage, falling from step 90)
+    assert train.stages(p, 50, 100, 0.5) == (False, False, 0.2 * 0.5)  # (the stage begins at step 51, as in the run that did not stop)
+    assert train.stages(p, 40, 100, 0.5)[:2] == (False, False) and train.stages(p, 0, 100, 0.5) == (True, True, 0.2)
+    save(m, tmp_path, step=60, tune=True)
+    assert train.stages(p, 60, 100, 0.5) == train.stages(p, 30, 100, 0.5) == (True, True, 0.2)
+    assert train.stages(None, 0, 100, 0.5) == (False, False, 0.2 * 0.5)
+
+
+def test_carry_places_the_state_by_this_runs_settings():
+    """(train.py `carry`, 20 November, evening: a review of the changes, finding 4) The saved groups take this run's settings
+    before the state is loaded, so that torch places each state by them: a fused AdamW given the state of an unfused one (its
+    `step` a float64, as a run in 64 bits keeps it) gets its `step` as fused AdamW keeps it (float32 on the weight's device)
+    and steps; the settings stay this run's and the running averages are the saved ones."""
+    import train
+    torch.manual_seed(0)
+    w = [torch.nn.Parameter(torch.randn(4, 3)), torch.nn.Parameter(torch.randn(3))]
+    def build(fused, wd):
+        return train.Both(torch.optim.AdamW([{"params": w[:1], "weight_decay": wd}, {"params": w[1:], "weight_decay": 0.0}], lr=1e-3, fused=fused))
+    first = build(False, 0.05)
+    for _ in range(2):
+        for p in w:
+            p.grad = torch.randn_like(p)
+        first.step()
+    saved = first.state_dict()
+    for s in saved[0]["state"].values():
+        s["step"] = s["step"].double()
+    again = build(True, 0.1)
+    assert train.fits(again, saved) is None
+    train.carry(again, saved)
+    assert [g["weight_decay"] for g in again.param_groups] == [0.1, 0.0] and all(g["fused"] for g in again.param_groups)
+    for p, i in zip(w, (0, 1)):
+        st = again.opts[0].state[p]
+        assert st["step"].dtype == torch.float32 and st["step"].device == p.device and float(st["step"]) == 2.0
+        assert torch.equal(st["exp_avg"], saved[0]["state"][i]["exp_avg"])
+    again.step()
+    assert all(float(again.opts[0].state[p]["step"]) == 3.0 for p in w)

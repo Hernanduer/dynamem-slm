@@ -298,7 +298,9 @@ class Overlay(nn.Module):
             bins = w.new_zeros(N, len(self.R)).scatter_add(1, flat, (w * wide(g)).flatten(1))
             return (bins.gather(1, flat).view(N, C, A) * w).sum(-1, keepdim=True).clamp(min=1.0)
         codes = val.new_zeros(N, len(self.R), C).scatter(1, idx.transpose(1, 2), val.transpose(1, 2))  # one column per token
-        return (self.recall((idx, val), codes).abs() @ g).clamp(min=1.0)                               # recall gives z z^T
+        # recall gives z z^T. In 32 bits or more, as the short form: g is in 32 (`record`), and in a model cast to 16 bits without
+        # autocast the product of the two failed (20 November, evening: a review of the second review's changes, finding 1)
+        return (wide(self.recall((idx, val), codes)).abs() @ wide(g)).clamp(min=1.0)
 
     fast_near = False  # set by training (train.py): `inside` and `nearby` by matching keys (`overlap`)
 
@@ -477,9 +479,9 @@ class Overlay(nn.Module):
         full, about a third faster on long conversations.
         """
         err = v - (q @ self.M.T + self.recall(z, dM) if self.slow else self.recall(z, dM))
-        if not isinstance(z, tuple):
-            crowd = ((z @ z.transpose(1, 2)).abs() @ g).clamp(min=1.0)
-            return dM + z.transpose(1, 2) @ (2 * torch.sigmoid(self.eta) * g / crowd * err)
+        if not isinstance(z, tuple):  # (the step's sums in 32 bits or more, as `crowding` takes them, and the step in z's type)
+            crowd = (wide(z @ z.transpose(1, 2)).abs() @ wide(g)).clamp(min=1.0)
+            return dM + z.transpose(1, 2) @ (2 * torch.sigmoid(wide(self.eta)) * wide(g) / crowd * err).to(z.dtype)
         idx, val = z  # (B, C, active)
         (B, K, dv), C = dM.shape, idx.shape[1]
         crowd = self.crowding(idx, val, g)
@@ -502,11 +504,13 @@ class Overlay(nn.Module):
         crowd = self.crowding(one(idx), one(val), one(g))
         scale = (2 * torch.sigmoid(self.eta) * one(g) / crowd).unflatten(0, (B, n))
         rows = idx + torch.arange(B, device=idx.device).view(B, 1, 1, 1) * K  # in the overlays laid end to end
-        # Each chunk's slice laid out whole, (n, B, ...) before it is cut: the same strides whatever n is. Cut along dim 1, a slice's
-        # strides held n, and the compiled `write` (`quick_write`) was compiled again for every number of chunks until PyTorch's
-        # limit, then ran as written (20 November, a review's part 1, item 1). A stack, not a transposed copy: the gradients come
-        # back laid out as before, so that every sum after them adds in the same order. Without M (`slow`) nothing is taken: None.
-        lay = lambda t: torch.stack(t.unbind(1)).unbind(0)
+        # Each chunk's slice a tensor of its own, contiguous and not a view: the same layout whatever n is and whichever the chunk.
+        # Cut along dim 1, a slice's strides held n, and the compiled `write` (`quick_write`) was compiled again for every number of
+        # chunks until PyTorch's limit, then ran as written (20 November, a review's part 1, item 1); cut from one stacked tensor,
+        # the slices were views at offsets, and it was compiled again for the first chunk's offset and for the stack's size (that
+        # evening: a review of the changes, finding 3). The gradients come back laid out as before (unbind's: stacked on dim 1), so
+        # every sum after them adds in the same order. Without M (`slow`) nothing is taken: None.
+        lay = lambda t: [x.clone(memory_format=torch.contiguous_format) for x in t.unbind(1)]
         return list(zip(*map(lay, (rows, val)), lay(q @ self.M.T) if self.slow else (None,) * n, *map(lay, (v, scale))))
 
     @exact
@@ -538,12 +542,16 @@ class Overlay(nn.Module):
         """`write` into an overlay that is all zeros (dM a fresh `new_zeros`: a conversation's first chunk with no set loaded in
         it, a set's first chunk): its keys read back nothing, so it is not read, the zero standing for what they read. The
         same numbers as `write` and `write_gathered`. In training it also keeps that overlay, which needs no gradient, from
-        `quick_write`, which then sees one kind (20 November, a review's part 1, item 1: it was compiled for both kinds)."""
+        `quick_write`, which then sees one kind (20 November, a review's part 1, item 1: it was compiled for both kinds).
+        Added in place a batch row at a time (`scatter_add`, each row's own keys), not into the overlays laid end to end, so
+        that what it gives is not a view: `quick_write`'s next call takes it as it takes its own result and a loaded set's, not
+        compiled again for a view (20 November, evening: a review of the changes, finding 3). The same sums in the same order."""
         B, K, dv = dM.shape
         back = dM.new_zeros(1)  # (what the keys would read, broadcast: the types promote as with the read)
         step = scale * (v - (back if slow is None else slow + back))
-        add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
-        return dM.reshape(B * K, dv).index_add(0, rows.flatten(), add).view(B, K, dv)
+        add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(1, 2).to(dM.dtype)        # (B, C * active, dv)
+        keys = (rows - torch.arange(B, device=rows.device).view(B, 1, 1) * K).flatten(1)  # each row's own keys, (B, C * active)
+        return dM.scatter_add(1, keys[..., None].expand(-1, -1, dv), add)
 
 
 class Pending:
