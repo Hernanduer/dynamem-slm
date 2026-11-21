@@ -3279,6 +3279,20 @@ FairytaleQA text is 433 tokens of which 32.8 are answered (the rest is read, wit
 (main's, for the user to adopt): 24 / 19 / 25 / 20 / 3.75 + 4.25 / 1% Tatoeba / 3% FairytaleQA, drawn 24.5 / 19.6 / 24.7 /
 19.9 / 3.5 + 4.1 / 1.0 / 2.9% (`drawn-mix2.txt`): 6.4 passes over FairytaleQA, 2.3 over Tatoeba's 10,000. No run yet.
 
+**A resume made tighter: Gemini's patch, reviewed and adopted (21 November; D169; the user: "Gemini has a patch to apply
+as well for fixing some other issues ... worth reviewing to check it over first").** Four changes to `train.py` (patch
+`build/wsd-tighten/train-tighten-*.patch`): (1) `optim.pt` now keeps the base task weights and `--adapt-by`; a run carried on
+(`--start-step`) takes the saved mix and error rates only where the number of tasks, the base weights and `--adapt-by` are
+the same (`mix_fits`), else it works them out anew from the checkpoint before its first step, with the batches, optimizer
+and random draws still those of the run that did not stop. That is `runs/diag/v2-run.sh`'s third part, the first with
+`--adapt-by answers` (before: the chains' mix and error rates were carried into it to its first evaluation), and a branch
+that adds a task (define, D163) carried on from the control's checkpoint (before: an error, the mix's length). (2) A run
+carried on at or past its last step says so and ends (before: one step past `--stop-at`, saved); my addition: a `--then`
+after it still goes, from its own `--resume`. (3) A run carried on at the step the second stage begins neither builds the
+first stage's evaluation set (262,144 tokens) nor sets `--flex`'s fit, neither of which it uses. (4) The workers waiting
+for an evaluation's mix are let go when training fails or is stopped (`try` ... `finally`). Checked: Gemini's two tests
+plus my `--then` case, the gate, and `build/wsd/check3.sh` (check2.sh on the patched code): carried on from step 3 (between two evaluations, 2 workers -> 1) and from step 4 (an evaluation and the second stage's start, 1 -> 3) the model, its vocabulary and optim.pt are equal to the bit to the run that did not stop, every step's loss equal; carried on from step 6 with `--adapt-by answers` it says "task mix recomputed: --adapt-by changed (chains -> answers)"; carried on at step 8 of 8 it ends with "nothing to do" and writes nothing (`build/wsd/check3-output.txt`).
+
 **A third review of the design's speed, adopted (21 November; the review `docs/reviews/2026-11-20-design-perf-3.md`,
 the review of its patches `docs/reviews/2026-11-20-perf3-patches-review.md`; D157-D160; the user: "Have these investigated
 same as the prior performance improvements", "Proof them all at once").** Six items, each built as a patch against `0b22fae`

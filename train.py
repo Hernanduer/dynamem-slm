@@ -323,6 +323,20 @@ def set_rng_state(state, dev):
         torch.cuda.set_rng_state(state["cuda"])
 
 
+def mix_fits(saved, base_mix, adapt_by):
+    """Whether `saved` (optim.pt from a stopped run) has a task mix and error rates this run can carry on directly, or why
+    they must be recomputed: a different number of tasks (a branch that added one, as `define`), different base weights
+    (--boost), or a different --adapt-by (D164: `chains` -> `answers` at step 16,000). Older optim.pt files without
+    `base_mix` / `adapt_by` still pass as long as the mix's length matches."""
+    if saved["mix"].shape != base_mix.shape:
+        return f"its mix has {len(saved['mix'])} tasks, this run has {len(base_mix)}"
+    if "base_mix" in saved and not torch.equal(saved["base_mix"], base_mix):
+        return "the base task weights changed (--boost)"
+    if "adapt_by" in saved and saved["adapt_by"] != adapt_by:
+        return f"--adapt-by changed ({saved['adapt_by']} -> {adapt_by})"
+    return None
+
+
 def main(argv=None, carried=None):
     """A run of training. argv: its options (None: the command line's). carried: the model the run before ended with, in this
     process (`--then`): it takes the place of the model this run builds from --resume, as the same object, so that what was
@@ -522,7 +536,14 @@ def main(argv=None, carried=None):
     ap.add_argument("--then-log", metavar="FILE", help="with --then: where the second run's output goes (appended), as a second process's would")
     a = ap.parse_args(argv)
 
+    last = a.stop_at or a.steps
+    assert a.start_step >= 0 and a.stop_at >= 0, "--start-step and --stop-at cannot be negative"
     assert not a.start_step or a.resume, "--start-step continues a checkpoint: give --resume"
+    if a.start_step >= last:
+        print(f"already at step {a.start_step} (target {last}): nothing to do", flush=True)
+        if a.then:  # the next run still goes, from its own --resume (this run's last checkpoint), as no model is carried
+            then(a, None)
+        return
     torch.manual_seed(a.seed + a.start_step)
     torch.set_float32_matmul_precision("high")
     dev = "cuda" if torch.cuda.is_available() else "cpu"
@@ -637,11 +658,12 @@ def main(argv=None, carried=None):
              "from the first step" + (" (the optimizer carried)" if restored else " (--warmup 0)"))
           + (f", falling in a line from step {a.steps - fall} to {a.floor:g} of it at step {a.steps}" if fall else f", flat to step {a.steps}")
           + ("" if tune else f"; the second stage after step {second_at}"), flush=True)
-    last = a.stop_at or a.steps
-    # The evaluation sets: the short chains' while a run is in its first stage, the longer chains' once it is in the second. A set
-    # the run never asks is not made (until 19 November a first stage made the longer chains' too, and a second stage the short):
-    # each is made from its own seeds, so what the others are does not depend on it.
-    held_out = None if second and a.reach else as_tensor(fixed_convs(262144 // max(a.lens), max(a.lens), cfg.chunk, tok=tok), max(a.lens), cfg.chunk)
+    # The evaluation sets: the short chains' while a run has first-stage steps left, the longer chains' once it reaches the
+    # second (`has_first` is False at start_step == second_at: step second_at + 1 enters the second stage on its first step,
+    # while `second` stays False so that step runs the stage transition and resets Stage-1 `errors` to None as an uninterrupted
+    # run does). Each set is made from its own seeds, so what the others are does not depend on it.
+    has_first = not second and a.start_step < second_at
+    held_out = None if not has_first and a.reach else as_tensor(fixed_convs(262144 // max(a.lens), max(a.lens), cfg.chunk, tok=tok), max(a.lens), cfg.chunk)
     held_long = None  # the same conversations' seeds with the second stage's longer chains: what a run is scored on once it is there
     if a.reach and (second or last > second_at):  # ... where the run reaches the second stage
         tasks.REACH = a.reach
@@ -684,7 +706,7 @@ def main(argv=None, carried=None):
     batches = loader(a.seed, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost, scan, start=a.start_step)
     data = batches.dataset  # (what the workers read: shared memory, or set here before they start)
     mix, errors = data.mix.clone(), None  # the mix the run was given, and each task's error rate so far
-    if a.flex and a.reach and cfg.cap > cfg.max_loops and not second:
+    if a.flex and a.reach and cfg.cap > cfg.max_loops and has_first:
         # The first stage's chains are kept whole up to the second stage's reach, its problems drawn by REACH as before (19 November).
         # Only the workers read it, as they read the reach: every conversation of the evaluation above was made without it, and from the
         # second stage on REACH is the reach itself, so the data there is what it was.
@@ -698,153 +720,163 @@ def main(argv=None, carried=None):
         data.every = a.eval_every  # a batch is drawn with the mix of the evaluation before its step
     # A run carried on (--start-step) takes up the run that did not stop: the mix and error rates its last evaluation left, and the
     # state of the trainer's random generators (with the batches, drawn by their steps, and the optimizer above). `exact`: why not.
-    exact = None
+    exact = why_mix = None
     if a.start_step:
         exact = ("there is no optim.pt beside the checkpoint" if saved is None else f"its optim.pt is of step {saved['step']}"
                  if saved["step"] != a.start_step else "its optim.pt is from before 21 November (no generators, mix or error rates in it)"
                  if "rng" not in saved else "its optimizer's state does not fit this run's" if not restored else None)
     if a.adapt and old:
-        if a.start_step and exact is None:
+        why_mix = mix_fits(saved, mix, a.adapt_by) if a.start_step and exact is None else None
+        if a.start_step and exact is None and why_mix is None:
             errors = saved["errors"]
             data.mix.copy_(saved["mix"])
         else:  # a trained model's mix is set before the first step, not at the first evaluation
             model.eval()
-            errors, times = remix(teacher_forced(model, held_out, chains=a.adapt_by == "chains")[0], hi=a.adapt_max)
+            errors, times = remix(teacher_forced(model, held_out if held_out is not None else held_long, chains=a.adapt_by == "chains")[0], hi=a.adapt_max)
             model.train()
             data.mix.copy_(mix * times)
     it = iter(batches)  # (the loader's start draws a number from the CPU's generator: before the state below is put back)
-    if a.start_step:
-        if exact is None:
-            set_rng_state(saved["rng"], dev)
-        print(f"carried on from step {a.start_step}: " + ("the batches, mix and random draws of the run that did not stop" if exact is None else
-                                                          f"the batches of the run that did not stop, but not its other draws: {exact}"), flush=True)
-    for step, (conv, sheets, load_at, got) in enumerate(it, a.start_step + 1):
-        assert got["step"] == step, f"the loader gave the batch of step {got['step']} at step {step}"
-        if not second and step > second_at:
-            second, had = True, model.c.near
-            model.c.near = reads_inside(a.near, cfg.expand, second, had)  # (read by `forward` at every call: nothing is built for it)
-            if a.reach:
-                held_out, errors = held_long, None  # the error rates so far are of the short chains' test
-            print(f"step {step}: the second stage." + f" Chains of thought of up to {a.reach} steps from here on, "
-                  f"and the evaluation is of conversations that have them." * bool(a.reach)
-                  + " A token reads what its own chunk has written from here on." * (model.c.near and not had), flush=True)
-        # read from the batch on the CPU, in the loader's worker (`Scan`); the copies below are queued, not waited for
-        used, rows, held, feeding = got["used"], got["rows"], got["held"], got["feeding"]  # (`feeding`: thoughts or places the next pass reads back)
-        story, far = got["story"], got["far"]  # (`story`: for the swap's counts alone; `far`: the tokens whose chains go past the passes every token runs)
-        rest = got["rest"]  # a batch of stories, none forced (turn 0: <bos>, padding)
-        quiet = got["quiet"]  # some token can be calm; where none can, the draw below is kept and its all-false result not passed
-        conv, sheets, load_at, rows = (t.to(dev, non_blocking=True) for t in (conv, sheets, load_at, rows))
-        far = None if far is None else far.to(dev, non_blocking=True)
-        thoughts, points = (t.long() for t in unpack(conv))
-        idx, mask, tid = conv[:, 0].long(), conv[:, 1].float(), conv[:, 2]
-        if a.swap:  # the words this batch shows before it asks for them get fresh ids, everywhere the batch holds token ids
-            swapper.manual_seed(1_000_003 * a.seed + step)
-            sheets = sheets.long()
-            # (no thoughts given where none is a token, as in a batch of stories, nor sheets where none is loaded: the same plan, without
-            # their scatters of -1s: a third review of the speed, item E)
-            plan = draw(idx, mask > 0, thoughts if got["thinks"] else None, sheets if len(held) else None, load_at if len(held) else None,
-                        len(tok), a.swap, lo, hi, swapper, cfg.dw - cfg.id_dim, a.swap_asked, cfg.id_dim)
-            words = (idx >= VOCAB).sum()
-            idx = plan.remap(idx)  # (the thoughts and sheets only where the draw had them: elsewhere they are all -1s and PAD, which it keeps as they are)
-            thoughts, sheets = (plan.remap(t) if had else t for t, had in ((thoughts, got["thinks"]), (sheets, len(held))))
-            tally[int(story)] += torch.stack([t.float() for t in (words.new_ones(()), plan.real.sum(), plan.eligible.sum(), words, (idx >= VOCAB + len(tok)).sum())])
-        hard = torch.where(torch.isin(tid, overlay_only), a.far_weight, 1.0)
-        weight = (mask * hard + a.ctx_weight * (1 - mask)) * (idx != PAD)
-        if a.swap:  # a swapped word where a row first shows it is no target, not even at --ctx-weight: nothing before it says what it is
-            weight = weight * ~plan.blind
-        think = F.pad(mask[:, 1:], (0, 1)) > 0  # positions whose next token the model must produce
-        drawn = a.explore and (a.calm_draws or quiet and not rest)  # (--no-calm-draws: no draw where none is read)
-        calm = torch.rand(tid.shape, device=dev) >= keep[tid.long()] if drawn else torch.zeros(tid.shape, dtype=torch.bool, device=dev) if a.explore else None  # these obey the gate whatever is drawn
-        if rest:  # and so does the <bos> that starts each row of such a batch: one forced token would keep every pass running
-            calm = torch.ones_like(calm)
-        elif not quiet:  # a batch in which no token can be calm (tasks only, --explore story=0): nothing of `calm` is worked out (19 November)
-            calm = None
-        # the warm-up, or the ease back in of a run carried on without its optimizer's state (above)
-        ramp = min(1.0, (step - a.start_step) / ease) if ease else min(1.0, step / warm) if warm else 1.0
-        lr = a.lr * min(ramp, wsd(step, a.steps, fall, a.floor))
-        for group in opt.param_groups:
-            group["lr"] = lr
-        # Curriculum, for a fresh model: every token loops for the first 40% of the first stage, so the loop learns to be
-        # useful; then sequences that obey the halt gate are phased in until 70% of it (`curriculum`).
-        fresh = not tune  # a run carried on keeps its curriculum; a new run on old weights (a fine-tune, carried on or not) has none
-        p_seq = curriculum(step, second_at, a.p_seq) if fresh else a.p_seq
-        if a.compile_graphs and dev == "cuda":  # a new step for the CUDA graphs: the last step's outputs may be written over
-            torch.compiler.cudagraph_mark_step_begin()
-        with standing(model, plan.rows(model.vocab, model.id_scale if cfg.id_dim else None)) if a.swap else nullcontext(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
-            loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
-                                     write_cost=a.write_cost, thoughts=thoughts, p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
-                                     points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
-                                     regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost, fed_rows=feeding, read_cost=a.read_cost)
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
-        seen += idx.numel()
+    try:
+        if a.start_step:
+            if exact is None:
+                set_rng_state(saved["rng"], dev)
+            print(f"carried on from step {a.start_step}: " + (
+                  f"the batches and random draws of the run that did not stop (task mix recomputed: {why_mix})" if exact is None and why_mix is not None
+                  else "the batches, mix and random draws of the run that did not stop" if exact is None
+                  else f"the batches of the run that did not stop, but not its other draws: {exact}"), flush=True)
+        for step, (conv, sheets, load_at, got) in enumerate(it, a.start_step + 1):
+            assert got["step"] == step, f"the loader gave the batch of step {got['step']} at step {step}"
+            if not second and step > second_at:
+                second, had = True, model.c.near
+                model.c.near = reads_inside(a.near, cfg.expand, second, had)  # (read by `forward` at every call: nothing is built for it)
+                if a.reach:
+                    held_out, errors = held_long, None  # the error rates so far are of the short chains' test
+                print(f"step {step}: the second stage." + f" Chains of thought of up to {a.reach} steps from here on, "
+                      f"and the evaluation is of conversations that have them." * bool(a.reach)
+                      + " A token reads what its own chunk has written from here on." * (model.c.near and not had), flush=True)
+            # read from the batch on the CPU, in the loader's worker (`Scan`); the copies below are queued, not waited for
+            used, rows, held, feeding = got["used"], got["rows"], got["held"], got["feeding"]  # (`feeding`: thoughts or places the next pass reads back)
+            story, far = got["story"], got["far"]  # (`story`: for the swap's counts alone; `far`: the tokens whose chains go past the passes every token runs)
+            rest = got["rest"]  # a batch of stories, none forced (turn 0: <bos>, padding)
+            quiet = got["quiet"]  # some token can be calm; where none can, the draw below is kept and its all-false result not passed
+            conv, sheets, load_at, rows = (t.to(dev, non_blocking=True) for t in (conv, sheets, load_at, rows))
+            far = None if far is None else far.to(dev, non_blocking=True)
+            thoughts, points = (t.long() for t in unpack(conv))
+            idx, mask, tid = conv[:, 0].long(), conv[:, 1].float(), conv[:, 2]
+            if a.swap:  # the words this batch shows before it asks for them get fresh ids, everywhere the batch holds token ids
+                swapper.manual_seed(1_000_003 * a.seed + step)
+                sheets = sheets.long()
+                # (no thoughts given where none is a token, as in a batch of stories, nor sheets where none is loaded: the same plan, without
+                # their scatters of -1s: a third review of the speed, item E)
+                plan = draw(idx, mask > 0, thoughts if got["thinks"] else None, sheets if len(held) else None, load_at if len(held) else None,
+                            len(tok), a.swap, lo, hi, swapper, cfg.dw - cfg.id_dim, a.swap_asked, cfg.id_dim)
+                words = (idx >= VOCAB).sum()
+                idx = plan.remap(idx)  # (the thoughts and sheets only where the draw had them: elsewhere they are all -1s and PAD, which it keeps as they are)
+                thoughts, sheets = (plan.remap(t) if had else t for t, had in ((thoughts, got["thinks"]), (sheets, len(held))))
+                tally[int(story)] += torch.stack([t.float() for t in (words.new_ones(()), plan.real.sum(), plan.eligible.sum(), words, (idx >= VOCAB + len(tok)).sum())])
+            hard = torch.where(torch.isin(tid, overlay_only), a.far_weight, 1.0)
+            weight = (mask * hard + a.ctx_weight * (1 - mask)) * (idx != PAD)
+            if a.swap:  # a swapped word where a row first shows it is no target, not even at --ctx-weight: nothing before it says what it is
+                weight = weight * ~plan.blind
+            think = F.pad(mask[:, 1:], (0, 1)) > 0  # positions whose next token the model must produce
+            drawn = a.explore and (a.calm_draws or quiet and not rest)  # (--no-calm-draws: no draw where none is read)
+            calm = torch.rand(tid.shape, device=dev) >= keep[tid.long()] if drawn else torch.zeros(tid.shape, dtype=torch.bool, device=dev) if a.explore else None  # these obey the gate whatever is drawn
+            if rest:  # and so does the <bos> that starts each row of such a batch: one forced token would keep every pass running
+                calm = torch.ones_like(calm)
+            elif not quiet:  # a batch in which no token can be calm (tasks only, --explore story=0): nothing of `calm` is worked out (19 November)
+                calm = None
+            # the warm-up, or the ease back in of a run carried on without its optimizer's state (above)
+            ramp = min(1.0, (step - a.start_step) / ease) if ease else min(1.0, step / warm) if warm else 1.0
+            lr = a.lr * min(ramp, wsd(step, a.steps, fall, a.floor))
+            for group in opt.param_groups:
+                group["lr"] = lr
+            # Curriculum, for a fresh model: every token loops for the first 40% of the first stage, so the loop learns to be
+            # useful; then sequences that obey the halt gate are phased in until 70% of it (`curriculum`).
+            fresh = not tune  # a run carried on keeps its curriculum; a new run on old weights (a fine-tune, carried on or not) has none
+            p_seq = curriculum(step, second_at, a.p_seq) if fresh else a.p_seq
+            if a.compile_graphs and dev == "cuda":  # a new step for the CUDA graphs: the last step's outputs may be written over
+                torch.compiler.cudagraph_mark_step_begin()
+            with standing(model, plan.rows(model.vocab, model.id_scale if cfg.id_dim else None)) if a.swap else nullcontext(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
+                loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
+                                         write_cost=a.write_cost, thoughts=thoughts, p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
+                                         points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
+                                         regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost, fed_rows=feeding, read_cost=a.read_cost)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            seen += idx.numel()
 
-        if step % 100 == 0:
-            if dev == "cuda":
-                torch.cuda.empty_cache()  # batches differ in shape; unused blocks would otherwise pile up
-            now = time.time()  # the statistics are tensors: reading them here is the print's wait, not every step's
-            print(f"step {step:6d}  loss {stats['tok']:.4f}  halt {stats['halt']:.3f}  says {stats['says']:.4f}  write {stats['write']:.2f}  lr {lr:.1e}  p_seq {p_seq:.2f}  "
-                  + (f"reads {stats['reads']:.3f}  " if "reads" in stats else "")
-                  + f"{seen / (now - t0) / 1e3:.0f}k tok/s, {(seen - lap[1]) / (now - lap[0]) / 1e3:.0f}k over the last 100"
-                  + (f", peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GB" if dev == "cuda" else ""), flush=True)
-            lap = (now, seen)
-            if a.swap:
-                print("  swap: " + "  ".join(f"{kind} batches {b:.0f}: {r / max(b, 1):.1f} of {a.swap} rows swapped words ({e / max(b, 1):.0f} eligible), "
-                                             f"{s / max(w, 1):.1%} of word tokens" for kind, (b, r, e, w, s) in zip(("task", "story"), tally.tolist())), flush=True)
-                tally.zero_()
-        if step % a.eval_every == 0 or step == last:
-            drawn = rng_state(dev)  # (the evaluation takes nothing from training's random draws: their state is put back after it)
-            model.eval()
-            # The five columns in one call: the sets written once a batch, the turns with their chains counted from the pass that
-            # scores them without (the same numbers as a call a column; 19 November, build/es1)
-            chains = a.adapt and a.adapt_by == "chains"
-            got = teacher_forced_many(model, held_out, [dict(), dict(overlay=False), dict(thr=ONE_LOOP), dict(thr=ALL_LOOPS)] + [dict(chains=True)] * chains)
-            (score, loops), blind, one, full = got[0], *(grouped(r[0]) for r in got[1:4])
-            strict = got[4][0] if chains else score  # what the mix goes by
-            new = grouped(teacher_forced(model, unseen)[0]) if unseen else None
-            if stories:
-                nats, n = text_loss(model, held_stories)
-                print(f"  eval stories: {nats / n:.3f} nats/token, {nats / story_chars / math.log(2):.3f} bits/character", flush=True)
-            if held_sets:
-                print("  eval held-out bits/character: " + "  ".join(f"{name} {text_loss(model, d)[0] / c / math.log(2):.3f}"
-                                                                    for name, d, c in held_sets), flush=True)
-            model.train()
-            set_rng_state(drawn, dev)
-            print("  eval turns correct: " + "  ".join(f"{k} {v:.1%}" for k, v in grouped(score).items())
-                  + f"  | loops/token {loops:.2f}  | far, no overlay {blind['memory/far']:.1%}\n"
-                  + f"       logic/all with one loop {one['logic']:.1%}/{one['all']:.1%}, with every loop {full['logic']:.1%}/{full['all']:.1%}"
-                  + (f", on the held split {new['logic']:.1%}/{new['all']:.1%}" if new else ""), flush=True)
-            # The mix moves at the evaluations every --eval-every steps alone: one at a --stop-at between them leaves it, so that a
-            # run carried on from there is given what the run that did not stop had
-            if a.adapt and step % a.eval_every == 0:
-                errors, times = remix(strict, errors, hi=a.adapt_max)
-                data.mix.copy_(mix * times)  # the workers read it from shared memory ...
-                data.mix_at.fill_(step)      # ... for the batches of the steps after this one, which wait for it
-                print("  mix: " + "  ".join(f"{TASKS[i][0]} x{times[i]:.1f}" for i in times.argsort(descending=True)[:8].tolist())
-                      + f"  | {int((times < 0.5).sum())} tasks under x0.5", flush=True)
-            save(model, out, step=step, tune=tune)  # (tune: a fine-tune, for --start-step)
-            # what --start-step needs to carry on exactly: the optimizer, the random generators, the mix, the error rates, the warm-up
-            torch.save({"step": step, "opt": opt.state_dict(), "rng": rng_state(dev), "mix": data.mix.clone(), "errors": errors,
-                        "warm": warm}, out / "optim.pt")
-            if dev == "cuda":
-                torch.cuda.empty_cache()  # evaluation's batch shapes would otherwise stay reserved
-                torch.cuda.reset_peak_memory_stats()  # the peak printed with each step is training's
-            lap = (time.time(), seen)
-        if step >= last:
-            break
-    data.mix_at.fill_(2**62)  # (no worker waits for a mix any more: they are let go)
+            if step % 100 == 0:
+                if dev == "cuda":
+                    torch.cuda.empty_cache()  # batches differ in shape; unused blocks would otherwise pile up
+                now = time.time()  # the statistics are tensors: reading them here is the print's wait, not every step's
+                print(f"step {step:6d}  loss {stats['tok']:.4f}  halt {stats['halt']:.3f}  says {stats['says']:.4f}  write {stats['write']:.2f}  lr {lr:.1e}  p_seq {p_seq:.2f}  "
+                      + (f"reads {stats['reads']:.3f}  " if "reads" in stats else "")
+                      + f"{seen / (now - t0) / 1e3:.0f}k tok/s, {(seen - lap[1]) / (now - lap[0]) / 1e3:.0f}k over the last 100"
+                      + (f", peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GB" if dev == "cuda" else ""), flush=True)
+                lap = (now, seen)
+                if a.swap:
+                    print("  swap: " + "  ".join(f"{kind} batches {b:.0f}: {r / max(b, 1):.1f} of {a.swap} rows swapped words ({e / max(b, 1):.0f} eligible), "
+                                                 f"{s / max(w, 1):.1%} of word tokens" for kind, (b, r, e, w, s) in zip(("task", "story"), tally.tolist())), flush=True)
+                    tally.zero_()
+            if step % a.eval_every == 0 or step == last:
+                drawn = rng_state(dev)  # (the evaluation takes nothing from training's random draws: their state is put back after it)
+                model.eval()
+                # The five columns in one call: the sets written once a batch, the turns with their chains counted from the pass that
+                # scores them without (the same numbers as a call a column; 19 November, build/es1)
+                chains = a.adapt and a.adapt_by == "chains"
+                got = teacher_forced_many(model, held_out, [dict(), dict(overlay=False), dict(thr=ONE_LOOP), dict(thr=ALL_LOOPS)] + [dict(chains=True)] * chains)
+                (score, loops), blind, one, full = got[0], *(grouped(r[0]) for r in got[1:4])
+                strict = got[4][0] if chains else score  # what the mix goes by
+                new = grouped(teacher_forced(model, unseen)[0]) if unseen else None
+                if stories:
+                    nats, n = text_loss(model, held_stories)
+                    print(f"  eval stories: {nats / n:.3f} nats/token, {nats / story_chars / math.log(2):.3f} bits/character", flush=True)
+                if held_sets:
+                    print("  eval held-out bits/character: " + "  ".join(f"{name} {text_loss(model, d)[0] / c / math.log(2):.3f}"
+                                                                        for name, d, c in held_sets), flush=True)
+                model.train()
+                set_rng_state(drawn, dev)
+                print("  eval turns correct: " + "  ".join(f"{k} {v:.1%}" for k, v in grouped(score).items())
+                      + f"  | loops/token {loops:.2f}  | far, no overlay {blind['memory/far']:.1%}\n"
+                      + f"       logic/all with one loop {one['logic']:.1%}/{one['all']:.1%}, with every loop {full['logic']:.1%}/{full['all']:.1%}"
+                      + (f", on the held split {new['logic']:.1%}/{new['all']:.1%}" if new else ""), flush=True)
+                # The mix moves at the evaluations every --eval-every steps alone: one at a --stop-at between them leaves it, so that a
+                # run carried on from there is given what the run that did not stop had
+                if a.adapt and step % a.eval_every == 0:
+                    errors, times = remix(strict, errors, hi=a.adapt_max)
+                    data.mix.copy_(mix * times)  # the workers read it from shared memory ...
+                    data.mix_at.fill_(step)      # ... for the batches of the steps after this one, which wait for it
+                    print("  mix: " + "  ".join(f"{TASKS[i][0]} x{times[i]:.1f}" for i in times.argsort(descending=True)[:8].tolist())
+                          + f"  | {int((times < 0.5).sum())} tasks under x0.5", flush=True)
+                save(model, out, step=step, tune=tune)  # (tune: a fine-tune, for --start-step)
+                # what --start-step needs to carry on exactly: the optimizer, the random generators, the mix, the error rates, the warm-up
+                torch.save({"step": step, "opt": opt.state_dict(), "rng": rng_state(dev), "mix": data.mix.clone(),
+                            "base_mix": mix.clone(), "errors": errors, "warm": warm, "adapt_by": a.adapt_by}, out / "optim.pt")
+                if dev == "cuda":
+                    torch.cuda.empty_cache()  # evaluation's batch shapes would otherwise stay reserved
+                    torch.cuda.reset_peak_memory_stats()  # the peak printed with each step is training's
+                lap = (time.time(), seen)
+            if step >= last:
+                break
+    finally:
+        data.mix_at.fill_(2**62)  # (no worker waits for a mix any more: they are let go, even on error or interrupt)
     if a.then:  # the next run, in this process, on this model: this run's loader and optimizer are let go first
-        import contextlib
         import gc
-        import shlex
         del batches, it, data, opt
         gc.collect()
         if dev == "cuda":
             torch.cuda.empty_cache()
-        with open(a.then_log, "a") if a.then_log else contextlib.nullcontext() as log, contextlib.redirect_stdout(log) if log else contextlib.nullcontext():
-            main(shlex.split(a.then), carried=model)
+        then(a, model)
+
+
+def then(a, carried):
+    """(`--then`) The next run, in this process: on the carried model, or from its own --resume where there is none."""
+    import contextlib
+    import shlex
+    with open(a.then_log, "a") if a.then_log else contextlib.nullcontext() as log, contextlib.redirect_stdout(log) if log else contextlib.nullcontext():
+        main(shlex.split(a.then), carried=carried)
 
 
 if __name__ == "__main__":
