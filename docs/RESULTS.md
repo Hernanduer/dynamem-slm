@@ -3293,6 +3293,31 @@ first stage's evaluation set (262,144 tokens) nor sets `--flex`'s fit, neither o
 for an evaluation's mix are let go when training fails or is stopped (`try` ... `finally`). Checked: Gemini's two tests
 plus my `--then` case, the gate, and `build/wsd/check3.sh` (check2.sh on the patched code): carried on from step 3 (between two evaluations, 2 workers -> 1) and from step 4 (an evaluation and the second stage's start, 1 -> 3) the model, its vocabulary and optim.pt are equal to the bit to the run that did not stop, every step's loss equal; carried on from step 6 with `--adapt-by answers` it says "task mix recomputed: --adapt-by changed (chains -> answers)"; carried on at step 8 of 8 it ends with "nothing to do" and writes nothing (`build/wsd/check3-output.txt`).
 
+**mix3: Gemini's sources for grounded questions, explanations and stories asked with conditions (21 November, branch
+`v2/mix`; D170-D172; the user: "Then we should actually adjust to use this as proposed by Gemini, feel free to provide
+pushback if you think it's worth it, otherwise start working").** `data/mix/mix3-train.txt` (986,230 texts and the empty
+last, md5 73ed34fea5ede8cbe7a5e734814bc25c; `build/mix3/main/mix3_text.py`, every text checked against its source) is mix2
+byte for byte without Tatoeba, then seven sources built by two workers (`data/mix3-src/`, `build/mix3/qa`, `build/mix3/know`),
+each gated at 90% of its words in the 8,192-word list (e-SNLI 95%), at most 1,000 tokens a text, no 13-word sequence shared
+with the six benchmarks or the held-out sets: e-SNLI 200,000 (premise and a question about the hypothesis; `yes` / `no` /
+`it does not say`, the tasks' own words, and the explanation; MIT / CC BY-SA 4.0), QASC 980 (two facts and 2-3 others, the
+question asked openly; CC BY 4.0), SocialIQA 18,063 (open short answers; CC BY 4.0), TinyHelen's wiki 5,690 and Simple
+English Wikipedia 2,177 ("Tell me about ..."; MIT, CC BY-SA 3.0), Cosmopedia's young_children texts from openstax and
+stanford 17,213 ("Teach me about <unit>."; Apache-2.0) and TinyStories-Instruct 99,476 (a request from its words,
+summary, features or a sentence; CDLA-Sharing-1.0). As measured, not as proposed: SQuAD v2 and BoolQ have 24 and 126
+passages of at most 300 tokens at the 90% gate (Gemini: "~20-30k filtered"): left out; Cosmopedia's wikihow and
+khanacademy hold no young_children text (all "general") and 0.6% of them pass: openstax and stanford instead; 12,976
+TinyStories-Instruct stories are in TinyStories' validation file (47% of the stories evaluation set) and 141,623 in mix1's
+TinyStories: all left out. Laid out as training lays them (`build/mixw/shares-mix3.txt`), the open text is 233M tokens.
+Shares proposed (main's, for the user to adopt; `slm.stories.SHARES[986231]`), and the passes of a 26,000-step run (319.5M
+open-text tokens): TinyStories 9 (0.41), SimpleStories 15 (0.93), TinyStories-Instruct 6 (0.71), TinyDialogues 20 (1.80),
+instructions 14 (5.15), pages 2.6 / lessons 3.5 (1.5 / 1.8), Cosmopedia 9 (2.1), TinyHelen wiki 1.5 (3.4), Simple
+Wikipedia 1 (4.9), FairytaleQA 3 (6.4), e-SNLI 14 (4.1), SocialIQA 1.2 (5.1), QASC 0.2 (5.4): Gemini's groups where the
+data allows (stories 30, dialogues 20, instructions 14), a small source at about 5 passes at most, and what the missing
+QA cannot fill to e-SNLI and the explanations (grounded QA 18.4% against Gemini's 28%, explanations 17.5% against 8%).
+Drawn, within 0.6 points of each (`drawn-mix3.txt`); every marked text gives its turns, no marker left in a turn
+(`marks-mix3.txt`). `data/mix/mix3-held.json`: 14 held-out sets (Tatoeba's out). No run yet.
+
 **A third review of the design's speed, adopted (21 November; the review `docs/reviews/2026-11-20-design-perf-3.md`,
 the review of its patches `docs/reviews/2026-11-20-perf3-patches-review.md`; D157-D160; the user: "Have these investigated
 same as the prior performance improvements", "Proof them all at once").** Six items, each built as a patch against `0b22fae`

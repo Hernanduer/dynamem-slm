@@ -251,7 +251,8 @@ the one before, whose checkpoints are the branch points: 14,000 steps (the first
 text, dialogues and instructions are given as the turns they are, and pages, lessons and loose lines are
 asked for as that (`slm.stories.PARTS`). Branch `v2/mix` (D167, under test): each source is drawn by its share of
 the tokens (`slm.stories.SHARES`), `data/mix/mix2-train.txt` marks its turns (`<|reply|>`, `<|user|>`) and adds
-FairytaleQA, and every evaluation scores each source's held-out text (`--held`, the `-held.json` beside the corpus).
+FairytaleQA, `data/mix/mix3-train.txt` adds e-SNLI, QASC, SocialIQA, wiki articles, Cosmopedia and TinyStories-Instruct
+(Tatoeba out), and every evaluation scores each source's held-out text (`--held`, the `-held.json` beside the corpus).
 
 `train.py --gpu-gb` (default 11) caps the GPU memory a run may hold: a run that grows past the
 card's own memory slows more than tenfold instead of failing.
