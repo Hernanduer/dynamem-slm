@@ -4849,8 +4849,12 @@ def test_a_number_from_memory_is_written_first_and_worked_with_the_question_s():
                             prefix = f"{a} {op} {b}, "
                             assert v != n and t.answer.startswith(prefix)
                             tail = t.answer[len(prefix):]
-                            res_at = len(tok.enc(prefix))
+                            ans_ids, tail_ids = tok.enc(t.answer), tok.enc(tail)
+                            n_pre = len(tok.enc(prefix))
+                            res_at = next(j for j in (n_pre, n_pre - 1) if j >= 0 and ans_ids[j:j + len(tail_ids)] == tail_ids)
                             assert [k for k, _ in chains] == [res_at]
+                            assert t.toks[t.start + res_at : t.start + res_at + len(tail_ids)] == tail_ids
+                            assert t.toks[t.start + res_at] != T.EOT
                             chain, spots = t.trace[res_at], t.spots[res_at]
                             assert len(chain) == len(spots) == L + 1 + (form == "if")
                             assert tail == ("yes" if holds else "no") if form == "holds" else chain[-1] == tuple(tok.enc("yes" if holds else "no")[:SLOTS])

@@ -92,9 +92,11 @@ def main():
                         pos = [start - len(t.toks) - 1 + t.start + k for k in range(tail, len(t.answer))]
                         last_ok[name] += not wrong[b][pos].any().item()
                     else:  # mem_math: the final answer (after '= ' or ', ') and the recalled expression before it
-                        sep = "= " if " = " in t.answer else ", "
-                        prefix = t.answer.rsplit(sep, 1)[0] + sep
-                        pre_toks = len(tok.enc(prefix))
+                        sep = " = " if " = " in t.answer else ", "
+                        left, right = t.answer.rsplit(sep, 1)
+                        ans_ids, tail_ids = tok.enc(t.answer), tok.enc(right)
+                        n_pre = len(tok.enc(left + sep))
+                        pre_toks = next((j for j in (n_pre, n_pre - 1) if j >= 0 and ans_ids[j:j + len(tail_ids)] == tail_ids), n_pre)
                         ans_toks = len(t.toks) - t.start - 1
                         base_pos = start - len(t.toks) - 1 + t.start
                         last_ok["mem_math_expr"] += not wrong[b][base_pos : base_pos + pre_toks].any().item()

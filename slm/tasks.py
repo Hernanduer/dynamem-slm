@@ -2888,11 +2888,12 @@ def t_mem_math(w):
         pa = place(w, answer, 0, a)
         pb = place(w, answer, len(f"{a} {op} "), b)
         cols = lesser(a, b, pa and (start + pa[0], start + pa[1]), pb and (start + pb[0], start + pb[1]))
-        res_at = len(w.tok.enc(f"{a} {op} {b}, "))
-        if cols:
+        prefix = f"{a} {op} {b}, "
+        pt = place(w, answer, len(prefix), answer[len(prefix):])
+        if cols and pt:
             last = [yn(holds)] * (form == "if")
             if fits(len(cols[0]) + len(last)):
-                env.think(cols[0] + last, res_at, cols[1] + [QUIET] * len(last))
+                env.think(cols[0] + last, pt[0], cols[1] + [QUIET] * len(last))
         return answer
     return prompt, policy
 
