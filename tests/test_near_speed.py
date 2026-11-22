@@ -2,14 +2,19 @@
 reads (21 November: a review's T4, docs/reviews/2026-11-19-speed-gemini-neon.md; build/speedv2/near-VERIFY.md). Each
 rewrite is held against the code it replaces, kept behind its switch, in 64 bits on the CPU: the same numbers and the
 same gradients, to the bit where the same sums are added in the same order, else to 1e-12."""
+import random
+
 import pytest
 import torch
 import torch.nn.functional as F
 
 import slm.memory as memory
-from slm.model import SLM, Config
+from slm.model import SLM, Config, _shift
+from slm.tok import PAD, VOCAB
 
 NEAR = dict(expand=256, active=8, words=50, in_proj=True, no_m=True, small_emb=True, near=True)
+FULL = dict(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, kv_heads=2,
+            n_pre=2, no_m=True, small_emb=True, after_spot=True, qk_norm=True, cap=12, near=True)  # (tests/test_core.py's training model)
 
 
 def small(**kw):
@@ -28,6 +33,89 @@ def lively(cfg):
         m.passes.normal_(std=0.03)
         m.mem.gate.bias.fill_(1.0)  # most tokens write
     return m
+
+
+def thoughtful(cfg):
+    """A lively model that says thoughts and reads them back (tests/test_core.py's)."""
+    m = lively(cfg)
+    with torch.no_grad():
+        m.says.weight.normal_(std=0.5)
+        m.says.bias.fill_(-0.3)
+        m.fed.normal_(std=0.5)
+        if cfg.point:
+            m.aimed.normal_(std=0.5)
+    return m
+
+
+def places(B, R, T, C, share=0.15):
+    """Random places for passes to point at, as the data packs them (tests/test_core.py's)."""
+    out = torch.full((B, R, 2, T), -1)
+    for b, r, p in (torch.rand(B, R, T) < share).nonzero().tolist():
+        if p >= 2:
+            lo = max((p - 1) // C - 1, 0) * C
+            first = random.Random(b * 1000 + r * 100 + p).randint(lo, p - 1)
+            out[b, r, :, p] = torch.tensor([first, random.Random(p).randint(first, p - 1)])
+    return out
+
+
+def training_batch(R=2):
+    """A batch of four conversations of four chunks as training gives it, sets found from `loads` (`compact_sets`): two sets
+    in different chunks of a row, one in the first chunk; one in the last chunk (which training does not write); none; two
+    in one chunk of a row. Thoughts past `max_loops` and places pointed at."""
+    from slm.data import loads
+    torch.manual_seed(0)
+    idx = torch.randint(0, 256 + 50, (4, 64))
+    idx[idx >= 256] += VOCAB - 256
+    idx[2, 40:] = PAD
+    sheets, load_at = torch.randint(1, 256, (4, 2, 32)), torch.tensor([[5, 40], [20, 55], [-1, -1], [33, 38]])
+    sheets[0, 1, 16:], sheets[1, 1, 10:], sheets[2], sheets[3, 0, 20:] = PAD, PAD, PAD, PAD
+    weight, think = torch.rand(4, 64, dtype=torch.double) * (idx != PAD), torch.rand(4, 64) < 0.3
+    thoughts = torch.where(torch.rand(4, R + 3, 2, 64) < 0.15, torch.randint(0, 256, (4, R + 3, 2, 64)), -1)
+    thoughts[..., 1, :] = torch.where(thoughts[..., 0, :] >= 0, thoughts[..., 1, :], -1)
+    points = torch.full((4, R + 3, 2, 64), -1)
+    points[:, :R] = places(4, R, 64, 16)
+    return dict(idx=idx, weight=weight, think=think, sheets=sheets, load_at=load_at, thoughts=thoughts, points=points, loads=loads(load_at))
+
+
+def one_step(m, batch, counted=(), **switches):
+    """`SLM.loss` as training calls it and its backward, with `switches` set on the model or its overlay for the call (and
+    put back after). counted: names of the overlay's methods whose calls are counted. -> the loss, every gradient, the counts."""
+    owners = {k: m.mem if hasattr(m.mem, k) else m for k in switches}
+    before = {k: getattr(o, k) for k, o in owners.items()}
+    calls = dict.fromkeys(counted, 0)
+
+    def count(name):
+        f = getattr(m.mem, name)
+        def run(*a, **kw):
+            calls[name] += 1
+            return f(*a, **kw)
+        return run
+
+    try:
+        for k, o in owners.items():
+            setattr(o, k, switches[k])
+        for name in counted:
+            setattr(m.mem, name, count(name))
+        m.train()
+        m.zero_grad()
+        torch.manual_seed(1)  # the same positions explore each time
+        b = batch
+        out = m.loss(b["idx"], b["weight"], b["think"], b["sheets"], b["load_at"], 0.5, thoughts=b["thoughts"], slot_weight=3.0, write_cost=0.3,
+                     block=50, points=b["points"], point_weight=5.0, loads=b["loads"])[0]
+        out.backward()
+        return out.item(), {name: p.grad.clone() for name, p in m.named_parameters() if p.grad is not None}, calls
+    finally:
+        for k, o in owners.items():
+            setattr(o, k, before[k])
+        for name in counted:
+            delattr(m.mem, name)
+
+
+def same_step(a, b):
+    """Two `one_step`s give the same loss and the same gradients, to rounding (64 bits)."""
+    assert a[0] == pytest.approx(b[0], rel=1e-12, abs=1e-12) and a[1].keys() == b[1].keys()
+    for name, grad in a[1].items():
+        assert torch.allclose(grad, b[1][name], rtol=1e-10, atol=1e-12), name
 
 
 def coded(mem, B=3, C=16, seed=1):
@@ -94,3 +182,60 @@ def test_the_overlaps_of_a_chunks_writes_by_symmetry_are_the_same_numbers():
         mem.near_half = memory.Overlay.near_half
     assert same(before, after)
     assert after[2].abs().max() > 1e-3 and all(x.abs().max() > 1e-6 for x in after[4:])  # something is read, and every gradient is there
+
+
+def test_pass_0_reads_its_chunks_writes_from_the_overlaps_inside_found():
+    """(A2) `Overlay.near_reuse`: a token's pass-0 code is the key of the write one place on (`forward`'s `_shift`), so its
+    overlaps with the writes before it are a row of `inside`'s, and pass 0 reads with them (`nearby_first`): only a chunk's
+    last token is looked up. The read is `nearby`'s to the bit (the same products added in the same order), with the overlaps
+    found in full or by symmetry; the gradients come back through `inside`'s overlaps, the same to rounding."""
+    mem = lively(small(**NEAR)).mem
+    mem.fast_near = True
+    B, n, C = 2, 3, 16
+    torch.manual_seed(3)
+    q = F.normalize(torch.randn(B, n * C, 32, dtype=torch.double), dim=-1)
+    q[:, 20], q[:, 30], q[:, 33] = q[:, 17], q[:, 17], q[:, 47]  # keys written again, in one chunk and across chunks
+    q[:, 21] = F.normalize(q[:, 17] + 0.03 * torch.randn(B, 32, dtype=torch.double), dim=-1)
+    idx, val = (t.detach() for t in mem.code(q))
+    val = val.clone().requires_grad_()
+    fold, one = (lambda t: t.unflatten(1, (n, C))), (lambda t: t.flatten(0, 1))
+    kz = (one(fold(_shift(idx))), one(fold(_shift(val))))  # the write keys: the token before, the empty code first
+    z = (one(fold(idx)), one(fold(val)))                    # pass 0's codes
+    v = torch.randn(B * n, C, 16, dtype=torch.double, requires_grad=True)
+    g = torch.rand(B * n, C, 1, dtype=torch.double, requires_grad=True)
+    back = (0.1 * torch.randn(B * n, C, 16, dtype=torch.double)).requires_grad_()
+    kq = one(fold(_shift(q)))
+
+    def read(reuse, half):
+        mem.near_reuse, mem.near_half = reuse, half
+        *near, both = mem.inside(kq, kz, v, g, back, keep=True)
+        assert (both is not None) == reuse
+        got = mem.nearby_first(z, *near, both) if reuse else mem.nearby(z, *near)
+        loss = (got * torch.arange(got.numel(), dtype=torch.double).view_as(got).sin()).sum()
+        return got, torch.autograd.grad(loss, (val, v, g, back))
+
+    try:
+        for half in (False, True):
+            (a, da), (b, db) = read(False, half), read(True, half)
+            assert torch.equal(a, b) and a.abs().max() > 1e-3
+            assert same(da, db) and all(x.abs().max() > 1e-6 for x in db)
+        mem.fast_near = False  # the table (scoring): nothing to reuse
+        assert mem.inside(kq, kz, v, g, back, keep=True)[3] is None
+    finally:
+        mem.near_reuse, mem.near_half, mem.fast_near = memory.Overlay.near_reuse, memory.Overlay.near_half, False
+
+
+def test_a_training_step_with_the_quicker_reads_inside_a_chunk_is_the_same():
+    """A whole training step (`SLM.loss` and its backward, sets loaded as training finds them, chains past `max_loops`)
+    with each rewrite of the read inside a chunk on and off: the same loss and gradients to rounding, and each rewrite's
+    path is taken where it is on (A2: pass 0 by `nearby_first`)."""
+    m = thoughtful(small(**FULL))
+    m.mem.fast_crowd = m.mem.fast_near = True  # as train.py sets them
+    batch = training_batch()
+    plain = one_step(m, batch, ("nearby_first",), near_half=False, near_reuse=False)
+    assert plain[2]["nearby_first"] == 0
+    for switch in ("near_half", "near_reuse"):
+        got = one_step(m, batch, ("nearby_first",), **{"near_half": False, "near_reuse": False, switch: True})
+        same_step(plain, got)
+        assert bool(got[2]["nearby_first"]) == (switch == "near_reuse")
+    same_step(plain, one_step(m, batch, near_half=True, near_reuse=True))

@@ -891,6 +891,7 @@ class SLM(nn.Module):
         place = F.rms_norm(x, x.shape[-1:]) if c.point and (keyed or reads) else None  # what stands at each position, for a pass to point at
         keys = self.spots(place) if c.point and keyed else None
         near, one = None, lambda t: t.flatten(0, 1)  # every chunk a batch entry of its own
+        both0 = None  # (pass 0, `Overlay.near_reuse`) the overlaps of the chunks' writes with one another, which pass 0 reads with (`nearby_first`)
         if sets is not None and not overlay:
             sets = None
         active, real = torch.ones(B, T, dtype=torch.bool, device=dev), idx != PAD
@@ -993,12 +994,16 @@ class SLM(nn.Module):
                         back = self.mem.recall(kz, seen, shared)
                         if sets is not None:
                             back = back + (sets.loaded(self.mem, kz, n) if isinstance(sets, Loaded) else self._loaded(kz, sets, load_at, n))
-                        near = (*self.mem.inside(one(kq), self.mem.each(kz, one), one(v), one(g), one(back)), self.mem.each(kz, one))  # ... and the writes' codes, for `beyond`
+                        *near, both0 = self.mem.inside(one(kq), self.mem.each(kz, one), one(v), one(g), one(back), keep=True)
+                        near = (*near, self.mem.each(kz, one))  # ... and the writes' codes, for `beyond`
                 z = self.mem.each(z, fold)
                 parts = [self.mem.recall(z, seen, shared)]  # what the overlay as each chunk sees it returns, ...
                 if sets is not None:  # ... the sets loaded in the chunk so far, ...
                     parts.append(sets.loaded(self.mem, z, n) if isinstance(sets, Loaded) else self._loaded(z, sets, load_at, n))
-                if near is not None:  # ... and the chunk's own writes so far: through `o` once
+                if near is not None and both0 is not None:  # ... and the chunk's own writes so far (pass 0: from `inside`'s overlaps), ...
+                    parts.append(self.mem.nearby_first(self.mem.each(z, one), *near[:3], both0).unflatten(0, (B, n)))
+                    both0 = None
+                elif near is not None:  # ... through `o` once
                     parts.append(self.mem.nearby(self.mem.each(z, one), *near[:3]).unflatten(0, (B, n)))
                 got = self.mem.out(fold(q), parts)
                 if r and c.mem_gate:  # (E2) a pass after the first: the read counts where the token's gate opens

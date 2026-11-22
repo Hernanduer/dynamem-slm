@@ -366,13 +366,14 @@ class Overlay(nn.Module):
         return _Pairs.apply(wide(val).flatten(), written, start, n, listed, C, A).view(len(idx), C)
 
     @exact
-    def inside(self, kq, z, v, g, back):
+    def inside(self, kq, z, v, g, back, keep=False):
         """`near`: one chunk's own writes as the tokens inside it can read them, prepared once for
         every pass. kq (N, C, dk), z sparse codes (N, C, active), v (N, C, dv), g (N, C, 1): the
         chunk's writes, as `consolidate` takes them; back (N, C, dv): what each write's key
         returns from the overlay as the chunk finds it.
         -> the write keys as a table (N, keys, C), a weight for each reader and write (N, C, C),
-        and what each write adds along its key (N, C, dv): for `nearby`.
+        and what each write adds along its key (N, C, dv): for `nearby`. keep: and fourth the
+        writes' overlaps with one another (N, C, C), for pass 0's read (`nearby_first`), or None.
 
         Why. The overlay is written when a chunk ends, so a fact told and asked for inside one
         chunk of 128 tokens was not in it: the model answered "<load>", the call for an entry
@@ -415,7 +416,29 @@ class Overlay(nn.Module):
         upto = (both.abs() * g.transpose(1, 2)).cumsum(-1)  # [s, j]: the gated writes up to j that share s's key
         crowd = F.pad(upto[..., :-1], (1, 0)).clamp(min=1.0)                       # [s, t]: ... before token t
         weigh = (2 * torch.sigmoid(wide(self.eta)) * g / crowd).transpose(1, 2).tril(-1)  # [t, s]: nothing from itself or from later
+        if keep:  # (`forward`'s pass 0, `nearby_first`: with `fast_near` and `near_reuse`, the overlaps; else None)
+            return table, weigh, wide(err), both if self.fast_near and self.near_reuse else None
         return table, weigh, wide(err)
+
+    near_reuse = True  # with `fast_near`: pass 0 reads its chunk's writes from `inside`'s overlaps (`nearby_first`; train.py --no-near-reuse:
+                       # found again, as until 21 November)
+
+    @exact
+    def nearby_first(self, z, table, weigh, err, both):
+        """`nearby` at pass 0 of `forward` (`fast_near`), from `inside(keep=True)`'s overlaps of the writes with one another, both
+        (N, C, C). z: pass 0's codes (N, C, active), whose shift by one place the writes' keys are (`forward`: the write of
+        place t + 1 is keyed by token t's pass-0 code, the same numbers), so token t's overlap with write s is both[t + 1, s]:
+        found already for every token but the last of a chunk, whose overlaps (a token a chunk, the writes before it) are
+        found here (`overlap`). The writes at or after a token are left out (`tril`) as `nearby` leaves them. -> (N, C, dv).
+
+        `nearby` found every token's overlaps again, pass 0's `overlap` over every token of the batch (21 November: a review's
+        T4, part A2). The same numbers: both[t + 1, s] for s < t is the lower half of `inside`'s overlaps, the products of
+        token t + 1's keys with write s's added in the order of its keys, as `overlap` adds token t's (they are one code);
+        the gradient comes back through `inside`'s overlaps, the same sums in another order."""
+        (idx, val), (N, C) = z, weigh.shape[:2]
+        dev = idx.device
+        last = self.overlap(idx[:, -1], val[:, -1], torch.arange(N, device=dev), table, torch.full((N,), C - 1, dtype=torch.long, device=dev))
+        return (torch.cat((both[:, 1:], last[:, None]), 1).tril(-1) * weigh) @ err
 
     @exact
     def inside_now(self, buf, errs):
