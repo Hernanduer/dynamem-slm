@@ -10,14 +10,11 @@ pairs' count (`_Pairs.blocks`, a `.tolist()`: the host waits for the card at eve
 with about thirty launches a call (21 November: N306, the read inside a chunk 8.9% of a second-stage task step, overlap and
 its backward 7.7%; a review's T4, part B). Here nothing waits and nothing is kept for a pair:
 
-  forward   one program a token: its row of C sums in registers, its keys one after the other, each key's run BLOCK_J
-            entries at a time. A key of a token shares a place with at most one entry of its run (a write's keys are all
-            different), so each place gets one product a key, in the order of the token's keys: the order in which the
-            CPU's index_add_ adds `_Pairs`' products (the card's adds them in no fixed order). Each row is written whole.
-  backward  one program a token. The gradient of each of its code's weights, sum_j grad[k, place(j)] * written[j], in
-            registers (BLOCK_J partial sums, then added up: another order than `_Pairs`'); that of each write it shares a
-            key with, grad[k, place(j)] * val[k, a], added into the write's place by an atomic add (a write is shared by a
-            few tokens of its chunk; `_Pairs` adds them with index_add_, atomic on the card too).
+  forward   one program a token, vectorised over all `A` keys (`BLOCK_A`) and `BLOCK_J` run entries at a time. Each block
+            scatters `val * written` into its own C-element output row with relaxed L1-cached `tl.atomic_add` (avoiding an
+            O(BLOCK_J * C) register comparison matrix), using a bitmask when C is a power of two.
+  backward  one program a token, the same `(BLOCK_A, BLOCK_J)` tiling. The gradient of each code weight stays in registers
+            and is written once; that of each write it shares a key with is added by relaxed `tl.atomic_add`.
 
 Both are custom operators (torch.library.triton_op), so torch.compile traces them into a graph (`SLM.quick_thin_near`).
 The same numbers as `_Pairs` to rounding (tests/test_near_speed.py: in 64 bits against the CPU's `_Pairs`)."""
@@ -26,76 +23,92 @@ import triton
 import triton.language as tl
 from torch.library import triton_op, wrap_triton
 
-BLOCK_J = 16  # a key's run is taken this many entries at a time (2 to 6 entries a key once codes have spread; up to C)
+BLOCK_J = 8  # entries of each key's run taken per step across all `A` keys (32 * 8 = 256 lanes for 4 warps at A = 32)
 
 
 @triton.jit
-def _forward(val, written, start, count, listed, out, C, A, BLOCK_C: tl.constexpr, BLOCK_J: tl.constexpr):
+def _forward(val, written, start, count, listed, out,
+             C: tl.constexpr, A: tl.constexpr, BLOCK_A: tl.constexpr, BLOCK_J: tl.constexpr, POW2_C: tl.constexpr):
     k = tl.program_id(0)
-    cols = tl.arange(0, BLOCK_C)
-    lanes = tl.arange(0, BLOCK_J)
-    acc = tl.zeros([BLOCK_C], dtype=out.dtype.element_ty)
-    for a in range(A):
-        e = k * A + a
-        first = tl.load(start + e)
-        n = tl.load(count + e)
-        vq = tl.load(val + e)
-        for j0 in range(0, n, BLOCK_J):
-            m = j0 + lanes < n
-            j = first + j0 + lanes
-            w = tl.load(written + j, mask=m, other=0.0)
-            place = tl.load(listed + j, mask=m, other=0) % C
-            hit = (place[:, None] == cols[None, :]) & m[:, None]
-            acc += tl.sum(tl.where(hit, (vq * w)[:, None], 0.0), axis=0)  # (a place: one product of this key, or none)
-    tl.store(out + k * C + cols, acc, mask=cols < C)
+    a = tl.arange(0, BLOCK_A)
+    am = a < A
+    e = k * A + a
+    first = tl.load(start + e, mask=am, other=0)
+    n = tl.load(count + e, mask=am, other=0)
+    vq = tl.load(val + e, mask=am, other=0.0)
+    max_n = tl.max(n, axis=0)
+    row_base = k * C
+    offs = tl.arange(0, BLOCK_J)
+    for j0 in range(0, max_n, BLOCK_J):
+        st = j0 + offs[None, :]
+        m = (st < n[:, None]) & am[:, None]
+        j = first[:, None] + st
+        w = tl.load(written + j, mask=m, other=0.0)
+        raw = tl.load(listed + j, mask=m, other=0)
+        place = (raw & (C - 1)).to(tl.int32) if POW2_C else (raw % C).to(tl.int32)
+        tl.atomic_add(out + row_base + place, vq[:, None] * w, mask=m, sem="relaxed")
 
 
 @triton.jit
-def _backward(grad, val, written, start, count, listed, d_val, d_written, C, A,
-              NEED_VAL: tl.constexpr, NEED_WRITTEN: tl.constexpr, BLOCK_J: tl.constexpr):
+def _backward(grad, val, written, start, count, listed, d_val, d_written,
+              C: tl.constexpr, A: tl.constexpr, BLOCK_A: tl.constexpr, BLOCK_J: tl.constexpr, POW2_C: tl.constexpr,
+              NEED_VAL: tl.constexpr, NEED_WRITTEN: tl.constexpr):
     k = tl.program_id(0)
-    lanes = tl.arange(0, BLOCK_J)
-    for a in range(A):
-        e = k * A + a
-        first = tl.load(start + e)
-        n = tl.load(count + e)
-        vq = tl.load(val + e)
-        acc = tl.zeros([BLOCK_J], dtype=d_val.dtype.element_ty)
-        for j0 in range(0, n, BLOCK_J):
-            m = j0 + lanes < n
-            j = first + j0 + lanes
-            place = tl.load(listed + j, mask=m, other=0) % C
-            g = tl.load(grad + k * C + place, mask=m, other=0.0)
-            if NEED_VAL:
-                acc += g * tl.load(written + j, mask=m, other=0.0)
-            if NEED_WRITTEN:
-                tl.atomic_add(d_written + j, g * vq, mask=m, sem="relaxed")
+    a = tl.arange(0, BLOCK_A)
+    am = a < A
+    e = k * A + a
+    first = tl.load(start + e, mask=am, other=0)
+    n = tl.load(count + e, mask=am, other=0)
+    vq = tl.load(val + e, mask=am, other=0.0)
+    max_n = tl.max(n, axis=0)
+    row_base = k * C
+    offs = tl.arange(0, BLOCK_J)
+    acc = tl.zeros([BLOCK_A, BLOCK_J], dtype=d_val.dtype.element_ty)
+    for j0 in range(0, max_n, BLOCK_J):
+        st = j0 + offs[None, :]
+        m = (st < n[:, None]) & am[:, None]
+        j = first[:, None] + st
+        raw = tl.load(listed + j, mask=m, other=0)
+        place = (raw & (C - 1)).to(tl.int32) if POW2_C else (raw % C).to(tl.int32)
+        g = tl.load(grad + row_base + place, mask=m, other=0.0)
         if NEED_VAL:
-            tl.store(d_val + e, tl.sum(acc, axis=0))
+            acc += g * tl.load(written + j, mask=m, other=0.0)
+        if NEED_WRITTEN:
+            tl.atomic_add(d_written + j, g * vq[:, None], mask=m, sem="relaxed")
+    if NEED_VAL:
+        tl.store(d_val + e, tl.sum(acc, axis=1), mask=am)
 
 
-def _cols(C):
-    return max(16, triton.next_power_of_2(int(C)))  # (int: a size compiled as open is fixed here; C never changes)
+def _shape(C, A):
+    C, A = int(C), int(A)
+    block_a = max(1, triton.next_power_of_2(A))
+    pow2_c = C > 0 and (C & (C - 1)) == 0
+    warps = 4 if block_a * BLOCK_J >= 128 else 2
+    return C, A, block_a, pow2_c, warps
 
 
 @triton_op("slm::overlap", mutates_args=())
 def _overlap(val: torch.Tensor, written: torch.Tensor, start: torch.Tensor, count: torch.Tensor, listed: torch.Tensor, C: int, A: int) -> torch.Tensor:
+    C, A, block_a, pow2_c, warps = _shape(C, A)
     K = val.shape[0] // A
-    out = val.new_empty(K * C)
+    out = val.new_zeros(K * C)
     if K:
-        wrap_triton(_forward)[(K,)](val, written, start, count, listed, out, C, A, BLOCK_C=_cols(C), BLOCK_J=BLOCK_J)
+        wrap_triton(_forward)[(K,)](val, written, start, count, listed, out,
+                                    C=C, A=A, BLOCK_A=block_a, BLOCK_J=BLOCK_J, POW2_C=pow2_c, num_warps=warps)
     return out
 
 
 @triton_op("slm::overlap_back", mutates_args=())
 def _overlap_back(grad: torch.Tensor, val: torch.Tensor, written: torch.Tensor, start: torch.Tensor, count: torch.Tensor, listed: torch.Tensor,
                   C: int, A: int, need_val: bool, need_written: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    C, A, block_a, pow2_c, warps = _shape(C, A)
     K = val.shape[0] // A
     d_val = torch.empty_like(val) if need_val else val.new_empty(1)  # (one number where none is wanted: no empty pointer for Triton)
     d_written = torch.zeros_like(written) if need_written else written.new_empty(1)
     if K and (need_val or need_written):
-        wrap_triton(_backward)[(K,)](grad, val, written, start, count, listed, d_val, d_written, C, A,
-                                     NEED_VAL=need_val, NEED_WRITTEN=need_written, BLOCK_J=BLOCK_J)
+        wrap_triton(_backward)[(K,)](grad, val, written, start, count, listed, d_val, d_written,
+                                     C=C, A=A, BLOCK_A=block_a, BLOCK_J=BLOCK_J, POW2_C=pow2_c,
+                                     NEED_VAL=need_val, NEED_WRITTEN=need_written, num_warps=warps)
     return d_val, d_written
 
 
