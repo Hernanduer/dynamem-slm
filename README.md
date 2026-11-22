@@ -245,12 +245,13 @@ evaluation. A checkpoint from before a change of the model runs as it was.
 
 The runs from 21 November (`runs/diag/v2-run.sh`, on a mixed text): the schedule in four parts, each carried on from
 the one before, whose checkpoints are the branch points: 14,000 steps (the first stage), to 16,000, to 22,000 (with
-`--adapt-by answers`), and the fall to 26,000, all with `--words` the 8,192-word list and
-`--stories data/mix/mix1-train.txt`. The short test schedule before (the tests of 18-20 November):
-`--steps 36000 --stop-at 12000`, then `--resume RUN/model.pt --steps 2000`. On that
-text, dialogues and instructions are given as the turns they are, and pages, lessons and loose lines are
-asked for as that (`slm.stories.PARTS`). Every evaluation also scores each source's held-out text (`--held`, the
-`-held.json` beside the corpus, as `data/mix/mix1-held.json`).
+`--adapt-by answers`), and the fall to 26,000, with `--words runs/diag/words/16384-endings.txt` (`slm.tok.ENDINGS`:
+regular endings as tokens of their own) and `--stories data/mix/mix5-train.txt` (or the older `8193-plural.txt` and
+`mix1-train.txt` control). The short test schedule before (the tests of 18-20 November):
+`--steps 36000 --stop-at 12000`, then `--resume RUN/model.pt --steps 2000`. On mixed
+text, dialogues, instructions and QA are given as the turns they are (`<|reply|>`, `<|user|>`), pages, lessons and loose lines are
+asked for as that (`slm.stories.PARTS`), each source is drawn by its share of the tokens (`slm.stories.SHARES`), and every evaluation
+scores each source's held-out text (`--held`, the `-held.json` beside the corpus, as `data/mix/mix5-held.json`).
 
 `train.py --gpu-gb` (default 11) caps the GPU memory a run may hold: a run that grows past the
 card's own memory slows more than tenfold instead of failing.

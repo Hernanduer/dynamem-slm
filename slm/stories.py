@@ -4,6 +4,7 @@
 
 The corpus is one text file of stories separated by <|endoftext|> (the TinyStories layout).
 """
+import bisect
 import mmap
 import os
 import re
@@ -42,7 +43,42 @@ COMMON = 400  # words listed before this rank are too common to make a topic
 # textbooks, of 60,000 texts of 12 sentences that have nothing to do with each other and of 11,606 pieces of books and
 # of film talk, so that it did not ask for a story only. (The manifest counts the last three together: the first textbook,
 # text 623,069, was found by reading the texts around it.)
-PARTS = {700181: ((449980, "story"), (560005, "talk"), (611463, "ask"), (623069, "page"), (640180, "lesson"), (700181, "lines"))}  # TinyStories and SimpleStories; TinyDialogues; TinyHelen's instructions, its film talk and books in pieces, its textbooks in pieces; Tatoeba's sentences, 12 a text (the file's last text is empty: 700,180 texts)
+PARTS = {700181: ((299980, "story"), (449980, "story"), (560005, "talk"), (611463, "ask"), (623069, "page"), (640180, "lesson"), (700181, "lines")),
+         652632: ((299980, "story"), (449980, "story"), (560005, "talk"), (610434, "ask"), (622040, "page"), (639151, "lesson"), (649151, "lines"), (652632, "qa")),
+         986231: ((299980, "story"), (449980, "story"), (560005, "talk"), (610434, "ask"), (622040, "page"), (639151, "lesson"), (642631, "qa"), (842631, "qa"), (843611, "qa"), (861674, "qa"), (867364, "page"), (869541, "page"), (886754, "lesson"), (986231, "story")),
+         1109135: ((299980, "story"), (449980, "story"), (560005, "talk"), (610434, "ask"), (622040, "page"), (639151, "lesson"), (642631, "qa"), (842631, "qa"), (849550, "qa"), (882485, "qa"), (891573, "qa"), (895590, "qa"), (903818, "page"), (969807, "page"), (1009701, "lesson"), (1109135, "story")),
+         1098350: ((299980, "story"), (449980, "story"), (560005, "talk"), (610434, "ask"), (622040, "page"), (639151, "lesson"), (642631, "qa"), (842631, "qa"), (849550, "qa"), (882485, "qa"), (891573, "qa"), (895590, "qa"), (959626, "page"), (998916, "lesson"), (1098350, "story"))}  # TinyStories; SimpleStories; TinyDialogues; TinyHelen's instructions, its film talk and books in pieces, its textbooks in pieces; Tatoeba's sentences, 12 a text (the file's last text is empty: 700,180 texts)
+# Each part's share of the open text's tokens, and its tokens a text as `story_conv` lays a text out (21 November, D167; the
+# user: "Rebalance bucket sampling ... e.g., ~25% TinyStories, 20% SimpleStories, 25% TinyDialogues, 18-20% TinyHelen
+# instructions, 8% lessons/pages, <=2% Tatoeba"). A text is drawn from a part drawn by share / tokens a text, then evenly
+# within it (`pick`). Until then texts were drawn evenly over the file, so a part's share of the tokens was its share of
+# the texts times its length: 37.6, 27.7, 19.1, 4.8, 2.9, 3.3 and 4.6% (build/mixw/shares-mix1.txt, 2,000 texts a part;
+# its tokens a text below). Pages and lessons share their 8% as they shared their tokens before.
+SHARES = {700181: ((25.0, 232.4), (20.0, 342.7), (25.0, 322.0), (20.0, 174.1), (3.75, 471.7), (4.25, 358.7), (2.0, 142.0)),
+          # mix2 (D167): the same, less a point from each kind of story and one from Tatoeba, now 10,000 texts, for 3% of
+          # FairytaleQA, 3,480 texts of a passage and its questions (only 32.8 of a text's 433 tokens are answered: the rest is
+          # read); its tokens a text from build/mixw/shares-mix2.txt. Proposed by main, adopted by the user (D168).
+          652632: ((24.0, 232.4), (19.0, 342.7), (25.0, 322.0), (20.0, 172.1), (3.75, 471.4), (4.25, 358.8), (1.0, 141.5), (3.0, 432.9)),
+          # mix3 (D170, D171): mix2 less Tatoeba, with e-SNLI, QASC, SocialIQA, TinyHelen's wiki, Simple English Wikipedia,
+          # Cosmopedia's young_children (openstax, stanford) and TinyStories-Instruct; tokens a text from build/mixw/shares-mix3.txt.
+          # Gemini's groups where the data allows (stories 30, dialogues 20, instructions 14); a small source at about 5 passes in
+          # 26,000 steps at most (FairytaleQA kept at its adopted 3%); what SQuAD v2, BoolQ and the small QA sets cannot fill
+          # goes to e-SNLI (to 14%) and the explanations (to 17.5%). Proposed by main, to be adopted by the user.
+          986231: ((9.0, 232.4), (15.0, 342.7), (20.0, 322.0), (14.0, 172.1), (2.6, 471.4), (3.5, 358.8), (3.0, 428.2), (14.0, 54.9), (0.2, 120.8), (1.2, 41.7), (1.5, 248.3), (1.0, 300.2), (9.0, 784.5), (6.0, 273.0)),
+          # mix4 (D174): mix3's sources gated again with the list they are trained with (runs/diag/words/16384-endings.txt, D173),
+          # SQuAD v2 and BoolQ in; tokens a text with that list (build/mixw/shares-mix4.txt). Gemini's groups where the data allows
+          # (stories 30, dialogues 20, instructions 14, SQuAD v2 + BoolQ 6), a small source at about 5 passes at most (FairytaleQA
+          # at 2%); QA 22.9%, the rest to the explanations. Proposed by main and adopted by the user, FairytaleQA at 2 (D175: "Drop
+          # fairytale to 2%, adopt the rest"): the shares are weights, so the 99 they sum to are drawn as a whole.
+          1109135: ((9.0, 242.0), (15.0, 356.9), (20.0, 297.3), (14.0, 165.8), (2.0, 444.4), (2.5, 335.4), (2.0, 361.2), (12.0, 54.3), (1.0, 104.6), (1.9, 37.1), (5.0, 386.8), (1.0, 173.2), (1.1, 231.0), (2.5, 365.7), (4.0, 710.7), (6.0, 282.4)),
+          # mix5 (21 November): mix4 less TinyHelen wiki (61% upstream 2-letter ALLCAPS entity redactions; its 1.1 shifted
+          # to e-SNLI +0.5 -> 12.5 and Simple English Wikipedia +0.6 -> 3.1), with SimpleWiki rebuilt to repair missing
+          # leading subjects and convert to standard ASCII, and Cosmopedia converted to standard ASCII (build/mixw/shares-mix5.txt).
+          1098350: ((9.0, 242.0), (15.0, 356.9), (20.0, 297.3), (14.0, 165.8), (2.0, 444.4), (2.5, 335.4), (2.0, 361.2), (12.5, 54.3), (1.0, 104.6), (1.9, 37.1), (5.0, 386.8), (1.0, 173.2), (3.1, 356.2), (4.0, 710.1), (6.0, 287.5))}
+DRAW = {n: [sum(s / t for s, t in shares[:k + 1]) for k in range(len(shares))] for n, shares in SHARES.items()}  # cumulative
+# A text that marks its turns (mix2, 21 November: the instructions with their reply apart, FairytaleQA's questions over a
+# passage): a line `<|reply|>` ends what the user says, a line `<|user|>` begins the user's next turn (`marked`).
+REPLY, NEXT = "<|reply|>", "<|user|>"
 # How a text that is no exchange is asked for: three plain ways, and the ways that name words of it. The words are words
 # of the 4,096-word list ("sentences" is in no list: nine bytes a request, so they are "lines").
 ASKED = {"story": (("tell a story", "write a story", "story"), ("tell a story about ",)),
@@ -55,9 +91,9 @@ ITEM = re.compile(r"\d+[.)]|[-*•] ")  # a line of a list
 
 
 def given(corpus, i):
-    """How text i of the corpus is given: "talk" (lines said in turn), "ask" (an instruction and what it gets), or as what
-    is asked for: "story", "page" (a piece of a book), "lesson", "lines" (sentences, each for itself). A corpus made with
-    `how` (a held-out file of one source, train.py --held) gives every text so."""
+    """How text i of the corpus is given: "talk" (lines said in turn), "ask" (an instruction and what it gets), "qa"
+    (questions over a passage, marked), or as what is asked for: "story", "page" (a piece of a book), "lesson", "lines"
+    (sentences, each for itself). A corpus made with `how` (a held-out file of one source, train.py --held) gives every text so."""
     if getattr(corpus, "how", None):
         return corpus.how
     for end, how in PARTS.get(len(corpus), ()):
@@ -90,10 +126,32 @@ def reply(lines):
     return 1 if len(lines) > 3 and 10 * len(asked & taken) > 3 * len(asked) else 2
 
 
+def marked(text):
+    """The turns of a text that marks them (`REPLY`, `NEXT`): [(what the user says, what is answered)], a turn without either
+    left out; None for a text that marks none."""
+    lines = text.split("\n")
+    if REPLY not in lines:
+        return None
+    turns, user, said, answer = [], [], [], False
+    for line in lines + [NEXT]:
+        if line == NEXT:
+            if user and said:
+                turns.append(("\n".join(user), "\n".join(said)))
+            user, said, answer = [], [], False
+        elif line == REPLY:
+            answer = True
+        else:
+            (said if answer else user).append(line)
+    return turns
+
+
 def pairs(r, text, how, tok):
-    """What the user says and what is answered, for a text given as `how`: one pair for an instruction and for a text that
-    is asked for, a pair for every two lines of a dialogue that are said one after the other (from its first line or its
-    second, drawn: either speaker is answered)."""
+    """What the user says and what is answered, for a text given as `how`: the turns a text marks (`marked`); one pair for
+    an instruction and for a text that is asked for, a pair for every two lines of a dialogue that are said one after the
+    other (from its first line or its second, drawn: either speaker is answered)."""
+    turns = marked(text)
+    if turns is not None:
+        return turns
     lines = text.split("\n")
     if how == "ask" and len(lines) > 1:
         cut = reply(lines)
@@ -147,6 +205,17 @@ def request(r, text, tok, how="story"):
     return about[int(4 * x) % len(about)] + " and ".join(r.sample(topics, min(len(topics), r.randint(1, 3))))
 
 
+def pick(r, corpus):
+    """The number of a text to draw: of a part drawn by its share of the tokens (`SHARES`), then evenly within it; evenly
+    over the file for a corpus whose parts have no shares."""
+    draw = DRAW.get(len(corpus))
+    if draw is None or getattr(corpus, "how", None):
+        return r.randrange(len(corpus))
+    k = bisect.bisect(draw, r.random() * draw[-1])
+    ends = PARTS[len(corpus)]
+    return r.randrange(ends[k - 1][0] if k else 0, ends[k][0])
+
+
 def story_conv(r, corpus, max_len, tok):
     """Open text as turns, filling max_len tokens; the last one is cut off where the room ends. A story (a page, a lesson,
     a text of lines) is one turn; a dialogue is a turn for every two of its lines and an instruction a turn of its own
@@ -155,7 +224,7 @@ def story_conv(r, corpus, max_len, tok):
     while n < max_len - 8:
         text = ""
         while not text:
-            i = r.randrange(len(corpus))
+            i = pick(r, corpus)
             text = corpus[i]
         for prompt, text in pairs(r, text, given(corpus, i), tok):
             if n >= max_len - 8:

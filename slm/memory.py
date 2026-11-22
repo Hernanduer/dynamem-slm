@@ -2,16 +2,43 @@
 `Overlay`, which owns addressing (`query`, `code`), recall (`read`, `pick`, `out`, the read inside a chunk: `inside`,
 `nearby`) and consolidation (`consolidate`, `plan`, `write`); the memory sets as training loads them (`Loaded`,
 `compact_sets`, `nearby_rows_scatter`); the memory of `SLM.step`, a token a call (`Pending`); and the custom autograd
-operations the memory uses (`_Top`, `_Shared`, `_Pairs`).
+operations the memory uses (`_Top`, `_Shared`, `_Pairs`; on the card `_Pairs`' sum by the Triton kernels of slm/overlap_kernel.py).
 Moved here unchanged from slm/model.py (20 November: docs/reviews/2026-11-20-cleanup-astra.md, item 1); every name is
 still importable from `slm.model`. `BLOCK` is read here: a test that changes it changes `slm.memory.BLOCK`."""
 import functools
+import os
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from .layers import RMSNorm, wide
+
+# `Overlay.overlap` on the card by the Triton kernels of slm/overlap_kernel.py where Triton is there, which nothing waits for
+# (21 November: a review's T4, part B); `_Pairs` on the CPU, and on the card with SLM_TRITON=0 or train.py --no-triton-overlap
+# (a test that changes it changes `slm.memory.TRITON`).
+TRITON = os.environ.get("SLM_TRITON", "1") != "0"
+_KERNELS = None  # slm.overlap_kernel once imported (`kernels`), False without Triton
+
+
+def kernels():
+    """slm.overlap_kernel, imported at the first call (Triton is imported with it), or None where Triton is not there or
+    `TRITON` is off."""
+    global _KERNELS
+    if not TRITON:
+        return None
+    if _KERNELS is None:
+        try:
+            from . import overlap_kernel
+        except ImportError:
+            overlap_kernel = False
+        _KERNELS = overlap_kernel
+    return _KERNELS or None
+
+
+def on_triton(t):
+    """Whether `Overlay.overlap` sums the pairs of tensors like t by the Triton kernels (t on the card, `TRITON`, Triton there)."""
+    return t.is_cuda and kernels() is not None
 
 
 def exact(f):
@@ -325,6 +352,8 @@ class Overlay(nn.Module):
         return (wide(self.recall((idx, val), codes)).abs() @ wide(g)).clamp(min=1.0)
 
     fast_near = False  # set by training (train.py): `inside` and `nearby` by matching keys (`overlap`)
+    near_half = True   # with `fast_near`: `inside` finds the overlaps of each write with the writes before it alone, and the rest
+                       # by symmetry (train.py --no-near-half: every pair found, as until 21 November)
 
     def keyed(self, z):
         """The writes of every chunk listed by key, for `overlap`. z: sparse codes (N, C, active).
@@ -353,7 +382,9 @@ class Overlay(nn.Module):
         count. The same products, added in another order (tests/test_core.py holds the two forms
         against each other in 64 bits). Training uses it from 18 November (the user: "Take the
         improved findings yes"); scoring and `step` keep the table, which is no slower there, so
-        that no score of an earlier checkpoint moves by a rounding."""
+        that no score of an earlier checkpoint moves by a rounding. On the card the pairs are
+        summed by Triton kernels (slm/overlap_kernel.py, `on_triton`; 21 November), which the host
+        does not wait for, elsewhere by `_Pairs`: the same numbers to rounding."""
         listed, first, counts, written, C, A = keyed
         key = (idx + own[:, None] * len(self.R)).flatten()
         start = first.index_select(0, key)
@@ -361,16 +392,20 @@ class Overlay(nn.Module):
             n = counts.index_select(0, key)  # the writes that share each of the tokens' keys
         else:                                # ... those of them that stand before the token: a key's writes are listed by place
             n = torch.searchsorted(listed, key * C + at.repeat_interleave(A)) - start
-        return _Pairs.apply(wide(val).flatten(), written, start, n, listed, C, A).view(len(idx), C)
+        val = wide(val).flatten()
+        if on_triton(val):
+            return kernels().overlap(val, written, start, n, listed, C, A).view(len(idx), C)
+        return _Pairs.apply(val, written, start, n, listed, C, A).view(len(idx), C)
 
     @exact
-    def inside(self, kq, z, v, g, back):
+    def inside(self, kq, z, v, g, back, keep=False):
         """`near`: one chunk's own writes as the tokens inside it can read them, prepared once for
         every pass. kq (N, C, dk), z sparse codes (N, C, active), v (N, C, dv), g (N, C, 1): the
         chunk's writes, as `consolidate` takes them; back (N, C, dv): what each write's key
         returns from the overlay as the chunk finds it.
         -> the write keys as a table (N, keys, C), a weight for each reader and write (N, C, C),
-        and what each write adds along its key (N, C, dv): for `nearby`.
+        and what each write adds along its key (N, C, dv): for `nearby`. keep: and fourth the
+        writes' overlaps with one another (N, C, C), for pass 0's read (`nearby_first`), or None.
 
         Why. The overlay is written when a chunk ends, so a fact told and asked for inside one
         chunk of 128 tokens was not in it: the model answered "<load>", the call for an entry
@@ -384,21 +419,58 @@ class Overlay(nn.Module):
         before it: `consolidate`'s step over the writes before the token, each divided by the
         gated writes before the token that share its key. So nothing is read from a token
         that comes later, the read is the same a token a call (`step`), and a chunk's last
-        token reads very nearly what the next chunk will find written."""
+        token reads very nearly what the next chunk will find written.
+
+        With `fast_near` and `near_half` (21 November: a review's T4, part A1) the overlaps of the writes with one another,
+        `both` (N, C, C), are found for each write with the writes before it alone (`overlap` with `at`: half the pairs), the
+        rest by symmetry (k_s . k_t = k_t . k_s, the same products) and the diagonal as each code's sum of squares (a token's
+        keys are all different: a write shares each of its keys with itself once). The lower half is the number found before,
+        the products added in the same order; the upper half and the diagonal are the same products added in another order
+        (the card's index_add_ adds them in no fixed order anyway). The `.abs()` below stays although every overlap is >= 0
+        (a code's weights are: `code`): its gradient at an exact zero is 0, that of no `.abs()` 1, and an overlap is an exact
+        zero with a pair in it where a code's weight is 0 (a tie at the top-k cut, likelier in 16 bits)."""
         idx, val = z
         N, C, _ = idx.shape
         err = v - (kq @ self.M.T + back if self.slow else back)
         g = wide(g)  # the sums in 32 bits, as `crowding` takes them
         if self.fast_near:  # no table: the writes by key (`overlap`), which `nearby` takes in the table's place
             table = self.keyed(z)
-            both = self.overlap(idx.flatten(0, 1), val.flatten(0, 1), torch.arange(N, device=idx.device).repeat_interleave(C), table).view(N, C, C)
+            own = torch.arange(N, device=idx.device).repeat_interleave(C)
+            if self.near_half:  # [t, s] for s < t, the rest by symmetry, the diagonal a code's sum of squares
+                lower = self.overlap(idx.flatten(0, 1), val.flatten(0, 1), own, table, torch.arange(C, device=idx.device).repeat(N)).view(N, C, C)
+                w = wide(val)
+                both = lower + lower.transpose(1, 2) + torch.diag_embed((w * w).sum(-1))  # (each cell one term and zeros: no rounding)
+            else:
+                both = self.overlap(idx.flatten(0, 1), val.flatten(0, 1), own, table).view(N, C, C)
         else:
             table = val.new_zeros(N, len(self.R), C).scatter(1, idx.transpose(1, 2), val.transpose(1, 2))  # one column per write
             both = wide(self.recall(z, table))
         upto = (both.abs() * g.transpose(1, 2)).cumsum(-1)  # [s, j]: the gated writes up to j that share s's key
         crowd = F.pad(upto[..., :-1], (1, 0)).clamp(min=1.0)                       # [s, t]: ... before token t
         weigh = (2 * torch.sigmoid(wide(self.eta)) * g / crowd).transpose(1, 2).tril(-1)  # [t, s]: nothing from itself or from later
+        if keep:  # (`forward`'s pass 0, `nearby_first`: with `fast_near` and `near_reuse`, the overlaps; else None)
+            return table, weigh, wide(err), both if self.fast_near and self.near_reuse else None
         return table, weigh, wide(err)
+
+    near_reuse = True  # with `fast_near`: pass 0 reads its chunk's writes from `inside`'s overlaps (`nearby_first`; train.py --no-near-reuse:
+                       # found again, as until 21 November)
+
+    @exact
+    def nearby_first(self, z, table, weigh, err, both):
+        """`nearby` at pass 0 of `forward` (`fast_near`), from `inside(keep=True)`'s overlaps of the writes with one another, both
+        (N, C, C). z: pass 0's codes (N, C, active), whose shift by one place the writes' keys are (`forward`: the write of
+        place t + 1 is keyed by token t's pass-0 code, the same numbers), so token t's overlap with write s is both[t + 1, s]:
+        found already for every token but the last of a chunk, whose overlaps (a token a chunk, the writes before it) are
+        found here (`overlap`). The writes at or after a token are left out (`tril`) as `nearby` leaves them. -> (N, C, dv).
+
+        `nearby` found every token's overlaps again, pass 0's `overlap` over every token of the batch (21 November: a review's
+        T4, part A2). The same numbers: both[t + 1, s] for s < t is the lower half of `inside`'s overlaps, the products of
+        token t + 1's keys with write s's added in the order of its keys, as `overlap` adds token t's (they are one code);
+        the gradient comes back through `inside`'s overlaps, the same sums in another order."""
+        (idx, val), (N, C) = z, weigh.shape[:2]
+        dev = idx.device
+        last = self.overlap(idx[:, -1], val[:, -1], torch.arange(N, device=dev), table, torch.full((N,), C - 1, dtype=torch.long, device=dev))
+        return (torch.cat((both[:, 1:], last[:, None]), 1).tril(-1) * weigh) @ err
 
     @exact
     def inside_now(self, buf, errs):
@@ -595,44 +667,80 @@ class Overlay(nn.Module):
         return list(zip(*map(lay, (rows, val)), lay(q @ self.M.T) if self.slow else (None,) * n, *map(lay, (v, scale))))
 
     @exact
-    def write(self, dM, rows, val, slow, v, scale):
-        """One chunk's writes into dM (B, keys, dv), from what `plan` prepared: `consolidate`."""
+    def write(self, dM, rows, val, slow, v, scale, keep=False):
+        """One chunk's writes into dM (B, keys, dv), from what `plan` prepared: `consolidate`. keep: -> the overlay written and
+        what the chunk's keys read from dM (B, C, dv), `recall`'s numbers (the same embedding_bag a token: `written_back`)."""
         B, K, dv = dM.shape
         laid = dM.reshape(B * K, dv)
         back = F.embedding_bag(rows.flatten(0, 1), laid, per_sample_weights=val.flatten(0, 1), mode="sum").view(B, -1, dv)
         step = scale * (v - (back if slow is None else slow + back))
         add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
-        return laid.index_add(0, rows.flatten(), add).view(B, K, dv)
+        new = laid.index_add(0, rows.flatten(), add).view(B, K, dv)
+        return (new, back) if keep else new
 
     @exact
-    def write_gathered(self, dM, rows, val, slow, v, scale):
+    def write_gathered(self, dM, rows, val, slow, v, scale, keep=False):
         """`write`, its read of the overlay a gather and a sum in place of embedding_bag (products and sum in 32 bits or more,
         as embedding_bag adds them): for the compiled chunk write of training (`SLM.compile_conv`: `quick_write`), where it is
         a few fused kernels each way, and embedding_bag's backward was 19 launches a chunk on the card (build/es1/es2, 20
-        November). The same numbers to rounding."""
+        November). The same numbers to rounding. keep: as `write`'s (the read the same to rounding)."""
         B, K, dv = dM.shape
         laid = dM.reshape(B * K, dv)
         wide_ = torch.promote_types(laid.dtype, torch.float32)
         back = (laid[rows.flatten()].view(*rows.shape, dv).to(wide_) * val.to(wide_)[..., None]).sum(-2).to(laid.dtype)
         step = scale * (v - (back if slow is None else slow + back))
         add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
-        return laid.index_add(0, rows.flatten(), add).view(B, K, dv)
+        new = laid.index_add(0, rows.flatten(), add).view(B, K, dv)
+        return (new, back) if keep else new
 
     @exact
-    def write_first(self, dM, rows, val, slow, v, scale):
+    def write_first(self, dM, rows, val, slow, v, scale, keep=False):
         """`write` into an overlay that is all zeros (dM a fresh `new_zeros`: a conversation's first chunk with no set loaded in
         it, a set's first chunk): its keys read back nothing, so it is not read, the zero standing for what they read. The
         same numbers as `write` and `write_gathered`. In training it also keeps that overlay, which needs no gradient, from
         `quick_write`, which then sees one kind (20 November, a review's part 1, item 1: it was compiled for both kinds).
         Added in place a batch row at a time (`scatter_add`, each row's own keys), not into the overlays laid end to end, so
         that what it gives is not a view: `quick_write`'s next call takes it as it takes its own result and a loaded set's, not
-        compiled again for a view (20 November, evening: a review of the changes, finding 3). The same sums in the same order."""
+        compiled again for a view (20 November, evening: a review of the changes, finding 3). The same sums in the same order.
+        keep: as `write`'s, what the keys read a (B, C, dv) of zeros, as a read of the zeros gives."""
         B, K, dv = dM.shape
         back = dM.new_zeros(1)  # (what the keys would read, broadcast: the types promote as with the read)
         step = scale * (v - (back if slow is None else slow + back))
         add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(1, 2).to(dM.dtype)        # (B, C * active, dv)
         keys = (rows - torch.arange(B, device=rows.device).view(B, 1, 1) * K).flatten(1)  # each row's own keys, (B, C * active)
-        return dM.scatter_add(1, keys[..., None].expand(-1, -1, dv), add)
+        new = dM.scatter_add(1, keys[..., None].expand(-1, -1, dv), add)
+        return (new, dM.new_zeros(B, rows.shape[1], dv)) if keep else new
+
+    def written_back(self, backs, last, kz, seen, sets=None, shared=None):
+        """`recall(kz, seen, shared)`, what the write keys of every chunk read from the overlay as their chunk finds it (`inside`'s
+        `back`), from the reads the chunks' writes made already (`SLM.back_reuse`, `forward` in training). backs: what each
+        chunk's write read (`write(keep=True)`), (B, C, dv) each, for every chunk but the last, which training does not
+        write; last: the overlay as the last chunk finds it (B, keys, dv); kz: the write keys (B, n, C, active); seen
+        (B, n, keys, dv): the overlay as each chunk finds it; sets: `Loaded` (training's), or None. -> (B, n, C, dv).
+
+        A write reads the overlay after the sets loaded in its chunk joined it (`Loaded.add_to`), `inside` before (it reads
+        them from the load on: `Loaded.loaded`), so in a row and chunk where a set joined, the read is made again from
+        `seen` (once for two sets in one chunk), and the last chunk's from `last`. Each number is the one `recall` gives: the
+        same products added in the same order where the write reads by embedding_bag (`write`, as written: the same sum a
+        token whatever else is read with it, as the CPU's adds them; tests/test_near_speed.py), to rounding where it reads by
+        a gather and a sum (`write_gathered`, training's compiled `quick_write`).
+        The gradients come back through the writes' reads, the same sums in another order. Until 21 November `forward` read
+        every token's key again (`recall` over the whole batch and a gradient as large as `seen`: a review's T4, part A3;
+        its form, the writes' reads of a chunk with sets taken apart, changed what the writes read, to rounding)."""
+        idx, val = kz
+        B, n, C, _ = idx.shape
+        keys, dv = seen.shape[-2:]
+        got = torch.stack(list(backs) + [self.recall((idx[:, -1], val[:, -1]), last)], 1)
+        if sets is not None and len(sets.lb):
+            lb, ch = sets.lb, sets.chunk
+            mine = self.bag((idx[lb, ch] + ((lb * n + ch) * keys)[:, None, None]).flatten(0, 1), seen.reshape(-1, dv), val[lb, ch].flatten(0, 1),
+                            shared).view(len(lb), C, dv)  # `recall`'s read of those rows and chunks
+            at = torch.arange(len(lb), device=lb.device)
+            again = ((lb[:, None] == lb) & (ch[:, None] == ch) & (at[:, None] > at)).any(1)  # a set after another of its row in its chunk: counted once
+            fix = got.new_zeros(got.shape).index_put((lb, ch), mine * (~again).to(mine.dtype)[:, None, None], accumulate=True)
+            has = torch.zeros(B, n, dtype=torch.bool, device=lb.device).index_put((lb, ch), torch.ones((), dtype=torch.bool, device=lb.device))
+            got = torch.where(has[..., None, None], fix, got)
+        return got
 
 
 class Pending:

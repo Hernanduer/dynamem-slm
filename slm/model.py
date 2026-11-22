@@ -52,6 +52,7 @@ from .layers import RMSNorm, wide
 from .layers import QK_TOP, Block, relu2, rope  # (moved: all still importable from here)
 from .head import HEAD, SOFT, _Head, _ce, _soft  # (the same objects: `compile_conv` and train.py set their entries)
 from .memory import Pending
+from .memory import kernels, on_triton
 from .memory import BLOCK, Loaded, Overlay, _Pairs, _Shared, _Top, compact_sets, exact, nearby_rows_scatter  # (moved: all still importable from here)
 from .objectives import Passes, objective, targets
 from .tok import ASST, BOS, BYTES, END, EOT, ERR, PAD, RES, USER, VOCAB, Vocab
@@ -891,6 +892,7 @@ class SLM(nn.Module):
         place = F.rms_norm(x, x.shape[-1:]) if c.point and (keyed or reads) else None  # what stands at each position, for a pass to point at
         keys = self.spots(place) if c.point and keyed else None
         near, one = None, lambda t: t.flatten(0, 1)  # every chunk a batch entry of its own
+        both0 = None  # (pass 0, `Overlay.near_reuse`) the overlaps of the chunks' writes with one another, which pass 0 reads with (`nearby_first`)
         if sets is not None and not overlay:
             sets = None
         active, real = torch.ones(B, T, dtype=torch.bool, device=dev), idx != PAD
@@ -977,28 +979,42 @@ class SLM(nn.Module):
                     zero = dM  # (the overlay before anything is written: the first chunk's write, where no set joins it, is `write_first`)
                     plan = self.mem.plan(kq, kz, v, g) if overlay and c.expand else None
                     write = self.quick_write if deep and self.quick_write is not None else self.mem.write  # (training: compiled)
+                    # (`back_reuse`, training with the read inside a chunk: what each chunk's write reads is kept for `inside`)
+                    backs = [] if (c.near and overlay and plan is not None and deep and self.back_reuse and self.mem.fast_near
+                                   and (sets is None or isinstance(sets, Loaded))) else None
                     for s in range(n):
                         seen.append(dM)
                         if deep and s == n - 1:  # (training returns no overlay: what the last chunk adds and writes would never be read)
                             break
                         if sets is not None:  # sets loaded during this chunk join the overlay before it is consolidated
                             dM = sets.add_to(dM, s) if isinstance(sets, Loaded) else dM + torch.einsum("bs,bskv->bkv", (load_at // C == s).to(sets.dtype), sets)
-                        if plan:
+                        if plan and backs is not None:
+                            dM, read = (self.mem.write_first if dM is zero else write)(dM, *plan[s], keep=True)
+                            backs.append(read)
+                        elif plan:
                             dM = (self.mem.write_first if dM is zero else write)(dM, *plan[s])
                         elif overlay:
                             dM = self.mem.consolidate(dM, kq[:, s], kz[:, s], v[:, s], g[:, s])
+                    last = seen[-1]  # (the overlay as the last chunk finds it)
                     seen = torch.stack(seen, 1)
                     shared = self.mem.shared(seen)  # (`one_back`: every read of these overlays, one backward)
                     if c.near and overlay:  # ... and, inside the chunk, what its tokens so far would write (`Overlay.inside`)
-                        back = self.mem.recall(kz, seen, shared)
+                        if backs is not None:  # (the writes' own reads, `Overlay.written_back`)
+                            back = self.mem.written_back(backs, last, kz, seen, sets, shared)
+                        else:
+                            back = self.mem.recall(kz, seen, shared)
                         if sets is not None:
                             back = back + (sets.loaded(self.mem, kz, n) if isinstance(sets, Loaded) else self._loaded(kz, sets, load_at, n))
-                        near = (*self.mem.inside(one(kq), self.mem.each(kz, one), one(v), one(g), one(back)), self.mem.each(kz, one))  # ... and the writes' codes, for `beyond`
+                        *near, both0 = self.mem.inside(one(kq), self.mem.each(kz, one), one(v), one(g), one(back), keep=True)
+                        near = (*near, self.mem.each(kz, one))  # ... and the writes' codes, for `beyond`
                 z = self.mem.each(z, fold)
                 parts = [self.mem.recall(z, seen, shared)]  # what the overlay as each chunk sees it returns, ...
                 if sets is not None:  # ... the sets loaded in the chunk so far, ...
                     parts.append(sets.loaded(self.mem, z, n) if isinstance(sets, Loaded) else self._loaded(z, sets, load_at, n))
-                if near is not None:  # ... and the chunk's own writes so far: through `o` once
+                if near is not None and both0 is not None:  # ... and the chunk's own writes so far (pass 0: from `inside`'s overlaps), ...
+                    parts.append(self.mem.nearby_first(self.mem.each(z, one), *near[:3], both0).unflatten(0, (B, n)))
+                    both0 = None
+                elif near is not None:  # ... through `o` once
                     parts.append(self.mem.nearby(self.mem.each(z, one), *near[:3]).unflatten(0, (B, n)))
                 got = self.mem.out(fold(q), parts)
                 if r and c.mem_gate:  # (E2) a pass after the first: the read counts where the token's gate opens
@@ -1227,6 +1243,11 @@ class SLM(nn.Module):
     # stops at a later pass stays in the rows, held as it is (`blocks_rows`' `on`, and the pass's `where`, as a pass over
     # everything holds it): the same numbers to rounding (train.py --no-thin-once: a look each pass, as before).
     thin_once = True
+    # With the read inside a chunk (`Config.near`) in training: what the write keys read from the overlay as their chunk finds it
+    # (`Overlay.inside`'s `back`) is taken from what each chunk's write read already (`Overlay.written_back`; 21 November: a
+    # review's T4, part A3), not read again for every token: the same numbers (to rounding where the write is compiled), their
+    # gradients to rounding (train.py --no-back-reuse: read again, as before).
+    back_reuse = True
 
     def _thin_query(self, yk):
         """`Overlay.query` of the running tokens' states yk (K, d) alone (`thin_pass`). -> their h (K, d) with `Config.mem_gate`
@@ -1245,7 +1266,8 @@ class SLM(nn.Module):
         and the stop logit. spots: their overlays and places in their chunks (`forward`: kept with the rows under
         `thin_once`). -> x, h, stop after the pass. In training (`deep`, no `shared`, the sets `Loaded` or none) compiled:
         without a read inside a chunk (the first stage) the pass is one graph (`quick_thin_step`), with one (`nearby_at`
-        waits for the card) the blocks and query are one and the read after it another (`quick_thin`, `quick_thin_read`).
+        waits for the card) the blocks and query are one and the read after it another (`quick_thin`, `quick_thin_read`), or,
+        with `thin_near_step` where it does not wait (the Triton kernels: `_near_in_graph`), all three one (`quick_thin_near`).
         Until 20 November the norm and the stop were worked out over every token after the read, the last block's rows were
         laid into a (B, T, d) copy for the query and the read to take back out, and the read ran as written: the same numbers
         (forward exactly; their gradients to rounding: a token that does not run passes its norm's gradient on to the pass
@@ -1259,6 +1281,8 @@ class SLM(nn.Module):
             stop = stop.clone()
         if quick and near is None and self.quick_thin_step is not None:
             x, h, stop, counts = self.quick_thin_step(x, h, stop, lift, cis, on, b, t, own, laid, compact, pk, pl)
+        elif quick and near is not None and self.thin_near_step and self.quick_thin_near is not None and self._near_in_graph(near, x):
+            x, h, stop, counts = self.quick_thin_near(x, h, stop, lift, cis, on, b, t, own, at, laid, compact, pk, pl, *near[:3])
         else:
             yk, hk, q, z = (self.quick_thin if deep and self.quick_thin is not None else self.thin_pass)(x, lift, cis, on, b, t)
             more = []  # the reads after the overlays' and the loaded sets': the dense sets' (scoring), the chunk's own writes
@@ -1326,6 +1350,27 @@ class SLM(nn.Module):
         `_rows_step` is. -> x, h, stop after the pass, and the read gate's numbers (`_thin_read`)."""
         return self._thin_read(x, h, stop, *self.thin_pass(x, lift, cis, on, b, t), b, t, on, own, laid, compact, pk, pl)
 
+    # With the read inside a chunk (the second stage) and nothing in it that waits for the card (`_near_in_graph`: the pairs
+    # summed by the Triton kernels, slm/overlap_kernel.py), a pass with `thin_fed` as one compiled graph (`_thin_step_near`,
+    # `quick_thin_near`) in place of two and `nearby_at` between them as written (21 November: a review's T4, part B). On since
+    # its laps (N333, adopted D181; train.py --no-thin-near-step: off).
+    thin_near_step = True
+
+    def _thin_step_near(self, x, h, stop, lift, cis, on, b, t, own, at, laid, compact, pk, pl, table, weigh, err):
+        """`_thin_step` with the read inside a chunk (`Config.near`, the second stage): `thin_pass`, the running tokens' read of
+        their chunk's own writes before them (`Overlay.nearby_at`: table, weigh, err as `Overlay.inside` made them; at (K,) the
+        tokens' places in their chunks) and `_thin_read`, in one function: compiled as one graph for any number of running
+        tokens (`compile_conv`: `quick_thin_near`), as `_thin_step` is. The same operations as `_thin_go`'s three steps,
+        in their order. -> x, h, stop after the pass, and the read gate's numbers (`_thin_read`)."""
+        yk, hk, q, z = self.thin_pass(x, lift, cis, on, b, t)
+        return self._thin_read(x, h, stop, yk, hk, q, z, b, t, on, own, laid, compact, pk, pl, [self.mem.nearby_at(z, table, weigh, err, own, at)])
+
+    def _near_in_graph(self, near, x):
+        """Whether the read inside a chunk `near` (`Overlay.inside`'s) can be in a compiled graph (`quick_thin_near`): nothing in
+        it waits for the card. By matching keys (`fast_near`) where the pairs are summed by the Triton kernels (`on_triton`:
+        `_Pairs` asks the card how many there are); from the table of the writes (embedding_bag) always."""
+        return not isinstance(near[0], tuple) or on_triton(x)
+
     def blocks(self, x, lift, on, cis):
         """`think` without the memory's query (`thin_fed`): a pass's two blocks. -> the states after them."""
         y = x + lift
@@ -1362,6 +1407,7 @@ class SLM(nn.Module):
     quick_thin = None  # set by `compile_conv()`: `thin_pass`, compiled (open sizes)
     quick_thin_read = None  # ... `_thin_read`, compiled (open sizes): the read after it, where a read inside a chunk comes between
     quick_thin_step = None  # ... `_thin_step`, compiled (open sizes): the two as one graph, where none does (the first stage)
+    quick_thin_near = None  # ... `_thin_step_near`, compiled (open sizes): the three as one graph, where one does (`thin_near_step`)
 
     _reads = None  # inside `loss` with `Config.mem_gate`: per pass after the first, (sum of read probabilities, reads, tokens running)
 
@@ -1570,6 +1616,7 @@ class SLM(nn.Module):
         machine with 15 GB of memory that ended with the kernel killing the run."""
         import torch._inductor.config as inductor
         inductor.compile_threads = workers
+        kernels()  # (slm/overlap_kernel.py, the read inside a chunk's Triton kernels, imported before anything is traced)
         SOFT["fn"] = torch.compile(_soft, dynamic=True)  # one graph for any number of rows
         SOFT["ce"] = torch.compile(_ce, dynamic=True)  # (the losses alone, where no gradient is wanted)
         if whole:
@@ -1581,6 +1628,7 @@ class SLM(nn.Module):
             self.quick_thin = torch.compile(self.thin_pass, dynamic=True)  # (compiled at its first call: `thin_fed`; open sizes, for the running tokens)
             self.quick_thin_read = torch.compile(self._thin_read, fullgraph=True, dynamic=True)  # ... the read after it, with a read inside a chunk between (`_thin_go`)
             self.quick_thin_step = torch.compile(self._thin_step, fullgraph=True, dynamic=True)  # ... and the two as one graph, without one (the first stage)
+            self.quick_thin_near = torch.compile(self._thin_step_near, fullgraph=True, dynamic=True)  # ... and with one, where nothing in it waits (`thin_near_step`)
             # pass 0's chunk writes (build/es1/es2), open sizes from the start: one graph for every batch and number of chunks, one
             # for a batch of one (until 20 November it took the first shape, and with `plan`'s strides and the zero overlay it
             # reached PyTorch's limit of 8 graphs in the first steps and ran as written: a review's part 1, item 1)

@@ -3265,6 +3265,50 @@ slm-v2 before the control ran: the tag moved to this commit's successor (the tra
 stopped at its start; found by a smoke run of the next branch, fixed with a test that runs the trainer on a held-out list
 before any run used the tag.
 
+**slm-v2 control run (21 November, `6cb3535`, RTX 4080, 63m54s; `runs/slm-v2/`, `N327`).** Full 26,000-step WSD control
+on `mix1` + `8193-plural.txt` (`runs/slm-v2-14k`, `-16k`, `-22k`, `slm-v2`, undisturbed; steady median `234k` tok/s Stage
+1 / `183-188k` Stage 2, peak `4.4-4.9` GB after compile). Eval progression: `14k` `90.8%` / `0.704` bpc -> `16k` `92.9%` /
+`0.708` -> `22k` `93.3%` / `0.701` -> `26k` **`98.6%`** (`+5.3` pts in the 4k cooldown) / **`0.649` bpc** (`-0.052` in
+cooldown; `mix1-held`: simplestories `0.886`, tinydialogues `1.232`, helen-book `1.527`, helen-conv `1.506`,
+helen-textbook `1.154`, tatoeba `1.143`). Final test scores: **`99.1%` / `99.1%`** (`rec1` / `var2` teacher-forced;
+closed-loop **`99.1%` / `99.0%`**, `cl, files kept` `97.1%` on `var2`; held split `98.3%`), **`99.3% / 99.3% / 99.5% /
+99.3%`** on `unseen2` (1,229 questions), and `reach.txt`: `1-3` `99.3%`, `4-7` `99.4%`, `8-11` `98.5%`, `12-15` **`100.0%`**,
+`16+` **`100.0%`** (18.2 passes avg). Against `exp-mx8-nd2-g0` (`97.1 / 97.3`, `0.676` bpc): `rec1` 29 up / 2 down
+(mean `+2.9`, calm `+3.3`), `var2` 27 up / 5 down (mean `+2.4`, calm `+2.6`), 0 tasks down >=5 (up 10+: `sort` 53->78 /
+56->85, `arith` 85->98 / 82->95, `str` 89->99 / 83->99, `sub` rec1 88->100, `chain_multi` rec1 89->99). Coda-aware loop
+report (`runs/slm-v2/loop-report.txt`): scripted chains loop sharply (`var_if` 4.08p, `add` 3.54p, `1-loop` `34.8%` ->
+gated `98.8%` on logic), **but open text halts at pass 1 `99.93-100.00%` of the time** (`tinystories-valid` `1.0001`p,
+`helen-conv` `1.0000`p) and forcing extra passes degrades bpc monotonically on every source (`tinystories-valid` 1p
+`0.6237` -> 2p `0.7578` -> 4p `1.1441` -> 8p `1.7279`). On unscripted tasks (0% chain), 14 of 17 run at `1.00`p (`0.0%`
+>1p); only `sort` loops spontaneously (`1.14`p, `14.3%` >1p), yet forcing every loop still lifts `sort` on `var2` from
+`77.8%` -> `83.3%` (`+5.5` pts). Confirms the need for `v2/u-stack` (off `slm-v2-16k`) and `v2/mix`.
+
+**The open text rebalanced by source, each source's held-out text scored, and mix2 (21 November, branch `v2/mix`; D167;
+the user: "Rebalance bucket sampling in slm/stories.py ... and track multi-source held-out bpc", "Next corpus (mix2): Add an
+explicit instruction/output separator ..., drop or shrink Tatoeba, and add general reading-comprehension QA ... (e.g.,
+FairytaleQA)").** Measured on mix1 (`build/mixw/shares-mix1.txt`, 2,000 texts a source, tokens as `story_conv` lays a
+text out): drawn evenly over the file, the sources' shares of the open text's tokens were 37.6 / 27.7% stories
+(TinyStories / SimpleStories), 19.1% TinyDialogues, 4.8% instructions, 2.9 / 3.3% pages / lessons and 4.6% Tatoeba; the
+letters spelled in bytes 0.4% of TinyStories' tokens against 8.0-14.5% of the others' (0.1% Tatoeba); and `--stories-eval`
+(`mix1-valid.txt`) is TinyStories' own validation file. Now (`slm.stories.SHARES`, `pick`) a source is drawn by its share
+over its tokens a text, then a text evenly within it: on mix1 25 / 20 / 25 / 20 / 3.75 + 4.25 / 2% (the user's example),
+drawn 25.7 / 20.4 / 24.7 / 19.6 / 3.4 + 4.3 / 1.9% (`drawn-mix1.txt`, 3,000 rows). In a 26,000-step run that is 7.1 passes
+over the instructions (1.7 drawn evenly) and 2.3 over the dialogues, 1.2 over each kind of story. `train.py --held`
+(default: `-held.json` beside the `--stories` file) scores each source's held-out file at every evaluation, laid out as
+training lays that source out, 64 rows of 512 tokens each: 0.32 s an evaluation on the card for mix1's six (the
+TinyStories set of 256 rows 0.21 s), about 8 s a run. mix2 (`data/mix/mix2-train.txt`, built by a worker,
+`build/mix2/`): mix1's sources byte for byte (md5 checked) but the instructions, rebuilt from TinyHelen's records with a
+line `<|reply|>` before the reply (every 50th held out: 1,029), Tatoeba cut to its first 10,000 texts, and FairytaleQA's
+training split (Apache-2.0, checked at its source; 3,480 texts: a passage and its questions, `<|reply|>` before an
+answer, `<|user|>` before the next question; validation split held out, test split kept apart). The instructions cut in
+the wrong place: 5,212 of 51,458 on mix1 (10.1%, every one of the 1,963 inputs of several lines among them), 0 on mix2;
+`marks-mix2.txt`: 50,429 instructions and all 8,548 questions given as their marked turns, one instruction (the second
+piece of a record cut in two) by the old rule, no marker left in a turn. No sequence of 13 words is shared with the six
+benchmarks; MCTest, reading over children's stories, tests the skill FairytaleQA trains, and is to be read so. A
+FairytaleQA text is 433 tokens of which 32.8 are answered (the rest is read, with no loss). Shares proposed for mix2
+(main's, for the user to adopt): 24 / 19 / 25 / 20 / 3.75 + 4.25 / 1% Tatoeba / 3% FairytaleQA, drawn 24.5 / 19.6 / 24.7 /
+19.9 / 3.5 + 4.1 / 1.0 / 2.9% (`drawn-mix2.txt`): 6.4 passes over FairytaleQA, 2.3 over Tatoeba's 10,000. No run yet.
+
 **A resume made tighter: Gemini's patch, reviewed and adopted (21 November; D169; the user: "Gemini has a patch to apply
 as well for fixing some other issues ... worth reviewing to check it over first").** Four changes to `train.py` (patch
 `build/wsd-tighten/train-tighten-*.patch`): (1) `optim.pt` now keeps the base task weights and `--adapt-by`; a run carried on
@@ -3278,6 +3322,200 @@ after it still goes, from its own `--resume`. (3) A run carried on at the step t
 first stage's evaluation set (262,144 tokens) nor sets `--flex`'s fit, neither of which it uses. (4) The workers waiting
 for an evaluation's mix are let go when training fails or is stopped (`try` ... `finally`). Checked: Gemini's two tests
 plus my `--then` case, the gate, and `build/wsd/check3.sh` (check2.sh on the patched code): carried on from step 3 (between two evaluations, 2 workers -> 1) and from step 4 (an evaluation and the second stage's start, 1 -> 3) the model, its vocabulary and optim.pt are equal to the bit to the run that did not stop, every step's loss equal; carried on from step 6 with `--adapt-by answers` it says "task mix recomputed: --adapt-by changed (chains -> answers)"; carried on at step 8 of 8 it ends with "nothing to do" and writes nothing (`build/wsd/check3-output.txt`).
+
+**mix3: Gemini's sources for grounded questions, explanations and stories asked with conditions (21 November, branch
+`v2/mix`; D170-D172; the user: "Then we should actually adjust to use this as proposed by Gemini, feel free to provide
+pushback if you think it's worth it, otherwise start working").** `data/mix/mix3-train.txt` (986,230 texts and the empty
+last, md5 73ed34fea5ede8cbe7a5e734814bc25c; `build/mix3/main/mix3_text.py`, every text checked against its source) is mix2
+byte for byte without Tatoeba, then seven sources built by two workers (`data/mix3-src/`, `build/mix3/qa`, `build/mix3/know`),
+each gated at 90% of its words in the 8,192-word list (e-SNLI 95%), at most 1,000 tokens a text, no 13-word sequence shared
+with the six benchmarks or the held-out sets: e-SNLI 200,000 (premise and a question about the hypothesis; `yes` / `no` /
+`it does not say`, the tasks' own words, and the explanation; MIT / CC BY-SA 4.0), QASC 980 (two facts and 2-3 others, the
+question asked openly; CC BY 4.0), SocialIQA 18,063 (open short answers; CC BY 4.0), TinyHelen's wiki 5,690 and Simple
+English Wikipedia 2,177 ("Tell me about ..."; MIT, CC BY-SA 3.0), Cosmopedia's young_children texts from openstax and
+stanford 17,213 ("Teach me about <unit>."; Apache-2.0) and TinyStories-Instruct 99,476 (a request from its words,
+summary, features or a sentence; CDLA-Sharing-1.0). As measured, not as proposed: SQuAD v2 and BoolQ have 24 and 126
+passages of at most 300 tokens at the 90% gate (Gemini: "~20-30k filtered"): left out; Cosmopedia's wikihow and
+khanacademy hold no young_children text (all "general") and 0.6% of them pass: openstax and stanford instead; 12,976
+TinyStories-Instruct stories are in TinyStories' validation file (47% of the stories evaluation set) and 141,623 in mix1's
+TinyStories: all left out. Laid out as training lays them (`build/mixw/shares-mix3.txt`), the open text is 233M tokens.
+Shares proposed (main's, for the user to adopt; `slm.stories.SHARES[986231]`), and the passes of a 26,000-step run (319.5M
+open-text tokens): TinyStories 9 (0.41), SimpleStories 15 (0.93), TinyStories-Instruct 6 (0.71), TinyDialogues 20 (1.80),
+instructions 14 (5.15), pages 2.6 / lessons 3.5 (1.5 / 1.8), Cosmopedia 9 (2.1), TinyHelen wiki 1.5 (3.4), Simple
+Wikipedia 1 (4.9), FairytaleQA 3 (6.4), e-SNLI 14 (4.1), SocialIQA 1.2 (5.1), QASC 0.2 (5.4): Gemini's groups where the
+data allows (stories 30, dialogues 20, instructions 14), a small source at about 5 passes at most, and what the missing
+QA cannot fill to e-SNLI and the explanations (grounded QA 18.4% against Gemini's 28%, explanations 17.5% against 8%).
+Drawn, within 0.6 points of each (`drawn-mix3.txt`); every marked text gives its turns, no marker left in a turn
+(`marks-mix3.txt`). `data/mix/mix3-held.json`: 14 held-out sets (Tatoeba's out). No run yet.
+
+**Regular endings as tokens with a 16,384-entry list, and mix4 gated with it (21 November, branch `v2/mix`; D173, D174;
+the user: "Agree, build the middle path along with a 16k table", then "Together only, not needed as separate").** A word
+list may end with the endings `-s -ed -ing -er -est -ly` (`slm.tok.ENDINGS`): a run of letters that is no listed word but
+a listed word with an ending by the plain rules of spelling (`slm.tok.inflect`) is the word's token and the ending's
+("dogs": dog -s, "Walked": <cap> walk -ed) and decodes to itself; every form is made when the list is read, so encoding is
+still one lookup a run; tasks draw from the words alone, letter tasks from strings that are no word with an ending
+either, and swap training never swaps an ending. A list without endings is as before (every older test unchanged). The
+list (`runs/diag/words/16384-endings.txt`, `build/words16/build_list.py`): the 8,193 words in their order but 2,661 that
+are regular forms (-s 1,337, -ed 822, -ing 266, -ly 127, -er 61, -est 48: friends, looked, toys, older, suddenly), 231
+stems added, 10,615 new words by their count in mix3, then the endings. A form splits where WordNet has the stem in the
+part of speech the ending wants and does not have the form as a word of its own (news, evening, teacher, lovely stay
+whole), the stem is at most 200 times rarer, and it is no word of grammar (his, does, after) nor a task's pool word.
+Measured (`build/words16/measure.log`; tokens per 100 characters, the 8k list / 16k without endings / 16k with them):
+TinyStories 28.3 / 28.2 / 29.9, TinyDialogues 37.0 / 33.5 / 34.0, Cosmopedia 33.1 / 25.1 / 26.4, FairytaleQA 34.6 / 29.6 /
+28.7; on mix3's shares -9% / -5% tokens against the 8k list, on mix1's -5% / 0%; task text 1.000 / 1.036. Letters
+spelled in bytes, 8k -> 16k with endings: TinyDialogues 13.8 -> 1.9%, Cosmopedia 30.9 -> 4.1%. Passages of at most 300
+tokens passing the 90% gate: SQuAD v2 27 -> 9,059, BoolQ 128 -> 4,721. On the card (`build/words16/laps-output.txt`,
+two runs of each from scratch, steps 500-1,000, undisturbed): 225.8k -> 219.8k tokens a second, 2.6% slower a token
+(repeats 1.2-1.4% apart), peak 6.4 -> 6.8 GB, base weights unchanged (1,400,104). Capitals are still a token of their
+own: 9.0% of mix3's tokens with the new list are <cap> (0.4% before "I"); the 300 most frequent capitalised words cover
+86% of them (not built). mix4 (`data/mix/mix4-train.txt`, 1,109,134 texts and the empty last, md5
+c7a0fe1d4afdfc60cedc3adceedbeb99; `build/mix4/main/mix4_text.py`): mix3's sources rebuilt by a worker with the new list
+and the gate as "a word given with no byte" (`build/mix4/`): e-SNLI 200,000 (cap), QASC 6,919 (mix3: 980), SocialIQA
+32,935 (18,063), SQuAD v2 9,088 texts / 59,709 questions (20,813 answered "it does not say"), BoolQ 4,017, TinyHelen wiki
+8,228 (5,690), Simple English Wikipedia 65,989 (2,177), Cosmopedia 39,894 (17,213; its builder's cap of 40,000),
+TinyStories-Instruct 99,433; no sequence of 13 words shared with the six benchmarks; 279M tokens laid out
+(`build/mixw/shares-mix4.txt`). Shares proposed by main and adopted by the user with FairytaleQA at 2 (D175: "Drop
+fairytale to 2%, adopt the rest"; `SHARES[1109135]`, weights that sum to 99) and passes in 26,000 steps: TinyStories 9 (0.40), SimpleStories 15 (0.90), TinyStories-Instruct 6 (0.68), TinyDialogues 20 (1.95), instructions
+14 (5.35), pages 2 / lessons 2.5 (1.2 / 1.4), Cosmopedia 4 (0.45), TinyHelen wiki 1.1 (1.9), Simple Wikipedia 2.5 (0.33),
+FairytaleQA 2 (5.1), e-SNLI 12 (3.5), SQuAD v2 5 (4.5), BoolQ 1 (4.6), QASC 1 (4.4), SocialIQA 1.9 (5.0); drawn within
+0.7 points (`drawn-mix4.txt`), every marked text as its turns (`marks-mix4.txt`). `mix4-held.json`: 16 held-out sets. No
+run yet; its run is slm-v2-mix, `--words runs/diag/words/16384-endings.txt --stories data/mix/mix4-train.txt`. Capital-word
+rows and the hybrid (frequent forms whole) are shelved (D175; the backlog).
+
+**Word problems and a bridge from memory to the loop (21 November, branch `v2/mix`; D176, D177; the user: "okay add
+them both now", "word problems should definitely be multi step, not one step").** Two tasks of Gemini's third tier, built
+by a worker (w-tier3, `build/tier3/STATE.txt`). `word_math`: a story of one to three steps over add, sub and mul (15 / 55
+/ 30%, a third starting with things in groups) whose answer writes the work, "Lily had 963 hats. Lily lost 34. Lily gives
+82 to Anna. Anna takes 697 of them. how many hats has Lily got now?" -> `963 - 34 = 929, 929 - 82 = 847, 847 - 697 =
+150`; every result has `worked`'s chain, its passes pointing at the column's two digits in the step's own `x op y` in the
+answer, so a later step's chain points at the result the step before wrote (interleaving the steps in thoughts would need
+three values carried a column, and a pass reads back two tokens of the pass before). `mem_math`: a number of up to three
+digits that is in memory alone (a fact told whose every mention has left the attention window, about 30%, or a library
+entry no turn has loaded, which the turn loads, 70%), compared with or added to one in the question ("if tom age > 30
+say red else say blue", "what is 800 + ship pet?"); its chain works from the right, a column in two passes: one says the
+remembered digit and the carry and points at the question's digit, the next says the column's digit and its carry, then
+yes / no for an `if` (7 passes at most). Both are appended to `TASKS` with evaluation weight 0 (the evaluation sets and
+every existing draw unchanged: digests pinned in a test, for bytes, the 8k and the 16k endings lists) and drawn in
+training by `TRAIN` (word_math 3, mem_math 4: proposed, for the user to adopt; 1-2.5% and 1.0-1.3% of turns).
+`train.py`'s `remix` keeps a multiplier of 1 for a task with no scored turn (it was counted all wrong: drawn up to five
+times as often); every weighted task has scored turns in the run's evaluation set (fewest: sort, 26 of 6,989), so the
+mix of the others is unchanged. Probe: `runs/diag/tier3_probe.py` (answers, the last result, passes said and pointed; on
+exp-mx8-nd2, never trained on them: word_math 0.0% of 93, mem_math 2.6% of 38). Untested: whether a model learns the
+reading of a story, and whether the loop can recall a number's digits from the right (`recall` says them from the left;
+the fallback is to write the number in the answer first).
+
+**Three of Gemini's speed items built and measured on v2/mix (21 November, evening; D180: "I want these speed ups built
+and tested on slm-v2/mix").** Built by two workers in worktrees off 472ebf1 while slm-v2-mix trained, tested after it
+ended (`build/speedv2/`, N329, N330). (1) The read inside a chunk, exact (w-near, 69d5480..1e5abcc; switches
+`--no-near-half --no-near-reuse --no-back-reuse --no-triton-overlap`, `--thin-near-step`): A1 `inside` by symmetry (half
+the pairs), A2 pass 0 from `inside`'s overlaps, A3 the writes' own reads in place of the second stage's recall (an exact
+form; the review's was not, N279), B a Triton overlap kernel in place of `_Pairs`, B2 the thin pass as one graph. Switches
+off: equal to 472ebf1 to the bit on the CPU (model, vocab, optim); each part on: steps 1-2 to the bit, at most 2.3e-5
+relative over 8 steps; on the card the kernels match `_Pairs` (fp64, fp32) and B2 traces as one graph. Speed: the kernels
+are slower than `_Pairs` on a whole chunk (3.97 -> 12.18 ms forward and backward; early in training 16.0 -> 28.0 ms),
+quicker only on a thin pass (1.70 -> 1.15 ms), with less memory (+223-329 MB -> +63 MB); second-stage laps from
+slm-v2-mix-14k (laps4.sh, 600 steps, card alone, medians of laps 3-6 against base): off +0.3%, Triton alone -8.1%, all
++3.6%, all + B2 +1.0%; a second round, A1-A3 without the kernels: +0.6% and -0.6% against base runs that differ by 2.0%
+from each other. No gain the laps can see; the review expected 5-9%. (2) `--active 16` (w-lean 110f586), exp-mix5-a16
+against exp-mix5-s2k2, 2,000 steps: probe.py sheet of 25 facts 70.8 -> 18.9%, 50: 48.6 -> 5.4%, sets of 8: 36.7 ->
+16.7%, every row down; eval memory/far 69.1 -> 58.9, lookup 60.8 -> 52.3, all 56.7 -> 53.3; tokens a second 212k -> 205k
+(first stage). (3) The overlay stored in bf16 or int8 at inference (w-lean ed16e7b, `evaluate.py --dm`): the default
+prints runs/slm-v2's scoring exactly; bf16 and int8 move no task in any column; the closed loop of 256 conversations
+22.6 s in all three; peak above the model 9.17 -> 7.94 (bf16) / 7.88 GB (int8), of which the storage is 0.14-0.20 GB and
+the rest the chunk end taken 32 streams at a time (with all 256 at once: 9.03 / 8.97 GB), an exact change the plain
+overlay could have too. Nothing adopted at this writing.
+
+**The Triton overlap kernel fixed by Gemini, laps again (21 November, 22:13-22:39; N333).** Gemini's a82e9d8 on v2/mix-near
+("vectorise over keys and remove 16x128 broadcast", slm/overlap_kernel.py only), frozen as runs/diag/code-near2. On the
+card the tests pass (9) and the kernels now beat `_Pairs` on every call (build/speedv2/near-bench2.txt: spread every
+pair 4.05 -> 1.19 ms, before each 2.22 -> 1.19, thin pass 1.75 -> 1.20; early 16.59 -> 1.38, 8.91 -> 1.21, 1.64 -> 1.22),
+agreeing to 2e-7-4e-6. Second-stage laps as before (build/speedv2/laps-near3.txt; medians of laps 3-6, k tokens a second,
+in run order): base 167.0, tri (kernel alone) 179.5, new (A1-A3 + kernel) 181.0, one (+ B2) 187.0, ab (A1-A3 alone) 182.0,
+base2 179.0, new2 187.5, ab2 180.0, one2 186.5; peak 5.1 GB in all. The two base runs differ by 6.7% (base, the first
+run, is slow on 3 of 4 laps; base2 sits with the earlier round's 180.5-182.5), so against base2: tri +0.3%, new +1.1 /
++4.7%, ab +1.7 / +0.6%, one +4.5 / +4.2% (laps -4 +2 +5 +5 and -1 +2 +4 +5). The fix turns the kernel from -8% into
+nothing the laps can see: the overlap is too small a part of a step. Only all + B2 is ahead in both runs, by about 4%,
+inside this round's base spread and outside the earlier round's 2%. Adopted the same evening without more laps (D181: "Adopt
+them, no need for more tests."): v2/mix-near merged into v2/mix, B2 on by default (`--no-thin-near-step`, `SLM_TRITON=0`: off).
+
+**mix5 and Tier 3 cleanup on `v2/mix` (21 November, Gemini audit + user adoption: "Okay drop helen wiki and replace it
+with the other two ... fixing the missing proper noun is important on the wiki pages, plus conversion to standard ASCII.
+Cosmopedia sounds useful ... Go ahead and work on that branch and fix the problems you've mentioned here").** Audit of
+`mix4` and Tier 3 (`build/mix5/`): (1) TinyHelen wiki dropped: 5,007 of 8,228 articles (60.9%) held upstream 2-letter
+ALLCAPS entity redactions ("NE city", "LO city", "FR country"). Its 1.1% share moves to Simple English Wikipedia (2.5 ->
+3.1%, 0.44 passes in 26k) and e-SNLI (12.0 -> 12.5%, 3.72 passes). (2) Simple English Wikipedia rebuilt from raw parquet
+(`data/mix5-src/simplewiki-train.txt`, 64,036 train / 1,000 held): 3,134 articles with stripped upstream Wikimedia
+templates ("is a video game character...", ", is a mountain...") repaired by prepending the title; 535 unfixable broken
+openings and 4,352 articles still non-ASCII after Latin/symbol ASCII conversion dropped (0 broken openings, 0 non-ASCII,
+0 bench hits). (3) Cosmopedia cleaned to standard ASCII (`data/mix5-src/cosmopedia-train.txt`, 39,290 train / 810 held;
+601 unconvertible non-ASCII texts dropped, 0 bench hits). Assembled as `data/mix/mix5-train.txt` (1,098,349 texts and
+empty last, 971.4 MB, md5 `52e182764b3f92a56a4223a148e02aac`, 275.6M tokens under `16384-endings.txt`; `SHARES[1098350]`,
+drawn within 0.6 points of asked in `build/mixw/drawn-mix5.txt`, 0 markers left in `marks-mix5.txt`; 15 held-out sets in
+`data/mix/mix5-held.json`, `helen-wiki` removed). (4) Tier 3 fixes (`slm/tasks.py`, `tests/test_core.py`): `mem_math`
+added to `OVERLAY_ONLY` (so `--far-weight 4` applies to its answers, matching `recall/far` and `lookup`); `mem_math`'s
+missing-digit pointer sentinel moved from `there[0] - 1` (which hit `<user>` at pos 0 in 3.8% of turns) to the prompt's
+operator (`+`/`<`/`>`), matching `worked`; `word_math` story operands capped to 2-99 (`STORY_DIGITS = (1, 2, 2)`,
+grouped products `2-50 * 2-9`, keeping all intermediate and final values < 1,000); irregulars `scarf` and `reindeer`
+dropped from `COUNTED`. All 12 pinned pre-D176 draw digests unchanged.
+2,000-step GPU smoke of `d630076` (`exp-mix5-s2k`, N324, RTX 4080, 5m26s, 210-244k tok/s, peak 4.9 GB, `1,400,104` base
+weights): all 15 held-out sources dropped cleanly (`stories` 0.973 -> 0.887 bpc, `esnli` 0.876 -> 0.789, `squad2` 0.945
+-> 0.737, `simplewiki` 1.911 -> 1.804); overall eval at 2k: `all 57.0%`, `memory/far 74.8%` (`exp-mx8-nd2`: 65.1%),
+`lookup 62.7%` (57.4%). `word_math` self-answer pointing was already 90.8% (train) / 89.0% (held) and story-parsing token
+accuracy 90.2%, while `mem_math`'s units-first overlay recall (`recalled`) stayed at chance (`r0` v_digit: 0.0% far,
+11.1% loaded) with E2's `mem_gate` shut 93.5% of the time on `r = 2, 4` (`6.5%` / `6.2%` open) despite `<load>` at 85.2%.
+`t_mem_math` was therefore switched (per user, `15afa62`, D179) to the write-first scratchpad layout (`a + b = c`,
+`a < b, yes`, `a > b, red`): recalls `v` left-to-right on pass 0, then runs `written` / `lesser` pointing directly into
+the written answer (at most 5 passes, no late-pass overlay read needed). Verification 2,000-step smoke (`exp-mix5-s2k2`,
+N326, seed 0, same 2k steps): `mem_math` passes said jumped 5x from `7.9%` -> `40.5%` (held `9.6%` -> `41.0%`), pointer
+`62.4%` -> `77.8%`, recalled expression exact `39.7%` (`50.0%` on loaded sheets, symmetric left `48.4%` / right `51.9%`),
+final result `65.8%` (held `64.7%`); `word_math` also gained from the shared self-answer layout (column passes said
+`23.3%` -> `34.9%`, last result `2.4%` -> `8.3%`, pointed `92.3%` / `92.9%` held); overall eval `56.7%` (`held` `57.7%`
+vs `55.3%`), stories `0.889 bpc`. `slm-v2-mix` is ready to run from `15afa62` with
+`--stories data/mix/mix5-train.txt --words runs/diag/words/16384-endings.txt`.
+
+**slm-v2-mix full 26,000-step run (21 November, branch `v2/mix`, `15afa62`, RTX 4080, 67m35s; `runs/slm-v2-mix/`, `N328`).**
+Full 26,000-step WSD run of `v2/mix` (`data/mix/mix5-train.txt` + `runs/diag/words/16384-endings.txt` + Tier 3 `word_math`
+& write-first `mem_math`, frozen `runs/diag/slm-v2-mix2`, scored by `runs/diag/slm-v2-mix-eval` and `-rec1`; `1,400,104`
+base weights; undisturbed RTX 4080, `19:45-20:53 CST`; branch-point checkpoints `runs/slm-v2-mix-14k`, `-16k`, `-22k`,
+`slm-v2-mix`). Throughput & memory: Stage 1 median `221k` tok/s (steady peak `4.8` GB, max `6.5` GB), Stage 2A `185k`
+(`5.2` GB), Stage 2B `175k` (`5.3` GB, max `5.5`), cooldown `176k` (`5.3` GB) — ~4-6% slower and `+0.4` GB VRAM vs
+`slm-v2` (`234k` / `183-188k`, `4.4-4.9` GB). Eval progression (`train.py`): `14k` `91.9%` / `0.782` bpc -> `16k` `92.3%`
+/ `0.799` -> `22k` `94.3%` / `0.773` -> `26k` **`99.0%`** (`+4.7` pts in cooldown; held split **`99.0%`**, logic `99.0%`
+/ held `98.3%`, `memory/far 96.7%`, `lookup 98.4%`) / **`0.716` bpc** (`-0.057` in cooldown).
+*Held-out bpc across all 15 `mix5-held.json` sources at 26k* (64x512 coda-active, and vs `slm-v2` on the 6 shared sets):
+`helen-textbook` **`1.043`** (`slm-v2` `1.154`, **`-0.111`**), `tinydialogues` **`1.174`** (`1.232`, **`-0.058`**),
+`helen-book` **`1.489`** (`1.527`, **`-0.038`**), `helen-conversation` **`1.479`** (`1.506`, **`-0.027`**),
+`simplestories` `0.922` (`0.886`, `+0.036`, down-weighted ~20%->15%), `tinystories-valid` `0.716` (`0.649`, `+0.067`,
+down-weighted ~50%->9%); new `mix5` sources: `boolq` **`0.419`**, `squad2` **`0.466`**, `qasc` **`0.639`**, `esnli`
+**`0.640`**, `tsinstruct` **`0.734`**, `fairytaleqa` **`0.759`**, `instructions` **`1.040`**, `cosmopedia` **`1.213`**,
+`simplewiki` **`1.592`**.
+*Core tasks* (caveat: `World.open("word", ...)` draws from the `16,378`-word `16k-endings` pool rather than `slm-v2`'s
+`8,193`-word pool): `eval-code-rec1` **`99.1%`** tf / **`99.0%`** cl, `eval-code-var2` **`99.1%`** tf / **`99.0%`** cl /
+**`97.9%`** cl files kept (`slm-v2`: `99.1 / 99.0 / 97.1`), `eval-own` **`99.2%`** tf / **`99.1%`** cl / **`98.3%`** cl
+files kept; `unseen2` **`98.9% / 98.9% / 98.9% / 98.4%`** (1,222 q); `reach.txt` `1-3` `99.6%`, `4-7` `98.5%`, `8-11`
+**`100.0%`**, `12-15` **`100.0%`**, `16+` **`100.0%`** (17.6p avg). `by_task.py slm-v2-mix slm-v2`: `rec1` mean `-0.5`
+(13 up / 18 down; 1 down >=5: `sub 100->87` on 47 turns, vs `97.1%` on `var2`), `var2` mean `-0.3` (15 up / 13 down; 1
+down >=5: `sort 78->66` on 38 turns, vs `81.8%` on `rec1`) — within single-task seed spread (`R004`). Against
+`exp-mx8-nd2-g0`: `rec1` `+2.5` (29 up / 6 down, 0 down >=5), `var2` `+2.1` (29 up / 7 down, 0 down >=5).
+*Tier 3 (`runs/slm-v2-mix/tier3-{train,held}.txt`, `loop-report.txt`)*: `word_math` **`96.6%`** train (204 turns; 1/2/3
+steps `94.1 / 97.1 / 96.9%`, last result **`99.5%`**, passes said `97.2%` / pointed `97.1%`), **`80.2%`** held (187 turns;
+1/2/3 steps `87.1 / 85.1 / 67.3%`, last result **`96.8%`**, passes said `95.7%` / pointed `97.4%`; held misses are
+mostly held-out `2-digit * 1-digit` middle-digit carry slips and `2-digit - 2-digit = 1-digit` trailing-delimiter slips).
+`mem_math`: **`87.7%`** train (73 turns) / **`85.3%`** held (68 turns), with exact token-boundary decomposition showing
+`<load>` **`100.0%`** (train & held), recalled expression **`98.6%`** train / **`95.6%`** held (`loaded` `100.0% / 98.0%`,
+`far` `93.3% / 88.2%`), and **`sum`** **`100.0%`** train (`27/27`, passes `97.6%`) / **`88.9%`** held (`24/27`, passes
+`97.2%`). **Bug found in `t_mem_math` (`slm/tasks.py`):** `res_at = len(w.tok.enc(f"{a} {op} {b}, "))` counts the trailing
+space as a separate byte token, whereas word-tokenized tails (`" yes"`, `" no"`, `" red"`) absorb that space, shifting
+`res_at` +1 onto `<eot>` on **100%** of `if` (`27/27`, `24/24`) and `yes/no` (`19/19`, `17/17`) turns (`tier3_probe.py`
+had the same off-by-1 in `pre_toks`). Despite having zero loop passes on the answer word, the model still scored `89.5% /
+88.2%` on `yes/no` and `74.1% / 79.2%` on `if` in one pass; fixing `res_at` with `place()` is a 1-line fix for the next
+run.
+*Coda-aware loop report (`runs/slm-v2-mix/loop-report.txt`)*: open text still halts at pass 1 **`99.09-100.00%`** across
+all 16 sources (`0.00-0.20% >1p` on 15/16; `socialiqa` `0.91%`, `esnli` `0.20%`), with milder forced-pass degradation than
+`slm-v2` — and **`boolq` actually improves at 2 forced passes (`1p 0.4193 -> 2p 0.4100`, `-0.0093` bpc)** despite never
+training `r >= 1` on open text. Unscripted `sort` runs `1.00`p gated (`0.0% >1p`) yet forced every-loop lifts `sort`
+`65.8% -> 71.1%` (`+5.3` pts) on `var2`. Strong confirmation that `v2/mix` is ready as the new data/vocab base and that
+`v2/u-stack` is what unlocks open-text and unscripted looping.
 
 **A third review of the design's speed, adopted (21 November; the review `docs/reviews/2026-11-20-design-perf-3.md`,
 the review of its patches `docs/reviews/2026-11-20-perf3-patches-review.md`; D157-D160; the user: "Have these investigated
