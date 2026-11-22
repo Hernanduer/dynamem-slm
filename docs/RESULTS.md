@@ -3413,6 +3413,18 @@ prints runs/slm-v2's scoring exactly; bf16 and int8 move no task in any column; 
 the rest the chunk end taken 32 streams at a time (with all 256 at once: 9.03 / 8.97 GB), an exact change the plain
 overlay could have too. Nothing adopted at this writing.
 
+**The Triton overlap kernel fixed by Gemini, laps again (21 November, 22:13-22:39; N333).** Gemini's a82e9d8 on v2/mix-near
+("vectorise over keys and remove 16x128 broadcast", slm/overlap_kernel.py only), frozen as runs/diag/code-near2. On the
+card the tests pass (9) and the kernels now beat `_Pairs` on every call (build/speedv2/near-bench2.txt: spread every
+pair 4.05 -> 1.19 ms, before each 2.22 -> 1.19, thin pass 1.75 -> 1.20; early 16.59 -> 1.38, 8.91 -> 1.21, 1.64 -> 1.22),
+agreeing to 2e-7-4e-6. Second-stage laps as before (build/speedv2/laps-near3.txt; medians of laps 3-6, k tokens a second,
+in run order): base 167.0, tri (kernel alone) 179.5, new (A1-A3 + kernel) 181.0, one (+ B2) 187.0, ab (A1-A3 alone) 182.0,
+base2 179.0, new2 187.5, ab2 180.0, one2 186.5; peak 5.1 GB in all. The two base runs differ by 6.7% (base, the first
+run, is slow on 3 of 4 laps; base2 sits with the earlier round's 180.5-182.5), so against base2: tri +0.3%, new +1.1 /
++4.7%, ab +1.7 / +0.6%, one +4.5 / +4.2% (laps -4 +2 +5 +5 and -1 +2 +4 +5). The fix turns the kernel from -8% into
+nothing the laps can see: the overlap is too small a part of a step. Only all + B2 is ahead in both runs, by about 4%,
+inside this round's base spread and outside the earlier round's 2%. Not adopted at this writing.
+
 **mix5 and Tier 3 cleanup on `v2/mix` (21 November, Gemini audit + user adoption: "Okay drop helen wiki and replace it
 with the other two ... fixing the missing proper noun is important on the wiki pages, plus conversion to standard ASCII.
 Cosmopedia sounds useful ... Go ahead and work on that branch and fix the problems you've mentioned here").** Audit of
