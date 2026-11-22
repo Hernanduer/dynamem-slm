@@ -2,16 +2,43 @@
 `Overlay`, which owns addressing (`query`, `code`), recall (`read`, `pick`, `out`, the read inside a chunk: `inside`,
 `nearby`) and consolidation (`consolidate`, `plan`, `write`); the memory sets as training loads them (`Loaded`,
 `compact_sets`, `nearby_rows_scatter`); the memory of `SLM.step`, a token a call (`Pending`); and the custom autograd
-operations the memory uses (`_Top`, `_Shared`, `_Pairs`).
+operations the memory uses (`_Top`, `_Shared`, `_Pairs`; on the card `_Pairs`' sum by the Triton kernels of slm/overlap_kernel.py).
 Moved here unchanged from slm/model.py (20 November: docs/reviews/2026-11-20-cleanup-astra.md, item 1); every name is
 still importable from `slm.model`. `BLOCK` is read here: a test that changes it changes `slm.memory.BLOCK`."""
 import functools
+import os
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from .layers import RMSNorm, wide
+
+# `Overlay.overlap` on the card by the Triton kernels of slm/overlap_kernel.py where Triton is there, which nothing waits for
+# (21 November: a review's T4, part B); `_Pairs` on the CPU, and on the card with SLM_TRITON=0 or train.py --no-triton-overlap
+# (a test that changes it changes `slm.memory.TRITON`).
+TRITON = os.environ.get("SLM_TRITON", "1") != "0"
+_KERNELS = None  # slm.overlap_kernel once imported (`kernels`), False without Triton
+
+
+def kernels():
+    """slm.overlap_kernel, imported at the first call (Triton is imported with it), or None where Triton is not there or
+    `TRITON` is off."""
+    global _KERNELS
+    if not TRITON:
+        return None
+    if _KERNELS is None:
+        try:
+            from . import overlap_kernel
+        except ImportError:
+            overlap_kernel = False
+        _KERNELS = overlap_kernel
+    return _KERNELS or None
+
+
+def on_triton(t):
+    """Whether `Overlay.overlap` sums the pairs of tensors like t by the Triton kernels (t on the card, `TRITON`, Triton there)."""
+    return t.is_cuda and kernels() is not None
 
 
 def exact(f):
@@ -355,7 +382,9 @@ class Overlay(nn.Module):
         count. The same products, added in another order (tests/test_core.py holds the two forms
         against each other in 64 bits). Training uses it from 18 November (the user: "Take the
         improved findings yes"); scoring and `step` keep the table, which is no slower there, so
-        that no score of an earlier checkpoint moves by a rounding."""
+        that no score of an earlier checkpoint moves by a rounding. On the card the pairs are
+        summed by Triton kernels (slm/overlap_kernel.py, `on_triton`; 21 November), which the host
+        does not wait for, elsewhere by `_Pairs`: the same numbers to rounding."""
         listed, first, counts, written, C, A = keyed
         key = (idx + own[:, None] * len(self.R)).flatten()
         start = first.index_select(0, key)
@@ -363,7 +392,10 @@ class Overlay(nn.Module):
             n = counts.index_select(0, key)  # the writes that share each of the tokens' keys
         else:                                # ... those of them that stand before the token: a key's writes are listed by place
             n = torch.searchsorted(listed, key * C + at.repeat_interleave(A)) - start
-        return _Pairs.apply(wide(val).flatten(), written, start, n, listed, C, A).view(len(idx), C)
+        val = wide(val).flatten()
+        if on_triton(val):
+            return kernels().overlap(val, written, start, n, listed, C, A).view(len(idx), C)
+        return _Pairs.apply(val, written, start, n, listed, C, A).view(len(idx), C)
 
     @exact
     def inside(self, kq, z, v, g, back, keep=False):

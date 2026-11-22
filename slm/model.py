@@ -52,6 +52,7 @@ from .layers import RMSNorm, wide
 from .layers import QK_TOP, Block, relu2, rope  # (moved: all still importable from here)
 from .head import HEAD, SOFT, _Head, _ce, _soft  # (the same objects: `compile_conv` and train.py set their entries)
 from .memory import Pending
+from .memory import kernels
 from .memory import BLOCK, Loaded, Overlay, _Pairs, _Shared, _Top, compact_sets, exact, nearby_rows_scatter  # (moved: all still importable from here)
 from .objectives import Passes, objective, targets
 from .tok import ASST, BOS, BYTES, END, EOT, ERR, PAD, RES, USER, VOCAB, Vocab
@@ -1590,6 +1591,7 @@ class SLM(nn.Module):
         machine with 15 GB of memory that ended with the kernel killing the run."""
         import torch._inductor.config as inductor
         inductor.compile_threads = workers
+        kernels()  # (slm/overlap_kernel.py, the read inside a chunk's Triton kernels, imported before anything is traced)
         SOFT["fn"] = torch.compile(_soft, dynamic=True)  # one graph for any number of rows
         SOFT["ce"] = torch.compile(_ce, dynamic=True)  # (the losses alone, where no gradient is wanted)
         if whole:

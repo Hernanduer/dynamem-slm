@@ -307,3 +307,73 @@ def test_what_the_write_keys_read_is_taken_from_the_writes():
             new, read = write(first, *plan[1], keep=True)
             assert torch.equal(new, write(first, *plan[1])) and read.shape == wanted.shape
             assert torch.equal(read, wanted) if write == mem.write else torch.allclose(read, wanted, rtol=0, atol=1e-12)
+
+
+cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="the Triton kernels run on the card")
+
+
+def crowded_codes(N=3, C=64, A=8, units=20, seed=7):
+    """Codes (N, C, A) in 64 bits from a few key units (a code's all different): each key shared by about 25 writes of a
+    chunk, runs longer than the kernels' block; the empty code first in the first chunk, as `forward`'s `_shift` makes it."""
+    gen = torch.Generator().manual_seed(seed)
+    idx = torch.stack([torch.randperm(units, generator=gen)[:A] for _ in range(N * C)]).view(N, C, A)
+    val = F.normalize(torch.rand(N, C, A, generator=gen, dtype=torch.double), dim=-1)
+    idx[0, 0], val[0, 0] = 0, 0.0
+    return idx, val
+
+
+@cuda
+@pytest.mark.parametrize("dtype, tol", [(torch.float64, 1e-12), (torch.float32, 1e-5)])
+def test_the_triton_overlap_is_the_sum_of_the_pairs(dtype, tol):
+    """(B) On the card `Overlay.overlap` sums the pairs by the Triton kernels of slm/overlap_kernel.py, which nothing waits
+    for: the overlaps and their gradients (the tokens' code weights and the writes') are those of `_Pairs` on the CPU in 64
+    bits, to 1e-12 in 64 bits and 1e-5 in 32 (the numbers are of order 1). Every write of a key and the writes before a
+    place (`at`); runs longer than the kernels' block; the empty code. With `memory.TRITON` off the card sums by `_Pairs`."""
+    pytest.importorskip("triton")
+    from slm.overlap_kernel import BLOCK_J
+    mem = lively(small(**NEAR)).mem  # (`keyed` and `overlap` read only how many key units there are of it)
+    (idx, val), (ridx, rval) = crowded_codes(), crowded_codes(seed=8)
+    N, C, A = idx.shape
+    own = torch.arange(N).repeat_interleave(C)
+    at = torch.randint(0, C, (N * C,), generator=torch.Generator().manual_seed(9))
+    pick = torch.randn(N * C, C, dtype=torch.double)
+    assert int(mem.keyed((idx, val))[2].max()) > 2 * BLOCK_J
+
+    def summed(dev, dtype, triton, at):
+        memory.TRITON = triton
+        v, rv = (t.to(dev, dtype).requires_grad_() for t in (val, rval))
+        out = mem.overlap(ridx.flatten(0, 1).to(dev), rv.flatten(0, 1), own.to(dev), mem.keyed((idx.to(dev), v)), None if at is None else at.to(dev))
+        node = type(out.grad_fn.next_functions[0][0]).__name__  # (under the view)
+        grads = torch.autograd.grad((out * pick.to(dev, dtype)).sum(), (v, rv))
+        return [t.detach().double().cpu() for t in (out, *grads)], node
+
+    before = memory.TRITON
+    try:
+        for a in (None, at):
+            ref, node = summed("cpu", torch.double, True, a)
+            assert node == "_PairsBackward" and ref[0].abs().max() > 0.1 and all(g.abs().max() > 0.1 for g in ref[1:])
+            for triton in (True, False):
+                got, node = summed("cuda", dtype, triton, a)
+                assert (node == "_PairsBackward") != triton, node
+                assert all(torch.allclose(x, y, rtol=tol, atol=tol) for x, y in zip(ref, got)), (a is None, triton)
+    finally:
+        memory.TRITON = before
+
+
+@cuda
+def test_a_training_step_on_the_card_with_the_triton_overlap_is_the_same():
+    """(B) A whole training step on the card in 64 bits (as `test_a_training_step_with_the_quicker_reads_inside_a_chunk_is_the_same`)
+    with the pairs summed by the Triton kernels and by `_Pairs`: the same loss and gradients to rounding."""
+    pytest.importorskip("triton")
+    m = thoughtful(small(**FULL)).cuda()
+    m.mem.fast_crowd = m.mem.fast_near = True
+    batch = {k: v if k == "loads" else v.cuda() for k, v in training_batch().items()}  # (`loads` is read on the CPU, as training reads it)
+    before = memory.TRITON
+    try:
+        memory.TRITON = False
+        plain = one_step(m, batch)
+        memory.TRITON = True
+        got = one_step(m, batch)
+    finally:
+        memory.TRITON = before
+    same_step(plain, got)
