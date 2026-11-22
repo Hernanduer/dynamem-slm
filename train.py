@@ -494,6 +494,9 @@ def main(argv=None, carried=None):
     ap.add_argument("--near-reuse", action=argparse.BooleanOptionalAction, default=Overlay.near_reuse,
                     help="pass 0 reads its chunk's writes from those overlaps (a token's pass-0 code is the next write's key: "
                          "Overlay.nearby_first), not found again: the same numbers, their gradients to rounding")
+    ap.add_argument("--back-reuse", action=argparse.BooleanOptionalAction, default=SLM.back_reuse,
+                    help="what the write keys read from the overlay, for the read inside a chunk, taken from each chunk's write (SLM.back_reuse, "
+                         "Overlay.written_back), not read again for every token: the same numbers to rounding")
     ap.add_argument("--compile-rows", action=argparse.BooleanOptionalAction, default=True,
                     help="on a GPU: compile the pass of tokens run by themselves in training (`beyond`, the later passes of a batch of "
                          "stories) for any number of them (SLM.quick_rows; the same numbers to rounding, timed 20 November)")
@@ -608,7 +611,7 @@ def main(argv=None, carried=None):
     model.mem.fast_near = True   # the read inside a chunk by matching keys, not from a table of the writes: the same numbers, less work and memory (the user, 18 November)
     model.alone, model.split, model.mem.one_back, model.alone_fed, model.thin_fed, model.thin_mlp = a.alone, a.split_rows, a.one_back, a.alone_fed, a.thin_fed, a.thin_mlp
     model.thin_once = a.thin_once
-    model.mem.near_half, model.mem.near_reuse = a.near_half, a.near_reuse
+    model.mem.near_half, model.mem.near_reuse, model.back_reuse = a.near_half, a.near_reuse, a.back_reuse
     HEAD.update(block=a.head_block, fold=a.head_fold)
     assert not (cfg.mem_gate and dev == "cuda" and a.compile == "whole"), "a read gate (Config.mem_gate) counts its reads in Python: not in the whole pass compiled"
     if a.compile != "off" and dev == "cuda" and model.quick is None and model.conv is None:  # (a carried model is compiled already)

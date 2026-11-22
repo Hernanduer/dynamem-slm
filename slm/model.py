@@ -978,20 +978,30 @@ class SLM(nn.Module):
                     zero = dM  # (the overlay before anything is written: the first chunk's write, where no set joins it, is `write_first`)
                     plan = self.mem.plan(kq, kz, v, g) if overlay and c.expand else None
                     write = self.quick_write if deep and self.quick_write is not None else self.mem.write  # (training: compiled)
+                    # (`back_reuse`, training with the read inside a chunk: what each chunk's write reads is kept for `inside`)
+                    backs = [] if (c.near and overlay and plan is not None and deep and self.back_reuse and self.mem.fast_near
+                                   and (sets is None or isinstance(sets, Loaded))) else None
                     for s in range(n):
                         seen.append(dM)
                         if deep and s == n - 1:  # (training returns no overlay: what the last chunk adds and writes would never be read)
                             break
                         if sets is not None:  # sets loaded during this chunk join the overlay before it is consolidated
                             dM = sets.add_to(dM, s) if isinstance(sets, Loaded) else dM + torch.einsum("bs,bskv->bkv", (load_at // C == s).to(sets.dtype), sets)
-                        if plan:
+                        if plan and backs is not None:
+                            dM, read = (self.mem.write_first if dM is zero else write)(dM, *plan[s], keep=True)
+                            backs.append(read)
+                        elif plan:
                             dM = (self.mem.write_first if dM is zero else write)(dM, *plan[s])
                         elif overlay:
                             dM = self.mem.consolidate(dM, kq[:, s], kz[:, s], v[:, s], g[:, s])
+                    last = seen[-1]  # (the overlay as the last chunk finds it)
                     seen = torch.stack(seen, 1)
                     shared = self.mem.shared(seen)  # (`one_back`: every read of these overlays, one backward)
                     if c.near and overlay:  # ... and, inside the chunk, what its tokens so far would write (`Overlay.inside`)
-                        back = self.mem.recall(kz, seen, shared)
+                        if backs is not None:  # (the writes' own reads, `Overlay.written_back`)
+                            back = self.mem.written_back(backs, last, kz, seen, sets, shared)
+                        else:
+                            back = self.mem.recall(kz, seen, shared)
                         if sets is not None:
                             back = back + (sets.loaded(self.mem, kz, n) if isinstance(sets, Loaded) else self._loaded(kz, sets, load_at, n))
                         *near, both0 = self.mem.inside(one(kq), self.mem.each(kz, one), one(v), one(g), one(back), keep=True)
@@ -1232,6 +1242,11 @@ class SLM(nn.Module):
     # stops at a later pass stays in the rows, held as it is (`blocks_rows`' `on`, and the pass's `where`, as a pass over
     # everything holds it): the same numbers to rounding (train.py --no-thin-once: a look each pass, as before).
     thin_once = True
+    # With the read inside a chunk (`Config.near`) in training: what the write keys read from the overlay as their chunk finds it
+    # (`Overlay.inside`'s `back`) is taken from what each chunk's write read already (`Overlay.written_back`; 21 November: a
+    # review's T4, part A3), not read again for every token: the same numbers (to rounding where the write is compiled), their
+    # gradients to rounding (train.py --no-back-reuse: read again, as before).
+    back_reuse = True
 
     def _thin_query(self, yk):
         """`Overlay.query` of the running tokens' states yk (K, d) alone (`thin_pass`). -> their h (K, d) with `Config.mem_gate`

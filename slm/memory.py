@@ -635,44 +635,79 @@ class Overlay(nn.Module):
         return list(zip(*map(lay, (rows, val)), lay(q @ self.M.T) if self.slow else (None,) * n, *map(lay, (v, scale))))
 
     @exact
-    def write(self, dM, rows, val, slow, v, scale):
-        """One chunk's writes into dM (B, keys, dv), from what `plan` prepared: `consolidate`."""
+    def write(self, dM, rows, val, slow, v, scale, keep=False):
+        """One chunk's writes into dM (B, keys, dv), from what `plan` prepared: `consolidate`. keep: -> the overlay written and
+        what the chunk's keys read from dM (B, C, dv), `recall`'s numbers (the same embedding_bag a token: `written_back`)."""
         B, K, dv = dM.shape
         laid = dM.reshape(B * K, dv)
         back = F.embedding_bag(rows.flatten(0, 1), laid, per_sample_weights=val.flatten(0, 1), mode="sum").view(B, -1, dv)
         step = scale * (v - (back if slow is None else slow + back))
         add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
-        return laid.index_add(0, rows.flatten(), add).view(B, K, dv)
+        new = laid.index_add(0, rows.flatten(), add).view(B, K, dv)
+        return (new, back) if keep else new
 
     @exact
-    def write_gathered(self, dM, rows, val, slow, v, scale):
+    def write_gathered(self, dM, rows, val, slow, v, scale, keep=False):
         """`write`, its read of the overlay a gather and a sum in place of embedding_bag (products and sum in 32 bits or more,
         as embedding_bag adds them): for the compiled chunk write of training (`SLM.compile_conv`: `quick_write`), where it is
         a few fused kernels each way, and embedding_bag's backward was 19 launches a chunk on the card (build/es1/es2, 20
-        November). The same numbers to rounding."""
+        November). The same numbers to rounding. keep: as `write`'s (the read the same to rounding)."""
         B, K, dv = dM.shape
         laid = dM.reshape(B * K, dv)
         wide_ = torch.promote_types(laid.dtype, torch.float32)
         back = (laid[rows.flatten()].view(*rows.shape, dv).to(wide_) * val.to(wide_)[..., None]).sum(-2).to(laid.dtype)
         step = scale * (v - (back if slow is None else slow + back))
         add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
-        return laid.index_add(0, rows.flatten(), add).view(B, K, dv)
+        new = laid.index_add(0, rows.flatten(), add).view(B, K, dv)
+        return (new, back) if keep else new
 
     @exact
-    def write_first(self, dM, rows, val, slow, v, scale):
+    def write_first(self, dM, rows, val, slow, v, scale, keep=False):
         """`write` into an overlay that is all zeros (dM a fresh `new_zeros`: a conversation's first chunk with no set loaded in
         it, a set's first chunk): its keys read back nothing, so it is not read, the zero standing for what they read. The
         same numbers as `write` and `write_gathered`. In training it also keeps that overlay, which needs no gradient, from
         `quick_write`, which then sees one kind (20 November, a review's part 1, item 1: it was compiled for both kinds).
         Added in place a batch row at a time (`scatter_add`, each row's own keys), not into the overlays laid end to end, so
         that what it gives is not a view: `quick_write`'s next call takes it as it takes its own result and a loaded set's, not
-        compiled again for a view (20 November, evening: a review of the changes, finding 3). The same sums in the same order."""
+        compiled again for a view (20 November, evening: a review of the changes, finding 3). The same sums in the same order.
+        keep: as `write`'s, what the keys read a (B, C, dv) of zeros, as a read of the zeros gives."""
         B, K, dv = dM.shape
         back = dM.new_zeros(1)  # (what the keys would read, broadcast: the types promote as with the read)
         step = scale * (v - (back if slow is None else slow + back))
         add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(1, 2).to(dM.dtype)        # (B, C * active, dv)
         keys = (rows - torch.arange(B, device=rows.device).view(B, 1, 1) * K).flatten(1)  # each row's own keys, (B, C * active)
-        return dM.scatter_add(1, keys[..., None].expand(-1, -1, dv), add)
+        new = dM.scatter_add(1, keys[..., None].expand(-1, -1, dv), add)
+        return (new, dM.new_zeros(B, rows.shape[1], dv)) if keep else new
+
+    def written_back(self, backs, last, kz, seen, sets=None, shared=None):
+        """`recall(kz, seen, shared)`, what the write keys of every chunk read from the overlay as their chunk finds it (`inside`'s
+        `back`), from the reads the chunks' writes made already (`SLM.back_reuse`, `forward` in training). backs: what each
+        chunk's write read (`write(keep=True)`), (B, C, dv) each, for every chunk but the last, which training does not
+        write; last: the overlay as the last chunk finds it (B, keys, dv); kz: the write keys (B, n, C, active); seen
+        (B, n, keys, dv): the overlay as each chunk finds it; sets: `Loaded` (training's), or None. -> (B, n, C, dv).
+
+        A write reads the overlay after the sets loaded in its chunk joined it (`Loaded.add_to`), `inside` before (it reads
+        them from the load on: `Loaded.loaded`), so in a row and chunk where a set joined, the read is made again from
+        `seen` (once for two sets in one chunk), and the last chunk's from `last`. Each number is the one `recall` gives: the
+        same products added in the same order where the write reads by embedding_bag (`write`: on the CPU, and the GPU's
+        eager path), to rounding where it reads by a gather and a sum (`write_gathered`, training's compiled `quick_write`).
+        The gradients come back through the writes' reads, the same sums in another order. Until 21 November `forward` read
+        every token's key again (`recall` over the whole batch and a gradient as large as `seen`: a review's T4, part A3;
+        its form, the writes' reads of a chunk with sets taken apart, changed what the writes read, to rounding)."""
+        idx, val = kz
+        B, n, C, _ = idx.shape
+        keys, dv = seen.shape[-2:]
+        got = torch.stack(list(backs) + [self.recall((idx[:, -1], val[:, -1]), last)], 1)
+        if sets is not None and len(sets.lb):
+            lb, ch = sets.lb, sets.chunk
+            mine = self.bag((idx[lb, ch] + ((lb * n + ch) * keys)[:, None, None]).flatten(0, 1), seen.reshape(-1, dv), val[lb, ch].flatten(0, 1),
+                            shared).view(len(lb), C, dv)  # `recall`'s read of those rows and chunks
+            at = torch.arange(len(lb), device=lb.device)
+            again = ((lb[:, None] == lb) & (ch[:, None] == ch) & (at[:, None] > at)).any(1)  # a set after another of its row in its chunk: counted once
+            fix = got.new_zeros(got.shape).index_put((lb, ch), mine * (~again).to(mine.dtype)[:, None, None], accumulate=True)
+            has = torch.zeros(B, n, dtype=torch.bool, device=lb.device).index_put((lb, ch), torch.ones((), dtype=torch.bool, device=lb.device))
+            got = torch.where(has[..., None, None], fix, got)
+        return got
 
 
 class Pending:

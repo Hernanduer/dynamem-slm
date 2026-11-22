@@ -228,14 +228,82 @@ def test_pass_0_reads_its_chunks_writes_from_the_overlaps_inside_found():
 def test_a_training_step_with_the_quicker_reads_inside_a_chunk_is_the_same():
     """A whole training step (`SLM.loss` and its backward, sets loaded as training finds them, chains past `max_loops`)
     with each rewrite of the read inside a chunk on and off: the same loss and gradients to rounding, and each rewrite's
-    path is taken where it is on (A2: pass 0 by `nearby_first`)."""
+    path is taken where it is on (A2: pass 0 by `nearby_first`; A3: the writes' reads, `written_back`)."""
     m = thoughtful(small(**FULL))
     m.mem.fast_crowd = m.mem.fast_near = True  # as train.py sets them
     batch = training_batch()
-    plain = one_step(m, batch, ("nearby_first",), near_half=False, near_reuse=False)
-    assert plain[2]["nearby_first"] == 0
-    for switch in ("near_half", "near_reuse"):
-        got = one_step(m, batch, ("nearby_first",), **{"near_half": False, "near_reuse": False, switch: True})
+    paths = {"near_reuse": "nearby_first", "back_reuse": "written_back"}
+    off = dict.fromkeys(("near_half", "near_reuse", "back_reuse"), False)
+    plain = one_step(m, batch, tuple(paths.values()), **off)
+    assert not any(plain[2].values())
+    for switch in off:
+        got = one_step(m, batch, tuple(paths.values()), **{**off, switch: True})
         same_step(plain, got)
-        assert bool(got[2]["nearby_first"]) == (switch == "near_reuse")
-    same_step(plain, one_step(m, batch, near_half=True, near_reuse=True))
+        assert {k: bool(v) for k, v in got[2].items()} == {name: k == switch for k, name in paths.items()}
+    same_step(plain, one_step(m, batch, **dict.fromkeys(off, True)))
+    assert one_step(m, batch, ("written_back",), **dict.fromkeys(off, True))[2]["written_back"]  # (the switches as they stand)
+
+
+def test_what_the_write_keys_read_is_taken_from_the_writes():
+    """(A3) `SLM.back_reuse`: what each write key reads from the overlay as its chunk finds it (`inside`'s `back`, once read
+    again for every token: `recall(kz, seen)`) is taken from what each chunk's write read (`write(keep=True)`), read again only
+    where a set joined the overlay in that row and chunk (the write reads after the sets join, `inside` before) and for the
+    last chunk, which training does not write (`Overlay.written_back`). Sets in the first chunk, in the last, two in one
+    chunk of a row, none in a row. The same numbers to the bit with the write's embedding_bag (the same sum a token), to
+    rounding with the compiled write's gather (`write_gathered`); the gradients to rounding. A write into zeros keeps zeros."""
+    from slm.memory import Loaded
+    mem = lively(small(**NEAR)).mem
+    B, n, C, K, dv = 3, 4, 16, 256, 16
+    torch.manual_seed(5)
+    q = F.normalize(torch.randn(B, n * C, 32, dtype=torch.double), dim=-1)
+    q[:, 40], q[:, 50] = q[:, 3], q[:, 20]  # keys written again in later chunks
+    idx, val = (t.detach() for t in mem.code(q))
+    val = val.clone().requires_grad_()
+    fold = lambda t: t.unflatten(1, (n, C))
+    kq, kz = fold(_shift(q)), (fold(_shift(idx)), fold(_shift(val)))
+    v = torch.randn(B, n, C, dv, dtype=torch.double, requires_grad=True)
+    g = torch.rand(B, n, C, 1, dtype=torch.double, requires_grad=True)
+    loaded = [(0, 5), (1, 20), (0, 40), (2, 33), (2, 38), (1, 55)]  # (row, place), by chunk: 0, 1, 2, 2, 2, 3 (the last)
+    lb, lat = (torch.tensor(col) for col in zip(*loaded))
+    compact = (0.3 * torch.randn(len(loaded), K, dv, dtype=torch.double)).requires_grad_()
+    sets = Loaded(compact, lb, lat, C, [p // C for _, p in loaded])
+    pick = torch.randn(B, n, C, dv, dtype=torch.double)
+
+    def run(reuse, write, with_sets=True):
+        plan = mem.plan(kq, kz, v, g)
+        dM, seen, backs = torch.zeros(B, K, dv, dtype=torch.double), [], []
+        zero = dM
+        for s in range(n):
+            seen.append(dM)
+            if s == n - 1:
+                break
+            if with_sets:
+                dM = sets.add_to(dM, s)
+            if reuse:
+                dM, read = (mem.write_first if dM is zero else write)(dM, *plan[s], keep=True)
+                backs.append(read)
+            else:
+                dM = (mem.write_first if dM is zero else write)(dM, *plan[s])
+        last, seen = seen[-1], torch.stack(seen, 1)
+        back = mem.written_back(backs, last, kz, seen, sets if with_sets else None) if reuse else mem.recall(kz, seen)
+        loss = (back * pick).sum() + seen.pow(2).sum()
+        return back, torch.autograd.grad(loss, (val, v, g, compact), allow_unused=True)
+
+    for with_sets in (True, False):
+        (a, da), (b, db) = run(False, mem.write, with_sets), run(True, mem.write, with_sets)
+        assert torch.equal(a, b) and a[:, 1:].abs().max() > 1e-3
+        assert all((x is None) == (y is None) for x, y in zip(da, db)) and same([x for x in da if x is not None], [y for y in db if y is not None])
+        (c, dc) = run(True, mem.write_gathered, with_sets)
+        assert torch.allclose(a, c, rtol=0, atol=1e-12) and same([x for x in da if x is not None], [y for y in dc if y is not None])
+    assert da[3] is None and db[3] is None  # (no sets: nothing of them read)
+
+    with torch.no_grad():  # keep changes nothing written; what a write keeps is `recall`'s read of its keys
+        plan = mem.plan(kq, kz, v, g)
+        zero = torch.zeros(B, K, dv, dtype=torch.double)
+        first, read = mem.write_first(zero, *plan[0], keep=True)
+        assert torch.equal(first, mem.write_first(zero, *plan[0])) and torch.equal(read, mem.recall((kz[0][:, 0], kz[1][:, 0]), zero))
+        wanted = mem.recall((kz[0][:, 1], kz[1][:, 1]), first)
+        for write in (mem.write, mem.write_gathered):
+            new, read = write(first, *plan[1], keep=True)
+            assert torch.equal(new, write(first, *plan[1])) and read.shape == wanted.shape
+            assert torch.equal(read, wanted) if write == mem.write else torch.allclose(read, wanted, rtol=0, atol=1e-12)
