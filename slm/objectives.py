@@ -146,12 +146,28 @@ def said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, lstep):
         return hs, fix, torch.cat((own(i2), kept(i4))).index_select(0, ahead)
 
 
+def _ponder(logits, cost, ran, weight):
+    """PonderNet expected loss (Banino et al., 2021) over the passes each position ran (`ran`: (P, ...)).
+    logits, cost: (P, ...), stop logits and per-pass total cost (ce + beta * r, detached); weight: (...).
+    -> sum over positions of weight * (sum_r p_r * cost_r - min_{r ran} cost_r), >= 0."""
+    last = (ran.sum(0) - 1).clamp(min=0)
+    r = torch.arange(len(logits), device=logits.device).view(-1, *[1] * (logits.dim() - 1))
+    went = r < last
+    go = torch.where(went, F.logsigmoid(-logits), 0.0)
+    p = torch.where(r <= last, (go.cumsum(0) - go + torch.where(went, F.logsigmoid(logits), 0.0)).exp(), 0.0)
+    cost, counted = torch.where(ran, cost, 0.0), weight > 0
+    least = torch.where(ran, cost, torch.inf).amin(0)
+    return torch.where(counted, weight * ((p * cost).sum(0) - torch.where(counted, least, 0.0)), 0.0).sum()
+
+
 def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm, sheets, spent, idle, points, point_rows, keyed, bare, rest,
-              delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block):
+              delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=None, nf=0, u1_rand=None):
     """The loss of a training batch and its statistics, from what the pass gave (`run`, a `Passes`), the batch's targets
     (`targets`; `cis`: the rotary table the pass had) and `SLM.loss`'s settings, each term as `SLM.loss` describes it.
     spent: every write gate's sum, of the sets and of the pass; idle: weights that only parts not run here use (a gradient
-    of zero for each); bare: nothing in the batch is read back (`fed_rows` empty)."""
+    of zero for each); bare: nothing in the batch is read back (`fed_rows` empty).
+    drop (B, steps, T) bool or None: passes withheld by U2(a) step_drop / whole_drop (scored on nothing, says not asked).
+    nf: number of chain rows at the front of `late` (rows from `nf` on are U2(c) silent passes)."""
     c, dev = model.c, idx.device
     opened = c.top > c.max_loops
     h, stop, ran, coda, late = run.h, run.stop, run.ran, run.coda, run.late
@@ -165,7 +181,24 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
     step = first(given).permute(1, 0, 3, 2)    # (R, B, T, slots): what each pass should say, -1 = the token itself
     steps = (step[..., 0] >= 0) & ran          # (R, B, T): the passes that say a step of a chain
     token = ran.to(w.dtype) * ~steps           # ... and the passes that say the token itself, which share one weight
-    coef = torch.where(steps, 1.0, token / token.sum(0).clamp(min=1)) * w / w.sum()  # d tok / d (that pass's loss there)
+    count = token.sum(0)
+    if late is not None and len(late[0]) > nf:  # U2(c): silent passes past R share the token's weight with the passes before
+        count = count.index_put((late[0][nf:], late[1][nf:]), late[4][:, nf:].sum(0).to(count.dtype), accumulate=True)
+    coef = torch.where(steps, 1.0, token / count.clamp(min=1)) * w / w.sum()  # d tok / d (that pass's loss there)
+    if c.pass0_full and calm is not None and (rest or c.pass0_full > 1):  # U1-H: pass 0 keeps full weight on calm tokens
+        keep0 = calm & real & (w > 0) & ~steps.any(0) & ~explore
+        if once is not None:
+            keep0 = keep0 & ~once
+        c0 = torch.where(keep0, w / w.sum(), coef[0])[None]
+        if c.calm_later > 0:  # U1-H2: give explored calm passes r>=1 direct weight instead of starving at 1/n
+            cl = torch.where(keep0[None] & (token[1:] > 0), c.calm_later * w[None] / w.sum(), coef[1:])
+        else:
+            cl = coef[1:]
+        coef = torch.cat((c0, cl))
+    lost = None
+    if drop is not None:  # U2(a) / whole_drop: withheld passes are scored on nothing and excluded from `says`
+        lost = F.pad(drop.to(torch.uint8), (0, 0, 0, max(0, R - drop.shape[1])))[:, :R].transpose(0, 1).bool()
+        coef = coef * ~lost
     tgt = torch.where(step[..., 0] >= 0, step[..., 0], y)
     N = R * B * T
     later = [] if bare else [((step[..., k] >= 0) & used).flatten() for k in range(1, c.slots)]  # a later slot is scored only where it holds something
@@ -183,12 +216,18 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
     for k in range(1, c.slots):
         ts = torch.where(slot == k, step[..., k].flatten().index_select(0, rows), ts)
         cs = torch.where(slot == k, slot_weight * cs, cs)
+    llost = None
     if late is not None:  # the passes after the first R, of the few tokens with longer chains: every one of theirs is scored, with no wait
         lb, lt, lh, lstop, lran, *lx = late  # rows and positions (K,), states (S, K, d), stop logits and which ran (S, K); with a coda the states before the norm
         S, K = lran.shape
         after = lambda g: F.pad(g[lb, R:, :, lt], (0, 0, 0, max(0, S - (g.shape[1] - R))), value=-1)[:, :S].transpose(0, 1)  # the data's for passes R, R + 1, ...
         lstep, lw = after(given), w[lb, lt]  # (S, K, slots); a pass of these counts in full: a step, or the one that says the token
         lcoef = lran * lw / w.sum()
+        if K > nf:  # U2(c): silent rows share their token's one weight
+            lcoef = torch.where(torch.arange(K, device=dev) >= nf, lcoef / count[lb, lt].clamp(min=1), lcoef)
+        if drop is not None:
+            llost = after(drop[:, :, None].to(torch.int8))[..., 0] == 1
+            lcoef = lcoef * ~llost
         ltgt = torch.where(lstep[..., 0] >= 0, lstep[..., 0], y[lb, lt])
         hs = torch.cat([hs, lh.flatten(0, 1)] + [model.slot(lh.flatten(0, 1), k) for k in range(1, c.slots)])
         ts = torch.cat([ts, ltgt.flatten()] + [lstep[..., k].flatten().clamp(min=0) for k in range(1, c.slots)])
@@ -238,34 +277,60 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
         if regret:
             each, m = each * (1 + regret * w * (gain - delta).clamp(0, 4)), m * w
         num, den = (each * m).sum(), m.sum()
-    if calm_cost and calm is not None:  # `calm_cost`: the positions that obey the gate teach it from the passes it let them run
-        last = ran.sum(0) - 1  # (B, T): the last pass a token ran (the passes a token runs are the first ones)
-        left = (last - torch.arange(R, device=dev)[:, None, None])[:len(stop)]  # the passes it ran after pass r
-        own = ran[:len(stop)] & (calm & real & (w > 0) & ~steps.any(0))  # every pass after which the gate decided for such a position
-        if once is not None:  # (not at a fed position: nothing is decided there, it stops after pass 0)
+    if c.ponder_calm and calm is not None:  # U1-H: calm-only PonderNet (task halt untouched)
+        own = calm & real & (w > 0) & ~steps.any(0) & ~explore & (ran.sum(0) > 1)
+        if once is not None:
             own = own & ~once
-        went = ((left > 0) & own).to(stop.dtype)  # it went on after pass r, by its own gate
-        net = (ce - ce.gather(0, last.clamp(min=0)[None]))[:len(stop)].detach() - calm_cost * left  # what going on bought, less the passes' cost
-        quiet = wide(model.halt(h[:len(stop)].detach()).squeeze(-1))  # the gate's logit there, with no gradient into the layers
-        each = F.binary_cross_entropy_with_logits(quiet, (net <= delta).to(stop.dtype), reduction="none")
-        took = own.to(stop.dtype)  # a pass the token stopped after says nothing and counts 0
-        if regret:
-            each, went, took = each * (1 + regret * w * (net - delta).clamp(0, 4)), went * w, took * w
-        num, den = num + (each * went).sum(), den + took.sum()
-    if late is not None:
-        gain, m = lce - lend, lran.to(stop.dtype)
-        each = F.binary_cross_entropy_with_logits(wide(lstop), (gain <= delta).to(stop.dtype), reduction="none")
-        if regret:
-            each, m = each * (1 + regret * lw * (gain - delta).clamp(0, 4)), m * lw
-        num, den = num + (each * m).sum(), den + m.sum()
-    halt = num / den.clamp(min=1e-6 if regret else 1)
+        ob, ot = own.nonzero(as_tuple=True)
+        if len(ob):
+            pw = w[ob, ot]
+            if u1_rand is not None and c.explore_rand > 0:  # capped IS weight for random easy calibration tokens
+                pw = torch.where(u1_rand[ob, ot], pw * min(1.0 / c.explore_rand, 2.0), pw)
+            rr = torch.arange(R, device=dev)[:, None]
+            cost = ce[:, ob, ot].detach() + c.ponder_calm * rr.to(ce.dtype)
+            quiet = wide(model.halt(h[:, ob, ot].detach()).squeeze(-1))
+            p_num, p_den = _ponder(quiet, cost, ran[:, ob, ot], pw), pw.sum()
+        else:
+            p_num = sum(p.sum() for p in model.halt.parameters()) * 0
+            p_den = w.new_zeros(())
+        if late is not None:
+            gain, m = lce - lend, lran.to(stop.dtype)
+            each = F.binary_cross_entropy_with_logits(wide(lstop), (gain <= delta).to(stop.dtype), reduction="none")
+            if regret:
+                each, m = each * (1 + regret * lw * (gain - delta).clamp(0, 4)), m * lw
+            num, den = num + (each * m).sum(), den + m.sum()
+        halt = (stop.sum() * 0 if rest else num / den.clamp(min=1e-6 if regret else 1)) + p_num / p_den.clamp(min=1e-6)
+    else:
+        if calm_cost and calm is not None:  # `calm_cost`: the positions that obey the gate teach it from the passes it let them run
+            last = ran.sum(0) - 1  # (B, T): the last pass a token ran (the passes a token runs are the first ones)
+            left = (last - torch.arange(R, device=dev)[:, None, None])[:len(stop)]  # the passes it ran after pass r
+            own = ran[:len(stop)] & (calm & real & (w > 0) & ~steps.any(0))  # every pass after which the gate decided for such a position
+            if once is not None:  # (not at a fed position: nothing is decided there, it stops after pass 0)
+                own = own & ~once
+            went = ((left > 0) & own).to(stop.dtype)  # it went on after pass r, by its own gate
+            net = (ce - ce.gather(0, last.clamp(min=0)[None]))[:len(stop)].detach() - calm_cost * left  # what going on bought, less the passes' cost
+            quiet = wide(model.halt(h[:len(stop)].detach()).squeeze(-1))  # the gate's logit there, with no gradient into the layers
+            each = F.binary_cross_entropy_with_logits(quiet, (net <= delta).to(stop.dtype), reduction="none")
+            took = own.to(stop.dtype)  # a pass the token stopped after says nothing and counts 0
+            if regret:
+                each, went, took = each * (1 + regret * w * (net - delta).clamp(0, 4)), went * w, took * w
+            num, den = num + (each * went).sum(), den + took.sum()
+        if late is not None:
+            gain, m = lce - lend, lran.to(stop.dtype)
+            each = F.binary_cross_entropy_with_logits(wide(lstop), (gain <= delta).to(stop.dtype), reduction="none")
+            if regret:
+                each, m = each * (1 + regret * lw * (gain - delta).clamp(0, 4)), m * lw
+            num, den = num + (each * m).sum(), den + m.sum()
+        halt = num / den.clamp(min=1e-6 if regret else 1)
     says = tok.new_zeros(())
     if c.feed and at is not None:  # which slots of which passes hold a thought, wherever the loss looks
         n = R if opened else R - 1  # a pass is asked where another can follow it and read the thought back
         # Asked where the loss looks (`used`) and nowhere else: the first slot's rows of `found`, those of the first n passes (all of
         # them with a cap above R). Until 20 November every row of the n passes was asked and most counted 0 (a third review's item B)
         at0, h0 = used0
-        want, m = (step >= 0).flatten(0, 2).index_select(0, at0).to(stop.dtype), (at0 < n * B * T).to(stop.dtype)
+        want = (step >= 0).flatten(0, 2).index_select(0, at0).to(stop.dtype)
+        m = (at0 < n * B * T) if lost is None else (at0 < n * B * T) & ~lost.flatten().index_select(0, at0)
+        m = m.to(stop.dtype)
         if c.point:
             # With a place for "nowhere" a pass that should point at nothing still POINTS, as far as this gate goes: whether
             # there is a place is the pointer's to say (`nulls`). Left to the gate, which reads the pass's state alone, a listed
@@ -281,9 +346,14 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
             if c.point:
                 want = torch.cat((want, points_at(after(aim)[..., 0])[..., None].to(stop.dtype)), -1)
             each = F.binary_cross_entropy_with_logits(wide(model.says(lh)), want, reduction="none")
-            num, den = num + (weigh(each, want) * lran).sum(), den + lran.sum()
+            lm = lran if llost is None else lran & ~llost
+            num, den = num + (weigh(each, want) * lm).sum(), den + lm.sum()
         says = num / den.clamp(min=1)
     if idle:
         tok = tok + 0 * sum(p.sum() for p in idle)
     return (tok + halt_weight * halt + says_weight * says + write_cost * write,
-            {"tok": tok.detach(), "halt": halt.detach(), "says": says.detach(), "write": write.detach()})
+            {"tok": tok.detach(), "halt": halt.detach(), "says": says.detach(), "write": write.detach(),
+             **({"silent": model.silent_seen[0], "silent_pushed": model.silent_seen[1], "silent_run": model.silent_seen[2]}
+                if model.silent_seen is not None else {}),
+             **({"u1_ent": model.u1_seen[0], "u1_rand": model.u1_seen[1], "u1_open": model.u1_seen[2]}
+                if model.u1_seen is not None else {})})

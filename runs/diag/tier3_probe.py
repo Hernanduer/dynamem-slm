@@ -93,8 +93,8 @@ def main():
                         last_ok[name] += not wrong[b][pos].any().item()
                     else:  # mem_math: the final answer (after '= ' or ', ') and the recalled expression before it
                         sep = " = " if " = " in t.answer else ", "
-                        left, right = t.answer.rsplit(sep, 1)
-                        ans_ids, tail_ids = tok.enc(t.answer), tok.enc(right)
+                        left, tail = t.answer.rsplit(sep, 1)
+                        ans_ids, tail_ids = tok.enc(t.answer), tok.enc(tail)
                         n_pre = len(tok.enc(left + sep))
                         pre_toks = next((j for j in (n_pre, n_pre - 1) if j >= 0 and ans_ids[j:j + len(tail_ids)] == tail_ids), n_pre)
                         ans_toks = len(t.toks) - t.start - 1

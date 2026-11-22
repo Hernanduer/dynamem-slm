@@ -550,6 +550,32 @@ def main(argv=None, carried=None):
     ap.add_argument("--head-block", type=int, default=8192, help="rows the loss head scores at a time (slm.model.HEAD): the same numbers to rounding")
     ap.add_argument("--head-fold", action="store_true", help="the head takes each row's coefficient into its gradient once, inside the compiled "
                                                              "softmax (slm.model.HEAD): the same numbers to rounding")
+    # U4b, U2 & N325 (D164 / N313 / N325): off unless given; a checkpoint keeps its own.
+    ap.add_argument("--anchor", action=argparse.BooleanOptionalAction, default=None,
+                    help="U4b: add anchor * x_prelude at the start of every loop pass (+d weights, starts at 0)")
+    ap.add_argument("--lanes", type=int, metavar="K",
+                    help="N325: mHC multi-lane loop residual streams (1 = off; 4 = 3 private scratchpad lanes, +4,047 base weights at d=192)")
+    ap.add_argument("--step-drop", type=float, metavar="P",
+                    help="U2(a): from Stage 2 on, withhold each intermediate step of a chain with chance P")
+    ap.add_argument("--whole-drop", type=float, metavar="P",
+                    help="N313 #3: from Stage 2 on, withhold every step of a multi-step chain with chance P (chain runs as long, graded on final answer)")
+    ap.add_argument("--self-feed", type=float, metavar="P",
+                    help="U2(b): from Stage 2 on, this share of chains read back their own argmax thought/place straight-through")
+    ap.add_argument("--silent-on", type=int, metavar="N",
+                    help="U2(c): allow up to N silent passes past max_loops without saying a thought (training and inference)")
+    ap.add_argument("--silent-explore", type=float, metavar="SHARE",
+                    help="U2(c): with --silent-on, force this share of explored produced task tokens through all N silent passes")
+    # U1-H (N334): observable pass-0 entropy exploration + calm-only PonderNet on open text (off unless given).
+    ap.add_argument("--ponder-calm", type=float, metavar="BETA",
+                    help="U1-H: PonderNet price (nats/pass) on calm/open-text tokens (task halt untouched); 0: off")
+    ap.add_argument("--explore-ent", type=float, metavar="SHARE",
+                    help="U1-H: on open-text batches, force the top SHARE highest pass-0 entropy H(p0) tokens through passes 1..2")
+    ap.add_argument("--explore-rand", type=float, metavar="SHARE",
+                    help="U1-H: on open-text batches, also force SHARE of remaining tokens through passes 1..2 for easy-token gate calibration")
+    ap.add_argument("--pass0-full", choices=("stories", "calm"),
+                    help="U1-H: pass 0 keeps its full token loss weight on calm tokens when going past pass 0")
+    ap.add_argument("--calm-later", type=float, metavar="W",
+                    help="U1-H2: weight on calm passes r>=1 (in units of w/w.sum(), requires --pass0-full; 0: default 1/n share)")
     ap.add_argument("--then", metavar="OPTIONS",
                     help="when this run ends, run train.py with these options (one string) in this process, on this model: the second stage after the "
                          "first, with no new process, compile or loader start; its --resume must be this run's checkpoint. The same numbers as "
@@ -596,6 +622,19 @@ def main(argv=None, carried=None):
            Config(**BASE, small_emb=bool(len(tok)), expand=expand, words=len(tok), in_proj=bool(len(tok)), head=a.head, kv_heads=a.kv_heads, mlp=a.mlp,
                   dw=dw, id_dim=id_dim, id_scale=id_scale, **think))
     cfg.near = reads_inside(a.near, cfg.expand, second, cfg.near)
+    for name in ("anchor", "lanes", "step_drop", "whole_drop", "self_feed", "silent_on", "silent_explore", "ponder_calm", "explore_ent", "explore_rand", "calm_later"):
+        if getattr(a, name) is not None:
+            setattr(cfg, name, getattr(a, name))
+    if a.pass0_full is not None:
+        cfg.pass0_full = {"stories": 1, "calm": 2}[a.pass0_full]
+    assert cfg.lanes >= 1, "--lanes: at least 1"
+    assert 0 <= cfg.step_drop < 1 and 0 <= cfg.whole_drop < 1 and 0 <= cfg.self_feed <= 1 and cfg.silent_on >= 0 and 0 <= cfg.silent_explore <= 1, \
+        "--step-drop, --whole-drop, --self-feed, --silent-explore: shares; --silent-on: passes"
+    assert cfg.ponder_calm >= 0 and 0 <= cfg.explore_ent < 1 and 0 <= cfg.explore_rand < 1 and cfg.calm_later >= 0, \
+        "--ponder-calm, --calm-later: >= 0; --explore-ent, --explore-rand: shares in [0, 1)"
+    assert not ((cfg.explore_ent or cfg.explore_rand) and a.compile == "whole" and dev == "cuda"), "--explore-ent/--explore-rand: not with --compile whole"
+    assert not cfg.silent_explore or cfg.silent_on, "--silent-explore explores the passes --silent-on opens"
+    assert not cfg.silent_on or cfg.max_loops + cfg.silent_on <= cfg.top, "--silent-on: the passes past the eighth have to fit under the cap (--cap)"
     assert not old or old.c.max_loops <= cfg.max_loops
     model = SLM(cfg).to(dev)
     model.tok = tok
@@ -628,6 +667,17 @@ def main(argv=None, carried=None):
                            graphs=a.compile_graphs, coda=a.compile_coda)
     assert model.n_params() <= 1_500_000, model.n_params()  # the target is about a million, not a hard cap (the design: 1,400,104)
     print(f"{model.n_params():,} base weights, {len(tok):,} word tokens, on {dev}")
+    if cfg.anchor:
+        print(f"U4b: prelude anchor active (+{cfg.d} weights)", flush=True)
+    if cfg.lanes > 1:
+        mhc_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("mhc_"))
+        print(f"N325: mHC {cfg.lanes} loop lanes ({cfg.lanes - 1} private scratchpad lanes, +{mhc_n:,} weights)", flush=True)
+    if cfg.step_drop or cfg.whole_drop or cfg.self_feed or cfg.silent_on or cfg.silent_explore:
+        print(f"U2 (Stage 2+): step_drop={cfg.step_drop:g} whole_drop={cfg.whole_drop:g} self_feed={cfg.self_feed:g} "
+              f"silent_on={cfg.silent_on} silent_explore={cfg.silent_explore:g}", flush=True)
+    if cfg.ponder_calm or cfg.explore_ent or cfg.explore_rand or cfg.pass0_full or cfg.calm_later:
+        p0s = ("off", "stories", "calm")[cfg.pass0_full]
+        print(f"U1-H (open text): ponder_calm={cfg.ponder_calm:g} explore_ent={cfg.explore_ent:g} explore_rand={cfg.explore_rand:g} pass0_full={p0s} calm_later={cfg.calm_later:g}", flush=True)
     if cfg.id_dim:
         print(f"a word's row: a learned idea of {cfg.dw - cfg.id_dim} numbers and a name tag of {cfg.id_dim} from its spelling, of length "
               f"{float(model.id_scale):.4g}", flush=True)
@@ -827,7 +877,9 @@ def main(argv=None, carried=None):
                 loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
                                          write_cost=a.write_cost, thoughts=thoughts, p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
                                          points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
-                                         regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost, fed_rows=feeding, read_cost=a.read_cost)
+                                         regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost, fed_rows=feeding, read_cost=a.read_cost,
+                                         **({"step_drop": model.c.step_drop, "whole_drop": model.c.whole_drop, "self_feed": model.c.self_feed}
+                                            if second and (model.c.step_drop or model.c.whole_drop or model.c.self_feed) else {}))
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -841,7 +893,11 @@ def main(argv=None, carried=None):
                 print(f"step {step:6d}  loss {stats['tok']:.4f}  halt {stats['halt']:.3f}  says {stats['says']:.4f}  write {stats['write']:.2f}  lr {lr:.1e}  p_seq {p_seq:.2f}  "
                       + (f"reads {stats['reads']:.3f}  " if "reads" in stats else "")
                       + f"{seen / (now - t0) / 1e3:.0f}k tok/s, {(seen - lap[1]) / (now - lap[0]) / 1e3:.0f}k over the last 100"
-                      + (f", peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GB" if dev == "cuda" else ""), flush=True)
+                      + (f", peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GB" if dev == "cuda" else "")
+                      + (f"  | silent: {int(stats['silent'])} asked, {int(stats['silent_pushed'])} pushed, {int(stats['silent_run'])} run"
+                         if "silent" in stats else "")
+                      + (f"  | u1: {int(stats['u1_ent'])} ent, {int(stats['u1_rand'])} rand, {int(stats['u1_open'])} open"
+                         if "u1_ent" in stats else ""), flush=True)
                 lap = (now, seen)
                 if a.swap:
                     print("  swap: " + "  ".join(f"{kind} batches {b:.0f}: {r / max(b, 1):.1f} of {a.swap} rows swapped words ({e / max(b, 1):.0f} eligible), "
