@@ -45,9 +45,10 @@ from torch.optim.optimizer import _to_scalar
 
 from evaluate import ALL_LOOPS, ONE_LOOP, grouped, teacher_forced, teacher_forced_many, text_loss
 from slm.data import Scan, as_tensor, fixed_convs, fixed_stories, loader
-from slm.model import HEAD, SLM, Config, grow, load, save
+from slm.model import HEAD, SLM, Config, Overlay, grow, load, save
 from slm.stories import Corpus
 from slm.swap import draw, standing
+import slm.memory as memory
 import slm.tasks as tasks
 from slm.tasks import KINDS, OVERLAY_ONLY, SLOTS, STEPS, TASKS, TRAIN, unpack
 from slm.tok import PAD, VOCAB, Vocab
@@ -487,6 +488,23 @@ def main(argv=None, carried=None):
                     help="from the second pass on, the rows of a task batch that explore whole run as a pass over everything, the other rows' "
                          "running tokens by themselves (SLM.split): the same numbers; a sync a pass")
     ap.add_argument("--one-back", action="store_true", help="every read of a step's overlays shares one backward (Overlay.one_back): the same numbers")
+    # The read inside a chunk (Config.near, the second stage), 21 November (a review's T4, build/speedv2/near-VERIFY.md): on unless turned off.
+    ap.add_argument("--near-half", action=argparse.BooleanOptionalAction, default=Overlay.near_half,
+                    help="the overlaps of a chunk's writes with one another found for each with the writes before it, the rest by symmetry "
+                         "(Overlay.near_half): half the pairs, the same numbers to rounding")
+    ap.add_argument("--near-reuse", action=argparse.BooleanOptionalAction, default=Overlay.near_reuse,
+                    help="pass 0 reads its chunk's writes from those overlaps (a token's pass-0 code is the next write's key: "
+                         "Overlay.nearby_first), not found again: the same numbers, their gradients to rounding")
+    ap.add_argument("--back-reuse", action=argparse.BooleanOptionalAction, default=SLM.back_reuse,
+                    help="what the write keys read from the overlay, for the read inside a chunk, taken from each chunk's write (SLM.back_reuse, "
+                         "Overlay.written_back), not read again for every token: the same numbers to rounding")
+    ap.add_argument("--triton-overlap", action=argparse.BooleanOptionalAction, default=memory.TRITON,
+                    help="on a GPU with Triton: the pairs of a read inside a chunk summed by Triton kernels the host does not wait for "
+                         "(slm/overlap_kernel.py; memory.TRITON, SLM_TRITON=0 in the environment: off), not by _Pairs: the same numbers to rounding")
+    ap.add_argument("--thin-near-step", action=argparse.BooleanOptionalAction, default=SLM.thin_near_step,
+                    help="with --thin-fed, --triton-overlap and a read inside a chunk: a pass's blocks, the read of the chunk's own writes "
+                         "and the rest of the read compiled as one graph (SLM.quick_thin_near), not two with the read between them: the "
+                         "same numbers to rounding. Off until timed on the card")
     ap.add_argument("--compile-rows", action=argparse.BooleanOptionalAction, default=True,
                     help="on a GPU: compile the pass of tokens run by themselves in training (`beyond`, the later passes of a batch of "
                          "stories) for any number of them (SLM.quick_rows; the same numbers to rounding, timed 20 November)")
@@ -601,6 +619,8 @@ def main(argv=None, carried=None):
     model.mem.fast_near = True   # the read inside a chunk by matching keys, not from a table of the writes: the same numbers, less work and memory (the user, 18 November)
     model.alone, model.split, model.mem.one_back, model.alone_fed, model.thin_fed, model.thin_mlp = a.alone, a.split_rows, a.one_back, a.alone_fed, a.thin_fed, a.thin_mlp
     model.thin_once = a.thin_once
+    model.mem.near_half, model.mem.near_reuse, model.back_reuse = a.near_half, a.near_reuse, a.back_reuse
+    memory.TRITON, model.thin_near_step = a.triton_overlap, a.thin_near_step
     HEAD.update(block=a.head_block, fold=a.head_fold)
     assert not (cfg.mem_gate and dev == "cuda" and a.compile == "whole"), "a read gate (Config.mem_gate) counts its reads in Python: not in the whole pass compiled"
     if a.compile != "off" and dev == "cuda" and model.quick is None and model.conv is None:  # (a carried model is compiled already)
