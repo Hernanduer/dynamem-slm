@@ -501,6 +501,10 @@ def main(argv=None, carried=None):
     ap.add_argument("--triton-overlap", action=argparse.BooleanOptionalAction, default=memory.TRITON,
                     help="on a GPU with Triton: the pairs of a read inside a chunk summed by Triton kernels the host does not wait for "
                          "(slm/overlap_kernel.py; memory.TRITON, SLM_TRITON=0 in the environment: off), not by _Pairs: the same numbers to rounding")
+    ap.add_argument("--thin-near-step", action=argparse.BooleanOptionalAction, default=SLM.thin_near_step,
+                    help="with --thin-fed, --triton-overlap and a read inside a chunk: a pass's blocks, the read of the chunk's own writes "
+                         "and the rest of the read compiled as one graph (SLM.quick_thin_near), not two with the read between them: the "
+                         "same numbers to rounding. Off until timed on the card")
     ap.add_argument("--compile-rows", action=argparse.BooleanOptionalAction, default=True,
                     help="on a GPU: compile the pass of tokens run by themselves in training (`beyond`, the later passes of a batch of "
                          "stories) for any number of them (SLM.quick_rows; the same numbers to rounding, timed 20 November)")
@@ -616,7 +620,7 @@ def main(argv=None, carried=None):
     model.alone, model.split, model.mem.one_back, model.alone_fed, model.thin_fed, model.thin_mlp = a.alone, a.split_rows, a.one_back, a.alone_fed, a.thin_fed, a.thin_mlp
     model.thin_once = a.thin_once
     model.mem.near_half, model.mem.near_reuse, model.back_reuse = a.near_half, a.near_reuse, a.back_reuse
-    memory.TRITON = a.triton_overlap
+    memory.TRITON, model.thin_near_step = a.triton_overlap, a.thin_near_step
     HEAD.update(block=a.head_block, fold=a.head_fold)
     assert not (cfg.mem_gate and dev == "cuda" and a.compile == "whole"), "a read gate (Config.mem_gate) counts its reads in Python: not in the whole pass compiled"
     if a.compile != "off" and dev == "cuda" and model.quick is None and model.conv is None:  # (a carried model is compiled already)

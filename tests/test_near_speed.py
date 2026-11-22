@@ -377,3 +377,85 @@ def test_a_training_step_on_the_card_with_the_triton_overlap_is_the_same():
     finally:
         memory.TRITON = before
     same_step(plain, got)
+
+
+def thin_model():
+    """A model whose given positions stop after pass 0 (`fed_once`), so that a training batch's later passes run with
+    `thin_fed` (more than 64 running tokens), reading inside a chunk by keys (tests/test_core.py's thin passes)."""
+    torch.manual_seed(0)
+    m = SLM(Config(d=32, n_head=4, mlp=64, n_pre=1, max_loops=4, chunk=16, dk=24, dv=16, expand=64, active=8, fed_once=True, near=True,
+                   mem_gate=True)).double()
+    m.mem.fast_near, m.alone_fed = True, 0.0
+    with torch.no_grad():
+        m.halt.weight.normal_(0, 0.5), m.halt.bias.fill_(-0.5)
+        m.reads.weight.normal_(0, 0.5), m.reads.bias.fill_(0.2)
+    return m
+
+
+def thin_step(m, seed=0, dev="cpu"):
+    """A training step of a batch of tasks (a prompt of two tokens, the rest the model's own; sets loaded) and its backward.
+    -> the loss, the statistics, every gradient."""
+    from slm.tok import ASST, USER
+    B, T = 4, 64
+    gen = torch.Generator().manual_seed(seed)
+    idx = torch.randint(10, 50, (B, T), generator=gen)
+    idx[:, 0], idx[:, 1] = USER, ASST
+    weight, think = torch.rand(B, T, dtype=torch.double, generator=gen), torch.ones(B, T, dtype=torch.bool)
+    sheets, load_at = torch.randint(10, 50, (B, 2, 16), generator=gen), torch.tensor([[3, 18], [3, 40], [20, -1], [-1, -1]])
+    m.zero_grad()
+    torch.manual_seed(1)
+    loss, stats = m.loss(*(t.to(dev) for t in (idx, weight, think, sheets, load_at)), 0.5, p_think=0.25, read_cost=1e-3)
+    loss.backward()
+    return loss.item(), {k: float(v) for k, v in stats.items()}, {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
+
+
+def test_a_thin_pass_with_the_read_inside_a_chunk_in_one_function_is_the_same():
+    """(B, `SLM.thin_near_step`) A pass after the first with `thin_fed` and the read inside a chunk as one function
+    (`_thin_step_near`: `thin_pass`, `Overlay.nearby_at`, `_thin_read`), which training compiles as one graph where nothing
+    in it waits for the card (`quick_thin_near`, `_near_in_graph`), taken here as written: the same numbers to the bit as
+    `_thin_go`'s three steps (the same operations in their order)."""
+    m = thin_model()
+    split = thin_step(m)
+    calls = []
+    m.thin_near_step, m._near_in_graph = True, (lambda near, x: True)  # (on the CPU `_Pairs` waits for nothing either)
+    m.quick_thin_near = lambda *a: calls.append(len(a[6])) or m._thin_step_near(*a)
+    try:
+        one = thin_step(m)
+    finally:
+        del m.quick_thin_near, m._near_in_graph
+        m.thin_near_step = SLM.thin_near_step
+    assert calls and min(calls) > 64  # (the running tokens of each thin pass)
+    assert split[0] == one[0] and split[1] == one[1] and split[2].keys() == one[2].keys()
+    assert all(torch.equal(g, one[2][k]) for k, g in split[2].items())
+
+
+@cuda
+def test_a_thin_pass_with_the_read_inside_a_chunk_is_one_graph_on_the_card():
+    """(B, `SLM.thin_near_step`) On the card, with the pairs summed by the Triton kernels, the thin pass with the read inside a
+    chunk traces as one graph with no break (fullgraph, open sizes; the graph run as traced, not compiled further), one for
+    two batches of other running tokens, and gives the split pass's loss, statistics and gradients to rounding."""
+    pytest.importorskip("triton")
+    m = thin_model().cuda()
+    graphs = []
+
+    def backend(gm, example):
+        graphs.append(gm)
+        return gm.forward
+
+    torch._dynamo.reset()
+    before = memory.TRITON
+    memory.TRITON = True
+    try:
+        split = [thin_step(m, seed, "cuda") for seed in (0, 2)]
+        m.thin_near_step = True
+        m.quick_thin_near = torch.compile(m._thin_step_near, backend=backend, dynamic=True, fullgraph=True)
+        one = [thin_step(m, seed, "cuda") for seed in (0, 2)]
+    finally:
+        torch._dynamo.reset()
+        memory.TRITON, m.thin_near_step = before, SLM.thin_near_step
+        m.__dict__.pop("quick_thin_near", None)
+    assert 1 <= len(graphs) <= 2  # (a graph with a loaded set read and one without, at most)
+    for (x, s, g), (x1, s1, g1) in zip(split, one):
+        assert x1 == pytest.approx(x, abs=1e-12) and s1.keys() == s.keys() and g1.keys() == g.keys()
+        assert all(s1[k] == pytest.approx(v, abs=1e-12) for k, v in s.items())
+        assert all(torch.allclose(g1[k], v, atol=1e-11 * max(1.0, v.abs().max().item())) for k, v in g.items())
