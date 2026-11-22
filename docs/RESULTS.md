@@ -3253,6 +3253,24 @@ first. Every run's batches are drawn differently from those of the runs before, 
 older controls. The four parts of a run (to 14,000, 16,000, 22,000 with `--adapt-by answers`, and the fall to 26,000), each
 carried on from the one before and each a branch point, are `runs/diag/v2-run.sh`.
 
+**slm-v2 control run (21 November, `6cb3535`, RTX 4080, 63m54s; `runs/slm-v2/`, `N327`).** Full 26,000-step WSD control
+on `mix1` + `8193-plural.txt` (`runs/slm-v2-14k`, `-16k`, `-22k`, `slm-v2`, undisturbed; steady median `234k` tok/s Stage
+1 / `183-188k` Stage 2, peak `4.4-4.9` GB after compile). Eval progression: `14k` `90.8%` / `0.704` bpc -> `16k` `92.9%` /
+`0.708` -> `22k` `93.3%` / `0.701` -> `26k` **`98.6%`** (`+5.3` pts in the 4k cooldown) / **`0.649` bpc** (`-0.052` in
+cooldown; `mix1-held`: simplestories `0.886`, tinydialogues `1.232`, helen-book `1.527`, helen-conv `1.506`,
+helen-textbook `1.154`, tatoeba `1.143`). Final test scores: **`99.1%` / `99.1%`** (`rec1` / `var2` teacher-forced;
+closed-loop **`99.1%` / `99.0%`**, `cl, files kept` `97.1%` on `var2`; held split `98.3%`), **`99.3% / 99.3% / 99.5% /
+99.3%`** on `unseen2` (1,229 questions), and `reach.txt`: `1-3` `99.3%`, `4-7` `99.4%`, `8-11` `98.5%`, `12-15` **`100.0%`**,
+`16+` **`100.0%`** (18.2 passes avg). Against `exp-mx8-nd2-g0` (`97.1 / 97.3`, `0.676` bpc): `rec1` 29 up / 2 down
+(mean `+2.9`, calm `+3.3`), `var2` 27 up / 5 down (mean `+2.4`, calm `+2.6`), 0 tasks down >=5 (up 10+: `sort` 53->78 /
+56->85, `arith` 85->98 / 82->95, `str` 89->99 / 83->99, `sub` rec1 88->100, `chain_multi` rec1 89->99). Coda-aware loop
+report (`runs/slm-v2/loop-report.txt`): scripted chains loop sharply (`var_if` 4.08p, `add` 3.54p, `1-loop` `34.8%` ->
+gated `98.8%` on logic), **but open text halts at pass 1 `99.93-100.00%` of the time** (`tinystories-valid` `1.0001`p,
+`helen-conv` `1.0000`p) and forcing extra passes degrades bpc monotonically on every source (`tinystories-valid` 1p
+`0.6237` -> 2p `0.7578` -> 4p `1.1441` -> 8p `1.7279`). On unscripted tasks (0% chain), 14 of 17 run at `1.00`p (`0.0%`
+>1p); only `sort` loops spontaneously (`1.14`p, `14.3%` >1p), yet forcing every loop still lifts `sort` on `var2` from
+`77.8%` -> `83.3%` (`+5.5` pts). Confirms the need for `v2/u-stack` (off `slm-v2-16k`) and `v2/mix`.
+
 **The open text rebalanced by source, each source's held-out text scored, and mix2 (21 November, branch `v2/mix`; D167;
 the user: "Rebalance bucket sampling in slm/stories.py ... and track multi-source held-out bpc", "Next corpus (mix2): Add an
 explicit instruction/output separator ..., drop or shrink Tatoeba, and add general reading-comprehension QA ... (e.g.,
