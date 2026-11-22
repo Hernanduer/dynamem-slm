@@ -325,6 +325,8 @@ class Overlay(nn.Module):
         return (wide(self.recall((idx, val), codes)).abs() @ wide(g)).clamp(min=1.0)
 
     fast_near = False  # set by training (train.py): `inside` and `nearby` by matching keys (`overlap`)
+    near_half = True   # with `fast_near`: `inside` finds the overlaps of each write with the writes before it alone, and the rest
+                       # by symmetry (train.py --no-near-half: every pair found, as until 21 November)
 
     def keyed(self, z):
         """The writes of every chunk listed by key, for `overlap`. z: sparse codes (N, C, active).
@@ -384,14 +386,29 @@ class Overlay(nn.Module):
         before it: `consolidate`'s step over the writes before the token, each divided by the
         gated writes before the token that share its key. So nothing is read from a token
         that comes later, the read is the same a token a call (`step`), and a chunk's last
-        token reads very nearly what the next chunk will find written."""
+        token reads very nearly what the next chunk will find written.
+
+        With `fast_near` and `near_half` (21 November: a review's T4, part A1) the overlaps of the writes with one another,
+        `both` (N, C, C), are found for each write with the writes before it alone (`overlap` with `at`: half the pairs), the
+        rest by symmetry (k_s . k_t = k_t . k_s, the same products) and the diagonal as each code's sum of squares (a token's
+        keys are all different: a write shares each of its keys with itself once). The lower half is the number found before,
+        the products added in the same order; the upper half and the diagonal are the same products added in another order
+        (the card's index_add_ adds them in no fixed order anyway). The `.abs()` below stays although every overlap is >= 0
+        (a code's weights are: `code`): its gradient at an exact zero is 0, that of no `.abs()` 1, and an overlap is an exact
+        zero with a pair in it where a code's weight is 0 (a tie at the top-k cut, likelier in 16 bits)."""
         idx, val = z
         N, C, _ = idx.shape
         err = v - (kq @ self.M.T + back if self.slow else back)
         g = wide(g)  # the sums in 32 bits, as `crowding` takes them
         if self.fast_near:  # no table: the writes by key (`overlap`), which `nearby` takes in the table's place
             table = self.keyed(z)
-            both = self.overlap(idx.flatten(0, 1), val.flatten(0, 1), torch.arange(N, device=idx.device).repeat_interleave(C), table).view(N, C, C)
+            own = torch.arange(N, device=idx.device).repeat_interleave(C)
+            if self.near_half:  # [t, s] for s < t, the rest by symmetry, the diagonal a code's sum of squares
+                lower = self.overlap(idx.flatten(0, 1), val.flatten(0, 1), own, table, torch.arange(C, device=idx.device).repeat(N)).view(N, C, C)
+                w = wide(val)
+                both = lower + lower.transpose(1, 2) + torch.diag_embed((w * w).sum(-1))  # (each cell one term and zeros: no rounding)
+            else:
+                both = self.overlap(idx.flatten(0, 1), val.flatten(0, 1), own, table).view(N, C, C)
         else:
             table = val.new_zeros(N, len(self.R), C).scatter(1, idx.transpose(1, 2), val.transpose(1, 2))  # one column per write
             both = wide(self.recall(z, table))
