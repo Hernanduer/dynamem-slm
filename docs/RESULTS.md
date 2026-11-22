@@ -3423,7 +3423,8 @@ base2 179.0, new2 187.5, ab2 180.0, one2 186.5; peak 5.1 GB in all. The two base
 run, is slow on 3 of 4 laps; base2 sits with the earlier round's 180.5-182.5), so against base2: tri +0.3%, new +1.1 /
 +4.7%, ab +1.7 / +0.6%, one +4.5 / +4.2% (laps -4 +2 +5 +5 and -1 +2 +4 +5). The fix turns the kernel from -8% into
 nothing the laps can see: the overlap is too small a part of a step. Only all + B2 is ahead in both runs, by about 4%,
-inside this round's base spread and outside the earlier round's 2%. Not adopted at this writing.
+inside this round's base spread and outside the earlier round's 2%. Adopted the same evening without more laps (D181: "Adopt
+them, no need for more tests."): v2/mix-near merged into v2/mix, B2 on by default (`--no-thin-near-step`, `SLM_TRITON=0`: off).
 
 **mix5 and Tier 3 cleanup on `v2/mix` (21 November, Gemini audit + user adoption: "Okay drop helen wiki and replace it
 with the other two ... fixing the missing proper noun is important on the wiki pages, plus conversion to standard ASCII.

@@ -504,7 +504,7 @@ def main(argv=None, carried=None):
     ap.add_argument("--thin-near-step", action=argparse.BooleanOptionalAction, default=SLM.thin_near_step,
                     help="with --thin-fed, --triton-overlap and a read inside a chunk: a pass's blocks, the read of the chunk's own writes "
                          "and the rest of the read compiled as one graph (SLM.quick_thin_near), not two with the read between them: the "
-                         "same numbers to rounding. Off until timed on the card")
+                         "same numbers to rounding (on since 21 November: N333, D181)")
     ap.add_argument("--compile-rows", action=argparse.BooleanOptionalAction, default=True,
                     help="on a GPU: compile the pass of tokens run by themselves in training (`beyond`, the later passes of a batch of "
                          "stories) for any number of them (SLM.quick_rows; the same numbers to rounding, timed 20 November)")

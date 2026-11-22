@@ -1352,9 +1352,9 @@ class SLM(nn.Module):
 
     # With the read inside a chunk (the second stage) and nothing in it that waits for the card (`_near_in_graph`: the pairs
     # summed by the Triton kernels, slm/overlap_kernel.py), a pass with `thin_fed` as one compiled graph (`_thin_step_near`,
-    # `quick_thin_near`) in place of two and `nearby_at` between them as written (21 November: a review's T4, part B). Off
-    # until timed on the card (train.py --thin-near-step).
-    thin_near_step = False
+    # `quick_thin_near`) in place of two and `nearby_at` between them as written (21 November: a review's T4, part B). On since
+    # its laps (N333, adopted D181; train.py --no-thin-near-step: off).
+    thin_near_step = True
 
     def _thin_step_near(self, x, h, stop, lift, cis, on, b, t, own, at, laid, compact, pk, pl, table, weigh, err):
         """`_thin_step` with the read inside a chunk (`Config.near`, the second stage): `thin_pass`, the running tokens' read of
