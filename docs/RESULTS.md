@@ -3392,6 +3392,27 @@ exp-mx8-nd2, never trained on them: word_math 0.0% of 93, mem_math 2.6% of 38). 
 reading of a story, and whether the loop can recall a number's digits from the right (`recall` says them from the left;
 the fallback is to write the number in the answer first).
 
+**Three of Gemini's speed items built and measured on v2/mix (21 November, evening; D180: "I want these speed ups built
+and tested on slm-v2/mix").** Built by two workers in worktrees off 472ebf1 while slm-v2-mix trained, tested after it
+ended (`build/speedv2/`, N329, N330). (1) The read inside a chunk, exact (w-near, 69d5480..1e5abcc; switches
+`--no-near-half --no-near-reuse --no-back-reuse --no-triton-overlap`, `--thin-near-step`): A1 `inside` by symmetry (half
+the pairs), A2 pass 0 from `inside`'s overlaps, A3 the writes' own reads in place of the second stage's recall (an exact
+form; the review's was not, N279), B a Triton overlap kernel in place of `_Pairs`, B2 the thin pass as one graph. Switches
+off: equal to 472ebf1 to the bit on the CPU (model, vocab, optim); each part on: steps 1-2 to the bit, at most 2.3e-5
+relative over 8 steps; on the card the kernels match `_Pairs` (fp64, fp32) and B2 traces as one graph. Speed: the kernels
+are slower than `_Pairs` on a whole chunk (3.97 -> 12.18 ms forward and backward; early in training 16.0 -> 28.0 ms),
+quicker only on a thin pass (1.70 -> 1.15 ms), with less memory (+223-329 MB -> +63 MB); second-stage laps from
+slm-v2-mix-14k (laps4.sh, 600 steps, card alone, medians of laps 3-6 against base): off +0.3%, Triton alone -8.1%, all
++3.6%, all + B2 +1.0%; a second round, A1-A3 without the kernels: +0.6% and -0.6% against base runs that differ by 2.0%
+from each other. No gain the laps can see; the review expected 5-9%. (2) `--active 16` (w-lean 110f586), exp-mix5-a16
+against exp-mix5-s2k2, 2,000 steps: probe.py sheet of 25 facts 70.8 -> 18.9%, 50: 48.6 -> 5.4%, sets of 8: 36.7 ->
+16.7%, every row down; eval memory/far 69.1 -> 58.9, lookup 60.8 -> 52.3, all 56.7 -> 53.3; tokens a second 212k -> 205k
+(first stage). (3) The overlay stored in bf16 or int8 at inference (w-lean ed16e7b, `evaluate.py --dm`): the default
+prints runs/slm-v2's scoring exactly; bf16 and int8 move no task in any column; the closed loop of 256 conversations
+22.6 s in all three; peak above the model 9.17 -> 7.94 (bf16) / 7.88 GB (int8), of which the storage is 0.14-0.20 GB and
+the rest the chunk end taken 32 streams at a time (with all 256 at once: 9.03 / 8.97 GB), an exact change the plain
+overlay could have too. Nothing adopted at this writing.
+
 **mix5 and Tier 3 cleanup on `v2/mix` (21 November, Gemini audit + user adoption: "Okay drop helen wiki and replace it
 with the other two ... fixing the missing proper noun is important on the wiki pages, plus conversion to standard ASCII.
 Cosmopedia sounds useful ... Go ahead and work on that branch and fix the problems you've mentioned here").** Audit of
