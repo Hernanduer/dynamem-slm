@@ -721,8 +721,9 @@ class Overlay(nn.Module):
         A write reads the overlay after the sets loaded in its chunk joined it (`Loaded.add_to`), `inside` before (it reads
         them from the load on: `Loaded.loaded`), so in a row and chunk where a set joined, the read is made again from
         `seen` (once for two sets in one chunk), and the last chunk's from `last`. Each number is the one `recall` gives: the
-        same products added in the same order where the write reads by embedding_bag (`write`: on the CPU, and the GPU's
-        eager path), to rounding where it reads by a gather and a sum (`write_gathered`, training's compiled `quick_write`).
+        same products added in the same order where the write reads by embedding_bag (`write`, as written: the same sum a
+        token whatever else is read with it, as the CPU's adds them; tests/test_near_speed.py), to rounding where it reads by
+        a gather and a sum (`write_gathered`, training's compiled `quick_write`).
         The gradients come back through the writes' reads, the same sums in another order. Until 21 November `forward` read
         every token's key again (`recall` over the whole batch and a gradient as large as `seen`: a review's T4, part A3;
         its form, the writes' reads of a chunk with sets taken apart, changed what the writes read, to rounding)."""
