@@ -3427,6 +3427,50 @@ final result `65.8%` (held `64.7%`); `word_math` also gained from the shared sel
 vs `55.3%`), stories `0.889 bpc`. `slm-v2-mix` is ready to run from `15afa62` with
 `--stories data/mix/mix5-train.txt --words runs/diag/words/16384-endings.txt`.
 
+**slm-v2-mix full 26,000-step run (21 November, branch `v2/mix`, `15afa62`, RTX 4080, 67m35s; `runs/slm-v2-mix/`, `N328`).**
+Full 26,000-step WSD run of `v2/mix` (`data/mix/mix5-train.txt` + `runs/diag/words/16384-endings.txt` + Tier 3 `word_math`
+& write-first `mem_math`, frozen `runs/diag/slm-v2-mix2`, scored by `runs/diag/slm-v2-mix-eval` and `-rec1`; `1,400,104`
+base weights; undisturbed RTX 4080, `19:45-20:53 CST`; branch-point checkpoints `runs/slm-v2-mix-14k`, `-16k`, `-22k`,
+`slm-v2-mix`). Throughput & memory: Stage 1 median `221k` tok/s (steady peak `4.8` GB, max `6.5` GB), Stage 2A `185k`
+(`5.2` GB), Stage 2B `175k` (`5.3` GB, max `5.5`), cooldown `176k` (`5.3` GB) — ~4-6% slower and `+0.4` GB VRAM vs
+`slm-v2` (`234k` / `183-188k`, `4.4-4.9` GB). Eval progression (`train.py`): `14k` `91.9%` / `0.782` bpc -> `16k` `92.3%`
+/ `0.799` -> `22k` `94.3%` / `0.773` -> `26k` **`99.0%`** (`+4.7` pts in cooldown; held split **`99.0%`**, logic `99.0%`
+/ held `98.3%`, `memory/far 96.7%`, `lookup 98.4%`) / **`0.716` bpc** (`-0.057` in cooldown).
+*Held-out bpc across all 15 `mix5-held.json` sources at 26k* (64x512 coda-active, and vs `slm-v2` on the 6 shared sets):
+`helen-textbook` **`1.043`** (`slm-v2` `1.154`, **`-0.111`**), `tinydialogues` **`1.174`** (`1.232`, **`-0.058`**),
+`helen-book` **`1.489`** (`1.527`, **`-0.038`**), `helen-conversation` **`1.479`** (`1.506`, **`-0.027`**),
+`simplestories` `0.922` (`0.886`, `+0.036`, down-weighted ~20%->15%), `tinystories-valid` `0.716` (`0.649`, `+0.067`,
+down-weighted ~50%->9%); new `mix5` sources: `boolq` **`0.419`**, `squad2` **`0.466`**, `qasc` **`0.639`**, `esnli`
+**`0.640`**, `tsinstruct` **`0.734`**, `fairytaleqa` **`0.759`**, `instructions` **`1.040`**, `cosmopedia` **`1.213`**,
+`simplewiki` **`1.592`**.
+*Core tasks* (caveat: `World.open("word", ...)` draws from the `16,378`-word `16k-endings` pool rather than `slm-v2`'s
+`8,193`-word pool): `eval-code-rec1` **`99.1%`** tf / **`99.0%`** cl, `eval-code-var2` **`99.1%`** tf / **`99.0%`** cl /
+**`97.9%`** cl files kept (`slm-v2`: `99.1 / 99.0 / 97.1`), `eval-own` **`99.2%`** tf / **`99.1%`** cl / **`98.3%`** cl
+files kept; `unseen2` **`98.9% / 98.9% / 98.9% / 98.4%`** (1,222 q); `reach.txt` `1-3` `99.6%`, `4-7` `98.5%`, `8-11`
+**`100.0%`**, `12-15` **`100.0%`**, `16+` **`100.0%`** (17.6p avg). `by_task.py slm-v2-mix slm-v2`: `rec1` mean `-0.5`
+(13 up / 18 down; 1 down >=5: `sub 100->87` on 47 turns, vs `97.1%` on `var2`), `var2` mean `-0.3` (15 up / 13 down; 1
+down >=5: `sort 78->66` on 38 turns, vs `81.8%` on `rec1`) — within single-task seed spread (`R004`). Against
+`exp-mx8-nd2-g0`: `rec1` `+2.5` (29 up / 6 down, 0 down >=5), `var2` `+2.1` (29 up / 7 down, 0 down >=5).
+*Tier 3 (`runs/slm-v2-mix/tier3-{train,held}.txt`, `loop-report.txt`)*: `word_math` **`96.6%`** train (204 turns; 1/2/3
+steps `94.1 / 97.1 / 96.9%`, last result **`99.5%`**, passes said `97.2%` / pointed `97.1%`), **`80.2%`** held (187 turns;
+1/2/3 steps `87.1 / 85.1 / 67.3%`, last result **`96.8%`**, passes said `95.7%` / pointed `97.4%`; held misses are
+mostly held-out `2-digit * 1-digit` middle-digit carry slips and `2-digit - 2-digit = 1-digit` trailing-delimiter slips).
+`mem_math`: **`87.7%`** train (73 turns) / **`85.3%`** held (68 turns), with exact token-boundary decomposition showing
+`<load>` **`100.0%`** (train & held), recalled expression **`98.6%`** train / **`95.6%`** held (`loaded` `100.0% / 98.0%`,
+`far` `93.3% / 88.2%`), and **`sum`** **`100.0%`** train (`27/27`, passes `97.6%`) / **`88.9%`** held (`24/27`, passes
+`97.2%`). **Bug found in `t_mem_math` (`slm/tasks.py`):** `res_at = len(w.tok.enc(f"{a} {op} {b}, "))` counts the trailing
+space as a separate byte token, whereas word-tokenized tails (`" yes"`, `" no"`, `" red"`) absorb that space, shifting
+`res_at` +1 onto `<eot>` on **100%** of `if` (`27/27`, `24/24`) and `yes/no` (`19/19`, `17/17`) turns (`tier3_probe.py`
+had the same off-by-1 in `pre_toks`). Despite having zero loop passes on the answer word, the model still scored `89.5% /
+88.2%` on `yes/no` and `74.1% / 79.2%` on `if` in one pass; fixing `res_at` with `place()` is a 1-line fix for the next
+run.
+*Coda-aware loop report (`runs/slm-v2-mix/loop-report.txt`)*: open text still halts at pass 1 **`99.09-100.00%`** across
+all 16 sources (`0.00-0.20% >1p` on 15/16; `socialiqa` `0.91%`, `esnli` `0.20%`), with milder forced-pass degradation than
+`slm-v2` — and **`boolq` actually improves at 2 forced passes (`1p 0.4193 -> 2p 0.4100`, `-0.0093` bpc)** despite never
+training `r >= 1` on open text. Unscripted `sort` runs `1.00`p gated (`0.0% >1p`) yet forced every-loop lifts `sort`
+`65.8% -> 71.1%` (`+5.3` pts) on `var2`. Strong confirmation that `v2/mix` is ready as the new data/vocab base and that
+`v2/u-stack` is what unlocks open-text and unscripted looping.
+
 **A third review of the design's speed, adopted (21 November; the review `docs/reviews/2026-11-20-design-perf-3.md`,
 the review of its patches `docs/reviews/2026-11-20-perf3-patches-review.md`; D157-D160; the user: "Have these investigated
 same as the prior performance improvements", "Proof them all at once").** Six items, each built as a patch against `0b22fae`
