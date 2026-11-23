@@ -12,10 +12,14 @@ here: see `README.md` and `tools/pm.sh resume`.
 
 ## Base weights over time
 
-(From the README's opening, as it stood on 18 November.)
+(From the README's opening, as it stood on 18 November, extended with adopted milestones.)
 
+From 23 November (`main` `d53ae00`, tag `slm-v3-t7`), the full adopted stack is **1,417,432** base weights (+17,328 over the 20 November design):
+- `1,400,104` — 20 November design (`d=192`, `dk=160`, squared ReLU, 2 prelude / 2 looped / 1 coda blocks, split 80-dim word table; D143).
+- `1,404,343` (+4,239) — 22 November U4b + mHC4 (`--anchor` +192, `--lanes 4` +4,047; commit `d322da8`, D183).
+- `1,417,432` (+13,089) — 23 November Loop-3 (`--halt-delta` +193, `--step-gate 16` +6,336, `--attn-gate` +5,018, `--v-res` +6, `--pre-canon` +1,536; `--halt-best`, `--loop-mid-kv`, `--explore-mode p2` add 0 weights; commit `fa831f6`, adopted with Tier 4 v7 in `d53ae00`, D188).
 
-From 19 November `train.py` builds 1,013,855: the split word table (a word's row 80 wide, a learned
+Before the 20 November design: `1,014,024` (20 November, E1 + E2 `--mem-gate` +169, `b4a2281`); `1,013,855` (19 November, split word table +9,728, D109):
 idea of 48 numbers and a name tag of 32 made from its spelling) costs 9,728: 16 more numbers a row
 through the two projections that read and score the table (2 x 16 x 168) and in the 272 byte and
 protocol rows (272 x 16). The tag's length is fixed and no weight. The user on `exp-mxh-sf-g0`:
@@ -3438,6 +3442,42 @@ nothing the laps can see: the overlap is too small a part of a step. Only all + 
 inside this round's base spread and outside the earlier round's 2%. Adopted the same evening without more laps (D181: "Adopt
 them, no need for more tests."): v2/mix-near merged into v2/mix, B2 on by default (`--no-thin-near-step`, `SLM_TRITON=0`: off).
 
+**Tier 4 synthetic reasoning and full 26,000-step `slm-v3` / `slm-v3-t6` / `slm-v3-t7` runs (23 November; commits `fa831f6`, `34e7a92`, `d53ae00`, tag `slm-v3-t7`; notes N355, N357, N358, N360, N361; D188, D189).**
+To build genuine zero-shot transfer to the six strictly test-only D105 benchmarks (`data/bench/*`: ProofWriter, bAbI, MCTest, StepGame, CLUTRR, Boxes) without touching any benchmark splits, five D105-clean `weight=0` synthetic reasoning tasks were added to `slm/tasks.py` and verified by `tests/test_tier4.py` (`0/2,500` 8-gram overlap across all six benchmarks, zero unintended OOV bytes, 2-chunk window pointer guarantee, exact pre-Tier-4 draw digests): `rules_branch`, `world_track`, `grid_steps`, `rel_compose` (Tier 4 v6, `34e7a92`, `slm-v3-t6`), plus domain-transfer coverage upgrades and `story_pick` MC reading comprehension (Tier 4 v7, `d53ae00`, `slm-v3-t7`, `TRAIN` weights 5/5/5/5/4 = 9.9%). All three `slm-v3*` models share the exact Loop-3 architecture (`1,417,432` base weights), `mix5-train.txt`, `16384-endings.txt`, and 26,000-step WSD schedule (`0 -> 14k -> 16k -> 22k -> 26k`).
+
+| Metric (26,000 steps; `loop_bench.py` + `evaluate.py --seed own`) | `slm-v2-mix` (1.400M) | `slm-v3` Colab (no T4, N361) | `slm-v3-t6` (T4 v6, N358) | `slm-v3-t7` (T4 v7, `main`, N360) |
+|---|---:|---:|---:|---:|
+| `loop_bench eval` all / every-loop | 98.99% / 97.25% | 98.65% / 98.31% | 98.54% / 98.09% | 98.37% / **98.54%** |
+| `eval` weak: `sort` / `concat` drift | — | 50.0% / -35.3 | 62.5% / -35.3 | **75.0%** / **-5.9** |
+| `eval-own` tf / cl / every-loop / no-overlay | 99.2 / 99.1 / 96.9 / 85.6% | **99.0 / 98.9** / 98.4 / 86.4% | 98.9 / 98.8 / 98.7 / 85.8% | 98.7 / 98.7 / **98.8 / 88.1%** |
+| `REACH=24` `8-11 / 12-15 / 16+` (`L>=8` errs) | 100 / 100 / 94.1% | 98.6 / 100 / 100% (1) | **100 / 100 / 100%** (0) | **100 / 100 / 100%** (0) |
+| `Tier 3` held `word_math` (`3s`) / `mem_math` | 80.2% (67.3) / 85.3% | 84.2% (**85.1**) / 92.9% | 84.1% (81.5) / **95.8%** | **84.7%** (76.6) / 90.0% |
+| `Tier 4` held overall | ~6% | ~6% | 95.3% (4 tasks) | 91.3% (5 tasks) |
+| `open_text` pooled (`eval stories` bpc) | 0.9280 (0.716) | **0.9129** (**0.695**) | 0.9166 (0.700) | 0.9159 (0.697) |
+| `open_text` `squad2` `g-1p` / `>1p%` / AUROC | — | **-0.0104** / 16.4% / 0.64 | +0.0003 / 0.68% / 0.38 | +0.0000 / 0.12% / 0.43 |
+| `silent` muted gated (normal) | 76.3% | 64.9% (98.2%) | 75.0% (98.7%) | **75.0%** (**99.1%**) |
+| **Boxes** (D105, exact / gNLL) | 0.0% (5.37) | 0.0% (5.25, 1.02p) | 18.3% (4.55) | **31.7%** (**4.17**, 2.02p) |
+| **bAbI** (D105, gated MC / gNLL) | 45.0% (3.07) | 46.7% (4.83, 1.52p) | **63.3%** (1.42) | 60.8% (**1.33**, 2.14p) |
+| **MCTest** (D105, 1p / g MC; 1p NLL) | 29.2% (3.63) | 38.3 / 38.3% (3.51) | 37.5 / 36.7% (3.11) | **41.7 / 40.8%** (**3.04**) |
+| **ProofWriter** (D105, g / 2p MC; gNLL) | **48.7%** (2.28) | **48.7%** / 46.9% (2.05) | 38.1% / **51.3%** (1.49) | 44.2% / 45.1% (**1.161**) |
+| **StepGame** (D105, 1p / g MC; gNLL) | 10.0% (6.33) | 9.0 / 9.0% (6.87) | 7.0 / 9.0% (5.98) | **15.0 / 13.0%** (**3.338**) |
+| **CLUTRR** (D105, g MC mean/sum; 2p NLL) | 0.0% (8.16) | 1.1% (6.87) | 2.2 / 5.6% (7.92) | **11.1 / 12.2%** (**5.83**) |
+| Clean decode `B=16` (`1p / 4p / g` ms) | — | 6.36 / 14.39 / 8.58 | 6.18 / 13.62 / 8.42 | 6.39 / 15.30 / 9.19 |
+
+`slm-v3-t7` trained locally on the RTX 4080 in 2h00m (peak 5.2-5.7 GB; Stage 1 144k, Stage 2 134k, Stage 3 113k tok/s steady; `slm-v3-t6` 2h13m, peak 5.3-5.8 GB) and was adopted and tagged `slm-v3-t7` on `main` (`d53ae00`, D188). Intermediate checkpoints showed slight OOD NLL/MC sharpening at 22k (`Boxes 35.0%`, `MCTest 42.5%`, `CLUTRR 13.3%`, `bAbI gNLL 0.98`) before WSD cooldown (`22k -> 26k`), while cooldown drove core eval from `93.1% -> 98.4%` and `REACH=24` to `100.0%` (`0` errors on `L>=8`). Comparing `slm-v3` (no Tier 4) directly against `slm-v3-t7` isolated both Tier 4's exact transfer lift across all six outside benchmarks and one key open-text regression: `slm-v3` kept `squad2` `step_gate` alive (`0.151 -> -0.0104` gated bpc win, `16.4% >1p`, AUROC `0.64`), whereas `slm-v3-t7` collapsed `step_gate` to `0.013-0.022` on `boolq`/`squad2` (N362).
+
+**Loop-2 and Loop-3 reasoning upgrades (23 November; branch `v2/loop2` `fa831f6`, adopted into `main` `d53ae00`; notes N346-N351).**
+Controlled 2,000-step smokes (`16,000 -> 18,000` off `runs/slm-v2-mix-16k`, RTX 4080, judged on the 8-axis `runs/diag/loop_bench.py`) tested iterative-loop stability, convergence-aware halting, and epistemic exploration:
+- **Loop-2C (`exp-mix5-loop2c-2k`, `1,409,554` weights, +5,211; N346):** unbiased `--halt-best` (compare against best strictly later pass + cost-sensitive 1-step calm BCE) + `--halt-delta` (+193, U4c) + Qwen head-wise `--attn-gate` (+5,018) at 0% speed penalty (134-147k tok/s, 5.4-5.5 GB; decode `1p 5.83ms`, `4p 12.88ms`): `eval-own 95.1/95.1%`, `REACH 16+ 94.1%` (+17.6), open-text `2p` drift cut 5x (`1.0047 -> 1.0007`), `bAbI 50.0%`, `MCTest 34.2%`.
+- **Loop-2B vs Loop-2D (`exp-mix5-loop2b-2k` / `loop2d-2k`, N347-N348):** ablating `--pass-hist 64` (+49k weights, slowed 1p decode to `9.41ms`) against `--step-gate 16` alone (`1,415,890` weights, +6,336) proved `--step-gate 16` captured all stability and open-text gains without the speed hit (`concat`/`copy` drift `+0.0/+0.0`, `every-loop 94.0%`, `word_math 55.6%`, `muted silent 71.5%`, `ProofWriter 1p 35.4% -> g 43.4% / NLL 1.651`, decode `1p 5.65ms / g 8.00ms`); `--pass-hist` was dropped.
+- **Loop-3A (`exp-mix5-loop3a-2k`, `1,415,896` weights, +6; N349):** added `--loop-mid-kv` (0 weights, aligns frozen K/V for `loop[1:]` in mid-loop space) + ResFormer `--v-res` (+6 weights) -> `REACH 12-15 93.9%` (+9.1), `16+ 88.2%` (+5.8), `logic 92.63%`, `ProofWriter MC 46.9%`.
+- **Loop-3B & Loop-3C2 (`exp-mix5-loop3b-2k` / `loop3c2-2k`, `1,417,432` weights, +1,536 for `--pre-canon`; N350-N351):** replaced `H(p0)` exploration with epistemic runner-up probability `--explore-mode p2` (captures 46.5% of `boolq` vs 0.0% for `H(p0)`) + normalized `wk.sum()` calm-halt denominator + prelude-only width-4 shifted pointwise depthwise conv `--pre-canon` (`ponder_calm=0.015`, 126-140k tok/s undisturbed, peak 5.6 GB, `8.22ms` gated decode): `loop_bench eval 94.88%` (best of all 8 smokes), `eval-own 95.0% / cl-kept 87.9%`, `boolq` full held `0.411` (beating 26k `slm-v2-mix` `0.419` at step 18k), `squad2 -0.0042` gated win (`AUROC 0.66`), first `qasc` gated win (`-0.0005`), `dec0-2` clamped to `1.024p`, `ProofWriter 1p 50.4%`, `MCTest 35.0%`.
+
+**U-series (U4b, U2, U1-H/H2) and fast N325 mHC4, adopted (22 November; commit `d322da8`, D183; notes N334-N344).**
+- **U1-H diagnosis (N334, N337):** Phase-0 audit of earlier `--explore-hard` (`exp-mxc-cot2m-g0`) found `ce0(y)` target peeking caused easy tokens to loop (`dec 0-2 = 1.23-1.43p`, `+0.0095 bpc` gate regression). Replacing it with zero-target-peek observable pass-0 exploration (`--explore-ent`, `--explore-rand`, `--pass0-full stories`, `--calm-later`, `--ponder-calm`) eliminated easy-token leakage (`dec 0-2 = 1.004-1.006p`) at zero task cost.
+- **U4b (`--anchor`, +192) and scoped U2 (`--step-drop`, `--whole-drop`, `--self-feed`, `--silent-on`, `--silent-explore`; N335):** Unrestricted `step_drop=0.25` in `exp-mix5-u2-2k` boosted thought-muted silent reasoning `+18.1` pts (`58.8% -> 76.9%`) but broke `REACH 8-16+` chains (leaving only 3.6% of 12-step chains intact). Scoping `step_drop`/`whole_drop` strictly to chains `< max_loops` preserved long chains.
+- **Fast N325 mHC (`--lanes 4`, +4,047 weights -> `1,404,343` with `--anchor`; N342, N344):** Compact lazy lane state, compiled `_ent_hard`, pass-2 `going` reuse, sparse `_ponder`, and fused `beyond()` mHC graphs cut mHC4 overhead to **4.5%** on fixed-batch idle RTX 4080 timing (`176.5k` vs post-fix `lanes=1` `184.8k` tok/s, peak `5.02 GB` vs `4.93 GB`, faster than pre-fix `lanes=1` `167.2k`; `0.000e+00` flags-off fp64 diff vs `3a03333`). In the `18k -> 20k` warm-optimizer continuation `exp-mix5-mhc4b-20k` (`--anchor --lanes 4 --step-drop 0.15 --whole-drop 0.15 --self-feed 0.35 --silent-on 8 --silent-explore 0.1 --ponder-calm 0.004 --explore-ent 0.25 --explore-rand 0.03 --pass0-full stories --calm-later 0.6`), both `boolq` (`0.5535 -> 0.5509`, `2p 0.5084`) and `squad2` (`0.5441 -> 0.5421`, `2p 0.5321`) gated strictly beat `1p` (`>1p` net `-0.0191` nats, zero easy leak `dec 0-2 = 1.004-1.006p`), 10/15 held-out sources beat 20k control, and muted silent hit `75.0%` (`+16.2` vs 16k, first non-zero muted `add 16.7%`).
+
 **mix5 and Tier 3 cleanup on `v2/mix` (21 November, Gemini audit + user adoption: "Okay drop helen wiki and replace it
 with the other two ... fixing the missing proper noun is important on the wiki pages, plus conversion to standard ASCII.
 Cosmopedia sounds useful ... Go ahead and work on that branch and fix the problems you've mentioned here").** Audit of
@@ -4089,6 +4129,9 @@ twice in a run, not four times. A mistake the review found is real and small: `h
 every token at the eighth pass also on a model that may run 100 (`build/es1/mistake1.py`: 1 turn of
 about 370 differs in two of `unseen.py`'s four wordings and in `chain-multi`). It is to be fixed
 (the user: "Also fix the scorer even if it's only .3%"), with the compared runs scored again.
+
+**Untimed speed switches and `--then` on Colab (20 November, RTX PRO 6000; notes N295, N298).**
+Each remaining switch behind a flag was timed alone across 600 steps per stage (`--no-adapt`, same batches, 8 compile workers, medians of laps 3 on) on both the sped E1+E2 stack copy (`laps-stack`, `runs/diag/code-cot3ds`, base `395.5k / 312.5k` tok/s, peak `4.5 / 4.8 GB`) and the tree (`laps-tree`, `4c563b7`, base `335.0k / 290.0k` tok/s, peak `5.3 / 5.7 GB`). On both copies, `--one-back` (`-5.7% / -13.8%` stack; `+2.2% / -8.5%` tree) and `--split-rows` (`0.0% / -1.3%` stack; `+0.7% / -9.7%` tree) lost in the second stage, while `--compile-graphs` (`+1.4% / +1.8%` tree), `--head-fold` (`+0.8% / +0.5%` stack; `+0.1% / +3.0%` tree), `--head-block 4096/16384`, and `--compile-dynamic` all fell inside single-run lap spread (`±1-3%`); none of those switches were adopted. Only `--then` (`laps-then`, 600 + 600 steps in one process vs two processes) paid cleanly: `367 s` vs `480 s` cold cache (`-113 s`) and `171 s` vs `221 s` warm cache (`-50 s`).
 
 **Compiling at a start: workers and the cache (20 November, Colab; notes N293, N292, N291).**
 The compiled training step takes minutes to compile when a run starts, and on a test of
