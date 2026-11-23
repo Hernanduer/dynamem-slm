@@ -593,6 +593,15 @@ def main(argv=None, carried=None):
                     help="align loop[1:] frozen K/V: stopped tokens expose their last loop[i-1] output instead of x_frozen+passes[r] (0 weights)")
     ap.add_argument("--pre-canon", action=argparse.BooleanOptionalAction, default=None,
                     help="Prelude-only width-4 causal depthwise conv residual (Allen-Zhu Canon-A, +1,536 weights, exact 0 at init)")
+    # v4/delib upgrades: off unless given; a checkpoint keeps its own.
+    ap.add_argument("--step-gate-dx", action=argparse.BooleanOptionalAction, default=None,
+                    help="update-aware step_gate: also sees rms_norm(x_new - x) (+d*step_gate weights, exact 0 at init)")
+    ap.add_argument("--halt-mlp", type=int, metavar="R",
+                    help="low-rank SiLU MLP residual in _halt over [h, rel, rms] (or h alone) (0 = off; exact 0 at init)")
+    ap.add_argument("--calm-focus", action=argparse.BooleanOptionalAction, default=None,
+                    help="calm_later pass r>=1 token loss excludes u1_rand easy tokens & weights by normalized pass-0 uncertainty")
+    ap.add_argument("--rand-is", type=float, metavar="CAP",
+                    help="IS weight cap for u1_rand easy calibration tokens in calm halt (0 = legacy 20.0 if halt_best else 2.0)")
     ap.add_argument("--then", metavar="OPTIONS",
                     help="when this run ends, run train.py with these options (one string) in this process, on this model: the second stage after the "
                          "first, with no new process, compile or loader start; its --resume must be this run's checkpoint. The same numbers as "
@@ -641,13 +650,15 @@ def main(argv=None, carried=None):
     cfg.near = reads_inside(a.near, cfg.expand, second, cfg.near)
     for name in ("anchor", "lanes", "step_drop", "whole_drop", "self_feed", "silent_on", "silent_explore",
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
-                 "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon"):
+                 "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
+                 "step_gate_dx", "halt_mlp", "calm_focus", "rand_is"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
     if a.pass0_full is not None:
         cfg.pass0_full = {"stories": 1, "calm": 2}[a.pass0_full]
     assert cfg.lanes >= 1, "--lanes: at least 1"
-    assert cfg.step_gate >= 0, "--step-gate: >= 0"
+    assert cfg.step_gate >= 0 and cfg.halt_mlp >= 0 and cfg.rand_is >= 0, "--step-gate, --halt-mlp, --rand-is: >= 0"
+    assert not cfg.step_gate_dx or cfg.step_gate > 0, "--step-gate-dx requires --step-gate > 0"
     assert 0 <= cfg.step_drop < 1 and 0 <= cfg.whole_drop < 1 and 0 <= cfg.self_feed <= 1 and cfg.silent_on >= 0 and 0 <= cfg.silent_explore <= 1, \
         "--step-drop, --whole-drop, --self-feed, --silent-explore: shares; --silent-on: passes"
     assert cfg.ponder_calm >= 0 and 0 <= cfg.explore_ent < 1 and 0 <= cfg.explore_rand < 1 and cfg.calm_later >= 0, \
@@ -700,8 +711,11 @@ def main(argv=None, carried=None):
         print(f"U1-H (open text): ponder_calm={cfg.ponder_calm:g} explore_ent={cfg.explore_ent:g} explore_rand={cfg.explore_rand:g} pass0_full={p0s} calm_later={cfg.calm_later:g}", flush=True)
     if cfg.halt_best or cfg.halt_delta or cfg.step_gate or cfg.attn_gate or cfg.v_res or cfg.explore_mode != "ent" or cfg.loop_mid_kv or cfg.pre_canon:
         l3_n = sum(p.numel() for n, p in model.named_parameters()
-                   if n.startswith(("halt_delta", "halt_mag", "step_")) or ".agate." in n or n.endswith((".v_lam", ".canon")))
+                   if n.startswith(("halt_delta", "halt_mag", "step_down", "step_up")) or ".agate." in n or n.endswith((".v_lam", ".canon")))
         print(f"Loop-3: halt_best={cfg.halt_best} halt_delta={cfg.halt_delta} step_gate={cfg.step_gate} attn_gate={cfg.attn_gate} v_res={cfg.v_res} loop_mid_kv={cfg.loop_mid_kv} pre_canon={cfg.pre_canon} explore_mode={cfg.explore_mode} (+{l3_n:,} weights)", flush=True)
+    if cfg.step_gate_dx or cfg.halt_mlp or cfg.calm_focus or cfg.rand_is:
+        d_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("step_dx", "halt_m1", "halt_m2")))
+        print(f"v4/delib: step_gate_dx={cfg.step_gate_dx} halt_mlp={cfg.halt_mlp} calm_focus={cfg.calm_focus} rand_is={cfg.rand_is:g} (+{d_n:,} weights)", flush=True)
     if cfg.id_dim:
         print(f"a word's row: a learned idea of {cfg.dw - cfg.id_dim} numbers and a name tag of {cfg.id_dim} from its spelling, of length "
               f"{float(model.id_scale):.4g}", flush=True)

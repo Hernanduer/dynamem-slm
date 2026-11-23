@@ -161,7 +161,7 @@ def _ponder(logits, cost, ran, weight):
 
 
 def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm, sheets, spent, idle, points, point_rows, keyed, bare, rest,
-              delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=None, nf=0, u1_rand=None):
+              delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=None, nf=0, u1_rand=None, u1_score=None):
     """The loss of a training batch and its statistics, from what the pass gave (`run`, a `Passes`), the batch's targets
     (`targets`; `cis`: the rotary table the pass had) and `SLM.loss`'s settings, each term as `SLM.loss` describes it.
     spent: every write gate's sum, of the sets and of the pass; idle: weights that only parts not run here use (a gradient
@@ -191,7 +191,21 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
             keep0 = keep0 & ~once
         c0 = torch.where(keep0, w / w.sum(), coef[0])[None]
         if c.calm_later > 0:  # U1-H2: give explored calm passes r>=1 direct weight instead of starving at 1/n
-            cl = torch.where(keep0[None] & (token[1:] > 0), c.calm_later * w[None] / w.sum(), coef[1:])
+            if c.calm_focus:
+                # Exclude u1_rand easy calibration tokens from pass r>=1 token loss (they still calibrate halt)
+                # and focus pass r>=1 weight by observable pass-0 uncertainty (p_(2)/H(p0)), normalized to mean 1.
+                keep_l = keep0 & ~u1_rand if u1_rand is not None else keep0
+                base_l = keep_l[None] & (token[1:] > 0)
+                if u1_score is not None:
+                    sc = u1_score.to(w.dtype)
+                    act = keep_l & token[1:].any(0) & (sc > 0)
+                    mean_sc = (sc * act).sum() / act.sum().clamp(min=1)
+                    fw = torch.where(act, (sc / mean_sc.clamp(min=1e-6)).clamp(0.25, 4.0), 1.0)
+                else:
+                    fw = 1.0
+                cl = torch.where(keep0[None] & (token[1:] > 0), torch.where(base_l, c.calm_later * fw * w[None] / w.sum(), 0.0), coef[1:])
+            else:
+                cl = torch.where(keep0[None] & (token[1:] > 0), c.calm_later * w[None] / w.sum(), coef[1:])
         else:
             cl = coef[1:]
         coef = torch.cat((c0, cl))
@@ -310,7 +324,8 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
         if len(ob) and R > 1:
             pw = w[ob, ot]
             if u1_rand is not None and c.explore_rand > 0:  # capped IS weight for random easy calibration tokens
-                pw = torch.where(u1_rand[ob, ot], pw * min(1.0 / c.explore_rand, 20.0 if c.halt_best else 2.0), pw)
+                cap_is = c.rand_is if c.rand_is > 0 else (20.0 if c.halt_best else 2.0)
+                pw = torch.where(u1_rand[ob, ot], pw * min(1.0 / c.explore_rand, cap_is), pw)
             rr = torch.arange(R, device=dev)[:, None]
             cost = ce[:, ob, ot].detach() + c.ponder_calm * rr.to(ce.dtype)
             quiet = _quiet_halt(ob, ot)

@@ -148,6 +148,11 @@ class Config:
     explore_mode: str = "ent"   # U1-H open-text selection: "ent" = pass-0 entropy H(p0), "p2" = runner-up probability p_(2)
     loop_mid_kv: bool = False   # Align loop[1:] frozen K/V: stopped tokens keep their last loop[i-1] output (mid-loop space) instead of x_frozen+passes[r] (0 weights)
     pre_canon: bool = False     # Prelude-only width-4 causal depthwise conv residual (Allen-Zhu Canon-A, +2*4*d=1,536 weights, exact 0 at init)
+    # v4/delib upgrades: off by default, exact 0.0 identity warm-start on existing checkpoints.
+    step_gate_dx: bool = False  # update-aware step_gate: also sees rms_norm(x_new - x) (+d*step_gate weights, exact 0 at init)
+    halt_mlp: int = 0           # low-rank SiLU MLP residual in _halt over [h, rel, rms] (or h alone) (0 = off; exact 0 at init)
+    calm_focus: bool = False    # calm_later pass r>=1 token loss excludes u1_rand easy calibration tokens & weights by normalized pass-0 p_(2)/H(p0)
+    rand_is: float = 0.0        # IS weight cap for u1_rand in calm halt (0 = legacy 20.0 if halt_best else 2.0)
 
     @property
     def hd(self):
@@ -360,12 +365,24 @@ class SLM(nn.Module):
             self.halt_mag = nn.Linear(1, 1, bias=False)
             nn.init.zeros_(self.halt_delta.weight)
             nn.init.zeros_(self.halt_mag.weight)
+        if c.halt_mlp:  # non-linear SiLU MLP residual for _halt over [h, rel, rms] (or h alone) (exact 0 at init)
+            in_d = (2 * c.d + 1) if c.halt_delta else c.d
+            self.halt_m1 = nn.Linear(in_d, c.halt_mlp, bias=True)
+            self.halt_m2 = nn.Linear(c.halt_mlp, 1, bias=False)
+            nn.init.normal_(self.halt_m1.weight, std=0.02)
+            nn.init.zeros_(self.halt_m1.bias)
+            nn.init.zeros_(self.halt_m2.weight)
         if c.step_gate:  # low-rank fixed-point residual update gate on passes r>=1 (sigmoid(3.0)=0.953 at init, live gradient)
             self.step_down = nn.Linear(c.d, c.step_gate, bias=False)
             self.step_up = nn.Linear(c.step_gate, c.d, bias=True)
             nn.init.normal_(self.step_down.weight, std=0.02)
             nn.init.zeros_(self.step_up.weight)
             nn.init.constant_(self.step_up.bias, 3.0)
+            if c.step_gate_dx:  # update-aware step_gate: sees normalized candidate delta rms_norm(x_new - x) (exact 0 at init)
+                self.step_dx = nn.Linear(c.d, c.step_gate, bias=False)
+                nn.init.zeros_(self.step_dx.weight)
+        else:
+            assert not c.step_gate_dx, "step_gate_dx requires step_gate > 0"
         if c.attn_gate:  # Qwen head-wise attention gate: near-identity init (sigmoid(4.0)=0.982) for seamless checkpoint warm-start
             for blk in (*self.pre, *self.loop, *(self.coda if c.coda else ())):
                 nn.init.zeros_(blk.agate.weight)
@@ -826,22 +843,38 @@ class SLM(nn.Module):
         ps = list(self.halt.parameters())
         if self.c.halt_delta:
             ps += list(self.halt_delta.parameters()) + list(self.halt_mag.parameters())
+        if self.c.halt_mlp:
+            ps += list(self.halt_m1.parameters()) + list(self.halt_m2.parameters())
         return ps
 
     def _halt(self, h, x_cur=None, x_prev=None):
-        """Stop gate logit; with `halt_delta` (U4c) adds relative step vector (x_cur - x_prev)/x_rms and its RMS magnitude."""
+        """Stop gate logit; with `halt_delta` (U4c) adds relative step vector (x_cur - x_prev)/x_rms and its RMS magnitude;
+        with `halt_mlp` adds a low-rank SiLU MLP residual over the same features."""
         s = self.halt(h).squeeze(-1)
+        rel = rms = None
         if self.c.halt_delta and x_cur is not None and x_prev is not None:
             dx = wide(x_cur) - wide(x_prev)
             x_inv = wide(x_cur).pow(2).mean(-1, keepdim=True).add(1e-6).rsqrt()
             rel = (dx * x_inv).to(h.dtype)
             rms = (dx.pow(2).mean(-1, keepdim=True).add(1e-6).sqrt() * x_inv).to(h.dtype)
             s = s + (self.halt_delta(rel) + self.halt_mag(rms)).squeeze(-1)
+        if self.c.halt_mlp:
+            if self.c.halt_delta:
+                if rel is None:
+                    rel = h.new_zeros(h.shape)
+                    rms = h.new_zeros(*h.shape[:-1], 1)
+                inp = torch.cat((h, rel, rms), -1)
+            else:
+                inp = h
+            s = s + self.halt_m2(F.silu(self.halt_m1(inp))).squeeze(-1)
         return s
 
-    def _step_gate(self, h_in):
+    def _step_gate(self, h_in, dx=None):
         """Per-channel fixed-point residual gate alpha in (0, 1) for passes r >= 1."""
-        return torch.sigmoid(wide(self.step_up(F.silu(self.step_down(h_in))))).to(h_in.dtype)
+        z = self.step_down(h_in)
+        if self.c.step_gate_dx and dx is not None:
+            z = z + self.step_dx(F.rms_norm(dx, (dx.shape[-1],), eps=1e-6))
+        return torch.sigmoid(wide(self.step_up(F.silu(z)))).to(h_in.dtype)
 
     @staticmethod
     def _ent_chunk(z, proj, table):
@@ -880,8 +913,12 @@ class SLM(nn.Module):
                 for s in range(0, n, HEAD["block"]):
                     zc = hs[s:s + HEAD["block"]]
                     ent.append((ent_fn if len(zc) > 1 else raw_fn)(zc, proj, table))
-                top = torch.cat(ent).topk(k_ent).indices
-                out.index_put_((b[top], t[top]), torch.ones((), dtype=torch.bool, device=valid.device))
+                top = torch.cat(ent).topk(k_ent)
+                out.index_put_((b[top.indices], t[top.indices]), torch.ones((), dtype=torch.bool, device=valid.device))
+                if self.c.calm_focus:
+                    sc = torch.zeros(valid.shape, dtype=torch.float32, device=valid.device)
+                    sc.index_put_((b[top.indices], t[top.indices]), top.values.float())
+                    self._u1_score = sc
             if rand_share > 0:
                 rand_m = valid & ~out & (torch.rand(valid.shape, device=valid.device) < rand_share)
             return out | rand_m, rand_m
@@ -1333,7 +1370,8 @@ class SLM(nn.Module):
                     got = got * self._read_gate(y, on).unflatten(1, (n, C))
                 x_new = y + got.flatten(1, 2)
                 if r and c.step_gate:
-                    x_new = x + self._step_gate(self.norm(x)) * (x_new - x)
+                    dx = x_new - x
+                    x_new = x + self._step_gate(self.norm(x), dx) * dx
                 x = torch.where(on, x_new, x)
                 h = self.norm(x)
                 if c.lanes > 1:
@@ -1750,7 +1788,8 @@ class SLM(nn.Module):
         xk = x[b, t]
         cand = yk + got
         if self.c.step_gate:
-            cand = xk + self._step_gate(self.norm(xk)) * (cand - xk)
+            dx = cand - xk
+            cand = xk + self._step_gate(self.norm(xk), dx) * dx
         new = torch.where(onk, cand, xk).to(x.dtype)
         hk = self.norm(new)
         sk_stop = self._halt(hk, new, xk)
@@ -1927,7 +1966,11 @@ class SLM(nn.Module):
             mid = [m.index_put((b, t), nm.to(m.dtype)) for m, nm in zip(mid, new_midk)]
         else:
             cand = out_g.to(x.dtype)
-        new = (xk_prev + self._step_gate(self.norm(xk_prev)) * (cand - xk_prev)).to(x.dtype) if self.c.step_gate else cand
+        if self.c.step_gate:
+            dx = cand - xk_prev
+            new = (xk_prev + self._step_gate(self.norm(xk_prev), dx) * dx).to(x.dtype)
+        else:
+            new = cand
         hk = self.norm(new)
         if lanes is not None:
             lanes = self._lanes_put(lanes, self._mhc_write(hk, new - xk_in, lk), b, t, idx_k)
@@ -1974,7 +2017,8 @@ class SLM(nn.Module):
             got = self.mem.out(fold(q), parts).flatten(1, 2)
             x_new_d = y + (got * self._read_gate(y, on) if c.mem_gate else got)  # (E2: where the gate opens)
             if r and c.step_gate:
-                x_new_d = xd_prev + self._step_gate(self.norm(xd_prev)) * (x_new_d - xd_prev)
+                dx_d = x_new_d - xd_prev
+                x_new_d = xd_prev + self._step_gate(self.norm(xd_prev), dx_d) * dx_d
             xd = torch.where(on, x_new_d, xd)
             hd = self.norm(xd)
             if ld is not None:
@@ -2079,7 +2123,8 @@ class SLM(nn.Module):
                 else:
                     xk_prev = xk
                     if c.step_gate:
-                        xk_new = xk_prev + self._step_gate(self.norm(xk_prev)) * (xk_new - xk_prev)
+                        dx_k = xk_new - xk_prev
+                        xk_new = xk_prev + self._step_gate(self.norm(xk_prev), dx_k) * dx_k
                     xk = xk_new if xak is None and sk is None and not c.step_gate else torch.where(on[:, None], xk_new, xk_prev)
                     args = (xk, on, has(thoughts, r), has(points, r) if c.point and fd is not None else None, place, b, fd) + ((xk_prev,) if c.halt_delta else ())
                     h, stop, went, xn = after(*args)
@@ -2093,7 +2138,8 @@ class SLM(nn.Module):
                 continue
             xk_prev = xk
             if c.step_gate:
-                xk_new = xk_prev + self._step_gate(self.norm(xk_prev)) * (xk_new - xk_prev)
+                dx_k = xk_new - xk_prev
+                xk_new = xk_prev + self._step_gate(self.norm(xk_prev), dx_k) * dx_k
             xk = xk_new if xak is None and sk is None and not c.step_gate else torch.where(on[:, None], xk_new, xk_prev)
             h = self.norm(xk)
             if sk is not None:
@@ -2171,7 +2217,8 @@ class SLM(nn.Module):
         """Fused `beyond()` pass-end for N325 mHC (active update + `_rows_after` + lane write in one compiled graph)."""
         xk_prev = xk
         if self.c.step_gate:
-            xk_new = xk_prev + self._step_gate(self.norm(xk_prev)) * (xk_new - xk_prev)
+            dx_k = xk_new - xk_prev
+            xk_new = xk_prev + self._step_gate(self.norm(xk_prev), dx_k) * dx_k
         xk = torch.where(on[:, None], xk_new, xk_prev)
         h, stop, went, xn = self._rows_after(xk, on, given, aim, place, b, feeds, xk_prev if self.c.halt_delta else None)
         sk = torch.where(on[:, None, None], self._mhc_write_2d(h, xk_new - xk_in, sk), sk)
@@ -2369,7 +2416,7 @@ class SLM(nn.Module):
                 stats["reads"] = (opened / n.clamp(min=1)).detach()  # the share of those that read
             return loss, stats
         finally:
-            self._held = self._reads = self._x_pre = self._xs_halt = None
+            self._held = self._reads = self._x_pre = self._xs_halt = self._u1_rand = self._u1_score = None
 
     def _loss(self, idx, weight, think, sheets, load_at, p_seq, p_think, delta, halt_weight, write_cost, thoughts, p_chain, says_weight, slot_weight, block,
               sheets_used, regret, rest, loads, points, point_rows, point_weight, calm, far, calm_cost, fed_rows, step_drop=0.0, whole_drop=0.0, self_feed=0.0):
@@ -2403,7 +2450,7 @@ class SLM(nn.Module):
         if c.silent_on and c.silent_explore and c.top > c.max_loops and not rest:
             pushed = explore & think & (torch.rand(idx.shape, device=dev) < c.silent_explore)
         self.silent_seen = None
-        self.u1_seen = self._u1_rand = None
+        self.u1_seen = self._u1_rand = self._u1_score = None
         ent_hard = None
         if (c.explore_ent or c.explore_rand) and rest and not self.conv:
             nxt = F.pad(idx[:, 1:], (0, 1), value=PAD)
@@ -2434,7 +2481,7 @@ class SLM(nn.Module):
             idle += [p for name in ("none", "aim_gain", "spot_gain", "aim_scale") if hasattr(self, name) for p in (getattr(self, name),)]
         spent += mine
         return objective(self, run, idx, weight, cis, explore, at, given, aim, once, calm, sheets, spent, idle, points, point_rows, keyed, bare, rest,
-                         delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=drop, nf=nf, u1_rand=self._u1_rand)
+                         delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=drop, nf=nf, u1_rand=self._u1_rand, u1_score=self._u1_score)
 
     def init_state(self, B, device):
         return {
@@ -2536,7 +2583,8 @@ class SLM(nn.Module):
                         y = yr + got if k is None else y.index_copy(0, k, yr + got)
                     x_new_f = y.to(x.dtype)
                 if c.step_gate:
-                    x_new_f = (xf + self._step_gate(self.norm(xf)) * (x_new_f - xf)).to(x.dtype)
+                    dx_f = x_new_f - xf
+                    x_new_f = (xf + self._step_gate(self.norm(xf), dx_f) * dx_f).to(x.dtype)
                 x = x.index_copy(0, few, x_new_f)
             else:
                 begin = x if xa is None else x + xa
@@ -2565,7 +2613,8 @@ class SLM(nn.Module):
                         got = pend.read(q, code)
                         x_new = y + (got if shut is None else got * shut)
                 if r and c.step_gate:
-                    x_new = x + self._step_gate(self.norm(x)) * (x_new - x)
+                    dx = x_new - x
+                    x_new = x + self._step_gate(self.norm(x), dx) * dx
                 x = torch.where(on, x_new, x)
             st["passes"] = st["passes"] + (active & real).sum()
             if "each" in st:
