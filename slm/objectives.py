@@ -161,7 +161,7 @@ def _ponder(logits, cost, ran, weight):
 
 
 def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm, sheets, spent, idle, points, point_rows, keyed, bare, rest,
-              delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=None, nf=0, u1_rand=None, u1_score=None):
+              delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=None, nf=0, u1_rand=None, u1_score=None, u1_gdrop=None):
     """The loss of a training batch and its statistics, from what the pass gave (`run`, a `Passes`), the batch's targets
     (`targets`; `cis`: the rotary table the pass had) and `SLM.loss`'s settings, each term as `SLM.loss` describes it.
     spent: every write gate's sum, of the sets and of the pass; idle: weights that only parts not run here use (a gradient
@@ -320,6 +320,8 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
         own = calm & real & (w > 0) & ~steps.any(0) & ~explore & (ran.sum(0) > 1)
         if once is not None:
             own = own & ~once
+        if u1_gdrop is not None:  # gate-dropped tokens ran alpha=1.0; keep calm halt unbiased on true step_gate passes
+            own = own & ~u1_gdrop
         ob, ot = own.nonzero(as_tuple=True)
         if len(ob) and R > 1:
             pw = w[ob, ot]

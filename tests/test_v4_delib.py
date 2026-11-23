@@ -186,6 +186,57 @@ def test_calm_focus_and_rand_is_behavior_and_gradients():
     assert m_foc._u1_score is None and m_foc._u1_rand is None
 
 
+def test_gate_drop_breaks_dead_step_gate_and_matches_paths_fp64():
+    """Verify --gate-drop: (1) no-op at eval (0.0 diff vs gate_drop=0), (2) dense == thin_fed == _rows_pass < 1e-10
+    in fp64 during training, and (3) unblocks loop gradient when step_gate is collapsed (step_up.bias = -4.0)."""
+    torch.manual_seed(41)
+    base = _tiny_cfg(ponder_calm=0.006, explore_ent=0.4, explore_rand=0.1, pass0_full=1, calm_later=1.0,
+                     calm_focus=True, rand_is=3.0)
+    m0 = SLM(replace(base, gate_drop=0.0)).double()
+    _rand_nonzero(m0, seed=41)
+    with torch.no_grad():
+        m0.step_up.bias.fill_(-4.0)
+        m0.step_up.weight.zero_()
+        m0.halt.bias.fill_(5.0)
+    m1 = SLM(replace(base, gate_drop=0.5)).double()
+    m1.load_state_dict(m0.state_dict())
+
+    idx = torch.randint(10, 35, (2, 16))
+    idx[:, 0] = ASST
+    # Eval mode: gate_drop is strictly training-only -> exact 0.0 diff
+    m0.eval(); m1.eval()
+    assert (m0(idx, thr=0.5)[0] - m1(idx, thr=0.5)[0]).abs().max().item() == 0.0
+
+    # Training mode: dense == thin_fed == _rows_pass
+    m1.train()
+    w = torch.ones(2, 16, dtype=torch.double)
+    think = torch.ones(2, 16, dtype=torch.bool)
+    calm = torch.ones(2, 16, dtype=torch.bool)
+
+    def run_cfg(model, thin=False, alone=0.0):
+        model.thin_fed = model.thin_once = model.thin_mlp = thin
+        model.alone = alone
+        torch.manual_seed(77)
+        model.zero_grad(set_to_none=True)
+        loss, _ = model.loss(idx, w, think, p_seq=0.0, p_think=0.0, calm=calm, rest=True)
+        loss.backward()
+        return loss.item(), {k: p.grad.clone() for k, p in model.named_parameters() if p.grad is not None}
+
+    ld, gd = run_cfg(m1, thin=False, alone=0.0)
+    lt, gt = run_cfg(m1, thin=True, alone=0.0)
+    lr_, gr = run_cfg(m1, thin=False, alone=1.0)
+    assert abs(ld - lt) < 1e-10 and abs(ld - lr_) < 1e-10
+    assert max((gd[k] - gt[k]).abs().max().item() for k in gd) < 1e-10
+    assert max((gd[k] - gr[k]).abs().max().item() for k in gd) < 1e-10
+    assert m1._u1_gdrop is None
+
+    # Compare loop grad under collapsed step_gate: gate_drop=0.5 vs gate_drop=0.0 must differ meaningfully
+    m0.train()
+    l0, g0 = run_cfg(m0, thin=False, alone=0.0)
+    assert abs(ld - l0) > 1e-3
+    assert (gd["loop.0.out.weight"] - g0["loop.0.out.weight"]).abs().max().item() > 1e-5
+
+
 def test_v4_delib_save_load_and_cli_roundtrip(tmp_path, monkeypatch):
     monkeypatch.setattr(train, "fixed_convs", lambda n, max_len, chunk, seed="eval", tok=Vocab(), real=train.fixed_convs: real(2, max_len, chunk, seed, tok))
     monkeypatch.setattr(train.torch.cuda, "is_available", lambda: False)

@@ -153,6 +153,7 @@ class Config:
     halt_mlp: int = 0           # low-rank SiLU MLP residual in _halt over [h, rel, rms] (or h alone) (0 = off; exact 0 at init)
     calm_focus: bool = False    # calm_later pass r>=1 token loss excludes u1_rand easy calibration tokens & weights by normalized pass-0 p_(2)/H(p0)
     rand_is: float = 0.0        # IS weight cap for u1_rand in calm halt (0 = legacy 20.0 if halt_best else 2.0)
+    gate_drop: float = 0.0      # training-only: share of explore_ent open-text tokens bypassing step_gate (alpha=1.0) so loop learns on-manifold refinement
 
     @property
     def hd(self):
@@ -869,12 +870,13 @@ class SLM(nn.Module):
             s = s + self.halt_m2(F.silu(self.halt_m1(inp))).squeeze(-1)
         return s
 
-    def _step_gate(self, h_in, dx=None):
+    def _step_gate(self, h_in, dx=None, gd=None):
         """Per-channel fixed-point residual gate alpha in (0, 1) for passes r >= 1."""
         z = self.step_down(h_in)
         if self.c.step_gate_dx and dx is not None:
             z = z + self.step_dx(F.rms_norm(dx, (dx.shape[-1],), eps=1e-6))
-        return torch.sigmoid(wide(self.step_up(F.silu(z)))).to(h_in.dtype)
+        a = torch.sigmoid(wide(self.step_up(F.silu(z)))).to(h_in.dtype)
+        return torch.where(gd, a.new_ones(()), a) if gd is not None else a
 
     @staticmethod
     def _ent_chunk(z, proj, table):
@@ -921,6 +923,8 @@ class SLM(nn.Module):
                     self._u1_score = sc
             if rand_share > 0:
                 rand_m = valid & ~out & (torch.rand(valid.shape, device=valid.device) < rand_share)
+            if self.training and self.c.gate_drop > 0 and self.c.step_gate:
+                self._u1_gdrop = out & (torch.rand(valid.shape, device=valid.device) < self.c.gate_drop)
             return out | rand_m, rand_m
 
     def _silent(self, go, far, pushed=None):
@@ -1371,7 +1375,8 @@ class SLM(nn.Module):
                 x_new = y + got.flatten(1, 2)
                 if r and c.step_gate:
                     dx = x_new - x
-                    x_new = x + self._step_gate(self.norm(x), dx) * dx
+                    gd = None if self._u1_gdrop is None else self._u1_gdrop[..., None]
+                    x_new = x + self._step_gate(self.norm(x), dx, gd) * dx
                 x = torch.where(on, x_new, x)
                 h = self.norm(x)
                 if c.lanes > 1:
@@ -1789,7 +1794,8 @@ class SLM(nn.Module):
         cand = yk + got
         if self.c.step_gate:
             dx = cand - xk
-            cand = xk + self._step_gate(self.norm(xk), dx) * dx
+            gd = None if self._u1_gdrop is None else self._u1_gdrop[b, t, None]
+            cand = xk + self._step_gate(self.norm(xk), dx, gd) * dx
         new = torch.where(onk, cand, xk).to(x.dtype)
         hk = self.norm(new)
         sk_stop = self._halt(hk, new, xk)
@@ -1914,6 +1920,9 @@ class SLM(nn.Module):
     quick_thin_near = None  # ... `_thin_step_near`, compiled (open sizes): the three as one graph, where one does (`thin_near_step`)
 
     _reads = None  # inside `loss` with `Config.mem_gate`: per pass after the first, (sum of read probabilities, reads, tokens running)
+    _u1_rand = None
+    _u1_score = None
+    _u1_gdrop = None
 
     def _read_gate(self, y, on=None, h=None):
         """`Config.mem_gate` (E2): whether a running token reads the memory after a pass's blocks, at a pass after the first.
@@ -1968,7 +1977,8 @@ class SLM(nn.Module):
             cand = out_g.to(x.dtype)
         if self.c.step_gate:
             dx = cand - xk_prev
-            new = (xk_prev + self._step_gate(self.norm(xk_prev), dx) * dx).to(x.dtype)
+            gd = None if self._u1_gdrop is None else self._u1_gdrop[b, t, None]
+            new = (xk_prev + self._step_gate(self.norm(xk_prev), dx, gd) * dx).to(x.dtype)
         else:
             new = cand
         hk = self.norm(new)
@@ -2416,7 +2426,7 @@ class SLM(nn.Module):
                 stats["reads"] = (opened / n.clamp(min=1)).detach()  # the share of those that read
             return loss, stats
         finally:
-            self._held = self._reads = self._x_pre = self._xs_halt = self._u1_rand = self._u1_score = None
+            self._held = self._reads = self._x_pre = self._xs_halt = self._u1_rand = self._u1_score = self._u1_gdrop = None
 
     def _loss(self, idx, weight, think, sheets, load_at, p_seq, p_think, delta, halt_weight, write_cost, thoughts, p_chain, says_weight, slot_weight, block,
               sheets_used, regret, rest, loads, points, point_rows, point_weight, calm, far, calm_cost, fed_rows, step_drop=0.0, whole_drop=0.0, self_feed=0.0):
@@ -2450,7 +2460,7 @@ class SLM(nn.Module):
         if c.silent_on and c.silent_explore and c.top > c.max_loops and not rest:
             pushed = explore & think & (torch.rand(idx.shape, device=dev) < c.silent_explore)
         self.silent_seen = None
-        self.u1_seen = self._u1_rand = self._u1_score = None
+        self.u1_seen = self._u1_rand = self._u1_score = self._u1_gdrop = None
         ent_hard = None
         if (c.explore_ent or c.explore_rand) and rest and not self.conv:
             nxt = F.pad(idx[:, 1:], (0, 1), value=PAD)
@@ -2481,7 +2491,7 @@ class SLM(nn.Module):
             idle += [p for name in ("none", "aim_gain", "spot_gain", "aim_scale") if hasattr(self, name) for p in (getattr(self, name),)]
         spent += mine
         return objective(self, run, idx, weight, cis, explore, at, given, aim, once, calm, sheets, spent, idle, points, point_rows, keyed, bare, rest,
-                         delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=drop, nf=nf, u1_rand=self._u1_rand, u1_score=self._u1_score)
+                         delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=drop, nf=nf, u1_rand=self._u1_rand, u1_score=self._u1_score, u1_gdrop=self._u1_gdrop)
 
     def init_state(self, B, device):
         return {
