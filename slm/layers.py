@@ -79,7 +79,7 @@ QK_TOP = 8.0  # `qk_norm`: the highest score two normed vectors start with
 
 
 class Block(nn.Module):
-    def __init__(self, c, group="pre"):  # group: "pre", "loop" or "coda" (each with a size of its own: `Config.loop_mlp`, ...)
+    def __init__(self, c, group="pre", v_res=False):  # group: "pre", "loop" or "coda" (each with a size of its own: `Config.loop_mlp`, ...)
         super().__init__()
         self.h, self.hd = (c.coda_n_head if group == "coda" else 0) or c.n_head, c.hd  # heads need not add up to d: attention has its own width
         # Grouped keys and values (`kv_heads`): g heads of them serve h query heads, query head i reading head i // (h / g).
@@ -93,13 +93,38 @@ class Block(nn.Module):
         self.fc = nn.Linear(c.d, mlp, bias=False)
         self.out = nn.Linear(mlp, c.d, bias=False)
         self.act = relu2 if c.relu2 else F.gelu  # the MLP's activation (`Config.relu2`)
+        self.agate = nn.Linear(c.d, self.h, bias=True) if getattr(c, "attn_gate", False) else None
+        self.v_lam = nn.Parameter(torch.zeros(self.g)) if v_res else None
+        self.canon = nn.Parameter(torch.zeros(c.d, 1, 4)) if (group == "pre" and getattr(c, "pre_canon", False)) else None
         self.qk = c.qk_norm
         if self.qk:  # `qk_norm`: a gain for each unit of a query head and of a key head. Two normed vectors score at most
             # gq * gk * sqrt(hd) under the kernel's division by sqrt(hd): QK_TOP to begin with
             gain = math.sqrt(QK_TOP / math.sqrt(self.hd))
             self.gq, self.gk = nn.Parameter(torch.full((self.hd,), gain)), nn.Parameter(torch.full((self.hd,), gain))
 
-    def keys(self, x, cis):
+    def _mix_v(self, kv, v0):
+        """ResFormer value residual: v = (1 - lam) * v + lam * v0 (exact no-op when v_lam==0 or v0 is None)."""
+        if v0 is None or self.v_lam is None:
+            return kv
+        k, v = kv.chunk(2, -1)
+        return torch.cat((k, v + self.v_lam.view(1, self.g, 1, 1).to(v.dtype) * (v0.to(v.dtype) - v)), -1)
+
+    def _apply_canon(self, x, buf=None):
+        """Allen-Zhu Canon-A width-4 causal depthwise conv residual (Prelude only): x + dwconv(x).
+        Exact 0.0 no-op at init. Pure shifted pointwise sum (zero transpose, dynamic-T Inductor safe).
+        With `buf` (B, 3, d) for step()/prefill(), returns (x_out, next_buf)."""
+        if self.canon is None:
+            return (x, None) if buf is not None else x
+        w = self.canon[:, 0, :].to(x.dtype)
+        if buf is None:
+            p = F.pad(x, (0, 0, 3, 0))
+            dx = p[:, 3:] * w[:, 3] + p[:, 2:-1] * w[:, 2] + p[:, 1:-2] * w[:, 1] + p[:, :-3] * w[:, 0]
+            return x + dx
+        cat = torch.cat((buf.to(x.dtype), x), dim=1)
+        dx = cat[:, 3:] * w[:, 3] + cat[:, 2:-1] * w[:, 2] + cat[:, 1:-2] * w[:, 1] + cat[:, :-3] * w[:, 0]
+        return x + dx, cat[:, -3:].to(buf.dtype)
+
+    def keys(self, x, cis, v0=None):
         """-> queries (B, h, n, hd) and the tokens' keys|values (B, g, n, 2*hd)."""
         (B, n, d), h, g = x.shape, self.h, self.g
         qkv = self.qkv(self.n1(x)).view(B, n, 1, h + 2 * g, self.hd)
@@ -111,9 +136,10 @@ class Block(nn.Module):
         a, b = qk.unflatten(-1, (-1, 2)).unbind(-1)  # each pair of units is turned by its position's angle,
         cos, sin = cis.unbind(-1)                                            # q and k together; in 32 bits even when the rest is in 16
         qk = torch.stack((a * cos - b * sin, a * sin + b * cos), -1).flatten(-2).to(qkv.dtype)[:, :, 0]
-        return qk[:, :, :h].transpose(1, 2), torch.cat((qk[:, :, h:], qkv[:, :, 0, h + g:]), -1).transpose(1, 2)
+        kv = torch.cat((qk[:, :, h:], qkv[:, :, 0, h + g:]), -1).transpose(1, 2)
+        return qk[:, :, :h].transpose(1, 2), self._mix_v(kv, v0)
 
-    def kv(self, x, cis):
+    def kv(self, x, cis, v0=None):
         """`keys`' keys|values alone, (B, g, n, 2*hd): what tokens show the tokens that attend to them, without their queries.
         The same numbers as `keys` gives them (the projection's rows for the keys and values, then the same norm and turn);
         for the windows of tokens run by themselves (`SLM._windows`), where `keys` worked out every position's queries and
@@ -126,16 +152,37 @@ class Block(nn.Module):
         a, b = k.unflatten(-1, (-1, 2)).unbind(-1)
         cos, sin = cis.unbind(-1)
         k = torch.stack((a * cos - b * sin, a * sin + b * cos), -1).flatten(-2).to(kv.dtype)[:, :, 0]
-        return torch.cat((k, kv[:, :, 0, g:]), -1).transpose(1, 2)
+        return self._mix_v(torch.cat((k, kv[:, :, 0, g:]), -1).transpose(1, 2), v0)
 
-    def finish(self, x, att):
+    def qkv_gate(self, x, cis, v0=None):
+        """`keys`, plus per-head sigmoid attention gate (B, h, n, 1) when `Config.attn_gate` (sharing `n1(x)`)."""
+        if self.agate is None:
+            q, kv = self.keys(x, cis, v0)
+            return q, kv, None
+        (B, n, d), h, g = x.shape, self.h, self.g
+        xn = self.n1(x)
+        qkv = self.qkv(xn).view(B, n, 1, h + 2 * g, self.hd)
+        gate = torch.sigmoid(self.agate(xn)).transpose(1, 2).unsqueeze(-1)
+        qk = wide(qkv[..., :h + g, :])
+        if self.qk:
+            qk = F.rms_norm(qk, (self.hd,), eps=1e-6) * torch.cat((self.gq.expand(h, -1), self.gk.expand(g, -1)))
+        a, b = qk.unflatten(-1, (-1, 2)).unbind(-1)
+        cos, sin = cis.unbind(-1)
+        qk = torch.stack((a * cos - b * sin, a * sin + b * cos), -1).flatten(-2).to(qkv.dtype)[:, :, 0]
+        kv = torch.cat((qk[:, :, h:], qkv[:, :, 0, h + g:]), -1).transpose(1, 2)
+        return qk[:, :, :h].transpose(1, 2), self._mix_v(kv, v0), gate
+
+    def finish(self, x, att, gate=None):
+        if gate is not None:
+            att = att * gate
         x = x + self.proj(att.transpose(1, 2).flatten(2))
         return x + self.out(self.act(self.fc(self.n2(x))))
 
-    def forward(self, x, cis, C, mlp=True, keep=False):
+    def forward(self, x, cis, C, mlp=True, keep=False, v0=None):
         """Whole sequence at once: each chunk of C tokens attends to itself, causally, and to the
         chunk before. mlp=False: the attention alone, x + its projection (`SLM.thin_mlp`: the MLP is `mlp`, for some tokens).
         keep (with the MLP): -> (the output, the tokens' keys|values (B, g, T, 2 * hd), as `keys` gave them: `SLM._coda_kv`).
+        v0: with `Config.v_res`, pre[0]'s grouped value vectors (B, g, T, hd) mixed into v.
 
         No mask tensor is built. A sequence's first chunk has no chunk before it and is run on
         its own, causal over its own C keys. The others attend over 2C keys (the chunk before,
@@ -148,7 +195,10 @@ class Block(nn.Module):
         object standing for the mask calls uncompiled, which the compiler cannot trace); elsewhere compiled code
         (`SLM.compile_conv`) gets that mask written out as a (C, 2C) table."""
         B, n, shared = x.shape[0], x.shape[1] // C, self.g != self.h
-        q, kv = self.keys(x, cis)
+        if self.canon is not None:
+            x = self._apply_canon(x)
+        q, kv, gate = self.qkv_gate(x, cis, v0)
+        made = kv
         q, kv = q.unflatten(2, (n, C)), kv.unflatten(2, (n, C))
         k, v = kv[:, :, 0].chunk(2, -1)
         att = F.scaled_dot_product_attention(q[:, :, 0], k, v, is_causal=True, enable_gqa=shared)[:, :, None]  # (B, h, 1, C, hd)
@@ -169,22 +219,29 @@ class Block(nn.Module):
             else:
                 rest = F.scaled_dot_product_attention(qr, k, v, attn_mask=causal_lower_right(C, 2 * C), enable_gqa=shared)
             att = torch.cat((att, rest.unflatten(0, (B, n - 1)).transpose(1, 2)), 2)
+        att = att.flatten(2, 3)
+        if gate is not None:
+            att = att * gate
         if not mlp:
-            return x + self.proj(att.flatten(2, 3).transpose(1, 2).flatten(2))
-        x = self.finish(x, att.flatten(2, 3))
-        return (x, kv.flatten(2, 3)) if keep else x
+            return x + self.proj(att.transpose(1, 2).flatten(2))
+        x = self.finish(x, att)
+        return (x, made) if keep else x
 
     def mlp(self, x):
         """The MLP of `finish`, with its residual: x is the state after the attention's projection was added."""
         return x + self.out(self.act(self.fc(self.n2(x))))
 
-    def step(self, x, cis, add):
+    def step(self, x, cis, add, v0=None, keep_v=False, canon_buf=None):
         """One new token per stream. add: given the token's keys|values (B, g, 1, 2 * hd), files
         them in the window and returns those of every token it attends to, itself last.
         A run of n tokens a stream (`SLM.prefill`) the same way: their keys|values (B, g, n, 2 * hd) filed, and each token
         attends to the window up to itself (the causal mask aligned to the lower right)."""
-        q, new = self.keys(x, cis)
+        if self.canon is not None:
+            x, next_buf = self._apply_canon(x, canon_buf)
+            canon_buf.copy_(next_buf)
+        q, new, gate = self.qkv_gate(x, cis, v0)
         k, v = add(new).chunk(2, -1)
         n = q.shape[2]
         mask = causal_lower_right(n, k.shape[2]) if n > 1 else None
-        return self.finish(x, F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=self.g != self.h))
+        out = self.finish(x, F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=self.g != self.h), gate)
+        return (out, new[..., self.hd:]) if keep_v else out

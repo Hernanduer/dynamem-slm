@@ -260,14 +260,22 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
             goal = torch.where(where == -2, -100, where - base[:, None])  # not scored
         miss = F.cross_entropy(wide(score).flatten(0, 1), goal.flatten(), reduction="none").view(-1, 2).sum(1)
         tok = tok + point_weight * (cp * miss).sum()
-    # The stop gate. A token's last pass is what the earlier ones are held against: the last of the R, or of its longer chain.
+    # The stop gate. A token's last pass is what the earlier ones are held against: the last of the R, or of its longer chain
+    # (with `halt_best`, the best strictly later pass instead of ce[-1], so pass-1/2 wins aren't hidden by pass-7 drift).
     end = ce[-1]
     if late is not None:
         lend = lce.gather(0, (lran.sum(0) - 1).clamp(min=0)[None])[0]  # (K,): at the pass that says the token
         end = end.index_put((lb, lt), lend)
-    # With a cap above R the last of the R passes has a target as well: stop here (nothing is gained by a pass that is never
-    # run), unless a chain goes on. That is what makes the cap a backstop: a token ends there only if its gate fails.
-    stop, gain = (wide(stop), ce - end) if opened else (wide(stop[:-1]), ce[:-1] - end)  # what the passes after this one buy, in nats
+    if c.halt_best:
+        fut = ce.clone()
+        fut[-1] = torch.minimum(ce[-1], end)
+        suf = fut.flip(0).cummin(0).values.flip(0)
+        best_after = torch.cat((suf[1:], end[None]), 0) if opened else suf[1:]
+        stop, gain = (wide(stop), ce - best_after) if opened else (wide(stop[:-1]), ce[:-1] - best_after)
+    else:
+        # With a cap above R the last of the R passes has a target as well: stop here (nothing is gained by a pass that is never
+        # run), unless a chain goes on. That is what makes the cap a backstop: a token ends there only if its gate fails.
+        stop, gain = (wide(stop), ce - end) if opened else (wide(stop[:-1]), ce[:-1] - end)  # what the passes after this one buy, in nats
     target = (gain <= delta).to(stop.dtype)  # 1 = stopping here costs nothing
     if rest:  # nothing explores (a batch of stories): this part is a sum of zeros, and the gate's weights get a gradient of zero from it
         num, den = stop.sum() * 0, stop.new_zeros((), dtype=torch.promote_types(stop.dtype, w.dtype))
@@ -277,24 +285,50 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
         if regret:
             each, m = each * (1 + regret * w * (gain - delta).clamp(0, 4)), m * w
         num, den = (each * m).sum(), m.sum()
-    if c.ponder_calm and calm is not None:  # U1-H: calm-only PonderNet (task halt untouched)
+    def _quiet_halt(ob, ot):
+        hk = h[:, ob, ot].detach()
+        if c.halt_delta:
+            xs_src = coda[0] if coda is not None else model._xs_halt
+            x_cur = xs_src[:, ob, ot].detach()
+            x_prev = torch.cat((model._x_pre[ob, ot].detach()[None], x_cur[:-1]), 0)
+            return wide(model._halt(hk, x_cur, x_prev))
+        return wide(model.halt(hk).squeeze(-1))
+    def _late_gain():
+        if not c.halt_best:
+            return lce - lend
+        lfut = torch.where(lran, lce, torch.inf)
+        lsuf = lfut.flip(0).cummin(0).values.flip(0)
+        s_idx = torch.arange(S, device=dev)[:, None]
+        l_last = (lran.sum(0) - 1).clamp(min=0)[None]
+        lbest = torch.where(s_idx < l_last, torch.cat((lsuf[1:], lend[None]), 0), lend[None])
+        return lce - lbest
+    if c.ponder_calm and calm is not None:  # U1-H: calm-only open-text halt (task halt untouched)
         own = calm & real & (w > 0) & ~steps.any(0) & ~explore & (ran.sum(0) > 1)
         if once is not None:
             own = own & ~once
         ob, ot = own.nonzero(as_tuple=True)
-        if len(ob):
+        if len(ob) and R > 1:
             pw = w[ob, ot]
             if u1_rand is not None and c.explore_rand > 0:  # capped IS weight for random easy calibration tokens
-                pw = torch.where(u1_rand[ob, ot], pw * min(1.0 / c.explore_rand, 2.0), pw)
+                pw = torch.where(u1_rand[ob, ot], pw * min(1.0 / c.explore_rand, 20.0 if c.halt_best else 2.0), pw)
             rr = torch.arange(R, device=dev)[:, None]
             cost = ce[:, ob, ot].detach() + c.ponder_calm * rr.to(ce.dtype)
-            quiet = wide(model.halt(h[:, ob, ot].detach()).squeeze(-1))
-            p_num, p_den = _ponder(quiet, cost, ran[:, ob, ot], pw), pw.sum()
+            quiet = _quiet_halt(ob, ot)
+            if c.halt_best:  # unbiased 1-step cost-sensitive BCE: exact Bayes threshold E[ce_r - ce_{r+1}] > beta, zero winner's curse & zero vanishing grad
+                ran_k = ran[:, ob, ot]
+                dec = ran_k[:-1] & ran_k[1:]
+                net_g = torch.where(dec, cost[:-1] - cost[1:], 0.0)
+                tgt_k = (net_g <= 0.0).to(quiet.dtype)
+                bce_k = F.binary_cross_entropy_with_logits(quiet[:-1], tgt_k, reduction="none")
+                wk = pw[None] * dec.to(quiet.dtype) * net_g.abs().clamp(max=4.0)
+                p_num, p_den = (bce_k * wk).sum(), wk.sum()
+            else:
+                p_num, p_den = _ponder(quiet, cost, ran[:, ob, ot], pw), pw.sum()
         else:
-            p_num = sum(p.sum() for p in model.halt.parameters()) * 0
+            p_num = sum(p.sum() for p in model._halt_params()) * 0
             p_den = w.new_zeros(())
         if late is not None:
-            gain, m = lce - lend, lran.to(stop.dtype)
+            gain, m = _late_gain(), lran.to(stop.dtype)
             each = F.binary_cross_entropy_with_logits(wide(lstop), (gain <= delta).to(stop.dtype), reduction="none")
             if regret:
                 each, m = each * (1 + regret * lw * (gain - delta).clamp(0, 4)), m * lw
@@ -309,14 +343,20 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
                 own = own & ~once
             went = ((left > 0) & own).to(stop.dtype)  # it went on after pass r, by its own gate
             net = (ce - ce.gather(0, last.clamp(min=0)[None]))[:len(stop)].detach() - calm_cost * left  # what going on bought, less the passes' cost
-            quiet = wide(model.halt(h[:len(stop)].detach()).squeeze(-1))  # the gate's logit there, with no gradient into the layers
+            if c.halt_delta:
+                xs_src = coda[0] if coda is not None else model._xs_halt
+                x_cur = xs_src[:len(stop)].detach()
+                x_prev = torch.cat((model._x_pre.detach()[None], xs_src[:-1].detach()), 0)[:len(stop)]
+                quiet = wide(model._halt(h[:len(stop)].detach(), x_cur, x_prev))
+            else:
+                quiet = wide(model.halt(h[:len(stop)].detach()).squeeze(-1))  # the gate's logit there, with no gradient into the layers
             each = F.binary_cross_entropy_with_logits(quiet, (net <= delta).to(stop.dtype), reduction="none")
             took = own.to(stop.dtype)  # a pass the token stopped after says nothing and counts 0
             if regret:
                 each, went, took = each * (1 + regret * w * (net - delta).clamp(0, 4)), went * w, took * w
             num, den = num + (each * went).sum(), den + took.sum()
         if late is not None:
-            gain, m = lce - lend, lran.to(stop.dtype)
+            gain, m = _late_gain(), lran.to(stop.dtype)
             each = F.binary_cross_entropy_with_logits(wide(lstop), (gain <= delta).to(stop.dtype), reduction="none")
             if regret:
                 each, m = each * (1 + regret * lw * (gain - delta).clamp(0, 4)), m * lw
