@@ -35,7 +35,7 @@ import math
 import re
 import time
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import torch
@@ -283,7 +283,7 @@ def carry_partial(opt, saved, names, saved_names=None):
     Returns number of carried tensors, or 0 if structure does not align cleanly."""
     if not isinstance(saved, list) or len(saved) != len(opt.opts):
         return 0
-    _NEW = ("halt_m1.", "halt_m2.", "step_dx.")
+    _NEW = ("step_dx.",)
     carried, built = 0, []
     for oi, (o, s) in enumerate(zip(opt.opts, saved)):
         if not all(set(g) == set(o.param_groups[0]) for g in s["param_groups"]):
@@ -343,6 +343,19 @@ def fine_tune(resume, start_step):
     carried on (runs/diag/exp-one8.sh's restart after a stop) was taken for a first stage carried on: its rate's fall halved,
     p_seq back on the curriculum, the second stage begun again (a second review of 20 November, part 1, item 4)."""
     return bool(resume) and (not start_step or bool(torch.load(resume, map_location="cpu").get("tune")))
+
+
+def save_swa(model, swa_sum, swa_n, folder, **extra):
+    """Write the CPU-averaged SWA state dict (`swa_sum / swa_n`) in `save()`'s exact format without mutating `model`."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    sd = model.state_dict()
+    avg = {k: ((swa_sum[k] / swa_n).to(v.dtype) if v.is_floating_point() else v.detach().cpu()) for k, v in sd.items()}
+    cfg = asdict(model.c)
+    del cfg["id_scale"]
+    torch.save({"cfg": cfg, "model": {k: v for k, v in avg.items() if k != "vocab"}, "swa_n": swa_n, **extra}, folder / "model.pt")
+    if model.c.words:
+        torch.save({"words": model.tok.words, "vectors": avg["vocab"]}, folder / "vocab.pt")
 
 
 def wsd(step, steps, fall, floor=0.05):
@@ -643,14 +656,18 @@ def main(argv=None, carried=None):
     # v4/delib upgrades: off unless given; a checkpoint keeps its own.
     ap.add_argument("--step-gate-dx", action=argparse.BooleanOptionalAction, default=None,
                     help="update-aware step_gate: also sees rms_norm(x_new - x) (+d*step_gate weights, exact 0 at init)")
-    ap.add_argument("--halt-mlp", type=int, metavar="R",
-                    help="low-rank SiLU MLP residual in _halt over [h, rel, rms] (or h alone) (0 = off; exact 0 at init)")
     ap.add_argument("--calm-focus", action=argparse.BooleanOptionalAction, default=None,
                     help="calm_later pass r>=1 token loss excludes u1_rand easy tokens & weights by normalized pass-0 uncertainty")
     ap.add_argument("--rand-is", type=float, metavar="CAP",
                     help="IS weight cap for u1_rand easy calibration tokens in calm halt (0 = legacy 20.0 if halt_best else 2.0)")
     ap.add_argument("--gate-drop", type=float, metavar="P",
                     help="training-only: share of explore_ent open-text tokens bypassing step_gate (alpha=1.0) to prevent dead-gate collapse")
+    ap.add_argument("--swa-cooldown", action="store_true",
+                    help="Stage-3 SWA (N370): accumulate CPU weight average over the second half of cooldown (steps - fall//2 .. steps) into OUT/swa/")
+    ap.add_argument("--swa-from", type=int, default=0, metavar="STEP",
+                    help="accumulate CPU weight average (SWA) from STEP to --steps into OUT/swa/ (overrides --swa-cooldown; 0 = off)")
+    ap.add_argument("--swa-every", type=int, default=100, metavar="N",
+                    help="with --swa-cooldown / --swa-from: sample weights into the SWA running sum every N steps (default: 100)")
     ap.add_argument("--then", metavar="OPTIONS",
                     help="when this run ends, run train.py with these options (one string) in this process, on this model: the second stage after the "
                          "first, with no new process, compile or loader start; its --resume must be this run's checkpoint. The same numbers as "
@@ -700,14 +717,17 @@ def main(argv=None, carried=None):
     for name in ("anchor", "lanes", "step_drop", "whole_drop", "self_feed", "silent_on", "silent_explore",
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
-                 "step_gate_dx", "halt_mlp", "calm_focus", "rand_is", "gate_drop"):
+                 "step_gate_dx", "calm_focus", "rand_is", "gate_drop"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
     if a.pass0_full is not None:
         cfg.pass0_full = {"stories": 1, "calm": 2}[a.pass0_full]
     assert cfg.lanes >= 1, "--lanes: at least 1"
-    assert cfg.step_gate >= 0 and cfg.halt_mlp >= 0 and cfg.rand_is >= 0 and 0 <= cfg.gate_drop <= 1, "--step-gate, --halt-mlp, --rand-is: >= 0; --gate-drop in [0, 1]"
+    assert cfg.step_gate >= 0 and cfg.rand_is >= 0 and 0 <= cfg.gate_drop <= 1, "--step-gate, --rand-is: >= 0; --gate-drop in [0, 1]"
     assert not cfg.step_gate_dx or cfg.step_gate > 0, "--step-gate-dx requires --step-gate > 0"
+    assert a.swa_from >= 0 and a.swa_every >= 1, "--swa-from >= 0, --swa-every >= 1"
+    assert not a.swa_cooldown or a.swa_from or fall > 0, "--swa-cooldown requires --fall > 0 (or give --swa-from STEP)"
+    swa_from = a.swa_from or (max(1, a.steps - fall // 2) if a.swa_cooldown else 0)
     assert 0 <= cfg.step_drop < 1 and 0 <= cfg.whole_drop < 1 and 0 <= cfg.self_feed <= 1 and cfg.silent_on >= 0 and 0 <= cfg.silent_explore <= 1, \
         "--step-drop, --whole-drop, --self-feed, --silent-explore: shares; --silent-on: passes"
     assert cfg.ponder_calm >= 0 and 0 <= cfg.explore_ent < 1 and 0 <= cfg.explore_rand < 1 and cfg.calm_later >= 0, \
@@ -762,9 +782,9 @@ def main(argv=None, carried=None):
         l3_n = sum(p.numel() for n, p in model.named_parameters()
                    if n.startswith(("halt_delta", "halt_mag", "step_down", "step_up")) or ".agate." in n or n.endswith((".v_lam", ".canon")))
         print(f"Loop-3: halt_best={cfg.halt_best} halt_delta={cfg.halt_delta} step_gate={cfg.step_gate} attn_gate={cfg.attn_gate} v_res={cfg.v_res} loop_mid_kv={cfg.loop_mid_kv} pre_canon={cfg.pre_canon} explore_mode={cfg.explore_mode} (+{l3_n:,} weights)", flush=True)
-    if cfg.step_gate_dx or cfg.halt_mlp or cfg.calm_focus or cfg.rand_is or cfg.gate_drop:
-        d_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("step_dx", "halt_m1", "halt_m2")))
-        print(f"v4/delib: step_gate_dx={cfg.step_gate_dx} halt_mlp={cfg.halt_mlp} calm_focus={cfg.calm_focus} rand_is={cfg.rand_is:g} gate_drop={cfg.gate_drop:g} (+{d_n:,} weights)", flush=True)
+    if cfg.step_gate_dx or cfg.calm_focus or cfg.rand_is or cfg.gate_drop:
+        d_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("step_dx"))
+        print(f"v4/delib: step_gate_dx={cfg.step_gate_dx} calm_focus={cfg.calm_focus} rand_is={cfg.rand_is:g} gate_drop={cfg.gate_drop:g} (+{d_n:,} weights)", flush=True)
     if cfg.id_dim:
         print(f"a word's row: a learned idea of {cfg.dw - cfg.id_dim} numbers and a name tag of {cfg.id_dim} from its spelling, of length "
               f"{float(model.id_scale):.4g}", flush=True)
@@ -904,6 +924,16 @@ def main(argv=None, carried=None):
             errors, times = remix(teacher_forced(model, held_out if held_out is not None else held_long, chains=a.adapt_by == "chains")[0], hi=a.adapt_max)
             model.train()
             data.mix.copy_(mix * times)
+    swa_sum, swa_n = None, 0
+    if swa_from:
+        if a.start_step and exact is None and saved is not None and "swa" in saved:
+            sw = saved["swa"]
+            sd = model.state_dict()
+            if (sw.get("from") == swa_from and sw.get("every") == a.swa_every and sw.get("n", 0) > 0
+                    and all(k in sw["sum"] and sw["sum"][k].shape == v.shape for k, v in sd.items() if v.is_floating_point())):
+                swa_sum, swa_n = {k: v.float().clone() for k, v in sw["sum"].items()}, int(sw["n"])
+        print(f"SWA: averaging every {a.swa_every} steps from step {swa_from} -> {out / 'swa'}"
+              + (f" (carried {swa_n} snapshots)" if swa_n else ""), flush=True)
     it = iter(batches)  # (the loader's start draws a number from the CPU's generator: before the state below is put back)
     try:
         if a.start_step:
@@ -977,6 +1007,15 @@ def main(argv=None, carried=None):
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             seen += idx.numel()
+            if swa_from and step >= swa_from and ((step - swa_from) % a.swa_every == 0 or step == a.steps):
+                with torch.no_grad():
+                    if swa_sum is None:
+                        swa_sum = {k: v.detach().cpu().float().clone() for k, v in model.state_dict().items() if v.is_floating_point()}
+                    else:
+                        for k, v in model.state_dict().items():
+                            if v.is_floating_point():
+                                swa_sum[k].add_(v.detach().cpu().float())
+                    swa_n += 1
 
             if step % 100 == 0:
                 if dev == "cuda":
@@ -1027,8 +1066,13 @@ def main(argv=None, carried=None):
                           + f"  | {int((times < 0.5).sum())} tasks under x0.5", flush=True)
                 save(model, out, step=step, tune=tune)  # (tune: a fine-tune, for --start-step)
                 # what --start-step needs to carry on exactly: the optimizer, the random generators, the mix, the error rates, the warm-up
-                torch.save({"step": step, "opt": opt.state_dict(), "opt_names": opt_names, "rng": rng_state(dev), "mix": data.mix.clone(),
-                            "base_mix": mix.clone(), "errors": errors, "warm": warm, "adapt_by": a.adapt_by}, out / "optim.pt")
+                opt_ckpt = {"step": step, "opt": opt.state_dict(), "opt_names": opt_names, "rng": rng_state(dev), "mix": data.mix.clone(),
+                            "base_mix": mix.clone(), "errors": errors, "warm": warm, "adapt_by": a.adapt_by}
+                if swa_n:
+                    save_swa(model, swa_sum, swa_n, out / "swa", step=step, tune=tune)
+                    opt_ckpt["swa"] = {"sum": swa_sum, "n": swa_n, "from": swa_from, "every": a.swa_every}
+                    print(f"  saved SWA average of {swa_n} snapshots -> {out / 'swa' / 'model.pt'}", flush=True)
+                torch.save(opt_ckpt, out / "optim.pt")
                 if dev == "cuda":
                     torch.cuda.empty_cache()  # evaluation's batch shapes would otherwise stay reserved
                     torch.cuda.reset_peak_memory_stats()  # the peak printed with each step is training's
@@ -1039,7 +1083,7 @@ def main(argv=None, carried=None):
         data.mix_at.fill_(2**62)  # (no worker waits for a mix any more: they are let go, even on error or interrupt)
     if a.then:  # the next run, in this process, on this model: this run's loader and optimizer are let go first
         import gc
-        del batches, it, data, opt
+        del batches, it, data, opt, swa_sum
         gc.collect()
         if dev == "cuda":
             torch.cuda.empty_cache()

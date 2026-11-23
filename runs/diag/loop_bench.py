@@ -504,8 +504,9 @@ def axis_outside(model, dev, n_per=120):
         if not seqs:
             continue
 
-        # Score all sequences in chunks of 32 under 1p, gated, 2p
+        # Score all sequences in chunks of 32 under 1p, gated, 2p (both mean-NLL and sum-NLL for multi-token choices)
         nll = {"1p": [], "gated": [], "2p": []}
+        snll = {"1p": [], "gated": [], "2p": []}
         pass_sum = pass_tok = gt1_tok = 0
         for s in range(0, len(seqs), 32):
             sub = seqs[s:s + 32]
@@ -530,8 +531,9 @@ def axis_outside(model, dev, n_per=120):
                     pos = torch.arange(a0 - 1, a0 + al - 1, device=dev)
                     tgt = idx[b, a0:a0 + al]
                     lg = wide(F.linear(st[b, pos], table))
-                    ce = F.cross_entropy(lg, tgt, reduction="mean").item()
-                    nll[mode].append(ce)
+                    ces = F.cross_entropy(lg, tgt, reduction="none")
+                    nll[mode].append(ces.mean().item())
+                    snll[mode].append(ces.sum().item())
                     if mode == "gated" and is_gold:
                         ps = cnt[b, pos]
                         pass_sum += int(ps.sum().item())
@@ -539,12 +541,15 @@ def axis_outside(model, dev, n_per=120):
                         gt1_tok += int((ps > 1).sum().item())
         by_item = defaultdict(list)
         for idx_s, (i_it, is_gold, _, _) in enumerate(meta):
-            by_item[i_it].append((is_gold, nll["1p"][idx_s], nll["gated"][idx_s], nll["2p"][idx_s]))
+            by_item[i_it].append((is_gold, nll["1p"][idx_s], nll["gated"][idx_s], nll["2p"][idx_s],
+                                  snll["1p"][idx_s], snll["gated"][idx_s], snll["2p"][idx_s]))
         out_m = {"n": len(by_item)}
         for mi, mode in enumerate(("1p", "gated", "2p"), 1):
             acc = sum(1 for chs in by_item.values() if min(chs, key=lambda x: x[mi])[0]) / len(by_item)
+            sacc = sum(1 for chs in by_item.values() if min(chs, key=lambda x: x[mi + 3])[0]) / len(by_item)
             gnll = sum(next(x[mi] for x in chs if x[0]) for chs in by_item.values()) / len(by_item)
             out_m[f"{mode}_mc"] = round(100.0 * acc, 1)
+            out_m[f"{mode}_sum_mc"] = round(100.0 * sacc, 1)
             out_m[f"{mode}_nll"] = round(gnll, 3)
         out_m["avg_p"] = round(pass_sum / max(pass_tok, 1), 3)
         out_m["gt1_pct"] = round(100.0 * gt1_tok / max(pass_tok, 1), 2)
@@ -720,7 +725,9 @@ def print_report(name, data, base=None):
 
     if data.get("outside"):
         print("  [7. OUTSIDE (TEST ONLY, D105)] " + " | ".join(
-            f"{k}(n={v['n']}): MC 1p={v['1p_mc']}% g={v['gated_mc']}% 2p={v['2p_mc']}% | NLL 1p={v['1p_nll']} g={v['gated_nll']} 2p={v['2p_nll']} ({v['avg_p']}p)"
+            f"{k}(n={v['n']}): MC 1p={v['1p_mc']}% g={v['gated_mc']}%"
+            + (f"(s={v['gated_sum_mc']}%)" if "gated_sum_mc" in v else "")
+            + f" 2p={v['2p_mc']}% | NLL 1p={v['1p_nll']} g={v['gated_nll']} 2p={v['2p_nll']} ({v['avg_p']}p)"
             for k, v in data["outside"].items()))
 
     if data.get("decode"):

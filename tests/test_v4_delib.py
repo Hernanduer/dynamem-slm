@@ -1,4 +1,4 @@
-"""Unit tests for v4/delib upgrades: --step-gate-dx, --halt-mlp, --calm-focus, and --rand-is."""
+"""Unit tests for v4/delib upgrades: --step-gate-dx, --calm-focus, --rand-is, --gate-drop, and Stage-3 --swa-cooldown/--swa-from."""
 import tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -31,7 +31,7 @@ def _rand_nonzero(m, seed=19):
     g = torch.Generator().manual_seed(seed)
     with torch.no_grad():
         for name, p in m.named_parameters():
-            if (any(name.startswith(k) for k in ("anchor", "mhc_in", "halt_delta", "halt_mag", "halt_m", "step_up", "step_dx", "fed", "aimed"))
+            if (any(name.startswith(k) for k in ("anchor", "mhc_in", "halt_delta", "halt_mag", "step_up", "step_dx", "fed", "aimed"))
                     or ".agate." in name or name.endswith((".v_lam", ".canon"))):
                 p.normal_(0, 0.25, generator=g)
 
@@ -49,15 +49,8 @@ def test_v4_delib_param_counts_and_exact_identity_warmstart():
     m_dx = SLM(replace(base_cfg, step_gate_dx=True))
     assert m_dx.n_params() - m0.n_params() == 192 * 16  # 3,072
 
-    m_hm = SLM(replace(base_cfg, halt_mlp=16))
-    assert m_hm.n_params() - m0.n_params() == (2 * 192 + 1) * 16 + 16 + 16  # 6,192
-
-    m_hm_nod = SLM(replace(base_cfg, halt_delta=False, halt_mlp=16))
-    m_nod = SLM(replace(base_cfg, halt_delta=False))
-    assert m_hm_nod.n_params() - m_nod.n_params() == 192 * 16 + 16 + 16  # 3,104
-
-    m_all = SLM(replace(base_cfg, step_gate_dx=True, halt_mlp=16, calm_focus=True, rand_is=4.0))
-    assert m_all.n_params() == 1_417_432 + 3_072 + 6_192 == 1_426_696
+    m_all = SLM(replace(base_cfg, step_gate_dx=True, calm_focus=True, rand_is=8.0, gate_drop=0.5))
+    assert m_all.n_params() == 1_417_432 + 3_072 == 1_420_504
     assert m_all.n_params() <= 1_500_000
 
     # Exact 0.0 identity warm-start from existing Loop-3 checkpoint weights
@@ -65,7 +58,7 @@ def test_v4_delib_param_counts_and_exact_identity_warmstart():
     c0 = _tiny_cfg()
     a = SLM(c0).double().eval()
     _rand_nonzero(a, seed=3)
-    b = SLM(replace(c0, step_gate_dx=True, halt_mlp=8)).double().eval()
+    b = SLM(replace(c0, step_gate_dx=True)).double().eval()
     st_a = a.state_dict()
     b.load_state_dict({k: st_a[k] if k in st_a else v for k, v in b.state_dict().items()})
     idx = torch.tensor([[USER, 20, 21, ASST, 22, 23, EOT, PAD, USER, 24, ASST, 25, 26, EOT, PAD, PAD]])
@@ -78,9 +71,9 @@ def test_v4_delib_param_counts_and_exact_identity_warmstart():
 @pytest.mark.parametrize("halt_delta", [True, False])
 def test_v4_delib_all_paths_and_step_prefill_exact_fp64(halt_delta):
     """Verify dense == _rows_pass == step == prefill+step and training dense == thin == split == rows < 1e-10 in fp64
-    with non-zero step_dx and halt_mlp across 3 chunks + beyond()."""
+    with non-zero step_dx across 3 chunks + beyond()."""
     torch.manual_seed(23)
-    cfg = _tiny_cfg(halt_delta=halt_delta, step_gate_dx=True, halt_mlp=8)
+    cfg = _tiny_cfg(halt_delta=halt_delta, step_gate_dx=True)
     m = SLM(cfg).double()
     m.mem.fast_crowd = m.mem.fast_near = True
     _rand_nonzero(m, seed=29)
@@ -141,7 +134,6 @@ def test_v4_delib_all_paths_and_step_prefill_exact_fp64(halt_delta):
         loss, _ = m.loss(idx, w, think, p_seq=0.5, p_think=0.5, thoughts=thoughts, points=points)
         loss.backward()
         assert m.step_dx.weight.grad is not None and torch.isfinite(m.step_dx.weight.grad).all()
-        assert m.halt_m1.weight.grad is not None and m.halt_m2.weight.grad is not None
         return loss.item(), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
 
     l_dense, g_dense = run_loss(thin=False, split=False)
@@ -157,7 +149,7 @@ def test_calm_focus_and_rand_is_behavior_and_gradients():
     weights explore_ent by pass-0 uncertainty, and rand_is changes calm halt weighting cleanly."""
     torch.manual_seed(31)
     base = _tiny_cfg(ponder_calm=0.008, explore_ent=0.25, explore_rand=0.1, pass0_full=1, calm_later=1.0,
-                     step_gate_dx=True, halt_mlp=8)
+                     step_gate_dx=True)
     m_plain = SLM(replace(base, calm_focus=False, rand_is=0.0)).double().train()
     _rand_nonzero(m_plain, seed=31)
     with torch.no_grad():
@@ -177,12 +169,10 @@ def test_calm_focus_and_rand_is_behavior_and_gradients():
     torch.manual_seed(7)
     l_f, st_f = m_foc.loss(idx, w, think, p_seq=0.0, p_think=0.0, calm=calm, rest=True)
     assert torch.isfinite(l_f) and torch.isfinite(l_p)
-    # Excluding u1_rand from pass 1..2 token loss lowers total calm token loss sum (fewer scored pass-1..2 rows)
     assert st_f["tok"].item() < st_p["tok"].item()
     assert abs(st_f["halt"].item() - st_p["halt"].item()) > 1e-5
     l_f.backward()
     assert m_foc.step_dx.weight.grad is not None and m_foc.step_dx.weight.grad.abs().max() > 0
-    assert m_foc.halt_m1.weight.grad is not None and m_foc.halt_m2.weight.grad.abs().max() > 0
     assert m_foc._u1_score is None and m_foc._u1_rand is None
 
 
@@ -203,11 +193,9 @@ def test_gate_drop_breaks_dead_step_gate_and_matches_paths_fp64():
 
     idx = torch.randint(10, 35, (2, 16))
     idx[:, 0] = ASST
-    # Eval mode: gate_drop is strictly training-only -> exact 0.0 diff
     m0.eval(); m1.eval()
     assert (m0(idx, thr=0.5)[0] - m1(idx, thr=0.5)[0]).abs().max().item() == 0.0
 
-    # Training mode: dense == thin_fed == _rows_pass
     m1.train()
     w = torch.ones(2, 16, dtype=torch.double)
     think = torch.ones(2, 16, dtype=torch.bool)
@@ -230,32 +218,89 @@ def test_gate_drop_breaks_dead_step_gate_and_matches_paths_fp64():
     assert max((gd[k] - gr[k]).abs().max().item() for k in gd) < 1e-10
     assert m1._u1_gdrop is None
 
-    # Compare loop grad under collapsed step_gate: gate_drop=0.5 vs gate_drop=0.0 must differ meaningfully
     m0.train()
     l0, g0 = run_cfg(m0, thin=False, alone=0.0)
     assert abs(ld - l0) > 1e-3
     assert (gd["loop.0.out.weight"] - g0["loop.0.out.weight"]).abs().max().item() > 1e-5
 
 
-def test_v4_delib_save_load_and_cli_roundtrip(tmp_path, monkeypatch):
+def test_legacy_halt_mlp_zero_checkpoint_loads(tmp_path):
+    """Checkpoints saved with dropped halt_mlp=0 still load cleanly; non-zero halt_mlp raises."""
+    m = SLM(_tiny_cfg(step_gate_dx=True))
+    m.tok = Vocab([f"w{chr(97 + i // 26)}{chr(97 + i % 26)}" for i in range(32)])
+    save(m, tmp_path)
+    p = tmp_path / "model.pt"
+    ck = torch.load(p, map_location="cpu")
+    ck["cfg"]["halt_mlp"] = 0
+    torch.save(ck, p)
+    m2 = load(str(p), "cpu")
+    assert m2.c.step_gate_dx is True
+
+    ck["cfg"]["halt_mlp"] = 16
+    torch.save(ck, p)
+    with pytest.raises(AssertionError, match="halt_mlp"):
+        load(str(p), "cpu")
+
+
+def test_v4_delib_save_load_and_swa_cooldown_exact_and_resume(tmp_path, monkeypatch):
+    """Verify CLI roundtrip for v4/delib + Stage-3 SWA: exact average math, vocab.pt save_swa,
+    and --stop-at / --start-step resume matches an uninterrupted SWA run bit-for-bit."""
     monkeypatch.setattr(train, "fixed_convs", lambda n, max_len, chunk, seed="eval", tok=Vocab(), real=train.fixed_convs: real(2, max_len, chunk, seed, tok))
     monkeypatch.setattr(train.torch.cuda, "is_available", lambda: False)
-    out = tmp_path / "delib"
-    train.main(["--out", str(out), "--steps", "2", "--second-at", "1", "--eval-every", "2",
-                "--batch-tokens", "512", "--lens", "256", "--workers", "1", "--stories", "", "--words", "",
-                "--no-compile", "--seed", "0",
-                "--anchor", "--lanes", "4", "--halt-best", "--halt-delta", "--step-gate", "16",
-                "--step-gate-dx", "--halt-mlp", "16", "--calm-focus", "--rand-is", "4.0",
-                "--ponder-calm", "0.008", "--explore-ent", "0.2", "--explore-rand", "0.03",
-                "--pass0-full", "stories", "--calm-later", "1.0", "--explore-mode", "p2"])
-    m = load(str(out / "model.pt"), "cpu")
-    assert m.c.step_gate_dx is True
-    assert m.c.halt_mlp == 16
-    assert m.c.calm_focus is True
-    assert m.c.rand_is == pytest.approx(4.0)
-    idx = torch.full((1, m.c.chunk), PAD, dtype=torch.long)
+
+    common = [
+        "--steps", "6", "--second-at", "2", "--fall", "4", "--eval-every", "6",
+        "--batch-tokens", "512", "--lens", "256", "--workers", "1", "--stories", "", "--words", "",
+        "--no-compile", "--seed", "0",
+        "--anchor", "--lanes", "4", "--halt-best", "--halt-delta", "--step-gate", "16",
+        "--step-gate-dx", "--calm-focus", "--rand-is", "8.0", "--gate-drop", "0.5",
+        "--ponder-calm", "0.010", "--explore-ent", "0.2", "--explore-rand", "0.03",
+        "--pass0-full", "stories", "--calm-later", "1.0", "--explore-mode", "p2",
+        "--swa-cooldown", "--swa-every", "1",
+    ]
+    # 1) Uninterrupted 6-step run vs 2) --stop-at 5 / --start-step 5 resume (single-thread for bit-exact CPU check)
+    old_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        out_full = tmp_path / "full"
+        train.main(["--out", str(out_full)] + common)
+        m_end = load(str(out_full / "model.pt"), "cpu")
+        m_swa = load(str(out_full / "swa" / "model.pt"), "cpu")
+        assert m_end.c.step_gate_dx is True and m_end.c.calm_focus is True and m_end.c.rand_is == pytest.approx(8.0) and m_end.c.gate_drop == pytest.approx(0.5)
+        assert torch.load(out_full / "swa" / "model.pt", map_location="cpu")["swa_n"] == 3
+        assert (m_end.state_dict()["loop.0.out.weight"] - m_swa.state_dict()["loop.0.out.weight"]).abs().max().item() > 1e-6
+
+        out_res = tmp_path / "res"
+        train.main(["--out", str(out_res), "--stop-at", "5"] + common)
+        assert torch.load(out_res / "swa" / "model.pt", map_location="cpu")["swa_n"] == 2
+        train.main(["--out", str(out_res), "--resume", str(out_res / "model.pt"), "--start-step", "5"] + common)
+        m_swa_res = load(str(out_res / "swa" / "model.pt"), "cpu")
+        assert torch.load(out_res / "swa" / "model.pt", map_location="cpu")["swa_n"] == 3
+        for k, v in m_swa.state_dict().items():
+            if v.is_floating_point():
+                assert (v - m_swa_res.state_dict()[k]).abs().max().item() == 0.0, f"resume SWA mismatch on {k}"
+    finally:
+        torch.set_num_threads(old_threads)
+
+    # 3) Direct save_swa() check with word table (vocab.pt averaged cleanly alongside model.pt)
+    mv = SLM(_tiny_cfg(step_gate_dx=True))
+    mv.tok = Vocab([f"w{chr(97 + i // 26)}{chr(97 + i % 26)}" for i in range(32)])
+    sd1 = {k: v.detach().cpu().float().clone() for k, v in mv.state_dict().items() if v.is_floating_point()}
+    with torch.no_grad():
+        for p in mv.parameters():
+            p.add_(0.2)
+    sd2 = {k: v.detach().cpu().float().clone() for k, v in mv.state_dict().items() if v.is_floating_point()}
+    swa_sum = {k: sd1[k] + sd2[k] for k in sd1}
+    swa_dir = tmp_path / "swa_words"
+    train.save_swa(mv, swa_sum, 2, swa_dir, step=6)
+    mv_loaded = load(str(swa_dir / "model.pt"), "cpu")
+    assert (mv_loaded.state_dict()["vocab"] - 0.5 * (sd1["vocab"] + sd2["vocab"])).abs().max().item() < 1e-6
+    assert (mv_loaded.state_dict()["loop.0.out.weight"] - 0.5 * (sd1["loop.0.out.weight"] + sd2["loop.0.out.weight"])).abs().max().item() < 1e-6
+
+    # 4) Save/load roundtrip on SWA checkpoint
+    idx = torch.full((1, m_swa.c.chunk), PAD, dtype=torch.long)
     idx[0, :6] = torch.tensor([USER, 20, ASST, 21, 22, EOT])
     with tempfile.TemporaryDirectory() as d:
-        save(m, d)
+        save(m_swa, d)
         m2 = load(str(Path(d) / "model.pt"))
-        assert (m.eval()(idx)[0] - m2.eval()(idx)[0]).abs().max().item() < 1e-6
+        assert (m_swa.eval()(idx)[0] - m2.eval()(idx)[0]).abs().max().item() < 1e-6

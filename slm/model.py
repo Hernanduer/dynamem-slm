@@ -150,7 +150,6 @@ class Config:
     pre_canon: bool = False     # Prelude-only width-4 causal depthwise conv residual (Allen-Zhu Canon-A, +2*4*d=1,536 weights, exact 0 at init)
     # v4/delib upgrades: off by default, exact 0.0 identity warm-start on existing checkpoints.
     step_gate_dx: bool = False  # update-aware step_gate: also sees rms_norm(x_new - x) (+d*step_gate weights, exact 0 at init)
-    halt_mlp: int = 0           # low-rank SiLU MLP residual in _halt over [h, rel, rms] (or h alone) (0 = off; exact 0 at init)
     calm_focus: bool = False    # calm_later pass r>=1 token loss excludes u1_rand easy calibration tokens & weights by normalized pass-0 p_(2)/H(p0)
     rand_is: float = 0.0        # IS weight cap for u1_rand in calm halt (0 = legacy 20.0 if halt_best else 2.0)
     gate_drop: float = 0.0      # training-only: share of explore_ent open-text tokens bypassing step_gate (alpha=1.0) so loop learns on-manifold refinement
@@ -366,13 +365,6 @@ class SLM(nn.Module):
             self.halt_mag = nn.Linear(1, 1, bias=False)
             nn.init.zeros_(self.halt_delta.weight)
             nn.init.zeros_(self.halt_mag.weight)
-        if c.halt_mlp:  # non-linear SiLU MLP residual for _halt over [h, rel, rms] (or h alone) (exact 0 at init)
-            in_d = (2 * c.d + 1) if c.halt_delta else c.d
-            self.halt_m1 = nn.Linear(in_d, c.halt_mlp, bias=True)
-            self.halt_m2 = nn.Linear(c.halt_mlp, 1, bias=False)
-            nn.init.normal_(self.halt_m1.weight, std=0.02)
-            nn.init.zeros_(self.halt_m1.bias)
-            nn.init.zeros_(self.halt_m2.weight)
         if c.step_gate:  # low-rank fixed-point residual update gate on passes r>=1 (sigmoid(3.0)=0.953 at init, live gradient)
             self.step_down = nn.Linear(c.d, c.step_gate, bias=False)
             self.step_up = nn.Linear(c.step_gate, c.d, bias=True)
@@ -844,30 +836,17 @@ class SLM(nn.Module):
         ps = list(self.halt.parameters())
         if self.c.halt_delta:
             ps += list(self.halt_delta.parameters()) + list(self.halt_mag.parameters())
-        if self.c.halt_mlp:
-            ps += list(self.halt_m1.parameters()) + list(self.halt_m2.parameters())
         return ps
 
     def _halt(self, h, x_cur=None, x_prev=None):
-        """Stop gate logit; with `halt_delta` (U4c) adds relative step vector (x_cur - x_prev)/x_rms and its RMS magnitude;
-        with `halt_mlp` adds a low-rank SiLU MLP residual over the same features."""
+        """Stop gate logit; with `halt_delta` (U4c) adds relative step vector (x_cur - x_prev)/x_rms and its RMS magnitude."""
         s = self.halt(h).squeeze(-1)
-        rel = rms = None
         if self.c.halt_delta and x_cur is not None and x_prev is not None:
             dx = wide(x_cur) - wide(x_prev)
             x_inv = wide(x_cur).pow(2).mean(-1, keepdim=True).add(1e-6).rsqrt()
             rel = (dx * x_inv).to(h.dtype)
             rms = (dx.pow(2).mean(-1, keepdim=True).add(1e-6).sqrt() * x_inv).to(h.dtype)
             s = s + (self.halt_delta(rel) + self.halt_mag(rms)).squeeze(-1)
-        if self.c.halt_mlp:
-            if self.c.halt_delta:
-                if rel is None:
-                    rel = h.new_zeros(h.shape)
-                    rms = h.new_zeros(*h.shape[:-1], 1)
-                inp = torch.cat((h, rel, rms), -1)
-            else:
-                inp = h
-            s = s + self.halt_m2(F.silu(self.halt_m1(inp))).squeeze(-1)
         return s
 
     def _step_gate(self, h_in, dx=None, gd=None):
