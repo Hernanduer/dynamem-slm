@@ -14,10 +14,11 @@ here: see `README.md` and `tools/pm.sh resume`.
 
 (From the README's opening, as it stood on 18 November, extended with adopted milestones.)
 
-From 23 November (`main` `d53ae00`, tag `slm-v3-t7`), the full adopted stack is **1,417,432** base weights (+17,328 over the 20 November design):
+From 23 November (`main`, tag `slm-v4`, D193), the full adopted stack is **1,420,504** base weights (+20,400 over the 20 November design; +3,072 / +0.22% over `slm-v3-t7`):
 - `1,400,104` — 20 November design (`d=192`, `dk=160`, squared ReLU, 2 prelude / 2 looped / 1 coda blocks, split 80-dim word table; D143).
 - `1,404,343` (+4,239) — 22 November U4b + mHC4 (`--anchor` +192, `--lanes 4` +4,047; commit `d322da8`, D183).
-- `1,417,432` (+13,089) — 23 November Loop-3 (`--halt-delta` +193, `--step-gate 16` +6,336, `--attn-gate` +5,018, `--v-res` +6, `--pre-canon` +1,536; `--halt-best`, `--loop-mid-kv`, `--explore-mode p2` add 0 weights; commit `fa831f6`, adopted with Tier 4 v7 in `d53ae00`, D188).
+- `1,417,432` (+13,089) — 23 November Loop-3 (`--halt-delta` +193, `--step-gate 16` +6,336, `--attn-gate` +5,018, `--v-res` +6, `--pre-canon` +1,536; `--halt-best`, `--loop-mid-kv`, `--explore-mode p2` add 0 weights; commit `fa831f6`, adopted with Tier 4 v7 in `d53ae00`, tag `slm-v3-t7`, D188).
+- `1,420,504` (+3,072) — 23 November `v4/delib` (`--step-gate-dx` +3,072; `--gate-drop`, `--calm-focus`, `--rand-is`, `--swa-cooldown`/`--swa-from`, and `carry_partial` add 0 weights; adopted on `main` `8c77b55`, tag `slm-v4`, D193).
 
 Before the 20 November design: `1,014,024` (20 November, E1 + E2 `--mem-gate` +169, `b4a2281`); `1,013,855` (19 November, split word table +9,728, D109):
 idea of 48 numbers and a name tag of 32 made from its spelling) costs 9,728: 16 more numbers a row
@@ -3441,6 +3442,40 @@ run, is slow on 3 of 4 laps; base2 sits with the earlier round's 180.5-182.5), s
 nothing the laps can see: the overlap is too small a part of a step. Only all + B2 is ahead in both runs, by about 4%,
 inside this round's base spread and outside the earlier round's 2%. Adopted the same evening without more laps (D181: "Adopt
 them, no need for more tests."): v2/mix-near merged into v2/mix, B2 on by default (`--no-thin-near-step`, `SLM_TRITON=0`: off).
+
+**`v4/delib`: gain-guided open-text deliberation, `slm-v4` (26,000 steps), and Stage-3 SWA (23 November; branch `v4/delib` adopted on `main` `8c77b55`, tag `slm-v4`; notes N362–N370; D191–D193).**
+Probing `slm-v3-t7` (`14k -> 26k`, N362) traced open-text deliberation collapse to a chicken-and-egg equilibrium: early collapse of `step_gate` to `0.013–0.022` attenuated pass-1 gradient to `self.loop` by ~50x on open text, letting pass 1 drift off-manifold (`squad2` forced `a1 = +0.081`, hiding `-0.0828 bpc` latent `boolq` gain), while `u1_rand` easy tokens received `20x` halt IS weight and were included in `calm_later` pass `r>=1` token loss.
+
+Five controlled `16k -> 18k` smokes off `runs/slm-v3-t7-16k` (N363–N367) isolated each component:
+- `exp-v3t7-ctrl-18k` (`1,417,432`, carried optim): `eval 92.47%`, `REACH 12-15 90.9%` (`17` `L>=8` errs), `Tier4 76.8%`, `open_text 0.9819` (`>1p 0.64%`, net `+0.0101` nats hurting), `silent 68.4%`, `bAbI 64.2% (0.985)`, `Boxes 14.2%`, `CLUTRR 3.3%`.
+- `exp-v3t7-u2-18k` (`1,417,432`, pure U2 `0.15/0.15/0.35 + silent_on=8/0.1`; N363): cut all 6 outside NLLs (`bAbI 0.564`, `PW 0.722`, `StepGame 22%`), `silent 74.1%`, but hurt `eval 91.46%`, `REACH 12-15 75.8%`, `Tier4 69.2%`, speed `-25%`, and left `step_gate` collapsed (`0.02`).
+- `exp-v3t7-delib-18k` (`1,426,696`, U2 `0.08/0.08/0.15` + `step_gate_dx` + `halt_mlp=16` + `calm_focus` + `rand_is=4`, cold optim; N364): cold optimizer reset + unscoped `self_feed` hurt `REACH 12-15 54.5%` and left `sg1` at `0.038–0.049`.
+- `exp-v3t7-gdrop-18k` (`1,417,432`, `--gate-drop 0.5 --calm-focus --rand-is 3.0 --ponder-calm 0.006` + U2 `0.08/0.08/0.0`; N365): broke the dead-gate collapse (`squad2 a1: +0.081 -> -0.0245`, `boolq a1: -0.021 -> -0.0359`, open-text E2 overlay reads `0.000 -> 0.04–0.07`, pooled open-text gated win, `Boxes 34.2%`, `silent 73.2%`).
+- `exp-v3t7-v4a-18k` (`1,426,696`, warm `carry_partial` + `step_gate_dx` + `halt_mlp=16` + `gate_drop=0.5` + `calm_focus` + `rand_is=4` + U2 `0.05/0.05/0.0`; N366): best `eval 93.48%` & `Tier4 77.6%`, but isolated `--halt-mlp 16` as the sole cause of `REACH L>=8 early_stop: 1 -> 10` (`12-15 66.7%`) and open-text net dip (`+0.0045`). `--halt-mlp` was dropped and pruned from `main`.
+- **`exp-v3t7-v4b-18k` (winner, `1,420,504`, `--step-gate-dx --gate-drop 0.5 --calm-focus --ponder-calm 0.010 --rand-is 8.0 --step-drop 0.05 --whole-drop 0.08`, warm `carry_partial`; N367):** beat `ctrl-18k` across all 8 axes (`eval 92.97%` `+0.50`, `every-loop 93.37%` `+1.07`, `mem/far 100%`, `0/0/0` drift, `16` vs `17` `L>=8` errs, `4/4` gated wins on `squad2/boolq/qasc/tinystories`, pooled `>1p` net `-0.0048` vs ctrl `+0.0101`, `silent 69.7%/72.4%`, `6/6` outside gNLL wins, `bAbI 65.8% / 0.589`, `Boxes 27.5%`, `CLUTRR 11.1%`).
+
+Full fresh `0 -> 26,000` WSD run `slm-v4` (`1,420,504` base weights = `+3,072` over `slm-v3-t7`, local RTX 4080, 2h03m, peak 5.3–5.8 GB; N368), plus Stage-3 `22k -> 26k` 500-step trace & trajectory SWA (`exp-s3-trace`, N369–N370):
+
+| Metric (`26,000` steps; `loop_bench.py` + `tier4_probe.py`) | `slm-v3-t7` (`1.417M`, `main`) | `slm-v4` run 1 (`1.421M`, N368) | `slm-v4` run 2 (`s26000`, N370) | `slm-v4` `swa_225_260` (8 ckpts) | `slm-v4` `swa_240_260` (5 ckpts) | `slm-v4` `swa_245_260` (4 ckpts) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `loop_bench` `eval` all / `every-loop` | 98.37 / 98.54% | 98.09 / 97.98% | **98.43** / **98.55%** | 98.02 / 98.14% | 98.14 / 98.49% | 98.31 / 98.43% |
+| `eval-own` tf / cl / cl-kept (`memory/far` cl-kept) | 98.7 / 98.7 / 96.7% (89.9%) | 98.7 / 98.7 / **97.1%** (**95.5%**) | — | — | — | — |
+| `REACH=24` `8-11 / 12-15 / 16+` (`L>=8` errs) | **100 / 100 / 100%** (0) | 98.6 / 100 / 100% (1) | 99 / 100 / 93% (2) | 99 / 100 / 93% (2) | 100 / 100 / 93% (1) | 100 / 100 / 93% (1) |
+| `Tier 3` held `word_math` (`3s`) / `mem_math` | 84.7 (76.6) / **90.0%** | 84.7 (76.6) / 88.6% | **88.7** (83.0) / 88.6% | 88.1 (83.0) / 87.1% | 87.0 (78.7) / 88.6% | 86.4 (78.7) / **90.0%** |
+| `Tier 4` held OVERALL (`rules / story_pick`) | 91.3% (99.0 / 81.0%) | **92.2%** (**100.0** / **90.8%**) | 91.1% (98.5 / 87.3%) | 91.3% (99.0 / 88.7%) | 91.2% (99.0 / 89.4%) | 91.1% (99.0 / 87.3%) |
+| `open_text` POOLED `g` (`g-1p`) \| `dec0-2` | 0.9159 (-0.0001) \| 1.009p | **0.9148** (**-0.0004**) \| 1.083p | 0.9158 (-0.0003) \| 1.062p | 0.9166 (-0.0002) \| 1.067p | 0.9166 (-0.0003) \| 1.073p | 0.9168 (-0.0003) \| 1.078p |
+| `squad2` `g` (`g-1p`) \| `boolq` `g` | 0.4634 (+0.0000) \| 0.4035 | **0.4399** (**-0.0149**) \| 0.3880 | 0.4482 (-0.0106) \| 0.3962 | 0.4435 (-0.0112) \| **0.3724** | 0.4470 (-0.0111) \| 0.3791 | 0.4464 (-0.0105) \| 0.3844 |
+| `silent` muted gated (vs `1p`) | 75.0% (44.7%) | 85.5% (46.1%) | **86.8%** | 84.6% | 85.5% | **86.8%** |
+| **ProofWriter** (D105, `g` MC; gNLL) | 44.2% (1.161) | 39.8% (0.971) | 45.1% (1.05) | 44.2% (1.06) | 45.1% (1.06) | **48.7%** (**0.95**) |
+| **bAbI** (D105, `g` MC; gNLL) | 60.8% (1.330) | 54.2% (1.106) | 65.0% (0.82) | 65.8% (**0.69**) | **67.5%** (0.75) | 64.2% (0.86) |
+| **MCTest** (D105, `g` MC; gNLL) | **40.8%** (3.411) | 34.2% (**2.530**) | 35.8% (2.63) | 31.7% (2.71) | 36.7% (2.61) | 37.5% (2.61) |
+| **StepGame** (D105, `g` MC; gNLL) | 13.0% (3.338) | 9.0% (3.760) | 14.0% (3.53) | 16.0% (**3.01**) | 21.0% (3.07) | **22.0%** (3.06) |
+| **CLUTRR** (D105, `g` mean / sum MC; gNLL) | 11.1 / 12.2% (7.941) | 2.2 / 7.8% (4.968) | 6.7 / 12.2% (4.94) | 8.9 / **14.4%** (**4.70**) | 5.6 / 10.0% (4.96) | 5.6 / 10.0% (4.97) |
+| **Boxes** (D105, `g` exact; gNLL) | 31.7% (4.165) | **32.5%** (3.997) | 31.7% (3.92) | **32.5%** (3.99) | **32.5%** (3.95) | 30.8% (**3.81**) |
+
+Key findings from `slm-v4`, `N369` (`22k <-> 26k` linear weight interpolation), and `N370` (`exp-s3-trace`):
+- **Dead-gate collapse eliminated:** `step_dx.norm = 8.662 > step_down.norm = 5.594`; open-text E2 overlay reads stayed active at `0.029–0.100` (vs `0.000` in `slm-v3-t7`); full 64-row held BPC improved strongly on `fairytaleqa` (`0.773 -> 0.710`, `-0.063`), `squad2` (`0.470 -> 0.432`, `-0.038`), `qasc` (`0.621 -> 0.607`, `-0.014`), and `boolq` (`0.385 -> 0.373`, `-0.012`), while `squad2` (`0.4548 -> 0.4399`) and `boolq` (`0.3914 -> 0.3880`) gated beat even forced `2p`.
+- **Stage-3 jitter & SWA (`--swa-cooldown` / `--swa-from`, 0 weights, 0 VRAM, 0 extra steps):** `exp-s3-trace` confirmed Stage 3 (`22k -> 26k`) improves `eval` (`93.2 -> 98.4%`), `Tier 3` (`51.4 -> 88.7%`), `Tier 4` (`76.2 -> 91.1%`), `open_text` (`0.975 -> 0.916`), and `silent` (`67.5 -> 86.8%`) right up to step `26,000`, while single endpoints oscillate `+-8–14` pts on `n=90–120` zero-shot outside benchmarks (run 1 `bAbI 54.2%` vs run 2 `65.0%`). Averaging snapshots over a single run's Stage-3 cooldown kills that endpoint jitter and lifts `StepGame` to `21–22%` (`3.06` NLL, above every single snapshot), `bAbI` to `65.8–67.5%` (`0.69–0.75`), `PW` to `48.7–51.3%` (`0.89–0.95`), `CLUTRR sum-MC` to `14.4%` (`4.70`), and `swa_250_260` to `100/100/100%` REACH (`0` `L>=8` errors) + `Tier 3 88.1/90.0%`. `loop_bench.py` now reports sequence-probability `sum-MC` alongside `mean-MC` to avoid length bias favoring multi-token `-in-law` labels on better-calibrated models.
 
 **Tier 4 synthetic reasoning and full 26,000-step `slm-v3` / `slm-v3-t6` / `slm-v3-t7` runs (23 November; commits `fa831f6`, `34e7a92`, `d53ae00`, tag `slm-v3-t7`; notes N355, N357, N358, N360, N361; D188, D189).**
 To build genuine zero-shot transfer to the six strictly test-only D105 benchmarks (`data/bench/*`: ProofWriter, bAbI, MCTest, StepGame, CLUTRR, Boxes) without touching any benchmark splits, five D105-clean `weight=0` synthetic reasoning tasks were added to `slm/tasks.py` and verified by `tests/test_tier4.py` (`0/2,500` 8-gram overlap across all six benchmarks, zero unintended OOV bytes, 2-chunk window pointer guarantee, exact pre-Tier-4 draw digests): `rules_branch`, `world_track`, `grid_steps`, `rel_compose` (Tier 4 v6, `34e7a92`, `slm-v3-t6`), plus domain-transfer coverage upgrades and `story_pick` MC reading comprehension (Tier 4 v7, `d53ae00`, `slm-v3-t7`, `TRAIN` weights 5/5/5/5/4 = 9.9%). All three `slm-v3*` models share the exact Loop-3 architecture (`1,417,432` base weights), `mix5-train.txt`, `16384-endings.txt`, and 26,000-step WSD schedule (`0 -> 14k -> 16k -> 22k -> 26k`).
