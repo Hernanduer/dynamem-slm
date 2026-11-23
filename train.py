@@ -276,6 +276,53 @@ def carry(opt, saved):
     opt.load_state_dict([{**s, "param_groups": mine(o, s)} for o, s in zip(opt.opts, saved, strict=True)])
 
 
+def carry_partial(opt, saved, names, saved_names=None):
+    """Carry optimizer state for every parameter that existed in `saved` (matched by exact name when `saved_names` is present,
+    else by dropping newly-added optional v4/delib params whose prefixes are known and verifying every remaining shape 1-to-1).
+    Newly added weights start with fresh zero momentum while all existing Muon + AdamW momentum stays warm (no cold-reset shock).
+    Returns number of carried tensors, or 0 if structure does not align cleanly."""
+    if not isinstance(saved, list) or len(saved) != len(opt.opts):
+        return 0
+    _NEW = ("halt_m1.", "halt_m2.", "step_dx.")
+    carried, built = 0, []
+    for oi, (o, s) in enumerate(zip(opt.opts, saved)):
+        if not all(set(g) == set(o.param_groups[0]) for g in s["param_groups"]):
+            return 0
+        if len(o.param_groups) != len(s["param_groups"]):
+            return 0
+        cur_groups = names[oi]
+        old_groups = saved_names[oi] if saved_names is not None else None
+        new_state = {}
+        new_pgs = []
+        idx_next = 0
+        for gi, (g, sg) in enumerate(zip(o.param_groups, s["param_groups"])):
+            cur_ns = cur_groups[gi]
+            if old_groups is not None:
+                old_map = {n: pid for n, pid in zip(old_groups[gi], sg["params"])}
+            else:
+                kept = [n for n in cur_ns if not n.startswith(_NEW)]
+                if len(kept) != len(sg["params"]):
+                    return 0
+                old_map = {n: pid for n, pid in zip(kept, sg["params"])}
+            pg_ids = []
+            for p, n in zip(g["params"], cur_ns):
+                pid = idx_next
+                idx_next += 1
+                pg_ids.append(pid)
+                oid = old_map.get(n)
+                if oid is not None and oid in s["state"]:
+                    st = s["state"][oid]
+                    if any(torch.is_tensor(v) and v.ndim and v.shape != p.shape for v in st.values()):
+                        return 0
+                    new_state[pid] = st
+                    carried += 1
+            new_pgs.append({**{k: v for k, v in g.items() if k != "params"}, "params": pg_ids})
+        built.append((o, {"state": new_state, "param_groups": new_pgs}))
+    for o, sd in built:
+        o.load_state_dict(sd)
+    return carried
+
+
 def stages(resume, start_step, steps, second_at, fall=None):
     """-> whether a run is a fine-tune (`fine_tune`), whether it is in the second stage from its first step, and the steps its
     learning rate falls over at the end of `steps` (`wsd`). A fine-tune is in the second stage from its start, and by default
@@ -736,8 +783,10 @@ def main(argv=None, carried=None):
         print(f"swap training: {a.swap} fresh rows a batch, a in [{lo}, {hi}], " + ("the words asked for first" if a.swap_asked else "--no-swap-asked"), flush=True)
 
     hidden = [(name, p) for name, p in model.named_parameters() if MUON.fullmatch(name)]  # Muon's matrices
-    decay = [p for name, p in model.named_parameters() if p.ndim >= 2 and name != "vocab" and not MUON.fullmatch(name)]
-    rest = [p for name, p in model.named_parameters() if p.ndim < 2 or name == "vocab"]
+    decay_np = [(name, p) for name, p in model.named_parameters() if p.ndim >= 2 and name != "vocab" and not MUON.fullmatch(name)]
+    rest_np = [(name, p) for name, p in model.named_parameters() if p.ndim < 2 or name == "vocab"]
+    decay, rest = [p for _, p in decay_np], [p for _, p in rest_np]
+    opt_names = [[[n for n, _ in decay_np], [n for n, _ in rest_np]], [[n for n, _ in hidden]]]
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": a.wd}, {"params": rest, "weight_decay": 0.0}],
                             lr=a.lr, betas=(0.9, 0.95), fused=dev == "cuda")
     assert hidden and all(p.ndim == 2 for _, p in hidden)
@@ -751,7 +800,7 @@ def main(argv=None, carried=None):
     # settings too, AdamW's fused or not and --wd with them; a second review's part 1, item 4)
     kept = Path(a.resume).with_name("optim.pt") if a.start_step or second and a.carry_optim else None
     saved = torch.load(kept, map_location="cpu") if kept and kept.exists() else None
-    restored = False
+    restored = partial = False
     if kept:
         at = a.start_step or torch.load(a.resume, map_location="cpu").get("step")
         why = ("there is none beside the checkpoint" if saved is None else fits(opt, saved["opt"]) if saved["step"] == at else
@@ -759,10 +808,13 @@ def main(argv=None, carried=None):
         if why is None:
             carry(opt, saved["opt"])  # (loaded on the CPU above: `carry` places it on this run's device, by this run's settings)
             restored = True
+        elif saved is not None and saved["step"] == at and carry_partial(opt, saved["opt"], opt_names, saved.get("opt_names")):
+            restored = partial = True
+            print(f"partially carried existing optimizer state from {kept} (step {at}; fresh momentum for new params only)", flush=True)
         if not a.start_step:  # a fine-tune's start says what it carried; a run carried on, only what is amiss (the warm-up: the next line)
             print(f"the optimizer carried from {kept} (step {at}): no warm-up, the rate {a.lr:g} from the first step" if why is None else
-                  f"a fresh optimizer: {kept}: {why}", flush=True)
-        elif why is not None:
+                  f"a fresh optimizer: {kept}: {why}" if not partial else "", flush=True)
+        elif why is not None and not partial:
             print(f"a fresh optimizer, the rate eased back in over 50 steps: {kept}: {why}", flush=True)
     # The warm-up. A new run's is its first --warmup steps (none where a second stage carries the first stage's optimizer); a run
     # carried on with its optimizer's state keeps the warm-up of the run it carries on (optim.pt's "warm"; until 21 November it
@@ -975,7 +1027,7 @@ def main(argv=None, carried=None):
                           + f"  | {int((times < 0.5).sum())} tasks under x0.5", flush=True)
                 save(model, out, step=step, tune=tune)  # (tune: a fine-tune, for --start-step)
                 # what --start-step needs to carry on exactly: the optimizer, the random generators, the mix, the error rates, the warm-up
-                torch.save({"step": step, "opt": opt.state_dict(), "rng": rng_state(dev), "mix": data.mix.clone(),
+                torch.save({"step": step, "opt": opt.state_dict(), "opt_names": opt_names, "rng": rng_state(dev), "mix": data.mix.clone(),
                             "base_mix": mix.clone(), "errors": errors, "warm": warm, "adapt_by": a.adapt_by}, out / "optim.pt")
                 if dev == "cuda":
                     torch.cuda.empty_cache()  # evaluation's batch shapes would otherwise stay reserved
