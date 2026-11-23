@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WORDS_4K = Vocab((ROOT / "slm/words.txt").read_text().split())
 WORDS_16K_PATH = Path("/home/lucas/agents/slm/runs/diag/words/16384-endings.txt")
 BENCH_DIR = Path("/home/lucas/agents/slm/data/bench")
-TIER4 = ("rules_branch", "world_track", "grid_steps", "rel_compose")
+TIER4 = ("rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick")
 
 
 def _check_turn(t, tok, max_steps=T.STEPS, max_prompt=T.ROOM):
@@ -112,8 +112,26 @@ def test_tier4_coverage_and_pack_roundtrip():
         ans_rc[t.answer] += 1
     assert set(T.T4_KIN_GENDER) <= set(ans_rc), set(T.T4_KIN_GENDER) - set(ans_rc)
 
-    # 5. Conversation + 2-chunk window pointer guarantee (`base <= i <= j < t` for ALL pointers in training convs!)
-    cum = T.boosted({**{n: 0 for n in names}, "rules_branch": 1, "world_track": 1, "grid_steps": 1, "rel_compose": 1})
+    # 5. story_pick: covers who/where/what/color/why (including multi-word & `Because ...` answers)
+    ans_sp = Counter()
+    for _ in range(300):
+        t = T.build_turn(w, names.index("story_pick"), 1, 128)
+        _check_turn(t, tok)
+        if t.answer.startswith("Because "):
+            ans_sp["why"] += 1
+        elif t.answer in T.COLORS:
+            ans_sp["color"] += 1
+        elif t.answer in T.T4_ST_PLACES:
+            ans_sp["where"] += 1
+        elif t.answer.startswith("a ") or t.answer in T.T4_ST_ITEMS:
+            ans_sp["what"] += 1
+        else:
+            ans_sp["who"] += 1
+    for k in ("who", "where", "what", "color", "why"):
+        assert ans_sp[k] >= 25, (k, ans_sp)
+
+    # 6. Conversation + 2-chunk window pointer guarantee (`base <= i <= j < t` for ALL pointers in training convs!)
+    cum = T.boosted({**{n: 0 for n in names}, "rules_branch": 1, "world_track": 1, "grid_steps": 1, "rel_compose": 1, "story_pick": 1})
     saw_long = False
     for s_i in range(30):
         conv = T.conversation(random.Random(1000 + s_i), 1024, 128, tok, cum, narrow=0.15, near=0.5)
@@ -176,8 +194,13 @@ def test_tier4_16k_zero_oov_and_d105_zero_bench_overlap():
         hits = 0
         for _ in range(500):
             t = T.build_turn(w, idx, 1, 128)
-            ids = tok.enc(t.prompt + " " + t.answer)
-            # Zero lowercase ASCII letter bytes (97..122); uppercase A..Z only allowed as single-letter nodes in grid_steps
+            txt = t.prompt + " " + t.answer
+            if name == "rel_compose":
+                # Strip intentional synthetic byte-spelled OOV names (T4_OOV_NAMES) before checking unintended OOV bytes
+                for onm in T.T4_OOV_NAMES:
+                    txt = txt.replace(onm.capitalize(), "Anna").replace(onm, "anna")
+            ids = tok.enc(txt)
+            # Zero unintended lowercase ASCII letter bytes (97..122); uppercase A..Z only allowed as single-letter nodes in grid_steps
             oov_lower += sum(1 for x in ids if 97 <= x <= 122)
             if name != "grid_steps":
                 oov_lower += sum(1 for x in ids if 65 <= x <= 90)

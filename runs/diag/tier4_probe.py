@@ -17,16 +17,21 @@ import evaluate as E
 import slm.tasks as T
 from slm.model import load
 
-MIX = {"rules_branch": 40, "world_track": 50, "grid_steps": 40, "rel_compose": 40}
+MIX = {"rules_branch": 40, "world_track": 45, "grid_steps": 40, "rel_compose": 40, "story_pick": 35}
 
 
 def kinds(t):
     name = T.task_name(t.tid)
     if name == "rules_branch":
-        return ["fit" if " can fit in " in t.prompt else t.answer]
+        if " can fit in " in t.prompt:
+            return ["fit"]
+        tags = [t.answer]
+        if any(f" {v} " in t.prompt for v, _ in T.T4_VERBS):
+            tags.append("verb")
+        return tags
     if name == "world_track":
         all_c = set(T.T4_CONTAINERS) | set(T.T4_NUM_CONTAINERS)
-        if (" holds " in t.prompt or " is empty." in t.prompt or " has nothing in it." in t.prompt):
+        if (" holds " in t.prompt or " keeps " in t.prompt or " is empty" in t.prompt or " has nothing in it" in t.prompt):
             if t.answer in ("yes", "no"):
                 return ["B:isin"]
             if t.answer == "none" or any(c in t.answer for c in all_c):
@@ -49,6 +54,16 @@ def kinds(t):
     if name == "rel_compose":
         hops = len(t.trace.get(0, ())) // 2
         return [f"{hops}h", "in-law" if "-" in t.answer else "plain"]
+    if name == "story_pick":
+        if t.answer.startswith("Because "):
+            return ["why"]
+        if t.answer in T.COLORS:
+            return ["color"]
+        if t.answer in T.T4_ST_PLACES:
+            return ["where"]
+        if t.answer.startswith("a ") or t.answer in T.T4_ST_ITEMS:
+            return ["what"]
+        return ["who"]
     return []
 
 
