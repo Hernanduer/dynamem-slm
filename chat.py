@@ -8,7 +8,7 @@ Commands:
     /ingest NAME FILE   turn a fact sheet in --dir into the memory set NAME, which the model can <load>
     /sets, /files       list memory sets, list files
     /save PATH, /load PATH   the conversation's memory (KV window plus overlay)
-    /temp X             sampling temperature: 0 for exact work, about 0.7 for stories
+    /temp X, /rep X, /topp X, /minp X, /ngram N   decoding controls
     /reset, /quit
 """
 import argparse
@@ -26,7 +26,7 @@ from slm.model import load
 from slm.tok import SPECIAL
 
 _SESSION_RE = re.compile(r"^session_(\d+)\.json$")
-_HELP = "commands: /ingest NAME FILE  /sets  /files  /save PATH  /load PATH  /temp X  /reset  /quit"
+_HELP = "commands: /ingest NAME FILE  /sets  /files  /save PATH  /load PATH  /temp X  /rep X  /topp X  /minp X  /ngram N  /reset  /quit"
 
 
 def _now():
@@ -78,16 +78,29 @@ def main():
     ap.add_argument("--sets", default="sets", help="directory of memory sets")
     ap.add_argument("--thr", type=float, default=0.5, help="halt threshold; higher thinks longer")
     ap.add_argument("--temp", type=float, default=0.0, help="sampling temperature; 0 always takes the likeliest token")
+    ap.add_argument("--rep", "--rep-penalty", dest="rep", type=float, default=1.12, help="repetition penalty on non-digit answer tokens (1.0 disables)")
+    ap.add_argument("--top-p", type=float, default=0.9, help="nucleus sampling cutoff when temp > 0")
+    ap.add_argument("--min-p", type=float, default=0.05, help="min-p sampling cutoff when temp > 0")
+    ap.add_argument("--ngram", "--no-repeat-ngram", dest="ngram", type=int, default=4, help="block repeated word n-grams in an answer (0 disables)")
     a = ap.parse_args()
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     model, fs, sets = load(a.ckpt, dev), DirFS(a.dir), SetDir(a.sets)
-    sess = Session(model, fs, sets, thr=a.thr, temp=a.temp)
+
+    def make_sess(state=None):
+        return Session(model, fs, sets, state=state, thr=a.thr, temp=a.temp,
+                       top_p=a.top_p, min_p=a.min_p, rep_penalty=a.rep, no_repeat_ngram=a.ngram)
+
+    sess = make_sess()
     transcript = Transcript({
         "ckpt": str(a.ckpt),
         "params": model.n_params(),
         "device": dev,
         "thr": a.thr,
         "temp": a.temp,
+        "rep_penalty": a.rep,
+        "top_p": a.top_p,
+        "min_p": a.min_p,
+        "no_repeat_ngram": a.ngram,
         "dir": str(fs.root),
         "sets": str(sets.root),
     })
@@ -112,7 +125,7 @@ def main():
                 log_cmd(text, "quit")
                 break
             if cmd == "/reset":
-                sess = Session(model, fs, sets, thr=a.thr, temp=a.temp)
+                sess = make_sess()
                 log_cmd(text, "session reset")
             elif cmd == "/files":
                 log_cmd(text, " ".join(fs.ls()) or "(none)", print_out=True)
@@ -135,12 +148,24 @@ def main():
                             print_out=True)
                     continue
                 loaded = set(state.pop("loaded", ()))
-                sess = Session(model, fs, sets, state, a.thr, a.temp)
+                sess = make_sess(state)
                 sess.stream.loaded = loaded
                 log_cmd(text, f"loaded state <- {arg}")
             elif cmd == "/temp" and arg.replace(".", "", 1).isdigit():
                 sess.temp = a.temp = float(arg)
                 log_cmd(text, f"temp={sess.temp}")
+            elif cmd == "/rep" and arg.replace(".", "", 1).isdigit():
+                sess.rep_penalty = a.rep = float(arg)
+                log_cmd(text, f"rep_penalty={sess.rep_penalty}")
+            elif cmd == "/topp" and arg.replace(".", "", 1).isdigit():
+                sess.top_p = a.top_p = float(arg)
+                log_cmd(text, f"top_p={sess.top_p}")
+            elif cmd == "/minp" and arg.replace(".", "", 1).isdigit():
+                sess.min_p = a.min_p = float(arg)
+                log_cmd(text, f"min_p={sess.min_p}")
+            elif cmd == "/ngram" and arg.isdigit():
+                sess.no_repeat_ngram = a.ngram = int(arg)
+                log_cmd(text, f"no_repeat_ngram={sess.no_repeat_ngram}")
             elif cmd.startswith("/"):
                 log_cmd(text, _HELP, print_out=True)
             else:

@@ -238,8 +238,61 @@ class Stream:
         return guess
 
 
+def _is_word_tok(t):
+    return t >= VOCAB or 65 <= t <= 90 or 97 <= t <= 122
+
+
+def _pick_token(row, stream, temp, top_p, min_p, rep_penalty, rep_window, no_repeat_ngram):
+    """Choose the next token for one stream with optional interactive decoding guards.
+    With defaults (temp=0, rep_penalty=1.0, no_repeat_ngram=0) this is exact argmax."""
+    in_call = stream._call is not None
+    gen = stream.answer
+    need_copy = (not in_call and ((rep_penalty > 1.0 and gen) or (no_repeat_ngram >= 2 and len(gen) >= no_repeat_ngram - 1)))
+    if need_copy:
+        row = row.clone()
+        if rep_penalty > 1.0 and gen:
+            # Penalize recently generated non-digit, non-protocol answer tokens so prose never loops
+            # while exact numbers (e.g. "111") and tool/EOT tokens remain untouched.
+            seen = {t for t in gen[-rep_window:] if not (48 <= t <= 57 or 256 <= t < VOCAB)}
+            if seen:
+                idx = torch.tensor(sorted(seen), device=row.device, dtype=torch.long)
+                vals = row[idx]
+                row[idx] = torch.where(vals > 0, vals / rep_penalty, vals * rep_penalty)
+        if no_repeat_ngram >= 2 and len(gen) >= no_repeat_ngram - 1:
+            n = no_repeat_ngram
+            prefix = gen[-(n - 1):]
+            # Only block word/letter n-grams (never repeated digits like "2222" or punctuation).
+            if sum(_is_word_tok(t) for t in prefix) >= 2:
+                banned = {gen[j + n - 1] for j in range(len(gen) - n + 1) if gen[j:j + n - 1] == prefix}
+                banned = {t for t in banned if t != EOT and t not in OPS}
+                if banned:
+                    b_idx = torch.tensor(sorted(banned), device=row.device, dtype=torch.long)
+                    cand = row.clone()
+                    cand[b_idx] = float("-inf")
+                    if torch.isfinite(cand).any():
+                        row = cand
+    if temp > 0:
+        probs = torch.softmax(row / temp, -1)
+        if min_p > 0:
+            keep = probs >= min_p * probs.max()
+            if keep.any():
+                probs = probs * keep
+        if 0.0 < top_p < 1.0:
+            s_probs, s_idx = torch.sort(probs, descending=True)
+            cum = torch.cumsum(s_probs, -1)
+            drop = (cum - s_probs) >= top_p
+            drop[0] = False
+            s_probs = s_probs.masked_fill(drop, 0.0)
+            probs = torch.zeros_like(probs).scatter_(0, s_idx, s_probs)
+        total = probs.sum()
+        if total > 0:
+            return int(torch.multinomial(probs / total, 1).item())
+    return int(row.argmax(-1).item())
+
+
 @torch.no_grad()
-def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, max_steps=100_000, thoughts=None):
+def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, max_steps=100_000, thoughts=None,
+        top_p=1.0, min_p=0.0, rep_penalty=1.0, rep_window=64, no_repeat_ngram=0):
     """Step the model until every stream is idle. Streams advance in lockstep, one token per step.
 
     on_idle(i, stream) is called whenever stream i has no turn in progress; it may start the next. A stream it leaves idle
@@ -310,19 +363,28 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
             chain = [item for item, was in zip(chain, passes) if was[0] >= 0]
             if chain:
                 thoughts[i].append(chain)
-        if some:
+        use_guards = rep_penalty > 1.0 or no_repeat_ngram >= 2 or (temp > 0 and (top_p < 1.0 or min_p > 0.0))
+        if some and not use_guards:
             for i, g in zip(takers, (logits + ban).argmax(-1).tolist()):
                 guess[i] = g
         elif need:
             logits = logits + ban
-            guess = (torch.multinomial(torch.softmax(logits / temp, -1), 1)[:, 0] if temp else logits.argmax(-1)).tolist()
+            if use_guards:
+                for row_i, i in enumerate(takers if some else range(len(streams))):
+                    if some or i in takers:
+                        guess[i] = _pick_token(logits[row_i], streams[i], temp, top_p, min_p, rep_penalty, rep_window, no_repeat_ngram)
+            else:
+                guess = (torch.multinomial(torch.softmax(logits / temp, -1), 1)[:, 0] if temp else logits.argmax(-1)).tolist()
 
 
 class Session:
     """One live conversation: the tool sandbox plus the model's memory state (KV window + overlay)."""
 
-    def __init__(self, model, fs, sets=None, state=None, thr=0.5, temp=0.0, max_gen=512):
+    def __init__(self, model, fs, sets=None, state=None, thr=0.5, temp=0.0, max_gen=512,
+                 top_p=1.0, min_p=0.0, rep_penalty=1.0, rep_window=64, no_repeat_ngram=0):
         self.model, self.fs, self.thr, self.temp = model, fs, thr, temp
+        self.top_p, self.min_p = top_p, min_p
+        self.rep_penalty, self.rep_window, self.no_repeat_ngram = rep_penalty, rep_window, no_repeat_ngram
         self.stream = Stream(fs, sets, model.tok, bos=state is None, max_gen=max_gen)
         self.state = state or model.init_state(1, next(model.parameters()).device)
 
@@ -330,5 +392,7 @@ class Session:
         """Returns (answer text, [(op, args, ok, result text), ...])."""
         self.stream.user(prompt)
         self.thoughts = []  # the chains of thought said during this turn (see `run`)
-        run(self.model, [self.stream], self.state, thr=self.thr, temp=self.temp, thoughts=[self.thoughts])
+        run(self.model, [self.stream], self.state, thr=self.thr, temp=self.temp, thoughts=[self.thoughts],
+            top_p=self.top_p, min_p=self.min_p, rep_penalty=self.rep_penalty,
+            rep_window=self.rep_window, no_repeat_ngram=self.no_repeat_ngram)
         return self.model.tok.dec(self.stream.answer), self.stream.calls
