@@ -2,6 +2,8 @@
 
     python chat.py runs/v0/model.pt --dir sandbox
 
+Transcripts are logged automatically to cwd/.slm/transcript/session_1.json (incrementing per session).
+
 Commands:
     /ingest NAME FILE   turn a fact sheet in --dir into the memory set NAME, which the model can <load>
     /sets, /files       list memory sets, list files
@@ -10,6 +12,11 @@ Commands:
     /reset, /quit
 """
 import argparse
+import datetime
+import json
+import os
+import re
+from pathlib import Path
 
 import torch
 
@@ -17,6 +24,51 @@ from slm.cache import Window
 from slm.harness import DirFS, Session, SetDir, ToolError, ingest
 from slm.model import load
 from slm.tok import SPECIAL
+
+_SESSION_RE = re.compile(r"^session_(\d+)\.json$")
+_HELP = "commands: /ingest NAME FILE  /sets  /files  /save PATH  /load PATH  /temp X  /reset  /quit"
+
+
+def _now():
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def open_transcript(cwd=None):
+    """Create the next unused `<cwd>/.slm/transcript/session_<N>.json` (N >= 1) exclusively and return its Path."""
+    root = (Path.cwd() if cwd is None else Path(cwd)) / ".slm" / "transcript"
+    root.mkdir(parents=True, exist_ok=True)
+    nums = [int(m.group(1)) for p in root.iterdir() if (m := _SESSION_RE.match(p.name))]
+    n = max(nums, default=0) + 1
+    while True:
+        path = root / f"session_{n}.json"
+        try:
+            with path.open("x", encoding="utf-8") as fh:
+                fh.write("{}\n")
+            return path
+        except FileExistsError:
+            n += 1
+
+
+class Transcript:
+    """Auto-flushed JSON session transcript written atomically after every event."""
+
+    def __init__(self, meta, cwd=None):
+        self.path = open_transcript(cwd)
+        self.data = {"started": _now(), **meta, "turns": []}
+        self.flush()
+
+    def record(self, entry):
+        self.data["turns"].append({"ts": _now(), **entry})
+        self.flush()
+
+    def close(self):
+        self.data["ended"] = _now()
+        self.flush()
+
+    def flush(self):
+        tmp = self.path.with_name(f".{self.path.name}.tmp")
+        tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, self.path)
 
 
 def main():
@@ -30,55 +82,99 @@ def main():
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     model, fs, sets = load(a.ckpt, dev), DirFS(a.dir), SetDir(a.sets)
     sess = Session(model, fs, sets, thr=a.thr, temp=a.temp)
-    print(f"{model.n_params():,} parameters. files in {fs.root}, memory sets in {sets.root}. /quit to leave.")
-    while True:
-        try:
-            text = input("> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            break
-        cmd, _, arg = text.partition(" ")
-        if not text:
-            continue
-        if cmd == "/quit":
-            break
-        if cmd == "/reset":
-            sess = Session(model, fs, sets, thr=a.thr, temp=a.temp)
-        elif cmd == "/files":
-            print(" ".join(fs.ls()) or "(none)")
-        elif cmd == "/sets":
-            print(" ".join(sets.names()) or "(none)")
-        elif cmd == "/ingest" and len(arg.split()) == 2:
-            name, path = arg.split()
+    transcript = Transcript({
+        "ckpt": str(a.ckpt),
+        "params": model.n_params(),
+        "device": dev,
+        "thr": a.thr,
+        "temp": a.temp,
+        "dir": str(fs.root),
+        "sets": str(sets.root),
+    })
+
+    def log_cmd(text, output, print_out=False):
+        if print_out:
+            print(output)
+        transcript.record({"type": "command", "input": text, "output": output})
+
+    print(f"{model.n_params():,} parameters. files in {fs.root}, memory sets in {sets.root}. "
+          f"logging to {transcript.path}. /quit to leave.")
+    try:
+        while True:
             try:
-                sets[name] = ingest(model, fs.read(path))
-                print(f"memory set {name} written from {path}")
-            except (ToolError, ValueError) as e:
-                print(f"error: {e}")
-        elif cmd == "/save" and arg:
-            torch.save({**sess.state, "loaded": sorted(sess.stream.loaded)}, arg)
-        elif cmd == "/load" and arg:
-            state = torch.load(arg, map_location=dev)
-            if Window.stale(state):  # the window's layout changed on 2026-11-16 (slm/cache.py)
-                print("error: that session was saved by an older version of the code and cannot be carried on")
+                text = input("> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                break
+            cmd, _, arg = text.partition(" ")
+            if not text:
                 continue
-            loaded = set(state.pop("loaded", ()))
-            sess = Session(model, fs, sets, state, a.thr, a.temp)
-            sess.stream.loaded = loaded
-        elif cmd == "/temp" and arg.replace(".", "", 1).isdigit():
-            sess.temp = a.temp = float(arg)
-        elif cmd.startswith("/"):
-            print("commands: /ingest NAME FILE  /sets  /files  /save PATH  /load PATH  /temp X  /reset  /quit")
-        else:
-            pos, passes = sess.state["pos"], float(sess.state["passes"])
-            answer, calls = sess.send(text)
-            for op, args, ok, result in calls:
-                print(f"  {SPECIAL[op]}{model.tok.dec(args)} -> {'' if ok else 'error: '}{result!r}")
-            for chain in sess.thoughts:  # what the passes said before a token, a step each
-                print("  thought: " + " | ".join(model.tok.dec(item).strip() for item in chain))
-            print(answer)
-            n = sess.state["pos"] - pos
-            print(f"  [{n} tokens, {(float(sess.state['passes']) - passes) / n:.2f} loops/token, "
-                  f"position {sess.state['pos']}, overlay norm {sess.state['dM'].norm():.2f}]")
+            if cmd == "/quit":
+                log_cmd(text, "quit")
+                break
+            if cmd == "/reset":
+                sess = Session(model, fs, sets, thr=a.thr, temp=a.temp)
+                log_cmd(text, "session reset")
+            elif cmd == "/files":
+                log_cmd(text, " ".join(fs.ls()) or "(none)", print_out=True)
+            elif cmd == "/sets":
+                log_cmd(text, " ".join(sets.names()) or "(none)", print_out=True)
+            elif cmd == "/ingest" and len(arg.split()) == 2:
+                name, path = arg.split()
+                try:
+                    sets[name] = ingest(model, fs.read(path))
+                    log_cmd(text, f"memory set {name} written from {path}", print_out=True)
+                except (ToolError, ValueError) as e:
+                    log_cmd(text, f"error: {e}", print_out=True)
+            elif cmd == "/save" and arg:
+                torch.save({**sess.state, "loaded": sorted(sess.stream.loaded)}, arg)
+                log_cmd(text, f"saved state -> {arg}")
+            elif cmd == "/load" and arg:
+                state = torch.load(arg, map_location=dev)
+                if Window.stale(state):  # the window's layout changed on 2026-11-16 (slm/cache.py)
+                    log_cmd(text, "error: that session was saved by an older version of the code and cannot be carried on",
+                            print_out=True)
+                    continue
+                loaded = set(state.pop("loaded", ()))
+                sess = Session(model, fs, sets, state, a.thr, a.temp)
+                sess.stream.loaded = loaded
+                log_cmd(text, f"loaded state <- {arg}")
+            elif cmd == "/temp" and arg.replace(".", "", 1).isdigit():
+                sess.temp = a.temp = float(arg)
+                log_cmd(text, f"temp={sess.temp}")
+            elif cmd.startswith("/"):
+                log_cmd(text, _HELP, print_out=True)
+            else:
+                pos, passes = sess.state["pos"], float(sess.state["passes"])
+                answer, calls = sess.send(text)
+                call_records = []
+                for op, args, ok, result in calls:
+                    arg_text = model.tok.dec(args)
+                    print(f"  {SPECIAL[op]}{arg_text} -> {'' if ok else 'error: '}{result!r}")
+                    res_val = result if isinstance(result, (str, int, float, bool, type(None))) else repr(result)
+                    call_records.append({"op": SPECIAL[op], "args": arg_text, "ok": bool(ok), "result": res_val})
+                thought_records = []
+                for chain in sess.thoughts:  # what the passes said before a token, a step each
+                    steps = [model.tok.dec(item).strip() for item in chain]
+                    print("  thought: " + " | ".join(steps))
+                    thought_records.append(steps)
+                print(answer)
+                n = sess.state["pos"] - pos
+                lpt = (float(sess.state["passes"]) - passes) / max(n, 1)
+                norm = float(sess.state["dM"].norm())
+                print(f"  [{n} tokens, {lpt:.2f} loops/token, position {sess.state['pos']}, overlay norm {norm:.2f}]")
+                transcript.record({
+                    "type": "turn",
+                    "input": text,
+                    "calls": call_records,
+                    "thoughts": thought_records,
+                    "answer": answer,
+                    "tokens": n,
+                    "loops_per_token": round(lpt, 4),
+                    "pos": sess.state["pos"],
+                    "overlay_norm": round(norm, 4),
+                })
+    finally:
+        transcript.close()
 
 
 if __name__ == "__main__":
