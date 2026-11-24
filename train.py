@@ -283,7 +283,7 @@ def carry_partial(opt, saved, names, saved_names=None):
     Returns number of carried tensors, or 0 if structure does not align cleanly."""
     if not isinstance(saved, list) or len(saved) != len(opt.opts):
         return 0
-    _NEW = ("step_dx.",)
+    _NEW = ("step_dx.", "aimed_mid")
     carried, built = 0, []
     for oi, (o, s) in enumerate(zip(opt.opts, saved)):
         if not all(set(g) == set(o.param_groups[0]) for g in s["param_groups"]):
@@ -313,7 +313,23 @@ def carry_partial(opt, saved, names, saved_names=None):
                 if oid is not None and oid in s["state"]:
                     st = s["state"][oid]
                     if any(torch.is_tensor(v) and v.ndim and v.shape != p.shape for v in st.values()):
-                        return 0
+                        # Allow widening MLP fc/out weights: preserve warm momentum on existing neurons, zero-pad new neurons
+                        if n.endswith((".fc.weight", ".out.weight")) and all(
+                            (not torch.is_tensor(v)) or (v.ndim == 0) or (
+                                v.ndim == p.ndim and all(a <= b for a, b in zip(v.shape, p.shape))
+                            ) for v in st.values()
+                        ):
+                            padded = {}
+                            for sk, sv in st.items():
+                                if torch.is_tensor(sv) and sv.ndim and sv.shape != p.shape:
+                                    buf = torch.zeros(p.shape, dtype=sv.dtype, device=sv.device)
+                                    buf[tuple(slice(0, m) for m in sv.shape)] = sv
+                                    padded[sk] = buf
+                                else:
+                                    padded[sk] = sv
+                            st = padded
+                        else:
+                            return 0
                     new_state[pid] = st
                     carried += 1
             new_pgs.append({**{k: v for k, v in g.items() if k != "params"}, "params": pg_ids})
@@ -452,8 +468,9 @@ def main(argv=None, carried=None):
     ap.add_argument("--kv-heads", type=int, default=2,
                     help="new model: heads of keys and values shared by the 6 query heads (default 2: 1,400,104 base weights with the other defaults; 3 works "
                          "too; 0 = one for each query head)")
-    ap.add_argument("--mlp", type=int, default=384, help="new model: width of the MLPs of the blocks before the loop (the loop's and the "
-                                                       "coda's are `BASE`'s, 512 and 384)")
+    ap.add_argument("--mlp", type=int, default=None, help="width of prelude MLPs (default 384 for new model; with --resume may widen >= old)")
+    ap.add_argument("--loop-mlp", type=int, default=None, help="width of loop MLPs (default BASE 512 for new model; with --resume may widen >= old)")
+    ap.add_argument("--coda-mlp", type=int, default=None, help="width of coda MLPs (default BASE 384 for new model; with --resume may widen >= old)")
     ap.add_argument("--dw", type=int, help="new model: width of a token's own vector, a word's idea and its name tag together (default 80; 64 "
                                            "with --id-dim 0). A checkpoint keeps its own")
     ap.add_argument("--id-dim", type=int, help="new model: a word's row is a learned idea of dw - this many numbers followed by a name tag of "
@@ -664,6 +681,8 @@ def main(argv=None, carried=None):
                     help="IS weight cap for u1_rand easy calibration tokens in calm halt (0 = legacy 20.0 if halt_best else 2.0)")
     ap.add_argument("--gate-drop", type=float, metavar="P",
                     help="training-only: share of explore_ent open-text tokens bypassing step_gate (alpha=1.0) to prevent dead-gate collapse")
+    ap.add_argument("--point-mid", action=argparse.BooleanOptionalAction, default=None,
+                    help="v5: span-mean pointer readback over [p0..p1] (+d weights, exact 0.0 identity warm-start)")
     ap.add_argument("--swa-cooldown", action="store_true",
                     help="Stage-3 SWA (N370): accumulate CPU weight average over the second half of cooldown (steps - fall//2 .. steps) into OUT/swa/")
     ap.add_argument("--swa-from", type=int, default=0, metavar="STEP",
@@ -713,13 +732,21 @@ def main(argv=None, carried=None):
         a.warmup = 100 if tune else 500
     dw, id_dim, id_scale, a.swap = word_table(a.dw, a.id_dim, a.id_scale, a.swap, old, bool(len(tok)))
     cfg = (replace(old.c, expand=old.c.expand if a.expand is None else a.expand, **think) if old else
-           Config(**BASE, small_emb=bool(len(tok)), expand=expand, words=len(tok), in_proj=bool(len(tok)), head=a.head, kv_heads=a.kv_heads, mlp=a.mlp,
+           Config(**BASE, small_emb=bool(len(tok)), expand=expand, words=len(tok), in_proj=bool(len(tok)), head=a.head, kv_heads=a.kv_heads,
+                  mlp=384 if a.mlp is None else a.mlp,
                   dw=dw, id_dim=id_dim, id_scale=id_scale, **think))
+    for k_mlp in ("mlp", "loop_mlp", "coda_mlp"):
+        v_mlp = getattr(a, k_mlp)
+        if v_mlp is not None:
+            if old:
+                old_v = getattr(old.c, k_mlp) or old.c.mlp
+                assert v_mlp >= old_v, f"--{k_mlp.replace('_', '-')} ({v_mlp}) must be >= checkpoint's ({old_v})"
+            setattr(cfg, k_mlp, v_mlp)
     cfg.near = reads_inside(a.near, cfg.expand, second, cfg.near)
     for name in ("anchor", "lanes", "step_drop", "whole_drop", "self_feed", "silent_on", "silent_explore",
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
-                 "step_gate_dx", "calm_focus", "rand_is", "gate_drop"):
+                 "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
     if a.pass0_full is not None:
@@ -727,6 +754,7 @@ def main(argv=None, carried=None):
     assert cfg.lanes >= 1, "--lanes: at least 1"
     assert cfg.step_gate >= 0 and cfg.rand_is >= 0 and 0 <= cfg.gate_drop <= 1, "--step-gate, --rand-is: >= 0; --gate-drop in [0, 1]"
     assert not cfg.step_gate_dx or cfg.step_gate > 0, "--step-gate-dx requires --step-gate > 0"
+    assert not cfg.point_mid or cfg.point > 0, "--point-mid requires --point > 0"
     assert a.swa_from >= 0 and a.swa_every >= 1, "--swa-from >= 0, --swa-every >= 1"
     assert not a.swa_cooldown or a.swa_from or fall > 0, "--swa-cooldown requires --fall > 0 (or give --swa-from STEP)"
     swa_from = a.swa_from or (max(1, a.steps - fall // 2) if a.swa_cooldown else 0)
@@ -750,7 +778,27 @@ def main(argv=None, carried=None):
             if k in state and k in fresh and state[k].shape != fresh[k].shape:
                 n = min(len(state[k]), len(fresh[k]))
                 state[k] = torch.cat((state[k][:n], fresh[k][n:]))
-        model.load_state_dict({k: state[k] if k in state and state[k].shape == v.shape else v for k, v in fresh.items()})
+        widened = 0
+        merged = {}
+        for k, v in fresh.items():
+            if k in state and state[k].shape == v.shape:
+                merged[k] = state[k]
+            elif k in state and k.endswith(".fc.weight") and state[k].ndim == 2 and state[k].shape[1] == v.shape[1] and state[k].shape[0] < v.shape[0]:
+                # Exact zero-init MLP widening: preserve old neurons [:m_old], keep random init on new [m_old:] to break symmetry
+                w_new = v.clone()
+                w_new[:state[k].shape[0]] = state[k]
+                merged[k] = w_new
+                widened += 1
+            elif k in state and k.endswith(".out.weight") and state[k].ndim == 2 and state[k].shape[0] == v.shape[0] and state[k].shape[1] < v.shape[1]:
+                # Exact 0.0 identity warm-start on new out columns [:, m_old:] so step 0 matches checkpoint bit-for-bit
+                w_new = torch.zeros_like(v)
+                w_new[:, :state[k].shape[1]] = state[k]
+                merged[k] = w_new
+            else:
+                merged[k] = v
+        model.load_state_dict(merged)
+        if widened:
+            print(f"widened {widened} block MLPs with exact 0.0 identity warm-start ({old.c.mlp}/{old.c.loop_mlp}/{old.c.coda_mlp} -> {cfg.mlp}/{cfg.loop_mlp}/{cfg.coda_mlp}; {model.n_params():,} base weights)")
     if carried is not None:  # (`--then`): the carried model, as the one just built: the same weights, the same settings
         assert old and all(torch.equal(v, carried.state_dict()[k]) for k, v in old.state_dict().items()), "--then: --resume must be the run's own last checkpoint"
         carried.load_state_dict(model.state_dict())
@@ -767,7 +815,8 @@ def main(argv=None, carried=None):
     if a.compile != "off" and dev == "cuda" and model.quick is None and model.conv is None:  # (a carried model is compiled already)
         model.compile_conv(workers=a.compile_workers, whole=a.compile == "whole", rows=a.compile_rows, dynamic=True if a.compile_dynamic else None, prelude=a.compile_prelude,
                            graphs=a.compile_graphs, coda=a.compile_coda)
-    assert model.n_params() <= 1_500_000, model.n_params()  # the target is about a million, not a hard cap (the design: 1,400,104)
+    if a.mlp is None and a.loop_mlp is None and a.coda_mlp is None:
+        assert model.n_params() <= 1_500_000, model.n_params()  # default architecture guard (design-192: 1,400,104; explicit --mlp/--loop-mlp/--coda-mlp may scale wider)
     print(f"{model.n_params():,} base weights, {len(tok):,} word tokens, on {dev}")
     if cfg.anchor:
         print(f"U4b: prelude anchor active (+{cfg.d} weights)", flush=True)
@@ -787,6 +836,8 @@ def main(argv=None, carried=None):
     if cfg.step_gate_dx or cfg.calm_focus or cfg.rand_is or cfg.gate_drop:
         d_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("step_dx"))
         print(f"v4/delib: step_gate_dx={cfg.step_gate_dx} calm_focus={cfg.calm_focus} rand_is={cfg.rand_is:g} gate_drop={cfg.gate_drop:g} (+{d_n:,} weights)", flush=True)
+    if cfg.point_mid:
+        print(f"v5/reasoning: point_mid=True (+{cfg.d} weights)", flush=True)
     if cfg.id_dim:
         print(f"a word's row: a learned idea of {cfg.dw - cfg.id_dim} numbers and a name tag of {cfg.id_dim} from its spelling, of length "
               f"{float(model.id_scale):.4g}", flush=True)
@@ -870,13 +921,14 @@ def main(argv=None, carried=None):
     assert not a.stories or Path(a.stories).exists(), f"no stories at {a.stories}: give --stories PATH, or --stories '' to train on the tasks alone"
     stories = Corpus(a.stories) if a.stories else None
     if stories:
-        held_stories, story_chars = fixed_stories(Corpus(a.stories_eval or a.stories.replace("train", "valid")), 256, 512, cfg.chunk, tok)
+        valid_path = a.stories_eval or (re.sub(r"-train\.json$", "-valid.txt", a.stories) if a.stories.endswith("-train.json") else a.stories.replace("train", "valid"))
+        held_stories, story_chars = fixed_stories(Corpus(valid_path), 256, 512, cfg.chunk, tok)
     # Each source's held-out text, as training lays its texts out (21 November, D167: --stories-eval is TinyStories' alone, so
     # training never saw how it does on dialogues, instructions or lessons). The --stories-eval file is scored above, whole.
-    held_sets, spec = [], a.held if a.held is not None else re.sub(r"-train\.txt$", "-held.json", a.stories) if a.stories else ""
+    held_sets, spec = [], a.held if a.held is not None else re.sub(r"-train\.(txt|json)$", "-held.json", a.stories) if a.stories else ""
     assert a.held is None or not spec or Path(spec).exists(), f"no held-out sets at {spec}"
     if spec and spec != a.stories and Path(spec).exists():
-        whole = Path(a.stories_eval or a.stories.replace("train", "valid")).resolve() if stories else None
+        whole = Path(valid_path).resolve() if stories else None
         for name, d in json.loads(Path(spec).read_text()).items():
             f = (Path(spec).parent / d["file"]).resolve()
             if f != whole:

@@ -5,6 +5,7 @@
 The corpus is one text file of stories separated by <|endoftext|> (the TinyStories layout).
 """
 import bisect
+import json
 import mmap
 import os
 import re
@@ -96,6 +97,9 @@ def given(corpus, i):
     (sentences, each for itself). A corpus made with `how` (a held-out file of one source, train.py --held) gives every text so."""
     if getattr(corpus, "how", None):
         return corpus.how
+    if getattr(corpus, "_parts", None) is not None:
+        k = bisect.bisect_right(corpus._ends, i)
+        return corpus._parts[k]["how"]
     for end, how in PARTS.get(len(corpus), ()):
         if i < end:
             return how
@@ -163,11 +167,33 @@ def pairs(r, text, how, tok):
 
 
 class Corpus:
-    """Random access to the stories of one file. The index of story offsets is built on first use
-    and kept next to the file."""
+    """Random access to the stories of one file, or a zero-copy JSON composite manifest of multiple files/ranges.
+    The index of story offsets is built on first use and kept next to each `.txt` file."""
 
     def __init__(self, path, how=None):
         self.path, self._map, self.how = path, None, how  # how: every text given so (`given`), else by its part
+        self._parts = self._ends = self._draw = self._files = None
+        if str(path).endswith(".json"):
+            base = os.path.dirname(os.path.abspath(path))
+            spec = json.loads(open(path, encoding="utf-8").read())
+            parts, ends, draw, acc, n = [], [], [], 0.0, 0
+            files = {}
+            for p in spec["parts"]:
+                fp = p["file"] if os.path.isabs(p["file"]) else os.path.normpath(os.path.join(base, p["file"]))
+                if fp not in files:
+                    files[fp] = Corpus(fp)
+                c = files[fp]
+                lo = int(p.get("start", 0))
+                hi = int(p.get("end", len(c) - 1))
+                assert 0 <= lo < hi <= len(c), (fp, lo, hi, len(c))
+                n += hi - lo
+                ends.append(n)
+                acc += float(p["share"]) / float(p["tok_per_text"])
+                draw.append(acc)
+                parts.append({"file": fp, "start": lo, "len": hi - lo, "how": p["how"]})
+            self._parts, self._ends, self._draw, self._files = parts, ends, draw, files
+            self.cuts = None
+            return
         if not os.path.exists(path + ".idx.npy"):
             with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
                 cuts, at = [0], m.find(END)
@@ -181,9 +207,14 @@ class Corpus:
         return {**self.__dict__, "_map": None}
 
     def __len__(self):
-        return len(self.cuts) - 1
+        return self._ends[-1] if self._ends is not None else len(self.cuts) - 1
 
     def __getitem__(self, i):
+        if self._parts is not None:
+            k = bisect.bisect_right(self._ends, i)
+            base = self._ends[k - 1] if k else 0
+            p = self._parts[k]
+            return self._files[p["file"]][p["start"] + (i - base)]
         if self._map is None:
             with open(self.path, "rb") as f:
                 self._map = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
@@ -208,6 +239,10 @@ def request(r, text, tok, how="story"):
 def pick(r, corpus):
     """The number of a text to draw: of a part drawn by its share of the tokens (`SHARES`), then evenly within it; evenly
     over the file for a corpus whose parts have no shares."""
+    if getattr(corpus, "_draw", None) is not None and not getattr(corpus, "how", None):
+        k = bisect.bisect(corpus._draw, r.random() * corpus._draw[-1])
+        lo = corpus._ends[k - 1] if k else 0
+        return r.randrange(lo, corpus._ends[k])
     draw = DRAW.get(len(corpus))
     if draw is None or getattr(corpus, "how", None):
         return r.randrange(len(corpus))

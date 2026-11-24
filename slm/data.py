@@ -65,7 +65,8 @@ class Batches(IterableDataset):
                 convs = [story_conv(r, self.stories, n, self.tok) for _ in range(self.tokens // n)]
             else:
                 cum = list(accumulate(self.mix.tolist()))
-                convs = [conversation(r, n, self.chunk, self.tok, cum, narrow=tasks.NARROW, near=tasks.NEAR) for _ in range(self.tokens // n)]  # some about a few things only
+                convs = [conversation(r, n, self.chunk, self.tok, cum, narrow=tasks.NARROW, near=tasks.NEAR,
+                                      follow=tasks.FOLLOW_RATE, prose_cmp=tasks.PROSE_CMP) for _ in range(self.tokens // n)]  # some about a few things only
             batch = as_tensor(convs, n, self.chunk, most_sheets(n))
             yield batch if self.scan is None else (*batch, {**self.scan(*batch), "step": step})  # (after the draws: none of them is changed)
 

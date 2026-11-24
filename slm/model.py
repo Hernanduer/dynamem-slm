@@ -153,6 +153,8 @@ class Config:
     calm_focus: bool = False    # calm_later pass r>=1 token loss excludes u1_rand easy calibration tokens & weights by normalized pass-0 p_(2)/H(p0)
     rand_is: float = 0.0        # IS weight cap for u1_rand in calm halt (0 = legacy 20.0 if halt_best else 2.0)
     gate_drop: float = 0.0      # training-only: share of explore_ent open-text tokens bypassing step_gate (alpha=1.0) so loop learns on-manifold refinement
+    # v5/reasoning upgrades: off by default, exact 0.0 identity warm-start on existing checkpoints.
+    point_mid: bool = False     # span-mean pointer readback: adds mean(place[p0..p1]) * aimed_mid (+d weights, exact 0 at init)
 
     @property
     def hd(self):
@@ -325,9 +327,13 @@ class SLM(nn.Module):
             if c.nowhere:  # the key of no place: what a pass's query has to beat to point anywhere; starts at nothing (a score of 0)
                 self.none = nn.Parameter(torch.zeros(c.point))
             self.aimed = nn.Parameter(torch.zeros(2, c.d))      # how strongly each unit takes the states at those two tokens; starts at nothing
+            if c.point_mid:  # v5: span-mean pointer readback over [p0..p1] (+d weights, exact 0.0 at init)
+                self.aimed_mid = nn.Parameter(torch.zeros(c.d))
             if c.qk_norm:  # `qk_norm`: gains for the pointer's queries and keys, and one scale for its scores (it starts at 4: 4 * sqrt(point) at most)
                 self.aim_gain, self.spot_gain = nn.Parameter(torch.ones(c.point)), nn.Parameter(torch.ones(c.point))
                 self.aim_scale = nn.Parameter(torch.tensor(math.log(4.0)))
+        else:
+            assert not c.point_mid, "point_mid requires point > 0"
         assert c.expand or not c.near, "the read inside a chunk is written for expanded keys"
         depth = c.n_pre + c.coda + c.n_loop * c.max_loops
         for name, p in self.named_parameters():
@@ -1001,7 +1007,24 @@ class SLM(nn.Module):
         feeds = feeds or self.feeds()  # given thoughts take no data-dependent step: training never waits for the GPU here
         return sum(F.embedding(given[..., k].clamp(min=0), feeds[k]) * has[..., k, None] for k in range(c.slots)).to(h.dtype)
 
-    def _fed_rows(self, h, b, t, on, given, aim, place, feeds, own=None, keys=None):
+    @staticmethod
+    def _place_cs(place):
+        """Prefix sum of `place` (B, L, d) along dim 1 -> (B, L + 1, d) in fp32 (or fp64 if place is fp64)."""
+        hi = place.float() if place.element_size() < 4 else place
+        return F.pad(hi.cumsum(1), (0, 0, 1, 0))
+
+    def _span_read(self, place, b, p0, p1, place_cs=None):
+        """Pointer readback for K rows at batch indices `b` and inclusive spans `[p0, p1]`:
+        endpoints scaled by `aimed[0..1]`, plus (when `point_mid`) inclusive span mean scaled by `aimed_mid`."""
+        got = place[b, p0] * self.aimed[0] + place[b, p1] * self.aimed[1]
+        if self.c.point_mid:
+            p1c = torch.maximum(p0, p1)
+            cs = self._place_cs(place) if place_cs is None else place_cs
+            mid = (cs[b, p1c + 1] - cs[b, p0]) / (p1c - p0 + 1).to(cs.dtype)[:, None]
+            got = got + mid.to(got.dtype) * self.aimed_mid
+        return got
+
+    def _fed_rows(self, h, b, t, on, given, aim, place, feeds, own=None, keys=None, place_cs=None):
         """`reread` and `repoint` with the data's thoughts and places, for the rows (b, t) (K,) that have one: what the next
         pass reads back there, (K, d), to be added to those rows. given (K, slots) and aim (K, 2) or None: the data's, -1 for
         none; on (B, T): the tokens that go on. Elsewhere the two add nothing (19 November, build/es1: a review's T5; they were
@@ -1011,7 +1034,7 @@ class SLM(nn.Module):
         has = (given >= 0) & o[:, None]
         back = sum(F.embedding(given[:, k].clamp(min=0), feeds[k]) * has[:, k, None] for k in range(c.slots)).to(h.dtype)
         if aim is not None:
-            got = place[b, aim[:, 0].clamp(min=0)] * self.aimed[0] + place[b, aim[:, 1].clamp(min=0)] * self.aimed[1]
+            got = self._span_read(place, b, aim[:, 0].clamp(min=0), aim[:, 1].clamp(min=0), place_cs)
             back = back + (got * ((aim[:, 0] >= 0) & o)[:, None]).to(h.dtype)
         if own is not None:
             j = own.nonzero()[:, 0]
@@ -1052,14 +1075,19 @@ class SLM(nn.Module):
                 at = torch.arange(len(m), device=hk.device)
                 mix = lambda p: torch.einsum("kw,kwd->kd", (p - p.detach()).to(win.dtype), win)
                 got = (win[at, first] * keep[:, None] + mix(p0)) * self.aimed[0] + (win[at, last] + mix(p1)) * keep[:, None] * self.aimed[1]
+                if c.point_mid:
+                    cs_w = self._place_cs(win)
+                    mid_hard = (cs_w[at, last + 1] - cs_w[at, first]) / (last - first + 1).to(cs_w.dtype)[:, None]
+                    mid_st = mid_hard.to(win.dtype) * keep[:, None] + 0.5 * (mix(p0) + mix(p1) * keep[:, None])
+                    got = got + mid_st * self.aimed_mid
                 back = back.index_add(0, m, got.to(hk.dtype))
         return back
 
-    def fed_into(self, x, h, b, t, on, given, aim, place, feeds, own=None, keys=None):
+    def fed_into(self, x, h, b, t, on, given, aim, place, feeds, own=None, keys=None, place_cs=None):
         """x (B, T, d) with `_fed_rows` added at the rows (b, t): in one function, so that training compiles it as one graph
         (`compile_conv`: `quick_fed`, open sizes; until 20 November about 24 launches a pass and three times that in the
         backward: build/es1/es2)."""
-        return x.index_put((b, t), self._fed_rows(h, b, t, on, given, aim, place, feeds, own, keys), accumulate=True)
+        return x.index_put((b, t), self._fed_rows(h, b, t, on, given, aim, place, feeds, own, keys, place_cs), accumulate=True)
 
     quick_fed = None  # set by `compile_conv()`: `fed_into`, compiled
 
@@ -1134,9 +1162,10 @@ class SLM(nn.Module):
         """`qk_norm`: a place's key (its own and what the places after it add, summed) at unit size, times its gains."""
         return F.rms_norm(wide(key), key.shape[-1:], eps=1e-6) * self.spot_gain
 
-    def repoint(self, h, place, keys, on, given=None, aimed=None, here=None):
+    def repoint(self, h, place, keys, on, given=None, aimed=None, here=None, place_cs=None):
         """What the next pass reads back from the place this pass points at: the states the prelude
-        left at the first and at the last token of the stretch, scaled by `aimed`. -> (B, T, d),
+        left at the first and at the last token of the stretch, scaled by `aimed` (and with `point_mid`,
+        the mean over the whole stretch `[first..last]`, scaled by `aimed_mid`). -> (B, T, d),
         zero where the pass points nowhere. The stretch can be any length: the pass names its two
         ends, and what stands between them is in the window for the next pass to read.
 
@@ -1165,8 +1194,16 @@ class SLM(nn.Module):
         has = (given[:, 0] >= 0) & on
         if aimed is not None:
             aimed.append(torch.where(has[..., None], given.transpose(1, 2), -1))
+        if not torch.is_grad_enabled() and not has.any():
+            return h.new_zeros(h.shape)
         at = given.clamp(min=0)[..., None].expand(-1, -1, -1, d)  # (B, 2, T, d)
         got = place.gather(1, at[:, 0]) * self.aimed[0] + place.gather(1, at[:, 1]) * self.aimed[1]
+        if c.point_mid:
+            p0, p1 = given[:, 0].clamp(min=0), given[:, 1].clamp(min=0)
+            p1c = torch.maximum(p0, p1)
+            cs = self._place_cs(place) if place_cs is None else place_cs
+            mid = (cs.gather(1, (p1c + 1)[..., None].expand(-1, -1, d)) - cs.gather(1, p0[..., None].expand(-1, -1, d))) / (p1c - p0 + 1).to(cs.dtype)[..., None]
+            got = got + mid.to(got.dtype) * self.aimed_mid
         return (got * has[..., None]).to(h.dtype)
 
     def forward(self, idx, overlay=True, thr=0.5, explore=None, deep=False, sets=None, load_at=None, spent=None, thoughts=None, said=None,
@@ -1230,6 +1267,7 @@ class SLM(nn.Module):
         lanes = None  # N325: private mHC cross-pass lanes (allocated on pass 0 write via `_mhc_write(..., first=True)`)
         reads = fed is None or any(len(f) for f in fed)  # anything read back after a pass (a batch of stories, `fed` empty: nothing)
         place = F.rms_norm(x, x.shape[-1:]) if c.point and (keyed or reads) else None  # what stands at each position, for a pass to point at
+        place_cs = self._place_cs(place) if c.point_mid and place is not None else None
         keys = self.spots(place) if c.point and keyed else None
         near, one = None, lambda t: t.flatten(0, 1)  # every chunk a batch entry of its own
         both0 = None  # (pass 0, `Overlay.near_reuse`) the overlaps of the chunks' writes with one another, which pass 0 reads with (`nearby_first`)
@@ -1245,7 +1283,7 @@ class SLM(nn.Module):
         # get their gradient there. Read back everywhere, they got a gradient (of zero, where nothing was read back) as soon as
         # one pass after the first ran: that pass reads the states the reading back added to. A zero added to the later passes'
         # vectors keeps that (AdamW decays a weight whose gradient is zero and skips one that has none).
-        tie = 0 * sum(p.sum() for p in (self.fed, *((self.aimed,) if c.point else ()))) if c.feed and fed is not None else 0
+        tie = 0 * sum(p.sum() for p in (self.fed, *((self.aimed, *((self.aimed_mid,) if c.point_mid else ())) if c.point else ()))) if c.feed and fed is not None else 0
         fold = lambda t: t.unflatten(1, (n, C))  # (B, T, .) -> (B, chunks, C, .)
         think = self.quick if deep and self.quick else self.think  # compiled for training's shapes only: scoring stays as written
         if think is self.quick and self.quick_sets is not None and not torch.is_grad_enabled():  # (`graphs`: none recorded for scoring)
@@ -1441,13 +1479,15 @@ class SLM(nn.Module):
                 if r < len(fed) and len(fed[r]):
                     b, t = fed[r][:, 0].contiguous(), fed[r][:, 1].contiguous()
                     if selfed is not None:
-                        x = self.fed_into(x, h, b, t, active, thoughts[b, r, :, t], None if points is None or not c.point else points[b, r, :, t], place, feeds, selfed[b, t], keys)
+                        x = self.fed_into(x, h, b, t, active, thoughts[b, r, :, t], None if points is None or not c.point else points[b, r, :, t], place, feeds, selfed[b, t], keys, place_cs)
+                    elif place_cs is not None:
+                        x = fed_into(x, h, b, t, active, thoughts[b, r, :, t], None if points is None or not c.point else points[b, r, :, t], place, feeds, None, None, place_cs)
                     else:
                         x = fed_into(x, h, b, t, active, thoughts[b, r, :, t], None if points is None or not c.point else points[b, r, :, t], place, feeds)
             elif c.feed and r < top - 1 and not (own and deep and far is None):
                 back = self.reread(h, table, active, None if thoughts is None else has(thoughts, r).transpose(1, 2), said, feeds)
                 if c.point:
-                    back = back + self.repoint(h, place, keys, active, has(points, r), aimed)
+                    back = back + self.repoint(h, place, keys, active, has(points, r), aimed, place_cs=place_cs)
                 x = x + back
         late = None
         if rows is not None and len(rows):
@@ -1457,7 +1497,8 @@ class SLM(nn.Module):
                                         **({} if selfed is None else {"own_fed": selfed}),
                                         **({} if lanes is None else {"lanes": lanes}),
                                         **({} if v0 is None else {"v0": v0}),
-                                        **({} if mid is None else {"mid": mid}))
+                                        **({} if mid is None else {"mid": mid}),
+                                        **({} if place_cs is None else {"place_cs": place_cs}))
             passes = passes + more
         if deep:  # with a coda, last: every pass's states before the norm and the final states
             # Where those are all one tensor (a batch of stories in which every token stopped after its first pass: every pass's states and
@@ -1502,7 +1543,7 @@ class SLM(nn.Module):
             got = torch.einsum("kd,ksdv->ksv", z.to(sets.dtype), sets[b])
         return (got * live[..., None]).sum(1)
 
-    def _aim_rows(self, h, place, keys, b, t, on, given=None):
+    def _aim_rows(self, h, place, keys, b, t, on, given=None, place_cs=None):
         """`repoint` for single tokens: h (K, d), the states of the tokens at (b, t); given (K, 2).
         -> what the next pass reads back (K, d), and the places (K, 2), -1 for none."""
         c = self.c
@@ -1521,7 +1562,7 @@ class SLM(nn.Module):
                 given[i, 0], given[i, 1] = base + first, base + last
         has = (given[:, 0] >= 0) & on
         at = given.clamp(min=0)
-        got = place[b, at[:, 0]] * self.aimed[0] + place[b, at[:, 1]] * self.aimed[1]
+        got = self._span_read(place, b, at[:, 0], at[:, 1], place_cs)
         return (got * has[:, None]).to(h.dtype), torch.where(has[:, None], given, -1)
 
     def _windows(self, x, lift, cis, b, t, v0=None, mid=None, xa=None):
@@ -1982,7 +2023,7 @@ class SLM(nn.Module):
 
     def _rows_step_full(self, xk, lift, ck, wins, sees, wi, wj, ww, laid, own, compact, pk, pl, cut, on,
                         xak=None, sk=None, v0k=None, midk=None, gd=None,
-                        given=None, aim=None, place=None, b=None, feeds=None, shared=None):
+                        given=None, aim=None, place=None, b=None, feeds=None, shared=None, place_cs=None):
         """One unified compiled graph for a single pass of K rows run by themselves (used by BOTH `beyond()` and
         story `_rows_tail`): fuses mHC read + anchor + `_rows_blocks` + memory query/recall/loaded/near + `mem_gate` +
         `step_gate` (sharing `norm(xk)` with mHC read) + `norm` + `_halt(halt_delta)` + mHC write + optional forced-chain
@@ -2024,14 +2065,14 @@ class SLM(nn.Module):
                 back = sum(F.embedding(given[:, k].clamp(min=0), feeds[k]) * has[:, k, None] for k in range(self.c.slots)).to(hk.dtype)
                 if aim is not None:
                     at = aim.clamp(min=0)
-                    got_a = place[b, at[:, 0]] * self.aimed[0] + place[b, at[:, 1]] * self.aimed[1]
+                    got_a = self._span_read(place, b, at[:, 0], at[:, 1], place_cs)
                     back = back + (got_a * ((aim[:, 0] >= 0) & went)[:, None]).to(hk.dtype)
                 xn = xn + back
         return new, hk, sk_stop, counts, sk, new_midk, went, xn
 
     def _rows_full_call(self, xk, lift, ck, wins, sees, wi, wj, ww, laid, own, sets, pairs, cut, on,
                         xak=None, sk=None, v0k=None, midk=None, gd=None,
-                        given=None, aim=None, place=None, b=None, feeds=None, shared=None):
+                        given=None, aim=None, place=None, b=None, feeds=None, shared=None, place_cs=None):
         """Invoke `quick_rows_full` (when compiled & grad-enabled) with size-1 padding (`K == 1` -> `2` with `on[1]=False`)
         and dynamic-dim marks on `xk/wi/wj/ww/compact/pk/pl/cut` so varying sizes share ONE graph with zero recompiles."""
         K = len(xk)
@@ -2060,7 +2101,7 @@ class SLM(nn.Module):
                     torch._dynamo.maybe_mark_dynamic(td, 0)
         new, hk, sk_stop, counts, sk, new_midk, went, xn = fn(
             xk, lift, ck, wins, sees, wi, wj, ww, laid, own, compact, pk, pl, cut, on,
-            xak=xak, sk=sk, v0k=v0k, midk=midk, gd=gd, given=given, aim=aim, place=place, b=b, feeds=feeds, shared=shared,
+            xak=xak, sk=sk, v0k=v0k, midk=midk, gd=gd, given=given, aim=aim, place=place, b=b, feeds=feeds, shared=shared, place_cs=place_cs,
         )
         if counts is not None and self._reads is not None:
             self._reads.append(counts)
@@ -2215,7 +2256,7 @@ class SLM(nn.Module):
         return x, h, stop, lanes, mid
 
     def beyond(self, x, rows, start, cis, seen, sets, load_at, cut, table, feeds, place, keys, thoughts=None, points=None, said=None, aimed=None, forced=False,
-               near=None, shared=None, count=None, xa=None, free=None, own_fed=None, pushed=None, lanes=None, v0=None, mid=None):
+               near=None, shared=None, count=None, xa=None, free=None, own_fed=None, pushed=None, lanes=None, v0=None, mid=None, place_cs=None):
         """The passes after the first `max_loops`, for the few tokens that take them.
 
         Why apart. A pass over a conversation costs the same whether one token is still
@@ -2299,7 +2340,7 @@ class SLM(nn.Module):
                     xk, lift, ck, wins, sees, wi, wj, ww, laid, own, sets, pairs, inner, on,
                     xak=xak, sk=sk, v0k=v0k, midk=midk, gd=gdk_zero,
                     given=has(thoughts, r), aim=has(points, r) if c.point and fd is not None else None,
-                    place=place, b=b, feeds=fd, shared=shared,
+                    place=place, b=b, feeds=fd, shared=shared, place_cs=place_cs,
                 )
                 recs.append((h, stop, on) + ((xk,) if forced and c.coda else ()))
                 more = more + on.sum()
@@ -2320,15 +2361,18 @@ class SLM(nn.Module):
             if after is not None:  # (`_rows_after`: the same numbers to rounding)
                 fd = (feeds or self.feeds()) if c.feed and r < top - 1 else None
                 if sk is not None and self.quick_after_mhc is not None:
-                    xk, h, stop, went, xn, sk = self.quick_after_mhc(xk, xk_new, xk_in, on, sk, has(thoughts, r),
-                                                                     has(points, r) if c.point and fd is not None else None, place, b, fd)
+                    ma = (xk, xk_new, xk_in, on, sk, has(thoughts, r),
+                          has(points, r) if c.point and fd is not None else None, place, b, fd) + ((place_cs,) if place_cs is not None else ())
+                    xk, h, stop, went, xn, sk = self.quick_after_mhc(*ma)
                 else:
                     xk_prev = xk
                     if c.step_gate:
                         dx_k = xk_new - xk_prev
                         xk_new = xk_prev + self._step_gate(self.norm(xk_prev), dx_k) * dx_k
                     xk = xk_new if xak is None and sk is None and not c.step_gate else torch.where(on[:, None], xk_new, xk_prev)
-                    args = (xk, on, has(thoughts, r), has(points, r) if c.point and fd is not None else None, place, b, fd) + ((xk_prev,) if c.halt_delta else ())
+                    args = (xk, on, has(thoughts, r), has(points, r) if c.point and fd is not None else None, place, b, fd)
+                    if c.halt_delta or place_cs is not None:
+                        args = args + (xk_prev if c.halt_delta else None,) + ((place_cs,) if place_cs is not None else ())
                     h, stop, went, xn = after(*args)
                     if sk is not None:
                         sk = torch.where(on[:, None, None], self._mhc_write(h, xk_new - xk_in, sk), sk)
@@ -2367,7 +2411,7 @@ class SLM(nn.Module):
                 given = has(thoughts, r)
                 back = self.reread(h[None], table, on[None], None if given is None else given[None], heard, feeds)[0]
                 if c.point:
-                    got, where = self._aim_rows(h, place, keys, b, t, on, has(points, r))
+                    got, where = self._aim_rows(h, place, keys, b, t, on, has(points, r), place_cs)
                     back = back + got
                     shown.append(where)
                 if selfed is not None:
@@ -2387,7 +2431,7 @@ class SLM(nn.Module):
                 kept += [kept[-1].new_full(kept[-1].shape, -1).index_put((b, t), m.reshape(K, -1)) for m in mine]
         return x.index_put((b, t), xk.to(x.dtype)), more, (b, t, *(torch.stack(part) for part in zip(*recs)))
 
-    def _rows_after(self, xk, on, given, aim, place, b, feeds, xk_prev=None):
+    def _rows_after(self, xk, on, given, aim, place, b, feeds, xk_prev=None, place_cs=None):
         """The end of a forced pass of tokens run by themselves (`beyond` in training), in tensors alone, so that it is
         compiled as one graph (`compile_conv`: `quick_after`, open sizes): the gate's logit, which tokens go on (those the data
         has a further step for) and what the next pass reads back of the data's thought and place, as `reread` and
@@ -2403,7 +2447,7 @@ class SLM(nn.Module):
             back = sum(F.embedding(given[:, k].clamp(min=0), feeds[k]) * has[:, k, None] for k in range(self.c.slots)).to(h.dtype)
             if aim is not None:
                 at = aim.clamp(min=0)
-                got = place[b, at[:, 0]] * self.aimed[0] + place[b, at[:, 1]] * self.aimed[1]
+                got = self._span_read(place, b, at[:, 0], at[:, 1], place_cs)
                 back = back + (got * ((aim[:, 0] >= 0) & on)[:, None]).to(h.dtype)
             xk = xk + back
         return h, stop, on, xk
@@ -2417,14 +2461,14 @@ class SLM(nn.Module):
         base = xk if xak is None else xk + xak
         return base + torch.where(on[:, None], self._mhc_read_2d(self.norm(xk), sk), 0).to(xk.dtype)
 
-    def _rows_after_mhc(self, xk, xk_new, xk_in, on, sk, given, aim, place, b, feeds):
+    def _rows_after_mhc(self, xk, xk_new, xk_in, on, sk, given, aim, place, b, feeds, place_cs=None):
         """Fused `beyond()` pass-end for N325 mHC (active update + `_rows_after` + lane write in one compiled graph)."""
         xk_prev = xk
         if self.c.step_gate:
             dx_k = xk_new - xk_prev
             xk_new = xk_prev + self._step_gate(self.norm(xk_prev), dx_k) * dx_k
         xk = torch.where(on[:, None], xk_new, xk_prev)
-        h, stop, went, xn = self._rows_after(xk, on, given, aim, place, b, feeds, xk_prev if self.c.halt_delta else None)
+        h, stop, went, xn = self._rows_after(xk, on, given, aim, place, b, feeds, xk_prev if self.c.halt_delta else None, place_cs)
         sk = torch.where(on[:, None, None], self._mhc_write_2d(h, xk_new - xk_in, sk), sk)
         return xk, h, stop, went, xn, sk
 
@@ -2748,6 +2792,7 @@ class SLM(nn.Module):
         if c.point:  # only the new token is projected: the rest of the window was, when it was new
             here = F.rms_norm(x, x.shape[-1:])
             place, keys, origin = win.kept("place", here), win.kept("spot", self.spots(here)), st["pos"] - win.n  # the position the window starts at
+            place_cs = None  # computed lazily inside repoint() only when a stream actually points (0ms on 1-pass & silent tokens)
         active, real = torch.ones(len(tok), 1, dtype=torch.bool, device=tok.device), (tok != PAD)[:, None]
         once = given_now(tok, st)[:, None] if c.fed_once else None  # streams whose next token is given: pass 0 alone (`Config.fed_once`)
         cut = stop_cut(thr, tok.device).reshape(-1, 1)
@@ -2853,7 +2898,7 @@ class SLM(nn.Module):
                 x = x + self.reread(h, table, active, said=said)
                 if c.point:  # the window is the conversation as far as this pass can see: its last position is this token
                     own = []
-                    x = x + self.repoint(h, place, keys, active, aimed=own, here=win.n)
+                    x = x + self.repoint(h, place, keys, active, aimed=own, here=win.n, place_cs=place_cs)
                     if aimed is not None:
                         aimed.append(torch.where(own[0] >= 0, own[0] + origin, -1))
         # Everyone has stopped, or the cap has ended it. The passes a stream did not run see its frozen state, so their keys|values

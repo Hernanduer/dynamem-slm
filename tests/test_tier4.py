@@ -10,6 +10,7 @@ Checks:
 """
 import json
 import random
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -168,6 +169,51 @@ def test_tier4_reach_scaling():
         T.REACH = T.STEPS
 
 
+def test_tier4_v8_multichunk_story_pick_and_oov_clean():
+    """Verify Priority 2 multi-chunk (>256 tok) dM overlay story_pick in Stage-2 training conversations:
+    valid pointer windows (OOW evidence uses NOWHERE, option match stays in-window), zero OOV bytes on 16k vocab,
+    and zero 8-gram overlap with data/bench/*."""
+    tok = Vocab(WORDS_16K_PATH.read_text().split()) if WORDS_16K_PATH.exists() else WORDS_4K
+    names = [t[0] for t in T.TASKS]
+    cum_sp = T.boosted({**{n: 0 for n in names}, "story_pick": 1})
+    bench_ngrams = set()
+    if BENCH_DIR.exists():
+        for bdir in sorted(BENCH_DIR.iterdir()):
+            ip = bdir / "items.jsonl"
+            if ip.exists():
+                for line in ip.read_text().splitlines():
+                    ws = json.loads(line).get("prompt", "").lower().split()
+                    for j in range(max(0, len(ws) - 7)):
+                        bench_ngrams.add(" ".join(ws[j:j + 8]))
+    T.REACH = 24
+    saw_dm_oow = 0
+    try:
+        for s_i in range(40):
+            conv = T.conversation(random.Random(5000 + s_i), 1024, 128, tok, cum_sp, narrow=0.15, near=0.5)
+            pos = 1
+            for t in conv.turns:
+                plen = len(tok.enc(t.prompt))
+                if plen > 256:
+                    saw_dm_oow += 1
+                    assert t.spots[0][0] == T.NOWHERE, "OOW evidence must point NOWHERE so dM overlay supplies it"
+                for at, sps in t.spots.items():
+                    pred_pos = pos + t.start + at - 1
+                    base = max((pred_pos // 128) - 1, 0) * 128
+                    for i, j in sps:
+                        if i >= 0:
+                            assert base <= pos + i <= pos + j <= pred_pos, (base, pos + i, pos + j, pred_pos)
+                if WORDS_16K_PATH.exists():
+                    ids = tok.enc(t.prompt + " " + t.answer)
+                    assert not any(65 <= x <= 90 or 97 <= x <= 122 for x in ids), t.prompt
+                if bench_ngrams:
+                    ws = t.prompt.lower().split()
+                    assert not any(" ".join(ws[j:j + 8]) in bench_ngrams for j in range(max(0, len(ws) - 7)))
+                pos += len(t.toks)
+    finally:
+        T.REACH = T.STEPS
+    assert saw_dm_oow >= 15, f"expected >=15 multi-chunk >256 tok dM story_pick turns, got {saw_dm_oow}"
+
+
 def test_tier4_16k_zero_oov_and_d105_zero_bench_overlap():
     if not WORDS_16K_PATH.exists():
         return
@@ -198,7 +244,8 @@ def test_tier4_16k_zero_oov_and_d105_zero_bench_overlap():
             if name == "rel_compose":
                 # Strip intentional synthetic byte-spelled OOV names (T4_OOV_NAMES) before checking unintended OOV bytes
                 for onm in T.T4_OOV_NAMES:
-                    txt = txt.replace(onm.capitalize(), "Anna").replace(onm, "anna")
+                    txt = re.sub(rf"\b{re.escape(onm.capitalize())}\b", "Anna", txt)
+                    txt = re.sub(rf"\b{re.escape(onm)}\b", "anna", txt)
             ids = tok.enc(txt)
             # Zero unintended lowercase ASCII letter bytes (97..122); uppercase A..Z only allowed as single-letter nodes in grid_steps
             oov_lower += sum(1 for x in ids if 97 <= x <= 122)
@@ -210,3 +257,167 @@ def test_tier4_16k_zero_oov_and_d105_zero_bench_overlap():
                     hits += 1
         assert oov_lower == 0, (name, oov_lower)
         assert hits == 0, (name, hits)
+
+
+def test_prose_comparatives_and_followups_training_only():
+    """Verify prose comparatives in t_order/t_bigger and multi-turn follow-ups in conversation()
+    stay strictly training-only (zero shift on eval) and emit valid pointer spans & answers."""
+    import random
+    import slm.tasks as T
+    from slm.tok import Vocab
+
+    tok = Vocab(open("runs/diag/words/16384-endings.txt").read().split())
+    names = [t[0] for t in T.TASKS]
+
+    # Eval (prose_cmp=0) must remain purely symbolic ">"
+    w_eval = T.World(random.Random(11), 0, tok)
+    w_eval.training = False
+    for name in ("order", "bigger"):
+        idx = names.index(name)
+        for _ in range(30):
+            t = T.build_turn(w_eval, idx, 1, 128)
+            assert " > " in t.prompt
+
+    # Training (prose_cmp=T.PROSE_CMP) generates prose comparatives with valid in-bounds pointer spans
+    w_tr = T.World(random.Random(22), 0, tok)
+    w_tr.training = True
+    w_tr.prose_cmp = T.PROSE_CMP
+    for name in ("order", "bigger"):
+        idx = names.index(name)
+        prose_seen = 0
+        for _ in range(80):
+            t = T.build_turn(w_tr, idx, 1, 128)
+            if " > " not in t.prompt:
+                prose_seen += 1
+                assert " than " in t.prompt
+                assert t.trace and 0 in t.trace
+                if 0 in t.spots:
+                    for lo, hi in t.spots[0]:
+                        if lo >= 0:
+                            assert 0 <= lo <= hi < t.start
+        assert prose_seen >= 10, f"{name}: expected prose variants in training, got {prose_seen}"
+
+    # Multi-turn follow-ups appear when follow=T.FOLLOW_RATE and never when follow=0 (eval / legacy streams)
+    eval_fu = 0
+    for s in range(20):
+        c = T.conversation(random.Random(s), 1024, 128, tok)
+        eval_fu += sum(1 for t in c.turns if t.prompt in T._SURE_QS or t.prompt in T._WHY_QS)
+    assert eval_fu == 0
+
+    tr_fu = 0
+    for s in range(30):
+        c = T.conversation(random.Random(s), 1024, 128, tok, narrow=T.NARROW, near=T.NEAR,
+                           follow=T.FOLLOW_RATE, prose_cmp=T.PROSE_CMP)
+        for k, t in enumerate(c.turns):
+            if t.prompt in T._SURE_QS or t.prompt in T._WHY_QS:
+                tr_fu += 1
+                assert k > 0 and c.turns[k - 1].answer in t.answer
+                if t.prompt in T._WHY_QS and "first " in t.answer and ", so the answer" in t.answer:
+                    steps_part = t.answer.split("first ", 1)[1].split(", so the answer")[0]
+                    assert not any(ch.isdigit() for ch in steps_part), t.answer
+    assert tr_fu >= 3
+
+
+def test_v5_r3_benchmark_targeted_skills():
+    """Verify v5-r3 synthetic skill upgrades:
+      1. rules_branch: 2-pass direct d0 halt even with distractor facts on p, plus d1 1-hop modes.
+      2. world_track Mode B: uniform container fill across indices, 'contains' verb, declarative ops, balanced non-empty list.
+      3. grid_steps: dead-end distractors attached directly to chain nodes, plus o'clock / 45-degree / parallel phrasings.
+      4. rel_compose: 2nd-order kinship input edges ('grandson', 'uncle', 'grandfather', ...) composing cleanly.
+      5. _t_bigger_prose: 3-entity prose chains & 1-pass bottom-entity 'no'."""
+    tok = Vocab(WORDS_16K_PATH.read_text().split()) if WORDS_16K_PATH.exists() else WORDS_4K
+    names = [t[0] for t in T.TASKS]
+    w = T.World(random.Random(303), 0, tok)
+
+    # 1. rules_branch: direct 2-pass chains (len==2) & 1-hop 3-4 pass chains
+    rb_lens = Counter(len(T.build_turn(w, names.index("rules_branch"), 1, 128).trace[0]) for _ in range(300))
+    assert rb_lens[2] >= 25, f"expected >=25 2-pass direct d0 chains, got {rb_lens}"
+    assert rb_lens[3] + rb_lens[4] >= 40, f"expected >=40 d1/short chains, got {rb_lens}"
+
+    # 2. world_track Mode B: 'contains', declarative ops, and non-empty multi-item list answers >= 55% of list turns
+    wt_contains = wt_decl = wt_nonempty_list = wt_empty_list = 0
+    for _ in range(400):
+        t = T.build_turn(w, names.index("world_track"), 1, 128)
+        _check_turn(t, tok)
+        if "contains" in t.prompt or "contain" in t.prompt:
+            wt_contains += 1
+        if any(v in t.prompt for v in (" puts ", " moves ", " removes ", " takes ", " empties ", " clears ")):
+            wt_decl += 1
+        if t.answer == "nothing":
+            wt_empty_list += 1
+        elif t.answer.startswith("the ") and not t.answer.startswith("in the "):
+            wt_nonempty_list += 1
+    assert wt_contains >= 40, wt_contains
+    assert wt_decl >= 40, wt_decl
+    assert wt_nonempty_list > wt_empty_list * 1.5, (wt_nonempty_list, wt_empty_list)
+
+    # 3. grid_steps: o'clock & 45-degree / parallel phrasings + 1-hop share
+    gs_clock = gs_45 = gs_1hop = 0
+    for _ in range(400):
+        t = T.build_turn(w, names.index("grid_steps"), 1, 128)
+        _check_turn(t, tok)
+        if "o'clock" in t.prompt:
+            gs_clock += 1
+        if "45 degree" in t.prompt or "stay level" in t.prompt or "off to the" in t.prompt:
+            gs_45 += 1
+        if len(t.trace[0]) == 3:
+            gs_1hop += 1
+    assert gs_clock >= 10, gs_clock
+    assert gs_45 >= 15, gs_45
+    assert gs_1hop >= 80, gs_1hop
+
+    # 4. rel_compose: 2nd-order kinship terms appearing as INPUT story edges
+    rc_ext = 0
+    ext_words = ("grandson", "granddaughter", "grandfather", "grandmother", "uncle", "aunt", "nephew", "niece")
+    for _ in range(400):
+        t = T.build_turn(w, names.index("rel_compose"), 1, 128)
+        _check_turn(t, tok)
+        if any(ew in t.prompt.lower() for ew in ext_words):
+            rc_ext += 1
+    assert rc_ext >= 40, rc_ext
+
+    # 5. _t_bigger_prose: 1-pass bottom-entity 'no' prose chains
+    w.training = True
+    w.prose_cmp = 1.0
+    one_pass_no = 0
+    for _ in range(200):
+        t = T.build_turn(w, names.index("bigger"), 1, 128)
+        if " > " not in t.prompt and t.answer == "no" and len(t.trace[0]) == 1:
+            one_pass_no += 1
+    assert one_pass_no >= 10, one_pass_no
+
+
+def test_composite_json_corpus(tmp_path):
+    """Verify zero-copy JSON composite Corpus indexing, given(), pick(), and pickle roundtrip."""
+    import json
+    import pickle
+    import random
+    from slm.stories import Corpus, given, pick
+
+    f1 = tmp_path / "a.txt"
+    f2 = tmp_path / "b.txt"
+    f1.write_text("story zero\n<|endoftext|>\nstory one\n<|endoftext|>\nstory two\n<|endoftext|>\n", encoding="utf-8")
+    f2.write_text("Hi\n<|reply|>\nHello there.\n<|endoftext|>\nHow are you?\n<|reply|>\nGood.\n<|endoftext|>\n", encoding="utf-8")
+    spec = {
+        "parts": [
+            {"name": "a", "file": "a.txt", "start": 0, "end": 2, "how": "story", "share": 50.0, "tok_per_text": 10.0},
+            {"name": "b", "file": "b.txt", "start": 0, "end": 2, "how": "qa", "share": 50.0, "tok_per_text": 10.0},
+        ]
+    }
+    jf = tmp_path / "mix.json"
+    jf.write_text(json.dumps(spec), encoding="utf-8")
+
+    c = Corpus(str(jf))
+    assert len(c) == 4
+    assert c[0] == "story zero" and c[1] == "story one"
+    assert "Hello there." in c[2] and "Good." in c[3]
+    assert given(c, 0) == "story" and given(c, 2) == "qa"
+
+    # Pickle roundtrip (used by DataLoader worker processes)
+    c2 = pickle.loads(pickle.dumps(c))
+    assert c2[1] == "story one" and c2[3] == c[3]
+    rng = random.Random(0)
+    drawn = {pick(rng, c2) for _ in range(50)}
+    assert drawn == {0, 1, 2, 3}
+
+
