@@ -1,6 +1,6 @@
 # slm
 
-A language model with about 1M base weights that takes text prompts, reasons, and reads and writes
+A minimally sized language model that takes text prompts, reasons, and reads and writes
 text files through a harness it is trained inside of. It is an experiment in four ideas:
 
 - **Looped thinking.** The same two transformer blocks are applied to each token up to eight times.
@@ -21,7 +21,7 @@ text files through a harness it is trained inside of. It is an experiment in fou
   row is a learned idea and a name tag made from its spelling, so a word never trained can borrow
   another's idea and still be written by its own name.
 
-Only the base weights count toward the budget, and 1M is a target to stay close to, not a cap.
+Only the base weights count toward the budget, keeping the model minimally sized.
 `train.py` builds 1,400,104, the user's design of 20 November (`docs/designs/2026-11-20-design-192.md`):
 192 wide; two blocks before the loop (six query heads over two heads of keys and values, 32 wide,
 MLPs of 384), two looped blocks (MLPs of 512) and one block after the loop (two query heads over one,
