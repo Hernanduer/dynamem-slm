@@ -19,6 +19,7 @@ from .layers import RMSNorm, wide
 # (a test that changes it changes `slm.memory.TRITON`).
 TRITON = os.environ.get("SLM_TRITON", "1") != "0"
 _KERNELS = None  # slm.overlap_kernel once imported (`kernels`), False without Triton
+_TOPK_KERNELS = None  # slm.topk_kernel once imported, False without Triton
 
 
 def kernels():
@@ -34,6 +35,19 @@ def kernels():
             overlap_kernel = False
         _KERNELS = overlap_kernel
     return _KERNELS or None
+
+
+def _topk_kernels():
+    global _TOPK_KERNELS
+    if not TRITON:
+        return None
+    if _TOPK_KERNELS is None:
+        try:
+            from . import topk_kernel
+        except ImportError:
+            topk_kernel = False
+        _TOPK_KERNELS = topk_kernel
+    return _TOPK_KERNELS or None
 
 
 def on_triton(t):
@@ -60,7 +74,12 @@ class _Top(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, R, k):
-        top, idx = (q @ R.T).topk(k, dim=-1)
+        scores = q @ R.T
+        tk = _TOPK_KERNELS if (scores.is_cuda and TRITON) else None
+        if tk and tk.can_triton_topk(scores, k):
+            top, idx = tk.topk_bf16(scores, k)
+        else:
+            top, idx = scores.topk(k, dim=-1)
         ctx.save_for_backward(idx, R)
         ctx.dtype = q.dtype
         ctx.mark_non_differentiable(idx)
@@ -302,6 +321,8 @@ class Overlay(nn.Module):
         """
         if not hasattr(self, "R"):
             return q
+        if q.is_cuda and _TOPK_KERNELS is None:
+            _topk_kernels()
         top, idx = _Top.apply(q, self.R, self.active + 1)
         on = top[..., :-1] - top[..., -1:]  # height above the strongest unit left off: continuous in q
         return idx[..., :-1], F.normalize(on, dim=-1)
@@ -417,7 +438,8 @@ class Overlay(nn.Module):
         N, C, A = idx.shape
         key = (idx + torch.arange(N, device=idx.device).view(N, 1, 1) * len(self.R)) * C + torch.arange(C, device=idx.device).view(1, C, 1)
         key, order = key.flatten().sort()  # a token's keys are all different, so no two entries are the same number
-        counts = torch.bincount(torch.div(key, C, rounding_mode="floor"), minlength=N * len(self.R))
+        bucket = torch.div(key, C, rounding_mode="floor")
+        counts = bucket.new_zeros(N * len(self.R)).scatter_add_(0, bucket, bucket.new_ones(bucket.shape))
         return key, counts.cumsum(0) - counts, counts, wide(val).flatten().index_select(0, order), C, A
 
     def overlap(self, idx, val, own, keyed, at=None):

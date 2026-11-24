@@ -38,15 +38,21 @@ def _soft_inplace_kernel(
     tl.store(ce_ptr + row, lse - ly)
     tl.store(tot_ptr + row, (lse - lt) * cb)
 
-    for v0 in range(0, V, BLOCK_V):
-        cols = v0 + offs
-        mask = cols < V
-        x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        p = tl.exp(x - lse)
-        g = tl.where(cols == tb, p - 1.0, p)
-        if FOLD:
-            g = g * cb
-        tl.store(row_ptr + cols, g.to(logits_ptr.dtype.element_ty), mask=mask)
+    if FOLD and cb == 0.0:
+        z = tl.zeros((BLOCK_V,), dtype=logits_ptr.dtype.element_ty)
+        for v0 in range(0, V, BLOCK_V):
+            cols = v0 + offs
+            tl.store(row_ptr + cols, z, mask=cols < V)
+    else:
+        for v0 in range(0, V, BLOCK_V):
+            cols = v0 + offs
+            mask = cols < V
+            x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            p = tl.exp(x - lse)
+            g = tl.where(cols == tb, p - 1.0, p)
+            if FOLD:
+                g = g * cb
+            tl.store(row_ptr + cols, g.to(logits_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit
@@ -84,11 +90,12 @@ def _block_cfg(V: int):
     return block_v, warps
 
 
-def soft_inplace(logits: torch.Tensor, yb: torch.Tensor, tb: torch.Tensor, cb: torch.Tensor, fold: bool = False):
+def soft_inplace(logits: torch.Tensor, yb: torch.Tensor, tb: torch.Tensor, cb: torch.Tensor, fold: bool = False,
+                 ce_out: torch.Tensor = None, tot_out: torch.Tensor = None):
     """In-place fused Triton replacement for `_soft(logits, yb, tb, cb, fold)`. Mutates `logits` into `g`."""
     M, V = logits.shape
-    ce = torch.empty(M, dtype=torch.float32, device=logits.device)
-    tot_r = torch.empty(M, dtype=torch.float32, device=logits.device)
+    ce = torch.empty(M, dtype=torch.float32, device=logits.device) if ce_out is None else ce_out
+    tot_r = torch.empty(M, dtype=torch.float32, device=logits.device) if tot_out is None else tot_out
     if M:
         block_v, warps = _block_cfg(V)
         _soft_inplace_kernel[(M,)](
@@ -98,11 +105,12 @@ def soft_inplace(logits: torch.Tensor, yb: torch.Tensor, tb: torch.Tensor, cb: t
     return ce, tot_r.sum(), logits
 
 
-def ce_only(logits: torch.Tensor, yb: torch.Tensor, tb: torch.Tensor, cb: torch.Tensor):
+def ce_only(logits: torch.Tensor, yb: torch.Tensor, tb: torch.Tensor, cb: torch.Tensor,
+            ce_out: torch.Tensor = None, tot_out: torch.Tensor = None):
     """1-pass fused Triton replacement for `_ce(logits, yb, tb, cb)` (no gradient)."""
     M, V = logits.shape
-    ce = torch.empty(M, dtype=torch.float32, device=logits.device)
-    tot_r = torch.empty(M, dtype=torch.float32, device=logits.device)
+    ce = torch.empty(M, dtype=torch.float32, device=logits.device) if ce_out is None else ce_out
+    tot_r = torch.empty(M, dtype=torch.float32, device=logits.device) if tot_out is None else tot_out
     if M:
         block_v, warps = _block_cfg(V)
         _ce_only_kernel[(M,)](

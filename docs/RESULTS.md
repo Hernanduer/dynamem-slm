@@ -3467,6 +3467,24 @@ Eight controlled `16k -> 18k` SWA A/B smokes off `runs/slm-v5-16k/` (`E082`, N38
 
 Undisturbed 3-lap median decode (`B=16`, `1p / 4p / gated` ms): `v6-data` `8.26 / 18.01 / 11.27`, `v6-xhc4` `8.05 / 17.24 / 11.59` (`0 ms`), `v6-ares-fast` `7.74 / 18.42 / 12.31` (`+0.41 ms / +2.3%` on `4p`, down from `+6.4 ms` on uncached `H=6`); `v6-combo` `6.24 / 15.65 / 9.53 ms` (peak `6.5 GB`, `0.0` drift across all tasks).
 
+**`v6` training speed optimization pass (24 November; adopted on `main`, `0` weights added: `1,443,976` default / `2,279,560` with `2x` MLPs).**
+Eight exact optimizations targeting the `v6` Stage-2 hot paths (`< 1e-10` fp64 parity on loss & every gradient in `tests/test_speed_v6.py`, `0` Dynamo recompiles, `245 passed`):
+1. Native 4-line GQA `L_q=1` attention in `SLM._rows_blocks` (avoids CUTLASS `fmha_cutlassB` `64x64` padding: `4.8x–73.9x` faster on `K=48..256`).
+2. Frozen `loop[-1]` KV reuse (`kv_mid` + `Block.attn_thin_frozen_kv`) across `thin_go` passes (skips `n1/qkv/qk_norm/RoPE/v_res` on `82–91%` stopped tokens: `1.73x–11.55x` faster).
+3. Exact pairwise-rank `_mhc_gw` (eliminates `warpMergeSortKVInPlace` + `scatter_`) + `torch.bmm` in `_mhc_write_2d` for `thin_go` (`2.61x–3.96x` faster at `N=2200..4500`; broadcast-sum kept for tiny `K` in `_rows_step_full`).
+4. Precomputed non-persistent `_phist_masks` buffer (eliminates per-pass eager GPU mask launches).
+5. Single-CTA 2-pass `tl.histogram(256)` exact `slm::topk_bf16` (`slm/topk_kernel.py`, `k <= 64`, `K in {1024,2048,4096}`, gated off for tiny `(1, K, 4096)` `beyond`/`_rows_tail` calls: `3.33x` faster at `N=24,576`, `2.17x` at `N=4,500`, `2.41x` at `N=2,200`, 1 launch vs 3, ascending key order).
+6. Fused Triton `slm::span_mean` + step-wide batched `_SpanShared` (`slm/span_kernel.py`): eliminates `place.float().cumsum(1)` (`3.87x` faster, `-19 MB`) and batches all `~20` pointer backwards into 1 `torch.zeros` + 1 scatter (`-60` `FillFunctor` & `CUDAFunctor_add` passes/step).
+7. Barrier-free per-lane online `_p2_fwd` (`slm/p2_kernel.py`: `1.71x` faster at `V=16,660`, exact on ties) + preallocated `logits` buffer and single `table.to(lg.dtype)` cast in `SLM._ent_hard`, plus `_Head` buffer reuse / direct `ce_out` / in-place `gt`/`gp` / `cb==0` pass-2 skip (`1.08x–1.14x`).
+8. Zero-sync `scatter_add_` replacing `torch.bincount` in `Overlay.keyed` (eliminates 2 GPU->CPU syncs/step on both task and story batches).
+
+Controlled 2-lap interleaved A/B on identical Stage-2 `mix6` + Tier 4 v11 batches (`runs/exp-v6-combo-18k/swa/model.pt`, `2,279,560` base, `24,576` tok/step, local RTX 4080; note concurrent `wg` processes at `~800–950%` host CPU disturbed wall-clock and caused occasional P2/P3 clock dips on story/Lap 2):
+- **TASK CUPTI GPU (`2790/10801 MHz` locked both laps):** `133.29 / 133.21 ms` -> **`117.80 / 117.89 ms`** (**`-15.41 ms`, `+13.1%`**; single-batch matched `b_task`: `122.76 -> 108.52 ms`, `+13.1%`).
+- **STORY CUPTI GPU:** Lap 1 `65.70 -> 64.20 ms` (`+2.3%`, started `435 MHz` vs `2505 MHz`); Lap 2 `65.42 -> 67.86 ms` (disturbed: `1695->2475 MHz` vs `2400->2790 MHz`); single-batch matched `b_story`: `65.38 -> 63.09 ms` (**`-2.29 ms`, `+3.6%`**).
+- **50/50 Blend GPU:** `99.50 / 99.31 ms` (`247.3k` GPU tok/s) -> **`91.00 / 92.87 ms`** (**`264.6–270.1k` GPU tok/s**, **`+8.1%` to `+9.3%`**).
+- **Peak VRAM:** `5.19 GB` -> **`4.92 GB`** (**`-270 MB`**). **Wall-clock (under `wg` load):** Lap 1 `206.8 -> 169.1 ms` (**`118.8k -> 145.3k` tok/s**), Lap 2 `180.7 -> 203.6 ms` (`wg` spike during Lap 2).
+- Tested & rejected: 2-bucket `Muon` (`2.09 -> 2.53 ms`), `_Head` `block != 2048` / `split_zero`, naive per-token Triton sparse attention (`0.76x` vs FlashAttention-2), 4-pass unrolled `beyond()` (`17m` cold compile), custom `_VRes` autograd op (no gain over Inductor fusion at P0 `2790 MHz`).
+
 **`v4/delib`: gain-guided open-text deliberation, `slm-v4` (26,000 steps), and Stage-3 SWA (23 November; branch `v4/delib` adopted on `main` `8c77b55`, tag `slm-v4`; notes N362–N370; D191–D193).**
 Probing `slm-v3-t7` (`14k -> 26k`, N362) traced open-text deliberation collapse to a chicken-and-egg equilibrium: early collapse of `step_gate` to `0.013–0.022` attenuated pass-1 gradient to `self.loop` by ~50x on open text, letting pass 1 drift off-manifold (`squad2` forced `a1 = +0.081`, hiding `-0.0828 bpc` latent `boolq` gain), while `u1_rand` easy tokens received `20x` halt IS weight and were included in `calm_later` pass `r>=1` token loss.
 

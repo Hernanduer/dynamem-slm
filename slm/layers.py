@@ -220,6 +220,36 @@ class Block(nn.Module):
             att_k = att_k * torch.sigmoid(self.agate(xn[b, t]))[..., None]
         return x[b, t] + self.proj(att_k.flatten(1))
 
+    def attn_thin_frozen_kv(self, xk, kv_base, cis, C, b, t, keep=None, v0=None):
+        """Exact `attn_thin_tail` for `loop[-1]` when stopped tokens' input (`mid[0]`) is frozen across passes:
+        reuses `kv_base` (B, g, T, 2*hd) computed on pass 0, runs n1/qkv/qk_norm/RoPE/v_res ONLY on the K running
+        tokens `(b, t)`, scatters K queries + K kv into full tensors for FlashAttention-2, and returns `(out_k, kv_full)`."""
+        (B, _, T, _), h, g, hd = kv_base.shape, self.h, self.g, self.hd
+        xn_k = self.n1(xk)
+        qkv = self.qkv(xn_k).view(-1, h + 2 * g, hd)
+        qk = wide(qkv[:, :h + g])
+        if self.qk:
+            qk = F.rms_norm(qk, (hd,), eps=1e-6) * torch.cat((self.gq.expand(h, -1), self.gk.expand(g, -1)))
+        qa, qb = qk.unflatten(-1, (-1, 2)).unbind(-1)
+        ct = cis[t, 0, 0]
+        cos, sin = ct[:, None, :, 0], ct[:, None, :, 1]
+        qk = torch.stack((qa * cos - qb * sin, qa * sin + qb * cos), -1).flatten(-2).to(qkv.dtype)
+        qk_q, kk = qk[:, :h], qk[:, h:]
+        vk = qkv[:, h + g:]
+        if v0 is not None and self.v_lam is not None:
+            v0k = v0[b, :, t].to(vk.dtype)
+            vk = vk + self.v_lam.view(1, g, 1).to(vk.dtype) * (v0k - vk)
+        kv_k = torch.cat((kk, vk), -1).to(kv_base.dtype)
+        kv_bt = kv_base.transpose(1, 2)
+        if keep is not None:
+            kv_k = torch.where(keep[:, None], kv_k, kv_bt[b, t])
+        kv_full = kv_bt.index_put((b, t), kv_k).transpose(1, 2)
+        q_full = qk_q.new_zeros(B, T, h, hd).index_put((b, t), qk_q).transpose(1, 2)
+        att_k = self._sdpa(q_full, kv_full, C).transpose(1, 2)[b, t]
+        if self.agate is not None:
+            att_k = att_k * torch.sigmoid(self.agate(xn_k))[..., None]
+        return xk + self.proj(att_k.flatten(1)), kv_full
+
     def finish(self, x, att, gate=None):
         if gate is not None:
             att = att * gate

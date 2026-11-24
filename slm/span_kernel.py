@@ -1,0 +1,275 @@
+"""Fused Triton span-read & batched-backward autograd ops (`slm::span_mean`, `slm::span_read_shared`) for `--point-mid`.
+
+1. Eliminates the full `(B, T, d)` fp32 `place.cumsum(1)` outer-dim scan (~3.7 ms GPU + 19 MB VRAM per task step)
+   by directly reading endpoints + inclusive span mean `place[b, p0..max(p0, p1)]` for only the K pointing rows.
+2. With `shared(place)` (mirrors `_Shared` / `Overlay.one_back`), ALL ~20 pointer reads across `fed_into` and `beyond`
+   push `(b, p0, p1, g0, g1, gm)` into one step bucket and run ONE `torch.zeros((B, L, d), fp32)` + ONE fused
+   backward scatter kernel per step — eliminating ~60 full `(B, T, d)` zero-fills and `CUDAFunctor_add` passes (~1.5 GB traffic).
+Registered via `torch.library.custom_op` + `register_autograd` for zero-graph-break `torch.compile(fullgraph=True)`.
+"""
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _span_mean_fwd_kernel(place_ptr, b_ptr, p0_ptr, p1_ptr, out_ptr, stride_b, stride_l, d: tl.constexpr, BLOCK_D: tl.constexpr):
+    row = tl.program_id(0)
+    bi = tl.load(b_ptr + row)
+    p0 = tl.load(p0_ptr + row)
+    p1 = tl.load(p1_ptr + row)
+    p1c = tl.maximum(p0, p1)
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < d
+    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    base = place_ptr + bi * stride_b
+    for t in range(p0, p1c + 1):
+        acc += tl.load(base + t * stride_l + offs, mask=mask, other=0.0).to(tl.float32)
+    cnt = (p1c - p0 + 1).to(tl.float32)
+    tl.store(out_ptr + row * d + offs, (acc / cnt).to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _span_mean_bwd_kernel(go_ptr, b_ptr, p0_ptr, p1_ptr, dplace_ptr, stride_b, stride_l, d: tl.constexpr, BLOCK_D: tl.constexpr):
+    row = tl.program_id(0)
+    bi = tl.load(b_ptr + row)
+    p0 = tl.load(p0_ptr + row)
+    p1 = tl.load(p1_ptr + row)
+    p1c = tl.maximum(p0, p1)
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < d
+    cnt = (p1c - p0 + 1).to(tl.float32)
+    g = tl.load(go_ptr + row * d + offs, mask=mask, other=0.0).to(tl.float32) / cnt
+    base = dplace_ptr + bi * stride_b
+    for t in range(p0, p1c + 1):
+        tl.atomic_add(base + t * stride_l + offs, g, mask=mask)
+
+
+@triton.jit
+def _span_tri_fwd_kernel(
+    place_ptr, b_ptr, p0_ptr, p1_ptr, out0_ptr, out1_ptr, outm_ptr,
+    stride_b, stride_l, d: tl.constexpr, BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0)
+    bi = tl.load(b_ptr + row)
+    p0 = tl.load(p0_ptr + row)
+    p1 = tl.load(p1_ptr + row)
+    p1c = tl.maximum(p0, p1)
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < d
+    base = place_ptr + bi * stride_b
+    v0 = tl.load(base + p0 * stride_l + offs, mask=mask, other=0.0)
+    v1 = tl.load(base + p1 * stride_l + offs, mask=mask, other=0.0)
+    tl.store(out0_ptr + row * d + offs, v0, mask=mask)
+    tl.store(out1_ptr + row * d + offs, v1, mask=mask)
+    acc = v0.to(tl.float32)
+    for t in range(p0 + 1, p1c + 1):
+        acc += tl.load(base + t * stride_l + offs, mask=mask, other=0.0).to(tl.float32)
+    cnt = (p1c - p0 + 1).to(tl.float32)
+    tl.store(outm_ptr + row * d + offs, (acc / cnt).to(outm_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _span_tri_bwd_kernel(
+    g0_ptr, g1_ptr, gm_ptr, b_ptr, p0_ptr, p1_ptr, dplace_ptr,
+    stride_b, stride_l, d: tl.constexpr, BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0)
+    bi = tl.load(b_ptr + row)
+    p0 = tl.load(p0_ptr + row)
+    p1 = tl.load(p1_ptr + row)
+    p1c = tl.maximum(p0, p1)
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < d
+    base = dplace_ptr + bi * stride_b
+    g0 = tl.load(g0_ptr + row * d + offs, mask=mask, other=0.0).to(tl.float32)
+    g1 = tl.load(g1_ptr + row * d + offs, mask=mask, other=0.0).to(tl.float32)
+    tl.atomic_add(base + p0 * stride_l + offs, g0, mask=mask)
+    tl.atomic_add(base + p1 * stride_l + offs, g1, mask=mask)
+    cnt = (p1c - p0 + 1).to(tl.float32)
+    gm = tl.load(gm_ptr + row * d + offs, mask=mask, other=0.0).to(tl.float32) / cnt
+    for t in range(p0, p1c + 1):
+        tl.atomic_add(base + t * stride_l + offs, gm, mask=mask)
+
+
+@torch.library.custom_op("slm::span_mean", mutates_args=())
+def _span_mean_op(place: torch.Tensor, b: torch.Tensor, p0: torch.Tensor, p1: torch.Tensor) -> torch.Tensor:
+    d = place.shape[-1]
+    K = b.shape[0]
+    out = torch.empty((K, d), dtype=place.dtype, device=place.device)
+    if K == 0:
+        return out
+    pl = place if place.stride(-1) == 1 else place.contiguous()
+    block_d = triton.next_power_of_2(max(d, 16))
+    _span_mean_fwd_kernel[(K,)](
+        pl, b.contiguous(), p0.contiguous(), p1.contiguous(), out,
+        pl.stride(0), pl.stride(1), d=d, BLOCK_D=block_d,
+    )
+    return out
+
+
+@_span_mean_op.register_fake
+def _(place: torch.Tensor, b: torch.Tensor, p0: torch.Tensor, p1: torch.Tensor) -> torch.Tensor:
+    return place.new_empty((b.shape[0], place.shape[-1]))
+
+
+@torch.library.custom_op("slm::span_mean_bwd", mutates_args=())
+def _span_mean_bwd_op(grad_out: torch.Tensor, b: torch.Tensor, p0: torch.Tensor, p1: torch.Tensor, B: int, L: int, dtype_code: int) -> torch.Tensor:
+    d = grad_out.shape[-1]
+    K = b.shape[0]
+    dt = {0: torch.bfloat16, 1: torch.float16, 2: torch.float32}[dtype_code]
+    dpl = torch.zeros((B, L, d), dtype=torch.float32, device=grad_out.device)
+    if K > 0:
+        block_d = triton.next_power_of_2(max(d, 16))
+        _span_mean_bwd_kernel[(K,)](
+            grad_out.contiguous(), b.contiguous(), p0.contiguous(), p1.contiguous(), dpl,
+            dpl.stride(0), dpl.stride(1), d=d, BLOCK_D=block_d,
+        )
+    return dpl.to(dt)
+
+
+@_span_mean_bwd_op.register_fake
+def _(grad_out: torch.Tensor, b: torch.Tensor, p0: torch.Tensor, p1: torch.Tensor, B: int, L: int, dtype_code: int) -> torch.Tensor:
+    dt = {0: torch.bfloat16, 1: torch.float16, 2: torch.float32}[dtype_code]
+    return grad_out.new_empty((B, L, grad_out.shape[-1]), dtype=dt)
+
+
+def _span_mean_setup(ctx, inputs, output):
+    place, b, p0, p1 = inputs
+    ctx.save_for_backward(b, p0, p1)
+    ctx.B = place.shape[0]
+    ctx.L = place.shape[1]
+    ctx.dtype_code = {torch.bfloat16: 0, torch.float16: 1, torch.float32: 2}[place.dtype]
+
+
+def _span_mean_bwd(ctx, grad_out):
+    b, p0, p1 = ctx.saved_tensors
+    dpl = _span_mean_bwd_op(grad_out, b, p0, p1, ctx.B, ctx.L, ctx.dtype_code)
+    return dpl, None, None, None
+
+
+_span_mean_op.register_autograd(_span_mean_bwd, setup_context=_span_mean_setup)
+
+
+# ---- Batched shared-bucket pointer reads (`slm::span_tri_shared`, mirrors `Overlay.one_back` / `_Shared`) ----
+_SPAN_BUCKETS = {}
+_SPAN_NEXT_ID = [0]
+
+
+class _DropSpanBucket:
+    __slots__ = ("bid",)
+
+    def __init__(self, bid):
+        self.bid = bid
+
+    def __del__(self):
+        _SPAN_BUCKETS.pop(self.bid, None)
+
+
+@torch.library.custom_op("slm::span_push", mutates_args=())
+def _span_push(b: torch.Tensor, p0: torch.Tensor, p1: torch.Tensor, g0: torch.Tensor, g1: torch.Tensor, gm: torch.Tensor, bid: torch.Tensor) -> torch.Tensor:
+    bucket = _SPAN_BUCKETS.get(int(bid.item()))
+    if bucket is not None and b.shape[0] > 0:
+        bucket.append((b, p0, p1, g0, g1, gm))
+    return g0.new_zeros(())
+
+
+@_span_push.register_fake
+def _(b, p0, p1, g0, g1, gm, bid):
+    return g0.new_zeros(())
+
+
+@torch.library.custom_op("slm::span_tri_shared", mutates_args=())
+def _span_tri_shared_op(place: torch.Tensor, b: torch.Tensor, p0: torch.Tensor, p1: torch.Tensor, token: torch.Tensor, bid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    d = place.shape[-1]
+    K = b.shape[0]
+    out0 = torch.empty((K, d), dtype=place.dtype, device=place.device)
+    out1 = torch.empty((K, d), dtype=place.dtype, device=place.device)
+    outm = torch.empty((K, d), dtype=place.dtype, device=place.device)
+    if K > 0:
+        pl = place if place.stride(-1) == 1 else place.contiguous()
+        block_d = triton.next_power_of_2(max(d, 16))
+        _span_tri_fwd_kernel[(K,)](
+            pl, b.contiguous(), p0.contiguous(), p1.contiguous(), out0, out1, outm,
+            pl.stride(0), pl.stride(1), d=d, BLOCK_D=block_d,
+        )
+    return out0, out1, outm
+
+
+@_span_tri_shared_op.register_fake
+def _(place, b, p0, p1, token, bid):
+    K, d = b.shape[0], place.shape[-1]
+    return place.new_empty((K, d)), place.new_empty((K, d)), place.new_empty((K, d))
+
+
+def _span_tri_setup(ctx, inputs, output):
+    place, b, p0, p1, token, bid = inputs
+    ctx.save_for_backward(b, p0, p1, bid)
+
+
+def _span_tri_bwd(ctx, g0, g1, gm):
+    b, p0, p1, bid = ctx.saved_tensors
+    tok_g = _span_push(b, p0, p1, g0, g1, gm, bid)
+    return None, None, None, None, tok_g, None
+
+
+_span_tri_shared_op.register_autograd(_span_tri_bwd, setup_context=_span_tri_setup)
+
+
+class _SpanShared(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, place):
+        bid = _SPAN_NEXT_ID[0]
+        _SPAN_NEXT_ID[0] += 1
+        _SPAN_BUCKETS[bid] = []
+        ctx.bid = bid
+        ctx._drop = _DropSpanBucket(bid)
+        ctx.shape = place.shape
+        ctx.dtype = place.dtype
+        ctx.device = place.device
+        return place.new_zeros(()), torch.tensor(bid, dtype=torch.int64, device="cpu")
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, _, __):
+        bucket = _SPAN_BUCKETS.pop(ctx.bid, [])
+        if not bucket:
+            return None
+        B, L, d = ctx.shape
+        b = torch.cat([x[0] for x in bucket]).contiguous()
+        p0 = torch.cat([x[1] for x in bucket]).contiguous()
+        p1 = torch.cat([x[2] for x in bucket]).contiguous()
+        g0 = torch.cat([x[3] for x in bucket]).contiguous()
+        g1 = torch.cat([x[4] for x in bucket]).contiguous()
+        gm = torch.cat([x[5] for x in bucket]).contiguous()
+        K = b.shape[0]
+        dpl = torch.zeros((B, L, d), dtype=torch.float32, device=ctx.device)
+        if K > 0:
+            block_d = triton.next_power_of_2(max(d, 16))
+            _span_tri_bwd_kernel[(K,)](
+                g0, g1, gm, b, p0, p1, dpl,
+                dpl.stride(0), dpl.stride(1), d=d, BLOCK_D=block_d,
+            )
+        return dpl.to(ctx.dtype)
+
+
+def shared(place: torch.Tensor):
+    """Create a step-wide shared gradient bucket for `place` (`(token, bid)`), or None when grads are disabled."""
+    if not (torch.is_grad_enabled() and place.requires_grad and can_triton_span(place)):
+        return None
+    return _SpanShared.apply(place)
+
+
+def span_read_shared(place: torch.Tensor, b: torch.Tensor, p0: torch.Tensor, p1: torch.Tensor, shared_tok):
+    """Fused `(place[b, p0], place[b, p1], span_mean(place, b, p0, p1))` with one batched backward per step."""
+    token, bid = shared_tok
+    return _span_tri_shared_op(place.detach(), b, p0, p1, token, bid)
+
+
+def can_triton_span(place: torch.Tensor) -> bool:
+    return (place.is_cuda and place.ndim == 3 and place.shape[-1] <= 512
+            and place.dtype in (torch.bfloat16, torch.float16, torch.float32))
+
+
+def span_mean(place: torch.Tensor, b: torch.Tensor, p0: torch.Tensor, p1: torch.Tensor) -> torch.Tensor:
+    return _span_mean_op(place, b, p0, p1)
