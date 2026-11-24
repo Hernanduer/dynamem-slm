@@ -305,7 +305,8 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
             xs_src = coda[0] if coda is not None else model._xs_halt
             x_cur = xs_src[:, ob, ot].detach()
             x_prev = torch.cat((model._x_pre[ob, ot].detach()[None], x_cur[:-1]), 0)
-            return wide(model._halt(hk, x_cur, x_prev))
+            hfn = model.quick_halt_only if model.training and model.quick_halt_only is not None else model._halt
+            return wide(hfn(hk, x_cur, x_prev))
         return wide(model.halt(hk).squeeze(-1))
     def _late_gain():
         if not c.halt_best:

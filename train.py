@@ -547,7 +547,9 @@ def main(argv=None, carried=None):
     ap.add_argument("--split-rows", action="store_true",
                     help="from the second pass on, the rows of a task batch that explore whole run as a pass over everything, the other rows' "
                          "running tokens by themselves (SLM.split): the same numbers; a sync a pass")
-    ap.add_argument("--one-back", action="store_true", help="every read of a step's overlays shares one backward (Overlay.one_back): the same numbers")
+    ap.add_argument("--one-back", action=argparse.BooleanOptionalAction, default=True,
+                    help="every read of a step's overlays shares one backward (Overlay.one_back via compiled-safe slm::bag_hook): "
+                         "eliminates ~20 full 100 MB overlay gradient zero+add passes per step, the same numbers")
     # The read inside a chunk (Config.near, the second stage), 21 November (a review's T4, build/speedv2/near-VERIFY.md): on unless turned off.
     ap.add_argument("--near-half", action=argparse.BooleanOptionalAction, default=Overlay.near_half,
                     help="the overlaps of a chunk's writes with one another found for each with the writes before it, the rest by symmetry "
@@ -607,9 +609,9 @@ def main(argv=None, carried=None):
                     help="processes that compile the kernels at a start. 1 is the home machine's limit (each is a process of its own; one "
                          "for every core ran 15 GB of memory out). Where memory is free, 8 take about a quarter off a cold start "
                          "(Colab, 20 November: 3 min 48 s against 4 min 59 s for a start and 300 steps); 24 add nothing")
-    ap.add_argument("--head-block", type=int, default=8192, help="rows the loss head scores at a time (slm.model.HEAD): the same numbers to rounding")
-    ap.add_argument("--head-fold", action="store_true", help="the head takes each row's coefficient into its gradient once, inside the compiled "
-                                                             "softmax (slm.model.HEAD): the same numbers to rounding")
+    ap.add_argument("--head-block", type=int, default=HEAD["block"], help="rows the loss head scores at a time (slm.model.HEAD): the same numbers to rounding")
+    ap.add_argument("--head-fold", action=argparse.BooleanOptionalAction, default=HEAD["fold"],
+                    help="the head takes each row's coefficient into its gradient once, inside the softmax kernel (slm.model.HEAD): the same numbers to rounding")
     # U4b, U2 & N325 (D164 / N313 / N325): off unless given; a checkpoint keeps its own.
     ap.add_argument("--anchor", action=argparse.BooleanOptionalAction, default=None,
                     help="U4b: add anchor * x_prelude at the start of every loop pass (+d weights, starts at 0)")

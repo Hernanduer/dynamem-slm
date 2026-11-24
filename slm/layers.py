@@ -102,12 +102,18 @@ class Block(nn.Module):
             gain = math.sqrt(QK_TOP / math.sqrt(self.hd))
             self.gq, self.gk = nn.Parameter(torch.full((self.hd,), gain)), nn.Parameter(torch.full((self.hd,), gain))
 
+    def _val(self, v, v0):
+        """ResFormer value residual on grouped values v (B, g, n, hd): v + v_lam * (v0 - v)."""
+        if v0 is None or self.v_lam is None:
+            return v
+        return v + self.v_lam.view(1, self.g, 1, 1).to(v.dtype) * (v0.to(v.dtype) - v)
+
     def _mix_v(self, kv, v0):
-        """ResFormer value residual: v = (1 - lam) * v + lam * v0 (exact no-op when v_lam==0 or v0 is None)."""
+        """ResFormer value residual on packed kv (B, g, n, 2*hd) (kept for external callers)."""
         if v0 is None or self.v_lam is None:
             return kv
         k, v = kv.chunk(2, -1)
-        return torch.cat((k, v + self.v_lam.view(1, self.g, 1, 1).to(v.dtype) * (v0.to(v.dtype) - v)), -1)
+        return torch.cat((k, self._val(v, v0)), -1)
 
     def _apply_canon(self, x, buf=None):
         """Allen-Zhu Canon-A width-4 causal depthwise conv residual (Prelude only): x + dwconv(x).
@@ -136,8 +142,9 @@ class Block(nn.Module):
         a, b = qk.unflatten(-1, (-1, 2)).unbind(-1)  # each pair of units is turned by its position's angle,
         cos, sin = cis.unbind(-1)                                            # q and k together; in 32 bits even when the rest is in 16
         qk = torch.stack((a * cos - b * sin, a * sin + b * cos), -1).flatten(-2).to(qkv.dtype)[:, :, 0]
-        kv = torch.cat((qk[:, :, h:], qkv[:, :, 0, h + g:]), -1).transpose(1, 2)
-        return qk[:, :, :h].transpose(1, 2), self._mix_v(kv, v0)
+        k = qk[:, :, h:].transpose(1, 2)
+        v = self._val(qkv[:, :, 0, h + g:].transpose(1, 2), v0)
+        return qk[:, :, :h].transpose(1, 2), torch.cat((k, v), -1)
 
     def kv(self, x, cis, v0=None):
         """`keys`' keys|values alone, (B, g, n, 2*hd): what tokens show the tokens that attend to them, without their queries.
@@ -151,8 +158,9 @@ class Block(nn.Module):
             k = F.rms_norm(k, (self.hd,), eps=1e-6) * self.gk
         a, b = k.unflatten(-1, (-1, 2)).unbind(-1)
         cos, sin = cis.unbind(-1)
-        k = torch.stack((a * cos - b * sin, a * sin + b * cos), -1).flatten(-2).to(kv.dtype)[:, :, 0]
-        return self._mix_v(torch.cat((k, kv[:, :, 0, g:]), -1).transpose(1, 2), v0)
+        k = torch.stack((a * cos - b * sin, a * sin + b * cos), -1).flatten(-2).to(kv.dtype)[:, :, 0].transpose(1, 2)
+        v = self._val(kv[:, :, 0, g:].transpose(1, 2), v0)
+        return torch.cat((k, v), -1)
 
     def qkv_gate(self, x, cis, v0=None):
         """`keys`, plus per-head sigmoid attention gate (B, h, n, 1) when `Config.attn_gate` (sharing `n1(x)`)."""
@@ -169,8 +177,48 @@ class Block(nn.Module):
         a, b = qk.unflatten(-1, (-1, 2)).unbind(-1)
         cos, sin = cis.unbind(-1)
         qk = torch.stack((a * cos - b * sin, a * sin + b * cos), -1).flatten(-2).to(qkv.dtype)[:, :, 0]
-        kv = torch.cat((qk[:, :, h:], qkv[:, :, 0, h + g:]), -1).transpose(1, 2)
-        return qk[:, :, :h].transpose(1, 2), self._mix_v(kv, v0), gate
+        k = qk[:, :, h:].transpose(1, 2)
+        v = self._val(qkv[:, :, 0, h + g:].transpose(1, 2), v0)
+        return qk[:, :, :h].transpose(1, 2), torch.cat((k, v), -1), gate
+
+    def _sdpa(self, q, kv, C):
+        """Chunked causal-plus-previous-chunk SDPA: q (B, h, T, hd), kv (B, g, T, 2*hd) -> att (B, h, T, hd)."""
+        B, n, shared = q.shape[0], q.shape[2] // C, self.g != self.h
+        q, kv = q.unflatten(2, (n, C)), kv.unflatten(2, (n, C))
+        k, v = kv[:, :, 0].chunk(2, -1)
+        att = F.scaled_dot_product_attention(q[:, :, 0], k, v, is_causal=True, enable_gqa=shared)[:, :, None]  # (B, h, 1, C, hd)
+        if n > 1:
+            k, v = torch.cat((kv[:, :, :-1], kv[:, :, 1:]), 3).transpose(1, 2).flatten(0, 1).chunk(2, -1)  # (B*(n-1), g, 2C, hd)
+            qr = q[:, :, 1:].transpose(1, 2).flatten(0, 1)  # (B*(n-1), h, C, hd)
+            if qr.is_cuda and qr.dtype in (torch.float16, torch.bfloat16) and self.hd % 8 == 0 and self.hd <= 128 \
+                    and torch.cuda.get_device_properties(qr.device).major >= 8 and _flash_on():
+                rest = torch.ops.aten._scaled_dot_product_flash_attention(qr, k, v, 0.0, is_causal=True, scale=1 / math.sqrt(self.hd))[0]
+            elif torch.compiler.is_compiling():  # (the CPU, 32 and 64 bits)
+                bias = torch.arange(2 * C, device=q.device) - C <= torch.arange(C, device=q.device)[:, None]
+                rest = F.scaled_dot_product_attention(qr, k, v, attn_mask=bias, enable_gqa=shared)
+            else:
+                rest = F.scaled_dot_product_attention(qr, k, v, attn_mask=causal_lower_right(C, 2 * C), enable_gqa=shared)
+            att = torch.cat((att, rest.unflatten(0, (B, n - 1)).transpose(1, 2)), 2)
+        return att.flatten(2, 3)
+
+    def attn_thin_tail(self, x, cis, C, b, t, v0=None):
+        """Exact attention + residual for running rows (b, t) (K,) with a single fused qkv GEMM and zero Q scatter:
+        runs qkv/qk_norm/RoPE/_sdpa densely, slices att at (b, t), then applies `agate` and `proj` ONLY on K rows."""
+        (B, T, _), h, g, hd = x.shape, self.h, self.g, self.hd
+        xn = self.n1(x)
+        qkv = self.qkv(xn).view(B, T, 1, h + 2 * g, hd)
+        qk = wide(qkv[..., :h + g, :])
+        if self.qk:
+            qk = F.rms_norm(qk, (hd,), eps=1e-6) * torch.cat((self.gq.expand(h, -1), self.gk.expand(g, -1)))
+        a, bb = qk.unflatten(-1, (-1, 2)).unbind(-1)
+        cos, sin = cis.unbind(-1)
+        qk = torch.stack((a * cos - bb * sin, a * sin + bb * cos), -1).flatten(-2).to(qkv.dtype)[:, :, 0]
+        k = qk[:, :, h:].transpose(1, 2)
+        v = self._val(qkv[:, :, 0, h + g:].transpose(1, 2), v0)
+        att_k = self._sdpa(qk[:, :, :h].transpose(1, 2), torch.cat((k, v), -1), C).transpose(1, 2)[b, t]
+        if self.agate is not None:
+            att_k = att_k * torch.sigmoid(self.agate(xn[b, t]))[..., None]
+        return x[b, t] + self.proj(att_k.flatten(1))
 
     def finish(self, x, att, gate=None):
         if gate is not None:
@@ -182,44 +230,12 @@ class Block(nn.Module):
         """Whole sequence at once: each chunk of C tokens attends to itself, causally, and to the
         chunk before. mlp=False: the attention alone, x + its projection (`SLM.thin_mlp`: the MLP is `mlp`, for some tokens).
         keep (with the MLP): -> (the output, the tokens' keys|values (B, g, T, 2 * hd), as `keys` gave them: `SLM._coda_kv`).
-        v0: with `Config.v_res`, pre[0]'s grouped value vectors (B, g, T, hd) mixed into v.
-
-        No mask tensor is built. A sequence's first chunk has no chunk before it and is run on
-        its own, causal over its own C keys. The others attend over 2C keys (the chunk before,
-        then their own) under a causal mask aligned to the lower right: query i sees keys up to
-        C + i. PyTorch's fused attention kernels apply both kinds themselves, where an explicit
-        mask (B * n, 1, C, 2C) takes a slower path: on an RTX 4080 a block's attention at
-        training shapes, forward and backward, took 1.65 ms with the mask and 1.1 ms this way,
-        and 0.55 ms for sheets of one chunk, which no longer attend over C keys of padding.
-        On the card in 16 bits the second kind is the flash kernel called directly, compiled or not (the op that the
-        object standing for the mask calls uncompiled, which the compiler cannot trace); elsewhere compiled code
-        (`SLM.compile_conv`) gets that mask written out as a (C, 2C) table."""
-        B, n, shared = x.shape[0], x.shape[1] // C, self.g != self.h
+        v0: with `Config.v_res`, pre[0]'s grouped value vectors (B, g, T, hd) mixed into v."""
         if self.canon is not None:
             x = self._apply_canon(x)
         q, kv, gate = self.qkv_gate(x, cis, v0)
         made = kv
-        q, kv = q.unflatten(2, (n, C)), kv.unflatten(2, (n, C))
-        k, v = kv[:, :, 0].chunk(2, -1)
-        att = F.scaled_dot_product_attention(q[:, :, 0], k, v, is_causal=True, enable_gqa=shared)[:, :, None]  # (B, h, 1, C, hd)
-        if n > 1:
-            k, v = torch.cat((kv[:, :, :-1], kv[:, :, 1:]), 3).transpose(1, 2).flatten(0, 1).chunk(2, -1)  # (B*(n-1), g, 2C, hd)
-            qr = q[:, :, 1:].transpose(1, 2).flatten(0, 1)  # (B*(n-1), h, C, hd)
-            if qr.is_cuda and qr.dtype in (torch.float16, torch.bfloat16) and self.hd % 8 == 0 and self.hd <= 128 \
-                    and torch.cuda.get_device_properties(qr.device).major >= 8 and _flash_on():
-                # the flash kernel itself (cards from sm80), its is_causal aligned to the lower right (the op that
-                # `causal_lower_right` calls uncompiled), the grouped keys and values as they are: compiled, the mask written
-                # out took a slower kernel (20 November, a review's part 2, item 3: 1.08 ms against 0.73 a block, both ways).
-                # Only where torch's own dispatch would take it: the flash kernel allowed (`_flash_on`), heads of at most 128
-                # units (sm86-sm89 cards such as the RTX 4080 have no backward for 193-224; a review's finding 8)
-                rest = torch.ops.aten._scaled_dot_product_flash_attention(qr, k, v, 0.0, is_causal=True, scale=1 / math.sqrt(self.hd))[0]
-            elif torch.compiler.is_compiling():  # (the CPU, 32 and 64 bits)
-                bias = torch.arange(2 * C, device=x.device) - C <= torch.arange(C, device=x.device)[:, None]
-                rest = F.scaled_dot_product_attention(qr, k, v, attn_mask=bias, enable_gqa=shared)
-            else:
-                rest = F.scaled_dot_product_attention(qr, k, v, attn_mask=causal_lower_right(C, 2 * C), enable_gqa=shared)
-            att = torch.cat((att, rest.unflatten(0, (B, n - 1)).transpose(1, 2)), 2)
-        att = att.flatten(2, 3)
+        att = self._sdpa(q, kv, C)
         if gate is not None:
             att = att * gate
         if not mlp:

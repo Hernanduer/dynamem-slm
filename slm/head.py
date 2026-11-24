@@ -6,6 +6,20 @@ import torch
 import torch.nn.functional as F
 
 from .layers import wide
+from .memory import on_triton
+
+_HEAD_KERNELS = None
+
+
+def _head_kernels():
+    global _HEAD_KERNELS
+    if _HEAD_KERNELS is None:
+        try:
+            from . import head_kernel
+        except ImportError:
+            head_kernel = False
+        _HEAD_KERNELS = head_kernel
+    return _HEAD_KERNELS or None
 
 
 def _soft(logits, yb, tb, cb, fold=False):
@@ -40,7 +54,7 @@ SOFT = {"fn": _soft, "ce": _ce}  # `compile_conv` puts the compiled functions he
 # review's T7). block: rows scored at a time (8192: a block's logits and their gradient are 145 MB at 4,432 words, more than the
 # RTX 4080's 64 MB L2 cache). fold: each row's coefficient is taken into the gradient inside `_soft` (one multiply, in 32 bits,
 # before the 16-bit cast) where it was taken three times after it on the products' sides: the same numbers to rounding.
-HEAD = {"block": 8192, "fold": False}
+HEAD = {"block": 2048, "fold": True}
 
 
 class _Head(torch.autograd.Function):
@@ -61,20 +75,23 @@ class _Head(torch.autograd.Function):
     def forward(ctx, h, table, proj, y, tgt, coef, block):
         kw = {"dtype": torch.promote_types(h.dtype, torch.float32), "device": h.device}  # the softmax is not taken in 16 bits
         ce, total, low = torch.empty(len(h), **kw), torch.zeros((), **kw), None
+        use_triton = on_triton(h) and h.dtype in (torch.bfloat16, torch.float16, torch.float32) and _head_kernels() is not None
         if not any(ctx.needs_input_grad[:3]):  # no gradient wanted (no_grad): the two losses alone, the same numbers
-            only = SOFT["ce"] if h.is_cuda else _ce
+            only = _head_kernels().ce_only if use_triton else (SOFT["ce"] if h.is_cuda else _ce)
             for s in range(0, len(h), block):
                 z = h[s:s + block] if proj is None else F.linear(h[s:s + block], (proj if low is None else lowp).T)
                 logits = F.linear(z, table if low is None else low)
                 if low is None:
                     low, lowp = table.to(logits.dtype), None if proj is None else proj.to(logits.dtype)
+                    if use_triton and logits.dtype == torch.float64:
+                        only = SOFT["ce"] if h.is_cuda else _ce
                 ce[s:s + block], tot = only(logits, y[s:s + block, None], tgt[s:s + block, None], wide(coef[s:s + block, None]))
                 total += tot
             ctx.mark_non_differentiable(total, ce)  # (both: nothing is saved for `backward`, which gives no gradient to the rest)
             return total, ce
         gh, gt = torch.empty_like(h), torch.zeros(table.shape, **kw)
         gp = None if proj is None else torch.zeros(proj.shape, **kw)
-        soft, fold = SOFT["fn"] if h.is_cuda else _soft, HEAD["fold"]
+        soft, fold = (_head_kernels().soft_inplace if use_triton else (SOFT["fn"] if h.is_cuda else _soft)), HEAD["fold"]
         for s in range(0, len(h), block):
             hb, yb, tb, cb = h[s:s + block], y[s:s + block, None], tgt[s:s + block, None], wide(coef[s:s + block, None])
             # the rows in the vectors' own dimensions, and their logits: the table and the projection cast to the products' type
@@ -83,6 +100,10 @@ class _Head(torch.autograd.Function):
             logits = F.linear(z, table if low is None else low)
             if low is None:
                 low, lowp = table.to(logits.dtype), None if proj is None else proj.to(logits.dtype)
+                if use_triton and (logits.dtype == torch.float64 or not logits.is_contiguous()):
+                    soft = SOFT["fn"] if h.is_cuda else _soft
+                if logits.dtype == torch.float16:  # fp16 exponent range cannot hold folded ~1e-5 * 1e-3 gradients
+                    fold = False
             ceb, tot, g = soft(logits, yb, tb, cb, fold)  # g: softmax - target, d CE / d logits (with `fold`, times the rows' coefficients)
             ce[s:s + block] = ceb
             total += tot

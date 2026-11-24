@@ -96,36 +96,92 @@ class _Lay(torch.autograd.Function):
         return None if like is None else torch.stack([torch.zeros_like(like) if g is None else g for g in grads], 1)
 
 
+_SHARED_BUCKETS = {}
+_SHARED_NEXT_ID = [0]
+
+
+class _DropBucket:
+    """Pops `_SHARED_BUCKETS[bid]` on GC if `backward()` is never called after `forward(..., deep=True)`."""
+    __slots__ = ("bid",)
+
+    def __init__(self, bid):
+        self.bid = bid
+
+    def __del__(self):
+        _SHARED_BUCKETS.pop(self.bid, None)
+
+
+@torch.library.custom_op("slm::bag_push", mutates_args=())
+def _bag_push(rows: torch.Tensor, val: torch.Tensor, grad: torch.Tensor, bid: torch.Tensor) -> torch.Tensor:
+    b = _SHARED_BUCKETS.get(int(bid.item()))
+    if b is not None:
+        b.append((rows, val, grad))
+    return grad.new_zeros(())
+
+
+@_bag_push.register_fake
+def _(rows, val, grad, bid):
+    return grad.new_zeros(())
+
+
+@torch.library.custom_op("slm::bag_hook", mutates_args=())
+def _bag_hook(got: torch.Tensor, rows: torch.Tensor, val: torch.Tensor, token: torch.Tensor, bid: torch.Tensor) -> torch.Tensor:
+    return got + token
+
+
+@_bag_hook.register_fake
+def _(got, rows, val, token, bid):
+    return got + token
+
+
+def _bag_hook_setup(ctx, inputs, output):
+    got, rows, val, token, bid = inputs
+    ctx.save_for_backward(rows, val.detach(), bid)
+
+
+def _bag_hook_bwd(ctx, grad):
+    rows, val, bid = ctx.saved_tensors
+    tok_g = _bag_push(rows, val, grad, bid)
+    return grad, None, None, tok_g, None
+
+
+_bag_hook.register_autograd(_bag_hook_bwd, setup_context=_bag_hook_setup)
+
+
 class _Shared(torch.autograd.Function):
     """The table that every read of a training step's overlays shares (`SLM.forward`'s `seen`, all its chunks' overlays laid
     end to end, (L, dv)), with one gradient for all of its reads (`Overlay.shared`).
 
-    Each read (a pass over every token, the read inside a chunk, a pass of a few tokens) is a plain `embedding_bag` of the
-    detached table, which gives the codes' weights their gradient as before, and adds this function's 0-d zero to its
-    output: the read's gradient is kept (a hook), and this function's backward, which autograd runs after every read's,
-    makes the table's gradient from all of them in one `embedding_bag` backward. Read the plain way, each read made a
-    gradient as large as the table (200 MB at training's batch: 4,096 keys by 64 for each of 192 chunks) and they were added
-    up, about 25 of them in a second-stage step (a review's T2, 19 November, build/es1). The same sums in another order.
-    Only public operations: the one backward is that of an `embedding_bag` of all the reads at once."""
+    Each read (a pass over every token, the read inside a chunk, a compiled `thin_go` pass, or a `beyond` pass) is a plain
+    `embedding_bag` of the detached table (computing only `d_val`, zero 100 MB `d_table` allocation) plus `slm::bag_hook`,
+    which is traceable under `torch.compile(fullgraph=True)` and records `(rows, val, grad)` in backward. Once every read's
+    backward finishes, this function's backward runs ONE `embedding_bag` backward over all reads combined — eliminating ~20
+    full 100 MB `aten::fill_` + `aten::add_` passes per Stage-2 task step (~25 ms GPU time, ~200 MB VRAM)."""
 
     @staticmethod
-    def forward(ctx, flat, bucket):
-        ctx.bucket, ctx.shape = bucket, flat.shape
+    def forward(ctx, flat):
+        bid = _SHARED_NEXT_ID[0]
+        _SHARED_NEXT_ID[0] += 1
+        _SHARED_BUCKETS[bid] = []
+        ctx.bid = bid
+        ctx._drop = _DropBucket(bid)
         ctx.save_for_backward(flat)
-        return flat.new_zeros(())
+        return flat.new_zeros(()), torch.tensor(bid, dtype=torch.int64, device="cpu")
 
     @staticmethod
     @torch.autograd.function.once_differentiable
-    def backward(ctx, _):
-        (flat,), bucket = ctx.saved_tensors, ctx.bucket
+    def backward(ctx, _, __):
+        (flat,) = ctx.saved_tensors
+        bucket = _SHARED_BUCKETS.pop(ctx.bid, [])
         if not bucket:
-            return None, None
-        rows, val, grad = (torch.cat(part) for part in zip(*bucket))
-        bucket.clear()
+            return None
+        rows = torch.cat([p[0] for p in bucket])
+        val = torch.cat([p[1].to(flat.dtype) for p in bucket])
+        grad = torch.cat([p[2].to(flat.dtype) for p in bucket])
         with torch.enable_grad():
             table = flat.detach().requires_grad_()
-            got = F.embedding_bag(rows, table, per_sample_weights=val.to(table.dtype), mode="sum")
-            return torch.autograd.grad(got, table, grad.to(got.dtype))[0], None
+            got = F.embedding_bag(rows, table, per_sample_weights=val, mode="sum")
+            return torch.autograd.grad(got, table, grad.to(got.dtype))[0]
 
 
 BLOCK = 1 << 22  # `_Pairs`: the pairs worked on at a time
@@ -281,23 +337,20 @@ class Overlay(nn.Module):
 
     def shared(self, seen):
         """With `one_back`, where gradients are taken: the overlays `seen` as one table whose reads share one backward
-        (`_Shared`) -> what `recall` and `picked` take for it; else None."""
+        (`_Shared`, traceable inside `torch.compile(fullgraph=True)`) -> `(token, bid_cpu_scalar)`; else None."""
         if not (self.one_back and torch.is_grad_enabled() and seen.requires_grad):
             return None
-        bucket = []
-        return _Shared.apply(seen.reshape(-1, seen.shape[-1]), bucket), bucket
+        return _Shared.apply(seen.reshape(-1, seen.shape[-1]))
 
     @staticmethod
     def bag(rows, table, val, shared=None):
         """embedding_bag(rows, table, val): the read every `recall` and `picked` is; with `shared` (`Overlay.shared`) the
-        table's gradient is left to `_Shared`."""
+        table's gradient is left to `_Shared` via `slm::bag_hook` (compatible with `torch.compile(fullgraph=True)`)."""
         if shared is None:
             return F.embedding_bag(rows, table, per_sample_weights=val, mode="sum")
-        token, bucket = shared
+        token, bid = shared
         got = F.embedding_bag(rows, table.detach(), per_sample_weights=val, mode="sum")
-        if got.requires_grad:
-            got.register_hook(lambda grad: bucket.append((rows, val.detach(), grad)))
-        return got + token
+        return _bag_hook(got, rows, val, token, bid)
 
     @exact
     def read(self, q, z, dM):
