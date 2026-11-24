@@ -211,7 +211,9 @@ WORDED = {  # a question -> the ways it is asked, the first first. {} is what it
     "grid yn": ("is {0} {2} of {1}?", "{0} is {2} of {1}, yes or no?", "tell me if {0} is {2} of {1}.", "would you say {0} is {2} of {1}?"),
     "grid ab": ("is {0} {2} {1}?", "{0} is {2} {1}, yes or no?", "tell me if {0} is {2} {1}.", "would you say {0} is {2} {1}?"),
     "fit": ("does the {0} fit inside the {1}?", "can the {0} fit inside the {1}?", "would the {0} fit inside the {1}?", "will the {0} fit inside the {1}?",
-            "is the {0} smaller than the {1}?"),
+            "is the {0} smaller than the {1}?", "does the {0} fit in the {1}?"),
+    "fit big": ("is the {0} bigger than the {1}?", "is the {0} larger than the {1}?", "can the {0} hold the {1}?",
+                "does the {1} fit inside the {0}?", "would the {0} be bigger than the {1}?"),
     "kin": ("who is {0} to {1}?", "what is {0} to {1}?", "tell me who {0} is to {1}.", "to {1}, who is {0}?", "{0} is what to {1}?",
             "who is {0} in the family of {1}?", "how is {0} connected to {1}?", "in {1}'s family, who is {0}?"),
     "mc pick": ("{0} which one: {1}, {2}, {3} or {4}?", "{0} pick one: {1}, {2}, {3} or {4}?", "{0} choose one: {1}, {2}, {3} or {4}?", "{0} which answer: {1}, {2}, {3} or {4}?"),
@@ -3288,7 +3290,7 @@ def t_rules_branch(w):
                 a_obj, b_obj = chain[j], chain[i]
 
             def fmt_fit(u, v):
-                st = r.randrange(4)
+                st = r.randrange(6)
                 if st == 0:
                     s = f"The {u} can fit in the {v}."
                     return s, u, v, len(s) - 1 - len(v)
@@ -3298,17 +3300,29 @@ def t_rules_branch(w):
                 if st == 2:
                     s = f"The {u} is smaller than the {v}."
                     return s, u, v, len(s) - 1 - len(v)
-                s = f"The {v} is larger than the {u}."
-                return s, u, v, 4
+                if st == 3:
+                    s = f"The {v} is larger than the {u}."
+                    return s, u, v, 4
+                if st == 4:
+                    s = f"The {v} is bigger than the {u}."
+                    return s, u, v, 4
+                s = f"The {u} fits inside the {v}."
+                return s, u, v, len(s) - 1 - len(v)
 
             stmt_items = [fmt_fit(u, v) for u, v in zip(chain, chain[1:])]
             stmt_items += [fmt_fit(u, v) for u, v in zip(extras, extras[1:])]
             r.shuffle(stmt_items)
             stmts = [x[0] for x in stmt_items]
             body = " ".join(stmts) + " "
-            if len(w.tok) and len(w.tok.enc(body + WORDED["fit"][0].format(a_obj, b_obj))) > room:
+            ask_big = r.random() < 0.42
+            if ask_big:
+                # Reverse query ("is the {b_obj} bigger than the {a_obj}?"): same u->v chain from smaller `a_obj` to bigger `b_obj`!
+                q_kind, q_args, goal_slot = "fit big", (b_obj, a_obj), 0
+            else:
+                q_kind, q_args, goal_slot = "fit", (a_obj, b_obj), 1
+            if len(w.tok) and len(w.tok.enc(body + WORDED[q_kind][0].format(*q_args))) > room:
                 continue
-            prompt = ask(w, "fit", a_obj, b_obj, body=body, capital=0.5)
+            prompt = ask(w, q_kind, *q_args, body=body, capital=0.5)
             starts = []
             off = 0
             for s in stmts:
@@ -3323,7 +3337,7 @@ def t_rules_branch(w):
                 steps.append(nv)
                 cur = nv
             if cur == b_obj:
-                q_at = mention(w, 1)
+                q_at = mention(w, goal_slot)
                 spots.append(None if q_at is None else _spot_word(w, prompt, len(prompt) - len(w.q[2]) + q_at, b_obj))
             else:
                 spots.append(NOWHERE)
@@ -3350,18 +3364,19 @@ def t_rules_branch(w):
             a0, a1, a2, a3 = adjs
             outcome = r.choice(("yes", "no", "unsaid"))
             ask_neg = r.random() < 0.40
-            # Build 2-3 hop mixed verb+adj rule graph around e0
+            # Build 0-2 hop mixed verb+adj rule graph around e0 (including verb->verb->adj & adj->adj->verb chains!)
             sents_meta = []  # (sentence, tag, key_word)
+            ask_prop = None  # when set to an adjective, ask prop/prop-neg instead of verb/verb-neg!
             if outcome == "yes":
                 dr = r.random()
-                if dr < 0.25:
+                if dr < 0.22:
                     # Direct fact (d0)
                     sents_meta.append((f"{elbl(e0, True)} {v1s} {elbl(e2)}.", "fact", e2))
                     sents_meta.append((f"When someone {v0s} {elbl(e1)}, they {v2s} {elbl(e3)}.", "dist", e3))
                     sents_meta.append((f"{elbl(e3, True)} {v0s} {elbl(e1)}.", "dist", e1))
                     chain_tags = [("fact", f"{v1b} {e2}")]
                     q_v, q_o = (v1s, v1b), e2
-                elif dr < 0.55:
+                elif dr < 0.45:
                     # 1-hop (d1): e0 is a0 -> e0 v1 e2
                     sents_meta.append((f"{elbl(e0, True)} is {a0}.", "f0", a0))
                     sents_meta.append((f"When something is {a0}, it {v1s} {elbl(e2)}.", "r1", e2))
@@ -3369,7 +3384,7 @@ def t_rules_branch(w):
                     sents_meta.append((f"When someone {v0s} {elbl(e1)}, they {v2s} {elbl(e3)}.", "dist", e3))
                     chain_tags = [("f0", a0), ("r1", f"{v1b} {e2}")]
                     q_v, q_o = (v1s, v1b), e2
-                else:
+                elif dr < 0.65:
                     # 2-hop: e0 v0 e1 -> e0 is a0 -> e0 v1 e2
                     sents_meta.append((f"{elbl(e0, True)} {v0s} {elbl(e1)}.", "f0", e1))
                     sents_meta.append((f"When someone {v0s} {elbl(e1)}, they are {a0}.", "r1", a0))
@@ -3378,16 +3393,34 @@ def t_rules_branch(w):
                     sents_meta.append((f"When something is {a1}, it {v2s} {elbl(e1)}.", "dist", e1))
                     chain_tags = [("f0", f"{v0b} {e1}"), ("r1", a0), ("r2", f"{v1b} {e2}")]
                     q_v, q_o = (v1s, v1b), e2
+                elif dr < 0.82:
+                    # 2-hop verb -> verb -> adj: e0 v0 e1 -> e0 v1 e2 -> e0 is a0
+                    sents_meta.append((f"{elbl(e0, True)} {v0s} {elbl(e1)}.", "f0", e1))
+                    sents_meta.append((f"When someone {v0s} {elbl(e1)}, they {v1s} {elbl(e2)}.", "r1", e2))
+                    sents_meta.append((f"When someone {v1s} {elbl(e2)}, they are {a0}.", "r2", a0))
+                    sents_meta.append((f"{elbl(e3, True)} is {a1}.", "dist", a1))
+                    sents_meta.append((f"When something is {a1}, it {v2s} {elbl(e1)}.", "dist", e1))
+                    chain_tags = [("f0", f"{v0b} {e1}"), ("r1", f"{v1b} {e2}"), ("r2", a0)]
+                    ask_prop = a0
+                else:
+                    # 2-hop adj -> adj -> verb: e0 is a0 -> e0 is a1 -> e0 v1 e2
+                    sents_meta.append((f"{elbl(e0, True)} is {a0}.", "f0", a0))
+                    sents_meta.append((f"{cap(a0)} things are {a1}.", "r1", a1))
+                    sents_meta.append((f"When something is {a1}, it {v1s} {elbl(e2)}.", "r2", e2))
+                    sents_meta.append((f"{elbl(e3, True)} {v0s} {elbl(e1)}.", "dist", e1))
+                    sents_meta.append((f"When someone {v0s} {elbl(e1)}, they {v2s} {elbl(e3)}.", "dist", e3))
+                    chain_tags = [("f0", a0), ("r1", a1), ("r2", f"{v1b} {e2}")]
+                    q_v, q_o = (v1s, v1b), e2
                 base_ans = "yes"
             elif outcome == "no":
                 dr = r.random()
-                if dr < 0.25:
+                if dr < 0.22:
                     sents_meta.append((f"{elbl(e0, True)} does not {v1b} {elbl(e2)}.", "fact_neg", e2))
                     sents_meta.append((f"{elbl(e3, True)} {v1s} {elbl(e2)}.", "dist", e2))
                     sents_meta.append((f"When someone {v0s} {elbl(e1)}, they are {a0}.", "dist", a0))
                     chain_tags = [("fact_neg", f"not {v1b}")]
                     q_v, q_o = (v1s, v1b), e2
-                elif dr < 0.55:
+                elif dr < 0.45:
                     # 1-hop negated (d1): e0 is a0 -> e0 does not v1 e2
                     sents_meta.append((f"{elbl(e0, True)} is {a0}.", "f0", a0))
                     sents_meta.append((f"When something is {a0}, it does not {v1b} {elbl(e2)}.", "r1_neg", e2))
@@ -3395,13 +3428,21 @@ def t_rules_branch(w):
                     sents_meta.append((f"When someone {v0s} {elbl(e1)}, they are {a1}.", "dist", a1))
                     chain_tags = [("f0", a0), ("r1_neg", f"not {v1b}")]
                     q_v, q_o = (v1s, v1b), e2
-                else:
+                elif dr < 0.72:
                     sents_meta.append((f"{elbl(e0, True)} {v0s} {elbl(e1)}.", "f0", e1))
                     sents_meta.append((f"When someone {v0s} {elbl(e1)}, they are {a0}.", "r1", a0))
                     sents_meta.append((f"When something is {a0}, it does not {v1b} {elbl(e2)}.", "r2_neg", e2))
                     sents_meta.append((f"{elbl(e3, True)} {v1s} {elbl(e2)}.", "dist", e2))
                     chain_tags = [("f0", f"{v0b} {e1}"), ("r1", a0), ("r2_neg", f"not {v1b}")]
                     q_v, q_o = (v1s, v1b), e2
+                else:
+                    # 2-hop verb -> verb -> not adj: e0 v0 e1 -> e0 v1 e2 -> e0 is not a0
+                    sents_meta.append((f"{elbl(e0, True)} {v0s} {elbl(e1)}.", "f0", e1))
+                    sents_meta.append((f"When someone {v0s} {elbl(e1)}, they {v1s} {elbl(e2)}.", "r1", e2))
+                    sents_meta.append((f"When someone {v1s} {elbl(e2)}, they are not {a0}.", "r2_neg", a0))
+                    sents_meta.append((f"{elbl(e3, True)} is {a0}.", "dist", a0))
+                    chain_tags = [("f0", f"{v0b} {e1}"), ("r1", f"{v1b} {e2}"), ("r2_neg", f"not {a0}")]
+                    ask_prop = a0
                 base_ans = "no"
             else:
                 sents_meta.append((f"{elbl(e0, True)} {v0s} {elbl(e1)}.", "f0", e1))
@@ -3417,17 +3458,24 @@ def t_rules_branch(w):
                 sents_meta.append((f"{elbl(e4, True)} is {a2}.", "dist", a2))
                 sents_meta.append((f"{elbl(e4, True)} {v3s} {elbl(e3)}.", "dist", e3))
                 sents_meta.append((f"When someone {v3s} {elbl(e3)}, they are {a3}.", "dist", a3))
-                sents_meta.append((f"All {a2}, {a3} things are {a1}.", "dist", a1))
+                sents_meta.append((f"{cap(a2)}, {a3} things are {a1}.", "dist", a1))
 
             r.shuffle(sents_meta)
             sents = [x[0] for x in sents_meta]
             body = " ".join(sents) + " "
-            if ask_neg:
+            if ask_prop is not None:
+                q_kind = "prop neg" if ask_neg else "prop"
+                prompt = ask(w, q_kind, elbl(e0, True), ask_prop, body=body, capital=0.5)
+                answer = ("no" if base_ans == "yes" else "yes" if base_ans == "no" else "it does not say") if ask_neg else base_ans
+                q_target = ask_prop
+            elif ask_neg:
                 prompt = ask(w, "verb neg", elbl(e0, True), q_v[1], elbl(q_o), body=body, capital=0.5)
                 answer = ("no" if base_ans == "yes" else "yes" if base_ans == "no" else "it does not say")
+                q_target = q_o
             else:
                 prompt = ask(w, "verb", elbl(e0, True), q_v[1], elbl(q_o), q_v[0], body=body, capital=0.5)
                 answer = base_ans
+                q_target = q_o
             if len(w.tok) and len(w.tok.enc(prompt)) > room:
                 continue
 
@@ -3438,8 +3486,8 @@ def t_rules_branch(w):
             by_tag = {tag: (si, kw) for si, (_, tag, kw) in enumerate(sents_meta) if tag != "dist"}
             q_start = len(prompt) - len(w.q[2])
             q_txt = w.q[2]
-            m_qo = re.search(rf"\b{re.escape(q_o)}\b", q_txt)
-            q_end_sp = _spot_word(w, prompt, q_start + m_qo.start(), q_o) if m_qo else None
+            m_qo = re.search(rf"\b{re.escape(q_target)}\b", q_txt)
+            q_end_sp = _spot_word(w, prompt, q_start + m_qo.start(), q_target) if m_qo else None
             if ask_neg and q_end_sp:
                 m_not = re.search(r"\bnot\b", q_txt)
                 if m_not:
@@ -3459,7 +3507,8 @@ def t_rules_branch(w):
                 steps.append("nothing")
                 spots.append(NOWHERE)
             else:
-                spots.append(q_end_sp if base_ans == "yes" else (q_end_sp if ask_neg else NOWHERE))
+                # Monotonic polarity invariant: answer=="yes" confirms against Q (`q_end_sp`), answer=="no" contradicts (`NOWHERE`)!
+                spots.append(q_end_sp if answer == "yes" else NOWHERE)
             if len(steps) == len(spots) and all(spots) and fits(len(steps)):
                 think(w, steps, spots=spots)
                 return prompt, say(answer)
@@ -3481,7 +3530,7 @@ def t_rules_branch(w):
         z0, z1, z2, z3 = props[7:11]
         extra_props = props[11:]
         mix_styles = r.random() < 0.55
-        base_style = r.randrange(6)
+        base_style = r.randrange(8)
         ask_neg = r.random() < 0.35
         mode = r.choices(
             ("yes_direct", "yes_1hop", "yes_or", "yes_2lvl", "no_direct", "no_1hop", "no_neg", "unsaid"),
@@ -3490,11 +3539,13 @@ def t_rules_branch(w):
 
         def fmt_rule(kind, xs, y, neg=False, subj=None):
             sp = subj or p
-            st = r.randrange(6) if mix_styles else base_style
+            st = r.randrange(8) if mix_styles else base_style
             if kind == "1":
                 cond = xs[0]
             elif kind == "and":
                 cond = f"{xs[0]} and {xs[1]}"
+            elif kind == "and3":
+                cond = f"{xs[0]}, {xs[1]} and {xs[2]}"
             else:
                 cond = f"{xs[0]} or {xs[1]}"
             if st == 0:
@@ -3512,72 +3563,109 @@ def t_rules_branch(w):
                     return f"When someone is {cond}, they are {'not ' if neg else ''}{y}."
                 return f"When something is {cond}, it is {'not ' if neg else ''}{y}."
             noun = r.choice(("people", "things"))
+            if st == 5:
+                if kind == "and3":
+                    return f"All {xs[0]}, {xs[1]}, {xs[2]} {noun} are {'not ' if neg else ''}{y}."
+                if kind == "and":
+                    return f"All {xs[0]}, {xs[1]} {noun} are {'not ' if neg else ''}{y}."
+                if kind == "1":
+                    return f"All {xs[0]} {noun} are {'not ' if neg else ''}{y}."
+                return f"When someone is {cond}, they are {'not ' if neg else ''}{y}."
+            if st == 6:
+                # Bare plural universals (no "All" prefix): "{A} things are {b}.", "{A}, {b} people are not {c}."
+                if kind == "and3":
+                    return f"{cap(xs[0])}, {xs[1]}, {xs[2]} {noun} are {'not ' if neg else ''}{y}."
+                if kind == "and":
+                    return f"{cap(xs[0])}, {xs[1]} {noun} are {'not ' if neg else ''}{y}."
+                if kind == "1":
+                    return f"{cap(xs[0])} {noun} are {'not ' if neg else ''}{y}."
+                return f"When something is {cond}, it is {'not ' if neg else ''}{y}."
+            # st == 7: "Any ..." universals
+            if kind == "and3":
+                return f"Any {xs[0]}, {xs[1]} and {xs[2]} {noun} are {'not ' if neg else ''}{y}."
             if kind == "and":
-                return f"All {xs[0]}, {xs[1]} {noun} are {'not ' if neg else ''}{y}."
+                return f"Any {xs[0]} and {xs[1]} {noun} are {'not ' if neg else ''}{y}."
             if kind == "1":
-                return f"All {xs[0]} {noun} are {'not ' if neg else ''}{y}."
-            return f"When someone is {cond}, they are {'not ' if neg else ''}{y}."
+                return f"Any {xs[0]} {noun} are {'not ' if neg else ''}{y}."
+            return f"If someone is {cond}, they are {'not ' if neg else ''}{y}."
 
         items = []
         if mode == "yes_direct":
             items.append((f"{p} is {goal}.", ("fact", people[0], goal, False)))
-            items.append((fmt_rule("1", (a,), b), ("1", a, None, b, False)))
-            items.append((fmt_rule("1", (b,), e, neg=True), ("1", b, None, e, True)))
-            items.append((fmt_rule("and", (c, d), f), ("and", c, d, f, False)))
+            items.append((fmt_rule("1", (a,), b), ("1", (a,), b, False)))
+            items.append((fmt_rule("1", (b,), e, neg=True), ("1", (b,), e, True)))
+            items.append((fmt_rule("and", (c, d), f), ("and", (c, d), f, False)))
             if has_q:
                 items.append((f"{q} is {a}.", ("fact", people[1], a, False)))
                 items.append((f"{q} is not {goal}.", ("fact", people[1], goal, True)))
             base_ans = "yes"
         elif mode == "yes_1hop":
-            if r.random() < 0.5:
+            yr = r.random()
+            if yr < 0.40:
                 items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
-                items.append((fmt_rule("1", (a,), goal), ("1", a, None, goal, False)))
-                items.append((fmt_rule("and", (c, d), f), ("and", c, d, f, False)))
-            else:
+                items.append((fmt_rule("1", (a,), goal), ("1", (a,), goal, False)))
+                items.append((fmt_rule("and", (c, d), f), ("and", (c, d), f, False)))
+            elif yr < 0.75:
                 ab_order = (a, b) if r.random() < 0.5 else (b, a)
                 items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
                 items.append((f"{p} is {b}.", ("fact", people[0], b, False)))
-                items.append((fmt_rule("and", ab_order, goal), ("and", ab_order[0], ab_order[1], goal, False)))
-                items.append((fmt_rule("1", (c,), f, neg=True), ("1", c, None, f, True)))
+                items.append((fmt_rule("and", ab_order, goal), ("and", ab_order, goal, False)))
+                items.append((fmt_rule("1", (c,), f, neg=True), ("1", (c,), f, True)))
+            else:
+                # 3-premise conjunctive rule: a, b, c -> goal
+                abc_order = tuple(r.sample((a, b, c), 3))
+                items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
+                items.append((f"{p} is {b}.", ("fact", people[0], b, False)))
+                items.append((f"{p} is {c}.", ("fact", people[0], c, False)))
+                items.append((fmt_rule("and3", abc_order, goal), ("and3", abc_order, goal, False)))
+                items.append((fmt_rule("1", (d,), f, neg=True), ("1", (d,), f, True)))
             if has_q:
-                items.append((f"{q} is {c}.", ("fact", people[1], c, False)))
+                items.append((f"{q} is {d}.", ("fact", people[1], d, False)))
                 items.append((f"{q} is not {goal}.", ("fact", people[1], goal, True)))
             base_ans = "yes"
         elif mode == "no_direct":
             items.append((f"{p} is not {goal}.", ("fact", people[0], goal, True)))
-            items.append((fmt_rule("1", (a,), b), ("1", a, None, b, False)))
-            items.append((fmt_rule("and", (c, d), goal), ("and", c, d, goal, False)))
+            items.append((fmt_rule("1", (a,), b), ("1", (a,), b, False)))
+            items.append((fmt_rule("and", (c, d), goal), ("and", (c, d), goal, False)))
             if has_q:
                 items.append((f"{q} is {goal}.", ("fact", people[1], goal, False)))
                 items.append((f"{q} is {c}.", ("fact", people[1], c, False)))
             base_ans = "no"
         elif mode == "no_1hop":
-            if r.random() < 0.5:
+            nr = r.random()
+            if nr < 0.40:
                 items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
-                items.append((fmt_rule("1", (a,), goal, neg=True), ("1", a, None, goal, True)))
-                items.append((fmt_rule("and", (c, d), goal), ("and", c, d, goal, False)))
-            else:
+                items.append((fmt_rule("1", (a,), goal, neg=True), ("1", (a,), goal, True)))
+                items.append((fmt_rule("and", (c, d), goal), ("and", (c, d), goal, False)))
+            elif nr < 0.75:
                 ab_order = (a, b) if r.random() < 0.5 else (b, a)
                 items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
                 items.append((f"{p} is {b}.", ("fact", people[0], b, False)))
-                items.append((fmt_rule("and", ab_order, goal, neg=True), ("and", ab_order[0], ab_order[1], goal, True)))
-                items.append((fmt_rule("1", (c,), goal), ("1", c, None, goal, False)))
+                items.append((fmt_rule("and", ab_order, goal, neg=True), ("and", ab_order, goal, True)))
+                items.append((fmt_rule("1", (c,), goal), ("1", (c,), goal, False)))
+            else:
+                abc_order = tuple(r.sample((a, b, c), 3))
+                items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
+                items.append((f"{p} is {b}.", ("fact", people[0], b, False)))
+                items.append((f"{p} is {c}.", ("fact", people[0], c, False)))
+                items.append((fmt_rule("and3", abc_order, goal, neg=True), ("and3", abc_order, goal, True)))
+                items.append((fmt_rule("1", (d,), goal), ("1", (d,), goal, False)))
             if has_q:
                 items.append((f"{q} is {goal}.", ("fact", people[1], goal, False)))
-                items.append((f"{q} is {c}.", ("fact", people[1], c, False)))
+                items.append((f"{q} is {d}.", ("fact", people[1], d, False)))
             base_ans = "no"
         elif mode == "yes_or":
             hit = r.choice((c, d))
             ab_order = (a, b) if r.random() < 0.5 else (b, a)
             cd_order = (c, d) if r.random() < 0.5 else (d, c)
-            items.append((fmt_rule("and", ab_order, goal), ("and", ab_order[0], ab_order[1], goal, False)))
-            items.append((fmt_rule("or", cd_order, e), ("or", cd_order[0], cd_order[1], e, False)))
+            items.append((fmt_rule("and", ab_order, goal), ("and", ab_order, goal, False)))
+            items.append((fmt_rule("or", cd_order, e), ("or", cd_order, e, False)))
             if big and len(extra_props) >= 2:
                 g1 = extra_props[0]
-                items.append((fmt_rule("1", (e,), g1), ("1", e, None, g1, False)))
-                items.append((fmt_rule("1", (g1,), goal), ("1", g1, None, goal, False)))
+                items.append((fmt_rule("1", (e,), g1), ("1", (e,), g1, False)))
+                items.append((fmt_rule("1", (g1,), goal), ("1", (g1,), goal, False)))
             else:
-                items.append((fmt_rule("1", (e,), goal), ("1", e, None, goal, False)))
+                items.append((fmt_rule("1", (e,), goal), ("1", (e,), goal, False)))
             items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
             items.append((f"{p} is {hit}.", ("fact", people[0], hit, False)))
             if has_q:
@@ -3585,56 +3673,66 @@ def t_rules_branch(w):
             base_ans = "yes"
         elif mode == "yes_2lvl":
             bd_order = (b, d) if r.random() < 0.5 else (d, b)
-            items.append((fmt_rule("1", (a,), b), ("1", a, None, b, False)))
-            items.append((fmt_rule("1", (c,), d), ("1", c, None, d, False)))
-            items.append((fmt_rule("and", bd_order, goal), ("and", bd_order[0], bd_order[1], goal, False)))
+            items.append((fmt_rule("1", (a,), b), ("1", (a,), b, False)))
+            items.append((fmt_rule("1", (c,), d), ("1", (c,), d, False)))
+            items.append((fmt_rule("and", bd_order, goal), ("and", bd_order, goal, False)))
             items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
             items.append((f"{p} is {c}.", ("fact", people[0], c, False)))
             if has_q:
-                items.append((fmt_rule("1", (f,), goal, neg=True), ("1", f, None, goal, True)))
+                items.append((fmt_rule("1", (f,), goal, neg=True), ("1", (f,), goal, True)))
                 items.append((f"{q} is {f}.", ("fact", people[1], f, False)))
             base_ans = "yes"
         elif mode == "no_neg":
             two_step = r.random() < 0.5
             bc_order = (b, c) if r.random() < 0.5 else (c, b)
             if two_step:
-                items.append((fmt_rule("1", (a,), f), ("1", a, None, f, False)))
+                items.append((fmt_rule("1", (a,), f), ("1", (a,), f, False)))
                 if big and len(extra_props) >= 2:
                     g1 = extra_props[0]
-                    items.append((fmt_rule("1", (f,), g1), ("1", f, None, g1, False)))
-                    items.append((fmt_rule("1", (g1,), e), ("1", g1, None, e, False)))
+                    items.append((fmt_rule("1", (f,), g1), ("1", (f,), g1, False)))
+                    items.append((fmt_rule("1", (g1,), e), ("1", (g1,), e, False)))
                 else:
-                    items.append((fmt_rule("1", (f,), e), ("1", f, None, e, False)))
-                items.append((fmt_rule("1", (e,), goal, neg=True), ("1", e, None, goal, True)))
-                items.append((fmt_rule("and", bc_order, goal), ("and", bc_order[0], bc_order[1], goal, False)))
+                    items.append((fmt_rule("1", (f,), e), ("1", (f,), e, False)))
+                items.append((fmt_rule("1", (e,), goal, neg=True), ("1", (e,), goal, True)))
+                items.append((fmt_rule("and", bc_order, goal), ("and", bc_order, goal, False)))
                 items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
                 if has_q:
                     items.append((f"{q} is {b}.", ("fact", people[1], b, False)))
                     items.append((f"{q} is {c}.", ("fact", people[1], c, False)))
             else:
-                items.append((fmt_rule("1", (a,), e), ("1", a, None, e, False)))
-                items.append((fmt_rule("1", (e,), goal, neg=True), ("1", e, None, goal, True)))
-                items.append((fmt_rule("and", bc_order, goal), ("and", bc_order[0], bc_order[1], goal, False)))
+                items.append((fmt_rule("1", (a,), e), ("1", (a,), e, False)))
+                items.append((fmt_rule("1", (e,), goal, neg=True), ("1", (e,), goal, True)))
+                items.append((fmt_rule("and", bc_order, goal), ("and", bc_order, goal, False)))
                 items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
                 items.append((f"{p} is {b}.", ("fact", people[0], b, False)))
                 if has_q:
                     items.append((f"{q} is {c}.", ("fact", people[1], c, False)))
             base_ans = "no"
         else:  # unsaid
-            if r.random() < 0.55:
+            ur = r.random()
+            if ur < 0.40:
                 bc_order = (b, c) if r.random() < 0.5 else (c, b)
-                items.append((fmt_rule("1", (a,), b), ("1", a, None, b, False)))
-                items.append((fmt_rule("and", bc_order, goal), ("and", bc_order[0], bc_order[1], goal, False)))
-                items.append((fmt_rule("1", (d,), e, neg=True), ("1", d, None, e, True)))
+                items.append((fmt_rule("1", (a,), b), ("1", (a,), b, False)))
+                items.append((fmt_rule("and", bc_order, goal), ("and", bc_order, goal, False)))
+                items.append((fmt_rule("1", (d,), e, neg=True), ("1", (d,), e, True)))
                 items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
                 if has_q:
                     items.append((f"{q} is {c}.", ("fact", people[1], c, False)))
                     items.append((f"{q} is {d}.", ("fact", people[1], d, False)))
+            elif ur < 0.65:
+                # Unsatisfied 3-premise rule: p has a & b, lacks c!
+                abc_order = tuple(r.sample((a, b, c), 3))
+                items.append((fmt_rule("and3", abc_order, goal), ("and3", abc_order, goal, False)))
+                items.append((fmt_rule("1", (d,), e, neg=True), ("1", (d,), e, True)))
+                items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
+                items.append((f"{p} is {b}.", ("fact", people[0], b, False)))
+                if has_q:
+                    items.append((f"{q} is {c}.", ("fact", people[1], c, False)))
             else:
                 cd_order = (c, d) if r.random() < 0.5 else (d, c)
-                items.append((fmt_rule("1", (a,), b), ("1", a, None, b, False)))
-                items.append((fmt_rule("1", (b,), e), ("1", b, None, e, False)))
-                items.append((fmt_rule("or", cd_order, goal, neg=True), ("or", cd_order[0], cd_order[1], goal, True)))
+                items.append((fmt_rule("1", (a,), b), ("1", (a,), b, False)))
+                items.append((fmt_rule("1", (b,), e), ("1", (b,), e, False)))
+                items.append((fmt_rule("or", cd_order, goal, neg=True), ("or", cd_order, goal, True)))
                 items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
                 if has_q:
                     items.append((f"{q} is {r.choice((c, d))}.", ("fact", people[1], c, False)))
@@ -3644,21 +3742,21 @@ def t_rules_branch(w):
         if mode in ("yes_direct", "no_direct") and r.random() < 0.75:
             # Dead-end distractor facts on subject `p`: direct-fact check runs FIRST (2 passes) while ignoring distractors!
             items.append((f"{p} is {z0}.", ("fact", people[0], z0, False)))
-            items.append((fmt_rule("and", (z0, z1), z2), ("and", z0, z1, z2, False)))
+            items.append((fmt_rule("and", (z0, z1), z2), ("and", (z0, z1), z2, False)))
             dist_props.add(z0)
             if big or r.random() < 0.45:
                 items.append((f"{p} is {z3}.", ("fact", people[0], z3, False)))
                 dist_props.add(z3)
         elif mode in ("yes_1hop", "no_1hop") and r.random() < 0.65:
             items.append((f"{p} is {z0}.", ("fact", people[0], z0, False)))
-            items.append((fmt_rule("and", (z0, z1), z2), ("and", z0, z1, z2, False)))
+            items.append((fmt_rule("and", (z0, z1), z2), ("and", (z0, z1), z2, False)))
             dist_props.add(z0)
             if big:
                 items.append((f"{p} is {z3}.", ("fact", people[0], z3, False)))
                 dist_props.add(z3)
         elif mode in ("yes_2lvl", "no_neg") and (FIT or REACH) >= 10 and r.random() < 0.55:
             items.append((f"{p} is {z0}.", ("fact", people[0], z0, False)))
-            items.append((fmt_rule("and", (z0, z1), z2), ("and", z0, z1, z2, False)))
+            items.append((fmt_rule("and", (z0, z1), z2), ("and", (z0, z1), z2, False)))
             dist_props.add(z0)
 
         if big and len(extra_props) >= 8:
@@ -3668,11 +3766,11 @@ def t_rules_branch(w):
             items.append((f"{p3} is {x2}.", ("fact", people[2], x2, False)))
             items.append((f"{q} is {x4}.", ("fact", people[1], x4, False)))
             items.append((f"{q} is {x6}.", ("fact", people[1], x6, False)))
-            items.append((fmt_rule("1", (x0,), x1, subj=p3), ("1", x0, None, x1, False)))
-            items.append((fmt_rule("and", (x1, x2), x3, subj=p3), ("and", x1, x2, x3, False)))
-            items.append((fmt_rule("1", (x3,), f, neg=True, subj=p3), ("1", x3, None, f, True)))
-            items.append((fmt_rule("1", (x4,), x5, subj=q), ("1", x4, None, x5, False)))
-            items.append((fmt_rule("and", (x5, x6), x7, subj=q), ("and", x5, x6, x7, False)))
+            items.append((fmt_rule("1", (x0,), x1, subj=p3), ("1", (x0,), x1, False)))
+            items.append((fmt_rule("and", (x1, x2), x3, subj=p3), ("and", (x1, x2), x3, False)))
+            items.append((fmt_rule("1", (x3,), f, neg=True, subj=p3), ("1", (x3,), f, True)))
+            items.append((fmt_rule("1", (x4,), x5, subj=q), ("1", (x4,), x5, False)))
+            items.append((fmt_rule("and", (x5, x6), x7, subj=q), ("and", (x5, x6), x7, False)))
 
         r.shuffle(items)
         sents = [s for s, _ in items]
@@ -3690,8 +3788,8 @@ def t_rules_branch(w):
 
         def word_in(idx, word):
             s = sents[idx]
-            m = re.search(rf"\b{re.escape(word)}\b", s)
-            return m and _spot_word(w, prompt, starts[idx] + m.start(), word)
+            m = re.search(rf"\b{re.escape(word)}\b", s, re.IGNORECASE)
+            return m and _spot_word(w, prompt, starts[idx] + m.start(), s[m.start():m.end()], strip_cap=s[m.start()].isupper())
 
         def end_word(idx, word):
             s = sents[idx]
@@ -3713,12 +3811,11 @@ def t_rules_branch(w):
         for idx, (_, meta) in enumerate(items):
             if meta[0] == "fact":
                 continue
-            rk, x1, x2, y, neg = meta
-            rules_by_prem.setdefault(x1, []).append((idx, rk, x1, x2, y, neg))
-            if x2 is not None:
-                rules_by_prem.setdefault(x2, []).append((idx, rk, x1, x2, y, neg))
+            rk, prems, y, neg = meta
+            for pr in prems:
+                rules_by_prem.setdefault(pr, []).append((idx, rk, prems, y, neg))
             if rk == "1" and not neg:
-                gives_unary[y] = (idx, x1)
+                gives_unary[y] = (idx, prems[0])
 
         steps, spots = [people[0]], []
         solved = False
@@ -3745,7 +3842,8 @@ def t_rules_branch(w):
             while True:
                 steps.append(cur)
                 if cur == goal:
-                    spots.append(goal_q_spot)
+                    # Monotonic polarity invariant: positive goal confirms positive Q (`goal_q_spot`), contradicts negated Q (`NOWHERE`)!
+                    spots.append(NOWHERE if ask_neg else goal_q_spot)
                     solved = True
                     break
                 cand = rules_by_prem.get(cur, [])
@@ -3757,7 +3855,7 @@ def t_rules_branch(w):
                     spots.append(NOWHERE)
                     solved = True
                     break
-                r_idx, rk, x1, x2, y, neg = cand[0]
+                r_idx, rk, prems, y, neg = cand[0]
                 if rk in ("1", "or"):
                     spots.append(end_word(r_idx, y))
                     if neg:
@@ -3770,49 +3868,45 @@ def t_rules_branch(w):
                         break
                     cur = y
                 else:
-                    other = x2 if cur == x1 else x1
-                    spots.append(word_in(r_idx, other))
-                    steps.append(other)
-                    if other in p_fact_set:
-                        spots.append(end_word(r_idx, y))
-                        if neg:
-                            steps.append(f"not {y}")
-                            spots.append(goal_q_spot if (ask_neg and y == goal) else NOWHERE)
-                            if y != goal:
-                                steps.append("nothing")
-                                spots.append(NOWHERE)
-                            solved = True
-                            break
-                        cur = y
-                    elif other in gives_unary:
-                        g_idx, src = gives_unary[other]
-                        spots.append(word_in(g_idx, src))
-                        steps.append(f"{src} {other}")
-                        if src in p_fact_set:
-                            spots.append(end_word(r_idx, y))
-                            if neg:
-                                steps.append(f"not {y}")
-                                spots.append(goal_q_spot if (ask_neg and y == goal) else NOWHERE)
-                                if y != goal:
-                                    steps.append("nothing")
-                                    spots.append(NOWHERE)
-                                solved = True
-                                break
-                            cur = y
-                        else:
+                    others = [pr for pr in prems if pr != cur]
+                    all_ok = True
+                    for other in others:
+                        spots.append(word_in(r_idx, other))
+                        steps.append(other)
+                        if other in p_fact_set:
+                            continue
+                        if other in gives_unary:
+                            g_idx, src = gives_unary[other]
+                            spots.append(word_in(g_idx, src))
+                            steps.append(f"{src} {other}")
+                            if src in p_fact_set:
+                                continue
+                            all_ok = False
                             if fi + 1 < len(p_facts):
                                 break
                             spots.append(NOWHERE)
                             solved = True
                             break
-                    else:
                         spots.append(NOWHERE)
                         steps.append(f"nothing {other}")
+                        all_ok = False
                         if fi + 1 < len(p_facts):
                             break
                         spots.append(NOWHERE)
                         solved = True
                         break
+                    if not all_ok:
+                        break
+                    spots.append(end_word(r_idx, y))
+                    if neg:
+                        steps.append(f"not {y}")
+                        spots.append(goal_q_spot if (ask_neg and y == goal) else NOWHERE)
+                        if y != goal:
+                            steps.append("nothing")
+                            spots.append(NOWHERE)
+                        solved = True
+                        break
+                    cur = y
             if solved:
                 break
 
@@ -3834,7 +3928,7 @@ def t_world_track(w):
     room = _room(w)
     if r.random() < 0.45:
         # ---- Mode A: entity + object movement + neg/maybe ----
-        if r.random() < 0.22:
+        if r.random() < 0.28:
             while True:
                 people_raw = r.sample(w.open("name", PEOPLE), 3)
                 people = [cap(x) for x in people_raw]
@@ -4126,6 +4220,7 @@ def t_world_track(w):
         actors = [cap(x) for x in r.sample(w.open("name", PEOPLE), 2)]
         decl_ops = r.random() < 0.45
         state = {k: [] for k in keys}
+        rem_hist = {k: [] for k in keys}  # chronological removals/empties on container k: (tag_txt, si, v_off, vw, k_off, k_txt)
         item_loc = {}
         item_gone = {}
         last_empty = {}
@@ -4178,7 +4273,7 @@ def t_world_track(w):
 
         spare = list(items[it_idx:])
         touched = set()
-        n_ops = 0 if r.random() < 0.20 else (r.randint(1, 7) if big else r.randint(1, 4))
+        n_ops = 0 if r.random() < 0.08 else (r.randint(1, 7) if big else r.randint(1, 4))
         for _ in range(n_ops):
             non_empty = [k for k in keys if state[k]]
             choices = []
@@ -4241,12 +4336,15 @@ def t_world_track(w):
                         s = f"Move the {a0} and the {a1} from {src_s} to {dst_s}"
                     si = len(segs)
                     segs.append((s, ". "))
+                    src_off = s.index(src_s) + src_s.rindex(src)
                     dst_off = s.rindex(dst)
                     for it in (a0, a1):
                         state[dst].append((it, si, s.index(f"the {it}") + 4, dst_off))
                         item_loc[it] = (dst, si, dst_off)
+                        rem_hist[dst] = [e for e in rem_hist[dst] if e[0] != f"not {it}"]
+                        rem_hist[src].append((f"not {it}", si, v_off, vw, src_off, src))
                     if not state[src]:
-                        last_empty[src] = (si, v_off, vw)
+                        last_empty[src] = (si, v_off, vw, src_off, src)
                 else:
                     entry = r.choice(state[src])
                     it = entry[0]
@@ -4267,11 +4365,14 @@ def t_world_track(w):
                             s = f"Shift the {it} out of {src_s} into {dst_s}"
                     si = len(segs)
                     segs.append((s, ". "))
+                    src_off = s.index(src_s) + src_s.rindex(src)
                     dst_off = s.rindex(dst)
                     state[dst].append((it, si, s.index(f"the {it}") + 4, dst_off))
                     item_loc[it] = (dst, si, dst_off)
+                    rem_hist[dst] = [e for e in rem_hist[dst] if e[0] != f"not {it}"]
+                    rem_hist[src].append((f"not {it}", si, v_off, vw, src_off, src))
                     if not state[src]:
-                        last_empty[src] = (si, v_off, vw)
+                        last_empty[src] = (si, v_off, vw, src_off, src)
             elif op == "remove":
                 src = r.choice(non_empty)
                 touched.add(src)
@@ -4295,11 +4396,13 @@ def t_world_track(w):
                             vw, s = "Pull", f"Pull the {a0} and the {a1} from {src_s}"
                     si = len(segs)
                     segs.append((s, ". "))
+                    src_off = s.rindex(src)
                     for it in (a0, a1):
                         item_loc.pop(it, None)
                         item_gone[it] = ("removed", si, v_off, vw)
+                        rem_hist[src].append((f"not {it}", si, v_off, vw, src_off, src))
                     if not state[src]:
-                        last_empty[src] = (si, v_off, vw)
+                        last_empty[src] = (si, v_off, vw, src_off, src)
                 else:
                     entry = r.choice(state[src])
                     it = entry[0]
@@ -4318,10 +4421,12 @@ def t_world_track(w):
                             vw, s = "Take", f"Take the {it} out of {src_s}"
                     si = len(segs)
                     segs.append((s, ". "))
+                    src_off = s.rindex(src)
                     item_loc.pop(it, None)
                     item_gone[it] = ("removed", si, v_off, vw)
+                    rem_hist[src].append((f"not {it}", si, v_off, vw, src_off, src))
                     if not state[src]:
-                        last_empty[src] = (si, v_off, vw)
+                        last_empty[src] = (si, v_off, vw, src_off, src)
             else:
                 src = r.choice(non_empty)
                 touched.add(src)
@@ -4334,11 +4439,13 @@ def t_world_track(w):
                     s = f"{vw} {src_s}"
                 si = len(segs)
                 segs.append((s, ". "))
+                src_off = s.rindex(src)
                 for it, p_si, _, p_k_off in state[src]:
                     item_loc.pop(it, None)
                     item_gone[it] = ("emptied", src, p_si, p_k_off, si, v_off, vw)
                 state[src] = []
-                last_empty[src] = (si, v_off, vw)
+                rem_hist[src] = [("empty", si, v_off, vw, src_off, src)]
+                last_empty[src] = (si, v_off, vw, src_off, src)
 
         parts = []
         starts = []
@@ -4406,8 +4513,8 @@ def t_world_track(w):
                         NOWHERE,
                     ]))
             answer = yn(yes)
-        else:  # list contents of a container — when mutated, query a touched container 78% of the time (kills initial-state shortcut!)
-            pool_ks = [kk for kk in keys if kk in touched] if (touched and r.random() < 0.78) else keys
+        else:  # list contents of a container — 55% touched, 45% untouched so `<eot>` learns to ignore unrelated Move/Put ops on other containers!
+            pool_ks = [kk for kk in keys if kk in touched] if (touched and r.random() < 0.55) else keys
             buckets = {}
             for kk in pool_ks:
                 buckets.setdefault(min(len(state[kk]), 3), []).append(kk)
@@ -4417,15 +4524,39 @@ def t_world_track(w):
             else:
                 k = r.choice(buckets[r.choice(non_empty_b)])
             prompt = ask(w, "in c", c_label[k], body=body, capital=0.5)
+
+            def _op_span(si_x, v_off_x, vw_x, k_off_x, k_txt_x):
+                sp0 = _spot_word(w, prompt, starts[si_x] + v_off_x, vw_x, strip_cap=(v_off_x == 0))
+                sp1 = _spot_word(w, prompt, starts[si_x] + k_off_x, k_txt_x)
+                return (sp0[0], sp1[1]) if (sp0 and sp1 and sp0[0] <= sp1[1]) else sp0
+
             held_items = state[k]
+            rems = rem_hist[k][-2:]
             if not held_items:
-                si, w_off, w_txt = last_empty[k]
+                le = last_empty[k]
                 answer = "nothing"
-                chains.append((0, [k, "nothing"], [_spot_word(w, prompt, starts[si] + w_off, w_txt, strip_cap=True), NOWHERE]))
+                if len(le) == 5:
+                    si, w_off, w_txt, k_off_e, k_txt_e = le
+                    sp_e = _op_span(si, w_off, w_txt, k_off_e, k_txt_e)
+                    if rems and rems[-1][0].startswith("not "):
+                        chains.append((0, [k, rems[-1][0], "nothing"], [sp_e, NOWHERE, NOWHERE]))
+                    else:
+                        chains.append((0, [k, "nothing"], [sp_e, NOWHERE]))
+                else:
+                    si, w_off, w_txt = le
+                    chains.append((0, [k, "nothing"], [_spot_word(w, prompt, starts[si] + w_off, w_txt, strip_cap=True), NOWHERE]))
             else:
                 answer = " and ".join(f"the {x[0]}" for x in held_items)
                 item_spots = [_spot_word(w, prompt, starts[x[1]] + x[2], x[0]) for x in held_items]
-                chains.append((0, [k, held_items[0][0]], [item_spots[0], NOWHERE]))
+                # Mutation-aware trace at token 0: explicitly eliminate recent removals/empties on container `k` before first survivor!
+                steps0, spots0 = [k], []
+                for tag_txt, r_si, r_voff, r_vw, r_koff, r_ktxt in rems:
+                    spots0.append(_op_span(r_si, r_voff, r_vw, r_koff, r_ktxt))
+                    steps0.append(tag_txt)
+                spots0.append(item_spots[0])
+                steps0.append(held_items[0][0])
+                spots0.append(NOWHERE)
+                chains.append((0, steps0, spots0))
                 search_from = 0
                 for k_i, x in enumerate(held_items):
                     it_name = x[0]
@@ -4433,13 +4564,15 @@ def t_world_track(w):
                     search_from = char_pos + len(it_name)
                     at_k = place(w, answer, char_pos, it_name)
                     if at_k:
-                        prev_key = k if k_i == 0 else held_items[k_i - 1][0]
+                        # Lock container key `k` into every item & transition thought (`f"{k} {prev}"`) to prevent cross-box drift!
+                        prev_key = k if k_i == 0 else f"{k} {held_items[k_i - 1][0]}"
                         chains.append((at_k[0], [prev_key, it_name], [item_spots[k_i], NOWHERE]))
                         nxt_at = at_k[1] + 1
+                        cur_key = f"{k} {it_name}"
                         if k_i + 1 < len(held_items):
-                            chains.append((nxt_at, [k, held_items[k_i + 1][0]], [item_spots[k_i + 1], NOWHERE]))
+                            chains.append((nxt_at, [cur_key, held_items[k_i + 1][0]], [item_spots[k_i + 1], NOWHERE]))
                         else:
-                            chains.append((nxt_at, [k, "nothing"], [NOWHERE, NOWHERE]))
+                            chains.append((nxt_at, [cur_key, "nothing"], [NOWHERE, NOWHERE]))
 
         if len(w.tok) and len(w.tok.enc(prompt)) > room:
             continue
@@ -4709,6 +4842,14 @@ def t_grid_steps(w):
         by_edge = {item[1]: (idx, item[2], item[3], item[4], item[5], item[6], item[7], item[8])
                    for idx, item in enumerate(edge_items) if item[1] is not None}
 
+        q_a_at = mention(w, 0)
+        q_a_spot = None
+        if q_a_at is not None:
+            q_start = len(prompt) - len(w.q[2])
+            end_raw = chain[-1]
+            end_txt = cap(end_raw) if ent_mode == "name" else end_raw
+            q_a_spot = _spot_word(w, prompt, q_start + q_a_at + len(q_a) - len(end_txt), end_txt, strip_cap=(ent_mode == "name"))
+
         steps, spots = [], []
         for i in range(hops):
             si, u, v, inv, u_off, v_off, d_off, dw = by_edge[i]
@@ -4726,7 +4867,8 @@ def t_grid_steps(w):
             else:
                 spots.append(None)
             steps.append(f"{x1}{y1}")
-            spots.append(QUIET if i == hops - 1 else sp_v)
+            # Final hop confirms arrival by pointing at target `q_a` in the question (fixes wandering past arrival!)
+            spots.append(q_a_spot if i == hops - 1 else sp_v)
 
         dir_thought = true_dir.replace("-", " ")
         steps.append(dir_thought)
@@ -5007,6 +5149,10 @@ def t_rel_compose(w):
             m = re.search(rf"\b{re.escape(word)}\b", s)
             return m and _spot_word(w, prompt, starts[si] + m.start(), word, strip_cap=strip_cap)
 
+        q_first_at = mention(w, 0)
+        q_first_spot = (None if q_first_at is None else
+                        _spot_word(w, prompt, len(prompt) - len(w.q[2]) + q_first_at, q_first, strip_cap=True))
+
         steps, spots = [], []
         if rev_rels is not None:
             for step_i in range(hops):
@@ -5024,11 +5170,9 @@ def t_rel_compose(w):
                 base = c_now.split("-")[0]
                 steps.append(f"{name_key(names_low[ek], single=True)} {base}")
                 if step_i == hops - 1:
+                    spots.append(q_first_spot)
                     if "-" in c_now:
-                        spots.append(QUIET)
                         steps.append(f"in {base}")
-                        spots.append(NOWHERE)
-                    else:
                         spots.append(NOWHERE)
                 else:
                     spots.append(sp_u)
@@ -5048,11 +5192,9 @@ def t_rel_compose(w):
                 base = c_now.split("-")[0]
                 steps.append(f"{name_key(names_low[i + 1], single=True)} {base}")
                 if i == hops - 1:
+                    spots.append(q_first_spot)
                     if "-" in c_now:
-                        spots.append(QUIET)
                         steps.append(f"in {base}")
-                        spots.append(NOWHERE)
-                    else:
                         spots.append(NOWHERE)
                 else:
                     spots.append(sp_v)
@@ -5100,9 +5242,10 @@ def t_story_pick(w):
         else:
             sents = [s0, s1, s2, s3, s4]
 
+        core_off = 0
         if long_dm:
-            # Append 12-15 rich continuation sentences about unrelated later scenes (~210-270 tok) so s0..s4
-            # fold into `dM` (>256 tok before <asst>) without contradicting any fact in s0..s4!
+            # Place 12-14 rich continuation sentences around the core story (~210-270 tok) so evidence sits at
+            # start (45%, chunk 0 OOW), early-mid (35%, chunk 0/1 OOW), or late-mid (20%, deep in-window search)!
             p4, p5 = ppl[4], ppl[5]
             foods = r.sample(("bread", "fruit", "tea", "soup", "cake", "cheese", "apple", "honey", "milk"), 5)
             gear = r.sample(("coat", "hat", "boots", "gloves", "blanket", "towel", "rope", "bell", "book", "note"), 5)
@@ -5125,7 +5268,16 @@ def t_story_pick(w):
                 f"At the end of the long day, {p4} looked back toward the calm water and listened to the soft wind.",
             ]
             r.shuffle(filler)
-            sents.extend(filler[:r.randint(12, 14)])
+            picked = filler[:r.randint(12, 14)]
+            pos_r = r.random()
+            if pos_r < 0.45:
+                n_pre_f = 0
+            elif pos_r < 0.80:
+                n_pre_f = r.randint(3, 5)
+            else:
+                n_pre_f = r.randint(6, 8)
+            core_off = n_pre_f
+            sents = picked[:n_pre_f] + sents + picked[n_pre_f:]
 
         body = " ".join(sents) + " "
         starts, off = [], 0
@@ -5133,15 +5285,17 @@ def t_story_pick(w):
             starts.append(off)
             off += len(s) + 1
 
-        q_type = r.choice(("who", "where", "what", "color", "why"))
-        if q_type == "why" and not big:
-            # Drop unused sentence for `why` in 1-chunk mode so 4 full `Because ...` options fit comfortably under 120 tok!
+        q_pool = ("who", "where", "what", "color", "why", "sent", "synth") if big else ("who", "where", "what", "color", "why", "sent")
+        q_type = r.choice(q_pool)
+        if q_type in ("why", "sent") and not big:
+            # Drop unused sentence in 1-chunk mode so 4 full clause/sentence options fit comfortably under 120 tok!
             sents = [s0, s2, s3, s4]
             body = " ".join(sents) + " "
             starts, off = [], 0
             for s in sents:
                 starts.append(off)
                 off += len(s) + 1
+        synth_hops = None
         if q_type == "who":
             who_i = r.choice((0, 1, 2))
             q_txt = f"Who carried the {cols[who_i]} {items[who_i]}?" if who_i == 1 else (
@@ -5150,7 +5304,7 @@ def t_story_pick(w):
             gold = ppl[who_i]
             anchor = items[who_i]
             key_w = ppl_raw[who_i]
-            ev_si = (0, 1, 3)[who_i]
+            ev_si = core_off + (0, 1, 3)[who_i]
             ev_txt, ev_strip = ppl[who_i], True
         elif q_type == "where":
             who_i = r.choice((0, 1, 2))
@@ -5161,7 +5315,7 @@ def t_story_pick(w):
             gold = places[who_i]
             anchor = ppl_raw[who_i]
             key_w = gold
-            ev_si = (0, 1, 3)[who_i]
+            ev_si = core_off + (0, 1, 3)[who_i]
             ev_txt, ev_strip = gold, False
         elif q_type == "what":
             who_i = r.choice((0, 1, 2))
@@ -5175,7 +5329,7 @@ def t_story_pick(w):
                 gold = items[who_i]
             anchor = ppl_raw[who_i]
             key_w = items[who_i]
-            ev_si = (0, 1, 3)[who_i]
+            ev_si = core_off + (0, 1, 3)[who_i]
             ev_txt, ev_strip = items[who_i], False
         elif q_type == "color":
             who_i = r.choice((0, 1, 2))
@@ -5184,8 +5338,65 @@ def t_story_pick(w):
             gold = cols[who_i]
             anchor = items[who_i]
             key_w = gold
-            ev_si = (0, 1, 3)[who_i]
+            ev_si = core_off + (0, 1, 3)[who_i]
             ev_txt, ev_strip = gold, False
+        elif q_type == "sent":
+            # Full-sentence 5-9 word MC options (mirrors MCTest's multi-word clause options)
+            if big and r.random() < 0.50:
+                q_txt = f"What did {ppl[2]} plan to do after the trip?"
+                opts = [
+                    f"Share the {items[2]} with {ppl[1]}.",
+                    f"Share the {items[0]} with {ppl[0]}.",
+                    f"Share the {items[1]} with {ppl[3]}.",
+                    f"Share the {items[3]} with {ppl[2]}.",
+                ]
+                gold = opts[0]
+                anchor = ppl_raw[2]
+                key_w = ppl_raw[1]
+                ev_si = core_off + 6
+                ev_txt, ev_strip = ppl[1], True
+            else:
+                q_txt = f"What did {ppl[0]} take on the walk?"
+                opts = [
+                    f"Carried a {cols[0]} {items[0]} to the {places[0]}.",
+                    f"Carried a {cols[1]} {items[1]} to the {places[1]}.",
+                    f"Carried a {cols[2]} {items[2]} to the {places[2]}.",
+                    f"Carried a {cols[3]} {items[3]} to the {places[3]}.",
+                ]
+                gold = opts[0]
+                anchor = ppl_raw[0]
+                key_w = places[0]
+                ev_si = core_off + 0
+                ev_txt, ev_strip = places[0], False
+        elif q_type == "synth":
+            # 2-sentence multi-hop narrative synthesis (resolves person in s0/s3 -> links to s5/s6!)
+            if r.random() < 0.50:
+                q_txt = f"What did the one with the {cols[0]} {items[0]} see before lunch?"
+                opts = [
+                    f"a {cols[3]} {animals[0]}",
+                    f"a {cols[1]} {animals[1]}",
+                    f"a {cols[2]} {animals[2]}",
+                    f"a {cols[0]} {animals[3]}",
+                ]
+                gold = opts[0]
+                synth_hops = (
+                    (items[0], core_off + 0, ppl[0], True),
+                    (ppl_raw[0], core_off + 5, animals[0], False),
+                    animals[0],
+                )
+                ev_si, ev_txt, ev_strip = core_off + 5, animals[0], False
+                anchor, key_w = ppl_raw[0], animals[0]
+            else:
+                q_txt = f"Who did the one from the {places[2]} want to share the {items[2]} with?"
+                opts = [ppl[0], ppl[1], ppl[2], ppl[3]]
+                gold = ppl[1]
+                synth_hops = (
+                    (places[2], core_off + 3, ppl[2], True),
+                    (ppl_raw[2], core_off + 6, ppl[1], True),
+                    ppl_raw[1],
+                )
+                ev_si, ev_txt, ev_strip = core_off + 6, ppl[1], True
+                anchor, key_w = ppl_raw[2], ppl_raw[1]
         else:  # why (full `Because ...` clause answer!)
             who_i = r.choice((0, 1, 2))
             q_txt = (f"Why did {ppl[0]} stop at the {places[0]}?" if who_i == 0 else
@@ -5195,7 +5406,7 @@ def t_story_pick(w):
             gold = opts[who_i]
             anchor = ppl_raw[who_i]
             key_w = reasons[who_i][0]
-            ev_si = (1, 3, 2)[who_i] if not big else (2, 4, 3)[who_i]
+            ev_si = (1, 3, 2)[who_i] if not big else core_off + (2, 4, 3)[who_i]
             ev_txt = reasons[who_i][1].split()[-1]
             ev_strip = False
 
@@ -5209,9 +5420,17 @@ def t_story_pick(w):
         if len(w.tok) and len(w.tok.enc(prompt)) > room_eff:
             continue
 
-        # Locate evidence span in story and matching option span in question
-        m_ev = re.search(rf"\b{re.escape(ev_txt)}\b", sents[ev_si])
-        sp_ev = m_ev and _spot_word(w, prompt, starts[ev_si] + m_ev.start(), ev_txt, strip_cap=ev_strip)
+        # Locate evidence span(s) in story and matching option span in question
+        def _win_spot(si_x, txt_x, strip_x):
+            m_x = re.search(rf"\b{re.escape(txt_x)}\b", sents[si_x])
+            sp_x = m_x and _spot_word(w, prompt, starts[si_x] + m_x.start(), txt_x, strip_cap=strip_x)
+            if long_dm and w.at:
+                pos, chunk = w.at
+                pred_pos = pos + len(w.tok.enc(prompt)) + 1
+                base = max((pred_pos // chunk) - 1, 0) * chunk
+                return sp_x if (sp_x and pos + sp_x[0] + 1 >= base) else NOWHERE
+            return sp_x
+
         q_start = len(prompt) - len(w.q[2])
         opt_search = prompt.index(": ", q_start) + 2
         opt_at = prompt.index(gold, opt_search)
@@ -5226,10 +5445,24 @@ def t_story_pick(w):
             base = max((pred_pos // chunk) - 1, 0) * chunk
             if not sp_match or pos + sp_match[0] + 1 < base:
                 continue
-            # When the evidence lies strictly before the 2-chunk window, point NOWHERE so the model uses `dM` overlay!
-            sp_ev_use = sp_ev if (sp_ev and pos + sp_ev[0] + 1 >= base) else NOWHERE
-        else:
-            sp_ev_use = sp_ev
+
+        if synth_hops is not None:
+            (h0_w, h0_si, h0_txt, h0_st), (h1_w, h1_si, h1_txt, h1_st), final_k = synth_hops
+            sp0 = _win_spot(h0_si, h0_txt, h0_st)
+            sp1 = _win_spot(h1_si, h1_txt, h1_st)
+            if sp0 and sp1 and sp_match and fits(3):
+                think(w, [h0_w, h1_w, final_k], at=0, spots=[sp0, sp1, sp_match])
+                if " " in gold:
+                    at_k = place(w, gold, gold.rindex(ev_tok_in_opt), ev_tok_in_opt)
+                    if at_k and sp_opt_key:
+                        if not long_dm or (w.at and w.at[0] + sp_opt_key[0] + 1 >= max(((w.at[0] + len(w.tok.enc(prompt)) + 1 + at_k[0]) // w.at[1]) - 1, 0) * w.at[1]):
+                            think(w, [final_k], at=at_k[0], spots=[sp_opt_key])
+                return prompt, say(gold)
+            if not len(w.tok):
+                return prompt, say(gold)
+            continue
+
+        sp_ev_use = _win_spot(ev_si, ev_txt, ev_strip)
 
         if sp_ev_use and sp_match and fits(2):
             think(w, [anchor, key_w], at=0, spots=[sp_ev_use, sp_match])

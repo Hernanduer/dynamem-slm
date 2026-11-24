@@ -14,11 +14,13 @@ here: see `README.md` and `tools/pm.sh resume`.
 
 (From the README's opening, as it stood on 18 November, extended with adopted milestones.)
 
-From 23 November (`main`, tag `slm-v4`, D193), the full adopted stack is **1,420,504** base weights (+20,400 over the 20 November design; +3,072 / +0.22% over `slm-v3-t7`):
+From 24 November (`main`, `v6` adopted, D199), the full adopted stack is **1,443,976** base weights at default MLP widths (`384/512/384`) or **2,279,560** base weights with `2x` MLPs (`--mlp 768 --loop-mlp 1024 --coda-mlp 768`, `+835,584`, user directive D198):
 - `1,400,104` — 20 November design (`d=192`, `dk=160`, squared ReLU, 2 prelude / 2 looped / 1 coda blocks, split 80-dim word table; D143).
 - `1,404,343` (+4,239) — 22 November U4b + mHC4 (`--anchor` +192, `--lanes 4` +4,047; commit `d322da8`, D183).
 - `1,417,432` (+13,089) — 23 November Loop-3 (`--halt-delta` +193, `--step-gate 16` +6,336, `--attn-gate` +5,018, `--v-res` +6, `--pre-canon` +1,536; `--halt-best`, `--loop-mid-kv`, `--explore-mode p2` add 0 weights; commit `fa831f6`, adopted with Tier 4 v7 in `d53ae00`, tag `slm-v3-t7`, D188).
 - `1,420,504` (+3,072) — 23 November `v4/delib` (`--step-gate-dx` +3,072; `--gate-drop`, `--calm-focus`, `--rand-is`, `--swa-cooldown`/`--swa-from`, and `carry_partial` add 0 weights; adopted on `main` `8c77b55`, tag `slm-v4`, D193).
+- `1,420,696` (+192; `2,256,280` with `2x` MLPs `768/1024/768`) — 23 November `v5/reasoning` (`--point-mid` +192; Tier 4 v10, prose comparatives, zero-copy `mix6`, `--mlp`/`--loop-mlp`/`--coda-mlp` flags; adopted on `main` `92158dc`, D198).
+- `1,443,976` (+23,280; `2,279,560` with `2x` MLPs `768/1024/768`) — 24 November `v6` (`--lanes 8 --lane-k 4` sparse xHC +10,800 over `--lanes 4`, `--pass-attn 32` Fast Cached `H=4` Pass-AttnRes +12,480, plus Tier 4 v11 D105-clean reasoning upgrades; D199).
 
 Before the 20 November design: `1,014,024` (20 November, E1 + E2 `--mem-gate` +169, `b4a2281`); `1,013,855` (19 November, split word table +9,728, D109):
 idea of 48 numbers and a name tag of 32 made from its spelling) costs 9,728: 16 more numbers a row
@@ -3442,6 +3444,28 @@ run, is slow on 3 of 4 laps; base2 sits with the earlier round's 180.5-182.5), s
 nothing the laps can see: the overlap is too small a part of a step. Only all + B2 is ahead in both runs, by about 4%,
 inside this round's base spread and outside the earlier round's 2%. Adopted the same evening without more laps (D181: "Adopt
 them, no need for more tests."): v2/mix-near merged into v2/mix, B2 on by default (`--no-thin-near-step`, `SLM_TRITON=0`: off).
+
+**`slm-v5-26k` (`2.26M`, 26,000 steps) and `v6` reasoning + `xHC` + Fast Cached Pass-AttnRes (24 November; notes N381–N386; D198–D199).**
+Full fresh `0 -> 26,000` WSD + Stage-3 SWA run `slm-v5-26k` (`2,256,280` base = `768/1024/768` + `--point-mid`, frozen `runs/diag/slm-v5/` `92158dc`, local RTX 4080, 1h 50m, peak 5.0–6.0 GB, clean 16k snapshot `runs/slm-v5-16k/`; N381) swept every axis over `slm-v4-26k` (`1.42M`):
+- Core `eval`: `98.09% -> 98.82%` (`logic 97.83% -> 98.84%`, `mem/far 94.59% -> 100.0%`, `tools 96.4% -> 97.3%`, `english 100.0%`, `0.0` drift); `REACH=24`: `1-3 99.9/99.1`, `4-7 99.4/99.4`, `8-11 97.1/97.1`, `12-15 100/100`, `16+ 100/94.1`.
+- Tier 3: `word_math 84.7% -> 86.7%` (`end 88.0%`, `3s 76.6% -> 87.2%`), `mem_math 88.6% -> 95.9%` (`expr 98.6%, last 100%`). Tier 4 v10 held: `84.4%` (`rules_branch 98.9%, rel_compose 90.9%, world_track 85.2%, story_pick 81.0%, grid_steps 65.6%`).
+- Open text (19 sources pooled): `0.9148 -> 0.9038 bpc` (`-0.0110 bpc`, stories `0.730 bpc`); silent muted gated: `85.5% -> 88.6%` (`end 89.0%`).
+- Outside (D105 test-only): **ProofWriter `39.8% -> 54.0% (0.980)` ATH** (`CWA-d1 100%, CWA-d3 100%, >256 OOW 60%`), **bAbI `54.2% -> 61.7% (end 64.2%, 2p 69.2/70.0%)`**, **MCTest `34.2% (2.530 -> 2.507, 2p 35.8% [2.202])`**, **StepGame `9.0% -> 16.0% (2.681)`**, **CLUTRR `2.2% -> 16.7/18.9% (end 17.8/20.0%)`**, **Boxes `32.5% -> 34.2% (end 35.0%)`**. Chat probe: `prose_cmp 10/10`, `arith 3/3`. Decode (`B=16`, `1p/4p/g`): `7.21 / 15.64 / 9.66 ms`.
+
+Eight controlled `16k -> 18k` SWA A/B smokes off `runs/slm-v5-16k/` (`E082`, N382–N386; `0/2,500` D105 overlap, `0` OOV) isolated `v6` Tier 4 v11 fixes (ProofWriter monotonic polarity/bare-plurals/3-prem/`fit big`, StepGame/CLUTRR target-in-Q arrival pointers, Boxes mutation-elimination + container-locked keys + untouched-box `<eot>` fix, MCTest multi-pos `long_dm` + `sent`/`synth`), sparse `xHC` lanes (`--lanes 8 --lane-k 4`, non-destructive `-2.0` new-lane warm-start bias), and Fast Cached `H=4` Pass-AttnRes (`--pass-attn 32`, packing `[h_norm, ares_k(h_norm)]`, `0` extra RMSNorms, `6x` fewer `ares_k` matmuls):
+
+| `16k->18k` SWA (`runs/slm-v5-16k/`) | Base weights | `eval / logic` (`far`) | `R24 12-15` \| `16+` | `T3 WM / MM` | `T4 held` | ProofWriter (`NLL`) | bAbI (`NLL`) | MCTest (`NLL, 2p`) | StepGame (`NLL`) | CLUTRR (`NLL`) | Boxes (`NLL`) | Train tok/s (steady) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v6-ctrl` (`slm-v5`) | `2,256,280` | `97.41 / 96.68` (`97.3`) | `97/94` \| `100/71` | `80.1 / 77.0` | `77.8%` | `40.7% (0.81)` | `69.2% (0.74)` | `33.3% (2.23, 2.11)` | `5/9% (2.56)` | `16/19% (4.50)` | `28.3% (3.74)` | `137-154k` |
+| `v6-data` (Tier 4 v11) | `2,256,280` | `97.53 / 96.24` (`100`) | `100/94` \| `94/59` | `78.5 / 82.9` | **81.3%** | `39.8% (1.03)` | **74.2%** `(0.71)` | `33.3% (2.10, 2.01)` | `13/15% (2.43)` | `17/23% (3.58)` | `35.8% (3.62)` | `117-140k` |
+| `v6-xhc` (`l=8,k=3,b=0`) | `2,267,080` | `96.96 / 94.94` (`97.3`) | `94/79` \| `71/29` | `81.6 / 81.6` | `78.5%` | **48.7%** `(0.84)` | `73.3% (0.70)` | `33.3% (2.09, 1.98)` | `17/18% (2.06)` | `17/20% (3.72)` | `31.7%` (**3.02**) | `114-138k` |
+| `v6-mhc8` (`l=8,k=0`) | `2,267,080` | `97.36 / 96.39` (`97.3`) | `97/94` \| **100/82** | `79.8 / 84.2` | `77.9%` | `41.6% (1.00)` | `68.3% (0.71)` | `33.3%` (**2.02, 1.87**) | `13/12% (2.40)` | `16/19% (3.92)` | `22.5% (3.57)` | `91-145k` |
+| `v6-xhc4` (`l=8,k=4,b=-2`) | `2,267,080` | **97.70** `/ 96.53` (`100`) | `100/88` \| `100/59` | **83.4** `/ 81.6` | `78.8%` | `40.7% (1.07)` | `71.7% (0.65)` | `30.0% (2.22, 2.15)` | `16/13% (2.16)` | **24/28%** `(3.69)` | `31.7% (3.31)` | `98-112k` |
+| `v6-ares` (`pa=32,H=6`) | `2,268,760` | `97.58 / 96.39` (`97.3`) | `100/94` \| `94/76` | `80.4 / 82.9` | `80.0%` | `40.7% (0.86)` | `71.7% (0.68)` | `29.2% (2.16, 2.04)` | `17/18% (2.31)` | `21/23% (3.97)` | `32.5% (3.49)` | `90-110k` |
+| `v6-ares-fast` (`pa=32,H=4`) | `2,268,760` | `97.53 / 96.24` (`100`) | `88/82` \| `100/76` | `73.6 / 84.2` | `79.7%` | `46.9%` (**0.81**) | `71.7% (0.80)` | `34.2% (2.15, 2.05)` | **20/16% (2.04)** | `18/19% (4.35)` | `28.3% (3.90)` | `116-131k` |
+| **`v6-combo`** (`l=8,k=4,pa=32`) | `2,279,560` | **97.70 / 96.82** (`100`) | `94/88` \| `100/71` | `82.8` / **85.5** | `81.2%` | `42.5% (1.05)` | `71.7%` (**0.50**) | **35.0%** `(2.12, 1.97)` | `14/14% (2.13)` | `20/23% (3.86)` | **39.2%** `(3.52)` | **124-140k** |
+
+Undisturbed 3-lap median decode (`B=16`, `1p / 4p / gated` ms): `v6-data` `8.26 / 18.01 / 11.27`, `v6-xhc4` `8.05 / 17.24 / 11.59` (`0 ms`), `v6-ares-fast` `7.74 / 18.42 / 12.31` (`+0.41 ms / +2.3%` on `4p`, down from `+6.4 ms` on uncached `H=6`); `v6-combo` `6.24 / 15.65 / 9.53 ms` (peak `6.5 GB`, `0.0` drift across all tasks).
 
 **`v4/delib`: gain-guided open-text deliberation, `slm-v4` (26,000 steps), and Stage-3 SWA (23 November; branch `v4/delib` adopted on `main` `8c77b55`, tag `slm-v4`; notes N362–N370; D191–D193).**
 Probing `slm-v3-t7` (`14k -> 26k`, N362) traced open-text deliberation collapse to a chicken-and-egg equilibrium: early collapse of `step_gate` to `0.013–0.022` attenuated pass-1 gradient to `self.loop` by ~50x on open text, letting pass 1 drift off-manifold (`squad2` forced `a1 = +0.081`, hiding `-0.0828 bpc` latent `boolq` gain), while `u1_rand` easy tokens received `20x` halt IS weight and were included in `calm_later` pass `r>=1` token loss.

@@ -283,7 +283,7 @@ def carry_partial(opt, saved, names, saved_names=None):
     Returns number of carried tensors, or 0 if structure does not align cleanly."""
     if not isinstance(saved, list) or len(saved) != len(opt.opts):
         return 0
-    _NEW = ("step_dx.", "aimed_mid")
+    _NEW = ("step_dx.", "aimed_mid", "ares_")
     carried, built = 0, []
     for oi, (o, s) in enumerate(zip(opt.opts, saved)):
         if not all(set(g) == set(o.param_groups[0]) for g in s["param_groups"]):
@@ -313,7 +313,9 @@ def carry_partial(opt, saved, names, saved_names=None):
                 if oid is not None and oid in s["state"]:
                     st = s["state"][oid]
                     if any(torch.is_tensor(v) and v.ndim and v.shape != p.shape for v in st.values()):
-                        # Allow widening MLP fc/out weights: preserve warm momentum on existing neurons, zero-pad new neurons
+                        # Allow widening MLP fc/out weights (zero-pad new neurons) or mHC lanes (fresh momentum on mhc_* only)
+                        if n.startswith("mhc_"):
+                            continue
                         if n.endswith((".fc.weight", ".out.weight")) and all(
                             (not torch.is_tensor(v)) or (v.ndim == 0) or (
                                 v.ndim == p.ndim and all(a <= b for a, b in zip(v.shape, p.shape))
@@ -683,6 +685,10 @@ def main(argv=None, carried=None):
                     help="training-only: share of explore_ent open-text tokens bypassing step_gate (alpha=1.0) to prevent dead-gate collapse")
     ap.add_argument("--point-mid", action=argparse.BooleanOptionalAction, default=None,
                     help="v5: span-mean pointer readback over [p0..p1] (+d weights, exact 0.0 identity warm-start)")
+    ap.add_argument("--lane-k", type=int, metavar="K",
+                    help="v6 xHC sparse-update lanes: 0 = dense update of all lanes-1 private lanes; 0 < K < lanes-1 = top-K sparse write (dense read)")
+    ap.add_argument("--pass-attn", type=int, metavar="R",
+                    help="v6 Pass-AttnRes: low-rank dim R softmax depth attention over x_pre + last 3 passes (0 = off; 32 = +12,480 weights at d=192)")
     ap.add_argument("--swa-cooldown", action="store_true",
                     help="Stage-3 SWA (N370): accumulate CPU weight average over the second half of cooldown (steps - fall//2 .. steps) into OUT/swa/")
     ap.add_argument("--swa-from", type=int, default=0, metavar="STEP",
@@ -743,7 +749,7 @@ def main(argv=None, carried=None):
                 assert v_mlp >= old_v, f"--{k_mlp.replace('_', '-')} ({v_mlp}) must be >= checkpoint's ({old_v})"
             setattr(cfg, k_mlp, v_mlp)
     cfg.near = reads_inside(a.near, cfg.expand, second, cfg.near)
-    for name in ("anchor", "lanes", "step_drop", "whole_drop", "self_feed", "silent_on", "silent_explore",
+    for name in ("anchor", "lanes", "lane_k", "pass_attn", "step_drop", "whole_drop", "self_feed", "silent_on", "silent_explore",
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
                  "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid"):
@@ -752,6 +758,8 @@ def main(argv=None, carried=None):
     if a.pass0_full is not None:
         cfg.pass0_full = {"stories": 1, "calm": 2}[a.pass0_full]
     assert cfg.lanes >= 1, "--lanes: at least 1"
+    assert cfg.lane_k == 0 or (cfg.lanes > 1 and 0 < cfg.lane_k < cfg.lanes - 1), "--lane-k: 0 or in 1..lanes-2"
+    assert cfg.pass_attn >= 0, "--pass-attn: >= 0"
     assert cfg.step_gate >= 0 and cfg.rand_is >= 0 and 0 <= cfg.gate_drop <= 1, "--step-gate, --rand-is: >= 0; --gate-drop in [0, 1]"
     assert not cfg.step_gate_dx or cfg.step_gate > 0, "--step-gate-dx requires --step-gate > 0"
     assert not cfg.point_mid or cfg.point > 0, "--point-mid requires --point > 0"
@@ -779,7 +787,10 @@ def main(argv=None, carried=None):
                 n = min(len(state[k]), len(fresh[k]))
                 state[k] = torch.cat((state[k][:n], fresh[k][n:]))
         widened = 0
+        widened_lanes = False
         merged = {}
+        S_old = old.c.lanes - 1
+        S_new = cfg.lanes - 1
         for k, v in fresh.items():
             if k in state and state[k].shape == v.shape:
                 merged[k] = state[k]
@@ -794,11 +805,45 @@ def main(argv=None, carried=None):
                 w_new = torch.zeros_like(v)
                 w_new[:, :state[k].shape[1]] = state[k]
                 merged[k] = w_new
+            elif k == "mhc_in" and k in state and S_old > 0 and S_new > S_old:
+                # Preserve old lanes [:S_old], zero-init new lanes [S_old:] -> 0.0 read perturbation from new lanes at step 0
+                w_new = torch.zeros_like(v)
+                w_new[:S_old] = state[k]
+                merged[k] = w_new
+                widened_lanes = True
+            elif k == "mhc_out" and k in state and S_old > 0 and S_new > S_old:
+                w_new = v.clone()
+                w_new[:S_old] = state[k]
+                merged[k] = w_new
+            elif k == "mhc_gate.weight" and k in state and S_old > 0 and S_new > S_old:
+                w_old = state[k]
+                w_new = torch.zeros_like(v)
+                w_new[:S_old] = w_old[:S_old]
+                w_new[S_new:S_new + S_old] = w_old[S_old:2 * S_old]
+                h_old = w_old[2 * S_old:].view(S_old, S_old, -1)
+                h_new = w_new[2 * S_new:].view(S_new, S_new, -1)
+                h_new[:S_old, :S_old] = h_old
+                merged[k] = w_new
+            elif k == "mhc_gate.bias" and k in state and S_old > 0 and S_new > S_old:
+                b_old = state[k]
+                b_new = torch.zeros_like(v)
+                b_new[:S_old] = b_old[:S_old]
+                b_new[S_new:S_new + S_old] = b_old[S_old:2 * S_old]
+                if cfg.lane_k > 0:
+                    # Non-destructive sparse xHC warm-start: keep trained old lanes in top-k at step 0 while new lanes wake smoothly
+                    b_new[S_new + S_old:2 * S_new] = -2.0
+                hb_new = torch.full((S_new, S_new), -4.0, dtype=v.dtype, device=v.device)
+                hb_new[:S_old, :S_old] = b_old[2 * S_old:].view(S_old, S_old)
+                hb_new[S_old:, S_old:] = 2.0 * torch.eye(S_new - S_old, dtype=v.dtype, device=v.device)
+                b_new[2 * S_new:] = hb_new.flatten()
+                merged[k] = b_new
             else:
                 merged[k] = v
         model.load_state_dict(merged)
         if widened:
             print(f"widened {widened} block MLPs with exact 0.0 identity warm-start ({old.c.mlp}/{old.c.loop_mlp}/{old.c.coda_mlp} -> {cfg.mlp}/{cfg.loop_mlp}/{cfg.coda_mlp}; {model.n_params():,} base weights)")
+        if widened_lanes:
+            print(f"widened mHC lanes {old.c.lanes} -> {cfg.lanes} (lane_k={cfg.lane_k}, old {S_old} lanes preserved, new {S_new - S_old} lanes zero-read init; {model.n_params():,} base weights)")
     if carried is not None:  # (`--then`): the carried model, as the one just built: the same weights, the same settings
         assert old and all(torch.equal(v, carried.state_dict()[k]) for k, v in old.state_dict().items()), "--then: --resume must be the run's own last checkpoint"
         carried.load_state_dict(model.state_dict())
@@ -838,6 +883,9 @@ def main(argv=None, carried=None):
         print(f"v4/delib: step_gate_dx={cfg.step_gate_dx} calm_focus={cfg.calm_focus} rand_is={cfg.rand_is:g} gate_drop={cfg.gate_drop:g} (+{d_n:,} weights)", flush=True)
     if cfg.point_mid:
         print(f"v5/reasoning: point_mid=True (+{cfg.d} weights)", flush=True)
+    if cfg.lane_k or cfg.pass_attn:
+        a_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("ares_"))
+        print(f"v6/arch: lanes={cfg.lanes} lane_k={cfg.lane_k} pass_attn={cfg.pass_attn} (+{a_n:,} ares weights)", flush=True)
     if cfg.id_dim:
         print(f"a word's row: a learned idea of {cfg.dw - cfg.id_dim} numbers and a name tag of {cfg.id_dim} from its spelling, of length "
               f"{float(model.id_scale):.4g}", flush=True)

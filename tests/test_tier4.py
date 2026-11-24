@@ -113,13 +113,15 @@ def test_tier4_coverage_and_pack_roundtrip():
         ans_rc[t.answer] += 1
     assert set(T.T4_KIN_GENDER) <= set(ans_rc), set(T.T4_KIN_GENDER) - set(ans_rc)
 
-    # 5. story_pick: covers who/where/what/color/why (including multi-word & `Because ...` answers)
+    # 5. story_pick: covers who/where/what/color/why/sent (including full-sentence & `Because ...` answers)
     ans_sp = Counter()
-    for _ in range(300):
+    for _ in range(360):
         t = T.build_turn(w, names.index("story_pick"), 1, 128)
         _check_turn(t, tok)
         if t.answer.startswith("Because "):
             ans_sp["why"] += 1
+        elif t.answer.startswith(("Carried ", "Share ")):
+            ans_sp["sent"] += 1
         elif t.answer in T.COLORS:
             ans_sp["color"] += 1
         elif t.answer in T.T4_ST_PLACES:
@@ -128,7 +130,7 @@ def test_tier4_coverage_and_pack_roundtrip():
             ans_sp["what"] += 1
         else:
             ans_sp["who"] += 1
-    for k in ("who", "where", "what", "color", "why"):
+    for k in ("who", "where", "what", "color", "why", "sent"):
         assert ans_sp[k] >= 25, (k, ans_sp)
 
     # 6. Conversation + 2-chunk window pointer guarantee (`base <= i <= j < t` for ALL pointers in training convs!)
@@ -187,15 +189,22 @@ def test_tier4_v8_multichunk_story_pick_and_oov_clean():
                         bench_ngrams.add(" ".join(ws[j:j + 8]))
     T.REACH = 24
     saw_dm_oow = 0
+    saw_dm_inwin = 0
+    saw_synth = 0
     try:
         for s_i in range(40):
             conv = T.conversation(random.Random(5000 + s_i), 1024, 128, tok, cum_sp, narrow=0.15, near=0.5)
             pos = 1
             for t in conv.turns:
                 plen = len(tok.enc(t.prompt))
+                if len(t.trace[0]) >= 3:
+                    saw_synth += 1
                 if plen > 256:
-                    saw_dm_oow += 1
-                    assert t.spots[0][0] == T.NOWHERE, "OOW evidence must point NOWHERE so dM overlay supplies it"
+                    if t.spots[0][0] == T.NOWHERE:
+                        saw_dm_oow += 1
+                    else:
+                        saw_dm_inwin += 1
+                    assert t.spots[0][-1][0] >= 0, "final option match spot must stay inside the 2-chunk window"
                 for at, sps in t.spots.items():
                     pred_pos = pos + t.start + at - 1
                     base = max((pred_pos // 128) - 1, 0) * 128
@@ -211,7 +220,9 @@ def test_tier4_v8_multichunk_story_pick_and_oov_clean():
                 pos += len(t.toks)
     finally:
         T.REACH = T.STEPS
-    assert saw_dm_oow >= 15, f"expected >=15 multi-chunk >256 tok dM story_pick turns, got {saw_dm_oow}"
+    assert saw_dm_oow >= 10, f"expected >=10 multi-chunk >256 tok OOW dM story_pick turns, got {saw_dm_oow}"
+    assert saw_dm_inwin >= 2, f"expected >=2 multi-chunk >256 tok in-window story_pick turns, got {saw_dm_inwin}"
+    assert saw_synth >= 5, f"expected >=5 multi-hop 3-step synthesis story_pick turns, got {saw_synth}"
 
 
 def test_tier4_16k_zero_oov_and_d105_zero_bench_overlap():
@@ -419,5 +430,68 @@ def test_composite_json_corpus(tmp_path):
     rng = random.Random(0)
     drawn = {pick(rng, c2) for _ in range(50)}
     assert drawn == {0, 1, 2, 3}
+
+
+def test_tier4_v6_polarity_arrival_and_rule_variety():
+    """Verify v6 synthetic reasoning fixes:
+      1. rules_branch monotonic polarity invariant: answer=='yes' <-> final spot points into Q (not NOWHERE);
+         answer in ('no', 'it does not say') <-> final spot == NOWHERE (fixes negated-question double-negation confusion).
+      2. rules_branch covers bare plural universal rules ('Cold things are ...') and 3-premise conjunctive rules.
+      3. grid_steps & rel_compose final hop points explicitly at target entity in the question (arrival halt signal).
+    """
+    tok = Vocab(WORDS_16K_PATH.read_text().split()) if WORDS_16K_PATH.exists() else WORDS_4K
+    names = [t[0] for t in T.TASKS]
+    w = T.World(random.Random(2027), 0, tok)
+
+    # 1 & 2. rules_branch monotonic polarity + bare plural / 3-premise variety
+    saw_bare_plural = 0
+    saw_and3 = 0
+    saw_neg_q_no = 0
+    saw_neg_q_yes = 0
+    for _ in range(600):
+        t = T.build_turn(w, names.index("rules_branch"), 1, 128)
+        _check_turn(t, tok)
+        last_spot = t.spots[0][-1]
+        if t.answer == "yes":
+            assert last_spot != T.NOWHERE and last_spot != T.QUIET, (t.prompt, t.answer, t.spots[0])
+        else:
+            assert last_spot == T.NOWHERE, (t.prompt, t.answer, t.spots[0])
+        if re.search(r"(?:^|\. )[A-Z][a-z]+(?:, [a-z]+){0,2} (?:things|people) are ", t.prompt):
+            saw_bare_plural += 1
+        if re.search(r"[a-z]+, [a-z]+, [a-z]+ (?:things|people) are ", t.prompt) or re.search(r"[a-z]+, [a-z]+ and [a-z]+", t.prompt):
+            saw_and3 += 1
+        q_part = t.prompt[t.prompt.rfind(". ") + 2:] if ". " in t.prompt else t.prompt
+        if "not " in q_part.lower():
+            if t.answer == "no":
+                saw_neg_q_no += 1
+            elif t.answer == "yes":
+                saw_neg_q_yes += 1
+    assert saw_bare_plural >= 30, saw_bare_plural
+    assert saw_and3 >= 20, saw_and3
+    assert saw_neg_q_no >= 25 and saw_neg_q_yes >= 25, (saw_neg_q_no, saw_neg_q_yes)
+
+    # 2b. world_track Mode B: mutated containers emit >=3-pass removal/empty elimination chains at token 0
+    saw_mut_chain = 0
+    for _ in range(300):
+        t = T.build_turn(w, names.index("world_track"), 1, 128)
+        _check_turn(t, tok)
+        if t.answer.startswith("the ") and len(t.trace[0]) >= 3:
+            saw_mut_chain += 1
+    assert saw_mut_chain >= 20, saw_mut_chain
+
+    # 3. grid_steps & rel_compose arrival pointer on final hop points strictly into the question
+    for name in ("grid_steps", "rel_compose"):
+        idx = names.index(name)
+        for _ in range(250):
+            t = T.build_turn(w, idx, 1, 128)
+            _check_turn(t, tok)
+            sps = t.spots[0]
+            # Last hop spot is sps[-2] on grid_steps (followed by dir_thought) and sps[-1] (or sps[-2] for -in-law) on rel_compose
+            arr = sps[-2] if (name == "grid_steps" or "-" in t.answer) else sps[-1]
+            assert arr != T.QUIET and arr != T.NOWHERE, (name, t.prompt, t.answer, sps)
+            q_char = t.prompt.rfind(". ") + 2
+            q_tok_start = len(tok.enc(t.prompt[:q_char]))
+            assert arr[0] >= q_tok_start, (name, arr, q_tok_start, t.prompt)
+
 
 
