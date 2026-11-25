@@ -3485,6 +3485,29 @@ Controlled 2-lap interleaved A/B on identical Stage-2 `mix6` + Tier 4 v11 batche
 - **Peak VRAM:** `5.19 GB` -> **`4.92 GB`** (**`-270 MB`**). **Wall-clock (under `wg` load):** Lap 1 `206.8 -> 169.1 ms` (**`118.8k -> 145.3k` tok/s**), Lap 2 `180.7 -> 203.6 ms` (`wg` spike during Lap 2).
 - Tested & rejected: 2-bucket `Muon` (`2.09 -> 2.53 ms`), `_Head` `block != 2048` / `split_zero`, naive per-token Triton sparse attention (`0.76x` vs FlashAttention-2), 4-pass unrolled `beyond()` (`17m` cold compile), custom `_VRes` autograd op (no gain over Inductor fusion at P0 `2790 MHz`).
 
+**`slm-v6-26k` (`2.28M`, 26,000 steps, WSD + Stage-3 SWA; 24 November; notes N389, L078).**
+Full fresh `0 -> 26,000` WSD + Stage-3 SWA run from frozen `runs/diag/slm-v6/` (`75b54f6`, `2,279,560` base = `2x` MLPs `768/1024/768` + `--lanes 8 --lane-k 4` + `--pass-attn 32` + `--point-mid` + Tier 4 v11 + exact `v6` speed pass, local RTX 4080, 2h 01m under concurrent `wg` CPU load, peak `5.3–6.1 GB`, clean 16k snapshot `runs/slm-v6-16k/`). Set new all-time highs on 6 of 7 major capability axes (`Tier 4`, `Tier 3`, `bAbI`, `MCTest`, `StepGame`, `Boxes`, plus `CLUTRR` NLL `-2.03` nats), with ProofWriter as the sole regression (`CWA-d0` direct-fact distractor cycling):
+
+| Metric (`26,000` steps; `loop_bench.py` + `tier4_probe.py`) | `slm-v5-26k-swa` (`2,256,280`) | `slm-v6-26k-end` (`2,279,560`) | `slm-v6-26k-swa` (`2,279,560`, 21 snaps `24k..26k`) |
+| --- | ---: | ---: | ---: |
+| Train eval (`all / logic / english / tools / mem / far / held`) | 98.9 / — (0.730 bpc) | **99.2** / 99.1 / 99.8 / 99.1 / 100.0 / 98.7 / 99.1% (0.731) | — |
+| `loop_bench` `eval` all / `logic` / `every-loop` (`far`) | 98.82 / 98.84 / 98.88% (`100`) | **98.88** / **98.99** / 98.88% (`97.3`) | 98.76 / **98.99** / 98.88% (`97.3`, `0.0` drift) |
+| `eval` weak: `sort` / `sub` / `mul` / `sum` / `str` / `order` | 75 / 100 / 100 / 100 / 100 / 100% | 62.5 / 100 / 100 / 95 / 97.8 / 100% | **75** / **100 / 100 / 100 / 100 / 100%** |
+| `REACH=24` `8-11 / 12-15 / 16+` (`L>=8` errs) | 97.1 / 100 / 94.1% | 95.7 / **100 / 100%** (2) | **97.1 / 100 / 94.1%** (**1**) |
+| `Tier 3` held `word_math` / `mem_math` (`expr / last`) | 86.7 / 95.9% (`98.6 / 100`) | 85.3 / 96.1% (`98.7 / 100`) | **87.7 / 97.4%** (**98.7 / 100%**) |
+| `Tier 4` held OVERALL (`rules / world / grid / rel / story`) | 84.4% (v10: `98.9 / 85.2 / 65.6 / 90.9 / 81.0`) | **90.1%** (v11: `96.6 / 88.2 / 94.1 / 88.4 / 83.2`) | 89.8% (v11: `96.6 / 88.7 / 91.2 / 89.0 / 82.6`) |
+| `open_text` POOLED `g` (`g-1p`, `>1p`) | **0.9038** (-0.0002) | 0.9088 (-0.0002, 7.03%) | 0.9083 (-0.0001, 4.38%) |
+| `silent` muted gated (vs `normal`) | 88.6% (`end 89.0%`) | **89.0%** (97.8%) | 86.8% (98.2%) |
+| **ProofWriter** (D105, `g` MC; gNLL; `2p/4p`) | **54.0%** (`0.980`) | 46.9% (`0.982`; `4p 49.5%`) | 34.5% (`1.181`; `2p/4p 43.4% [1.02]`) |
+| **bAbI** (D105, `g` MC; gNLL) | 61.7% (`1.327`, `2p 69.2%`) | 69.2% (`1.168`) | **75.0% / 75.0%** (**0.881**; `qa6 92%, qa9/18 79%`) |
+| **MCTest** (D105, `g` mean/sum MC; gNLL / `2p`) | 34.2% (`2.507 / 2.202`) | 38.3 / 29.2% (`2.459 / 2.345`) | **40.8 / 32.5%** (**2.383 / 2.276**; `mc500 48%`) |
+| **StepGame** (D105, `g` mean/sum MC; gNLL) | 16.0% (`2.681`) | **20.0 / 18.0%** (**2.292**) | 17.0 / 15.0% (`2.344`, `1p 20.0%`) |
+| **CLUTRR** (D105, `g` mean/sum MC; gNLL; `8p`) | **16.7** / 18.9% (`5.335`) | 14.4 / **20.0%** (**3.301**; `hops02 50/70%`, `hops03 40/50%`) | 12.2 / 16.7% (`3.410`; `8p 21.1% [3.17]`) |
+| **Boxes** (D105, `g` exact; gNLL) | 34.2% (`4.180`) | 32.5% (**3.322**) | **37.5%** (`3.337`; `ops0 90% [0.10]`, `<=128 66.7%`) |
+| Decode (`B=16`, `1p / 4p / gated` ms) | 7.21 / 15.64 / 9.66 | 7.09 / 17.41 / 10.24 | 7.31 / 17.70 / 10.02 (`1.031p`) |
+
+Chat probe (`v6-swa`): `prose_cmp 10/10`, `arith 3/3` (`40, 175, 111`), `"are you sure?" -> "yes, it is yes."`, `"why?" -> "first ant, then ant, so the answer is yes."`.
+
 **`v4/delib`: gain-guided open-text deliberation, `slm-v4` (26,000 steps), and Stage-3 SWA (23 November; branch `v4/delib` adopted on `main` `8c77b55`, tag `slm-v4`; notes N362–N370; D191–D193).**
 Probing `slm-v3-t7` (`14k -> 26k`, N362) traced open-text deliberation collapse to a chicken-and-egg equilibrium: early collapse of `step_gate` to `0.013–0.022` attenuated pass-1 gradient to `self.loop` by ~50x on open text, letting pass 1 drift off-manifold (`squad2` forced `a1 = +0.081`, hiding `-0.0828 bpc` latent `boolq` gain), while `u1_rand` easy tokens received `20x` halt IS weight and were included in `calm_later` pass `r>=1` token loss.
 
