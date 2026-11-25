@@ -1292,17 +1292,27 @@ class SLM(nn.Module):
         own = self.spot(place)
         return torch.cat((own, self.after(own if self.c.after_spot else place)), -1) if self.c.ahead else own
 
+    _aim_drop = 0.0  # training-only pointer query & aim_mlp dropout (set inside `loss` try/finally; 0.0 at eval)
+
     def _aim_q(self, h):
-        """Pointer queries (K, 2, point) from normed pass state `h` (K, d), with optional ReLU^2 residual MLP (`aim_mlp`)."""
+        """Pointer queries (K, 2, point) from normed pass state `h` (K, d), with optional ReLU^2 residual MLP (`aim_mlp`)
+        and training-only dropout (`_aim_drop`)."""
+        p = self._aim_drop if self.training else 0.0
         if self.c.aim_mlp:
-            h = h + self.aim_down(relu2(self.aim_up(h)))
+            u = relu2(self.aim_up(h))
+            if p > 0.0:
+                u = F.dropout(u, p=p, training=True)
+            h = h + self.aim_down(u)
+        if p > 0.0:
+            h = F.dropout(h, p=p, training=True)
         return self.aim(h).unflatten(-1, (2, -1))
 
-    def aims(self, h, keys, b, t):
+    def aims(self, h, keys, b, t, with_null=False):
         """How strongly rows (b, t), whose states are h (K, d), point at each position of their
         attention windows: the chunk before and their own up to themselves. keys: `spot` of every
         position, (B, T, point). -> scores (K, 2, 2 * chunk) for the first and for the last token
-        of the stretch, -inf after t, and the position each window starts at (K,)."""
+        of the stretch, -inf after t, and the position each window starts at (K,).
+        with_null: also return `nulls` computed from the exact same query `ask` (shares dropout mask)."""
         C = self.c.chunk
         base = (t // C - 1).clamp(min=0) * C
         at = base[:, None] + torch.arange(2 * C, device=t.device)
@@ -1315,9 +1325,15 @@ class SLM(nn.Module):
                 mine = mine + more * (on <= t[:, None])[..., None]
         ask = self._aim_q(h)
         if self.c.qk_norm:
-            ask, mine = self.sharp(ask), self.keyed_norm(mine)
-        score = torch.einsum("kap,kwp->kaw", ask, mine.to(ask.dtype)) / math.sqrt(self.c.point)
-        return score.masked_fill((at > t[:, None])[:, None], float("-inf")), base
+            ask_n, mine = self.sharp(ask), self.keyed_norm(mine)
+        else:
+            ask_n = ask
+        score = torch.einsum("kap,kwp->kaw", ask_n, mine.to(ask_n.dtype)) / math.sqrt(self.c.point)
+        masked = score.masked_fill((at > t[:, None])[:, None], float("-inf"))
+        if with_null:
+            null = (ask_n @ self.keyed_norm(self.none) if self.c.qk_norm else ask_n @ self.none) / math.sqrt(self.c.point)
+            return masked, base, null
+        return masked, base
 
     def nulls(self, h):
         """The score of pointing nowhere, for the first and for the last token of a stretch:
@@ -2918,7 +2934,7 @@ class SLM(nn.Module):
     def loss(self, idx, weight, think, sheets=None, load_at=None, p_seq=0.5, p_think=0.25, delta=0.1, halt_weight=0.5, write_cost=0.0,
              thoughts=None, p_chain=0.0, says_weight=0.5, slot_weight=1.0, block=None, sheets_used=None, regret=0.0, rest=False, loads=None,
              points=None, point_rows=None, point_weight=1.0, calm=None, far=None, calm_cost=0.0, fed_rows=None, read_cost=0.0,
-             step_drop=0.0, whole_drop=0.0, self_feed=0.0):
+             step_drop=0.0, whole_drop=0.0, self_feed=0.0, task_ls=0.0, point_ls=0.0, aim_drop=0.0):
         """Training loss. weight: (B, T) per-target-token weight (0 on padding).
         think: (B, T) bool, positions whose next token the model must produce (the rest it only reads).
         sheets: (B, S, n * chunk) fact sheets whose memory sets the conversations load at load_at (B, S).
@@ -3015,9 +3031,11 @@ class SLM(nn.Module):
         self._held = None if self.conv else {}  # (the whole pass compiled keeps to the plain path)
         self._reads = [] if self.c.mem_gate else None
         self._x_pre = self._xs_halt = None
+        self._aim_drop = float(aim_drop)
         try:
             loss, stats = self._loss(idx, weight, think, sheets, load_at, p_seq, p_think, delta, halt_weight, write_cost, thoughts, p_chain, says_weight, slot_weight, block,
-                                     sheets_used, regret, rest, loads, points, point_rows, point_weight, calm, far, calm_cost, fed_rows, step_drop, whole_drop, self_feed)
+                                     sheets_used, regret, rest, loads, points, point_rows, point_weight, calm, far, calm_cost, fed_rows, step_drop, whole_drop, self_feed,
+                                     task_ls=task_ls, point_ls=point_ls)
             if self._reads:  # (E2) `read_cost` times the mean read probability of the running tokens at the passes after the first
                 p, opened, n = torch.stack(self._reads).sum(0)
                 loss = loss + read_cost * p / n.clamp(min=1)
@@ -3025,9 +3043,11 @@ class SLM(nn.Module):
             return loss, stats
         finally:
             self._held = self._reads = self._x_pre = self._xs_halt = self._u1_rand = self._u1_score = self._u1_gdrop = None
+            self._aim_drop = 0.0
 
     def _loss(self, idx, weight, think, sheets, load_at, p_seq, p_think, delta, halt_weight, write_cost, thoughts, p_chain, says_weight, slot_weight, block,
-              sheets_used, regret, rest, loads, points, point_rows, point_weight, calm, far, calm_cost, fed_rows, step_drop=0.0, whole_drop=0.0, self_feed=0.0):
+              sheets_used, regret, rest, loads, points, point_rows, point_weight, calm, far, calm_cost, fed_rows, step_drop=0.0, whole_drop=0.0, self_feed=0.0,
+              task_ls=0.0, point_ls=0.0):
         # The model's part of `loss`: the batch's targets and the tokens that explore (`targets`), the memory sets, the pass over the
         # conversations, then the objective (`objective`), with the pass's result by name (`Passes`): slm/objectives.py
         dev, c = idx.device, self.c
@@ -3089,7 +3109,8 @@ class SLM(nn.Module):
             idle += [p for name in ("none", "aim_gain", "spot_gain", "aim_scale") if hasattr(self, name) for p in (getattr(self, name),)]
         spent += mine
         return objective(self, run, idx, weight, cis, explore, at, given, aim, once, calm, sheets, spent, idle, points, point_rows, keyed, bare, rest,
-                         delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=drop, nf=nf, u1_rand=self._u1_rand, u1_score=self._u1_score, u1_gdrop=self._u1_gdrop)
+                         delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=drop, nf=nf,
+                         u1_rand=self._u1_rand, u1_score=self._u1_score, u1_gdrop=self._u1_gdrop, task_ls=0.0 if rest else float(task_ls), point_ls=float(point_ls))
 
     def init_state(self, B, device):
         return {

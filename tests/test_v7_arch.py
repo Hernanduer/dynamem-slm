@@ -285,3 +285,65 @@ def test_aim_mlp_identity_warmstart_parity_and_grad():
     loss.backward()
     assert m1.aim_down.weight.grad.abs().sum().item() > 0.0
     assert m1.aim_up.weight.grad.abs().sum().item() > 0.0
+
+
+def test_v9_reg_label_smoothing_and_aim_drop():
+    """Verify v9 targeted regularization: exact fp64 _Head label-smoothing grad, NaN-free masked point_ls,
+    strict rest=True bypass (0 effect on open text), and aim_drop active only during training."""
+    from slm.head import _Head
+    import torch.nn.functional as F
+
+    # 1. Exact fp64 gradient match for _Head(ls=0.07) vs PyTorch F.cross_entropy(label_smoothing=0.07)
+    torch.manual_seed(71)
+    N, d, V = 12, 16, 48
+    h0 = torch.randn(N, d, dtype=torch.float64, requires_grad=True)
+    t0 = torch.randn(V, d, dtype=torch.float64, requires_grad=True)
+    y = torch.randint(0, V, (N,))
+    tgt = torch.randint(0, V, (N,))
+    coef = torch.rand(N, dtype=torch.float64)
+    coef = coef / coef.sum()
+    tot, ce = _Head.apply(h0, t0, None, y, tgt, coef, 5, 0.07)
+    tot.backward()
+
+    h1 = h0.detach().clone().requires_grad_(True)
+    t1 = t0.detach().clone().requires_grad_(True)
+    lg = F.linear(h1, t1)
+    ce_ref = F.cross_entropy(lg, y, reduction="none")
+    tot_ref = (F.cross_entropy(lg, tgt, reduction="none", label_smoothing=0.07) * coef).sum()
+    tot_ref.backward()
+    assert (ce - ce_ref).abs().max().item() < 1e-12
+    assert (tot - tot_ref).abs().item() < 1e-12
+    assert (h0.grad - h1.grad).abs().max().item() < 1e-12
+    assert (t0.grad - t1.grad).abs().max().item() < 1e-12
+
+    # 2. Full SLM.loss with task_ls=0.05, point_ls=0.05, aim_drop=0.1: finite loss & grads, rest=True ignores task_ls
+    torch.manual_seed(72)
+    c = _tiny_cfg(point_ctx=True, aim_mlp=16)
+    m = SLM(c).double().train()
+    with torch.no_grad():
+        m.aim_down.weight.normal_(0, 0.1)
+    idx, weight, think, thoughts, points = _sample_batch()
+    torch.manual_seed(80)
+    loss_r, _ = m.loss(idx, weight, think, thoughts=thoughts, points=points, p_seq=1.0, p_think=1.0, p_chain=1.0,
+                       point_weight=4.0, task_ls=0.05, point_ls=0.05, aim_drop=0.1)
+    assert torch.isfinite(loss_r)
+    assert m._aim_drop == 0.0  # restored by try/finally
+    loss_r.backward()
+    assert all(p.grad is None or torch.isfinite(p.grad).all() for p in m.parameters())
+
+    # 3. rest=True (story/open-text batch): task_ls must have ZERO effect!
+    calm = torch.ones_like(think)
+    torch.manual_seed(81)
+    l_story0, _ = m.loss(idx, weight, think, p_seq=0.0, p_think=0.0, calm=calm, rest=True, task_ls=0.0)
+    torch.manual_seed(81)
+    l_story1, _ = m.loss(idx, weight, think, p_seq=0.0, p_think=0.0, calm=calm, rest=True, task_ls=0.10)
+    assert abs(l_story0.item() - l_story1.item()) < 1e-13
+
+    # 4. Eval determinism unaffected by aim_drop
+    m.eval()
+    m._aim_drop = 0.5
+    with torch.no_grad():
+        a = m(idx, thr=0.9)[0]
+        b = m(idx, thr=0.9)[0]
+    m._aim_drop = 0.0
+    assert (a - b).abs().max().item() == 0.0

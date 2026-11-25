@@ -161,7 +161,8 @@ def _ponder(logits, cost, ran, weight):
 
 
 def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm, sheets, spent, idle, points, point_rows, keyed, bare, rest,
-              delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=None, nf=0, u1_rand=None, u1_score=None, u1_gdrop=None):
+              delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=None, nf=0, u1_rand=None, u1_score=None, u1_gdrop=None,
+              task_ls=0.0, point_ls=0.0):
     """The loss of a training batch and its statistics, from what the pass gave (`run`, a `Passes`), the batch's targets
     (`targets`; `cis`: the rotary table the pass had) and `SLM.loss`'s settings, each term as `SLM.loss` describes it.
     spent: every write gate's sum, of the sets and of the pass; idle: weights that only parts not run here use (a gradient
@@ -251,11 +252,11 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
     if coda is not None:  # a pass that says the token is scored through the coda (a later slot and a pass that says a step of a chain: the loop's own)
         hs, fix, got = said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, None if late is None else lstep)
     two = (model._vectors(), model.word.weight) if c.words and c.small_emb else (run.table, None)  # the table as its two factors, where it has them
-    tok, ce = _Head.apply(hs, *two, ys, ts, cs, HEAD["block"] if block is None else block)
+    tok, ce = _Head.apply(hs, *two, ys, ts, cs, HEAD["block"] if block is None else block, task_ls)
     if fix is not None and len(fix):  # the halt's targets at the passes of a chain: what the token would be through the coda, had it stopped there
         with torch.no_grad():  # (the loss above scores those passes' own states on their steps)
             yy = ys.index_select(0, fix)
-            ce = ce.index_copy(0, fix, _Head.apply(got, *two, yy, yy, cs.new_zeros(len(fix)), HEAD["block"] if block is None else block)[1])
+            ce = ce.index_copy(0, fix, _Head.apply(got, *two, yy, yy, cs.new_zeros(len(fix)), HEAD["block"] if block is None else block, 0.0)[1])
     lce = ce[len(found):len(found) + S * K].view(S, K) if late is not None else None
     ce = ce.new_zeros(c.slots * N).index_copy_(0, found, ce[:len(found)])[:N].view(R, B, T)  # for the halt targets: the first slot's rows
     if c.point and points is not None and keyed:  # few rows: the passes that point, each scored on the two ends of its stretch
@@ -265,14 +266,24 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
             k = torch.full((B, T), -1, device=dev).index_put((lb, lt), torch.arange(K, device=dev))[b, t].clamp(min=0)
             hp = torch.where((r >= R)[:, None], lh[(r - R).clamp(0, S - 1), k], hp)
             cp = torch.where(r >= R, lcoef[(r - R).clamp(0, S - 1), k], cp)
-        score, base = model.aims(hp, run.keys, b, t)
         where = aim[b, r, :, t]  # (K, 2); -2: a pass of a chain that points, which should point at nothing here
-        if c.nowhere:  # ... and is scored on it: "nowhere" is one more place, after the window's
-            score = torch.cat((wide(score), wide(model.nulls(hp))[..., None]), -1)
+        if c.nowhere:  # ... and is scored on it: "nowhere" is one more place, after the window's (shares query dropout mask)
+            score, base, null = model.aims(hp, run.keys, b, t, with_null=True)
+            score = torch.cat((wide(score), wide(null)[..., None]), -1)
             goal = torch.where(where == -2, score.shape[-1] - 1, where - base[:, None])
         else:
+            score, base = model.aims(hp, run.keys, b, t)
             goal = torch.where(where == -2, -100, where - base[:, None])  # not scored
-        miss = F.cross_entropy(wide(score).flatten(0, 1), goal.flatten(), reduction="none").view(-1, 2).sum(1)
+        sc, gl = wide(score).flatten(0, 1), goal.flatten()
+        if point_ls > 0.0:
+            # Masked label smoothing strictly over valid (finite) positions + nowhere (avoids NaN on -inf future mask!).
+            valid = torch.isfinite(sc)
+            lsm = F.log_softmax(sc, -1)
+            nll = -lsm.gather(1, gl.clamp(min=0)[:, None])[:, 0]
+            smooth = -(torch.where(valid, lsm, 0.0).sum(-1) / valid.sum(-1).clamp(min=1))
+            miss = torch.where(gl >= 0, (1.0 - point_ls) * nll + point_ls * smooth, 0.0).view(-1, 2).sum(1)
+        else:
+            miss = F.cross_entropy(sc, gl, reduction="none").view(-1, 2).sum(1)
         tok = tok + point_weight * (cp * miss).sum()
     # The stop gate. A token's last pass is what the earlier ones are held against: the last of the R, or of its longer chain
     # (with `halt_best`, the best strictly later pass instead of ce[-1], so pass-1/2 wins aren't hidden by pass-7 drift).

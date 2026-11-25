@@ -23,15 +23,15 @@ MIX = {"rules_branch": 40, "world_track": 45, "grid_steps": 40, "rel_compose": 4
 def kinds(t):
     name = T.task_name(t.tid)
     if name == "rules_branch":
-        if " can fit in " in t.prompt:
+        if any(k in t.prompt for k in (" fit in ", " fits inside ", " goes inside ", " smaller than ", " larger than ", " bigger than ", " can hold ", " able to hold ", " fits within ")):
             return ["fit"]
         tags = [t.answer]
-        if any(f" {v} " in t.prompt for v, _ in T.T4_VERBS):
+        if any(f" {v} " in t.prompt or f" {vb} " in t.prompt for v, vb in T.T4_VERBS):
             tags.append("verb")
         return tags
     if name == "world_track":
         all_c = set(T.T4_CONTAINERS) | set(T.T4_NUM_CONTAINERS)
-        if (" contains " in t.prompt or " holds " in t.prompt or " keeps " in t.prompt or " has the " in t.prompt or " is empty" in t.prompt or " has nothing in it" in t.prompt):
+        if any(k in t.prompt for k in (" contains ", " holds ", " keeps ", " has the ", " stores ", " carries ", " is empty", " has nothing in it", " stores nothing")):
             if t.answer in ("yes", "no"):
                 return ["B:isin"]
             if t.answer == "none" or any(c in t.answer for c in all_c):
@@ -44,7 +44,7 @@ def kinds(t):
         if t.answer in ("yes", "no"):
             return ["A:yn"]
         deep = max((len(c) for c in t.trace.values()), default=0)
-        return ["A:2hop" if ("grabbed" in t.prompt or "took the" in t.prompt) and deep >= 3 else "A:loc"]
+        return ["A:2hop" if deep >= 3 else "A:loc"]
     if name == "grid_steps":
         hops = (len(t.trace.get(0, ())) - 1) // 2
         if t.answer in ("yes", "no"):

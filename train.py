@@ -695,6 +695,12 @@ def main(argv=None, carried=None):
                     help="v7: ±1 causal boundary context around pointed span [p0-1, p1+1] (+2*d weights, exact 0.0 identity warm-start)")
     ap.add_argument("--aim-mlp", type=int, metavar="R",
                     help="v8: ReLU^2 residual MLP dim R before pointer query `aim` (+2*d*R weights, exact 0.0 identity warm-start; 0 = off)")
+    ap.add_argument("--task-ls", type=float, default=0.0, metavar="E",
+                    help="v9: training-only label smoothing on task token/thought CE (strictly 0.0 on open text/stories; 0 = off)")
+    ap.add_argument("--point-ls", type=float, default=0.0, metavar="E",
+                    help="v9: training-only masked label smoothing on pointer CE over valid window + nowhere (0 = off)")
+    ap.add_argument("--aim-drop", type=float, default=0.0, metavar="P",
+                    help="v9: training-only dropout inside pointer query `_aim_q` & `aim_mlp` (0.0 at eval & on open text)")
     ap.add_argument("--swa-cooldown", action="store_true",
                     help="Stage-3 SWA (N370): accumulate CPU weight average over the second half of cooldown (steps - fall//2 .. steps) into OUT/swa/")
     ap.add_argument("--swa-from", type=int, default=0, metavar="STEP",
@@ -897,6 +903,9 @@ def main(argv=None, carried=None):
         c_n = sum(p.numel() for n, p in model.named_parameters() if n == "aimed_ctx")
         m_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("aim_up.", "aim_down.")))
         print(f"v6/v7/v8/arch: chunk={cfg.chunk} lanes={cfg.lanes} lane_k={cfg.lane_k} pass_attn={cfg.pass_attn} point_ctx={cfg.point_ctx} aim_mlp={cfg.aim_mlp} (+{a_n:,} ares, +{c_n:,} ctx, +{m_n:,} aim_mlp weights)", flush=True)
+    assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0, "--task-ls, --point-ls, --aim-drop must be in [0, 1)"
+    if a.task_ls or a.point_ls or a.aim_drop:
+        print(f"v9/reg: task_ls={a.task_ls:g} point_ls={a.point_ls:g} aim_drop={a.aim_drop:g} (0 extra weights, 0 on open text)", flush=True)
     if cfg.id_dim:
         print(f"a word's row: a learned idea of {cfg.dw - cfg.id_dim} numbers and a name tag of {cfg.id_dim} from its spelling, of length "
               f"{float(model.id_scale):.4g}", flush=True)
@@ -1113,6 +1122,7 @@ def main(argv=None, carried=None):
                                          write_cost=a.write_cost, thoughts=thoughts, p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
                                          points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
                                          regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost, fed_rows=feeding, read_cost=a.read_cost,
+                                         task_ls=a.task_ls, point_ls=a.point_ls, aim_drop=a.aim_drop,
                                          **({"step_drop": model.c.step_drop, "whole_drop": model.c.whole_drop, "self_feed": model.c.self_feed}
                                             if second and (model.c.step_drop or model.c.whole_drop or model.c.self_feed) else {}))
             opt.zero_grad(set_to_none=True)

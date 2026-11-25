@@ -22,9 +22,9 @@ def _head_kernels():
     return _HEAD_KERNELS or None
 
 
-def _soft(logits, yb, tb, cb, fold=False):
+def _soft(logits, yb, tb, cb, fold=False, ls=0.0):
     """What `_Head` needs of a block of logits (rows, V): the cross-entropy against yb (rows, 1), the sum of cb times the
-    cross-entropy against tb, and softmax - onehot(tb) in the logits' own dtype. One function so that it can be compiled
+    (optionally label-smoothed) cross-entropy against tb, and its gradient in the logits' own dtype. One function so that it can be compiled
     into one kernel (`SLM.compile_conv`): written out step by step it was six passes over a (rows, V) tensor a block
     (a 32-bit copy, log-softmax, exp, a scatter, a 16-bit copy), two fifths of a first-stage training step. The softmax
     is still taken in 32 bits; the one-hot is a comparison inside the kernel. (code-o1, 18 November: a review's
@@ -32,9 +32,15 @@ def _soft(logits, yb, tb, cb, fold=False):
     l = wide(logits)
     lse = torch.logsumexp(l, -1, keepdim=True)
     ce = (lse - l.gather(1, yb))[:, 0]
-    tot = ((lse - l.gather(1, tb)) * cb).sum()
-    g = (l - lse).exp_()  # in place: run uncompiled (the CPU, --compile off) it makes one copy of a block's logits more than the chain written out did
-    g -= (torch.arange(l.shape[1], device=l.device) == tb).to(g.dtype)
+    if ls > 0.0:
+        V = l.shape[1]
+        tot = ((lse - (1.0 - ls) * l.gather(1, tb) - ls * l.mean(-1, keepdim=True)) * cb).sum()
+        g = (l - lse).exp_()
+        g -= (1.0 - ls) * (torch.arange(V, device=l.device) == tb).to(g.dtype) + (ls / V)
+    else:
+        tot = ((lse - l.gather(1, tb)) * cb).sum()
+        g = (l - lse).exp_()  # in place: run uncompiled (the CPU, --compile off) it makes one copy of a block's logits more than the chain written out did
+        g -= (torch.arange(l.shape[1], device=l.device) == tb).to(g.dtype)
     if fold:  # (`HEAD["fold"]`) the rows' coefficients taken in here, in 32 bits, before the gradient is cast to the logits' type
         g *= cb
     return ce, tot, g.to(logits.dtype)
@@ -72,7 +78,7 @@ class _Head(torch.autograd.Function):
     saves hid the gain.)"""
 
     @staticmethod
-    def forward(ctx, h, table, proj, y, tgt, coef, block):
+    def forward(ctx, h, table, proj, y, tgt, coef, block, ls=0.0):
         kw = {"dtype": torch.promote_types(h.dtype, torch.float32), "device": h.device}  # the softmax is not taken in 16 bits
         ce, total, low = torch.empty(len(h), **kw), torch.zeros((), **kw), None
         use_triton = on_triton(h) and h.dtype in (torch.bfloat16, torch.float16, torch.float32) and _head_kernels() is not None
@@ -133,9 +139,9 @@ class _Head(torch.autograd.Function):
             else:
                 logits = F.linear(z, low)
             if tri_soft:
-                _, tot, g = soft(logits, yb, tb, cb, fold, ce_out=ce[s:e], tot_out=None if tot_r is None else tot_r[:m])
+                _, tot, g = soft(logits, yb, tb, cb, fold, ce_out=ce[s:e], tot_out=None if tot_r is None else tot_r[:m], ls=ls)
             else:
-                ceb, tot, g = soft(logits, yb, tb, cb, fold)  # g: softmax - target, d CE / d logits (with `fold`, times the rows' coefficients)
+                ceb, tot, g = soft(logits, yb, tb, cb, fold, ls)  # g: softmax - target, d CE / d logits (with `fold`, times the rows' coefficients)
                 ce[s:e] = ceb
             total += tot
             gz = g @ low                            # d S / d z, less the rows' coefficients: those go on the small side
@@ -156,4 +162,4 @@ class _Head(torch.autograd.Function):
     @staticmethod
     def backward(ctx, g, _):
         gh, gt, *gp = ctx.saved_tensors
-        return gh * g, gt * g, gp[0] * g if gp else None, None, None, None, None
+        return gh * g, gt * g, gp[0] * g if gp else None, None, None, None, None, None

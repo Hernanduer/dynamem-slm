@@ -197,27 +197,43 @@ WORDED = {  # a question -> the ways it is asked, the first first. {} is what it
     "there now": ("how many {0} are {1} now?", "how many {0} are there now?", "how many {0} are there in the end?", "tell me how many {0} are {1} now.",
                   "count the {0} {1} now.", "how many {0} are {1}?"),
     # Tier 4 synthetic reasoning (`t_rules_branch`, `t_world_track`, `t_grid_steps`, `t_rel_compose`, `t_story_pick`)
-    "prop": ("is {0} {1}?", "{0} is {1}, yes or no?", "tell me if {0} is {1}.", "would you say {0} is {1}?", "is {0} {1} or not?", "{0} is {1}, right?"),
-    "prop neg": ("is {0} not {1}?", "{0} is not {1}, yes or no?", "tell me if {0} is not {1}.", "would you say {0} is not {1}?"),
-    "verb": ("does {0} {1} {2}?", "{0} {3} {2}, yes or no?", "tell me if {0} {3} {2}.", "would you say {0} {3} {2}?"),
-    "verb neg": ("does {0} not {1} {2}?", "{0} does not {1} {2}, yes or no?", "tell me if {0} does not {1} {2}.", "would you say {0} does not {1} {2}?"),
-    "holder": ("where is the one who has the {}?", "where is the person who has the {}?", "tell me where the one with the {} is.", "which place is the one with the {} in?"),
-    "where p": ("where is {}?", "where is {} now?", "tell me where {} is.", "in what place is {}?"),
-    "in c": ("what is inside {}?", "what is kept in {}?", "tell me what is inside {}.", "what does {} hold?", "what does {} contain?"),
-    "is in": ("is the {0} inside {1}?", "is the {0} in {1}?", "tell me if the {0} is inside {1}.", "the {0} is inside {1}, yes or no?"),
-    "which c": ("which {0} holds the {1}?", "which {0} has the {1}?", "tell me which {0} holds the {1}.", "the {1} is inside which {0}?"),
+    "prop": ("is {0} {1}?", "{0} is {1}, yes or no?", "tell me if {0} is {1}.", "would you say {0} is {1}?", "is {0} {1} or not?", "{0} is {1}, right?",
+             "can we say {0} is {1}?", "is it true that {0} is {1}?", "would {0} be {1}?", "{0} is {1}, is that right?"),
+    "prop neg": ("is {0} not {1}?", "{0} is not {1}, yes or no?", "tell me if {0} is not {1}.", "would you say {0} is not {1}?",
+                 "is it true that {0} is not {1}?", "can we say {0} is not {1}?", "{0} is not {1}, right?", "would {0} not be {1}?"),
+    "verb": ("does {0} {1} {2}?", "{0} {3} {2}, yes or no?", "tell me if {0} {3} {2}.", "would you say {0} {3} {2}?",
+             "is it true that {0} {3} {2}?", "can we say {0} {3} {2}?", "{0} {3} {2}, right?", "do we know if {0} {3} {2}?"),
+    "verb neg": ("does {0} not {1} {2}?", "{0} does not {1} {2}, yes or no?", "tell me if {0} does not {1} {2}.", "would you say {0} does not {1} {2}?",
+                 "is it true that {0} does not {1} {2}?", "can we say {0} does not {1} {2}?", "{0} does not {1} {2}, right?", "do we know if {0} does not {1} {2}?"),
+    "holder": ("where is the one who has the {}?", "where is the person who has the {}?", "tell me where the one with the {} is.", "which place is the one with the {} in?",
+               "where can we find the one with the {}?", "what room is the one holding the {} in?", "where is the person carrying the {}?", "which spot is the one who has the {} at?"),
+    "where p": ("where is {}?", "where is {} now?", "tell me where {} is.", "in what place is {}?",
+                "where can we find {}?", "which room is {} in?", "where did {} end up?", "what place is {} in now?"),
+    "in c": ("what is inside {}?", "what is kept in {}?", "tell me what is inside {}.", "what does {} hold?", "what does {} contain?",
+             "what can be found in {}?", "what sits inside {}?", "tell me what {} holds.", "list what is inside {}."),
+    "is in": ("is the {0} inside {1}?", "is the {0} in {1}?", "tell me if the {0} is inside {1}.", "the {0} is inside {1}, yes or no?",
+              "does {1} hold the {0}?", "can we find the {0} inside {1}?", "is the {0} kept in {1}?", "would the {0} be in {1}?"),
+    "which c": ("which {0} holds the {1}?", "which {0} has the {1}?", "tell me which {0} holds the {1}.", "the {1} is inside which {0}?",
+                "which {0} has the {1} inside?", "in which {0} can we find the {1}?", "which {0} keeps the {1}?", "where is the {1} kept, in which {0}?"),
     "grid": ("where is {0} from {1}?", "which way is {0} from {1}?", "tell me where {0} is from {1}.", "from {1}, where is {0}?",
              "what is the direction of {0} to {1}?", "what is the position of {0} to {1}?", "which way does {0} lie to {1}?",
-             "how does {0} lie from {1}?"),
-    "grid yn": ("is {0} {2} of {1}?", "{0} is {2} of {1}, yes or no?", "tell me if {0} is {2} of {1}.", "would you say {0} is {2} of {1}?"),
-    "grid ab": ("is {0} {2} {1}?", "{0} is {2} {1}, yes or no?", "tell me if {0} is {2} {1}.", "would you say {0} is {2} {1}?"),
+             "how does {0} lie from {1}?", "which direction is {0} from {1}?", "what is {0}'s direction from {1}?",
+             "where does {0} stand from {1}?", "from {1}, which direction is {0}?"),
+    "grid yn": ("is {0} {2} of {1}?", "{0} is {2} of {1}, yes or no?", "tell me if {0} is {2} of {1}.", "would you say {0} is {2} of {1}?",
+                "is {0} to the {2} of {1}?", "does {0} stand {2} of {1}?", "is it true that {0} is {2} of {1}?", "{0} sits {2} of {1}, right?"),
+    "grid ab": ("is {0} {2} {1}?", "{0} is {2} {1}, yes or no?", "tell me if {0} is {2} {1}.", "would you say {0} is {2} {1}?",
+                "does {0} lie {2} {1}?", "is it true that {0} is {2} {1}?", "{0} stands {2} {1}, right?", "can we say {0} is {2} {1}?"),
     "fit": ("does the {0} fit inside the {1}?", "can the {0} fit inside the {1}?", "would the {0} fit inside the {1}?", "will the {0} fit inside the {1}?",
-            "is the {0} smaller than the {1}?", "does the {0} fit in the {1}?"),
+            "is the {0} smaller than the {1}?", "does the {0} fit in the {1}?",
+            "does the {0} go inside the {1}?", "can the {1} hold the {0}?", "will the {0} go inside the {1}?"),
     "fit big": ("is the {0} bigger than the {1}?", "is the {0} larger than the {1}?", "can the {0} hold the {1}?",
-                "does the {1} fit inside the {0}?", "would the {0} be bigger than the {1}?"),
+                "does the {1} fit inside the {0}?", "would the {0} be bigger than the {1}?",
+                "does the {0} hold the {1}?", "is the {1} smaller than the {0}?", "can the {1} fit in the {0}?"),
     "kin": ("who is {0} to {1}?", "what is {0} to {1}?", "tell me who {0} is to {1}.", "to {1}, who is {0}?", "{0} is what to {1}?",
-            "who is {0} in the family of {1}?", "how is {0} connected to {1}?", "in {1}'s family, who is {0}?"),
-    "mc pick": ("{0} which one: {1}, {2}, {3} or {4}?", "{0} pick one: {1}, {2}, {3} or {4}?", "{0} choose one: {1}, {2}, {3} or {4}?", "{0} which answer: {1}, {2}, {3} or {4}?"),
+            "who is {0} in the family of {1}?", "how is {0} connected to {1}?", "in {1}'s family, who is {0}?",
+            "what is {0}'s place in {1}'s family?", "who is {0} for {1}?", "{0} is {1}'s what?", "for {1}, who is {0}?"),
+    "mc pick": ("{0} which one: {1}, {2}, {3} or {4}?", "{0} pick one: {1}, {2}, {3} or {4}?", "{0} choose one: {1}, {2}, {3} or {4}?", "{0} which answer: {1}, {2}, {3} or {4}?",
+                "{0} options: {1}, {2}, {3} or {4}?", "{0} take one: {1}, {2}, {3} or {4}?", "{0} choices: {1}, {2}, {3} or {4}?", "{0} pick the best answer: {1}, {2}, {3} or {4}?"),
 }
 UNSEEN = {}  # Until 19 November: two more ways for each of 14 kinds (true, is a, gives, with, most, has, likes, color, where, var, sum,
 # cmp, read, recall) that training never drew, so that `runs/diag/unseen.py` could ask whether a model reads a question or knows
@@ -3098,25 +3114,39 @@ T4_ADJS = (
     "tall", "fast", "kind", "warm", "cold", "loud", "quiet", "bright", "dark", "clean", "brave", "glad",
     "happy", "calm", "soft", "strong", "quick", "wild", "wise", "neat", "small", "large", "old", "young",
     "rich", "poor", "sweet", "sour", "dry", "wet", "light", "heavy",
+    "bold", "firm", "fair", "keen", "mild", "pure", "rare", "safe", "sure", "true", "fine", "good", "nice", "wide",
 )
-T4_ANIMALS = ("wolf", "fox", "owl", "hawk", "deer", "duck", "frog", "hare", "swan", "crab")
+T4_ANIMALS = (
+    "wolf", "fox", "owl", "hawk", "deer", "duck", "frog", "hare", "swan", "crab",
+    "crow", "seal", "goat", "toad", "dove", "lamb", "mole", "pony",
+)
 T4_VERBS = (
     ("helps", "help"), ("watches", "watch"), ("follows", "follow"), ("guards", "guard"),
     ("meets", "meet"), ("calls", "call"), ("visits", "visit"), ("knows", "know"),
+    ("guides", "guide"), ("greets", "greet"), ("thanks", "thank"), ("joins", "join"),
+    ("finds", "find"), ("likes", "like"), ("trusts", "trust"), ("protects", "protect"),
+    ("teaches", "teach"), ("warns", "warn"), ("leads", "lead"), ("serves", "serve"),
 )
 T4_ROOMS = (
     "attic", "porch", "garage", "shed", "cabin", "study", "closet", "barn", "yard", "meadow", "harbor", "hall",
+    "cellar", "pantry", "patio", "balcony", "loft", "parlor",
 )
-T4_CONTAINERS = ("bag", "basket", "jar", "bucket", "bowl")
-T4_NUM_CONTAINERS = ("bin", "jar", "tray", "pot", "sack", "tub", "bag")
+T4_CONTAINERS = ("bag", "basket", "jar", "bucket", "bowl", "crate", "chest", "pouch", "trunk")
+T4_NUM_CONTAINERS = ("bin", "jar", "tray", "pot", "sack", "tub", "bag", "crate", "chest", "case", "pouch")
 T4_GRID_NOUNS = ("dot", "mark", "pin", "piece", "block", "spot", "point", "item", "symbol", "token")
-T4_PLACES = ("meadow", "harbor", "garden", "hill", "lake", "beach", "cabin")
-T4_MEALS = ("lunch", "dinner")
-T4_DAYS = ("Sunday", "Monday", "morning", "afternoon")
+T4_PLACES = (
+    "meadow", "harbor", "garden", "hill", "lake", "beach", "cabin",
+    "valley", "bridge", "orchard", "market", "pond", "park", "village",
+)
+T4_MEALS = ("lunch", "dinner", "breakfast", "supper", "tea", "brunch")
+T4_DAYS = ("Sunday", "Monday", "Tuesday", "Friday", "Saturday", "morning", "afternoon", "evening")
 T4_KIN_ACTS = (
     "baked a pie for dinner", "watched the game this morning", "read a book by the lake",
     "sang a song at the picnic", "cooked lunch at the cabin", "painted a boat near the harbor",
-    "rested near the garden", "stayed home on Sunday",
+    "rested near the garden", "stayed home on Sunday", "planted flowers by the fence",
+    "fixed the wooden gate", "walked along the quiet path", "wrote a long letter home",
+    "picked fresh apples in the yard", "played music on the porch", "cleaned the kitchen table",
+    "fed the birds near the pond", "packed a basket for the trip", "drew a map of the town",
 )
 T4_ST_QUOTES = (
     ("wait", "please wait near the gate"),
@@ -3125,6 +3155,16 @@ T4_ST_QUOTES = (
     ("stay", "stay here until the wind stops"),
     ("look", "look at the bright stars tonight"),
     ("help", "come help carry this heavy bag"),
+    ("follow", "follow the path down the hill"),
+    ("watch", "watch the boats cross the bay"),
+    ("rest", "let us rest under this oak"),
+    ("bring", "bring the warm bread inside now"),
+    ("meet", "let us meet beside the bridge"),
+    ("keep", "keep the lamp close to the door"),
+    ("leave", "we should leave before the storm"),
+    ("check", "check the map before turning left"),
+    ("hold", "hold the rope steady for a moment"),
+    ("open", "open the window to feel the breeze"),
 )
 T4_FEMALE = (
     "lily", "mia", "anna", "lucy", "sue", "sara", "amy", "emma", "lila", "mary", "jane", "sally", "jen", "ann",
@@ -3153,8 +3193,16 @@ T4_OOV_M = (
 )
 T4_OOV_NAMES = frozenset(T4_OOV_F) | frozenset(T4_OOV_M)
 
-T4_ST_PLACES = ("forest", "village", "school", "market", "river", "bridge", "island", "castle", "tower", "farm", "shop", "camp")
-T4_ST_ITEMS = ("lantern", "compass", "scarf", "violin", "drum", "kite", "boat", "wagon", "crown", "ring", "shell", "feather", "map", "letter")
+T4_ST_PLACES = (
+    "forest", "village", "school", "market", "river", "bridge", "island", "castle", "tower", "farm", "shop", "camp",
+    "valley", "harbor", "meadow", "barn", "cabin", "orchard", "station", "dock",
+    "cottage", "bakery", "library", "museum", "palace", "canyon",
+)
+T4_ST_ITEMS = (
+    "lantern", "compass", "scarf", "violin", "drum", "kite", "boat", "wagon", "crown", "ring", "shell", "feather", "map", "letter",
+    "basket", "mirror", "clock", "key", "flute", "brush", "pillow", "candle", "helmet", "hammer",
+    "whistle", "ribbon", "journal", "blanket", "bucket", "saddle", "anchor", "pebble",
+)
 T4_ST_REASONS = (
     ("raining", "it was raining outside"),
     ("cold", "the wind was cold"),
@@ -3164,6 +3212,18 @@ T4_ST_REASONS = (
     ("long", "the trail was long"),
     ("bright", "the sun was bright"),
     ("wet", "the path was wet"),
+    ("late", "it was getting late"),
+    ("tired", "the walk was tiring"),
+    ("muddy", "the road was muddy"),
+    ("foggy", "the valley was foggy"),
+    ("steep", "the hill was steep"),
+    ("quiet", "the house was quiet"),
+    ("windy", "the breeze was windy"),
+    ("cloudy", "the sky was cloudy"),
+    ("crowded", "the market was crowded"),
+    ("noisy", "the street was noisy"),
+    ("closed", "the gate was closed"),
+    ("hungry", "everyone was hungry"),
 )
 
 T4_DIRS_REL = {
@@ -3299,7 +3359,7 @@ def t_rules_branch(w):
                 a_obj, b_obj = chain[j], chain[i]
 
             def fmt_fit(u, v):
-                st = r.randrange(6)
+                st = r.randrange(10)
                 if st == 0:
                     s = f"The {u} can fit in the {v}."
                     return s, u, v, len(s) - 1 - len(v)
@@ -3315,7 +3375,19 @@ def t_rules_branch(w):
                 if st == 4:
                     s = f"The {v} is bigger than the {u}."
                     return s, u, v, 4
-                s = f"The {u} fits inside the {v}."
+                if st == 5:
+                    s = f"The {u} fits inside the {v}."
+                    return s, u, v, len(s) - 1 - len(v)
+                if st == 6:
+                    s = f"The {u} easily fits inside the {v}."
+                    return s, u, v, len(s) - 1 - len(v)
+                if st == 7:
+                    s = f"The {v} can hold the {u}."
+                    return s, u, v, 4
+                if st == 8:
+                    s = f"The {v} is able to hold the {u}."
+                    return s, u, v, 4
+                s = f"The {u} fits within the {v}."
                 return s, u, v, len(s) - 1 - len(v)
 
             stmt_items = [fmt_fit(u, v) for u, v in zip(chain, chain[1:])]
@@ -3374,82 +3446,134 @@ def t_rules_branch(w):
             outcome = r.choice(("yes", "no", "unsaid"))
             ask_neg = r.random() < 0.40
             # Build 0-2 hop mixed verb+adj rule graph around e0 (including verb->verb->adj & adj->adj->verb chains!)
-            sents_meta = []  # (sentence, tag, key_word)
+            sents_meta = []  # (sentence, tag, key_word, pred_char_off)
             ask_prop = None  # when set to an adjective, ask prop/prop-neg instead of verb/verb-neg!
+
+            def add_vfact(ent, vs_vb, obj, tag, neg=False):
+                head = f"{elbl(ent, True)} "
+                pred = f"does not {vs_vb[1]} {elbl(obj)}" if neg else f"{vs_vb[0]} {elbl(obj)}"
+                sents_meta.append((f"{head}{pred}.", tag, obj, len(head)))
+
+            def add_afact(ent, adj, tag):
+                head = f"{elbl(ent, True)} "
+                sents_meta.append((f"{head}is {adj}.", tag, adj, len(head)))
+
+            def add_vrule(cond_kind, cond_arg, concl_kind, concl_arg, tag, neg=False):
+                def _pred(plural):
+                    if concl_kind == "v":
+                        (cvs, cvb), co = concl_arg
+                        if neg:
+                            return f"{'do' if plural else 'does'} not {cvb} {elbl(co)}"
+                        return f"{cvb if plural else cvs} {elbl(co)}"
+                    ca = concl_arg
+                    return f"{'are' if plural else 'is'} {'not ' if neg else ''}{ca}"
+                kw = concl_arg[1] if concl_kind == "v" else concl_arg
+                if cond_kind == "v":
+                    (avs, _), ao = cond_arg
+                    rf = r.randrange(6)
+                    if rf == 0:
+                        head, pl = f"When someone {avs} {elbl(ao)}, they ", True
+                    elif rf == 1:
+                        head, pl = f"If someone {avs} {elbl(ao)}, they ", True
+                    elif rf == 2:
+                        head, pl = f"Whenever someone {avs} {elbl(ao)}, they ", True
+                    elif rf == 3:
+                        head, pl = f"Anyone who {avs} {elbl(ao)} ", False
+                    elif rf == 4:
+                        head, pl = f"Every creature that {avs} {elbl(ao)} ", False
+                    else:
+                        head, pl = f"Any animal that {avs} {elbl(ao)} ", False
+                else:
+                    aa = cond_arg
+                    rf = r.randrange(6)
+                    if rf == 0:
+                        head, pl = f"When something is {aa}, it ", False
+                    elif rf == 1:
+                        head, pl = f"If something is {aa}, it ", False
+                    elif rf == 2:
+                        head, pl = f"Whenever something is {aa}, it ", False
+                    elif rf == 3:
+                        head, pl = f"All {aa} creatures ", True
+                    elif rf == 4:
+                        head, pl = f"Every {aa} animal ", False
+                    else:
+                        head, pl = f"{cap(aa)} things ", True
+                sents_meta.append((f"{head}{_pred(pl)}.", tag, kw, len(head)))
+
             if outcome == "yes":
                 dr = r.random()
                 if dr < 0.22:
                     # Direct fact (d0)
-                    sents_meta.append((f"{elbl(e0, True)} {v1s} {elbl(e2)}.", "fact", e2))
-                    sents_meta.append((f"When someone {v0s} {elbl(e1)}, they {v2s} {elbl(e3)}.", "dist", e3))
-                    sents_meta.append((f"{elbl(e3, True)} {v0s} {elbl(e1)}.", "dist", e1))
+                    add_vfact(e0, (v1s, v1b), e2, "fact")
+                    add_vrule("v", ((v0s, v0b), e1), "v", ((v2s, v2b), e3), "dist")
+                    add_vfact(e3, (v0s, v0b), e1, "dist")
                     chain_tags = [("fact", f"{v1b} {e2}")]
                     q_v, q_o = (v1s, v1b), e2
                 elif dr < 0.45:
                     # 1-hop (d1): e0 is a0 -> e0 v1 e2
-                    sents_meta.append((f"{elbl(e0, True)} is {a0}.", "f0", a0))
-                    sents_meta.append((f"When something is {a0}, it {v1s} {elbl(e2)}.", "r1", e2))
-                    sents_meta.append((f"{elbl(e3, True)} {v0s} {elbl(e1)}.", "dist", e1))
-                    sents_meta.append((f"When someone {v0s} {elbl(e1)}, they {v2s} {elbl(e3)}.", "dist", e3))
+                    add_afact(e0, a0, "f0")
+                    add_vrule("a", a0, "v", ((v1s, v1b), e2), "r1")
+                    add_vfact(e3, (v0s, v0b), e1, "dist")
+                    add_vrule("v", ((v0s, v0b), e1), "v", ((v2s, v2b), e3), "dist")
                     chain_tags = [("f0", a0), ("r1", f"{v1b} {e2}")]
                     q_v, q_o = (v1s, v1b), e2
                 elif dr < 0.65:
                     # 2-hop: e0 v0 e1 -> e0 is a0 -> e0 v1 e2
-                    sents_meta.append((f"{elbl(e0, True)} {v0s} {elbl(e1)}.", "f0", e1))
-                    sents_meta.append((f"When someone {v0s} {elbl(e1)}, they are {a0}.", "r1", a0))
-                    sents_meta.append((f"When something is {a0}, it {v1s} {elbl(e2)}.", "r2", e2))
-                    sents_meta.append((f"{elbl(e3, True)} is {a1}.", "dist", a1))
-                    sents_meta.append((f"When something is {a1}, it {v2s} {elbl(e1)}.", "dist", e1))
+                    add_vfact(e0, (v0s, v0b), e1, "f0")
+                    add_vrule("v", ((v0s, v0b), e1), "a", a0, "r1")
+                    add_vrule("a", a0, "v", ((v1s, v1b), e2), "r2")
+                    add_afact(e3, a1, "dist")
+                    add_vrule("a", a1, "v", ((v2s, v2b), e1), "dist")
                     chain_tags = [("f0", f"{v0b} {e1}"), ("r1", a0), ("r2", f"{v1b} {e2}")]
                     q_v, q_o = (v1s, v1b), e2
                 elif dr < 0.82:
                     # 2-hop verb -> verb -> adj: e0 v0 e1 -> e0 v1 e2 -> e0 is a0
-                    sents_meta.append((f"{elbl(e0, True)} {v0s} {elbl(e1)}.", "f0", e1))
-                    sents_meta.append((f"When someone {v0s} {elbl(e1)}, they {v1s} {elbl(e2)}.", "r1", e2))
-                    sents_meta.append((f"When someone {v1s} {elbl(e2)}, they are {a0}.", "r2", a0))
-                    sents_meta.append((f"{elbl(e3, True)} is {a1}.", "dist", a1))
-                    sents_meta.append((f"When something is {a1}, it {v2s} {elbl(e1)}.", "dist", e1))
+                    add_vfact(e0, (v0s, v0b), e1, "f0")
+                    add_vrule("v", ((v0s, v0b), e1), "v", ((v1s, v1b), e2), "r1")
+                    add_vrule("v", ((v1s, v1b), e2), "a", a0, "r2")
+                    add_afact(e3, a1, "dist")
+                    add_vrule("a", a1, "v", ((v2s, v2b), e1), "dist")
                     chain_tags = [("f0", f"{v0b} {e1}"), ("r1", f"{v1b} {e2}"), ("r2", a0)]
                     ask_prop = a0
                 else:
                     # 2-hop adj -> adj -> verb: e0 is a0 -> e0 is a1 -> e0 v1 e2
-                    sents_meta.append((f"{elbl(e0, True)} is {a0}.", "f0", a0))
-                    sents_meta.append((f"{cap(a0)} things are {a1}.", "r1", a1))
-                    sents_meta.append((f"When something is {a1}, it {v1s} {elbl(e2)}.", "r2", e2))
-                    sents_meta.append((f"{elbl(e3, True)} {v0s} {elbl(e1)}.", "dist", e1))
-                    sents_meta.append((f"When someone {v0s} {elbl(e1)}, they {v2s} {elbl(e3)}.", "dist", e3))
+                    add_afact(e0, a0, "f0")
+                    add_vrule("a", a0, "a", a1, "r1")
+                    add_vrule("a", a1, "v", ((v1s, v1b), e2), "r2")
+                    add_vfact(e3, (v0s, v0b), e1, "dist")
+                    add_vrule("v", ((v0s, v0b), e1), "v", ((v2s, v2b), e3), "dist")
                     chain_tags = [("f0", a0), ("r1", a1), ("r2", f"{v1b} {e2}")]
                     q_v, q_o = (v1s, v1b), e2
                 base_ans = "yes"
             elif outcome == "no":
                 dr = r.random()
                 if dr < 0.22:
-                    sents_meta.append((f"{elbl(e0, True)} does not {v1b} {elbl(e2)}.", "fact_neg", e2))
-                    sents_meta.append((f"{elbl(e3, True)} {v1s} {elbl(e2)}.", "dist", e2))
-                    sents_meta.append((f"When someone {v0s} {elbl(e1)}, they are {a0}.", "dist", a0))
+                    add_vfact(e0, (v1s, v1b), e2, "fact_neg", neg=True)
+                    add_vfact(e3, (v1s, v1b), e2, "dist")
+                    add_vrule("v", ((v0s, v0b), e1), "a", a0, "dist")
                     chain_tags = [("fact_neg", f"not {v1b}")]
                     q_v, q_o = (v1s, v1b), e2
                 elif dr < 0.45:
                     # 1-hop negated (d1): e0 is a0 -> e0 does not v1 e2
-                    sents_meta.append((f"{elbl(e0, True)} is {a0}.", "f0", a0))
-                    sents_meta.append((f"When something is {a0}, it does not {v1b} {elbl(e2)}.", "r1_neg", e2))
-                    sents_meta.append((f"{elbl(e3, True)} {v1s} {elbl(e2)}.", "dist", e2))
-                    sents_meta.append((f"When someone {v0s} {elbl(e1)}, they are {a1}.", "dist", a1))
+                    add_afact(e0, a0, "f0")
+                    add_vrule("a", a0, "v", ((v1s, v1b), e2), "r1_neg", neg=True)
+                    add_vfact(e3, (v1s, v1b), e2, "dist")
+                    add_vrule("v", ((v0s, v0b), e1), "a", a1, "dist")
                     chain_tags = [("f0", a0), ("r1_neg", f"not {v1b}")]
                     q_v, q_o = (v1s, v1b), e2
                 elif dr < 0.72:
-                    sents_meta.append((f"{elbl(e0, True)} {v0s} {elbl(e1)}.", "f0", e1))
-                    sents_meta.append((f"When someone {v0s} {elbl(e1)}, they are {a0}.", "r1", a0))
-                    sents_meta.append((f"When something is {a0}, it does not {v1b} {elbl(e2)}.", "r2_neg", e2))
-                    sents_meta.append((f"{elbl(e3, True)} {v1s} {elbl(e2)}.", "dist", e2))
+                    add_vfact(e0, (v0s, v0b), e1, "f0")
+                    add_vrule("v", ((v0s, v0b), e1), "a", a0, "r1")
+                    add_vrule("a", a0, "v", ((v1s, v1b), e2), "r2_neg", neg=True)
+                    add_vfact(e3, (v1s, v1b), e2, "dist")
                     chain_tags = [("f0", f"{v0b} {e1}"), ("r1", a0), ("r2_neg", f"not {v1b}")]
                     q_v, q_o = (v1s, v1b), e2
                 else:
                     # 2-hop verb -> verb -> not adj: e0 v0 e1 -> e0 v1 e2 -> e0 is not a0
-                    sents_meta.append((f"{elbl(e0, True)} {v0s} {elbl(e1)}.", "f0", e1))
-                    sents_meta.append((f"When someone {v0s} {elbl(e1)}, they {v1s} {elbl(e2)}.", "r1", e2))
-                    sents_meta.append((f"When someone {v1s} {elbl(e2)}, they are not {a0}.", "r2_neg", a0))
-                    sents_meta.append((f"{elbl(e3, True)} is {a0}.", "dist", a0))
+                    add_vfact(e0, (v0s, v0b), e1, "f0")
+                    add_vrule("v", ((v0s, v0b), e1), "v", ((v1s, v1b), e2), "r1")
+                    add_vrule("v", ((v1s, v1b), e2), "a", a0, "r2_neg", neg=True)
+                    add_afact(e3, a0, "dist")
                     chain_tags = [("f0", f"{v0b} {e1}"), ("r1", f"{v1b} {e2}"), ("r2_neg", f"not {a0}")]
                     ask_prop = a0
                 base_ans = "no"
@@ -3457,41 +3581,42 @@ def t_rules_branch(w):
                 # Hard-negative binary-verb `unsaid`: unrelated, reversed subj/obj, same verb diff obj, same obj diff verb
                 uv = r.random()
                 if uv < 0.25:
-                    sents_meta.append((f"{elbl(e0, True)} {v0s} {elbl(e1)}.", "f0", e1))
-                    sents_meta.append((f"When someone {v0s} {elbl(e1)}, they are {a0}.", "r1", a0))
-                    sents_meta.append((f"When someone {v2s} {elbl(e3)}, they {v1s} {elbl(e2)}.", "dist", e2))
-                    sents_meta.append((f"{elbl(e3, True)} is {a1}.", "dist", a1))
+                    add_vfact(e0, (v0s, v0b), e1, "f0")
+                    add_vrule("v", ((v0s, v0b), e1), "a", a0, "r1")
+                    add_vrule("v", ((v2s, v2b), e3), "v", ((v1s, v1b), e2), "dist")
+                    add_afact(e3, a1, "dist")
                     chain_tags = [("f0", f"{v0b} {e1}"), ("r1", a0)]
                 elif uv < 0.50:
                     # Reversed direction: e2 v1 e0 (NOT e0 v1 e2!), while e0 has e0 v0 e1
-                    sents_meta.append((f"{elbl(e0, True)} {v0s} {elbl(e1)}.", "f0", e1))
-                    sents_meta.append((f"{elbl(e2, True)} {v1s} {elbl(e0)}.", "dist", e0))
-                    sents_meta.append((f"When someone {v2s} {elbl(e3)}, they {v1s} {elbl(e2)}.", "dist", e2))
-                    sents_meta.append((f"{elbl(e3, True)} is {a1}.", "dist", a1))
+                    add_vfact(e0, (v0s, v0b), e1, "f0")
+                    add_vfact(e2, (v1s, v1b), e0, "dist")
+                    add_vrule("v", ((v2s, v2b), e3), "v", ((v1s, v1b), e2), "dist")
+                    add_afact(e3, a1, "dist")
                     chain_tags = [("f0", f"{v0b} {e1}")]
                 elif uv < 0.75:
                     # Same verb, different object: e0 v1 e3 (NOT e0 v1 e2!)
-                    sents_meta.append((f"{elbl(e0, True)} {v1s} {elbl(e3)}.", "f0", e3))
-                    sents_meta.append((f"{elbl(e3, True)} {v0s} {elbl(e2)}.", "dist", e2))
-                    sents_meta.append((f"When someone {v2s} {elbl(e1)}, they {v1s} {elbl(e2)}.", "dist", e2))
-                    sents_meta.append((f"{elbl(e1, True)} is {a0}.", "dist", a0))
+                    add_vfact(e0, (v1s, v1b), e3, "f0")
+                    add_vfact(e3, (v0s, v0b), e2, "dist")
+                    add_vrule("v", ((v2s, v2b), e1), "v", ((v1s, v1b), e2), "dist")
+                    add_afact(e1, a0, "dist")
                     chain_tags = [("f0", f"{v1b} {e3}")]
                 else:
                     # Same object, different verb: e0 v0 e2 (NOT e0 v1 e2!)
-                    sents_meta.append((f"{elbl(e0, True)} {v0s} {elbl(e2)}.", "f0", e2))
-                    sents_meta.append((f"{elbl(e3, True)} {v1s} {elbl(e2)}.", "dist", e2))
-                    sents_meta.append((f"When someone {v2s} {elbl(e1)}, they {v1s} {elbl(e2)}.", "dist", e2))
-                    sents_meta.append((f"{elbl(e1, True)} is {a0}.", "dist", a0))
+                    add_vfact(e0, (v0s, v0b), e2, "f0")
+                    add_vfact(e3, (v1s, v1b), e2, "dist")
+                    add_vrule("v", ((v2s, v2b), e1), "v", ((v1s, v1b), e2), "dist")
+                    add_afact(e1, a0, "dist")
                     chain_tags = [("f0", f"{v0b} {e2}")]
                 q_v, q_o = (v1s, v1b), e2
                 base_ans = "it does not say"
 
             if big and len(ents) >= 5:
                 e4 = ents[4]
-                sents_meta.append((f"{elbl(e4, True)} is {a2}.", "dist", a2))
-                sents_meta.append((f"{elbl(e4, True)} {v3s} {elbl(e3)}.", "dist", e3))
-                sents_meta.append((f"When someone {v3s} {elbl(e3)}, they are {a3}.", "dist", a3))
-                sents_meta.append((f"{cap(a2)}, {a3} things are {a1}.", "dist", a1))
+                add_afact(e4, a2, "dist")
+                add_vfact(e4, (v3s, v3b), e3, "dist")
+                add_vrule("v", ((v3s, v3b), e3), "a", a3, "dist")
+                h_d = f"{cap(a2)}, {a3} things "
+                sents_meta.append((f"{h_d}are {a1}.", "dist", a1, len(h_d)))
 
             r.shuffle(sents_meta)
             sents = [x[0] for x in sents_meta]
@@ -3516,7 +3641,7 @@ def t_rules_branch(w):
             for s in sents:
                 starts.append(off)
                 off += len(s) + 1
-            by_tag = {tag: (si, kw) for si, (_, tag, kw) in enumerate(sents_meta) if tag != "dist"}
+            by_tag = {tag: (si, kw, p_off) for si, (_, tag, kw, p_off) in enumerate(sents_meta) if tag != "dist"}
             q_start = len(prompt) - len(w.q[2])
             q_txt = w.q[2]
             m_qo = re.search(rf"\b{re.escape(q_target)}\b", q_txt)
@@ -3529,21 +3654,10 @@ def t_rules_branch(w):
                         q_end_sp = (sp_not[0], q_end_sp[1])
 
             steps, spots = [e0], []
-            e0_head = elbl(e0, True) + " "
             for tag, step_txt in chain_tags:
-                si, kw = by_tag[tag]
+                si, kw, p_off = by_tag[tag]
                 s = sents[si]
-                # Full predicate-object span (`does not visit the lion`, `chases the lion`, `is cold`) so verb & negation are never dropped!
-                if ", they " in s:
-                    p_off = s.index(", they ") + 7
-                elif ", it " in s:
-                    p_off = s.index(", it ") + 5
-                elif " things " in s:
-                    p_off = s.index(" things ") + 8
-                elif s.startswith(e0_head):
-                    p_off = len(e0_head)
-                else:
-                    p_off = len(s) - 1 - len(kw)
+                # Full predicate-object span (`does not visit the fox`, `helps the fox`, `is cold`) using exact `p_off`!
                 pred_txt = s[p_off:-1]
                 sp_pred = _spot_word(w, prompt, starts[si] + p_off, pred_txt)
                 spots.append(sp_pred or _spot_word(w, prompt, starts[si] + len(s) - 1 - len(kw), kw))
@@ -3575,8 +3689,8 @@ def t_rules_branch(w):
         a, b, c, d, e, f, goal = props[:7]
         z0, z1, z2, z3 = props[7:11]
         extra_props = props[11:]
-        mix_styles = r.random() < 0.55
-        base_style = r.randrange(8)
+        mix_styles = r.random() < 0.65
+        base_style = r.randrange(14)
         ask_neg = r.random() < 0.35
         mode = r.choices(
             ("yes_direct", "yes_1hop", "yes_or", "yes_2lvl", "no_direct", "no_1hop", "no_neg", "unsaid"),
@@ -3585,7 +3699,7 @@ def t_rules_branch(w):
 
         def fmt_rule(kind, xs, y, neg=False, subj=None):
             sp = subj or p
-            st = r.randrange(8) if mix_styles else base_style
+            st = r.randrange(14) if mix_styles else base_style
             if kind == "1":
                 cond = xs[0]
             elif kind == "and":
@@ -3626,14 +3740,27 @@ def t_rules_branch(w):
                 if kind == "1":
                     return f"{cap(xs[0])} {noun} are {'not ' if neg else ''}{y}."
                 return f"When something is {cond}, it is {'not ' if neg else ''}{y}."
-            # st == 7: "Any ..." universals
-            if kind == "and3":
-                return f"Any {xs[0]}, {xs[1]} and {xs[2]} {noun} are {'not ' if neg else ''}{y}."
-            if kind == "and":
-                return f"Any {xs[0]} and {xs[1]} {noun} are {'not ' if neg else ''}{y}."
-            if kind == "1":
-                return f"Any {xs[0]} {noun} are {'not ' if neg else ''}{y}."
-            return f"If someone is {cond}, they are {'not ' if neg else ''}{y}."
+            if st == 7:
+                # "Any ..." universals
+                if kind == "and3":
+                    return f"Any {xs[0]}, {xs[1]} and {xs[2]} {noun} are {'not ' if neg else ''}{y}."
+                if kind == "and":
+                    return f"Any {xs[0]} and {xs[1]} {noun} are {'not ' if neg else ''}{y}."
+                if kind == "1":
+                    return f"Any {xs[0]} {noun} are {'not ' if neg else ''}{y}."
+                return f"If someone is {cond}, they are {'not ' if neg else ''}{y}."
+            if st == 8:
+                return f"Whenever {sp} is {cond}, {sp} is {'not ' if neg else ''}{y}."
+            if st == 9:
+                sg = r.choice(("person", "thing"))
+                return f"Every {sg} that is {cond} is {'not ' if neg else ''}{y}."
+            if st == 10:
+                return f"If someone is {cond}, they must {'not ' if neg else ''}be {y}."
+            if st == 11:
+                return f"Whoever is {cond} is {'not ' if neg else ''}{y}."
+            if st == 12:
+                return f"All people who are {cond} are {'not ' if neg else ''}{y}."
+            return f"Anything that is {cond} is {'not ' if neg else ''}{y}."
 
         items = []
         if mode == "yes_direct":
@@ -3993,33 +4120,39 @@ def t_world_track(w):
                 people_raw = r.sample(w.open("name", PEOPLE), 3)
                 people = [cap(x) for x in people_raw]
                 rooms = r.sample(T4_ROOMS, 6)
+                v_inits = ("stayed in", "stood in", "waited in", "sat in", "rested in", "remained in")
+                v_moves = ("stepped into", "entered", "headed into", "walked into", "moved to", "returned to", "went toward", "hurried to")
                 pre_sents = []
                 if r.random() < 0.45:
                     # Earlier chronological history on p0 and others (mirrors multi-move stories before indef/neg!)
-                    pre_sents.append(f"{people[0]} stayed in the {rooms[3]}.")
-                    pre_sents.append(f"{people[1]} entered the {rooms[4]}.")
+                    pre_sents.append(f"{people[0]} {r.choice(v_inits)} the {rooms[3]}.")
+                    pre_sents.append(f"{people[1]} {r.choice(v_moves)} the {rooms[4]}.")
                     if r.random() < 0.65:
-                        pre_sents.append(f"{people[0]} stepped into the {rooms[5]}.")
-                    pre_sents.append(f"{people[2]} stayed in the {rooms[2]}.")
+                        pre_sents.append(f"{people[0]} {r.choice(v_moves)} the {rooms[5]}.")
+                    pre_sents.append(f"{people[2]} {r.choice(v_inits)} the {rooms[2]}.")
                 else:
-                    pre_sents.append(f"{people[1]} stayed in the {rooms[3]}.")
-                    pre_sents.append(f"{people[2]} entered the {rooms[4]}.")
+                    pre_sents.append(f"{people[1]} {r.choice(v_inits)} the {rooms[3]}.")
+                    pre_sents.append(f"{people[2]} {r.choice(v_moves)} the {rooms[4]}.")
                 indef = r.random() < 0.60
                 if indef:
-                    s_main = (f"{people[0]} is either in the {rooms[0]} or the {rooms[1]}."
-                              if r.random() < 0.55 else
-                              f"{people[0]} is in either the {rooms[0]} or the {rooms[1]}.")
-                    tail_d = [f"{people[1]} stepped into the {rooms[2]}."]
+                    s_main = r.choice((
+                        f"{people[0]} is either in the {rooms[0]} or the {rooms[1]}.",
+                        f"{people[0]} is in either the {rooms[0]} or the {rooms[1]}.",
+                        f"{people[0]} could be in either the {rooms[0]} or the {rooms[1]}.",
+                        f"{people[0]} might be either in the {rooms[0]} or the {rooms[1]}.",
+                        f"{people[0]} went to either the {rooms[0]} or the {rooms[1]}.",
+                        f"{people[0]} stayed in either the {rooms[0]} or the {rooms[1]}.",
+                    ))
+                    tail_d = [f"{people[1]} {r.choice(v_moves)} the {rooms[2]}."]
                     ow_roll = r.random()
                     if ow_roll < 0.32:
                         # Indefinite -> later definite move overwrite (supersedes earlier `either ... or ...` disjunction!)
                         sents = list(pre_sents) + [s_main] + tail_d
                         def_r = r.choice((rooms[0], rooms[1], rooms[2]))
-                        v_def = r.choice(("stepped into", "entered", "headed into"))
-                        s_def = f"{people[0]} {v_def} the {def_r}."
+                        s_def = f"{people[0]} {r.choice(v_moves)} the {def_r}."
                         sents.append(s_def)
                         if r.random() < 0.50:
-                            sents.append(f"{people[2]} stayed in the {rooms[3]}.")
+                            sents.append(f"{people[2]} {r.choice(v_inits)} the {rooms[3]}.")
                         body = " ".join(sents) + " "
                         d_idx = len(sents) - (2 if sents[-1] != s_def else 1)
                         starts, off = [], 0
@@ -4048,11 +4181,11 @@ def t_world_track(w):
                         # Indefinite is latest state on people[0] (including definite-then-indefinite overwrite!)
                         sents = list(pre_sents)
                         if ow_roll < 0.48:
-                            sents.append(f"{people[0]} entered the {rooms[2]}.")
+                            sents.append(f"{people[0]} {r.choice(v_moves)} the {rooms[2]}.")
                         sents.append(s_main)
                         sents.extend(tail_d)
                         if r.random() < 0.40:
-                            sents.append(f"{people[2]} headed into the {rooms[3]}.")
+                            sents.append(f"{people[2]} {r.choice(v_moves)} the {rooms[3]}.")
                         body = " ".join(sents) + " "
                         m_idx = sents.index(s_main)
                         starts, off = [], 0
@@ -4088,8 +4221,16 @@ def t_world_track(w):
                             steps = [people_raw[0], f"or {rooms[0]}", f"or {rooms[1]}"]
                             spots = [sp_r0, sp_r1, NOWHERE]
                 else:
-                    s_neg = r.choice((f"{people[0]} is not in the {rooms[0]}.", f"{people[0]} is no longer in the {rooms[0]}."))
-                    sents = list(pre_sents) + [s_neg, f"{people[1]} stayed in the {rooms[0]}."]
+                    s_neg = r.choice((
+                        f"{people[0]} is not in the {rooms[0]}.",
+                        f"{people[0]} is no longer in the {rooms[0]}.",
+                        f"{people[0]} was not in the {rooms[0]}.",
+                        f"{people[0]} is not inside the {rooms[0]}.",
+                        f"{people[0]} is no longer inside the {rooms[0]}.",
+                        f"{people[0]} was no longer in the {rooms[0]}.",
+                        f"{people[0]} is not staying in the {rooms[0]}.",
+                    ))
+                    sents = list(pre_sents) + [s_neg, f"{people[1]} {r.choice(v_inits)} the {rooms[0]}."]
                     body = " ".join(sents) + " "
                     n_idx = sents.index(s_neg)
                     starts, off = [], 0
@@ -4125,9 +4266,10 @@ def t_world_track(w):
                 if p_low in loc:
                     past_rooms.setdefault(p_low, []).append(loc[p_low])
                 if verb == "init":
-                    s = r.choice((f"{p_cap} stayed in the {rm}.", f"{p_cap} stood in the {rm}."))
+                    v = r.choice(("stayed in", "stood in", "waited in", "sat in", "rested in", "remained in"))
+                    s = f"{p_cap} {v} the {rm}."
                 else:
-                    v = r.choice(("stepped into", "entered", "headed into"))
+                    v = r.choice(("stepped into", "entered", "headed into", "walked into", "moved to", "went toward", "ran into", "hurried to", "returned to"))
                     s = f"{p_cap} {v} the {rm}."
                 sents.append(s)
                 loc[p_low] = rm
@@ -4135,7 +4277,8 @@ def t_world_track(w):
 
             def add_pick(p_idx, obj):
                 p_low, p_cap = people_raw[p_idx], people[p_idx]
-                s = r.choice((f"{p_cap} grabbed the {obj}.", f"{p_cap} took the {obj}."))
+                v = r.choice(("grabbed", "took", "picked up", "lifted", "carried", "held"))
+                s = f"{p_cap} {v} the {obj}."
                 sents.append(s)
                 holder[obj] = p_low
                 dropped.pop(obj, None)
@@ -4143,7 +4286,8 @@ def t_world_track(w):
 
             def add_give(src_idx, dst_idx, obj):
                 s_cap, d_low, d_cap = people[src_idx], people_raw[dst_idx], people[dst_idx]
-                s = r.choice((f"{s_cap} passed the {obj} to {d_cap}.", f"{s_cap} handed the {obj} to {d_cap}."))
+                v = r.choice(("passed", "handed", "gave", "brought", "delivered"))
+                s = f"{s_cap} {v} the {obj} to {d_cap}."
                 sents.append(s)
                 holder[obj] = d_low
                 dropped.pop(obj, None)
@@ -4151,7 +4295,13 @@ def t_world_track(w):
 
             def add_drop(p_idx, obj):
                 p_low, p_cap = people_raw[p_idx], people[p_idx]
-                s = r.choice((f"{p_cap} set down the {obj}.", f"{p_cap} left the {obj} behind."))
+                s = r.choice((
+                    f"{p_cap} set down the {obj}.",
+                    f"{p_cap} left the {obj} behind.",
+                    f"{p_cap} put down the {obj}.",
+                    f"{p_cap} dropped the {obj} there.",
+                    f"{p_cap} placed the {obj} down.",
+                ))
                 sents.append(s)
                 holder.pop(obj, None)
                 dropped[obj] = (p_low, loc[p_low], len(sents) - 1, 0, p_cap, loc_src[p_low][0], loc_src[p_low][1])
@@ -4310,7 +4460,7 @@ def t_world_track(w):
         item_gone = {}
         last_empty = {}
         comma_init = r.random() < 0.50
-        init_verb = r.choice(("contains", "contains", "holds", "keeps", "has"))
+        init_verb = r.choice(("contains", "contains", "holds", "keeps", "has", "stores", "carries"))
         # Build segments list: each segment has (text, sep_after) so char starts stay exact
         segs = []  # list of (text, sep)
 
@@ -4350,7 +4500,10 @@ def t_world_track(w):
                 state[k].append((x0, si, s.index(f"the {x0}") + 4, k_off))
                 item_loc[x0] = (k, si, k_off)
             else:
-                s = r.choice((f"{lbl} is empty", f"{lbl} contains nothing", f"{lbl} has nothing in it"))
+                s = r.choice((
+                    f"{lbl} is empty", f"{lbl} contains nothing", f"{lbl} has nothing in it",
+                    f"{lbl} holds nothing", f"{lbl} keeps nothing inside", f"{lbl} stores nothing",
+                ))
                 si = len(segs)
                 segs.append((s, sep))
                 w_e = "empty" if "empty" in s else "nothing"
@@ -4374,8 +4527,8 @@ def t_world_track(w):
                 dst_s = cap(c_label[dst]) if numbered and r.random() < 0.5 else c_label[dst]
                 if len(spare) >= 2 and r.random() < 0.30:
                     a0, a1 = spare.pop(0), spare.pop(0)
-                    v_p = r.choice(("puts", "places", "adds")) if decl_ops else r.choice(("Put", "Place", "Add"))
-                    prep = "to" if v_p.lower().startswith("add") else ("into" if r.random() < 0.6 else "inside")
+                    v_p = r.choice(("puts", "puts", "places", "adds", "drops", "sets", "packs", "tucks")) if decl_ops else r.choice(("Put", "Place", "Add", "Drop", "Set", "Pack", "Tuck"))
+                    prep = "to" if v_p.lower().startswith("add") else r.choice(("into", "inside", "in"))
                     s = f"{act} {v_p} the {a0} and the {a1} {prep} {dst_s}" if decl_ops else f"{v_p} the {a0} and the {a1} {prep} {dst_s}"
                     si = len(segs)
                     segs.append((s, ". "))
@@ -4386,15 +4539,9 @@ def t_world_track(w):
                         item_gone.pop(it, None)
                 else:
                     it = spare.pop(0)
-                    p_roll = r.random()
-                    if decl_ops:
-                        s = (f"{act} puts the {it} into {dst_s}" if p_roll < 0.40 else
-                             f"{act} places the {it} inside {dst_s}" if p_roll < 0.75 else
-                             f"{act} adds the {it} to {dst_s}")
-                    else:
-                        s = (f"Put the {it} into {dst_s}" if p_roll < 0.40 else
-                             f"Place the {it} inside {dst_s}" if p_roll < 0.75 else
-                             f"Add the {it} to {dst_s}")
+                    v_p = r.choice(("puts", "puts", "places", "adds", "drops", "sets", "packs", "tucks")) if decl_ops else r.choice(("Put", "Place", "Add", "Drop", "Set", "Pack", "Tuck"))
+                    prep = "to" if v_p.lower().startswith("add") else r.choice(("into", "inside", "in"))
+                    s = f"{act} {v_p} the {it} {prep} {dst_s}" if decl_ops else f"{v_p} the {it} {prep} {dst_s}"
                     si = len(segs)
                     segs.append((s, ". "))
                     k_off = s.rindex(dst)
@@ -4413,12 +4560,10 @@ def t_world_track(w):
                     for e_it in e_pair:
                         state[src].remove(e_it)
                     a0, a1 = e_pair[0][0], e_pair[1][0]
-                    if decl_ops:
-                        vw, v_off = "moves", len(act) + 1
-                        s = f"{act} moves the {a0} and the {a1} from {src_s} to {dst_s}"
-                    else:
-                        vw, v_off = "Move", 0
-                        s = f"Move the {a0} and the {a1} from {src_s} to {dst_s}"
+                    vw = r.choice(("moves", "moves", "shifts", "carries", "transfers", "brings")) if decl_ops else r.choice(("Move", "Move", "Shift", "Carry", "Transfer", "Bring"))
+                    v_off = len(act) + 1 if decl_ops else 0
+                    path_p = r.choice((f"from {src_s} to {dst_s}", f"out of {src_s} into {dst_s}", f"from {src_s} into {dst_s}", f"out of {src_s} and into {dst_s}"))
+                    s = f"{act} {vw} the {a0} and the {a1} {path_p}" if decl_ops else f"{vw} the {a0} and the {a1} {path_p}"
                     si = len(segs)
                     segs.append((s, ". "))
                     src_off = s.index(src_s) + src_s.rindex(src)
@@ -4434,20 +4579,10 @@ def t_world_track(w):
                     entry = r.choice(state[src])
                     it = entry[0]
                     state[src].remove(entry)
-                    if r.random() < 0.55:
-                        if decl_ops:
-                            vw, v_off = "moves", len(act) + 1
-                            s = f"{act} moves the {it} from {src_s} to {dst_s}"
-                        else:
-                            vw, v_off = "Move", 0
-                            s = f"Move the {it} from {src_s} to {dst_s}"
-                    else:
-                        if decl_ops:
-                            vw, v_off = "shifts", len(act) + 1
-                            s = f"{act} shifts the {it} out of {src_s} into {dst_s}"
-                        else:
-                            vw, v_off = "Shift", 0
-                            s = f"Shift the {it} out of {src_s} into {dst_s}"
+                    vw = r.choice(("moves", "moves", "shifts", "carries", "transfers", "brings")) if decl_ops else r.choice(("Move", "Move", "Shift", "Carry", "Transfer", "Bring"))
+                    v_off = len(act) + 1 if decl_ops else 0
+                    path_p = r.choice((f"from {src_s} to {dst_s}", f"out of {src_s} into {dst_s}", f"from {src_s} into {dst_s}", f"out of {src_s} and into {dst_s}"))
+                    s = f"{act} {vw} the {it} {path_p}" if decl_ops else f"{vw} the {it} {path_p}"
                     si = len(segs)
                     segs.append((s, ". "))
                     src_off = s.index(src_s) + src_s.rindex(src)
@@ -4467,18 +4602,10 @@ def t_world_track(w):
                     for e_it in e_pair:
                         state[src].remove(e_it)
                     a0, a1 = e_pair[0][0], e_pair[1][0]
-                    if decl_ops:
-                        v_off = len(act) + 1
-                        if r.random() < 0.6:
-                            vw, s = "removes", f"{act} removes the {a0} and the {a1} from {src_s}"
-                        else:
-                            vw, s = "takes", f"{act} takes the {a0} and the {a1} out of {src_s}"
-                    else:
-                        v_off = 0
-                        if r.random() < 0.6:
-                            vw, s = "Take", f"Take the {a0} and the {a1} out of {src_s}"
-                        else:
-                            vw, s = "Pull", f"Pull the {a0} and the {a1} from {src_s}"
+                    vw = r.choice(("removes", "takes", "pulls", "lifts", "grabs")) if decl_ops else r.choice(("Remove", "Take", "Pull", "Lift", "Grab"))
+                    v_off = len(act) + 1 if decl_ops else 0
+                    prep_r = r.choice(("from", "out of"))
+                    s = f"{act} {vw} the {a0} and the {a1} {prep_r} {src_s}" if decl_ops else f"{vw} the {a0} and the {a1} {prep_r} {src_s}"
                     si = len(segs)
                     segs.append((s, ". "))
                     src_off = s.rindex(src)
@@ -4492,18 +4619,10 @@ def t_world_track(w):
                     entry = r.choice(state[src])
                     it = entry[0]
                     state[src].remove(entry)
-                    if decl_ops:
-                        v_off = len(act) + 1
-                        if r.random() < 0.55:
-                            vw, s = "removes", f"{act} removes the {it} from {src_s}"
-                        else:
-                            vw, s = "takes", f"{act} takes the {it} out of {src_s}"
-                    else:
-                        v_off = 0
-                        if r.random() < 0.55:
-                            vw, s = "Remove", f"Remove the {it} from {src_s}"
-                        else:
-                            vw, s = "Take", f"Take the {it} out of {src_s}"
+                    vw = r.choice(("removes", "takes", "pulls", "lifts", "grabs")) if decl_ops else r.choice(("Remove", "Take", "Pull", "Lift", "Grab"))
+                    v_off = len(act) + 1 if decl_ops else 0
+                    prep_r = r.choice(("from", "out of"))
+                    s = f"{act} {vw} the {it} {prep_r} {src_s}" if decl_ops else f"{vw} the {it} {prep_r} {src_s}"
                     si = len(segs)
                     segs.append((s, ". "))
                     src_off = s.rindex(src)
@@ -4517,10 +4636,10 @@ def t_world_track(w):
                 touched.add(src)
                 src_s = cap(c_label[src]) if numbered and r.random() < 0.5 else c_label[src]
                 if decl_ops:
-                    vw, v_off = r.choice(("empties", "clears")), len(act) + 1
+                    vw, v_off = r.choice(("empties", "clears", "unloads", "dumps")), len(act) + 1
                     s = f"{act} {vw} {src_s}"
                 else:
-                    vw, v_off = r.choice(("Empty", "Clear")), 0
+                    vw, v_off = r.choice(("Empty", "Clear", "Unload", "Dump")), 0
                     s = f"{vw} {src_s}"
                 si = len(segs)
                 segs.append((s, ". "))
@@ -4744,10 +4863,11 @@ def t_grid_steps(w):
             d = dmap[(dx, dy)]
             d_sp = d.replace("-", " ")
             st = r.random()
+            v_leads = ("sits", "lies", "rests", "stands", "is set", "stays", "waits", "is kept", "is found", "appears")
             # Clock-face idiom (18% when relative) — always keeps `a` BEFORE `hr` BEFORE `b` for orientation pointers!
             if not card and st < 0.18:
                 hr = r.choice(T4_CLOCK_DIR[(dx, dy)])
-                cf = r.randrange(5)
+                cf = r.randrange(8)
                 if cf == 0:
                     s = f"{a_s} sits at the {hr}:00 spot from {b_s}."
                     return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index(f"{hr}:00"), hr
@@ -4760,14 +4880,23 @@ def t_grid_steps(w):
                 if cf == 3:
                     s = f"{a_s} stands at the {hr} o'clock mark around {b_s}."
                     return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index(f"{hr} o'clock"), hr
-                s = f"{a_s} stands at {hr} o'clock with {b_s} at the clock center."
-                return s, a_in_s, s.rindex(b_s) + b_in_s, s.index(f"{hr} o'clock"), hr
+                if cf == 4:
+                    s = f"{a_s} stands at {hr} o'clock with {b_s} at the clock center."
+                    return s, a_in_s, s.rindex(b_s) + b_in_s, s.index(f"{hr} o'clock"), hr
+                if cf == 5:
+                    s = f"{a_s} stays at {hr} o'clock from {b_s}."
+                    return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index(f"{hr} o'clock"), hr
+                if cf == 6:
+                    s = f"{a_s} is found at the {hr}:00 mark from {b_s}."
+                    return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index(f"{hr}:00"), hr
+                s = f"{a_s} appears at {hr} o'clock relative to {b_s}."
+                return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index(f"{hr} o'clock"), hr
             # Compound axis-split diagonals (28% when relative diagonal) — point at the LAST direction word
             # (causally complete after `pre` blocks, so `place[p0]` encodes BOTH axes; `--point-ctx` adds `p0-1` too!)
             if not card and dx != 0 and dy != 0 and st < 0.44:
                 v_w = r.choice(("up", "above")) if dy > 0 else r.choice(("down", "below"))
                 h_w = "right" if dx > 0 else "left"
-                v_lead = r.choice(("sits", "lies", "rests", "stands", "is set"))
+                v_lead = r.choice(v_leads)
                 df = r.randrange(7)
                 if df == 0:
                     s = f"{a_s} sits diagonally {v_w} and {h_w} from {b_s}."
@@ -4794,28 +4923,40 @@ def t_grid_steps(w):
             # Vertical / horizontal natural idioms (22% when relative orthogonal)
             if not card and (dx == 0 or dy == 0) and st < 0.38:
                 if dy == 1:
-                    vf = r.randrange(3)
+                    vf = r.randrange(5)
                     if vf == 0:
                         s = f"{a_s} rests on top of {b_s}."
                         return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("top", len(a_s)), "top"
                     if vf == 1:
                         s = f"{a_s} sits straight over {b_s}."
                         return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("over", len(a_s)), "over"
-                    s = f"{a_s} stands straight over {b_s}."
-                    return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("over", len(a_s)), "over"
+                    if vf == 2:
+                        s = f"{a_s} stands straight over {b_s}."
+                        return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("over", len(a_s)), "over"
+                    if vf == 3:
+                        s = f"{a_s} stays directly over {b_s}."
+                        return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("over", len(a_s)), "over"
+                    s = f"{a_s} waits on top of {b_s}."
+                    return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("top", len(a_s)), "top"
                 if dy == -1:
-                    vf = r.randrange(3)
+                    vf = r.randrange(5)
                     if vf == 0:
                         s = f"{a_s} rests right under {b_s}."
                         return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("under", len(a_s)), "under"
                     if vf == 1:
                         s = f"{a_s} sits straight beneath {b_s}."
                         return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("beneath", len(a_s)), "beneath"
-                    s = f"{a_s} stands right under {b_s}."
+                    if vf == 2:
+                        s = f"{a_s} stands right under {b_s}."
+                        return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("under", len(a_s)), "under"
+                    if vf == 3:
+                        s = f"{a_s} stays directly beneath {b_s}."
+                        return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("beneath", len(a_s)), "beneath"
+                    s = f"{a_s} lies directly under {b_s}."
                     return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("under", len(a_s)), "under"
                 a_low = obj_lbl(a_raw)
                 a_low_in = len(a_low) - len(a_raw)
-                hf = r.randrange(3)
+                hf = r.randrange(4)
                 if hf == 0:
                     s = f"{a_s} and {b_s} share a row, with {a_low} directly {d} from {b_s}."
                     a_off = s.index(f"with {a_low} directly") + 5 + a_low_in
@@ -4826,18 +4967,24 @@ def t_grid_steps(w):
                     a_off = s.index(f"with {a_low} {d}") + 5 + a_low_in
                     b_off = len(s) - 1 - len(b_s) + b_in_s
                     return s, a_off, b_off, s.rindex(f" {d} from") + 1, d
-                s = f"{a_s} and {b_s} line up, with {a_low} {d} from {b_s}."
+                if hf == 2:
+                    s = f"{a_s} and {b_s} line up, with {a_low} {d} from {b_s}."
+                    a_off = s.index(f"with {a_low} {d}") + 5 + a_low_in
+                    b_off = len(s) - 1 - len(b_s) + b_in_s
+                    return s, a_off, b_off, s.rindex(f" {d} from") + 1, d
+                s = f"{a_s} and {b_s} sit next to each other, with {a_low} {d} from {b_s}."
                 a_off = s.index(f"with {a_low} {d}") + 5 + a_low_in
                 b_off = len(s) - 1 - len(b_s) + b_in_s
                 return s, a_off, b_off, s.rindex(f" {d} from") + 1, d
-            # Prepositional / unhyphenated phrasing (28%) — point at causally-complete LAST direction word (`last_d`)!
+            # Prepositional / unhyphenated phrasing (30%) — point at causally-complete LAST direction word (`last_d`)!
             last_d = d_sp.split()[-1]
-            if st < 0.68:
-                v_lead = r.choice(("sits", "lies", "rests", "stands", "is set"))
+            if st < 0.70:
+                v_lead = r.choice(v_leads)
                 if d in ("above", "below"):
-                    s = f"{a_s} {v_lead} directly {d} {b_s}."
+                    adv = r.choice(("directly", "just", "right", "straight", "immediately"))
+                    s = f"{a_s} {v_lead} {adv} {d} {b_s}."
                     return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index(d, len(a_s)), d
-                pf = r.randrange(4)
+                pf = r.randrange(7)
                 if pf == 0:
                     s = f"{a_s} {v_lead} on the {d_sp} side of {b_s}."
                     d_off = s.index(f"the {d_sp} side", len(a_s)) + 4 + len(d_sp) - len(last_d)
@@ -4847,19 +4994,28 @@ def t_grid_steps(w):
                 elif pf == 2:
                     s = f"{a_s} {v_lead} toward the {d_sp} from {b_s}."
                     d_off = s.index(f"the {d_sp} from", len(a_s)) + 4 + len(d_sp) - len(last_d)
-                else:
+                elif pf == 3:
                     s = f"{a_s} {v_lead} directly {d_sp} from {b_s}."
                     d_off = s.index(f"directly {d_sp} from", len(a_s)) + 9 + len(d_sp) - len(last_d)
+                elif pf == 4:
+                    s = f"{a_s} {v_lead} one step {d_sp} from {b_s}."
+                    d_off = s.index(f"step {d_sp} from", len(a_s)) + 5 + len(d_sp) - len(last_d)
+                elif pf == 5:
+                    s = f"{a_s} {v_lead} in the {d_sp} spot from {b_s}."
+                    d_off = s.index(f"the {d_sp} spot", len(a_s)) + 4 + len(d_sp) - len(last_d)
+                else:
+                    s = f"{a_s} {v_lead} just {d_sp} from {b_s}."
+                    d_off = s.index(f"just {d_sp} from", len(a_s)) + 5 + len(d_sp) - len(last_d)
                 return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, d_off, last_d
             # Standard direct phrasing — causally-complete LAST direction word (`last_d`)!
             if d in ("above", "below"):
-                v = r.choice(("stands just", "sits right", "is placed directly"))
+                v = r.choice(("stands just", "sits right", "stays directly", "waits right", "rests just"))
                 s = f"{a_s} {v} {d} {b_s}."
                 return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index(d, len(a_s)), d
             if dx != 0 and dy != 0 and r.random() < 0.35:
-                s = f"{a_s} sits at the {d_sp} corner from {b_s}."
+                s = f"{a_s} {r.choice(('sits', 'lies', 'rests', 'stays'))} at the {d_sp} corner from {b_s}."
                 return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index(f"the {d_sp} corner", len(a_s)) + 4 + len(d_sp) - len(last_d), last_d
-            v = r.choice(("stands", "lies", "sits", "is placed"))
+            v = r.choice(v_leads)
             s = f"{a_s} {v} {d} of {b_s}."
             return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index(f" {d} of", len(a_s)) + 1 + len(d) - len(last_d), last_d
 
@@ -5139,7 +5295,7 @@ def t_rel_compose(w):
             ml = r.choice(T4_MEALS)
             dy = r.choice(T4_DAYS)
             act = r.choice(T4_KIN_ACTS)
-            nf = r.randrange(12)
+            nf = r.randrange(32)
             if nf == 0:
                 return f"{sa}'s {srel} {sb} {act}.", srel
             if nf == 1:
@@ -5162,7 +5318,47 @@ def t_rel_compose(w):
                 return f"{sa} has a {srel} named {sb}, who {act}.", srel
             if nf == 10:
                 return f"{sa} and {pron} {srel} {sb} visited the {pl} on {dy}.", srel
-            return f"{sa} met {pron} {srel}, {sb}, near the {pl}.", srel
+            if nf == 11:
+                return f"{sa} met {pron} {srel}, {sb}, near the {pl}.", srel
+            if nf == 12:
+                return f"{sb}, who is {sa}'s {srel}, {act}.", srel
+            if nf == 13:
+                return f"{sa} has a {srel} who is named {sb}.", srel
+            if nf == 14:
+                return f"{sa} visited {sb}, {pron} {srel}, near the {pl}.", srel
+            if nf == 15:
+                return f"{sb} is the {srel} of {sa} and {act}.", srel
+            if nf == 16:
+                return f"{sa} was glad to see {pron} {srel} {sb} at the {pl}.", srel
+            if nf == 17:
+                return f"{sa} drove with {pron} {srel} {sb} toward the {pl}.", srel
+            if nf == 18:
+                return f"{sa} sent a letter to {pron} {srel} {sb} on {dy}.", srel
+            if nf == 19:
+                return f"{sa} sat beside {pron} {srel}, {sb}, during {ml}.", srel
+            if nf == 20:
+                return f"On {dy}, {sa} helped {pron} {srel} {sb} at the {pl}.", srel
+            if nf == 21:
+                return f"Last {dy}, {sa}'s {srel} {sb} {act}.", srel
+            if nf == 22:
+                return f"{sa} told a story to {pron} {srel} {sb} before {ml}.", srel
+            if nf == 23:
+                return f"At the {pl}, {sa} talked with {pron} {srel} {sb}.", srel
+            if nf == 24:
+                return f"{sa} invited {pron} {srel} {sb} over for {ml}.", srel
+            if nf == 25:
+                return f"{sa} greeted {pron} {srel}, {sb}, near the {pl}.", srel
+            if nf == 26:
+                return f"{sa} thanked {pron} {srel} {sb} after {ml}.", srel
+            if nf == 27:
+                return f"Near the {pl}, {sa} joined {pron} {srel} {sb}.", srel
+            if nf == 28:
+                return f"{sa} phoned {pron} {srel} {sb} on {dy}.", srel
+            if nf == 29:
+                return f"{sb}, {sa}'s {srel}, came by the {pl} on {dy}.", srel
+            if nf == 30:
+                return f"Before {ml}, {sa} waved to {pron} {srel} {sb}.", srel
+            return f"{sa} and {sb}, who is {pron} {srel}, walked near the {pl}.", srel
 
         def fmt_kin(a_cap, b_cap, g_a, g_b, rel):
             c_inv = (rel in ("husband", "wife")
@@ -5180,13 +5376,25 @@ def t_rel_compose(w):
                 if rel == "sister" and g_a == "f" and r.random() < 0.5:
                     return f"{a_cap} and {b_cap} are sisters.", "sisters"
                 ir = inv_rel(rel, g_a)
-                return f"{a_cap} is {b_cap}'s {ir}.", ir
-            form = r.randrange(3)
+                return r.choice((
+                    f"{a_cap} is {b_cap}'s {ir}.",
+                    f"{b_cap}'s {ir} is {a_cap}.",
+                    f"{a_cap} is the {ir} of {b_cap}.",
+                )), ir
+            form = r.randrange(7)
             if form == 0:
                 return f"{b_cap} is {a_cap}'s {rel}.", rel
             if form == 1:
                 return f"{b_cap} is the {rel} of {a_cap}.", rel
-            return f"{a_cap} has a {rel} named {b_cap}.", rel
+            if form == 2:
+                return f"{a_cap} has a {rel} named {b_cap}.", rel
+            if form == 3:
+                return f"{a_cap}'s {rel} is {b_cap}.", rel
+            if form == 4:
+                return f"{b_cap}, {a_cap}'s {rel}, lives nearby.", rel
+            if form == 5:
+                return f"Everyone knows {b_cap} is {a_cap}'s {rel}.", rel
+            return f"In the family, {b_cap} is the {rel} of {a_cap}.", rel
 
         # Optionally merge one consecutive pair (k, k+1) into a single 2-edge sentence (25% when hops >= 2)
         merged_k = None
@@ -5210,7 +5418,24 @@ def t_rel_compose(w):
                 r2 = edges[i + 1]
                 pron_m = "his" if genders[i + 1] == "m" else "her"
                 act = r.choice(T4_KIN_ACTS)
-                s = f"{m_c}'s {ir1}, {u_c}, and {pron_m} {r2}, {v_c}, {act}."
+                pl = r.choice(T4_PLACES)
+                dy = r.choice(T4_DAYS)
+                ml = r.choice(T4_MEALS)
+                mf = r.randrange(7)
+                if mf == 0:
+                    s = f"{m_c}'s {ir1}, {u_c}, and {pron_m} {r2}, {v_c}, {act}."
+                elif mf == 1:
+                    s = f"{u_c} is {m_c}'s {ir1}, while {v_c} is {pron_m} {r2}."
+                elif mf == 2:
+                    s = f"{m_c} went to the {pl} with {pron_m} {ir1} {u_c} and {pron_m} {r2} {v_c}."
+                elif mf == 3:
+                    s = f"On {dy}, {m_c} called {pron_m} {ir1} {u_c} and then met {pron_m} {r2} {v_c}."
+                elif mf == 4:
+                    s = f"{m_c} invited {pron_m} {ir1} {u_c} and {pron_m} {r2} {v_c} for {ml}."
+                elif mf == 5:
+                    s = f"{m_c} sat with {pron_m} {ir1}, {u_c}, and {pron_m} {r2}, {v_c}, near the {pl}."
+                else:
+                    s = f"At the {pl}, {m_c} greeted {pron_m} {ir1} {u_c} and {pron_m} {r2} {v_c}."
                 sent_items.append((s, [(i, u_c, m_c, ir1), (i + 1, m_c, v_c, r2)]))
                 i += 2
             else:
@@ -5219,8 +5444,14 @@ def t_rel_compose(w):
                 i += 1
         for ex in extras_low:
             host = r.choice(names_cap[1:-1] if hops >= 2 else names_cap[:1])
-            rel_d = r.choice(("friend", "neighbor"))
-            sent_items.append((f"{cap(ex)} is {host}'s {rel_d}.", []))
+            rel_d = r.choice(("friend", "neighbor", "classmate", "coworker", "teammate", "partner"))
+            pl_d = r.choice(T4_PLACES)
+            sent_items.append((r.choice((
+                f"{cap(ex)} is {host}'s {rel_d}.",
+                f"{host} met a {rel_d} named {cap(ex)} near the {pl_d}.",
+                f"{cap(ex)}, a {rel_d} of {host}, lives nearby.",
+                f"{host} walked to the {pl_d} with a {rel_d}, {cap(ex)}.",
+            )), []))
 
         r.shuffle(sent_items)
         sents = [x[0] for x in sent_items]
@@ -5356,16 +5587,50 @@ def t_story_pick(w):
         animals = r.sample(T4_ANIMALS, 4)
         quotes = r.sample(T4_ST_QUOTES, 4)
 
-        # Build a natural synthetic story about 3 characters (concise in 1-chunk <=120 tok mode so full `Because ...` options fit!)
-        s0 = f"{ppl[0]} walked to the {places[0]} with a {cols[0]} {items[0]}."
-        s1 = f"{ppl[1]} saw a {animals[1]} at the {places[1]} and carried a {cols[1]} {items[1]}."
-        s2 = f"{ppl[0]} stopped there because {reasons[0][1]}."
-        s3 = f"{ppl[2]} brought a {cols[2]} {items[2]} from the {places[2]} because {reasons[2][1]}."
-        s4 = f"{ppl[1]} stayed near the {places[1]} because {reasons[1][1]}."
+        # Build a varied natural synthetic story about 3 characters (concise in 1-chunk <=120 tok mode so full `Because ...` options fit!)
+        s0 = r.choice((
+            f"{ppl[0]} walked to the {places[0]} with a {cols[0]} {items[0]}.",
+            f"{ppl[0]} headed over to the {places[0]} carrying a {cols[0]} {items[0]}.",
+            f"{ppl[0]} visited the {places[0]} while holding a {cols[0]} {items[0]}.",
+            f"Carrying a {cols[0]} {items[0]}, {ppl[0]} traveled to the {places[0]}.",
+        ))
+        s1 = r.choice((
+            f"{ppl[1]} saw a {animals[1]} at the {places[1]} and carried a {cols[1]} {items[1]}.",
+            f"At the {places[1]}, {ppl[1]} spotted a {animals[1]} while carrying a {cols[1]} {items[1]}.",
+            f"{ppl[1]} noticed a {animals[1]} near the {places[1]} and held a {cols[1]} {items[1]}.",
+            f"{ppl[1]} found a {animals[1]} by the {places[1]} and brought a {cols[1]} {items[1]}.",
+        ))
+        s2 = r.choice((
+            f"{ppl[0]} stopped there because {reasons[0][1]}.",
+            f"{ppl[0]} paused there since {reasons[0][1]}.",
+            f"Because {reasons[0][1]}, {ppl[0]} waited there.",
+        ))
+        s3 = r.choice((
+            f"{ppl[2]} brought a {cols[2]} {items[2]} from the {places[2]} because {reasons[2][1]}.",
+            f"From the {places[2]}, {ppl[2]} carried a {cols[2]} {items[2]} since {reasons[2][1]}.",
+            f"{ppl[2]} fetched a {cols[2]} {items[2]} from the {places[2]} because {reasons[2][1]}.",
+        ))
+        s4 = r.choice((
+            f"{ppl[1]} stayed near the {places[1]} because {reasons[1][1]}.",
+            f"{ppl[1]} remained by the {places[1]} since {reasons[1][1]}.",
+            f"Since {reasons[1][1]}, {ppl[1]} waited near the {places[1]}.",
+        ))
         if big:
-            s5 = f"Before lunch, {ppl[0]} saw a {cols[3]} {animals[0]} resting by the {places[3]}."
-            s6 = f"{ppl[2]} wanted to share the {items[2]} with {ppl[1]} after the trip."
-            s7 = f'{ppl[1]} smiled and said, "{quotes[0][1]}" to {ppl[0]}.'
+            s5 = r.choice((
+                f"Before lunch, {ppl[0]} saw a {cols[3]} {animals[0]} resting by the {places[3]}.",
+                f"In the morning, {ppl[0]} noticed a {cols[3]} {animals[0]} sitting near the {places[3]}.",
+                f"Before noon, {ppl[0]} spotted a {cols[3]} {animals[0]} waiting at the {places[3]}.",
+            ))
+            s6 = r.choice((
+                f"{ppl[2]} wanted to share the {items[2]} with {ppl[1]} after the trip.",
+                f"After the trip, {ppl[2]} planned to share the {items[2]} with {ppl[1]}.",
+                f"{ppl[2]} hoped to share the {items[2]} with {ppl[1]} later on.",
+            ))
+            s7 = r.choice((
+                f'{ppl[1]} smiled and said, "{quotes[0][1]}" to {ppl[0]}.',
+                f'{ppl[1]} turned to {ppl[0]} and said, "{quotes[0][1]}".',
+                f'{ppl[1]} called out to {ppl[0]}, "{quotes[0][1]}".',
+            ))
             sents = [s0, s1, s2, s3, s4, s5, s6, s7]
         else:
             sents = [s0, s1, s2, s3, s4]
@@ -5394,6 +5659,12 @@ def t_story_pick(w):
                 f"Finally, {p5} waited by the stone wall while a third {roles[2]} closed the wooden gate for the night.",
                 f"The bright stars appeared slowly over the dark hills as the small group headed home along the quiet path.",
                 f"At the end of the long day, {p4} looked back toward the calm water and listened to the soft wind.",
+                f"A gentle breeze swept across the open {spots_s[0]} while {p5} watched the golden sunset fade.",
+                f"Along the edge of the {spots_s[1]}, {p4} picked up two smooth pebbles and slipped them into a pocket.",
+                f"Under a tall willow by the {spots_s[2]}, the friendly {roles[0]} set down a warm jug of {foods[2]}.",
+                f"{p5} pointed toward a narrow shadow stretching across the {spots_s[3]} as the afternoon grew cooler.",
+                f"Nearby, a quiet bird hopped along the wooden fence and sang softly above the {spots_s[4]}.",
+                f"Before heading back, {p4} checked the {gear[1]} and waved goodbye to the helpful {roles[1]}.",
             ]
             r.shuffle(filler)
             if w.left < 450:
@@ -5430,8 +5701,13 @@ def t_story_pick(w):
         synth_hops = None
         if q_type == "who":
             who_i = r.choice((0, 1, 2))
-            q_txt = f"Who carried the {cols[who_i]} {items[who_i]}?" if who_i == 1 else (
-                f"Who brought the {cols[who_i]} {items[who_i]}?" if who_i == 2 else f"Who had the {cols[0]} {items[0]}?")
+            ci, ii = cols[who_i], items[who_i]
+            q_txt = r.choice((
+                f"Who carried the {ci} {ii}?",
+                f"Who brought the {ci} {ii}?",
+                f"Who had the {ci} {ii}?",
+                f"Which person held the {ci} {ii}?",
+            ))
             opts = [ppl[0], ppl[1], ppl[2], ppl[3]]
             gold = ppl[who_i]
             anchor = items[who_i]
@@ -5440,9 +5716,24 @@ def t_story_pick(w):
             ev_txt, ev_strip = ppl[who_i], True
         elif q_type == "where":
             who_i = r.choice((0, 1, 2))
-            q_txt = (f"Where did {ppl[0]} walk with the {items[0]}?" if who_i == 0 else
-                     f"Where did {ppl[1]} meet the {animals[1]}?" if who_i == 1 else
-                     f"Where did {ppl[2]} bring the {items[2]} from?")
+            if who_i == 0:
+                q_txt = r.choice((
+                    f"Where did {ppl[0]} walk with the {items[0]}?",
+                    f"Which place did {ppl[0]} visit with the {items[0]}?",
+                    f"Where did {ppl[0]} go while carrying the {items[0]}?",
+                ))
+            elif who_i == 1:
+                q_txt = r.choice((
+                    f"Where did {ppl[1]} meet the {animals[1]}?",
+                    f"Where did {ppl[1]} spot the {animals[1]}?",
+                    f"Which place was {ppl[1]} at when noticing the {animals[1]}?",
+                ))
+            else:
+                q_txt = r.choice((
+                    f"Where did {ppl[2]} bring the {items[2]} from?",
+                    f"From which place did {ppl[2]} carry the {items[2]}?",
+                    f"Where did {ppl[2]} fetch the {items[2]} from?",
+                ))
             opts = list(places)
             gold = places[who_i]
             anchor = ppl_raw[who_i]
@@ -5451,7 +5742,12 @@ def t_story_pick(w):
             ev_txt, ev_strip = gold, False
         elif q_type == "what":
             who_i = r.choice((0, 1, 2))
-            q_txt = f"What did {ppl[who_i]} have at the {places[who_i]}?"
+            q_txt = r.choice((
+                f"What did {ppl[who_i]} have at the {places[who_i]}?",
+                f"What did {ppl[who_i]} carry near the {places[who_i]}?",
+                f"Which item did {ppl[who_i]} bring at the {places[who_i]}?",
+                f"What was {ppl[who_i]} holding at the {places[who_i]}?",
+            ))
             use_phrase = r.random() < 0.55
             if use_phrase:
                 opts = [f"a {cols[i]} {items[i]}" for i in range(4)]
@@ -5465,7 +5761,11 @@ def t_story_pick(w):
             ev_txt, ev_strip = items[who_i], False
         elif q_type == "color":
             who_i = r.choice((0, 1, 2))
-            q_txt = f"What color was {ppl[who_i]}'s {items[who_i]}?"
+            q_txt = r.choice((
+                f"What color was {ppl[who_i]}'s {items[who_i]}?",
+                f"Which color was the {items[who_i]} that {ppl[who_i]} had?",
+                f"What shade was {ppl[who_i]}'s {items[who_i]}?",
+            ))
             opts = list(cols)
             gold = cols[who_i]
             anchor = items[who_i]
@@ -5475,7 +5775,11 @@ def t_story_pick(w):
         elif q_type == "sent":
             # Full-sentence 5-9 word MC options (mirrors MCTest's multi-word clause options)
             if big and r.random() < 0.50:
-                q_txt = f"What did {ppl[2]} plan to do after the trip?"
+                q_txt = r.choice((
+                    f"What did {ppl[2]} plan to do after the trip?",
+                    f"What did {ppl[2]} want to do with the {items[2]}?",
+                    f"What did {ppl[2]} hope to do later on?",
+                ))
                 opts = [
                     f"Share the {items[2]} with {ppl[1]}.",
                     f"Share the {items[0]} with {ppl[0]}.",
@@ -5488,7 +5792,11 @@ def t_story_pick(w):
                 ev_si = core_off + 6
                 ev_txt, ev_strip = ppl[1], True
             else:
-                q_txt = f"What did {ppl[0]} take on the walk?"
+                q_txt = r.choice((
+                    f"What did {ppl[0]} take on the walk?",
+                    f"What did {ppl[0]} carry on the trip?",
+                    f"What did {ppl[0]} bring along to the {places[0]}?",
+                ))
                 opts = [
                     f"Carried a {cols[0]} {items[0]} to the {places[0]}.",
                     f"Carried a {cols[1]} {items[1]} to the {places[1]}.",
@@ -5501,7 +5809,11 @@ def t_story_pick(w):
                 ev_si = core_off + 0
                 ev_txt, ev_strip = places[0], False
         elif q_type == "quote":
-            q_txt = f"What did {ppl[1]} say to {ppl[0]}?"
+            q_txt = r.choice((
+                f"What did {ppl[1]} say to {ppl[0]}?",
+                f"What words did {ppl[1]} speak to {ppl[0]}?",
+                f"What did {ppl[1]} call out to {ppl[0]}?",
+            ))
             opts = [quotes[i][1] for i in range(4)]
             gold = opts[0]
             anchor = ppl_raw[1]
@@ -5511,7 +5823,11 @@ def t_story_pick(w):
         elif q_type == "synth":
             # 2-sentence multi-hop narrative synthesis (resolves person in s0/s3 -> links to s5/s6!)
             if r.random() < 0.50:
-                q_txt = f"What did the one with the {cols[0]} {items[0]} see before lunch?"
+                q_txt = r.choice((
+                    f"What did the one with the {cols[0]} {items[0]} see before lunch?",
+                    f"Which animal did the person carrying the {cols[0]} {items[0]} notice?",
+                    f"What creature did the one holding the {cols[0]} {items[0]} spot?",
+                ))
                 opts = [
                     f"a {cols[3]} {animals[0]}",
                     f"a {cols[1]} {animals[1]}",
@@ -5527,7 +5843,11 @@ def t_story_pick(w):
                 ev_si, ev_txt, ev_strip = core_off + 5, animals[0], False
                 anchor, key_w = ppl_raw[0], animals[0]
             else:
-                q_txt = f"Who did the one from the {places[2]} want to share the {items[2]} with?"
+                q_txt = r.choice((
+                    f"Who did the one from the {places[2]} want to share the {items[2]} with?",
+                    f"With whom did the person from the {places[2]} plan to share the {items[2]}?",
+                    f"Who did the one who fetched the {items[2]} hope to share it with?",
+                ))
                 opts = [ppl[0], ppl[1], ppl[2], ppl[3]]
                 gold = ppl[1]
                 synth_hops = (
@@ -5539,9 +5859,24 @@ def t_story_pick(w):
                 anchor, key_w = ppl_raw[2], ppl_raw[1]
         else:  # why (full `Because ...` clause answer!)
             who_i = r.choice((0, 1, 2))
-            q_txt = (f"Why did {ppl[0]} stop at the {places[0]}?" if who_i == 0 else
-                     f"Why did {ppl[1]} stay near the {places[1]}?" if who_i == 1 else
-                     f"Why did {ppl[2]} bring the {items[2]}?")
+            if who_i == 0:
+                q_txt = r.choice((
+                    f"Why did {ppl[0]} stop at the {places[0]}?",
+                    f"Why did {ppl[0]} pause at the {places[0]}?",
+                    f"For what reason did {ppl[0]} wait there?",
+                ))
+            elif who_i == 1:
+                q_txt = r.choice((
+                    f"Why did {ppl[1]} stay near the {places[1]}?",
+                    f"Why did {ppl[1]} remain by the {places[1]}?",
+                    f"What made {ppl[1]} wait near the {places[1]}?",
+                ))
+            else:
+                q_txt = r.choice((
+                    f"Why did {ppl[2]} bring the {items[2]}?",
+                    f"Why did {ppl[2]} fetch the {items[2]} from the {places[2]}?",
+                    f"For what reason did {ppl[2]} carry the {items[2]}?",
+                ))
             opts = [f"Because {reasons[i][1]}." for i in range(4)]
             gold = opts[who_i]
             anchor = ppl_raw[who_i]
