@@ -3560,6 +3560,32 @@ Five controlled `16k -> 18k` SWA `R003` smokes off `runs/slm-v6-16k/` (`2,279,56
 
 (*`E091`/`E092` `swa` decode timings were disturbed by concurrent host load; clean `end` 1p = `6.85 ms`, clean train = `151–155k` tok/s.)
 
+**`slm-v8-26k` (`2.30M`, 26,000 steps, WSD + Late-SWA `25k..26k`; 25 November).**
+Full fresh `0 -> 26,000` WSD + tight Late-SWA (`--swa-from 25000 --swa-every 100`, 11 snapshots) run from frozen `runs/diag/slm-v8/` (`ad93f69`, `2,304,520` base = `2x` MLPs `768/1024/768` + `--lanes 8 --lane-k 4` + `--pass-attn 32` + `--point-mid` + `--point-ctx` + `--aim-mlp 64` + `--chunk 256` + Tier 4 v14, local RTX 4080, 3h 08m under concurrent host load, peak `5.8–6.7 GB`, clean 16k snapshot `runs/slm-v8-16k/`):
+- **New all-time highs:** `eval all 98.82%` (`every-loop 99.04%`, `mem/far 100.0%`, `sort 87.5%`, 6/6 core at `100%`), `Tier 4 held 91.1%` end / `90.6%` swa (`rel_compose 98.4%` [`aim 99.6%`, `2h 100%`, `in-law 94.4%`], `story_pick 97.4%/96.7%` [`why 100%`], `rules_branch 95.8%` [`fit/verb/unsaid 100%`], `world_track A 100%` all 5, `grid_steps card 100%` end / `3h 91.4%` swa), `Tier 3 word_math 91.0%` (`3s 90.7%`), `open_text POOLED 0.9031 bpc` (`squad2 0.4055`, `boolq 0.3492` [`auc 0.88`], `cosmopedia 1.1627`), `silent 89.0%` (normal `98.7%`), **`StepGame 26.0 / 21.0%` (+6% ATH; `8p 27.0%`, `<=128 40.6%`, `k01 50%`, `k02 40%`, `k03/k07 40/40%`)**, **`ProofWriter 51.3%` end (`0.999`) / `49.6%` swa (`1.113`, `+15.1%` over `v6-swa`, `>256 100% [0.18]`, `OWA-d7 100%`, tight `25k..26k` SWA completely fixed `v6`'s `-12.4%` SWA drop)**, and `MCTest PMI 40.8 / 40.8%`.
+- **Honest trade-off / OOD pointer over-sharpening finding:** Compared to both the `16k -> 18k` warm-start smokes (`E090–E092`) and `slm-v6-26k-swa`, training `--aim-mlp 64` + `--point-ctx` unregularized from step 0 through cooldown grew `aim_up/aim_down` norms `4.40/3.40 -> 8.40/7.49`, `ctx` `0.74 -> 2.62`, `aim_scale` `6.79 -> 7.38–7.51`, `aim_g/spot_g` `6.61 -> 7.35`, and `none` `1.33 (16k) -> 1.64 (26k)` (`+35%` effective pointer logit scale). While this pushed in-distribution accuracy (`rel_compose aim 99.6%`), `StepGame`, `ProofWriter`, and `open_text` to new records, it sharpened OOD logits (`+1.0–1.5` nats gNLL) and caused under-triggering (`aim=['none']`) on OOD phrasing shifts: `bAbI 63.3% / 65.0%` (`1.134`), `MCTest` raw `33.3%` (`2.719`, vs `PMI 40.8%`), `CLUTRR 12.2/13.3%` swa / `15.6/18.9%` end (`4.665`), `Boxes 31.7%` (`4.538`). High-leverage next step off `runs/slm-v8-16k/`: pointer label smoothing (`0.05`) + `aim_mlp` dropout / weight decay + `aim_scale` cap.
+
+| Metric (`26,000` steps; `loop_bench.py` + `tier4_probe.py`) | `slm-v6-26k-swa` (`2,279,560`, 21 snaps `24k..26k`) | `slm-v8-26k-end` (`2,304,520`) | `slm-v8-26k-swa` (`2,304,520`, 11 snaps `25k..26k`) |
+| --- | ---: | ---: | ---: |
+| Train eval (`all / logic / english / tools / mem / far / held`) | 99.2 / 99.1 / 99.8 / 99.1 / 100.0 / 98.7 / 99.1% (0.731, `end`) | 98.9 / 98.8 / **99.9** / 98.7 / 99.3 / 97.9 / 98.9% (**0.728**) | — |
+| `loop_bench` `eval` all / `logic` / `every-loop` (`far`) | 98.76 / **98.99** / 98.88% (`97.3`) | 98.59 / 98.55 / 98.88% (**100.0**, `0.0` drift) | **98.82 / 98.99 / 99.04%** (**100.0**) |
+| `eval` weak: `sort` / `sub` / `mul` / `sum` / `str` / `order` | 75 / 100 / 100 / 100 / **100** / 100% | **87.5** / 100 / 100 / 100 / 95.7 / 100% | **87.5 / 100 / 100 / 100** / 97.8 / **100%** |
+| `REACH=24` `8-11 / 12-15 / 16+` (`L>=8` errs) | 97.1 / **100** / **94.1%** (**1**) | **98.6 / 100** / 88.2% (3) | **98.6 / 100 / 94.1%** (2) |
+| `Tier 3` held `word_math` / `mem_math` (`expr / last`) | 87.7 / **97.4%** (**98.7 / 100%**) | 90.4 / 94.1% (`97.1 / 100%`) | **91.0%** (`3s 90.7%`) / 91.2% (`97.1 / 100%`) |
+| `Tier 4` held OVERALL (`rules / world / grid / rel / story`) | 89.8% (v11: `96.6 / 88.7 / 91.2 / 89.0 / 82.6`) | **91.1%** (v14: `95.8 / 81.3 / 84.5 /` **98.4 / 97.4**) | 90.6% (v14: `95.8 / 80.8 / 83.4 /` **98.4** `/ 96.7`) |
+| `open_text` POOLED `g` (`squad2`, `boolq`) | 0.9083 (`0.431`, `0.369`) | 0.9043 (**0.4048**, `0.3534`) | **0.9031** (`0.4055`, **0.3492** `auc 0.88`) |
+| `silent` muted gated (vs `normal`) | 86.8% (98.2%) | 87.7% (97.8%) | **89.0%** (**98.7%**) |
+| **ProofWriter** (D105, `g` MC; gNLL; `>256`) | 34.5% (`1.181`; `end 46.9% / 0.982`) | **51.3%** (**0.999**; `oa 50.5%`, `OWA-d6 86%`) | 49.6% (`1.113`; **`>256 100% 0.18`**, `PMI 51.5%`) |
+| **bAbI** (D105, `g` MC; gNLL) | **75.0%** (**0.881**) | 65.0% (`1.086`; `qa18 88%`) | 63.3% (`1.134`; `qa18 83%`) |
+| **MCTest** (D105, `g` mean/sum MC; gNLL; `PMI`) | **40.8 / 32.5%** (**2.383**) | 31.7 / 26.7% (`2.945`; `PMI 36.7%`) | 33.3 / 31.7% (`2.719`; **`PMI 40.8 / 40.8%`**) |
+| **StepGame** (D105, `g` mean/sum MC; gNLL) | 17.0 / 15.0% (**2.344**; `end 20.0%`) | 22.0 / 18.0% (`3.578`; `PMI 22/25%`) | **26.0 / 21.0%** (`3.238`; **`<=128 40.6%`**, `8p 27%`) |
+| **CLUTRR** (D105, `g` mean/sum MC; gNLL; `8p`) | 12.2 / 16.7% (**3.410**; `end 14.4/20.0%`) | **15.6 / 18.9%** (`4.621`; `8p 22.2%`) | 12.2 / 13.3% (`4.665`; `hops02 60/60%`) |
+| **Boxes** (D105, `g` exact; gNLL) | **37.5%** (**3.337**) | 27.5% (`4.741`; `2_obj 17.4%`) | 31.7% (`4.538`; `ops0 60% 0.62`, `ops1 45%`) |
+| Decode (`B=16`, `1p / 4p / gated` ms) | **7.31 / 17.70 / 10.02** | 11.99 / 78.74 / 101.87* | 14.71 / 85.21 / 108.00* |
+
+(*`slm-v8-26k` decode timings were disturbed by concurrent 100% GPU load from another session on the shared host; clean `v8` 1p = `6.85 ms`.)
+Chat probe (`v8-swa`): `prose_cmp 10/10`, `arith 3/3` (`40, 175, 111`), `"are you sure?" -> "yes, the answer is yes."`, `"why?" -> "first elephant, then kite, so the answer is yes."`.
+
 **`v4/delib`: gain-guided open-text deliberation, `slm-v4` (26,000 steps), and Stage-3 SWA (23 November; branch `v4/delib` adopted on `main` `8c77b55`, tag `slm-v4`; notes N362–N370; D191–D193).**
 Probing `slm-v3-t7` (`14k -> 26k`, N362) traced open-text deliberation collapse to a chicken-and-egg equilibrium: early collapse of `step_gate` to `0.013–0.022` attenuated pass-1 gradient to `self.loop` by ~50x on open text, letting pass 1 drift off-manifold (`squad2` forced `a1 = +0.081`, hiding `-0.0828 bpc` latent `boolq` gain), while `u1_rand` easy tokens received `20x` halt IS weight and were included in `calm_later` pass `r>=1` token loss.
 
