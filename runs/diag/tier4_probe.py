@@ -31,7 +31,7 @@ def kinds(t):
         return tags
     if name == "world_track":
         all_c = set(T.T4_CONTAINERS) | set(T.T4_NUM_CONTAINERS)
-        if (" holds " in t.prompt or " keeps " in t.prompt or " is empty" in t.prompt or " has nothing in it" in t.prompt):
+        if (" contains " in t.prompt or " holds " in t.prompt or " keeps " in t.prompt or " has the " in t.prompt or " is empty" in t.prompt or " has nothing in it" in t.prompt):
             if t.answer in ("yes", "no"):
                 return ["B:isin"]
             if t.answer == "none" or any(c in t.answer for c in all_c):

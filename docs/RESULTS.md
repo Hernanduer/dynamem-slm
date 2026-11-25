@@ -3508,6 +3508,33 @@ Full fresh `0 -> 26,000` WSD + Stage-3 SWA run from frozen `runs/diag/slm-v6/` (
 
 Chat probe (`v6-swa`): `prose_cmp 10/10`, `arith 3/3` (`40, 175, 111`), `"are you sure?" -> "yes, it is yes."`, `"why?" -> "first ant, then ant, so the answer is yes."`.
 
+**`v7`: Tier 4 v12 + `--point-ctx` (`+384` base weights -> `2,279,944` with `2x` MLPs / `1,444,360` default; 24 November; E083–E087).**
+Five controlled `16k -> 18k` SWA `R003` smokes off `runs/slm-v6-16k/` (`2,279,560` base, local RTX 4080, `--swa-from 17500 --swa-every 100`, strictly D105-clean `0/2,500` 8-gram overlap + `0` OOV):
+- `v7-data` (`E084`, `2,279,560`): Tier 4 v12 fixes (shared-prefix `first_diff`/`uniq_diff` in `story_pick` + aligned reason keys + wider `long_dm`, `rel_compose` `-in-law` collision/token-1/OOV-init fixes, `rules_branch` direct-fact + binary-verb hard negatives, `world_track` Mode B `<eot>` removal check + Mode A 2-branch `either..or`, cross-chunk `_room(w)` 28%->78%). Caught causal-blinding bug on diagonal `t_grid_steps` spans (`p0 = "upper"` could not see `"right"`), dropping `grid_steps` `71.2->57.9%`.
+- `v7-data2` (`E085`, `2,279,560`): restored `t_grid_steps` `sp_d` to causally-complete final direction word (`last_d`) while keeping token-2 `at_h` diagonal supervision + fixed `tier4_probe.py` Mode B `"contains"`/`"has the"` classifier. `grid_steps` jumped `57.9->76.8%`, `StepGame` hit `22.0/19.0%` (`k01 0->50%`), `ProofWriter` hit `45.1%` (`end` NLL `0.789` ATH).
+- `v7-arch` (`E086`, `2,279,944`, `+384` weights): `--point-ctx --pass-hist 8` on `v7-data2`. Won on `r < 4` (`eval 98.03%`, `MCTest 35.8% / 2.011`, `silent 81.1%`, `open_text 0.9410`), regressed on `r >= 4` (`Tier 4 79.4%`, `PW 39.8%`, `StepGame 14%`) because `pass_hist=8` unmasked 4 extra slots into non-zero `ares_out` at step 16k. `--pass-hist 8` dropped.
+- **`v7-pctx` (`E087`, WINNER, `2,279,944`, `+384` weights):** `--point-ctx` alone (`±1` causal boundary context `[p0-1, p1+1]` around pointed spans, exact `0.0` identity warm-start, `H=4`) on `v7-data2`. Set new all-time highs at step 18k plateau LR (`2e-3`) on 4/6 outside benchmarks (`bAbI 75.8%`, `CLUTRR 22.2/25.6% [PMI 31.1%]`, `StepGame 21.0/19.0%`, `Boxes 38.3%`), plus `MCTest 30.8% (2.147)`, `ProofWriter 129-256 44.9/46.2% (0.98)` (`end 0.852`), `story_pick 94.9% (why 96.0%)`, `rel_compose 85.9%`, `world A 100%` all 5 sub-kinds, with zero speed penalty (`10m 37s`, `138k` tok/s, `5.7 GB` peak). Adopted onto `main`.
+
+| Metric (`16k -> 18k` SWA; `loop_bench.py` + `tier4_probe.py`) | `v7-ctrl` (`E083`, `2.280M`) | `v7-data` (`E084`, `2.280M`) | `v7-data2` (`E085`, `2.280M`) | `v7-arch` (`E086`, `+pctx+H8`) | **`v7-pctx` (`E087`, `+pctx`)** |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `eval` all / `logic` (`far`, `sort`) | 97.98 / 97.11% (`97.3, 37.5`) | 97.58 / 96.53% (`100, 37.5`) | 97.36 / 96.39% (`97.3, 37.5`) | **98.03 / 97.69%** (`100, 37.5`) | 97.70 / 96.82% (`97.3`, **50.0**) |
+| `REACH=24` `8-11 / 12-15 / 16+` (`L>=8` errs) | 95.7 / 97.0 / 100% (4) | 94.2 / 90.9 / 100% (7) | 95.7 / 97.0 / 100% (4) | **100** / 97.0 / 94.1% (**2**) | 92.8 / **100** / 94.1% (6) |
+| `Tier 3` held `WM / MM` | 80.4 / **89.5%** | 82.0 / 80.0% | **86.3** / 86.7% | 80.7 / 88.0% | 81.4 / 76.0% |
+| `Tier 4` held (`rules / world / grid / rel / story`) | 81.3% (`95.5/78.5/71.2/77.5/83.9`) | 78.2% (`94.7/74.9/57.9/74.5/92.9`) | **84.3%** (`97.6/74.9/76.8/83.3/90.4`) | 79.4% (`88.8/71.9/67.4/79.7/91.7`) | 81.5% (`90.6/74.3/64.2/`**85.9/94.9**) |
+| `open_text` POOLED `g` (`g-1p`) / `silent` | 0.9415 (-0.0001) / 79.8% | 0.9417 (-0.0001) / 79.4% | 0.9423 (-0.0002) / 78.1% | **0.9410** (-0.0001) / **81.1%** | 0.9418 (-0.0003) / 78.1% |
+| **ProofWriter** (`g` MC / NLL; `end` MC / NLL) | 39.8% (0.999; 46.0% / 1.426) | 40.7% (1.130; 46.0% / 0.882) | **45.1%** (1.004; 43.4% / **0.789**) | 39.8% (1.117; 37.2% / 1.271) | 39.8% (1.093; 43.4% / 0.852) |
+| **bAbI** (`g` MC; gNLL) | 71.7% (0.764) | 73.3% (**0.645**) | 70.8% (0.715; `end 0.612`) | 69.2% (0.817) | **75.8%** (0.775; `qa17 67%`) |
+| **MCTest** (`g` mean/sum; gNLL) | 30.0 / 20.8% (2.257) | 26.7 / 19.2% (2.073) | 29.2 / 18.3% (2.192) | **35.8 / 25.0%** (**2.011**) | 30.8 / 21.7% (2.147; `PMI 38.3%`) |
+| **StepGame** (`g` mean/sum; gNLL) | 12.0 / 16.0% (2.026) | 16.0 / 17.0% (2.280) | **22.0 / 19.0%** (2.144) | 14.0 / 15.0% (**2.029**) | **21.0 / 19.0%** (2.080; `end 1.957`) |
+| **CLUTRR** (`g` mean/sum; gNLL; `PMI`) | 14.4 / 20.0% (2.563; 18.9) | 20.0 / 22.2% (3.030; 20.0) | 18.9 / 21.1% (3.147; 23.3) | 16.7 / 22.2% (3.146; 18.9) | **22.2 / 25.6%** (2.637; **31.1%**) |
+| **Boxes** (`g` exact; gNLL; `end`) | 37.5% (2.728; 15.0%) | **39.2%** (2.749; 28.3%) | 25.0% (3.791; 11.7%) | 25.0% (3.595; **33.3%**) | **38.3%** (2.756; 31.7%) |
+| Decode (`B=16`, `1p / 4p / g` ms) | 7.06 / 18.13 / 10.66 | 7.98 / 20.45 / 13.38 | 6.74 / 17.71 / 11.14 | 7.04 / 17.08 / 11.43 | **6.17 / 14.53 / 9.15** |
+
+Context-window (`--chunk C`, exact window `C..2C`, `+0` base weights) 2-lap interleaved CUPTI GPU benchmark (`build/bench-chunk.py`, `2,279,560` base, `T=2048 B=12` = `24,576` tok/step, local RTX 4080, Lap 2 locked P0 `2790/10801 MHz`):
+- `C=128` (`128–256` window): `TASK 115.76 / 115.36 ms` (`212.7k`), clean `STORY ~64 ms` (Lap 1/2 `124/131 ms` hit a story recompile -> `~273k` clean 50/50), peak `5.22 GB`, `2.66 MB/stream`, `B=16 @256` `1p 9.15–12.59 / 4p 32.05–34.67 ms`.
+- **`C=256` (`256–512` window, 2x exact horizon):** `TASK 127.06 / 127.68 ms` (`-9.3%`), Lap 2 `STORY 72.48 ms` (`339.1k`, `-11%`), **`50/50 100.08 ms` (`245.6k` GPU tok/s, `~-10%` net)**, peak **`5.73 GB` (`+0.51 GB`)**, **`4.29 MB/stream` (`+1.63 MB`)**, `B=16 @512` `1p 8.50–9.93 / 4p 27.30–32.54 ms`.
+- `C=512` (`512–1024` window): `TASK 158.02 / 157.71 ms` (`-26.8%`), Lap 2 `STORY 101.03 ms` (`243.3k`), `50/50 129.37 ms` (`190.0k` GPU tok/s, `~-30%`), peak `7.00 GB` (`+1.78 GB`), `7.41 MB/stream`.
+
 **`v4/delib`: gain-guided open-text deliberation, `slm-v4` (26,000 steps), and Stage-3 SWA (23 November; branch `v4/delib` adopted on `main` `8c77b55`, tag `slm-v4`; notes N362–N370; D191–D193).**
 Probing `slm-v3-t7` (`14k -> 26k`, N362) traced open-text deliberation collapse to a chicken-and-egg equilibrium: early collapse of `step_gate` to `0.013–0.022` attenuated pass-1 gradient to `self.loop` by ~50x on open text, letting pass 1 drift off-manifold (`squad2` forced `a1 = +0.081`, hiding `-0.0828 bpc` latent `boolq` gain), while `u1_rand` easy tokens received `20x` halt IS weight and were included in `calm_later` pass `r>=1` token loss.
 

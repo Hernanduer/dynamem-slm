@@ -1,0 +1,199 @@
+"""Tests for v7 architectural upgrade (`--point-ctx`):
+  1. Exact 0.0 identity warm-start from a v6 checkpoint (forward, step, loss) with non-zero ares_out/aimed/aimed_mid.
+  2. Exact fp64 parity between forward() (dense, fed_rows, beyond) and step() / prefill()
+     across chunk boundaries with non-zero aimed_ctx.
+  3. Strict causality of --point-ctx when pointing at [p0, t] (perturbing t+1 has 0.0 effect on t).
+  4. CLI roundtrip, carry_partial optimizer preservation, and save/load.
+"""
+import copy
+import torch
+from dataclasses import replace
+
+import train
+from slm.model import Config, SLM, load, save
+from slm.tok import ASST, EOT, USER, Vocab
+
+
+def _tiny_cfg(**kw):
+    base = dict(
+        d=32, n_pre=2, n_loop=2, coda=1, n_head=4, kv_heads=2, head=8, mlp=64,
+        chunk=16, max_loops=4, cap=10, expand=32, active=4, dk=16, dv=16,
+        slots=2, feed=True, point=8, ahead=True, nowhere=True, qk_norm=True,
+        no_m=True, near=True, fed_once=True, mem_gate=True, relu2=True,
+        anchor=True, lanes=4, lane_k=2, pass_attn=8, halt_best=True,
+        halt_delta=True, step_gate=8, step_gate_dx=True, attn_gate=True,
+        v_res=True, loop_mid_kv=True, pre_canon=True, point_mid=True,
+    )
+    base.update(kw)
+    return Config(**base)
+
+
+def _sample_batch(B=2, T=48, chunk=16, cap_steps=6):
+    g = torch.Generator().manual_seed(42)
+    idx = torch.randint(10, 60, (B, T), generator=g)
+    idx[:, 0] = USER
+    idx[:, 18] = ASST
+    idx[:, 24] = EOT
+    idx[:, 25] = USER
+    idx[:, 40] = ASST
+    idx[:, 45] = EOT
+    weight = torch.ones(B, T)
+    think = torch.zeros(B, T, dtype=torch.bool)
+    think[:, 18:24] = True
+    think[:, 40:45] = True
+    thoughts = torch.full((B, cap_steps, 2, T), -1, dtype=torch.long)
+    points = torch.full((B, cap_steps, 2, T), -1, dtype=torch.long)
+    # Place multi-pass chain crossing max_loops (6 steps > 4) including boundary pointers p0=base and p1=t
+    for r in range(cap_steps):
+        thoughts[0, r, 0, 19] = 20 + r
+        thoughts[1, r, 0, 41] = 25 + r
+        if r == 0:
+            points[0, r, :, 19] = torch.tensor([0, 3])     # p0 == base (0)
+            points[1, r, :, 41] = torch.tensor([16, 18])   # p0 == base (16)
+        elif r == 1:
+            points[0, r, :, 19] = torch.tensor([16, 18])   # p1 == t (18)
+            points[1, r, :, 41] = torch.tensor([38, 40])   # p1 == t (40)
+        else:
+            points[0, r, :, 19] = torch.tensor([4, 7])
+            points[1, r, :, 41] = torch.tensor([20, 24])
+    return idx, weight, think, thoughts, points
+
+
+def test_point_ctx_exact_identity_warmstart():
+    torch.manual_seed(0)
+    c0 = _tiny_cfg(point_ctx=False)
+    m0 = SLM(c0).double().eval()
+    # Non-trivial weights on ares_out, aimed, aimed_mid
+    with torch.no_grad():
+        m0.aimed.normal_(0, 0.2)
+        m0.aimed_mid.normal_(0, 0.2)
+        m0.ares_out.normal_(0, 0.2)
+    c1 = replace(c0, point_ctx=True)
+    m1 = SLM(c1).double().eval()
+    assert m1.n_params() - m0.n_params() == 2 * c0.d
+    sd = m1.state_dict()
+    for k, v in m0.state_dict().items():
+        sd[k] = v
+    m1.load_state_dict(sd)
+
+    idx, weight, think, thoughts, points = _sample_batch()
+    with torch.no_grad():
+        lg0 = m0(idx, thr=0.5, thoughts=thoughts, points=points)[0]
+        lg1 = m1(idx, thr=0.5, thoughts=thoughts, points=points)[0]
+    assert (lg0 - lg1).abs().max().item() < 1e-13
+
+    torch.manual_seed(7)
+    l0, _ = m0.loss(idx, weight, think, thoughts=thoughts, points=points, p_seq=1.0, p_think=1.0, p_chain=1.0)
+    torch.manual_seed(7)
+    l1, _ = m1.loss(idx, weight, think, thoughts=thoughts, points=points, p_seq=1.0, p_think=1.0, p_chain=1.0)
+    assert abs(l0.item() - l1.item()) < 1e-13
+
+
+def test_point_ctx_fp64_step_prefill_forward_parity_and_causality():
+    torch.manual_seed(11)
+    c = _tiny_cfg(point_ctx=True)
+    m = SLM(c).double().eval()
+    with torch.no_grad():
+        m.aimed.normal_(0, 0.3)
+        m.aimed_mid.normal_(0, 0.3)
+        m.aimed_ctx.normal_(0, 0.3)
+        m.ares_out.normal_(0, 0.3)
+        m.halt.bias.fill_(-1.5)  # force multi-pass stepping (r up to cap)
+        m.says.bias.fill_(2.0)   # force pointing
+
+    idx, _, _, _, _ = _sample_batch(B=2, T=48)
+    with torch.no_grad():
+        # 1. forward() vs step() token-by-token parity across chunk boundaries
+        lg_fwd = m(idx, thr=0.9)[0]
+        st = m.init_state(idx.shape[0], idx.device)
+        outs = []
+        for t in range(idx.shape[1]):
+            outs.append(m.step(idx[:, t], st, thr=0.9))
+        lg_step = torch.stack(outs, 1)
+        assert (lg_fwd - lg_step).abs().max().item() < 1e-10, (lg_fwd - lg_step).abs().max().item()
+
+        # 2. prefill() + step() parity
+        st2 = m.init_state(idx.shape[0], idx.device)
+        pos = 0
+        outs2 = []
+        while pos < idx.shape[1]:
+            k = m.prefill(idx[:, pos:], st2)
+            if k:
+                pos += k
+                outs2.extend([None] * k)
+            if pos < idx.shape[1]:
+                outs2.append(m.step(idx[:, pos], st2, thr=0.9))
+                pos += 1
+        for t, o in enumerate(outs2):
+            if o is not None:
+                assert (lg_step[:, t] - o).abs().max().item() < 1e-10, (t, (lg_step[:, t] - o).abs().max().item())
+
+        # 3. Strict causality: perturbing token t+1 cannot affect logits at <= t even when pointing at [p0, t]
+        idx2 = idx.clone()
+        idx2[:, 19] = (idx2[:, 19] + 7) % 50 + 10
+        thoughts = torch.full((2, 6, 2, 48), -1, dtype=torch.long)
+        points = torch.full((2, 6, 2, 48), -1, dtype=torch.long)
+        for r in range(6):
+            thoughts[:, r, 0, 19] = 22
+            points[:, r, :, 19] = torch.tensor([16, 18])  # points right up to t=18!
+        lg_a = m(idx, thr=0.9, thoughts=thoughts, points=points)[0]
+        lg_b = m(idx2, thr=0.9, thoughts=thoughts, points=points)[0]
+        assert (lg_a[:, :19] - lg_b[:, :19]).abs().max().item() == 0.0
+
+
+def test_point_ctx_fed_rows_and_beyond_gradient_parity():
+    """Verify sparse fed_rows + beyond() matches dense forward() in fp64 loss & all gradients."""
+    torch.manual_seed(23)
+    c = _tiny_cfg(point_ctx=True)
+    m_dense = SLM(c).double()
+    with torch.no_grad():
+        m_dense.aimed.normal_(0, 0.2)
+        m_dense.aimed_mid.normal_(0, 0.2)
+        m_dense.aimed_ctx.normal_(0, 0.2)
+        m_dense.ares_out.normal_(0, 0.2)
+    m_sparse = copy.deepcopy(m_dense)
+    idx, weight, think, thoughts, points = _sample_batch(B=2, T=48, cap_steps=6)
+    at_t = torch.nn.functional.pad(thoughts[..., 1:], (0, 1), value=-1)
+    at_p = torch.nn.functional.pad(points[..., 1:], (0, 1), value=-1)
+    fed_rows = ((at_t >= 0).any(2) | (at_p[:, :, 0] >= 0)).nonzero()
+
+    torch.manual_seed(99)
+    l_d, _ = m_dense.loss(idx, weight, think, thoughts=thoughts, points=points, p_seq=1.0, p_think=1.0, p_chain=1.0, fed_rows=None)
+    l_d.backward()
+    torch.manual_seed(99)
+    l_s, _ = m_sparse.loss(idx, weight, think, thoughts=thoughts, points=points, p_seq=1.0, p_think=1.0, p_chain=1.0, fed_rows=fed_rows)
+    l_s.backward()
+
+    assert abs(l_d.item() - l_s.item()) < 1e-12
+    assert m_dense.aimed_ctx.grad.abs().sum().item() > 0.0
+    for (n, p1), (_, p2) in zip(m_dense.named_parameters(), m_sparse.named_parameters()):
+        if p1.grad is None and p2.grad is None:
+            continue
+        diff = (p1.grad - p2.grad).abs().max().item()
+        assert diff < 1e-11, (n, diff)
+
+
+def test_v7_cli_warmstart_save_load(tmp_path, monkeypatch):
+    monkeypatch.setattr(train, "fixed_convs", lambda n, max_len, chunk, seed="eval", tok=Vocab(), real=train.fixed_convs: real(2, max_len, chunk, seed, tok))
+    monkeypatch.setattr(train.torch.cuda, "is_available", lambda: False)
+    base_dir = tmp_path / "base"
+    v7_dir = tmp_path / "v7"
+    base_args = [
+        "--steps", "4", "--second-at", "2", "--fall", "2", "--eval-every", "4",
+        "--batch-tokens", "512", "--lens", "256", "--workers", "1",
+        "--stories", "", "--words", "", "--swap", "0", "--no-compile", "--no-bf16", "--no-adapt",
+        "--anchor", "--lanes", "4", "--lane-k", "2", "--pass-attn", "16", "--point-mid",
+        "--halt-best", "--halt-delta", "--step-gate", "8", "--step-gate-dx", "--attn-gate",
+        "--v-res", "--loop-mid-kv", "--pre-canon",
+    ]
+    train.main(["--out", str(base_dir), "--stop-at", "2"] + base_args)
+    m0 = load(base_dir / "model.pt", "cpu")
+    assert not m0.c.point_ctx
+
+    train.main([
+        "--out", str(v7_dir), "--resume", str(base_dir / "model.pt"), "--start-step", "2",
+        "--point-ctx",
+    ] + base_args)
+    m1 = load(v7_dir / "model.pt", "cpu")
+    assert m1.c.point_ctx
+    assert m1.n_params() - m0.n_params() == 2 * m0.c.d

@@ -689,6 +689,8 @@ def main(argv=None, carried=None):
                     help="v6 xHC sparse-update lanes: 0 = dense update of all lanes-1 private lanes; 0 < K < lanes-1 = top-K sparse write (dense read)")
     ap.add_argument("--pass-attn", type=int, metavar="R",
                     help="v6 Pass-AttnRes: low-rank dim R softmax depth attention over x_pre + last 3 passes (0 = off; 32 = +12,480 weights at d=192)")
+    ap.add_argument("--point-ctx", action=argparse.BooleanOptionalAction, default=None,
+                    help="v7: ±1 causal boundary context around pointed span [p0-1, p1+1] (+2*d weights, exact 0.0 identity warm-start)")
     ap.add_argument("--swa-cooldown", action="store_true",
                     help="Stage-3 SWA (N370): accumulate CPU weight average over the second half of cooldown (steps - fall//2 .. steps) into OUT/swa/")
     ap.add_argument("--swa-from", type=int, default=0, metavar="STEP",
@@ -752,7 +754,7 @@ def main(argv=None, carried=None):
     for name in ("anchor", "lanes", "lane_k", "pass_attn", "step_drop", "whole_drop", "self_feed", "silent_on", "silent_explore",
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
-                 "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid"):
+                 "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
     if a.pass0_full is not None:
@@ -763,6 +765,7 @@ def main(argv=None, carried=None):
     assert cfg.step_gate >= 0 and cfg.rand_is >= 0 and 0 <= cfg.gate_drop <= 1, "--step-gate, --rand-is: >= 0; --gate-drop in [0, 1]"
     assert not cfg.step_gate_dx or cfg.step_gate > 0, "--step-gate-dx requires --step-gate > 0"
     assert not cfg.point_mid or cfg.point > 0, "--point-mid requires --point > 0"
+    assert not cfg.point_ctx or cfg.point > 0, "--point-ctx requires --point > 0"
     assert a.swa_from >= 0 and a.swa_every >= 1, "--swa-from >= 0, --swa-every >= 1"
     assert not a.swa_cooldown or a.swa_from or fall > 0, "--swa-cooldown requires --fall > 0 (or give --swa-from STEP)"
     swa_from = a.swa_from or (max(1, a.steps - fall // 2) if a.swa_cooldown else 0)
@@ -883,9 +886,10 @@ def main(argv=None, carried=None):
         print(f"v4/delib: step_gate_dx={cfg.step_gate_dx} calm_focus={cfg.calm_focus} rand_is={cfg.rand_is:g} gate_drop={cfg.gate_drop:g} (+{d_n:,} weights)", flush=True)
     if cfg.point_mid:
         print(f"v5/reasoning: point_mid=True (+{cfg.d} weights)", flush=True)
-    if cfg.lane_k or cfg.pass_attn:
+    if cfg.lane_k or cfg.pass_attn or cfg.point_ctx:
         a_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("ares_"))
-        print(f"v6/arch: lanes={cfg.lanes} lane_k={cfg.lane_k} pass_attn={cfg.pass_attn} (+{a_n:,} ares weights)", flush=True)
+        c_n = sum(p.numel() for n, p in model.named_parameters() if n == "aimed_ctx")
+        print(f"v6/v7/arch: lanes={cfg.lanes} lane_k={cfg.lane_k} pass_attn={cfg.pass_attn} point_ctx={cfg.point_ctx} (+{a_n:,} ares, +{c_n:,} ctx weights)", flush=True)
     if cfg.id_dim:
         print(f"a word's row: a learned idea of {cfg.dw - cfg.id_dim} numbers and a name tag of {cfg.id_dim} from its spelling, of length "
               f"{float(model.id_scale):.4g}", flush=True)
