@@ -689,8 +689,12 @@ def main(argv=None, carried=None):
                     help="v6 xHC sparse-update lanes: 0 = dense update of all lanes-1 private lanes; 0 < K < lanes-1 = top-K sparse write (dense read)")
     ap.add_argument("--pass-attn", type=int, metavar="R",
                     help="v6 Pass-AttnRes: low-rank dim R softmax depth attention over x_pre + last 3 passes (0 = off; 32 = +12,480 weights at d=192)")
+    ap.add_argument("--chunk", type=int, metavar="C",
+                    help="chunk size C (exact attention + pointer window = C..2C tokens; 0 extra weights; default 128)")
     ap.add_argument("--point-ctx", action=argparse.BooleanOptionalAction, default=None,
                     help="v7: ±1 causal boundary context around pointed span [p0-1, p1+1] (+2*d weights, exact 0.0 identity warm-start)")
+    ap.add_argument("--aim-mlp", type=int, metavar="R",
+                    help="v8: ReLU^2 residual MLP dim R before pointer query `aim` (+2*d*R weights, exact 0.0 identity warm-start; 0 = off)")
     ap.add_argument("--swa-cooldown", action="store_true",
                     help="Stage-3 SWA (N370): accumulate CPU weight average over the second half of cooldown (steps - fall//2 .. steps) into OUT/swa/")
     ap.add_argument("--swa-from", type=int, default=0, metavar="STEP",
@@ -751,12 +755,14 @@ def main(argv=None, carried=None):
                 assert v_mlp >= old_v, f"--{k_mlp.replace('_', '-')} ({v_mlp}) must be >= checkpoint's ({old_v})"
             setattr(cfg, k_mlp, v_mlp)
     cfg.near = reads_inside(a.near, cfg.expand, second, cfg.near)
-    for name in ("anchor", "lanes", "lane_k", "pass_attn", "step_drop", "whole_drop", "self_feed", "silent_on", "silent_explore",
+    for name in ("chunk", "anchor", "lanes", "lane_k", "pass_attn", "step_drop", "whole_drop", "self_feed", "silent_on", "silent_explore",
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
-                 "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx"):
+                 "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx", "aim_mlp"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
+    assert cfg.chunk >= 16 and all(L % cfg.chunk == 0 for L in a.lens), f"--chunk ({cfg.chunk}) must divide every length in --lens ({a.lens})"
+    assert cfg.aim_mlp >= 0 and (not cfg.aim_mlp or cfg.point > 0), "--aim-mlp requires --point > 0 and R >= 0"
     if a.pass0_full is not None:
         cfg.pass0_full = {"stories": 1, "calm": 2}[a.pass0_full]
     assert cfg.lanes >= 1, "--lanes: at least 1"
@@ -886,10 +892,11 @@ def main(argv=None, carried=None):
         print(f"v4/delib: step_gate_dx={cfg.step_gate_dx} calm_focus={cfg.calm_focus} rand_is={cfg.rand_is:g} gate_drop={cfg.gate_drop:g} (+{d_n:,} weights)", flush=True)
     if cfg.point_mid:
         print(f"v5/reasoning: point_mid=True (+{cfg.d} weights)", flush=True)
-    if cfg.lane_k or cfg.pass_attn or cfg.point_ctx:
+    if cfg.lane_k or cfg.pass_attn or cfg.point_ctx or cfg.aim_mlp:
         a_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("ares_"))
         c_n = sum(p.numel() for n, p in model.named_parameters() if n == "aimed_ctx")
-        print(f"v6/v7/arch: lanes={cfg.lanes} lane_k={cfg.lane_k} pass_attn={cfg.pass_attn} point_ctx={cfg.point_ctx} (+{a_n:,} ares, +{c_n:,} ctx weights)", flush=True)
+        m_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("aim_up.", "aim_down.")))
+        print(f"v6/v7/v8/arch: chunk={cfg.chunk} lanes={cfg.lanes} lane_k={cfg.lane_k} pass_attn={cfg.pass_attn} point_ctx={cfg.point_ctx} aim_mlp={cfg.aim_mlp} (+{a_n:,} ares, +{c_n:,} ctx, +{m_n:,} aim_mlp weights)", flush=True)
     if cfg.id_dim:
         print(f"a word's row: a learned idea of {cfg.dw - cfg.id_dim} numbers and a name tag of {cfg.id_dim} from its spelling, of length "
               f"{float(model.id_scale):.4g}", flush=True)

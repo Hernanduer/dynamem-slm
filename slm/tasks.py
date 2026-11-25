@@ -203,7 +203,7 @@ WORDED = {  # a question -> the ways it is asked, the first first. {} is what it
     "verb neg": ("does {0} not {1} {2}?", "{0} does not {1} {2}, yes or no?", "tell me if {0} does not {1} {2}.", "would you say {0} does not {1} {2}?"),
     "holder": ("where is the one who has the {}?", "where is the person who has the {}?", "tell me where the one with the {} is.", "which place is the one with the {} in?"),
     "where p": ("where is {}?", "where is {} now?", "tell me where {} is.", "in what place is {}?"),
-    "in c": ("what is inside {}?", "what is in {}?", "tell me what is inside {}.", "what does {} hold?", "what does {} contain?"),
+    "in c": ("what is inside {}?", "what is kept in {}?", "tell me what is inside {}.", "what does {} hold?", "what does {} contain?"),
     "is in": ("is the {0} inside {1}?", "is the {0} in {1}?", "tell me if the {0} is inside {1}.", "the {0} is inside {1}, yes or no?"),
     "which c": ("which {0} holds the {1}?", "which {0} has the {1}?", "tell me which {0} holds the {1}.", "the {1} is inside which {0}?"),
     "grid": ("where is {0} from {1}?", "which way is {0} from {1}?", "tell me where {0} is from {1}.", "from {1}, where is {0}?",
@@ -3242,17 +3242,16 @@ T4_KIN_STEP = {
 
 
 def _room(w):
-    """Prompt token budget for Tier 4 turns: stays <= ROOM (120) normally, and opens up to 220 whenever
-    `w.training` and the turn has cross-chunk headroom (`2 * chunk - (pos % chunk) - 36 > ROOM`, ~78% of turns)
-    so all prompt tokens and answer-time pointers stay strictly inside SLM's 2-chunk (`2 * chunk = 256`) window
-    while teaching cross-chunk (`129-220` tok) multi-entity reasoning."""
+    """Prompt token budget for Tier 4 turns: stays <= ROOM (120) normally, and opens up to 220 (chunk=128) or
+    440 (chunk=256) whenever `w.training` and the turn has cross-chunk headroom (`2 * chunk - (pos % chunk) - 36 > ROOM`)
+    so all prompt tokens and answer-time pointers stay strictly inside SLM's 2-chunk (`2 * chunk`) window."""
     if not len(w.tok):
         return ROOM
     if w.training and w.at:
         pos, chunk = w.at
         avail = 2 * chunk - (pos % chunk) - 36
         if avail > ROOM:
-            return min(220, avail)
+            return min(220 if chunk <= 128 else 440, avail)
     return ROOM
 
 
@@ -3530,11 +3529,24 @@ def t_rules_branch(w):
                         q_end_sp = (sp_not[0], q_end_sp[1])
 
             steps, spots = [e0], []
+            e0_head = elbl(e0, True) + " "
             for tag, step_txt in chain_tags:
                 si, kw = by_tag[tag]
                 s = sents[si]
-                at_kw = len(s) - 1 - len(kw)
-                spots.append(_spot_word(w, prompt, starts[si] + at_kw, kw))
+                # Full predicate-object span (`does not visit the lion`, `chases the lion`, `is cold`) so verb & negation are never dropped!
+                if ", they " in s:
+                    p_off = s.index(", they ") + 7
+                elif ", it " in s:
+                    p_off = s.index(", it ") + 5
+                elif " things " in s:
+                    p_off = s.index(" things ") + 8
+                elif s.startswith(e0_head):
+                    p_off = len(e0_head)
+                else:
+                    p_off = len(s) - 1 - len(kw)
+                pred_txt = s[p_off:-1]
+                sp_pred = _spot_word(w, prompt, starts[si] + p_off, pred_txt)
+                spots.append(sp_pred or _spot_word(w, prompt, starts[si] + len(s) - 1 - len(kw), kw))
                 steps.append(step_txt)
             if base_ans == "it does not say":
                 spots.append(NOWHERE)
@@ -3844,12 +3856,14 @@ def t_rules_branch(w):
 
         p_facts = [(idx, meta[2], meta[3]) for idx, (_, meta) in enumerate(items) if meta[0] == "fact" and meta[1] == people[0]]
         if mode in ("yes_direct", "no_direct"):
-            # 92%: check direct `p is [not] goal` fact FIRST (2-pass fast halt, fixes CWA-d0 distractor cycling!);
-            # 8%: shuffled order so model retains dead-end distractor recovery skill.
-            if r.random() < 0.92:
+            # 72%: check direct `p is [not] goal` fact FIRST (2-pass fast halt);
+            # 28%: visit dead-end distractor first -> `'nothing X'` -> recover to `p is [not] goal` (prevents `'nothing X'` -> false `'no'`!).
+            if r.random() < 0.72:
                 p_facts.sort(key=lambda x: 0 if x[1] == goal else 1)
-        elif mode != "unsaid" and dist_props and r.random() < 0.85:
-            # 85%: select goal-relevant fact(s) on `p` first; 15%: visit dead-end distractor first and recover!
+            elif dist_props:
+                p_facts.sort(key=lambda x: 0 if x[1] in dist_props else 1)
+        elif mode != "unsaid" and dist_props and r.random() < 0.78:
+            # 78%: select goal-relevant fact(s) on `p` first; 22%: visit dead-end distractor first and recover!
             p_facts.sort(key=lambda x: 1 if x[1] in dist_props else 0)
         p_fact_set = {prop for _, prop, is_neg in p_facts if not is_neg}
         rules_by_prem = {}
@@ -4047,6 +4061,8 @@ def t_world_track(w):
                             off += len(s) + 1
                         r0_off = s_main.index(f"the {rooms[0]}") + 4
                         r1_off = s_main.index(f"the {rooms[1]}") + 4
+                        e0_off = s_main.index("either ")
+                        or_off = s_main.index(" or the ") + 1
                         roll = r.random()
                         if roll < 0.68:
                             asked_r = r.choice((rooms[0], rooms[1]))
@@ -4054,21 +4070,21 @@ def t_world_track(w):
                             prompt = ask(w, "prop", people[0], f"in the {asked_r}", body=body, capital=0.5)
                             q_at = mention(w, 1)
                             q_sp = None if q_at is None else _spot_word(w, prompt, len(prompt) - len(w.q[2]) + q_at + len("in the "), asked_r)
-                            sp_r0 = _spot_word(w, prompt, starts[m_idx] + r0_off, rooms[0])
+                            sp_r0 = _spot_word(w, prompt, starts[m_idx] + e0_off, s_main[e0_off:r0_off + len(rooms[0])])
                             if asked_r == rooms[0]:
                                 steps = [people_raw[0], f"or {rooms[0]}"]
                                 spots = [sp_r0, q_sp]
                             else:
-                                # Check BOTH disjuncts sequentially so checking rooms[0] never falsely rejects rooms[1]!
-                                sp_r1 = _spot_word(w, prompt, starts[m_idx] + r1_off, rooms[1])
+                                # Check BOTH disjuncts sequentially with full operator spans (`either ... r0`, `or the r1`)!
+                                sp_r1 = _spot_word(w, prompt, starts[m_idx] + or_off, s_main[or_off:r1_off + len(rooms[1])])
                                 steps = [people_raw[0], f"or {rooms[0]}", f"or {rooms[1]}"]
                                 spots = [sp_r0, sp_r1, q_sp]
                         else:
                             asked_r = rooms[2]
                             answer = "no"
                             prompt = ask(w, "prop", people[0], f"in the {asked_r}", body=body, capital=0.5)
-                            sp_r0 = _spot_word(w, prompt, starts[m_idx] + r0_off, rooms[0])
-                            sp_r1 = _spot_word(w, prompt, starts[m_idx] + r1_off, rooms[1])
+                            sp_r0 = _spot_word(w, prompt, starts[m_idx] + e0_off, s_main[e0_off:r0_off + len(rooms[0])])
+                            sp_r1 = _spot_word(w, prompt, starts[m_idx] + or_off, s_main[or_off:r1_off + len(rooms[1])])
                             steps = [people_raw[0], f"or {rooms[0]}", f"or {rooms[1]}"]
                             spots = [sp_r0, sp_r1, NOWHERE]
                 else:
@@ -4082,9 +4098,9 @@ def t_world_track(w):
                         off += len(s) + 1
                     prompt = ask(w, "prop", people[0], f"in the {rooms[0]}", body=body, capital=0.5)
                     answer = "no"
-                    r_off = len(s_neg) - 1 - len(rooms[0])
+                    neg_off = s_neg.index("not ") if "not " in s_neg else s_neg.index("no longer ")
                     steps = [people_raw[0], f"not {rooms[0]}"]
-                    spots = [_spot_word(w, prompt, starts[n_idx] + r_off, rooms[0]), NOWHERE]
+                    spots = [_spot_word(w, prompt, starts[n_idx] + neg_off, s_neg[neg_off:-1]), NOWHERE]
                 if len(w.tok) and len(w.tok.enc(prompt)) > room:
                     continue
                 if all(spots) and fits(len(steps)):
@@ -4342,7 +4358,7 @@ def t_world_track(w):
 
         spare = list(items[it_idx:])
         touched = set()
-        n_ops = 0 if r.random() < 0.10 else (r.randint(2, 7) if big else r.randint(2, 5))
+        n_ops = 0 if r.random() < 0.18 else (r.randint(1, 7) if big else r.randint(1, 5))
         for _ in range(n_ops):
             non_empty = [k for k in keys if state[k]]
             choices = []
@@ -4588,7 +4604,7 @@ def t_world_track(w):
             for kk in pool_ks:
                 buckets.setdefault(min(len(state[kk]), 3), []).append(kk)
             non_empty_b = [b for b in (1, 2, 3) if b in buckets]
-            if 0 in buckets and (not non_empty_b or r.random() < 0.24):
+            if 0 in buckets and (not non_empty_b or r.random() < 0.30):
                 k = r.choice(buckets[0])
             else:
                 k = r.choice(buckets[r.choice(non_empty_b)])
@@ -4640,12 +4656,8 @@ def t_world_track(w):
                         cur_key = f"{k} {it_name}"
                         if k_i + 1 < len(held_items):
                             chains.append((nxt_at, [cur_key, held_items[k_i + 1][0]], [item_spots[k_i + 1], NOWHERE]))
-                        elif rems:
-                            # Explicitly verify removed item is gone before `<eot>` so mutated containers stop cleanly (fixes trailing ' and')!
-                            tag_txt, r_si, r_voff, r_vw, r_koff, r_ktxt = rems[-1]
-                            chains.append((nxt_at, [cur_key, tag_txt, "nothing"],
-                                           [_op_span(r_si, r_voff, r_vw, r_koff, r_ktxt), NOWHERE, NOWHERE]))
                         else:
+                            # Universal conflict-free `<eot>` rule: Pass 0 points at next survivor (`and`) vs NOWHERE (`<eot>`) on BOTH untouched & mutated containers!
                             chains.append((nxt_at, [cur_key, "nothing"], [NOWHERE, NOWHERE]))
 
         if len(w.tok) and len(w.tok.enc(prompt)) > room:
@@ -4669,7 +4681,7 @@ def t_grid_steps(w):
     r = w.r
     room = _room(w)
     while True:
-        card = r.random() < 0.30
+        card = r.random() < 0.18
         dmap = T4_DIRS_CARD if card else T4_DIRS_REL
         if len(w.tok):
             max_h = 8 if (room >= 150 and REACH > STEPS) else 6
@@ -4898,13 +4910,20 @@ def t_grid_steps(w):
         sy = 0 if fy == 5 else (1 if fy > 5 else -1)
         true_dir = ("overlap" if len(w.tok) > 5000 else "same spot") if (sx, sy) == (0, 0) else dmap[(sx, sy)]
 
-        ask_yn = (sx, sy) != (0, 0) and r.random() < 0.18
+        ask_yn = (sx, sy) != (0, 0) and r.random() < 0.20
         if ask_yn:
+            # Geometrically exact spatial truth: a diagonal `(sx, sy)` also satisfies both component axes `(sx, 0)` and `(0, sy)`!
+            true_ds = [dmap[(sx, sy)]]
+            if sx != 0 and sy != 0:
+                axis_ds = [dmap[(sx, 0)], dmap[(0, sy)]]
+                true_ds.extend(axis_ds)
+            else:
+                axis_ds = []
             yes = r.random() < 0.5
             if yes:
-                ask_d = true_dir
+                ask_d = r.choice(axis_ds) if (axis_ds and r.random() < 0.70) else true_dir
             else:
-                wrong_ds = [dmap[k] for k in T4_DIR_STEPS if k != (sx, sy)]
+                wrong_ds = [dmap[k] for k in T4_DIR_STEPS if dmap[k] not in true_ds]
                 ask_d = r.choice(wrong_ds)
             q_kind = "grid ab" if ask_d in ("above", "below") else "grid yn"
             if len(w.tok) and len(w.tok.enc(body + WORDED[q_kind][0].format(q_a, q_b, ask_d))) > room:

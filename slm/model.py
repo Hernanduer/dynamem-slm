@@ -171,8 +171,9 @@ class Config:
     # v6/arch upgrades: off by default, exact 0.0 identity warm-start on existing checkpoints.
     lane_k: int = 0             # xHC sparse-update mHC: 0 = dense update of all S=lanes-1 lanes; 0 < k < S = top-k sparse write (dense read)
     pass_attn: int = 0          # Pass-AttnRes: low-rank dim R softmax depth attention over x_pre + last 3 passes (+2*d*R+d weights, exact 0 at init)
-    # v7/arch upgrades: off by default, exact 0.0 identity warm-start on existing checkpoints.
+    # v7/v8 arch upgrades: off by default, exact 0.0 identity warm-start on existing checkpoints.
     point_ctx: bool = False     # ±1 boundary context around pointed span [p0-1, p1+1] (+2*d weights, exact 0.0 at init)
+    aim_mlp: int = 0            # nonlinear ReLU^2 residual bottleneck before pointer query `aim` (+2*d*R weights, exact 0.0 at init)
 
     @property
     def hd(self):
@@ -404,6 +405,12 @@ class SLM(nn.Module):
             idx_h = torch.arange(H)
             r_h = torch.arange(H)[:, None]
             self.register_buffer("_phist_masks", (idx_h[None, :] == 0) | (idx_h[None, :] >= H - r_h), persistent=False)
+        if c.aim_mlp:  # v8: nonlinear ReLU^2 residual MLP before pointer query `aim` (+2*d*R weights, exact 0.0 at init)
+            assert c.point > 0 and c.aim_mlp > 0, "aim_mlp requires point > 0 and aim_mlp > 0"
+            self.aim_up = nn.Linear(c.d, c.aim_mlp, bias=False)
+            self.aim_down = nn.Linear(c.aim_mlp, c.d, bias=False)
+            nn.init.normal_(self.aim_up.weight, std=0.02)
+            nn.init.zeros_(self.aim_down.weight)
         if c.halt_delta:  # (U4c) convergence-aware halt: sees relative state change (x_r - x_{r-1})/x_rms and its RMS magnitude (exact 0 at init)
             self.halt_delta = nn.Linear(c.d, 1, bias=False)
             self.halt_mag = nn.Linear(1, 1, bias=False)
@@ -1240,7 +1247,7 @@ class SLM(nn.Module):
                     p0 = torch.softmax(torch.cat((s0, wide(null)[:, None]), -1), -1)[:, :-1]
                 else:
                     keep, p0 = torch.ones_like(first, dtype=torch.bool), torch.softmax(s0, -1)
-                s1 = score[:, 1].masked_fill((w < first[:, None]) | (w >= first[:, None] + SPAN), float("-inf"))
+                s1 = score[:, 1].masked_fill((w < first[:, None]) | (w >= first[:, None] + max(SPAN, 2 * c.chunk)), float("-inf"))
                 last, p1 = s1.argmax(-1), torch.softmax(wide(s1), -1)
                 at = torch.arange(len(m), device=hk.device)
                 mix = lambda p: torch.einsum("kw,kwd->kd", (p - p.detach()).to(win.dtype), win)
@@ -1285,6 +1292,12 @@ class SLM(nn.Module):
         own = self.spot(place)
         return torch.cat((own, self.after(own if self.c.after_spot else place)), -1) if self.c.ahead else own
 
+    def _aim_q(self, h):
+        """Pointer queries (K, 2, point) from normed pass state `h` (K, d), with optional ReLU^2 residual MLP (`aim_mlp`)."""
+        if self.c.aim_mlp:
+            h = h + self.aim_down(relu2(self.aim_up(h)))
+        return self.aim(h).unflatten(-1, (2, -1))
+
     def aims(self, h, keys, b, t):
         """How strongly rows (b, t), whose states are h (K, d), point at each position of their
         attention windows: the chunk before and their own up to themselves. keys: `spot` of every
@@ -1300,7 +1313,7 @@ class SLM(nn.Module):
                 on = at + j
                 more = keys[b[:, None], on.clamp(max=keys.shape[1] - 1)][..., j * P:(j + 1) * P]
                 mine = mine + more * (on <= t[:, None])[..., None]
-        ask = self.aim(h).unflatten(-1, (2, -1))
+        ask = self._aim_q(h)
         if self.c.qk_norm:
             ask, mine = self.sharp(ask), self.keyed_norm(mine)
         score = torch.einsum("kap,kwp->kaw", ask, mine.to(ask.dtype)) / math.sqrt(self.c.point)
@@ -1324,7 +1337,7 @@ class SLM(nn.Module):
         other of its chain: it is not asked to know what the pointer will find. Giving the
         gate the best score as it stood did not do this (`found`, tried the same night: no
         gain)."""
-        ask = self.aim(h).unflatten(-1, (2, -1))
+        ask = self._aim_q(h)
         if self.c.qk_norm:
             return self.sharp(ask) @ self.keyed_norm(self.none) / math.sqrt(self.c.point)
         return ask @ self.none / math.sqrt(self.c.point)
@@ -1364,7 +1377,7 @@ class SLM(nn.Module):
                     keep = score[:, 0].max(-1).values.float() > self.nulls(h[b, t])[:, 0].float()
                     b, t, score, base = b[keep], t[keep], score[keep], base[keep]
                 first, w = score[:, 0].argmax(-1), torch.arange(score.shape[-1], device=h.device)
-                last = score[:, 1].masked_fill((w < first[:, None]) | (w >= first[:, None] + SPAN), float("-inf")).argmax(-1)
+                last = score[:, 1].masked_fill((w < first[:, None]) | (w >= first[:, None] + max(SPAN, 2 * c.chunk)), float("-inf")).argmax(-1)
                 given[b, 0, t], given[b, 1, t] = base + first, base + last
         has = (given[:, 0] >= 0) & on
         if aimed is not None:
@@ -1771,7 +1784,7 @@ class SLM(nn.Module):
                     keep = score[:, 0].max(-1).values.float() > self.nulls(h[i])[:, 0].float()
                     i, score, base = i[keep], score[keep], base[keep]
                 first, w = score[:, 0].argmax(-1), torch.arange(score.shape[-1], device=h.device)
-                last = score[:, 1].masked_fill((w < first[:, None]) | (w >= first[:, None] + SPAN), float("-inf")).argmax(-1)
+                last = score[:, 1].masked_fill((w < first[:, None]) | (w >= first[:, None] + max(SPAN, 2 * c.chunk)), float("-inf")).argmax(-1)
                 given[i, 0], given[i, 1] = base + first, base + last
         has = (given[:, 0] >= 0) & on
         at = given.clamp(min=0)
@@ -2849,6 +2862,8 @@ class SLM(nn.Module):
         machine with 15 GB of memory that ended with the kernel killing the run."""
         import torch._inductor.config as inductor
         inductor.compile_threads = workers
+        torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, 32)
+        torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 32)
         kernels()  # (slm/overlap_kernel.py, the read inside a chunk's Triton kernels, imported before anything is traced)
         from .memory import _topk_kernels
         _topk_kernels()

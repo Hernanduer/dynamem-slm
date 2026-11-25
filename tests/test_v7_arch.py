@@ -197,3 +197,91 @@ def test_v7_cli_warmstart_save_load(tmp_path, monkeypatch):
     m1 = load(v7_dir / "model.pt", "cpu")
     assert m1.c.point_ctx
     assert m1.n_params() - m0.n_params() == 2 * m0.c.d
+
+
+def test_chunk_256_pointer_span_and_cli_warmstart(tmp_path, monkeypatch):
+    """Verify --chunk 256 warm-start from chunk=128 (0 extra weights) and step/forward parity across chunk=256."""
+    monkeypatch.setattr(train, "fixed_convs", lambda n, max_len, chunk, seed="eval", tok=Vocab(), real=train.fixed_convs: real(2, max_len, chunk, seed, tok))
+    monkeypatch.setattr(train.torch.cuda, "is_available", lambda: False)
+    torch.manual_seed(31)
+    c = _tiny_cfg(chunk=32, point_ctx=True)
+    m = SLM(c).double().eval()
+    with torch.no_grad():
+        m.aimed.normal_(0, 0.2)
+        m.aimed_mid.normal_(0, 0.2)
+        m.aimed_ctx.normal_(0, 0.2)
+        m.halt.bias.fill_(-1.0)
+        m.says.bias.fill_(2.0)
+    g = torch.Generator().manual_seed(77)
+    idx = torch.randint(10, 60, (1, 96), generator=g)
+    idx[:, 0] = USER
+    idx[:, 66] = ASST
+    idx[:, 72] = EOT
+    with torch.no_grad():
+        lg_fwd = m(idx, thr=0.9)[0]
+        st = m.init_state(1, "cpu")
+        lg_step = torch.stack([m.step(idx[:, t], st, thr=0.9) for t in range(idx.shape[1])], 1)
+        assert (lg_fwd - lg_step).abs().max().item() < 1e-10
+
+    base_dir = tmp_path / "c128"
+    c256_dir = tmp_path / "c256"
+    base_args = [
+        "--steps", "4", "--second-at", "2", "--fall", "2", "--eval-every", "4",
+        "--batch-tokens", "512", "--lens", "512", "--workers", "1",
+        "--stories", "", "--words", "", "--swap", "0", "--no-compile", "--no-bf16", "--no-adapt",
+        "--anchor", "--lanes", "4", "--lane-k", "2", "--pass-attn", "16", "--point-mid", "--point-ctx",
+        "--halt-best", "--halt-delta", "--step-gate", "8", "--step-gate-dx", "--attn-gate",
+        "--v-res", "--loop-mid-kv", "--pre-canon",
+    ]
+    train.main(["--out", str(base_dir), "--stop-at", "2"] + base_args)
+    m0 = load(base_dir / "model.pt", "cpu")
+    assert m0.c.chunk == 128
+
+    train.main([
+        "--out", str(c256_dir), "--resume", str(base_dir / "model.pt"), "--start-step", "2",
+        "--chunk", "256",
+    ] + base_args)
+    m1 = load(c256_dir / "model.pt", "cpu")
+    assert m1.c.chunk == 256
+    assert m1.n_params() == m0.n_params()
+
+
+def test_aim_mlp_identity_warmstart_parity_and_grad():
+    """Verify --aim-mlp exact 0.0 identity warm-start, fp64 step/forward parity, and live grad flow."""
+    torch.manual_seed(41)
+    c0 = _tiny_cfg(point_ctx=True, aim_mlp=0)
+    m0 = SLM(c0).double().eval()
+    with torch.no_grad():
+        m0.aimed.normal_(0, 0.2)
+        m0.aimed_mid.normal_(0, 0.2)
+        m0.aimed_ctx.normal_(0, 0.2)
+        m0.halt.bias.fill_(-1.0)
+        m0.says.bias.fill_(2.0)
+    c1 = replace(c0, aim_mlp=16)
+    m1 = SLM(c1).double().eval()
+    assert m1.n_params() - m0.n_params() == 2 * c0.d * 16
+    sd = m1.state_dict()
+    for k, v in m0.state_dict().items():
+        sd[k] = v
+    m1.load_state_dict(sd)
+
+    idx, weight, think, thoughts, points = _sample_batch()
+    with torch.no_grad():
+        lg0 = m0(idx, thr=0.9)[0]
+        lg1 = m1(idx, thr=0.9)[0]
+    assert (lg0 - lg1).abs().max().item() < 1e-13
+
+    # Non-zero aim_down -> step/forward fp64 parity + non-zero gradient on aim_down
+    with torch.no_grad():
+        m1.aim_down.weight.normal_(0, 0.1)
+        lg_fwd = m1(idx, thr=0.9)[0]
+        st = m1.init_state(idx.shape[0], "cpu")
+        lg_step = torch.stack([m1.step(idx[:, t], st, thr=0.9) for t in range(idx.shape[1])], 1)
+        assert (lg_fwd - lg_step).abs().max().item() < 1e-10
+
+    m1.train()
+    torch.manual_seed(55)
+    loss, _ = m1.loss(idx, weight, think, thoughts=thoughts, points=points, p_seq=1.0, p_think=1.0, p_chain=1.0, point_weight=8.0)
+    loss.backward()
+    assert m1.aim_down.weight.grad.abs().sum().item() > 0.0
+    assert m1.aim_up.weight.grad.abs().sum().item() > 0.0
