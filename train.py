@@ -283,7 +283,7 @@ def carry_partial(opt, saved, names, saved_names=None):
     Returns number of carried tensors, or 0 if structure does not align cleanly."""
     if not isinstance(saved, list) or len(saved) != len(opt.opts):
         return 0
-    _NEW = ("step_dx.", "aimed_mid", "ares_")
+    _NEW = ("step_dx.", "aimed_mid", "ares_", "aim_span.")
     carried, built = 0, []
     for oi, (o, s) in enumerate(zip(opt.opts, saved)):
         if not all(set(g) == set(o.param_groups[0]) for g in s["param_groups"]):
@@ -314,7 +314,7 @@ def carry_partial(opt, saved, names, saved_names=None):
                     st = s["state"][oid]
                     if any(torch.is_tensor(v) and v.ndim and v.shape != p.shape for v in st.values()):
                         # Allow widening MLP fc/out weights (zero-pad new neurons) or mHC lanes (fresh momentum on mhc_* only)
-                        if n.startswith("mhc_"):
+                        if n.startswith("mhc_") or n == "none":
                             continue
                         if n.endswith((".fc.weight", ".out.weight")) and all(
                             (not torch.is_tensor(v)) or (v.ndim == 0) or (
@@ -705,6 +705,8 @@ def main(argv=None, carried=None):
                     help="v10: training-only stochastic dropout of `aim_pos` bias per query (0.0 at eval)")
     ap.add_argument("--point-rope-drop", type=float, default=0.0, metavar="P",
                     help="v10: training-only stochastic dropout of `point_rope` rotated dims per query (0.0 at eval)")
+    ap.add_argument("--point-span", action=argparse.BooleanOptionalAction, default=None,
+                    help="v11: query-conditioned 8-band log+linear span-length bias on `w - first` in `score[:, 1]` (+8*d+8 weights, exact 0.0 at init)")
     ap.add_argument("--task-ls", type=float, default=0.0, metavar="E",
                     help="v9: training-only label smoothing on task token/thought CE (strictly 0.0 on open text/stories; 0 = off)")
     ap.add_argument("--point-ls", type=float, default=0.0, metavar="E",
@@ -775,13 +777,14 @@ def main(argv=None, carried=None):
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
                  "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx", "aim_mlp",
-                 "point_pos", "point_pos_cap", "point_rope"):
+                 "point_pos", "point_pos_cap", "point_rope", "point_span"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
     assert cfg.chunk >= 16 and all(L % cfg.chunk == 0 for L in a.lens), f"--chunk ({cfg.chunk}) must divide every length in --lens ({a.lens})"
     assert cfg.aim_mlp >= 0 and (not cfg.aim_mlp or cfg.point > 0), "--aim-mlp requires --point > 0 and R >= 0"
     assert not cfg.point_pos or cfg.point > 0, "--point-pos requires --point > 0"
-    assert cfg.point_pos_cap >= 0.0 and (not cfg.point_pos_cap or cfg.point_pos), "--point-pos-cap >= 0 and requires --point-pos"
+    assert not cfg.point_span or cfg.point > 0, "--point-span requires --point > 0"
+    assert cfg.point_pos_cap >= 0.0 and (not cfg.point_pos_cap or cfg.point_pos or cfg.point_span), "--point-pos-cap >= 0 and requires --point-pos or --point-span"
     assert cfg.point_rope >= 0 and cfg.point_rope % 2 == 0 and (not cfg.point_rope or cfg.point_rope < cfg.point), "--point-rope must be even and in [0, --point)"
     if a.pass0_full is not None:
         cfg.pass0_full = {"stories": 1, "calm": 2}[a.pass0_full]
@@ -866,6 +869,10 @@ def main(argv=None, carried=None):
                 hb_new[S_old:, S_old:] = 2.0 * torch.eye(S_new - S_old, dtype=v.dtype, device=v.device)
                 b_new[2 * S_new:] = hb_new.flatten()
                 merged[k] = b_new
+            elif k == "none" and k in state and state[k].ndim == 1 and state[k].shape[0] < v.shape[0]:
+                w_new = torch.zeros_like(v)
+                w_new[:state[k].shape[0]] = state[k]
+                merged[k] = w_new
             else:
                 merged[k] = v
         model.load_state_dict(merged)
@@ -917,9 +924,9 @@ def main(argv=None, carried=None):
         c_n = sum(p.numel() for n, p in model.named_parameters() if n == "aimed_ctx")
         m_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("aim_up.", "aim_down.")))
         print(f"v6/v7/v8/arch: chunk={cfg.chunk} lanes={cfg.lanes} lane_k={cfg.lane_k} pass_attn={cfg.pass_attn} point_ctx={cfg.point_ctx} aim_mlp={cfg.aim_mlp} (+{a_n:,} ares, +{c_n:,} ctx, +{m_n:,} aim_mlp weights)", flush=True)
-    if cfg.point_pos or cfg.point_rope:
-        pp_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("aim_pos."))
-        print(f"v10/point-pos: point={cfg.point} point_rope={cfg.point_rope} (nope={cfg.point - cfg.point_rope}) point_pos={cfg.point_pos} cap={cfg.point_pos_cap:g} pos_drop={a.point_pos_drop:g} rope_drop={a.point_rope_drop:g} (+{pp_n:,} pos weights)", flush=True)
+    if cfg.point_pos or cfg.point_rope or cfg.point_span:
+        pp_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("aim_pos.", "aim_span.")))
+        print(f"v10/v11/point: point={cfg.point} rope={cfg.point_rope} (nope={cfg.point - cfg.point_rope}) pos={cfg.point_pos} span={cfg.point_span} cap={cfg.point_pos_cap:g} pos_drop={a.point_pos_drop:g} rope_drop={a.point_rope_drop:g} (+{pp_n:,} pos/span weights)", flush=True)
     assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0 and 0.0 <= a.point_pos_drop < 1.0 and 0.0 <= a.point_rope_drop < 1.0, "--task-ls, --point-ls, --aim-drop, --point-pos-drop, --point-rope-drop must be in [0, 1)"
     if a.task_ls or a.point_ls or a.aim_drop:
         print(f"v9/reg: task_ls={a.task_ls:g} point_ls={a.point_ls:g} aim_drop={a.aim_drop:g} (0 extra weights, 0 on open text)", flush=True)

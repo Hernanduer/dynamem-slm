@@ -267,12 +267,13 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
             hp = torch.where((r >= R)[:, None], lh[(r - R).clamp(0, S - 1), k], hp)
             cp = torch.where(r >= R, lcoef[(r - R).clamp(0, S - 1), k], cp)
         where = aim[b, r, :, t]  # (K, 2); -2: a pass of a chain that points, which should point at nothing here
+        fa_arg = where[:, 0] if c.point_span else None
         if c.nowhere:  # ... and is scored on it: "nowhere" is one more place, after the window's (shares query dropout mask)
-            score, base, null = model.aims(hp, run.keys, b, t, with_null=True)
+            score, base, null = model.aims(hp, run.keys, b, t, with_null=True, first_at=fa_arg)
             score = torch.cat((wide(score), wide(null)[..., None]), -1)
             goal = torch.where(where == -2, score.shape[-1] - 1, where - base[:, None])
         else:
-            score, base = model.aims(hp, run.keys, b, t)
+            score, base = model.aims(hp, run.keys, b, t, first_at=fa_arg)
             goal = torch.where(where == -2, -100, where - base[:, None])  # not scored
         sc, gl = wide(score).flatten(0, 1), goal.flatten()
         if point_ls > 0.0:

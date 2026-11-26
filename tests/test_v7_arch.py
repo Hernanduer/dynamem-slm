@@ -486,3 +486,104 @@ def test_v10_point_64_rope_and_relative_pos_bias():
     loss_c.backward()
     for nm in ("spot.weight", "after.weight", "aim.weight", "none", "aim_pos.weight", "aim_pos.bias"):
         assert dict(mc.named_parameters())[nm].grad.abs().sum().item() > 0.0, nm
+
+
+def test_v11_point_span_parity_warmstart_and_grads():
+    """Verify v11 --point-span (+8*d+8 weights): exact 0.0 identity warm-start,
+    exact fp64 forward == step == prefill parity across 4 sliding chunks (T=32, chunk=8),
+    zero-mean bounded span bias on valid end positions (w >= first) and exact 0.0 on w < first & nowhere,
+    eval determinism under _point_pos_drop, and live gradients on aim_span."""
+    from slm.tok import USER
+    torch.manual_seed(111)
+    c0 = _tiny_cfg(point=24, point_ctx=True, aim_mlp=16, point_pos=True, point_pos_cap=1.5)
+    m0 = SLM(c0).double().eval()
+    with torch.no_grad():
+        m0.aimed.normal_(0, 0.2)
+        m0.aimed_mid.normal_(0, 0.2)
+        m0.aimed_ctx.normal_(0, 0.2)
+        m0.aim_down.weight.normal_(0, 0.1)
+        m0.aim_pos.weight.normal_(0, 0.1)
+        m0.aim_pos.bias.normal_(0, 0.1)
+        m0.after.weight.normal_(0, 0.1)
+        m0.halt.bias.fill_(-1.0)
+        m0.says.bias.fill_(2.0)
+
+    idx, weight, think, thoughts, points = _sample_batch()
+    with torch.no_grad():
+        lg0 = m0(idx, thr=0.9)[0]
+
+    # 1. Exact 0.0 warm-start & exact +8*d+8 weight delta
+    c_sp = replace(c0, point_span=True)
+    m_sp = SLM(c_sp).double().eval()
+    assert m_sp.n_params() - m0.n_params() == 8 * c0.d + 8
+    sd = m_sp.state_dict()
+    for k, v in m0.state_dict().items():
+        sd[k] = v
+    m_sp.load_state_dict(sd)
+    with torch.no_grad():
+        assert (lg0 - m_sp(idx, thr=0.9)[0]).abs().max().item() < 1e-13
+
+    # 2. Active aim_span: zero-mean bounded bias on w >= first, exact 0.0 on w < first and nowhere (-2)
+    with torch.no_grad():
+        m_sp.aim_span.weight.normal_(0, 0.3)
+        m_sp.aim_span.bias.normal_(0, 0.5)
+        h_q = torch.randn(4, c0.d, dtype=torch.float64)
+        keys = torch.randn(2, 32, 3 * c0.point, dtype=torch.float64)
+        b_q = torch.tensor([0, 0, 1, 1])
+        t_q = torch.tensor([5, 19, 12, 31])
+        first_at = torch.tensor([2, 10, -2, 20])
+        sc0, base0, _ = m0.aims(h_q, keys, b_q, t_q, with_null=True)
+        sc1, base1, _ = m_sp.aims(h_q, keys, b_q, t_q, with_null=True, first_at=first_at)
+        assert torch.equal(base0, base1)
+        assert (sc0[:, 0].nan_to_num(0) - sc1[:, 0].nan_to_num(0)).abs().max().item() < 1e-13  # start untouched
+        diff1 = sc1[:, 1] - sc0[:, 1]
+        # Nowhere row (index 2, first_at=-2): exact 0.0 span bias everywhere valid
+        w_nw = t_q[2].item() - base1[2].item() + 1
+        assert diff1[2, :w_nw].abs().max().item() < 1e-13
+        # Valid rows (0, 1, 3): exact 0.0 for w < first_w, zero-mean and bounded for first_w <= w <= t - base
+        for r_i in (0, 1, 3):
+            fw = first_at[r_i].item() - base1[r_i].item()
+            tw = t_q[r_i].item() - base1[r_i].item()
+            if fw > 0:
+                assert diff1[r_i, :fw].abs().max().item() < 1e-13
+            ev = diff1[r_i, fw:tw + 1]
+            assert ev.mean().abs().item() < 1e-12
+            assert ev.abs().max().item() <= 2.0 * c_sp.point_pos_cap + 1e-9
+
+        # 3. Exact fp64 forward == step == prefill parity across 4 sliding chunks
+        lg_f = m_sp(idx, thr=0.9)[0]
+        st = m_sp.init_state(idx.shape[0], "cpu")
+        lg_s = torch.stack([m_sp.step(idx[:, t], st, thr=0.9) for t in range(idx.shape[1])], 1)
+        assert (lg_f - lg_s).abs().max().item() < 1e-10
+
+        mid_t = idx.shape[1] // 2
+        m_p = SLM(replace(c_sp, fed_once=True)).double().eval()
+        m_p.load_state_dict(m_sp.state_dict())
+        idx_p = idx.clone()
+        idx_p[:, 0] = USER
+        idx_p[:, 1:mid_t] = idx_p[:, 1:mid_t].clamp(min=32, max=120)
+        st_r = m_p.init_state(idx.shape[0], "cpu")
+        for t in range(mid_t):
+            m_p.step(idx_p[:, t], st_r, thr=0.9, head=False)
+        lg_r = torch.stack([m_p.step(idx_p[:, t], st_r, thr=0.9) for t in range(mid_t, idx.shape[1])], 1)
+        st_p = m_p.init_state(idx.shape[0], "cpu")
+        assert m_p.prefill(idx_p[:, :mid_t], st_p) == mid_t
+        lg_p = torch.stack([m_p.step(idx_p[:, t], st_p, thr=0.9) for t in range(mid_t, idx.shape[1])], 1)
+        assert (lg_r - lg_p).abs().max().item() < 1e-10
+
+        # Eval determinism under _point_pos_drop
+        m_sp._point_pos_drop = 0.5
+        a1 = m_sp(idx, thr=0.9)[0]
+        a2 = m_sp(idx, thr=0.9)[0]
+        m_sp._point_pos_drop = 0.0
+        assert (a1 - a2).abs().max().item() == 0.0
+
+    # 4. Live finite gradients on aim_span.weight & aim_span.bias under v9/v10 regularization
+    m_sp.train()
+    torch.manual_seed(112)
+    loss, _ = m_sp.loss(idx, weight, think, thoughts=thoughts, points=points, p_seq=1.0, p_think=1.0, p_chain=1.0,
+                        point_weight=8.0, point_ls=0.05, aim_drop=0.1, point_pos_drop=0.2)
+    assert torch.isfinite(loss)
+    loss.backward()
+    for nm in ("aim_span.weight", "aim_span.bias", "aim_pos.weight", "spot.weight", "aim.weight"):
+        assert dict(m_sp.named_parameters())[nm].grad.abs().sum().item() > 0.0, nm

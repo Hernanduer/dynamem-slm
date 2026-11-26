@@ -178,6 +178,8 @@ class Config:
     point_pos: bool = False     # query-conditioned 8-band log+linear relative-distance bias in `SLM.aims` (+16*d+16 weights, exact 0.0 at init)
     point_pos_cap: float = 0.0  # when > 0: zero-mean + `cap * tanh(pb / cap)` + re-center over valid window (eliminates `none` offset & recency runaway)
     point_rope: int = 0         # decoupled relative RoPE on last R dims of `point` keys/queries (0 <= R < point, R even; `none` stays NoPE)
+    # v11 start-conditioned end pointer addressing (eliminates runaway 40-150 tok cross-sentence end-pointer jumps while keeping var_if intact).
+    point_span: bool = False    # query-conditioned 8-band log+linear span-length bias on `w - first` in `score[:, 1]` (+8*d+8 weights, exact 0.0 at init)
 
     @property
     def hd(self):
@@ -363,6 +365,12 @@ class SLM(nn.Module):
                 self.aim_pos = nn.Linear(c.d, 16, bias=True)
                 nn.init.zeros_(self.aim_pos.weight)
                 nn.init.zeros_(self.aim_pos.bias)
+            if c.point_span:  # v11: query-conditioned 8-band span-length bias on `w - first` in `score[:, 1]` (exact 0.0 at init)
+                assert c.point_pos_cap >= 0.0, "point_pos_cap must be >= 0"
+                self.aim_span = nn.Linear(c.d, 8, bias=True)
+                nn.init.zeros_(self.aim_span.weight)
+                nn.init.zeros_(self.aim_span.bias)
+            if c.point_pos or c.point_span:
                 d_idx = torch.arange(2 * c.chunk, dtype=torch.float32)
                 d_lin = d_idx / float(2 * c.chunk)
                 d_log = torch.log1p(d_idx) / math.log(2 * c.chunk + 1.0)
@@ -383,11 +391,11 @@ class SLM(nn.Module):
         else:
             assert not c.point_mid, "point_mid requires point > 0"
             assert not c.point_ctx, "point_ctx requires point > 0"
-            assert not c.point_pos and not c.point_rope and not c.point_pos_cap, "point_pos/point_pos_cap/point_rope require point > 0"
+            assert not c.point_pos and not c.point_rope and not c.point_pos_cap and not c.point_span, "point_pos/point_span/point_pos_cap/point_rope require point > 0"
         assert c.expand or not c.near, "the read inside a chunk is written for expanded keys"
         depth = c.n_pre + c.coda + c.n_loop * c.max_loops
         for name, p in self.named_parameters():
-            if p.ndim == 2 and name not in ("mem.M", "passes", "vocab", "fed", "aimed", "aimed_ctx", "aim_pos.weight"):
+            if p.ndim == 2 and name not in ("mem.M", "passes", "vocab", "fed", "aimed", "aimed_ctx", "aim_pos.weight", "aim_span.weight"):
                 nn.init.normal_(p, std=0.02 / math.sqrt(2 * depth) if name.endswith(("proj.weight", "out.weight")) else 0.02)
         nn.init.zeros_(self.halt.weight)
         if c.small_emb:  # as the words' vectors start: the projection then gives both the size a full-width vector starts with
@@ -1353,12 +1361,14 @@ class SLM(nn.Module):
         nk = (F.rms_norm(wide(self.none), (C_d,), eps=1e-6) * self.spot_gain[:C_d]) if self.c.qk_norm else self.none
         return (ask_n[..., :C_d] @ nk.to(ask_n.dtype)) / math.sqrt(C_d)
 
-    def aims(self, h, keys, b, t, with_null=False):
+    def aims(self, h, keys, b, t, with_null=False, first_at=None):
         """How strongly rows (b, t), whose states are h (K, d), point at each position of their
         attention windows: the chunk before and their own up to themselves. keys: `spot` of every
         position, (B, T, point). -> scores (K, 2, 2 * chunk) for the first and for the last token
         of the stretch, -inf after t, and the position each window starts at (K,).
-        with_null: also return `nulls` computed from the exact same query `ask` (shares dropout mask)."""
+        with_null: also return `nulls` computed from the exact same query `ask` (shares dropout mask).
+        first_at: optional gold start positions (K,) in absolute coordinates (-2/-1 for nowhere);
+          at inference (None), start-conditioned `point_span` uses `score[:, 0].argmax(-1)`."""
         C, P, R = self.c.chunk, self.c.point, self.c.point_rope
         base = (t // C - 1).clamp(min=0) * C
         at = base[:, None] + torch.arange(2 * C, device=t.device)
@@ -1409,6 +1419,36 @@ class SLM(nn.Module):
                 keep_p = (torch.rand(len(h), 1, 1, device=h.device) >= self._point_pos_drop).to(pb.dtype)
                 pb = pb * keep_p
             score = score + pb
+        if self.c.point_span:
+            s0, s1 = score[:, 0], score[:, 1]
+            if first_at is not None:
+                first_w = torch.where(first_at >= 0, (first_at - base).clamp(0, 2 * C - 1), -1)
+            else:
+                first_w = s0.masked_fill(~valid, float("-inf")).argmax(-1)
+            has_first = (first_w >= 0)
+            fw_c = first_w.clamp(min=0)
+            w = torch.arange(2 * C, device=t.device)
+            span_d = (w[None, :] - fw_c[:, None]).clamp(0, 2 * C - 1)
+            sw = self.aim_span(hq)  # (K, 8)
+            sb = torch.einsum("kb,kwb->kw", sw, self._pt_pos_basis[span_d].to(sw.dtype))
+            end_valid = valid & (w[None, :] >= fw_c[:, None])
+            if self.c.point_pos_cap > 0.0:
+                acc = torch.float32 if sb.dtype in (torch.float16, torch.bfloat16) else sb.dtype
+                sb_a = sb.to(acc)
+                v = end_valid.to(acc)
+                vc = v.sum(-1, keepdim=True).clamp(min=1.0)
+                sb_a = sb_a - (sb_a * v).sum(-1, keepdim=True) / vc
+                cap = float(self.c.point_pos_cap)
+                sb_a = cap * torch.tanh(sb_a / cap)
+                sb_a = sb_a - (sb_a * v).sum(-1, keepdim=True) / vc
+                sb = sb_a.to(s1.dtype)
+            else:
+                sb = sb.to(s1.dtype)
+            sb = sb * (end_valid & has_first[:, None]).to(sb.dtype)
+            if self.training and self._point_pos_drop > 0.0:
+                keep_s = (torch.rand(len(h), 1, device=h.device) >= self._point_pos_drop).to(sb.dtype)
+                sb = sb * keep_s
+            score = torch.stack((s0, s1 + sb), 1)
         masked = score.masked_fill((~valid)[:, None], float("-inf"))
         if with_null:
             return masked, base, self._null_from_ask(ask_n)
