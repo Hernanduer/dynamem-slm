@@ -174,6 +174,10 @@ class Config:
     # v7/v8 arch upgrades: off by default, exact 0.0 identity warm-start on existing checkpoints.
     point_ctx: bool = False     # ±1 boundary context around pointed span [p0-1, p1+1] (+2*d weights, exact 0.0 at init)
     aim_mlp: int = 0            # nonlinear ReLU^2 residual bottleneck before pointer query `aim` (+2*d*R weights, exact 0.0 at init)
+    # v10 pointer positional addressing (DeepSeek MLA-style decoupled relative RoPE + query-conditioned distance bias).
+    point_pos: bool = False     # query-conditioned 8-band log+linear relative-distance bias in `SLM.aims` (+16*d+16 weights, exact 0.0 at init)
+    point_pos_cap: float = 0.0  # when > 0: zero-mean + `cap * tanh(pb / cap)` + re-center over valid window (eliminates `none` offset & recency runaway)
+    point_rope: int = 0         # decoupled relative RoPE on last R dims of `point` keys/queries (0 <= R < point, R even; `none` stays NoPE)
 
     @property
     def hd(self):
@@ -344,7 +348,30 @@ class SLM(nn.Module):
             if c.ahead:  # and what stands one and two places after it: starts at nothing (below)
                 self.after = nn.Linear(c.point if c.after_spot else c.d, 2 * c.point, bias=False)
             if c.nowhere:  # the key of no place: what a pass's query has to beat to point anywhere; starts at nothing (a score of 0)
-                self.none = nn.Parameter(torch.zeros(c.point))
+                assert 0 <= c.point_rope < c.point and c.point_rope % 2 == 0, "point_rope must be even and in [0, point)"
+                self.none = nn.Parameter(torch.zeros(c.point - c.point_rope))
+            else:
+                assert 0 <= c.point_rope <= c.point and c.point_rope % 2 == 0, "point_rope must be even and in [0, point]"
+            if c.point_rope:
+                d_idx = torch.arange(2 * c.chunk, dtype=torch.float32)
+                freqs = 1.0 / (10000.0 ** (torch.arange(0, c.point_rope, 2, dtype=torch.float32) / c.point_rope))
+                ang = -d_idx[:, None] * freqs[None, :]  # <R(t) q, R(w) k> = <q, R(-(t-w)) k>
+                self.register_buffer("_pt_cos", torch.cos(ang), persistent=False)
+                self.register_buffer("_pt_sin", torch.sin(ang), persistent=False)
+            if c.point_pos:  # query-conditioned 8-band relative-distance bias in SLM.aims (exact 0.0 at init)
+                assert c.point_pos_cap >= 0.0, "point_pos_cap must be >= 0"
+                self.aim_pos = nn.Linear(c.d, 16, bias=True)
+                nn.init.zeros_(self.aim_pos.weight)
+                nn.init.zeros_(self.aim_pos.bias)
+                d_idx = torch.arange(2 * c.chunk, dtype=torch.float32)
+                d_lin = d_idx / float(2 * c.chunk)
+                d_log = torch.log1p(d_idx) / math.log(2 * c.chunk + 1.0)
+                bands = [d_lin, d_log]
+                for k in (1, 2, 3):
+                    a_b = math.pi * k * d_log
+                    bands.append(torch.cos(a_b))
+                    bands.append(torch.sin(a_b))
+                self.register_buffer("_pt_pos_basis", torch.stack(bands, -1), persistent=False)  # (2C, 8)
             self.aimed = nn.Parameter(torch.zeros(2, c.d))      # how strongly each unit takes the states at those two tokens; starts at nothing
             if c.point_mid:  # v5: span-mean pointer readback over [p0..p1] (+d weights, exact 0.0 at init)
                 self.aimed_mid = nn.Parameter(torch.zeros(c.d))
@@ -356,10 +383,11 @@ class SLM(nn.Module):
         else:
             assert not c.point_mid, "point_mid requires point > 0"
             assert not c.point_ctx, "point_ctx requires point > 0"
+            assert not c.point_pos and not c.point_rope and not c.point_pos_cap, "point_pos/point_pos_cap/point_rope require point > 0"
         assert c.expand or not c.near, "the read inside a chunk is written for expanded keys"
         depth = c.n_pre + c.coda + c.n_loop * c.max_loops
         for name, p in self.named_parameters():
-            if p.ndim == 2 and name not in ("mem.M", "passes", "vocab", "fed", "aimed", "aimed_ctx"):
+            if p.ndim == 2 and name not in ("mem.M", "passes", "vocab", "fed", "aimed", "aimed_ctx", "aim_pos.weight"):
                 nn.init.normal_(p, std=0.02 / math.sqrt(2 * depth) if name.endswith(("proj.weight", "out.weight")) else 0.02)
         nn.init.zeros_(self.halt.weight)
         if c.small_emb:  # as the words' vectors start: the projection then gives both the size a full-width vector starts with
@@ -1237,12 +1265,15 @@ class SLM(nn.Module):
             m = ((aim[:, 0] >= 0) & o).nonzero()[:, 0]
             if len(m):
                 hm, bm, tm = hk[m], b[m], t[m]
-                score, base = self.aims(hm, keys, bm, tm)
+                if c.nowhere:
+                    score, base, null_all = self.aims(hm, keys, bm, tm, with_null=True)
+                else:
+                    score, base = self.aims(hm, keys, bm, tm)
                 w = torch.arange(score.shape[-1], device=hk.device)
                 win = place[bm[:, None], (base[:, None] + w).clamp(max=place.shape[1] - 1)]
                 s0, first = wide(score[:, 0]), score[:, 0].argmax(-1)
                 if c.nowhere:
-                    null = self.nulls(hm)[:, 0]
+                    null = null_all[:, 0]
                     keep = score[:, 0].max(-1).values.float() > null.float()
                     p0 = torch.softmax(torch.cat((s0, wide(null)[:, None]), -1), -1)[:, :-1]
                 else:
@@ -1292,11 +1323,12 @@ class SLM(nn.Module):
         own = self.spot(place)
         return torch.cat((own, self.after(own if self.c.after_spot else place)), -1) if self.c.ahead else own
 
-    _aim_drop = 0.0  # training-only pointer query & aim_mlp dropout (set inside `loss` try/finally; 0.0 at eval)
+    _aim_drop = 0.0         # training-only pointer query & aim_mlp dropout (set inside `loss` try/finally; 0.0 at eval)
+    _point_pos_drop = 0.0   # training-only stochastic dropout of `aim_pos` bias per query (0.0 at eval)
+    _point_rope_drop = 0.0  # training-only stochastic dropout of `point_rope` rotated dims per query (0.0 at eval)
 
-    def _aim_q(self, h):
-        """Pointer queries (K, 2, point) from normed pass state `h` (K, d), with optional ReLU^2 residual MLP (`aim_mlp`)
-        and training-only dropout (`_aim_drop`)."""
+    def _aim_h(self, h):
+        """Post-`aim_mlp` query state (K, d) with training-only dropout (`_aim_drop`)."""
         p = self._aim_drop if self.training else 0.0
         if self.c.aim_mlp:
             u = relu2(self.aim_up(h))
@@ -1305,7 +1337,21 @@ class SLM(nn.Module):
             h = h + self.aim_down(u)
         if p > 0.0:
             h = F.dropout(h, p=p, training=True)
-        return self.aim(h).unflatten(-1, (2, -1))
+        return h
+
+    def _aim_q(self, h):
+        """Pointer queries (K, 2, point) from normed pass state `h` (K, d), with optional ReLU^2 residual MLP (`aim_mlp`)
+        and training-only dropout (`_aim_drop`)."""
+        return self.aim(self._aim_h(h)).unflatten(-1, (2, -1))
+
+    def _null_from_ask(self, ask_n):
+        """Position-invariant `nowhere` score (K, 2) from normed/unnormed queries `ask_n` (K, 2, point)."""
+        P, R = self.c.point, self.c.point_rope
+        if R == 0:
+            return (ask_n @ self.keyed_norm(self.none).to(ask_n.dtype) if self.c.qk_norm else ask_n @ self.none) / math.sqrt(P)
+        C_d = P - R
+        nk = (F.rms_norm(wide(self.none), (C_d,), eps=1e-6) * self.spot_gain[:C_d]) if self.c.qk_norm else self.none
+        return (ask_n[..., :C_d] @ nk.to(ask_n.dtype)) / math.sqrt(C_d)
 
     def aims(self, h, keys, b, t, with_null=False):
         """How strongly rows (b, t), whose states are h (K, d), point at each position of their
@@ -1313,26 +1359,59 @@ class SLM(nn.Module):
         position, (B, T, point). -> scores (K, 2, 2 * chunk) for the first and for the last token
         of the stretch, -inf after t, and the position each window starts at (K,).
         with_null: also return `nulls` computed from the exact same query `ask` (shares dropout mask)."""
-        C = self.c.chunk
+        C, P, R = self.c.chunk, self.c.point, self.c.point_rope
         base = (t // C - 1).clamp(min=0) * C
         at = base[:, None] + torch.arange(2 * C, device=t.device)
-        mine = keys[b[:, None], at.clamp(max=keys.shape[1] - 1)]  # (K, 2C, point)
+        mine = keys[b[:, None], at.clamp(max=keys.shape[1] - 1)]  # (K, 2C, S)
         if self.c.ahead:  # a place, then what the one and the two places after it add, where those are not after the pass that points
-            P, mine = self.c.point, mine[..., :self.c.point]
+            mine = mine[..., :P]
             for j in (1, 2):
                 on = at + j
                 more = keys[b[:, None], on.clamp(max=keys.shape[1] - 1)][..., j * P:(j + 1) * P]
                 mine = mine + more * (on <= t[:, None])[..., None]
-        ask = self._aim_q(h)
+        hq = self._aim_h(h)
+        ask = self.aim(hq).unflatten(-1, (2, P))
         if self.c.qk_norm:
             ask_n, mine = self.sharp(ask), self.keyed_norm(mine)
         else:
             ask_n = ask
-        score = torch.einsum("kap,kwp->kaw", ask_n, mine.to(ask_n.dtype)) / math.sqrt(self.c.point)
-        masked = score.masked_fill((at > t[:, None])[:, None], float("-inf"))
+        dist = (t[:, None] - at).clamp(0, 2 * C - 1) if (R or self.c.point_pos) else None
+        valid = (at <= t[:, None])
+        if R:
+            C_d = P - R
+            cs = self._pt_cos[dist].to(mine.dtype)
+            sn = self._pt_sin[dist].to(mine.dtype)
+            mr = mine[..., C_d:].unflatten(-1, (R // 2, 2))
+            x0, x1 = mr[..., 0], mr[..., 1]
+            rot_r = torch.stack((x0 * cs - x1 * sn, x0 * sn + x1 * cs), -1).flatten(-2)
+            if self.training and self._point_rope_drop > 0.0:
+                keep_r = (torch.rand(len(h), 1, 1, device=h.device) >= self._point_rope_drop).to(rot_r.dtype)
+                rot_r = rot_r * keep_r
+            mine = torch.cat((mine[..., :C_d], rot_r), -1)
+        score = torch.einsum("kap,kwp->kaw", ask_n, mine.to(ask_n.dtype)) / math.sqrt(P)
+        if self.c.point_pos:
+            pw = self.aim_pos(hq).unflatten(-1, (2, 8))  # (K, 2, 8)
+            basis = self._pt_pos_basis[dist].to(pw.dtype)  # (K, 2C, 8)
+            pb = torch.einsum("kab,kwb->kaw", pw, basis)
+            if self.c.point_pos_cap > 0.0:
+                acc = torch.float32 if pb.dtype in (torch.float16, torch.bfloat16) else pb.dtype
+                pb_a = pb.to(acc)
+                v = valid[:, None, :].to(acc)
+                v_cnt = v.sum(-1, keepdim=True).clamp(min=1.0)
+                pb_a = pb_a - (pb_a * v).sum(-1, keepdim=True) / v_cnt
+                cap = float(self.c.point_pos_cap)
+                pb_a = cap * torch.tanh(pb_a / cap)
+                pb_a = pb_a - (pb_a * v).sum(-1, keepdim=True) / v_cnt
+                pb = pb_a.to(score.dtype)
+            else:
+                pb = pb.to(score.dtype)
+            if self.training and self._point_pos_drop > 0.0:
+                keep_p = (torch.rand(len(h), 1, 1, device=h.device) >= self._point_pos_drop).to(pb.dtype)
+                pb = pb * keep_p
+            score = score + pb
+        masked = score.masked_fill((~valid)[:, None], float("-inf"))
         if with_null:
-            null = (ask_n @ self.keyed_norm(self.none) if self.c.qk_norm else ask_n @ self.none) / math.sqrt(self.c.point)
-            return masked, base, null
+            return masked, base, self._null_from_ask(ask_n)
         return masked, base
 
     def nulls(self, h):
@@ -1354,9 +1433,8 @@ class SLM(nn.Module):
         gate the best score as it stood did not do this (`found`, tried the same night: no
         gain)."""
         ask = self._aim_q(h)
-        if self.c.qk_norm:
-            return self.sharp(ask) @ self.keyed_norm(self.none) / math.sqrt(self.c.point)
-        return ask @ self.none / math.sqrt(self.c.point)
+        ask_n = self.sharp(ask) if self.c.qk_norm else ask
+        return self._null_from_ask(ask_n)
 
     def sharp(self, ask):
         """`qk_norm`: the pointer's queries at unit size, times their gains and the pointer's scale."""
@@ -1388,10 +1466,12 @@ class SLM(nn.Module):
             given = torch.full((B, 2, T), -1, device=h.device)
             if has.any():
                 b, t = has.nonzero(as_tuple=True)
-                score, base = self.aims(h[b, t], keys, b, t if here is None else torch.full_like(t, here))
                 if c.nowhere:  # ... and only where a place beats the pointer's own "nowhere"
-                    keep = score[:, 0].max(-1).values.float() > self.nulls(h[b, t])[:, 0].float()
+                    score, base, null_all = self.aims(h[b, t], keys, b, t if here is None else torch.full_like(t, here), with_null=True)
+                    keep = score[:, 0].max(-1).values.float() > null_all[:, 0].float()
                     b, t, score, base = b[keep], t[keep], score[keep], base[keep]
+                else:
+                    score, base = self.aims(h[b, t], keys, b, t if here is None else torch.full_like(t, here))
                 first, w = score[:, 0].argmax(-1), torch.arange(score.shape[-1], device=h.device)
                 last = score[:, 1].masked_fill((w < first[:, None]) | (w >= first[:, None] + max(SPAN, 2 * c.chunk)), float("-inf")).argmax(-1)
                 given[b, 0, t], given[b, 1, t] = base + first, base + last
@@ -1795,10 +1875,12 @@ class SLM(nn.Module):
             given = torch.full((len(b), 2), -1, device=h.device)
             if has.any():
                 i = has.nonzero()[:, 0]
-                score, base = self.aims(h[i], keys, b[i], t[i])
                 if c.nowhere:
-                    keep = score[:, 0].max(-1).values.float() > self.nulls(h[i])[:, 0].float()
+                    score, base, null_all = self.aims(h[i], keys, b[i], t[i], with_null=True)
+                    keep = score[:, 0].max(-1).values.float() > null_all[:, 0].float()
                     i, score, base = i[keep], score[keep], base[keep]
+                else:
+                    score, base = self.aims(h[i], keys, b[i], t[i])
                 first, w = score[:, 0].argmax(-1), torch.arange(score.shape[-1], device=h.device)
                 last = score[:, 1].masked_fill((w < first[:, None]) | (w >= first[:, None] + max(SPAN, 2 * c.chunk)), float("-inf")).argmax(-1)
                 given[i, 0], given[i, 1] = base + first, base + last
@@ -2934,7 +3016,8 @@ class SLM(nn.Module):
     def loss(self, idx, weight, think, sheets=None, load_at=None, p_seq=0.5, p_think=0.25, delta=0.1, halt_weight=0.5, write_cost=0.0,
              thoughts=None, p_chain=0.0, says_weight=0.5, slot_weight=1.0, block=None, sheets_used=None, regret=0.0, rest=False, loads=None,
              points=None, point_rows=None, point_weight=1.0, calm=None, far=None, calm_cost=0.0, fed_rows=None, read_cost=0.0,
-             step_drop=0.0, whole_drop=0.0, self_feed=0.0, task_ls=0.0, point_ls=0.0, aim_drop=0.0):
+             step_drop=0.0, whole_drop=0.0, self_feed=0.0, task_ls=0.0, point_ls=0.0, aim_drop=0.0,
+             point_pos_drop=0.0, point_rope_drop=0.0):
         """Training loss. weight: (B, T) per-target-token weight (0 on padding).
         think: (B, T) bool, positions whose next token the model must produce (the rest it only reads).
         sheets: (B, S, n * chunk) fact sheets whose memory sets the conversations load at load_at (B, S).
@@ -3032,6 +3115,8 @@ class SLM(nn.Module):
         self._reads = [] if self.c.mem_gate else None
         self._x_pre = self._xs_halt = None
         self._aim_drop = float(aim_drop)
+        self._point_pos_drop = float(point_pos_drop)
+        self._point_rope_drop = float(point_rope_drop)
         try:
             loss, stats = self._loss(idx, weight, think, sheets, load_at, p_seq, p_think, delta, halt_weight, write_cost, thoughts, p_chain, says_weight, slot_weight, block,
                                      sheets_used, regret, rest, loads, points, point_rows, point_weight, calm, far, calm_cost, fed_rows, step_drop, whole_drop, self_feed,
@@ -3043,7 +3128,7 @@ class SLM(nn.Module):
             return loss, stats
         finally:
             self._held = self._reads = self._x_pre = self._xs_halt = self._u1_rand = self._u1_score = self._u1_gdrop = None
-            self._aim_drop = 0.0
+            self._aim_drop = self._point_pos_drop = self._point_rope_drop = 0.0
 
     def _loss(self, idx, weight, think, sheets, load_at, p_seq, p_think, delta, halt_weight, write_cost, thoughts, p_chain, says_weight, slot_weight, block,
               sheets_used, regret, rest, loads, points, point_rows, point_weight, calm, far, calm_cost, fed_rows, step_drop=0.0, whole_drop=0.0, self_feed=0.0,

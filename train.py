@@ -695,6 +695,16 @@ def main(argv=None, carried=None):
                     help="v7: ±1 causal boundary context around pointed span [p0-1, p1+1] (+2*d weights, exact 0.0 identity warm-start)")
     ap.add_argument("--aim-mlp", type=int, metavar="R",
                     help="v8: ReLU^2 residual MLP dim R before pointer query `aim` (+2*d*R weights, exact 0.0 identity warm-start; 0 = off)")
+    ap.add_argument("--point-pos", action=argparse.BooleanOptionalAction, default=None,
+                    help="v10: query-conditioned 8-band log+linear relative-distance bias in `SLM.aims` (+16*d+16 weights, exact 0.0 at init)")
+    ap.add_argument("--point-pos-cap", type=float, metavar="C",
+                    help="v10: zero-mean + `C * tanh(pb / C)` + re-center on `aim_pos` over valid window (0 = unbounded)")
+    ap.add_argument("--point-rope", type=int, metavar="R",
+                    help="v10: DeepSeek MLA-style decoupled relative RoPE on last R dims of pointer key/query (0 <= R < point, R even)")
+    ap.add_argument("--point-pos-drop", type=float, default=0.0, metavar="P",
+                    help="v10: training-only stochastic dropout of `aim_pos` bias per query (0.0 at eval)")
+    ap.add_argument("--point-rope-drop", type=float, default=0.0, metavar="P",
+                    help="v10: training-only stochastic dropout of `point_rope` rotated dims per query (0.0 at eval)")
     ap.add_argument("--task-ls", type=float, default=0.0, metavar="E",
                     help="v9: training-only label smoothing on task token/thought CE (strictly 0.0 on open text/stories; 0 = off)")
     ap.add_argument("--point-ls", type=float, default=0.0, metavar="E",
@@ -764,11 +774,15 @@ def main(argv=None, carried=None):
     for name in ("chunk", "anchor", "lanes", "lane_k", "pass_attn", "step_drop", "whole_drop", "self_feed", "silent_on", "silent_explore",
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
-                 "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx", "aim_mlp"):
+                 "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx", "aim_mlp",
+                 "point_pos", "point_pos_cap", "point_rope"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
     assert cfg.chunk >= 16 and all(L % cfg.chunk == 0 for L in a.lens), f"--chunk ({cfg.chunk}) must divide every length in --lens ({a.lens})"
     assert cfg.aim_mlp >= 0 and (not cfg.aim_mlp or cfg.point > 0), "--aim-mlp requires --point > 0 and R >= 0"
+    assert not cfg.point_pos or cfg.point > 0, "--point-pos requires --point > 0"
+    assert cfg.point_pos_cap >= 0.0 and (not cfg.point_pos_cap or cfg.point_pos), "--point-pos-cap >= 0 and requires --point-pos"
+    assert cfg.point_rope >= 0 and cfg.point_rope % 2 == 0 and (not cfg.point_rope or cfg.point_rope < cfg.point), "--point-rope must be even and in [0, --point)"
     if a.pass0_full is not None:
         cfg.pass0_full = {"stories": 1, "calm": 2}[a.pass0_full]
     assert cfg.lanes >= 1, "--lanes: at least 1"
@@ -903,7 +917,10 @@ def main(argv=None, carried=None):
         c_n = sum(p.numel() for n, p in model.named_parameters() if n == "aimed_ctx")
         m_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("aim_up.", "aim_down.")))
         print(f"v6/v7/v8/arch: chunk={cfg.chunk} lanes={cfg.lanes} lane_k={cfg.lane_k} pass_attn={cfg.pass_attn} point_ctx={cfg.point_ctx} aim_mlp={cfg.aim_mlp} (+{a_n:,} ares, +{c_n:,} ctx, +{m_n:,} aim_mlp weights)", flush=True)
-    assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0, "--task-ls, --point-ls, --aim-drop must be in [0, 1)"
+    if cfg.point_pos or cfg.point_rope:
+        pp_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("aim_pos."))
+        print(f"v10/point-pos: point={cfg.point} point_rope={cfg.point_rope} (nope={cfg.point - cfg.point_rope}) point_pos={cfg.point_pos} cap={cfg.point_pos_cap:g} pos_drop={a.point_pos_drop:g} rope_drop={a.point_rope_drop:g} (+{pp_n:,} pos weights)", flush=True)
+    assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0 and 0.0 <= a.point_pos_drop < 1.0 and 0.0 <= a.point_rope_drop < 1.0, "--task-ls, --point-ls, --aim-drop, --point-pos-drop, --point-rope-drop must be in [0, 1)"
     if a.task_ls or a.point_ls or a.aim_drop:
         print(f"v9/reg: task_ls={a.task_ls:g} point_ls={a.point_ls:g} aim_drop={a.aim_drop:g} (0 extra weights, 0 on open text)", flush=True)
     if cfg.id_dim:
@@ -1123,6 +1140,7 @@ def main(argv=None, carried=None):
                                          points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
                                          regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost, fed_rows=feeding, read_cost=a.read_cost,
                                          task_ls=a.task_ls, point_ls=a.point_ls, aim_drop=a.aim_drop,
+                                         point_pos_drop=a.point_pos_drop, point_rope_drop=a.point_rope_drop,
                                          **({"step_drop": model.c.step_drop, "whole_drop": model.c.whole_drop, "self_feed": model.c.self_feed}
                                             if second and (model.c.step_drop or model.c.whole_drop or model.c.self_feed) else {}))
             opt.zero_grad(set_to_none=True)

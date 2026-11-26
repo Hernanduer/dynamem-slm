@@ -14,16 +14,17 @@ here: see `README.md` and `tools/pm.sh resume`.
 
 (From the README's opening, as it stood on 18 November, extended with adopted milestones.)
 
-From 25 November (`main`, `v9` adopted), the full adopted stack is **1,468,936** base weights at default MLP widths (`384/512/384`) or **2,304,520** base weights with `2x` MLPs (`--mlp 768 --loop-mlp 1024 --coda-mlp 768`, `+835,584`, user directive D198):
+From 26 November (`main`, `v10` adopted; `768/1024/768` MLPs are the default recipe), the full adopted stack is **2,332,280** base weights (`--point 64 --point-pos --point-pos-cap 1.5`, `+27,760` vs `v9`; `2,332,264` when `--point-rope 16` is set):
 - `1,400,104` — 20 November design (`d=192`, `dk=160`, squared ReLU, 2 prelude / 2 looped / 1 coda blocks, split 80-dim word table; D143).
 - `1,404,343` (+4,239) — 22 November U4b + mHC4 (`--anchor` +192, `--lanes 4` +4,047; commit `d322da8`, D183).
 - `1,417,432` (+13,089) — 23 November Loop-3 (`--halt-delta` +193, `--step-gate 16` +6,336, `--attn-gate` +5,018, `--v-res` +6, `--pre-canon` +1,536; `--halt-best`, `--loop-mid-kv`, `--explore-mode p2` add 0 weights; commit `fa831f6`, adopted with Tier 4 v7 in `d53ae00`, tag `slm-v3-t7`, D188).
 - `1,420,504` (+3,072) — 23 November `v4/delib` (`--step-gate-dx` +3,072; `--gate-drop`, `--calm-focus`, `--rand-is`, `--swa-cooldown`/`--swa-from`, and `carry_partial` add 0 weights; adopted on `main` `8c77b55`, tag `slm-v4`, D193).
-- `1,420,696` (+192; `2,256,280` with `2x` MLPs `768/1024/768`) — 23 November `v5/reasoning` (`--point-mid` +192; Tier 4 v10, prose comparatives, zero-copy `mix6`, `--mlp`/`--loop-mlp`/`--coda-mlp` flags; adopted on `main` `92158dc`, D198).
-- `1,443,976` (+23,280; `2,279,560` with `2x` MLPs `768/1024/768`) — 24 November `v6` (`--lanes 8 --lane-k 4` sparse xHC +10,800 over `--lanes 4`, `--pass-attn 32` Fast Cached `H=4` Pass-AttnRes +12,480, plus Tier 4 v11 D105-clean reasoning upgrades; D199).
-- `1,444,360` (+384; `2,279,944` with `2x` MLPs) — 25 November `v7` (`--point-ctx` +384, D202).
-- `1,468,936` (+24,576; `2,304,520` with `2x` MLPs) — 25 November `v8` (`--chunk 256` +0, `--aim-mlp 64` +24,576, Tier 4 v14; `ad93f69`, D203).
-- `1,468,936` (+0; `2,304,520` with `2x` MLPs) — 25 November `v9` (training-only pointer regularization `--point-ls`, `--aim-drop`, `--task-ls` + Tier 4 v16 2-round phrasing diversity, 0 extra weights).
+- `2,256,280` (+835,776) — 23 November `v5/reasoning` (`--point-mid` +192, `768/1024/768` MLPs +835,584, Tier 4 v10, prose comparatives, zero-copy `mix6`; adopted on `main` `92158dc`, D198).
+- `2,279,560` (+23,280) — 24 November `v6` (`--lanes 8 --lane-k 4` sparse xHC +10,800 over `--lanes 4`, `--pass-attn 32` Fast Cached `H=4` Pass-AttnRes +12,480, plus Tier 4 v11 D105-clean reasoning upgrades; D199).
+- `2,279,944` (+384) — 25 November `v7` (`--point-ctx` +384, D202).
+- `2,304,520` (+24,576) — 25 November `v8` (`--chunk 256` +0, `--aim-mlp 64` +24,576, Tier 4 v14; `ad93f69`, D203).
+- `2,304,520` (+0) — 25 November `v9` (training-only pointer regularization `--point-ls`, `--aim-drop`, `--task-ls` + Tier 4 v16 2-round phrasing diversity, 0 extra weights; `be0ecf0`, D204).
+- `2,332,280` (+27,760) — 26 November `v10` (`--point 64` +24,672, `--point-pos --point-pos-cap 1.5` zero-mean bounded relative-distance bias +3,088, training-only `--point-pos-drop` +0, optional `--point-rope` off by default, fused `aims(..., with_null=True)`).
 
 Before the 20 November design: `1,014,024` (20 November, E1 + E2 `--mem-gate` +169, `b4a2281`); `1,013,855` (19 November, split word table +9,728, D109):
 idea of 48 numbers and a name tag of 32 made from its spelling) costs 9,728: 16 more numbers a row
