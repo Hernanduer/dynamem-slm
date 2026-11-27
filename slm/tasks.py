@@ -475,6 +475,7 @@ class World:
         self.named = set()  # the file names that have stood in the conversation: in a prompt, a call or a result
         self.training = False  # set by `conversation`: this is a conversation of the training stream (`t_bool`)
         self.prose_cmp = 0.0   # share of `t_order`/`t_bigger` phrased in natural prose (set by `slm.data` via `conversation`)
+        self.varied_body = 0.0 # share of over-trained core tasks using varied statement bodies (set by `slm.data` via `conversation`)
         self.at = None     # set by `build_turn`: (where the turn being built starts in the conversation, the chunk), for `t_mem_math`
         self.left = 0      # set by `conversation`: tokens remaining in the conversation, for multi-chunk `t_story_pick`
         for _ in range(entries):
@@ -896,6 +897,46 @@ def t_bool(w):
     return prompt, say(answer)
 
 
+_CHAIN_RULES = (
+    "if {a} then {b}",
+    "when {a} then {b}",
+    "whenever {a} then {b}",
+    "{a} means {b}",
+    "{a} gives {b}",
+    "{a} implies {b}",
+    "{a} leads to {b}",
+    "from {a} we get {b}",
+    "having {a} means {b}",
+)
+_CHAIN_FACTS = (
+    "{a} is true",
+    "{a} holds",
+    "we know {a}",
+    "{a} is a fact",
+    "{a} is known",
+    "{a} is given",
+)
+# Backward-lookup 1-premise derived rules for `both()`: every connector is 1 token so `p` sits inside `d`'s +2 `after` key.
+_BOTH_DERIVED = (
+    ("if {a} then {b}", 1),
+    ("when {a} then {b}", 1),
+    ("whenever {a} then {b}", 1),
+    ("{a} means {b}", 0),
+    ("having {a} means {b}", 1),
+)
+# 2-premise rules for `both()`: `first` starts at word index `k0`, immediately followed by `and {second}`, and `y` is always the last word.
+_BOTH_TWO = (
+    ("if {f} and {s} then {y}", 1),
+    ("when {f} and {s} then {y}", 1),
+    ("whenever {f} and {s} then {y}", 1),
+    ("{f} and {s} mean {y}", 0),
+    ("{f} and {s} give {y}", 0),
+    ("{f} and {s} imply {y}", 0),
+    ("both {f} and {s} give {y}", 1),
+    ("with {f} and {s} we get {y}", 1),
+)
+
+
 def chain(w, multi=False):
     """The rules of an implication chain and of a second, unrelated one, shuffled together, then a
     question. -> (prompt, answer, kind of question, path, the stated atom).
@@ -918,13 +959,22 @@ def chain(w, multi=False):
     redrawn until it fits in ROOM tokens.
     """
     r, pool = w.r, w.open("word", WORDS)
+    use_v = bool(w.varied_body and VARIED and r.random() < w.varied_body)
     while True:
         n = size(r, 3, 10 if len(w.tok) else 4, 22 if len(w.tok) else 0)
         extra = r.randint(2, 4 if len(w.tok) else 2)
         atoms = w.things(n + extra, lambda: r.choice(pool), pool) if multi else r.sample(pool, n + extra)
         cut = r.randrange(2, n - 1) if n > 3 and r.random() < 0.4 else n  # the link into atoms[cut] is left out
         runs = [run for run in (atoms[:cut], atoms[cut:n], atoms[n:]) if run]  # atoms linked end to end, 2 or more
-        rules = [f"if {a} then {b}" for run in runs for a, b in zip(run, run[1:])]
+        if use_v:
+            rules, rule_map = [], {}
+            for run in runs:
+                for x, y in zip(run, run[1:]):
+                    st = r.choice(_CHAIN_RULES).format(a=x, b=y)
+                    rules.append(st)
+                    rule_map[(x, y)] = st
+        else:
+            rules, rule_map = [f"if {a} then {b}" for run in runs for a, b in zip(run, run[1:])], None
         r.shuffle(rules)
         nxt = {x: y for run in runs for x, y in zip(run, run[1:])}
         follows, yes = set(nxt.values()), r.random() < 0.45
@@ -945,8 +995,10 @@ def chain(w, multi=False):
         else:
             continue
         kind += ", hard" * hard
-        prompt = f"{'. '.join(rules)}. {a} is true. is {b} true?"
+        fact = r.choice(_CHAIN_FACTS).format(a=a) if use_v else f"{a} is true"
+        prompt = f"{'. '.join(rules)}. {fact}. is {b} true?"
         if len(w.tok.enc(prompt)) <= ROOM:
+            w._rule_map = rule_map
             return prompt, yn(kind.startswith("yes")), kind, path, a
 
 
@@ -976,7 +1028,8 @@ def t_chain(w, multi=False):
     """With `multi` the chain points: each pass says where its step stands, in the rule that
     leads to it, so a name of any length is one pass."""
     prompt, answer, _, path, a = chain(w, multi)
-    think(w, path, spots=links(w, prompt, a, path, lambda a, b: f"if {a} then {b}") if multi else None)
+    rmap = getattr(w, "_rule_map", None) or {}
+    think(w, path, spots=links(w, prompt, a, path, lambda x, y: rmap.get((x, y), f"if {x} then {y}")) if multi else None)
     return reword(w, prompt, ("true",)), say(answer)
 
 
@@ -984,7 +1037,7 @@ def t_chain_multi(w):
     return t_chain(w, True)
 
 
-def both(w, nots=0.0):
+def both(w, nots=0.0, varied=False):
     """An implication chain some of whose rules need two things: `if a and p then b` gives b only
     where p is true as well. -> (prompt, answer, kind of question, path, what the path met).
 
@@ -1075,6 +1128,7 @@ def both(w, nots=0.0):
             way = [a] + follow(nxt, a, b)[:-1] if want in ("yes", "blocked") else []  # the first thing of every rule from a to b
             stop = r.choice(way) if want == "blocked" else None  # this rule lacks its second thing: any rule of the way (until 17 November mostly the last, and checking the last rule alone answered 92%)
             fresh, second, rule, stmts = iter(spare), {}, {}, []
+            plain_stmt, der_stmt, fact_stmt, rule_p_idx = {}, {}, {}, {}
             negs = {x: bool(nots) and r.random() < nots for x in nxt if x == stop or r.random() <= 0.45}  # the rules with a second thing: does it have to be untrue?
             if nots and not any(negs.values()):  # asked for rules with a `not`, and none came out: another rule than the one that stops the
                 more = [x for x in negs if x != stop]  # chain gets it, so a chain is stopped by a `not` and for want of a second thing as often
@@ -1084,15 +1138,40 @@ def both(w, nots=0.0):
                     negs[r.choice(more)] = True                    # "there is no `not`" does not say that the one rule stops the chain)
             for x, y in nxt.items():
                 if x not in negs:
-                    stmts.append(f"if {x} then {y}")
+                    st = r.choice(_CHAIN_RULES).format(a=x, b=y) if varied else f"if {x} then {y}"
+                    plain_stmt[x] = st
+                    stmts.append(st)
                     continue
                 p, holds = next(fresh), x != stop and (x in way or r.random() < 0.65)  # holds: the rule can be taken. On the way every rule but `stop` can: one that
                 # could not after `stop` (35% of them, until 17 November) made the rule into the asked thing the one to check more often still
                 d = next(fresh) if len(w.tok) and r.random() < DERIVED else None  # p is not said: it follows from d, which is said or is not
                 neg = negs[x]  # the rule needs p not to be true
                 q, true = f"not {p}" if neg else p, holds != neg
-                second[x], rule[x] = (p, holds, d, neg), r.choice((f"if {x} and {q} then {y}", f"if {q} and {x} then {y}"))
-                stmts += [rule[x]] + [f"if {d} then {p}"] * (d is not None) + [f"{d or p} is true"] * true
+                if varied:
+                    flip = r.random() < 0.5
+                    tmpl, k0 = r.choice(_BOTH_TWO)
+                    rule[x] = tmpl.format(f=q if flip else x, s=x if flip else q, y=y)
+                    rule_p_idx[x] = (k0 + int(neg)) if flip else (k0 + 2 + int(neg))
+                    second[x] = (p, holds, d, neg)
+                    stmts.append(rule[x])
+                    if d is not None:
+                        dtmpl, dk = r.choice(_BOTH_DERIVED)
+                        dst = dtmpl.format(a=d, b=p)
+                        der_stmt[x] = (dst, dk)
+                        stmts.append(dst)
+                    if true:
+                        who_t = d or p
+                        fst = r.choice(_CHAIN_FACTS).format(a=who_t)
+                        fact_stmt[who_t] = fst
+                        stmts.append(fst)
+                else:
+                    second[x], rule[x] = (p, holds, d, neg), r.choice((f"if {x} and {q} then {y}", f"if {q} and {x} then {y}"))
+                    rule_p_idx[x] = rule[x].split().index(p)
+                    stmts += [rule[x]] + [f"if {d} then {p}"] * (d is not None) + [f"{d or p} is true"] * true
+                    if d is not None:
+                        der_stmt[x] = (f"if {d} then {p}", 1)
+                    if true:
+                        fact_stmt[d or p] = f"{d or p} is true"
             if stop is not None and second[stop][3]:
                 kind = "no, a rule's second thing is true and must not be"
             r.shuffle(stmts)
@@ -1100,25 +1179,26 @@ def both(w, nots=0.0):
             while at in nxt and at != b:
                 if at in second:
                     p, holds, d, neg = second[at]
-                    true, words = holds != neg, rule[at].split()
+                    true = holds != neg
                     path.append(p)
-                    met["where"].append((rule[at], words.index(p)))
+                    met["where"].append((rule[at], rule_p_idx[at]))
                     met["steps"].append("the second thing of the next rule, named: " + ("the rule needs it not to be true" if neg else
                                         "it stands " + ("after" if f"{at} and {p}" in rule[at] else "before") + " the first"))
                     if len(w.tok) and (d is not None or not true):  # p is not said outright: what gives it?
                         path.append(f"{d or 'nothing'} {p}")
                         met["steps"].append("what the second thing follows from, named" if d else "nothing gives the second thing, said")
-                        met["where"].append((f"if {d} then {p}", 1) if d else None)
+                        met["where"].append(der_stmt[at] if d else None)
                     if not holds:
                         met["blocked"] = "not" if neg else True
                         break
-                    after = true and stmts.index(rule[at]) < stmts.index(f"{d or p} is true")
+                    after = true and stmts.index(rule[at]) < stmts.index(fact_stmt[d or p])
                     met["two"], met["after"], met["derived"] = met["two"] + 1, met["after"] + after, met["derived"] + (d is not None)
                     met["steps"].append("a rule whose second thing " + ("is not true, as the rule needs" if neg else "was worked out" if d is not None else
                                                                          "was just named, and is said " + ("after it" if after else "before it")))
                 else:
                     met["steps"].append("a plain rule")
-                met["where"].append((rule[at], len(rule[at].split()) - 1) if at in second else (f"if {at} then {nxt[at]}", 3))
+                st_y = rule[at] if at in second else plain_stmt[at]
+                met["where"].append((st_y, len(st_y.split()) - 1))
                 at = nxt[at]
                 path.append(at)
             met["end"] = ("yes: the asked thing is reached" if at == b else "no: no rule goes on from here" if not met["blocked"] else
@@ -1133,7 +1213,8 @@ def both(w, nots=0.0):
         else:
             continue
         kind += ", hard" * hard
-        prompt = f"{'. '.join(stmts)}. {a} is true. is {b} true?"
+        afact = r.choice(_CHAIN_FACTS).format(a=a) if varied else f"{a} is true"
+        prompt = f"{'. '.join(stmts)}. {afact}. is {b} true?"
         if len(w.tok.enc(prompt)) <= ROOM:
             return prompt, yn(want == "yes"), kind, path, met
 
@@ -1183,7 +1264,8 @@ def laid(w, prompt, path, met):
 
 
 def t_chain_and(w):
-    prompt, answer, _, path, met = both(w)
+    varied = bool(w.varied_body and VARIED and w.r.random() < w.varied_body)
+    prompt, answer, _, path, met = both(w, varied=varied)
     steps, spots, _ = laid(w, prompt, path, met)
     think(w, steps, spots=spots)
     return reword(w, prompt, ("true",)), say(answer)
@@ -1191,7 +1273,8 @@ def t_chain_and(w):
 
 def t_chain_not(w):
     """`both` with half its two-thing rules needing the second thing NOT to be true."""
-    prompt, answer, _, path, met = both(w, nots=0.5)
+    varied = bool(w.varied_body and VARIED and w.r.random() < w.varied_body)
+    prompt, answer, _, path, met = both(w, nots=0.5, varied=varied)
     steps, spots, _ = laid(w, prompt, path, met)
     think(w, steps, spots=spots)
     return reword(w, prompt, ("true",)), say(answer)
@@ -1850,7 +1933,19 @@ def t_sort(w):
     return ask(w, None, f"sort {' '.join(ws)}"), say(" ".join(sorted(ws)))
 
 
-def deref(w, multi=False, alike=False):
+_DEREF_STMTS = (
+    "{v}={rhs}",
+    "{v} = {rhs}",
+    "{v} is {rhs}",
+    "{v} equals {rhs}",
+    "set {v} to {rhs}",
+    "let {v} be {rhs}",
+    "{v} holds {rhs}",
+    "{v} matches {rhs}",
+)
+
+
+def deref(w, multi=False, alike=False, varied=False):
     """Variables set to numbers or to earlier variables, then one of them asked for.
     -> (prompt, answer, how many variables the answer has to be followed through, path, the variable asked for).
 
@@ -1868,16 +1963,20 @@ def deref(w, multi=False, alike=False):
     while True:
         n = size(r, 3, 10 if len(w.tok) else 6, min(24, len(short)) if len(w.tok) else 0)
         names, val, hops, stmts, ref = w.things(n, lambda: r.choice(short), pool) if multi else r.sample(short, n), {}, {}, [], {}
+        stmt_map = {} if varied else None
         for i, v in enumerate(names):
             if i == 0 or r.random() < (0.3 if n <= 10 else 0.12):  # (a larger problem, of a REACH above STEPS, has longer runs)
                 val[v], hops[v] = num(r, 99), 0
                 if alike and i and r.random() < 0.7:  # a number that starts as an earlier one does
                     val[v] = r.choice(sorted(set(val.values()) - {"0", val[v]} or {"1"}))[0] + r.choice("0123456789")
-                stmts.append(f"{v}={val[v]}")
+                stmts.append(r.choice(_DEREF_STMTS).format(v=v, rhs=val[v]) if varied else f"{v}={val[v]}")
             else:
                 u = names[i - 1] if r.random() < (0.5 if n <= 10 else 0.8) else r.choice(names[:i])  # often the one before: long chains
                 val[v], hops[v], ref[v] = val[u], hops[u] + 1, u
-                stmts.append(f"{v}={u}")
+                st = r.choice(_DEREF_STMTS).format(v=v, rhs=u) if varied else f"{v}={u}"
+                stmts.append(st)
+                if stmt_map is not None:
+                    stmt_map[(v, u)] = st
         rival = lambda v: len(val[v]) == 2 and any(x != val[v] and x[0] == val[v][0] for x in val.values())
         near = [v for v in names if fits(cost(w, follow(ref, v), multi)) and (rival(v) or not alike)]
         if not near:
@@ -1886,6 +1985,7 @@ def deref(w, multi=False, alike=False):
         r.shuffle(stmts)  # in the order they were made (until 17 November) the number stated last before the asked variable was its number 81-83% of the time
         prompt = f"{'. '.join(stmts)}. {q}?"
         if len(w.tok.enc(prompt)) <= ROOM:
+            w._deref_map = stmt_map
             return prompt, val[q], f"{hops[q]:2d} hops", follow(ref, q), q
 
 
@@ -1902,8 +2002,10 @@ def t_deref(w, multi=False, alike=False):
     So the token after the first digit has the chain whatever it is: the pass after the last variable reads
     what follows the digit in that variable's statement, a second digit or the full stop, as it reads the
     second digit now. After two digits nothing is to be found out, and that <eot> has no chain."""
-    prompt, answer, _, path, q = deref(w, multi, alike)
-    spots = links(w, prompt, q, path, lambda a, b: f"{a}={b}") if multi else None  # with `multi` the chain points, as in `t_chain`
+    varied = bool(w.varied_body and VARIED and w.r.random() < w.varied_body * 0.65)
+    prompt, answer, _, path, q = deref(w, multi, alike, varied=varied)
+    dmap = getattr(w, "_deref_map", None) or {}
+    spots = links(w, prompt, q, path, lambda a, b: dmap.get((a, b), f"{a}={b}")) if multi else None  # with `multi` the chain points, as in `t_chain`
     for at in range(2):  # the first digit, and the second or the <eot> in its place
         think(w, path, at, spots)
     return ask(w, "var", q, body=prompt[:len(prompt) - len(q) - 1]), say(answer)  # the statements, and the places in them, stay as they are
@@ -2157,32 +2259,87 @@ def passage(w, apart=None):
     gone = {}                                    # thing -> who gave it away
     src = {}                                     # (kind of fact, what it is about) -> the sentence that says it, and where in it the thing stands
     val = {}                                     # ... -> that sentence, and where in it stands what it says of the thing: the colour, the owner, the place, the food
+    use_v = bool(w.varied_body and VARIED and r.random() < w.varied_body)
     for i in range(n):
         who, thing, k = cap(people[i]), things[i], lean if r.random() < 0.4 else r.randrange(4)
         if k == 0:
-            said.append(f"{who} has {'an' if colors[i][0] in 'aeiou' else 'a'} {colors[i]} {thing}.")
+            v0 = r.choice(("has", "owns", "holds", "keeps", "carries", "brought", "got", "found")) if use_v else "has"
+            s = f"{who} {v0} {'an' if colors[i][0] in 'aeiou' else 'a'} {colors[i]} {thing}."
+            said.append(s)
             color[thing], owner[thing] = colors[i], who
-            src["color", thing] = src["owner", thing] = i, len(said[-1]) - 1 - len(thing)
-            val["color", thing], val["owner", thing] = (i, len(said[-1]) - 2 - len(thing) - len(colors[i])), (i, 0)
+            src["color", thing] = src["owner", thing] = i, len(s) - 1 - len(thing)
+            val["color", thing], val["owner", thing] = (i, len(s) - 2 - len(thing) - len(colors[i])), (i, 0)
         elif k == 1:
-            said.append(f"The {animals[i]} is {spots[i]}.")
+            if use_v:
+                t1 = r.choice((
+                    f"The {animals[i]} is {spots[i]}.",
+                    f"The {animals[i]} sits {spots[i]}.",
+                    f"The {animals[i]} rests {spots[i]}.",
+                    f"The {animals[i]} waits {spots[i]}.",
+                    f"The {animals[i]} hides {spots[i]}.",
+                    f"The {animals[i]} stays {spots[i]}.",
+                    f"There is {art(animals[i])} {spots[i]}.",
+                    f"We see {art(animals[i])} {spots[i]}.",
+                    f"You can spot {art(animals[i])} {spots[i]}.",
+                ))
+            else:
+                t1 = f"The {animals[i]} is {spots[i]}."
+            said.append(t1)
             where[animals[i]] = spots[i]
-            src["where", animals[i]], val["where", animals[i]] = (i, 4), (i, len(said[-1]) - 1 - len(spots[i]))
+            src_at = len(t1) - 2 - len(spots[i]) - len(animals[i]) if t1.startswith(("There ", "We ", "You ")) else 4
+            src["where", animals[i]], val["where", animals[i]] = (i, src_at), (i, len(t1) - 1 - len(spots[i]))
         elif k == 2:
-            said.append(f"{who} likes {foods[i]}.")
+            v2 = r.choice(("likes", "loves", "enjoys", "really likes", "always enjoys", "prefers", "is fond of", "wants")) if use_v else "likes"
+            s = f"{who} {v2} {foods[i]}."
+            said.append(s)
             likes[who] = foods[i]
-            src["likes", foods[i]] = val["liker", who] = i, len(said[-1]) - 1 - len(foods[i])
+            src["likes", foods[i]] = val["liker", who] = i, len(s) - 1 - len(foods[i])
             src["liker", who] = i, 0  # "does Tom like eggs?" is asked of Tom
         else:
-            said.append(f"The {thing} is {colors[i]}.")
+            if use_v:
+                k3 = r.randrange(7)
+                if k3 < 5:
+                    t3 = (
+                        f"The {thing} is {colors[i]}.",
+                        f"The {thing} looks {colors[i]}.",
+                        f"That {thing} is {colors[i]}.",
+                        f"This {thing} is {colors[i]}.",
+                        f"The {thing} is painted {colors[i]}.",
+                    )[k3]
+                    at_th = t3.index(f" {thing} ") + 1
+                    at_col = len(t3) - 1 - len(colors[i])
+                else:
+                    t3 = (
+                        f"There is {art(colors[i])} {thing}.",
+                        f"We found {art(colors[i])} {thing}.",
+                    )[k3 - 5]
+                    at_th = len(t3) - 1 - len(thing)
+                    at_col = len(t3) - 2 - len(thing) - len(colors[i])
+            else:
+                t3 = f"The {thing} is {colors[i]}."
+                at_th, at_col = 4, len(t3) - 1 - len(colors[i])
+            said.append(t3)
             color[thing] = colors[i]
-            src["color", thing], val["color", thing] = (i, 4), (i, len(said[-1]) - 1 - len(colors[i]))
+            src["color", thing], val["color", thing] = (i, at_th), (i, at_col)
     if owner and r.random() < 0.3:  # it changes hands: the last sentence about it counts
         thing = r.choice(sorted(owner))
-        said.append(f"{owner[thing]} gave the {thing} to {cap(people[n])}.")
-        gone[thing], owner[thing] = owner[thing], cap(people[n])
-        src["owner", thing] = len(said) - 1, said[-1].index(" gave the ") + len(" gave the ")
-        val["owner", thing] = len(said) - 1, len(said[-1]) - 1 - len(owner[thing])
+        new_owner = cap(people[n])
+        if use_v:
+            ts = r.choice((
+                f"{owner[thing]} gave the {thing} to {new_owner}.",
+                f"{owner[thing]} handed the {thing} to {new_owner}.",
+                f"{owner[thing]} passed the {thing} to {new_owner}.",
+                f"{owner[thing]} lent the {thing} to {new_owner}.",
+                f"{owner[thing]} sent the {thing} to {new_owner}.",
+                f"{owner[thing]} left the {thing} with {new_owner}.",
+                f"{owner[thing]} traded the {thing} to {new_owner}.",
+            ))
+        else:
+            ts = f"{owner[thing]} gave the {thing} to {new_owner}."
+        said.append(ts)
+        gone[thing], owner[thing] = owner[thing], new_owner
+        src["owner", thing] = len(said) - 1, ts.index(f" the {thing} ") + 5
+        val["owner", thing] = len(said) - 1, len(ts) - 1 - len(owner[thing])
     hands = {t: ([gone[t].lower()] if t in gone else []) + [p.lower()] for t, p in owner.items()}  # who had it, in turn
     alike = lambda a: sum(s.split()[0] == where[a].split()[0] for s in where.values()) > 1
     # (task, question, answer, thoughts, the fact it asks for: its kind and what it is about)
@@ -2448,16 +2605,60 @@ def classes(w):
             continue
         home = [x for run, bar in zip(runs, barred) for x in (run[:-1] if bar else run)]
         who = [x for x in r.sample(people, min(len(people), 6)) if x not in atoms][:r.randint(2, 3)]
-        said = [f"{'No' if bar and i == len(run) - 2 else 'Every'} {x} is {art(y)}." for run, bar in zip(runs, barred) for i, (x, y) in enumerate(zip(run, run[1:]))]
-        said += [f"{cap(who[0])} is {art(run[j])}."] + [f"{cap(p)} is {art(r.choice(home))}." for p in who[1:]]
+        use_v = bool(w.varied_body and VARIED and r.random() < w.varied_body)
+        if use_v:
+            rule_sent = {}
+            said = []
+            for run_, bar in zip(runs, barred):
+                for i, (x, y) in enumerate(zip(run_, run_[1:])):
+                    if bar and i == len(run_) - 2:
+                        st = r.choice((
+                            f"No {x} is {art(y)}.",
+                            f"Not a single {x} is {art(y)}.",
+                            f"No {x} is ever {art(y)}.",
+                            f"No {x} counts as {art(y)}.",
+                            f"Nothing that is {art(x)} is {art(y)}.",
+                        ))
+                    else:
+                        st = r.choice((
+                            f"Every {x} is {art(y)}.",
+                            f"Each {x} is {art(y)}.",
+                            f"Any {x} is {art(y)}.",
+                            f"Each {x} counts as {art(y)}.",
+                            f"Every {x} is also {art(y)}.",
+                            f"Every {x} is a kind of {y}.",
+                        ))
+                    rule_sent[(x, y)] = st
+                    said.append(st)
+            p0_sent = r.choice((
+                f"{cap(who[0])} is {art(run[j])}.",
+                f"{cap(who[0])} is known as {art(run[j])}.",
+                f"{cap(who[0])} counts as {art(run[j])}.",
+                f"We know {cap(who[0])} is {art(run[j])}.",
+            ))
+            said.append(p0_sent)
+            for p in who[1:]:
+                pk = r.choice(home)
+                said.append(r.choice((
+                    f"{cap(p)} is {art(pk)}.",
+                    f"{cap(p)} is known as {art(pk)}.",
+                    f"{cap(p)} counts as {art(pk)}.",
+                    f"We know {cap(p)} is {art(pk)}.",
+                )))
+        else:
+            said = [f"{'No' if bar and i == len(run_) - 2 else 'Every'} {x} is {art(y)}." for run_, bar in zip(runs, barred) for i, (x, y) in enumerate(zip(run_, run_[1:]))]
+            said += [f"{cap(who[0])} is {art(run[j])}."] + [f"{cap(p)} is {art(r.choice(home))}." for p in who[1:]]
         r.shuffle(said)
         body, about = " ".join(said) + " ", (cap(who[0]), art(asked))
         if len(w.tok.enc(body + WORDED["is a"][0].format(*about))) <= ROOM:
             answer = "it does not say" if kind.startswith("unsaid") else kind[:3].strip(",")
             at = {x: sum(len(y) + 1 for y in said[:i]) + len(x) - 1 for i, x in enumerate(said)}  # each sentence -> where its last word ends
-            links = [f"{cap(who[0])} is {art(run[j])}."] + [f"{'No' if bar and i == len(run) - 2 else 'Every'} {x} is {art(y)}."
-                                                             for i, (x, y) in list(enumerate(zip(run, run[1:])))[j:j + len(path) - 1] for bar in [barred[a]]]
-            where = [at[x] - len(y.split()[-1]) for x, y in zip(links, path)]
+            if use_v:
+                links_s = [p0_sent] + [rule_sent[(x, y)] for x, y in list(zip(run, run[1:]))[j:j + len(path) - 1]]
+            else:
+                links_s = [f"{cap(who[0])} is {art(run[j])}."] + [f"{'No' if bar and i == len(run) - 2 else 'Every'} {x} is {art(y)}."
+                                                                   for i, (x, y) in list(enumerate(zip(run, run[1:])))[j:j + len(path) - 1] for bar in [barred[a]]]
+            where = [at[x] - len(y.split()[-1]) for x, y in zip(links_s, path)]
             return ask(w, "is a", *about, body=body, capital=0.5), answer, kind, path, where
 
 
@@ -2517,21 +2718,41 @@ def one_of(w):
         if not fits(2 * k + 2):  # the chain: the thing, two passes for each name ruled out, the answer (the fourth of four names: the second stage's, or FIT's)
             continue
         first = listed(cands)  # "Tom, Ann or Joe"; of two, as often "either Tom or Ann"
-        said = [f"The {thing} is with {first}."] + [f"The {thing} is not with {cap(c)}." for i, c in enumerate(cands) if i != k]
+        use_v = bool(w.varied_body and VARIED and r.random() < w.varied_body)
+        def _disj(th, lst):
+            return r.choice((
+                f"The {th} is with {lst}.",
+                f"The {th} belongs to {lst}.",
+                f"The {th} is held by {lst}.",
+                f"The {th} was given to {lst}.",
+                f"The {th} could be with {lst}.",
+            )) if use_v else f"The {th} is with {lst}."
+        def _excl(th, nm):
+            return r.choice((
+                f"The {th} is not with {nm}.",
+                f"The {th} does not belong to {nm}.",
+                f"The {th} is not held by {nm}.",
+                f"The {th} was not given to {nm}.",
+                f"The {th} cannot be with {nm}.",
+            )) if use_v else f"The {th} is not with {nm}."
+        mine_disj = _disj(thing, first)
+        mine_excl = {c: _excl(thing, cap(c)) for i, c in enumerate(cands) if i != k}
+        said = [mine_disj] + list(mine_excl.values())
         mine = list(said)
         if r.random() < 0.6:
             theirs = r.sample(names, r.randint(2, min(4, len(names))))
             out = r.sample(theirs, r.randint(1, len(theirs) - 1))
             if cands[k] in theirs and cands[k] not in out and r.random() < 0.7:
                 out[0] = cands[k]
-            said += [f"The {other} is with {listed(theirs)}."] + [f"The {other} is not with {cap(c)}." for c in out]
+            said += [_disj(other, listed(theirs))] + [_excl(other, cap(c)) for c in out]
         r.shuffle(said)
         body = " ".join(said) + " "
         if len(w.tok.enc(body + WORDED["has"][0].format(thing))) <= ROOM:
             at = {x: sum(len(y) + 1 for y in said[:said.index(x)]) for x in mine}  # where each sentence about the thing starts
-            head, items = f"The {thing} is with " + "either " * first.startswith("either "), first.removeprefix("either ").replace(" or ", ", ").split(", ")
-            listed_at = [at[mine[0]] + len(head) + sum(len(y) + 2 + 2 * (i == len(items) - 1) for i, y in enumerate(items[:j], 1)) for j in range(len(items))]
-            out_at = {c: at[f"The {thing} is not with {cap(c)}."] + len(f"The {thing} is not with ") for i, c in enumerate(cands) if i != k}
+            head_len = len(mine_disj) - 1 - len(first) + (len("either ") if first.startswith("either ") else 0)
+            items = first.removeprefix("either ").replace(" or ", ", ").split(", ")
+            listed_at = [at[mine_disj] + head_len + sum(len(y) + 2 + 2 * (i == len(items) - 1) for i, y in enumerate(items[:j], 1)) for j in range(len(items))]
+            out_at = {c: at[s] + len(s) - 1 - len(cap(c)) for c, s in mine_excl.items()}
             return ask(w, "has", thing, body=body, capital=0.5), cap(cands[k]), cands, k, (listed_at, out_at)
 
 
@@ -2818,6 +3039,22 @@ def lookup(w, key):
     return policy
 
 
+def _ask_recall(w, k):
+    if w.varied_body and VARIED and w.r.random() < w.varied_body * 0.65:
+        head, attr = k.split()
+        s = w.r.choice((
+            f"what is {head}'s {attr}?",
+            f"tell me {head}'s {attr}.",
+            f"what is the {attr} of {head}?",
+            f"tell me the {attr} for {head}.",
+            f"what {attr} does {head} have?",
+            f"do you remember {head}'s {attr}?",
+            f"what was the {attr} of {head}?",
+        ))
+        return ask(w, None, s)
+    return ask(w, "recall", k)
+
+
 def t_remember(w):
     r = w.r
     k = r.choice(sorted(w.facts)) if w.facts and r.random() < 0.3 else fact_key(w)  # 30%: an update
@@ -2826,6 +3063,18 @@ def t_remember(w):
         return None  # the user never contradicts the library
     w.facts[k], w.touch = w.value(attr), k
     v = w.facts[k]
+    if w.varied_body and VARIED and r.random() < w.varied_body:
+        s = r.choice((
+            f"remember that {head}'s {attr} is {v}.",
+            f"note that {head} has {attr} {v}.",
+            f"for {head}, the {attr} is {v}.",
+            f"keep in mind that {head}'s {attr} is {v}.",
+            f"{head} has a {attr} of {v}. remember it.",
+            f"write this down: {head}'s {attr} is {v}.",
+            f"the {attr} for {head} is {v}. do not forget.",
+            f"mark down {head}'s {attr} as {v}.",
+        ))
+        return ask(w, None, s), say("ok")
     return ask(w, "remember", k, v), say("ok")
 
 
@@ -2834,14 +3083,14 @@ def t_recall(w):
     back, w.back = getattr(w, "back", None), None
     if back in w.facts:  # training only (`conversation`, near): the fact that has just been told is the one asked for
         w.touch = back
-        return ask(w, "recall", back), lookup(w, back)
+        return _ask_recall(w, back), lookup(w, back)
     if w.facts and r.random() < 0.9:
         k = w.touch = w.fact()
     elif w.facts or r.random() < 0.2:
         k = fact_key(w)  # usually never stated
     else:
         return None
-    return ask(w, "recall", k), lookup(w, k)
+    return _ask_recall(w, k), lookup(w, k)
 
 
 def t_lookup(w):
@@ -2856,7 +3105,7 @@ def t_lookup(w):
     if k in w.facts:
         return None
     w.kind = "lookup/miss" if attr not in w.library[head] else "lookup/again" if head in w.loaded else "lookup"
-    return ask(w, "recall", k), lookup(w, k)
+    return _ask_recall(w, k), lookup(w, k)
 
 
 def t_recall_write(w):
@@ -2906,6 +3155,18 @@ PLACED = {"start": ("There are {a} {xs} {s}.", "{a} {xs} are {s}."),
           "*": ("There are {b} {gs} {s} with {a} {xs} in each.", "There are {b} {gs} {s}, and each has {a} {xs}."),
           "+": ("{P} puts {b} more {s}.", "{P} adds {b} more.", "Then {P} puts in {b} more."),
           "-": ("{P} takes {b} away.", "{P} takes {b} of them.", "Then {P} takes {b} out.")}
+OWNED_EXTRA = {
+    "start": ("{P} collected {a} {xs}.", "{P} saved {a} {xs}.", "{P} picked {a} {xs}.", "{P} keeps {a} {xs}."),
+    "*": ("{P} collected {b} {gs} with {a} {xs} inside each.", "{P} bought {b} {gs} holding {a} {xs} each."),
+    "+": ("{P} picked up {b} more {xs}.", "{Q} handed {P} {b} more.", "{P} earned {b} more.", "{P} borrowed {b} more {xs}."),
+    "-": ("{P} shared {b} {xs} with {Q}.", "{P} dropped {b} of them.", "{P} sold {b} {xs}.", "{P} handed {b} to {Q}."),
+}
+PLACED_EXTRA = {
+    "start": ("We counted {a} {xs} {s}.", "You can find {a} {xs} {s}."),
+    "*": ("We found {b} {gs} {s}, each holding {a} {xs}.", "{b} {gs} sit {s} with {a} {xs} in each."),
+    "+": ("{P} brought {b} more {xs} {s}.", "{P} placed {b} more there."),
+    "-": ("{P} removed {b} {xs}.", "{P} carried {b} of them away."),
+}
 STEPPED = (0.15, 0.55, 0.3)  # how often a word problem takes one, two and three steps (the user: "multi step, not one step")
 GROUPED = 1 / 3              # ... and how often it starts with things in groups: a product by one digit, as `mul` asks it
 STORY_DIGITS = (1, 2, 2)     # story quantities stay realistic (2-99, mostly 2-digit; products 2-50 * 2-9) so results stay <= 999
@@ -3008,6 +3269,9 @@ def t_word_math(w):
     xs, g = inflect(r.choice(countable(w)), "-s"), r.choice(GROUPS)
     s, owned = r.choice([x for x in SPOTS if g not in x.split()]), r.random() < 0.6
     lines = OWNED if owned else PLACED
+    if w.varied_body and VARIED:
+        extra_l = OWNED_EXTRA if owned else PLACED_EXTRA
+        lines = {k: lines[k] + extra_l[k] for k in lines}
     told = lambda kind, **kw: r.choice(lines[kind]).format(P=cap(p), Q=cap(q), xs=xs, gs=inflect(g, "-s"), s=s, **kw)
     (a, op, b), rest = steps[0], steps[1:]
     body = [told("*", a=a, b=b)] if op == "*" else [told("start", a=a), told(op, b=b)]
@@ -5588,33 +5852,56 @@ def t_story_pick(w):
         quotes = r.sample(T4_ST_QUOTES, 4)
 
         # Build a varied natural synthetic story about 3 characters (concise in 1-chunk <=120 tok mode so full `Because ...` options fit!)
-        s0 = r.choice((
+        v_st = bool(w.varied_body and VARIED)
+        s0_opts = (
             f"{ppl[0]} walked to the {places[0]} with a {cols[0]} {items[0]}.",
             f"{ppl[0]} headed over to the {places[0]} carrying a {cols[0]} {items[0]}.",
             f"{ppl[0]} visited the {places[0]} while holding a {cols[0]} {items[0]}.",
             f"Carrying a {cols[0]} {items[0]}, {ppl[0]} traveled to the {places[0]}.",
-        ))
-        s1 = r.choice((
+        ) + ((
+            f"{ppl[0]} strolled toward the {places[0]} with a {cols[0]} {items[0]}.",
+            f"{ppl[0]} hurried to the {places[0]} holding a {cols[0]} {items[0]}.",
+            f"With a {cols[0]} {items[0]} in hand, {ppl[0]} reached the {places[0]}.",
+        ) if v_st else ())
+        s0 = r.choice(s0_opts)
+        s1_opts = (
             f"{ppl[1]} saw a {animals[1]} at the {places[1]} and carried a {cols[1]} {items[1]}.",
             f"At the {places[1]}, {ppl[1]} spotted a {animals[1]} while carrying a {cols[1]} {items[1]}.",
             f"{ppl[1]} noticed a {animals[1]} near the {places[1]} and held a {cols[1]} {items[1]}.",
             f"{ppl[1]} found a {animals[1]} by the {places[1]} and brought a {cols[1]} {items[1]}.",
-        ))
-        s2 = r.choice((
+        ) + ((
+            f"Beside the {places[1]}, {ppl[1]} watched a {animals[1]} while holding a {cols[1]} {items[1]}.",
+            f"{ppl[1]} met a {animals[1]} near the {places[1]} and had a {cols[1]} {items[1]}.",
+        ) if v_st else ())
+        s1 = r.choice(s1_opts)
+        s2_opts = (
             f"{ppl[0]} stopped there because {reasons[0][1]}.",
             f"{ppl[0]} paused there since {reasons[0][1]}.",
             f"Because {reasons[0][1]}, {ppl[0]} waited there.",
-        ))
-        s3 = r.choice((
+        ) + ((
+            f"{ppl[0]} halted there as {reasons[0][1]}.",
+            f"Since {reasons[0][1]}, {ppl[0]} lingered there for a bit.",
+            f"{ppl[0]} decided to wait there because {reasons[0][1]}.",
+        ) if v_st else ())
+        s2 = r.choice(s2_opts)
+        s3_opts = (
             f"{ppl[2]} brought a {cols[2]} {items[2]} from the {places[2]} because {reasons[2][1]}.",
             f"From the {places[2]}, {ppl[2]} carried a {cols[2]} {items[2]} since {reasons[2][1]}.",
             f"{ppl[2]} fetched a {cols[2]} {items[2]} from the {places[2]} because {reasons[2][1]}.",
-        ))
-        s4 = r.choice((
+        ) + ((
+            f"Since {reasons[2][1]}, {ppl[2]} gathered a {cols[2]} {items[2]} from the {places[2]}.",
+            f"{ppl[2]} grabbed a {cols[2]} {items[2]} at the {places[2]} because {reasons[2][1]}.",
+        ) if v_st else ())
+        s3 = r.choice(s3_opts)
+        s4_opts = (
             f"{ppl[1]} stayed near the {places[1]} because {reasons[1][1]}.",
             f"{ppl[1]} remained by the {places[1]} since {reasons[1][1]}.",
             f"Since {reasons[1][1]}, {ppl[1]} waited near the {places[1]}.",
-        ))
+        ) + ((
+            f"Because {reasons[1][1]}, {ppl[1]} lingered beside the {places[1]}.",
+            f"{ppl[1]} paused around the {places[1]} as {reasons[1][1]}.",
+        ) if v_st else ())
+        s4 = r.choice(s4_opts)
         if big:
             s5 = r.choice((
                 f"Before lunch, {ppl[0]} saw a {cols[3]} {animals[0]} resting by the {places[3]}.",
@@ -6103,7 +6390,8 @@ def build_turn(w, i, pos, chunk):
 NARROW = 0.15  # the share of TRAINING conversations that are about a few things (`conversation`); scoring has none
 NEAR = 0.5     # in TRAINING, how often a fact that has just been told is asked for in the very next turn (`conversation`)
 INVIEW = 0.12  # ... and how often a turn asks for a fact last mentioned in the chunk it starts in, if there is one
-PROSE_CMP = 0.40    # in TRAINING (`slm.data`), share of `t_order`/`t_bigger` stated in natural prose comparatives
+PROSE_CMP = 0.60    # in TRAINING (`slm.data`), share of `t_order`/`t_bigger` stated in natural prose comparatives
+VARIED_BODY = 0.65  # in TRAINING (`slm.data`), share of over-trained core tasks using varied statement bodies
 FOLLOW_RATE = 0.08  # in TRAINING (`slm.data`), how often a reasoning turn gets a brief conversational follow-up ("are you sure?", "why?")
 FOLLOW_TASKS = frozenset({
     "bool", "chain", "order", "bigger", "arith", "add", "sub", "mul", "if",
@@ -6147,7 +6435,7 @@ def _followup_turn(r, prev, tok, fs_files):
                 dict(fs_files), dict(fs_files), [], {}, {}, len(head), q)
 
 
-def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, follow=0.0, prose_cmp=0.0):
+def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, follow=0.0, prose_cmp=0.0, varied_body=0.0):
     """Turns sharing one world, encoded in vocabulary `tok`, sized to fit max_len tokens including <bos>.
     `cum`: cumulative task sampling weights (see `boosted`).
 
@@ -6176,6 +6464,7 @@ def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, fo
     loads, dead, told = {}, 0, None
     w.training = bool(narrow or near)  # what training alone passes (`slm.data.Batches`): a test's conversations are drawn as they were (`t_bool`)
     w.prose_cmp = float(prose_cmp)
+    w.varied_body = float(varied_body)
     few, every = bool(narrow) and r.random() < narrow, cum
     if few:
         keep = set(r.choices(range(len(TASKS)), cum_weights=cum, k=r.randint(1, 4)))

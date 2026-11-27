@@ -92,6 +92,71 @@ def _span_tri_bwd_kernel(
         tl.atomic_add(base + t * stride_l + offs, gm, mask=mask)
 
 
+@triton.jit
+def _span_pent_fwd_kernel(
+    place_ptr, b_ptr, p0_ptr, p1_ptr, t_ptr, out0_ptr, out1_ptr, outm_ptr, outl_ptr, outr_ptr,
+    stride_b, stride_l, C: tl.constexpr, d: tl.constexpr, BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0)
+    bi = tl.load(b_ptr + row)
+    p0 = tl.load(p0_ptr + row)
+    p1 = tl.load(p1_ptr + row)
+    ti = tl.load(t_ptr + row)
+    p1c = tl.maximum(p0, p1)
+    base_pos = tl.maximum(ti // C - 1, 0) * C
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < d
+    row_base = place_ptr + bi * stride_b
+    v0 = tl.load(row_base + p0 * stride_l + offs, mask=mask, other=0.0)
+    v1 = tl.load(row_base + p1 * stride_l + offs, mask=mask, other=0.0)
+    tl.store(out0_ptr + row * d + offs, v0, mask=mask)
+    tl.store(out1_ptr + row * d + offs, v1, mask=mask)
+    acc = v0.to(tl.float32)
+    for pos in range(p0 + 1, p1c + 1):
+        acc += tl.load(row_base + pos * stride_l + offs, mask=mask, other=0.0).to(tl.float32)
+    cnt = (p1c - p0 + 1).to(tl.float32)
+    tl.store(outm_ptr + row * d + offs, (acc / cnt).to(outm_ptr.dtype.element_ty), mask=mask)
+    has_l = p0 > base_pos
+    pl = tl.maximum(p0 - 1, 0)
+    vl = tl.load(row_base + pl * stride_l + offs, mask=mask & has_l, other=0.0)
+    tl.store(outl_ptr + row * d + offs, vl, mask=mask)
+    has_r = p1c < ti
+    pr = tl.minimum(p1c + 1, ti)
+    vr = tl.load(row_base + pr * stride_l + offs, mask=mask & has_r, other=0.0)
+    tl.store(outr_ptr + row * d + offs, vr, mask=mask)
+
+
+@triton.jit
+def _span_pent_bwd_kernel(
+    g0_ptr, g1_ptr, gm_ptr, gl_ptr, gr_ptr, b_ptr, p0_ptr, p1_ptr, t_ptr, dplace_ptr,
+    stride_b, stride_l, C: tl.constexpr, d: tl.constexpr, BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0)
+    bi = tl.load(b_ptr + row)
+    p0 = tl.load(p0_ptr + row)
+    p1 = tl.load(p1_ptr + row)
+    ti = tl.load(t_ptr + row)
+    p1c = tl.maximum(p0, p1)
+    base_pos = tl.maximum(ti // C - 1, 0) * C
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < d
+    row_base = dplace_ptr + bi * stride_b
+    g0 = tl.load(g0_ptr + row * d + offs, mask=mask, other=0.0).to(tl.float32)
+    g1 = tl.load(g1_ptr + row * d + offs, mask=mask, other=0.0).to(tl.float32)
+    tl.atomic_add(row_base + p0 * stride_l + offs, g0, mask=mask)
+    tl.atomic_add(row_base + p1 * stride_l + offs, g1, mask=mask)
+    cnt = (p1c - p0 + 1).to(tl.float32)
+    gm = tl.load(gm_ptr + row * d + offs, mask=mask, other=0.0).to(tl.float32) / cnt
+    for pos in range(p0, p1c + 1):
+        tl.atomic_add(row_base + pos * stride_l + offs, gm, mask=mask)
+    if p0 > base_pos:
+        gl = tl.load(gl_ptr + row * d + offs, mask=mask, other=0.0).to(tl.float32)
+        tl.atomic_add(row_base + (p0 - 1) * stride_l + offs, gl, mask=mask)
+    if p1c < ti:
+        gr = tl.load(gr_ptr + row * d + offs, mask=mask, other=0.0).to(tl.float32)
+        tl.atomic_add(row_base + (p1c + 1) * stride_l + offs, gr, mask=mask)
+
+
 @torch.library.custom_op("slm::span_mean", mutates_args=())
 def _span_mean_op(place: torch.Tensor, b: torch.Tensor, p0: torch.Tensor, p1: torch.Tensor) -> torch.Tensor:
     d = place.shape[-1]
@@ -216,6 +281,67 @@ def _span_tri_bwd(ctx, g0, g1, gm):
 _span_tri_shared_op.register_autograd(_span_tri_bwd, setup_context=_span_tri_setup)
 
 
+@torch.library.custom_op("slm::span_pent_push", mutates_args=())
+def _span_pent_push(
+    b: torch.Tensor, p0: torch.Tensor, p1: torch.Tensor, t: torch.Tensor, C: int,
+    g0: torch.Tensor, g1: torch.Tensor, gm: torch.Tensor, gl: torch.Tensor, gr: torch.Tensor, bid: torch.Tensor,
+) -> torch.Tensor:
+    bucket = _SPAN_BUCKETS.get(int(bid.item()))
+    if bucket is not None and b.shape[0] > 0:
+        bucket.append((b, p0, p1, t, C, g0, g1, gm, gl, gr))
+    return g0.new_zeros(())
+
+
+@_span_pent_push.register_fake
+def _(b, p0, p1, t, C, g0, g1, gm, gl, gr, bid):
+    return g0.new_zeros(())
+
+
+@torch.library.custom_op("slm::span_pent_shared", mutates_args=())
+def _span_pent_shared_op(
+    place: torch.Tensor, b: torch.Tensor, p0: torch.Tensor, p1: torch.Tensor, t: torch.Tensor, C: int,
+    token: torch.Tensor, bid: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    d = place.shape[-1]
+    K = b.shape[0]
+    out0 = torch.empty((K, d), dtype=place.dtype, device=place.device)
+    out1 = torch.empty((K, d), dtype=place.dtype, device=place.device)
+    outm = torch.empty((K, d), dtype=place.dtype, device=place.device)
+    outl = torch.empty((K, d), dtype=place.dtype, device=place.device)
+    outr = torch.empty((K, d), dtype=place.dtype, device=place.device)
+    if K > 0:
+        pl = place if place.stride(-1) == 1 else place.contiguous()
+        block_d = triton.next_power_of_2(max(d, 16))
+        _span_pent_fwd_kernel[(K,)](
+            pl, b.contiguous(), p0.contiguous(), p1.contiguous(), t.contiguous(),
+            out0, out1, outm, outl, outr,
+            pl.stride(0), pl.stride(1), C=C, d=d, BLOCK_D=block_d,
+        )
+    return out0, out1, outm, outl, outr
+
+
+@_span_pent_shared_op.register_fake
+def _(place, b, p0, p1, t, C, token, bid):
+    K, d = b.shape[0], place.shape[-1]
+    return (place.new_empty((K, d)), place.new_empty((K, d)), place.new_empty((K, d)),
+            place.new_empty((K, d)), place.new_empty((K, d)))
+
+
+def _span_pent_setup(ctx, inputs, output):
+    place, b, p0, p1, t, C, token, bid = inputs
+    ctx.save_for_backward(b, p0, p1, t, bid)
+    ctx.C = C
+
+
+def _span_pent_bwd(ctx, g0, g1, gm, gl, gr):
+    b, p0, p1, t, bid = ctx.saved_tensors
+    tok_g = _span_pent_push(b, p0, p1, t, ctx.C, g0, g1, gm, gl, gr, bid)
+    return None, None, None, None, None, None, tok_g, None
+
+
+_span_pent_shared_op.register_autograd(_span_pent_bwd, setup_context=_span_pent_setup)
+
+
 class _SpanShared(torch.autograd.Function):
     @staticmethod
     def forward(ctx, place):
@@ -236,20 +362,40 @@ class _SpanShared(torch.autograd.Function):
         if not bucket:
             return None
         B, L, d = ctx.shape
-        b = torch.cat([x[0] for x in bucket]).contiguous()
-        p0 = torch.cat([x[1] for x in bucket]).contiguous()
-        p1 = torch.cat([x[2] for x in bucket]).contiguous()
-        g0 = torch.cat([x[3] for x in bucket]).contiguous()
-        g1 = torch.cat([x[4] for x in bucket]).contiguous()
-        gm = torch.cat([x[5] for x in bucket]).contiguous()
-        K = b.shape[0]
         dpl = torch.zeros((B, L, d), dtype=torch.float32, device=ctx.device)
-        if K > 0:
-            block_d = triton.next_power_of_2(max(d, 16))
-            _span_tri_bwd_kernel[(K,)](
-                g0, g1, gm, b, p0, p1, dpl,
-                dpl.stride(0), dpl.stride(1), d=d, BLOCK_D=block_d,
-            )
+        block_d = triton.next_power_of_2(max(d, 16))
+        tri = [x for x in bucket if len(x) == 6]
+        if tri:
+            b = torch.cat([x[0] for x in tri]).contiguous()
+            p0 = torch.cat([x[1] for x in tri]).contiguous()
+            p1 = torch.cat([x[2] for x in tri]).contiguous()
+            g0 = torch.cat([x[3] for x in tri]).contiguous()
+            g1 = torch.cat([x[4] for x in tri]).contiguous()
+            gm = torch.cat([x[5] for x in tri]).contiguous()
+            K = b.shape[0]
+            if K > 0:
+                _span_tri_bwd_kernel[(K,)](
+                    g0, g1, gm, b, p0, p1, dpl,
+                    dpl.stride(0), dpl.stride(1), d=d, BLOCK_D=block_d,
+                )
+        pent = [x for x in bucket if len(x) == 10]
+        if pent:
+            C = pent[0][4]
+            b = torch.cat([x[0] for x in pent]).contiguous()
+            p0 = torch.cat([x[1] for x in pent]).contiguous()
+            p1 = torch.cat([x[2] for x in pent]).contiguous()
+            t = torch.cat([x[3] for x in pent]).contiguous()
+            g0 = torch.cat([x[5] for x in pent]).contiguous()
+            g1 = torch.cat([x[6] for x in pent]).contiguous()
+            gm = torch.cat([x[7] for x in pent]).contiguous()
+            gl = torch.cat([x[8] for x in pent]).contiguous()
+            gr = torch.cat([x[9] for x in pent]).contiguous()
+            K = b.shape[0]
+            if K > 0:
+                _span_pent_bwd_kernel[(K,)](
+                    g0, g1, gm, gl, gr, b, p0, p1, t, dpl,
+                    dpl.stride(0), dpl.stride(1), C=C, d=d, BLOCK_D=block_d,
+                )
         return dpl.to(ctx.dtype)
 
 
@@ -264,6 +410,12 @@ def span_read_shared(place: torch.Tensor, b: torch.Tensor, p0: torch.Tensor, p1:
     """Fused `(place[b, p0], place[b, p1], span_mean(place, b, p0, p1))` with one batched backward per step."""
     token, bid = shared_tok
     return _span_tri_shared_op(place.detach(), b, p0, p1, token, bid)
+
+
+def span_pent_read_shared(place: torch.Tensor, b: torch.Tensor, p0: torch.Tensor, p1: torch.Tensor, t: torch.Tensor, C: int, shared_tok):
+    """Fused `(v0, v1, mid, vl, vr)` with `--point-ctx` ±1 causal boundary context and one batched backward per step."""
+    token, bid = shared_tok
+    return _span_pent_shared_op(place.detach(), b, p0, p1, t, int(C), token, bid)
 
 
 def can_triton_span(place: torch.Tensor) -> bool:

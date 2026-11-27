@@ -494,4 +494,110 @@ def test_tier4_v6_polarity_arrival_and_rule_variety():
             assert arr[0] >= q_tok_start, (name, arr, q_tok_start, t.prompt)
 
 
+def test_v12_round3_varied_body_diversity():
+    """Verify Round-3 training-only core statement diversity (`varied_body`):
+    1. `varied_body=0.0` (eval / fixed_convs) stays 100% canonical.
+    2. Across 100+ varied_body=1.0 turns of every diversified core task:
+       - genuine statement variety observed,
+       - 100% valid in-bounds pointer spans (and non-None pointers on every pointed task),
+       - zero unintended OOV ASCII bytes on 16384-endings.txt,
+       - 0% 8-gram overlap with ALL D105 outside benchmarks (`data/bench/*`).
+    3. Canonical parsers (`gives`, `with`, `var_if`) stay intact with `varied_body=1.0`."""
+    tok = Vocab(WORDS_16K_PATH.read_text().split()) if WORDS_16K_PATH.exists() else WORDS_4K
+    names = [t[0] for t in T.TASKS]
+
+    # 1. varied_body=0.0 stays strictly canonical
+    w0 = T.World(random.Random(1201), 2, tok)
+    for name, must_have in (("chain", "if "), ("chain_and", "if "), ("deref", "="), ("every", "Every "), ("either", " is with ")):
+        idx = names.index(name)
+        for _ in range(15):
+            t = T.build_turn(w0, idx, 1, 128)
+            assert t is not None and must_have in t.prompt, (name, t.prompt)
+
+    # 2. varied_body=1.0 across all diversified core tasks + canonical callers (`gives`, `with`, `var_if`)
+    w = T.World(random.Random(1202), 3, tok)
+    w.training = True
+    w.varied_body = 1.0
+    w.prose_cmp = T.PROSE_CMP
+
+    check_tasks = (
+        "chain", "chain_multi", "chain_and", "chain_not", "gives", "with",
+        "deref", "deref_alike", "deref_multi", "var_if",
+        "passage", "who", "color", "where", "every", "either",
+        "remember", "recall", "lookup", "word_math", "story_pick",
+    )
+    prompts_for_d105 = []
+    seen_non_canon = Counter()
+    pointed_tasks = {"chain_multi", "chain_and", "chain_not", "gives", "with", "deref_multi", "every", "either", "story_pick"}
+    no_byte_tasks = {"chain", "chain_and", "chain_not", "passage", "who", "color", "where", "every", "either", "word_math", "story_pick"}
+
+    for name in check_tasks:
+        idx = names.index(name)
+        n_ok = 0
+        for _ in range(120):
+            if name in ("recall", "lookup") and not w.facts:
+                T.build_turn(w, names.index("remember"), 1, 128)
+            t = T.build_turn(w, idx, 1, 128)
+            if t is None:
+                continue
+            n_ok += 1
+            prompts_for_d105.append(t.prompt)
+            # Check valid pointer spans on EVERY pointed pass
+            for at, sps in t.spots.items():
+                assert len(sps) == len(t.trace[at]), (name, t.prompt, sps)
+                for i, j in sps:
+                    if (i, j) not in (T.NOWHERE, T.QUIET):
+                        max_tok = len(t.toks) - 1 if name == "word_math" else t.start - 1
+                        assert 1 <= i <= j < max_tok, (name, (i, j), max_tok, t.prompt)
+            if name in pointed_tasks and t.trace:
+                assert t.spots, (name, "lost pointers!", t.prompt)
+            # Track non-canonical phrasing hits
+            p = t.prompt
+            if name in ("chain", "chain_multi", "chain_and", "chain_not") and any(k in p for k in (" when ", "whenever ", " means ", " gives ", " implies ", " leads to ", " mean ", " give ", " imply ", " holds.", " is known.", " is a fact.")):
+                seen_non_canon[name] += 1
+            elif name in ("deref", "deref_alike", "deref_multi") and any(k in p for k in (" equals ", " set ", "let ", " holds ", " matches ", " is ")):
+                seen_non_canon[name] += 1
+            elif name in ("passage", "who", "color", "where") and any(k in p for k in (" owns ", " holds ", " keeps ", " carries ", " sits ", " rests ", " waits ", " hides ", " loves ", " enjoys ", " prefers ", " looks ", " painted ", " handed ", " passed ", " lent ", " traded ")):
+                seen_non_canon[name] += 1
+            elif name == "every" and any(k in p for k in ("Each ", "Any ", "counts as ", "kind of ", "Not a single ", "Nothing that is ", "known as ")):
+                seen_non_canon[name] += 1
+            elif name == "either" and any(k in p for k in ("belongs to ", "held by ", "was given to ", "could be with ", "does not belong to ", "cannot be with ")):
+                seen_non_canon[name] += 1
+            elif name in ("remember", "recall", "lookup") and any(k in p for k in ("'s ", "for ", " of ", "mark down ", "write this down:")):
+                seen_non_canon[name] += 1
+            elif name == "word_math" and any(k in p for k in ("collected ", "saved ", "picked ", "earned ", "borrowed ", "shared ", "dropped ", "sold ", "removed ")):
+                seen_non_canon[name] += 1
+            elif name == "story_pick" and any(k in p for k in ("strolled ", "hurried ", "reached ", "halted ", "lingered ", "gathered ", "grabbed ")):
+                seen_non_canon[name] += 1
+            # Zero unintended ASCII letter OOV bytes on 16k vocab
+            if WORDS_16K_PATH.exists() and name in no_byte_tasks:
+                ids = tok.enc(p)
+                bad = [chr(b) for b in ids if 97 <= b <= 122]
+                assert not bad, (name, bad, p)
+        assert n_ok >= 30, (name, n_ok)
+
+    for must_vary in ("chain", "chain_multi", "chain_and", "chain_not", "deref", "passage", "every", "either", "remember", "recall", "word_math", "story_pick"):
+        assert seen_non_canon[must_vary] >= 15, (must_vary, seen_non_canon)
+
+    # 3. Strict D105 contamination check: 0 8-gram overlaps across all 6 outside benchmarks
+    if BENCH_DIR.exists():
+        bench_8 = set()
+        for f in BENCH_DIR.glob("*/items.jsonl"):
+            for line in f.read_text().splitlines():
+                d = json.loads(line)
+                ctx = d.get("context", "")
+                if isinstance(ctx, list):
+                    ctx = " ".join(map(str, ctx))
+                ws = re.findall(r"[a-z0-9]+", (str(d.get("prompt", "")) + " " + str(ctx)).lower())
+                for k in range(len(ws) - 7):
+                    bench_8.add(tuple(ws[k:k + 8]))
+        hits = 0
+        for p in prompts_for_d105:
+            ws = re.findall(r"[a-z0-9]+", p.lower())
+            if any(tuple(ws[k:k + 8]) in bench_8 for k in range(len(ws) - 7)):
+                hits += 1
+        assert hits == 0, f"D105 8-gram overlap: {hits} / {len(prompts_for_d105)}"
+
+
+
 

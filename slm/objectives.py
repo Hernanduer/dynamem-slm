@@ -146,6 +146,18 @@ def said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, lstep):
         return hs, fix, torch.cat((own(i2), kept(i4))).index_select(0, ahead)
 
 
+def _point_ce_smooth(sc, gl, point_ls: float):
+    """Masked label-smoothed pointer CE strictly over finite (valid window + nowhere) positions."""
+    valid = torch.isfinite(sc)
+    lsm = F.log_softmax(sc, -1)
+    nll = -lsm.gather(1, gl.clamp(min=0)[:, None])[:, 0]
+    smooth = -(torch.where(valid, lsm, 0.0).sum(-1) / valid.sum(-1).clamp(min=1))
+    return torch.where(gl >= 0, (1.0 - point_ls) * nll + point_ls * smooth, 0.0).view(-1, 2).sum(1)
+
+
+POINT_CE = {"fn": _point_ce_smooth}
+
+
 def _ponder(logits, cost, ran, weight):
     """PonderNet expected loss (Banino et al., 2021) over the passes each position ran (`ran`: (P, ...)).
     logits, cost: (P, ...), stop logits and per-pass total cost (ce + beta * r, detached); weight: (...).
@@ -162,7 +174,7 @@ def _ponder(logits, cost, ran, weight):
 
 def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm, sheets, spent, idle, points, point_rows, keyed, bare, rest,
               delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=None, nf=0, u1_rand=None, u1_score=None, u1_gdrop=None,
-              task_ls=0.0, point_ls=0.0):
+              task_ls=0.0, point_ls=0.0, task_zloss=0.0):
     """The loss of a training batch and its statistics, from what the pass gave (`run`, a `Passes`), the batch's targets
     (`targets`; `cis`: the rotary table the pass had) and `SLM.loss`'s settings, each term as `SLM.loss` describes it.
     spent: every write gate's sum, of the sets and of the pass; idle: weights that only parts not run here use (a gradient
@@ -252,11 +264,11 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
     if coda is not None:  # a pass that says the token is scored through the coda (a later slot and a pass that says a step of a chain: the loop's own)
         hs, fix, got = said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, None if late is None else lstep)
     two = (model._vectors(), model.word.weight) if c.words and c.small_emb else (run.table, None)  # the table as its two factors, where it has them
-    tok, ce = _Head.apply(hs, *two, ys, ts, cs, HEAD["block"] if block is None else block, task_ls)
+    tok, ce = _Head.apply(hs, *two, ys, ts, cs, HEAD["block"] if block is None else block, task_ls, task_zloss)
     if fix is not None and len(fix):  # the halt's targets at the passes of a chain: what the token would be through the coda, had it stopped there
         with torch.no_grad():  # (the loss above scores those passes' own states on their steps)
             yy = ys.index_select(0, fix)
-            ce = ce.index_copy(0, fix, _Head.apply(got, *two, yy, yy, cs.new_zeros(len(fix)), HEAD["block"] if block is None else block, 0.0)[1])
+            ce = ce.index_copy(0, fix, _Head.apply(got, *two, yy, yy, cs.new_zeros(len(fix)), HEAD["block"] if block is None else block, 0.0, 0.0)[1])
     lce = ce[len(found):len(found) + S * K].view(S, K) if late is not None else None
     ce = ce.new_zeros(c.slots * N).index_copy_(0, found, ce[:len(found)])[:N].view(R, B, T)  # for the halt targets: the first slot's rows
     if c.point and points is not None and keyed:  # few rows: the passes that point, each scored on the two ends of its stretch
@@ -278,11 +290,11 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
         sc, gl = wide(score).flatten(0, 1), goal.flatten()
         if point_ls > 0.0:
             # Masked label smoothing strictly over valid (finite) positions + nowhere (avoids NaN on -inf future mask!).
-            valid = torch.isfinite(sc)
-            lsm = F.log_softmax(sc, -1)
-            nll = -lsm.gather(1, gl.clamp(min=0)[:, None])[:, 0]
-            smooth = -(torch.where(valid, lsm, 0.0).sum(-1) / valid.sum(-1).clamp(min=1))
-            miss = torch.where(gl >= 0, (1.0 - point_ls) * nll + point_ls * smooth, 0.0).view(-1, 2).sum(1)
+            use_pce = POINT_CE["fn"] is not _point_ce_smooth and sc.is_cuda and torch.is_grad_enabled() and len(sc) > 1
+            if use_pce:
+                torch._dynamo.maybe_mark_dynamic(sc, 0)
+                torch._dynamo.maybe_mark_dynamic(gl, 0)
+            miss = (POINT_CE["fn"] if use_pce else _point_ce_smooth)(sc, gl, float(point_ls))
         else:
             miss = F.cross_entropy(sc, gl, reduction="none").view(-1, 2).sum(1)
         tok = tok + point_weight * (cp * miss).sum()

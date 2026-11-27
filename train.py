@@ -709,6 +709,8 @@ def main(argv=None, carried=None):
                     help="v11: query-conditioned 8-band log+linear span-length bias on `w - first` in `score[:, 1]` (+8*d+8 weights, exact 0.0 at init)")
     ap.add_argument("--task-ls", type=float, default=0.0, metavar="E",
                     help="v9: training-only label smoothing on task token/thought CE (strictly 0.0 on open text/stories; 0 = off)")
+    ap.add_argument("--task-zloss", type=float, default=0.0, metavar="Z",
+                    help="v12: training-only logit z-loss Z*logsumexp(logits)^2 on task token/thought CE (strictly 0.0 on open text/stories; 0 = off)")
     ap.add_argument("--point-ls", type=float, default=0.0, metavar="E",
                     help="v9: training-only masked label smoothing on pointer CE over valid window + nowhere (0 = off)")
     ap.add_argument("--aim-drop", type=float, default=0.0, metavar="P",
@@ -927,9 +929,9 @@ def main(argv=None, carried=None):
     if cfg.point_pos or cfg.point_rope or cfg.point_span:
         pp_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("aim_pos.", "aim_span.")))
         print(f"v10/v11/point: point={cfg.point} rope={cfg.point_rope} (nope={cfg.point - cfg.point_rope}) pos={cfg.point_pos} span={cfg.point_span} cap={cfg.point_pos_cap:g} pos_drop={a.point_pos_drop:g} rope_drop={a.point_rope_drop:g} (+{pp_n:,} pos/span weights)", flush=True)
-    assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0 and 0.0 <= a.point_pos_drop < 1.0 and 0.0 <= a.point_rope_drop < 1.0, "--task-ls, --point-ls, --aim-drop, --point-pos-drop, --point-rope-drop must be in [0, 1)"
-    if a.task_ls or a.point_ls or a.aim_drop:
-        print(f"v9/reg: task_ls={a.task_ls:g} point_ls={a.point_ls:g} aim_drop={a.aim_drop:g} (0 extra weights, 0 on open text)", flush=True)
+    assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.task_zloss and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0 and 0.0 <= a.point_pos_drop < 1.0 and 0.0 <= a.point_rope_drop < 1.0, "--task-ls, --point-ls, --aim-drop, --point-pos-drop, --point-rope-drop must be in [0, 1) and --task-zloss >= 0"
+    if a.task_ls or a.task_zloss or a.point_ls or a.aim_drop:
+        print(f"v9/v12/reg: task_ls={a.task_ls:g} task_zloss={a.task_zloss:g} point_ls={a.point_ls:g} aim_drop={a.aim_drop:g} (0 extra weights, 0 on open text)", flush=True)
     if cfg.id_dim:
         print(f"a word's row: a learned idea of {cfg.dw - cfg.id_dim} numbers and a name tag of {cfg.id_dim} from its spelling, of length "
               f"{float(model.id_scale):.4g}", flush=True)
@@ -1146,7 +1148,7 @@ def main(argv=None, carried=None):
                                          write_cost=a.write_cost, thoughts=thoughts, p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
                                          points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
                                          regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost, fed_rows=feeding, read_cost=a.read_cost,
-                                         task_ls=a.task_ls, point_ls=a.point_ls, aim_drop=a.aim_drop,
+                                         task_ls=a.task_ls, task_zloss=a.task_zloss, point_ls=a.point_ls, aim_drop=a.aim_drop,
                                          point_pos_drop=a.point_pos_drop, point_rope_drop=a.point_rope_drop,
                                          **({"step_drop": model.c.step_drop, "whole_drop": model.c.whole_drop, "self_feed": model.c.self_feed}
                                             if second and (model.c.step_drop or model.c.whole_drop or model.c.self_feed) else {}))

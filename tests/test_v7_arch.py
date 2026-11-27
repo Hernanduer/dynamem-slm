@@ -587,3 +587,43 @@ def test_v11_point_span_parity_warmstart_and_grads():
     loss.backward()
     for nm in ("aim_span.weight", "aim_span.bias", "aim_pos.weight", "spot.weight", "aim.weight"):
         assert dict(m_sp.named_parameters())[nm].grad.abs().sum().item() > 0.0, nm
+
+
+def test_v12_task_zloss():
+    """Verify v12 --task-zloss (+0 extra weights):
+    1. Exact analytic gradient check for _soft(..., ls, zloss) against autograd in fp64.
+    2. Strict 0.0 effect on open text (rest=True) in SLM.loss().
+    3. Positive z-loss regularization on task turns (rest=False) with live finite gradients."""
+    from slm.head import _soft
+    torch.manual_seed(121)
+    # 1. Exact fp64 analytic gradient check
+    l_ref = torch.randn(6, 37, dtype=torch.float64, requires_grad=True)
+    yb = torch.randint(0, 37, (6, 1))
+    tb = torch.randint(0, 37, (6, 1))
+    cb = torch.rand(6, 1, dtype=torch.float64)
+    lse = torch.logsumexp(l_ref, -1, keepdim=True)
+    ref_tot = ((lse - 0.95 * l_ref.gather(1, tb) - 0.05 * l_ref.mean(-1, keepdim=True) + 2e-3 * lse * lse) * cb).sum()
+    ref_tot.backward()
+    _, tot_a, g_a = _soft(l_ref.detach(), yb, tb, cb, fold=True, ls=0.05, zloss=2e-3)
+    assert abs(tot_a.item() - ref_tot.item()) < 1e-12
+    assert (g_a - l_ref.grad).abs().max().item() < 1e-12
+
+    # 2. Strict 0.0 on open text (rest=True)
+    c = _tiny_cfg(point=24, point_ctx=True, aim_mlp=16, point_pos=True, point_pos_cap=1.5, point_span=True)
+    m = SLM(c).double()
+    idx, weight, think, thoughts, points = _sample_batch()
+    calm = torch.ones_like(think)
+    torch.manual_seed(122)
+    ls0, _ = m.loss(idx, weight, think, p_seq=0.0, p_think=0.0, calm=calm, rest=True, task_zloss=0.0)
+    torch.manual_seed(122)
+    ls1, _ = m.loss(idx, weight, think, p_seq=0.0, p_think=0.0, calm=calm, rest=True, task_zloss=1e-2)
+    assert abs(ls0.item() - ls1.item()) < 1e-13
+
+    # 3. Positive regularization & live finite gradients on task batches (rest=False)
+    torch.manual_seed(123)
+    lt0, _ = m.loss(idx, weight, think, thoughts=thoughts, points=points, p_seq=1.0, p_think=1.0, p_chain=1.0, task_zloss=0.0)
+    torch.manual_seed(123)
+    lt1, _ = m.loss(idx, weight, think, thoughts=thoughts, points=points, p_seq=1.0, p_think=1.0, p_chain=1.0, task_zloss=2e-4)
+    assert torch.isfinite(lt1) and lt1.item() > lt0.item()
+    lt1.backward()
+    assert m.emb.weight.grad.abs().sum().item() > 0.0

@@ -74,8 +74,6 @@ def _(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
 
 def can_triton_topk(scores: torch.Tensor, k: int) -> bool:
     K = scores.shape[-1]
-    if scores.ndim == 3 and scores.shape[0] == 1:  # tiny `beyond`/`_rows_tail` (1, K, 4096): stay in C++ aten::topk
-        return False
     return (scores.is_cuda and scores.dtype == torch.bfloat16 and 0 < k <= 64
             and K in (1024, 2048, 4096) and scores.stride(-1) == 1)
 

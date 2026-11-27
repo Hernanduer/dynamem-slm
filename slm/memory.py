@@ -859,19 +859,21 @@ class Pending:
 
     def read(self, q, code):
         """A pass's read, every stream: the overlay, and with `inside` the chunk's earlier writes -> (B, 1, d)."""
-        got = self.mem.read(q, code, self.st["dM"])
-        if self.near is not None:
-            got = got + self.mem.o(self.mem.nearby_now(code, *self.near))
-        return got
+        if self.near is None:
+            return self.mem.read(q, code, self.st["dM"])
+        return self.mem.out(q, [self.mem.recall(code, self.st["dM"]), self.mem.nearby_now(code, *self.near)])
 
     def pick(self, q, code, rows):
         """`read` for the streams `rows` alone (a pass that the others did not run): q, code theirs -> (len(rows), 1, d)."""
         mem = self.mem
-        got = mem.pick(q[:, 0], mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]
-        if self.near is not None:
-            writes, weigh, err = self.near
-            got = got + mem.o(mem.nearby_now(code, mem.each(writes, lambda part: part.index_select(0, rows)), weigh.index_select(0, rows), err.index_select(0, rows)))
-        return got
+        if self.near is None:
+            return mem.pick(q[:, 0], mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]
+        writes, weigh, err = self.near
+        parts = [
+            mem.picked(mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None],
+            mem.nearby_now(code, mem.each(writes, lambda part: part.index_select(0, rows)), weigh.index_select(0, rows), err.index_select(0, rows)),
+        ]
+        return mem.out(q, parts)
 
     def file_run(self, h, q, code, real):
         """`file` for a run of L tokens a stream (`SLM.prefill`): h, q, code (B, L, .), real (B, L). Each token's write is bound
@@ -888,10 +890,9 @@ class Pending:
 
     def read_run(self, q, code):
         """`read` for `file_run`'s run: the overlay, and with `inside` each token's chunk's writes before it -> (B, L, d)."""
-        got = self.mem.read(q, code, self.st["dM"])
         if self.near is not None and self.st["near"][5] > 1:  # (a chunk's first token alone reads nothing of it)
-            got = got + self.mem.o(self.mem.nearby_run(code, self.st["near"], *self.near))
-        return got
+            return self.mem.out(q, [self.mem.recall(code, self.st["dM"]), self.mem.nearby_run(code, self.st["near"], *self.near)])
+        return self.mem.read(q, code, self.st["dM"])
 
     def end(self):
         """At a chunk's end: its writes folded into the overlay (one `Overlay.consolidate` step), and a new chunk begun."""

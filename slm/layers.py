@@ -9,6 +9,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.attention.bias import causal_lower_right
 
+_STEP_KERNELS = None
+
+
+def _step_kernels():
+    global _STEP_KERNELS
+    if _STEP_KERNELS is None:
+        try:
+            from . import step_kernel
+        except ImportError:
+            step_kernel = False
+        _STEP_KERNELS = step_kernel
+    return _STEP_KERNELS or None
+
 
 class RMSNorm(nn.Module):
     def __init__(self, d):
@@ -152,6 +165,11 @@ class Block(nn.Module):
         for the windows of tokens run by themselves (`SLM._windows`), where `keys` worked out every position's queries and
         keys to keep a few windows (19 November, build/es1: a review's T3)."""
         (B, n, d), h, g = x.shape, self.h, self.g
+        if n == 1 and not torch.is_grad_enabled() and x.is_cuda:
+            sk = _step_kernels()
+            if sk is not None and sk.can_triton_step(x, self.hd):
+                kv_in = F.linear(self.n1(x), self.qkv.weight[h * self.hd:])
+                return sk.kv_rope_v_step(kv_in, cis, self.gk if self.qk else None, v0, self.v_lam, g, self.hd)
         kv = F.linear(self.n1(x), self.qkv.weight[h * self.hd:]).view(B, n, 1, 2 * g, self.hd)
         k = wide(kv[..., :g, :])
         if self.qk:
@@ -164,10 +182,19 @@ class Block(nn.Module):
 
     def qkv_gate(self, x, cis, v0=None):
         """`keys`, plus per-head sigmoid attention gate (B, h, n, 1) when `Config.attn_gate` (sharing `n1(x)`)."""
+        (B, n, d), h, g = x.shape, self.h, self.g
+        if n == 1 and not torch.is_grad_enabled() and x.is_cuda:
+            sk = _step_kernels()
+            if sk is not None and sk.can_triton_step(x, self.hd):
+                xn = self.n1(x)
+                qkv = self.qkv(xn)
+                q, kv = sk.qkv_rope_v_step(qkv, cis, self.gq if self.qk else None, self.gk if self.qk else None,
+                                           v0, self.v_lam, h, g, self.hd)
+                gate = None if self.agate is None else torch.sigmoid(self.agate(xn)).transpose(1, 2).unsqueeze(-1)
+                return q, kv, gate
         if self.agate is None:
             q, kv = self.keys(x, cis, v0)
             return q, kv, None
-        (B, n, d), h, g = x.shape, self.h, self.g
         xn = self.n1(x)
         qkv = self.qkv(xn).view(B, n, 1, h + 2 * g, self.hd)
         gate = torch.sigmoid(self.agate(xn)).transpose(1, 2).unsqueeze(-1)
@@ -283,8 +310,16 @@ class Block(nn.Module):
         A run of n tokens a stream (`SLM.prefill`) the same way: their keys|values (B, g, n, 2 * hd) filed, and each token
         attends to the window up to itself (the causal mask aligned to the lower right)."""
         if self.canon is not None:
-            x, next_buf = self._apply_canon(x, canon_buf)
-            canon_buf.copy_(next_buf)
+            if x.shape[1] == 1 and canon_buf is not None and not torch.is_grad_enabled() and x.is_cuda:
+                sk = _step_kernels()
+                if sk is not None and x.dtype in (torch.bfloat16, torch.float16, torch.float32):
+                    x = sk.canon_step_inplace(x, canon_buf, self.canon)
+                else:
+                    x, next_buf = self._apply_canon(x, canon_buf)
+                    canon_buf.copy_(next_buf)
+            else:
+                x, next_buf = self._apply_canon(x, canon_buf)
+                canon_buf.copy_(next_buf)
         q, new, gate = self.qkv_gate(x, cis, v0)
         k, v = add(new).chunk(2, -1)
         n = q.shape[2]
