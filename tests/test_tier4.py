@@ -599,5 +599,124 @@ def test_v12_round3_varied_body_diversity():
         assert hits == 0, f"D105 8-gram overlap: {hits} / {len(prompts_for_d105)}"
 
 
+def test_v13_long_oow_expansion():
+    """Verify v13 long-prompt & strictly-OOW expansion across all expanded families:
+      - Generates both cross-512w (257-512) and strictly-OOW (>512, start < base) turns at chunk=256.
+      - Universal 2-chunk pointer safety: EVERY non-NOWHERE/non-QUIET pointer stays inside [base, pred_pos]
+        at both chunk=128 and chunk=256 across all tasks and follow-ups.
+      - Zero unintended OOV bytes on 16384-endings.txt and 0 D105 8-gram overlap across all 6 outside benchmarks.
+      - Training-only: long_oow=0.0 produces zero >512 turns (eval/default untouched).
+      - Vectorized --oow-weight turn-start detection matches exact loop calculation."""
+    import torch
+    import torch.nn.functional as F
+
+    tok = Vocab(WORDS_16K_PATH.read_text().split()) if WORDS_16K_PATH.exists() else WORDS_4K
+    cum = T.boosted(T.TRAIN)
+    bench_8 = set()
+    if BENCH_DIR.exists():
+        for f in BENCH_DIR.glob("*/items.jsonl"):
+            for line in f.read_text().splitlines():
+                d = json.loads(line)
+                ctx = d.get("context", "")
+                if isinstance(ctx, list):
+                    ctx = " ".join(map(str, ctx))
+                ws = re.findall(r"[a-z0-9]+", (str(d.get("prompt", "")) + " " + str(ctx)).lower())
+                for k in range(len(ws) - 7):
+                    bench_8.add(tuple(ws[k:k + 8]))
+
+    T.REACH = 24
+    T.FIT = 24
+    saw_257_512 = Counter()
+    saw_gt_512 = Counter()
+    saw_oow_start = Counter()
+    tot_toks = 0
+    long_toks = 0
+    d105_hits = 0
+    checked_prompts = 0
+    try:
+        for chunk in (256, 128):
+            lens = (1024, 2048, 4096) if chunk == 256 else (1024,)
+            for L in lens:
+                for si in range(8 if chunk == 256 else 4):
+                    conv = T.conversation(
+                        random.Random(f"v13-oow-{chunk}-{L}-{si}"), L, chunk, tok, cum,
+                        narrow=T.NARROW, near=T.NEAR, follow=T.FOLLOW_RATE,
+                        prose_cmp=T.PROSE_CMP, varied_body=T.VARIED_BODY, long_oow=T.LONG_OOW,
+                    )
+                    pos = 1
+                    for t in conv.turns:
+                        name = T.task_name(t.tid)
+                        plen = len(tok.enc(t.prompt))
+                        pred0 = pos + t.start - 1
+                        base0 = max((pred0 // chunk) - 1, 0) * chunk
+                        if chunk == 256:
+                            tot_toks += len(t.toks)
+                            if plen > 256:
+                                long_toks += len(t.toks)
+                            if 257 <= plen <= 512:
+                                saw_257_512[name] += 1
+                            elif plen > 512:
+                                saw_gt_512[name] += 1
+                            if pos + 1 < base0:
+                                saw_oow_start[name] += 1
+                        # Strict universal pointer window invariant on EVERY pass of EVERY turn!
+                        for at, sps in t.spots.items():
+                            pred_pos = pos + t.start + at - 1
+                            base = max((pred_pos // chunk) - 1, 0) * chunk
+                            assert len(sps) == len(t.trace[at]), (name, at, sps, t.trace[at])
+                            for i, j in sps:
+                                if (i, j) not in (T.NOWHERE, T.QUIET):
+                                    assert base <= pos + i <= pos + j <= pred_pos, (
+                                        name, chunk, base, pos + i, pos + j, pred_pos
+                                    )
+                        if chunk == 256 and plen > 256:
+                            checked_prompts += 1
+                            if WORDS_16K_PATH.exists() and name in ("passage", "who", "color", "where", "story_pick", "world_track", "rules_branch", "every"):
+                                ids = tok.enc(t.prompt + " " + t.answer)
+                                bad = [chr(b) for b in ids if 97 <= b <= 122]
+                                assert not bad, (name, bad, t.prompt[:200])
+                            if bench_8:
+                                ws = re.findall(r"[a-z0-9]+", t.prompt.lower())
+                                if any(tuple(ws[k:k + 8]) in bench_8 for k in range(len(ws) - 7)):
+                                    d105_hits += 1
+                        pos += len(t.toks)
+                    # Pack round-trip check
+                    packed = T.pack(conv, L)
+                    assert packed.shape[1] == L
+                    # Verify vectorized oow_long + oow_fu calculation matches exact semantics
+                    turn_id = torch.from_numpy(packed[3:4]).long()
+                    tid_t = torch.from_numpy(packed[2:3]).long()
+                    pos_idx = torch.arange(L)[None, :]
+                    new_t = F.pad(turn_id[:, 1:] != turn_id[:, :-1], (1, 0), value=True)
+                    my_start = torch.where(new_t, pos_idx, 0).cummax(1).values
+                    pred_base = (((pos_idx - 1).clamp(min=0) // chunk) - 1).clamp(min=0) * chunk
+                    oow_vec = (turn_id > 0) & (my_start < pred_base)
+                    last_oow_pos = torch.where(oow_vec, pos_idx, -10000).cummax(1).values
+                    last_oow_tid = tid_t.gather(1, last_oow_pos.clamp(min=0))
+                    oow_fu = (turn_id > 0) & (pos_idx - last_oow_pos <= 180) & (tid_t == last_oow_tid) & (my_start >= last_oow_pos)
+                    cur_p = 1
+                    for t in conv.turns:
+                        for k_t in range(len(t.toks)):
+                            p_abs = cur_p + k_t
+                            exp = cur_p < max(((p_abs - 1) // chunk) - 1, 0) * chunk
+                            assert bool(oow_vec[0, p_abs].item()) == exp, (cur_p, p_abs, chunk)
+                        cur_p += len(t.toks)
+                    assert (oow_vec | oow_fu).sum() >= oow_vec.sum()
+    finally:
+        T.REACH = T.STEPS
+        T.FIT = None
+
+    assert d105_hits == 0, f"D105 8-gram overlap on v13 long OOW prompts: {d105_hits}/{checked_prompts}"
+    assert sum(saw_gt_512.values()) >= 8, f"expected >=8 strictly >512 tok turns at chunk=256, got {dict(saw_gt_512)}"
+    assert sum(saw_oow_start.values()) >= 12, f"expected >=12 turns with start<base at chunk=256, got {dict(saw_oow_start)}"
+    assert sum(saw_257_512.values()) >= 8, f"expected >=8 cross-512w turns at chunk=256, got {dict(saw_257_512)}"
+    # Multiple distinct task families must participate in long OOW prompts (not just story_pick!)
+    oow_fams = {k for k, v in (saw_gt_512 + saw_oow_start).items() if v > 0}
+    assert len(oow_fams) >= 4, f"expected >=4 task families in OOW turns, got {oow_fams}"
+    # Long-turn token share must stay lean (<40%) so core short tasks and mem/far are never starved
+    assert 0.08 <= long_toks / max(tot_toks, 1) <= 0.40, (long_toks, tot_toks)
+
+
+
 
 

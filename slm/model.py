@@ -216,6 +216,7 @@ class Config:
     point_rope: int = 0         # decoupled relative RoPE on last R dims of `point` keys/queries (0 <= R < point, R even; `none` stays NoPE)
     # v11 start-conditioned end pointer addressing (eliminates runaway 40-150 tok cross-sentence end-pointer jumps while keeping var_if intact).
     point_span: bool = False    # query-conditioned 8-band log+linear span-length bias on `w - first` in `score[:, 1]` (+8*d+8 weights, exact 0.0 at init)
+    point_span_mono: bool = False  # v13: non-oscillating multi-scale decaying basis for `aim_span` (+0 extra weights; eliminates Fourier rebound at d=64..128)
 
     @property
     def hd(self):
@@ -416,6 +417,24 @@ class SLM(nn.Module):
                     bands.append(torch.cos(a_b))
                     bands.append(torch.sin(a_b))
                 self.register_buffer("_pt_pos_basis", torch.stack(bands, -1), persistent=False)  # (2C, 8)
+            if c.point_span and c.point_span_mono:
+                # v13 non-oscillating multi-scale monotonic span basis (8 channels, +0 extra weights):
+                # exact d==0 indicator + 5 exponential decay scales (tau=1.5, 4, 12, 36, 128) + smooth log & linear slopes.
+                d_idx = torch.arange(2 * c.chunk, dtype=torch.float32)
+                d_lin = d_idx / float(2 * c.chunk)
+                d_log = torch.log1p(d_idx) / math.log(2 * c.chunk + 1.0)
+                span_bands = [
+                    (d_idx == 0).to(torch.float32),
+                    torch.exp(-d_idx / 1.5),
+                    torch.exp(-d_idx / 4.0),
+                    torch.exp(-d_idx / 12.0),
+                    torch.exp(-d_idx / 36.0),
+                    torch.exp(-d_idx / 128.0),
+                    d_log,
+                    d_lin,
+                ]
+                self.register_buffer("_pt_span_basis", torch.stack(span_bands, -1), persistent=False)  # (2C, 8)
+            assert not c.point_span_mono or c.point_span, "point_span_mono requires point_span=True"
             self.aimed = nn.Parameter(torch.zeros(2, c.d))      # how strongly each unit takes the states at those two tokens; starts at nothing
             if c.point_mid:  # v5: span-mean pointer readback over [p0..p1] (+d weights, exact 0.0 at init)
                 self.aimed_mid = nn.Parameter(torch.zeros(c.d))
@@ -1477,7 +1496,8 @@ class SLM(nn.Module):
             fw_c = first_w.clamp(min=0)
             span_d = (w[None, :] - fw_c[:, None]).clamp(0, 2 * C - 1)
             sw = self.aim_span(hq)  # (K, 8)
-            sb = torch.einsum("kb,kwb->kw", sw, self._pt_pos_basis[span_d].to(sw.dtype))
+            span_basis = self._pt_span_basis if self.c.point_span_mono else self._pt_pos_basis
+            sb = torch.einsum("kb,kwb->kw", sw, span_basis[span_d].to(sw.dtype))
             end_valid = valid & (w[None, :] >= fw_c[:, None])
             if self.c.point_pos_cap > 0.0:
                 acc = torch.float32 if sb.dtype in (torch.float16, torch.bfloat16) else sb.dtype

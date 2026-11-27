@@ -439,6 +439,12 @@ def main(argv=None, carried=None):
     ap.add_argument("--wd", type=float, default=0.05)
     ap.add_argument("--ctx-weight", type=float, default=0.1, help="loss weight on tokens the model only reads")
     ap.add_argument("--far-weight", type=float, default=4.0, help="loss weight on answers only the overlay can supply")
+    ap.add_argument("--oow-weight", type=float, default=0.0,
+                    help="v13: loss weight on answer tokens of turns whose prompt start scrolled strictly outside the 2*chunk window (0 = off / 1.0)")
+    ap.add_argument("--oow-ctx-norm", action="store_true",
+                    help="v13: normalize read-only prompt --ctx-weight by min(1, 128/turn_len) on long task turns (>128 tok) so long OOW filler never drowns OOW answers or bloats open-text drift")
+    ap.add_argument("--no-long-oow", action="store_true",
+                    help="v13: disable tasks.LONG_OOW expansion (for clean non-OOW factorial ablations from the same frozen tree)")
     ap.add_argument("--p-seq", type=float, default=0.5,
                     help="share of sequences in which every token runs every loop, by the end of training (it starts at 1)")
     ap.add_argument("--p-think", type=float, default=0.25,
@@ -707,6 +713,8 @@ def main(argv=None, carried=None):
                     help="v10: training-only stochastic dropout of `point_rope` rotated dims per query (0.0 at eval)")
     ap.add_argument("--point-span", action=argparse.BooleanOptionalAction, default=None,
                     help="v11: query-conditioned 8-band log+linear span-length bias on `w - first` in `score[:, 1]` (+8*d+8 weights, exact 0.0 at init)")
+    ap.add_argument("--point-span-mono", action=argparse.BooleanOptionalAction, default=None,
+                    help="v13: non-oscillating multi-scale decaying basis for `aim_span` (+0 extra weights; eliminates Fourier rebound at d=64..128)")
     ap.add_argument("--task-ls", type=float, default=0.0, metavar="E",
                     help="v9: training-only label smoothing on task token/thought CE (strictly 0.0 on open text/stories; 0 = off)")
     ap.add_argument("--task-zloss", type=float, default=0.0, metavar="Z",
@@ -779,13 +787,14 @@ def main(argv=None, carried=None):
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
                  "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx", "aim_mlp",
-                 "point_pos", "point_pos_cap", "point_rope", "point_span"):
+                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
     assert cfg.chunk >= 16 and all(L % cfg.chunk == 0 for L in a.lens), f"--chunk ({cfg.chunk}) must divide every length in --lens ({a.lens})"
     assert cfg.aim_mlp >= 0 and (not cfg.aim_mlp or cfg.point > 0), "--aim-mlp requires --point > 0 and R >= 0"
     assert not cfg.point_pos or cfg.point > 0, "--point-pos requires --point > 0"
     assert not cfg.point_span or cfg.point > 0, "--point-span requires --point > 0"
+    assert not cfg.point_span_mono or cfg.point_span, "--point-span-mono requires --point-span"
     assert cfg.point_pos_cap >= 0.0 and (not cfg.point_pos_cap or cfg.point_pos or cfg.point_span), "--point-pos-cap >= 0 and requires --point-pos or --point-span"
     assert cfg.point_rope >= 0 and cfg.point_rope % 2 == 0 and (not cfg.point_rope or cfg.point_rope < cfg.point), "--point-rope must be even and in [0, --point)"
     if a.pass0_full is not None:
@@ -825,8 +834,12 @@ def main(argv=None, carried=None):
         merged = {}
         S_old = old.c.lanes - 1
         S_new = cfg.lanes - 1
+        reset_span_mono = bool(cfg.point_span and old.c.point_span and old.c.point_span_mono != cfg.point_span_mono)
         for k, v in fresh.items():
-            if k in state and state[k].shape == v.shape:
+            if reset_span_mono and k.startswith("aim_span."):
+                # Basis changed (Fourier <-> monotonic): exact 0.0 identity warm-start on aim_span
+                merged[k] = v.clone()
+            elif k in state and state[k].shape == v.shape:
                 merged[k] = state[k]
             elif k in state and k.endswith(".fc.weight") and state[k].ndim == 2 and state[k].shape[1] == v.shape[1] and state[k].shape[0] < v.shape[0]:
                 # Exact zero-init MLP widening: preserve old neurons [:m_old], keep random init on new [m_old:] to break symmetry
@@ -928,7 +941,7 @@ def main(argv=None, carried=None):
         print(f"v6/v7/v8/arch: chunk={cfg.chunk} lanes={cfg.lanes} lane_k={cfg.lane_k} pass_attn={cfg.pass_attn} point_ctx={cfg.point_ctx} aim_mlp={cfg.aim_mlp} (+{a_n:,} ares, +{c_n:,} ctx, +{m_n:,} aim_mlp weights)", flush=True)
     if cfg.point_pos or cfg.point_rope or cfg.point_span:
         pp_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("aim_pos.", "aim_span.")))
-        print(f"v10/v11/point: point={cfg.point} rope={cfg.point_rope} (nope={cfg.point - cfg.point_rope}) pos={cfg.point_pos} span={cfg.point_span} cap={cfg.point_pos_cap:g} pos_drop={a.point_pos_drop:g} rope_drop={a.point_rope_drop:g} (+{pp_n:,} pos/span weights)", flush=True)
+        print(f"v10/v11/v13/point: point={cfg.point} rope={cfg.point_rope} (nope={cfg.point - cfg.point_rope}) pos={cfg.point_pos} span={cfg.point_span} span_mono={cfg.point_span_mono} cap={cfg.point_pos_cap:g} pos_drop={a.point_pos_drop:g} rope_drop={a.point_rope_drop:g} (+{pp_n:,} pos/span weights)", flush=True)
     assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.task_zloss and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0 and 0.0 <= a.point_pos_drop < 1.0 and 0.0 <= a.point_rope_drop < 1.0, "--task-ls, --point-ls, --aim-drop, --point-pos-drop, --point-rope-drop must be in [0, 1) and --task-zloss >= 0"
     if a.task_ls or a.task_zloss or a.point_ls or a.aim_drop:
         print(f"v9/v12/reg: task_ls={a.task_ls:g} task_zloss={a.task_zloss:g} point_ls={a.point_ls:g} aim_drop={a.aim_drop:g} (0 extra weights, 0 on open text)", flush=True)
@@ -974,6 +987,11 @@ def main(argv=None, carried=None):
                f"it is of step {saved['step']} and the checkpoint of step {at}")
         if why is None:
             carry(opt, saved["opt"])  # (loaded on the CPU above: `carry` places it on this run's device, by this run's settings)
+            if old and cfg.point_span and old.c.point_span and old.c.point_span_mono != cfg.point_span_mono:
+                for p in model.aim_span.parameters():
+                    for sub in opt.opts:
+                        sub.state.pop(p, None)
+                print("v13: reset aim_span weights & optimizer state for Fourier -> monotonic span basis switch", flush=True)
             restored = True
         elif saved is not None and saved["step"] == at and carry_partial(opt, saved["opt"], opt_names, saved.get("opt_names")):
             restored = partial = True
@@ -1039,6 +1057,11 @@ def main(argv=None, carried=None):
     calmable = keep.cpu() < 1  # the tasks whose tokens can be drawn to obey the gate (`calm`), read on the CPU
     # what each step reads from its batch on the CPU, read in the loader's workers (a third review of the speed, item E): after the draws
     scan = Scan(cfg.chunk, cfg.max_loops if cfg.cap > cfg.max_loops else None, bool(a.swap), unforced[0] if unforced else None, calmable)
+    if a.no_long_oow:
+        tasks.LONG_OOW = 0.0
+        print("v13: LONG_OOW disabled (--no-long-oow)", flush=True)
+    elif a.oow_weight > 0.0 or a.oow_ctx_norm:
+        print(f"v13/oow: LONG_OOW={tasks.LONG_OOW:g} oow_weight={a.oow_weight:g} oow_ctx_norm={a.oow_ctx_norm}", flush=True)
     # The batches of the steps from --start-step + 1 on, each drawn by the seed and its step (`Batches`, 21 November)
     batches = loader(a.seed, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost, scan, start=a.start_step)
     data = batches.dataset  # (what the workers read: shared memory, or set here before they start)
@@ -1122,7 +1145,30 @@ def main(argv=None, carried=None):
                 thoughts, sheets = (plan.remap(t) if had else t for t, had in ((thoughts, got["thinks"]), (sheets, len(held))))
                 tally[int(story)] += torch.stack([t.float() for t in (words.new_ones(()), plan.real.sum(), plan.eligible.sum(), words, (idx >= VOCAB + len(tok)).sum())])
             hard = torch.where(torch.isin(tid, overlay_only), a.far_weight, 1.0)
-            weight = (mask * hard + a.ctx_weight * (1 - mask)) * (idx != PAD)
+            ctx_w = a.ctx_weight
+            if a.oow_weight > 0.0 or a.oow_ctx_norm:
+                turn_id = conv[:, 3].long()
+                pos_idx = torch.arange(turn_id.shape[1], device=dev)[None, :].expand_as(turn_id)
+                new_t = F.pad(turn_id[:, 1:] != turn_id[:, :-1], (1, 0), value=True)
+                my_start = torch.where(new_t, pos_idx, 0).cummax(1).values
+                if a.oow_weight > 0.0:
+                    pred_base = (((pos_idx - 1).clamp(min=0) // cfg.chunk) - 1).clamp(min=0) * cfg.chunk
+                    oow_long = (turn_id > 0) & (my_start < pred_base)
+                    # Also boost short follow-up turns immediately following an OOW long turn (same task id, <=180 tok after OOW turn end)
+                    last_oow_pos = torch.where(oow_long, pos_idx, -10000).cummax(1).values
+                    last_oow_tid = tid.gather(1, last_oow_pos.clamp(min=0))
+                    oow_fu = (turn_id > 0) & (pos_idx - last_oow_pos <= 180) & (tid == last_oow_tid) & (my_start >= last_oow_pos)
+                    oow_turn = oow_long | oow_fu
+                    hard = torch.where(oow_turn, hard.clamp(min=a.oow_weight), hard)
+                if a.oow_ctx_norm:
+                    # Normalize read-only prompt LM weight on long task turns (>128 tok) so a 700-tok OOW prompt
+                    # gets the same ~12.8 total prompt LM weight as a 128-tok prompt (0 open-text drift, 5x stronger OOW ratio!)
+                    T_len = turn_id.shape[1]
+                    end_t = F.pad(turn_id[:, :-1] != turn_id[:, 1:], (0, 1), value=True)
+                    my_end = (T_len - 1) - torch.where(end_t, (T_len - 1) - pos_idx, 0).flip(1).cummax(1).values.flip(1)
+                    t_len = (my_end - my_start + 1).clamp(min=1).float()
+                    ctx_w = a.ctx_weight * torch.where((turn_id > 0) & (t_len > 128.0), 128.0 / t_len, 1.0)
+            weight = (mask * hard + ctx_w * (1 - mask)) * (idx != PAD)
             if a.swap:  # a swapped word where a row first shows it is no target, not even at --ctx-weight: nothing before it says what it is
                 weight = weight * ~plan.blind
             think = F.pad(mask[:, 1:], (0, 1)) > 0  # positions whose next token the model must produce

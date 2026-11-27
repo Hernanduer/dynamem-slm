@@ -627,3 +627,59 @@ def test_v12_task_zloss():
     assert torch.isfinite(lt1) and lt1.item() > lt0.item()
     lt1.backward()
     assert m.emb.weight.grad.abs().sum().item() > 0.0
+
+
+def test_v13_point_span_mono_basis_parity_and_grads():
+    """Verify v13 --point-span-mono (+0 extra weights):
+    1. Exact +0 extra weights vs point_span=True, and every channel of _pt_span_basis is strictly monotonic (zero oscillation).
+    2. Exact 0.0 identity warm-start at init (zero aim_span weights match point_span=False bit-for-bit).
+    3. Exact fp64 forward == step == prefill parity (<1e-10) with active non-zero aim_span weights.
+    4. Live finite gradients on aim_span.weight & aim_span.bias."""
+    c0 = _tiny_cfg(point=24, point_ctx=True, aim_mlp=16, point_pos=True, point_pos_cap=1.5, point_span=False)
+    c_sp = replace(c0, point_span=True, point_span_mono=False)
+    c_mono = replace(c0, point_span=True, point_span_mono=True)
+    m0 = SLM(c0).double().eval()
+    m_sp = SLM(c_sp).double().eval()
+    m_mono = SLM(c_mono).double().eval()
+    assert m_mono.n_params() == m_sp.n_params(), "point_span_mono must add +0 weights"
+
+    # 1. Every channel of _pt_span_basis is strictly monotonic (no Fourier rebound!)
+    B = m_mono._pt_span_basis.detach()
+    assert B.shape == (2 * c0.chunk, 8)
+    diffs = B[1:] - B[:-1]
+    for j in range(8):
+        ch = diffs[:, j]
+        assert bool((ch <= 1e-7).all() or (ch >= -1e-7).all()), f"channel {j} is non-monotonic!"
+
+    # 2. Exact 0.0 identity warm-start at init
+    m_mono.load_state_dict({**m_mono.state_dict(), **m0.state_dict()})
+    idx, weight, think, thoughts, points = _sample_batch()
+    with torch.no_grad():
+        lg0, _ = m0(idx, thr=0.9)
+        lgm, _ = m_mono(idx, thr=0.9)
+        assert (lg0 - lgm).abs().max().item() < 1e-12
+
+    # 3. Active aim_span weights: fp64 forward == step == prefill parity
+    torch.manual_seed(131)
+    with torch.no_grad():
+        m_mono.aim_span.weight.normal_(0, 0.3)
+        m_mono.aim_span.bias.normal_(0, 0.5)
+        lg_fwd, _ = m_mono(idx, thr=0.9)
+        st = m_mono.init_state(idx.shape[0], idx.device)
+        lg_step = torch.stack([m_mono.step(idx[:, t], st, thr=0.9) for t in range(idx.shape[1])], 1)
+        assert (lg_fwd - lg_step).abs().max().item() < 1e-10
+        st_p = m_mono.init_state(idx.shape[0], idx.device)
+        mid = 18
+        assert m_mono.prefill(idx[:, :mid], st_p) == mid
+        lg_pre = torch.stack([m_mono.step(idx[:, t], st_p, thr=0.9) for t in range(mid, idx.shape[1])], 1)
+        assert (lg_fwd[:, mid:] - lg_pre).abs().max().item() < 1e-10
+
+    # 4. Live finite gradients on aim_span.weight & aim_span.bias
+    m_mono.train()
+    torch.manual_seed(132)
+    loss, _ = m_mono.loss(idx, weight, think, thoughts=thoughts, points=points, p_seq=1.0, p_think=1.0, p_chain=1.0,
+                          point_weight=8.0, point_ls=0.05, aim_drop=0.1, point_pos_drop=0.2)
+    assert torch.isfinite(loss)
+    loss.backward()
+    for nm in ("aim_span.weight", "aim_span.bias"):
+        assert dict(m_mono.named_parameters())[nm].grad.abs().sum().item() > 0.0, nm

@@ -476,6 +476,10 @@ class World:
         self.training = False  # set by `conversation`: this is a conversation of the training stream (`t_bool`)
         self.prose_cmp = 0.0   # share of `t_order`/`t_bigger` phrased in natural prose (set by `slm.data` via `conversation`)
         self.varied_body = 0.0 # share of over-trained core tasks using varied statement bodies (set by `slm.data` via `conversation`)
+        self.long_oow = 0.0    # v13: enable long-prompt & strictly-OOW dM retrieval expansion (set by `slm.data` via `conversation`)
+        self.long_budget = 0   # remaining long-prompt turns allowed in this conversation (keeps token share bounded)
+        self.long_followups = []  # queued short follow-up turns querying other early facts from the same long OOW prompt
+        self._used_long = False
         self.at = None     # set by `build_turn`: (where the turn being built starts in the conversation, the chunk), for `t_mem_math`
         self.left = 0      # set by `conversation`: tokens remaining in the conversation, for multi-chunk `t_story_pick`
         for _ in range(entries):
@@ -996,10 +1000,21 @@ def chain(w, multi=False):
             continue
         kind += ", hard" * hard
         fact = r.choice(_CHAIN_FACTS).format(a=a) if use_v else f"{a} is true"
-        prompt = f"{'. '.join(rules)}. {fact}. is {b} true?"
-        if len(w.tok.enc(prompt)) <= ROOM:
-            w._rule_map = rule_map
-            return prompt, yn(kind.startswith("yes")), kind, path, a
+        is_long = _want_long(w, 0.04)
+        if is_long:
+            q_str = f"is {b} true?"
+            sents_l, _, _, max_p = _wrap_long_sents(w, rules + [fact], q_toks_est=14,
+                                                    avoid=atoms, allow_oow=False, scatter=False)
+            prompt = f"{'. '.join(s.rstrip('.') for s in sents_l)}. {q_str}"
+            if len(w.tok.enc(prompt)) <= max_p:
+                w._used_long = True
+                w._rule_map = rule_map
+                return prompt, yn(kind.startswith("yes")), kind, path, a
+        else:
+            prompt = f"{'. '.join(rules)}. {fact}. is {b} true?"
+            if len(w.tok.enc(prompt)) <= ROOM:
+                w._rule_map = rule_map
+                return prompt, yn(kind.startswith("yes")), kind, path, a
 
 
 def apart(r, runs):
@@ -1945,7 +1960,7 @@ _DEREF_STMTS = (
 )
 
 
-def deref(w, multi=False, alike=False, varied=False):
+def deref(w, multi=False, alike=False, varied=False, allow_long=False):
     """Variables set to numbers or to earlier variables, then one of them asked for.
     -> (prompt, answer, how many variables the answer has to be followed through, path, the variable asked for).
 
@@ -1983,10 +1998,20 @@ def deref(w, multi=False, alike=False, varied=False):
             continue
         q = max(near, key=hops.get) if r.random() < 0.5 else r.choice(near)
         r.shuffle(stmts)  # in the order they were made (until 17 November) the number stated last before the asked variable was its number 81-83% of the time
-        prompt = f"{'. '.join(stmts)}. {q}?"
-        if len(w.tok.enc(prompt)) <= ROOM:
-            w._deref_map = stmt_map
-            return prompt, val[q], f"{hops[q]:2d} hops", follow(ref, q), q
+        is_long = allow_long and _want_long(w, 0.04)
+        if is_long:
+            sents_l, _, _, max_p = _wrap_long_sents(w, stmts, q_toks_est=14, avoid=names,
+                                                    allow_oow=False, scatter=False)
+            prompt = f"{'. '.join(s.rstrip('.') for s in sents_l)}. {q}?"
+            if len(w.tok.enc(prompt)) <= max_p:
+                w._used_long = True
+                w._deref_map = stmt_map
+                return prompt, val[q], f"{hops[q]:2d} hops", follow(ref, q), q
+        else:
+            prompt = f"{'. '.join(stmts)}. {q}?"
+            if len(w.tok.enc(prompt)) <= ROOM:
+                w._deref_map = stmt_map
+                return prompt, val[q], f"{hops[q]:2d} hops", follow(ref, q), q
 
 
 def t_deref(w, multi=False, alike=False):
@@ -2003,7 +2028,7 @@ def t_deref(w, multi=False, alike=False):
     what follows the digit in that variable's statement, a second digit or the full stop, as it reads the
     second digit now. After two digits nothing is to be found out, and that <eot> has no chain."""
     varied = bool(w.varied_body and VARIED and w.r.random() < w.varied_body * 0.65)
-    prompt, answer, _, path, q = deref(w, multi, alike, varied=varied)
+    prompt, answer, _, path, q = deref(w, multi, alike, varied=varied, allow_long=True)
     dmap = getattr(w, "_deref_map", None) or {}
     spots = links(w, prompt, q, path, lambda a, b: dmap.get((a, b), f"{a}={b}")) if multi else None  # with `multi` the chain points, as in `t_chain`
     for at in range(2):  # the first digit, and the second or the <eot> in its place
@@ -2245,8 +2270,67 @@ def passage(w, apart=None):
     `valued`); in `t_exists` and `t_cond` the pass that matches has what it matches read back
     from the pass before. Which of the two layouts is better is NOT measured."""
     r = w.r
-    n = r.randint(2, 5)
-    people = r.sample(w.open("name", PEOPLE) if r.random() < 0.75 else w.open("word", PEOPLE), n + 1)  # a name can be any word: 185 names are a list to learn
+    is_long = _want_long(w, 0.16)
+    if is_long and apart is None and r.random() < 0.24:
+        # Single-turn KV-in-long-prose bridge: 3-4 remember-style facts embedded early in long narrative prose
+        k_n = r.randint(3, 4)
+        heads = r.sample(w.open("name", PEOPLE) if r.random() < 0.65 else w.open("word", WORDS), k_n)
+        kv_attrs = ("pet", "color", "age", "pin")
+        kv_pairs = []
+        kv_sents = []
+        for hi_i, hd in enumerate(heads):
+            at_k = r.choice(kv_attrs)
+            if at_k == "pet":
+                vv = r.choice(ANIMALS)
+            elif at_k == "color":
+                vv = r.choice(COLORS)
+            elif at_k == "age":
+                vv = str(r.randint(10, 95))
+            else:
+                vv = str(r.randint(100, 999))
+            st = r.choice((
+                f"Remember that {hd}'s {at_k} is {vv}.",
+                f"Note that {hd} has {at_k} {vv}.",
+                f"For {hd}, the {at_k} is {vv}.",
+                f"Keep in mind that {hd}'s {at_k} is {vv}.",
+                f"The {at_k} for {hd} is {vv}.",
+            ))
+            kv_pairs.append((hd, at_k, vv, st))
+            kv_sents.append(st)
+        avoid_kv = [x for hd, ak, vv, _ in kv_pairs for x in (hd, ak, vv)]
+        sents_kv, cmap_kv, want_oow_kv, max_p_kv = _wrap_long_sents(
+            w, kv_sents, q_toks_est=18, avoid=avoid_kv, allow_oow=True, oow_prob=0.78, scatter=True
+        )
+        hd0, ak0, vv0, st0 = kv_pairs[0]
+        q_kv = r.choice((
+            f"What is {hd0}'s {ak0}?",
+            f"What {ak0} does {hd0} have?",
+            f"What was the {ak0} of {hd0}?",
+            f"Do you remember {hd0}'s {ak0}?",
+        ))
+        pr_kv = " ".join(sents_kv) + " " + q_kv
+        if len(w.tok.enc(pr_kv)) <= max_p_kv:
+            w._used_long = True
+            if not want_oow_kv:
+                # Cross-512w in-window: full pointer chain; strictly-OOW uses Pass-0 direct dM recall (like recall/far)!
+                si0 = cmap_kv[0]
+                s_off0 = sum(len(x) + 1 for x in sents_kv[:si0])
+                v_pos0 = sents_kv[si0].rindex(vv0)
+                sp_v0 = place(w, pr_kv, s_off0 + v_pos0, vv0)
+                if sp_v0:
+                    think(w, [hd0, vv0], spots=[sp_v0, NOWHERE])
+            if want_oow_kv:
+                # Queue 2 short Pass-0 direct dM follow-up queries on OTHER early KV facts (3x OOW density, 0 extra filler!)
+                for hd_k, ak_k, vv_k, _ in kv_pairs[1:3]:
+                    fq_k = r.choice((f"What is {hd_k}'s {ak_k}?", f"And what was the {ak_k} of {hd_k}?"))
+                    w.long_followups.append((fq_k, vv_k, None, None))
+            return pr_kv, say(vv0)
+        is_long = False
+    n = r.randint(5, 8) if is_long else r.randint(2, 5)
+    n_ppl_pool = w.open("name", PEOPLE) if r.random() < 0.75 else w.open("word", PEOPLE)
+    if is_long and len(n_ppl_pool) < n + 1:
+        n = min(n, len(n_ppl_pool) - 1)
+    people = r.sample(n_ppl_pool, n + 1)  # a name can be any word: 185 names are a list to learn
     pool = w.open("thing", THINGS)  # one draw of the list: the thing asked about that is absent comes from it too (until 17 November a second
     things = r.sample(pool, n)      # draw could give the long list beside the short one, and a rare word then told "it does not say")
     animals = [x for x in r.sample(w.open("thing", ANIMALS), 2 * n) if x not in things][:n]  # what is somewhere: an animal, or any thing
@@ -2388,6 +2472,31 @@ def passage(w, apart=None):
         # so of a liking the passage does not state it says nothing, as for "who likes eggs?" when nobody is said to
         q, a = ask.format(key, facts[key] if yes else r.choice(others)), "yes" if yes else "it does not say" if facts is likes and len(w.tok) else "no"
         steps = [key] + hands[key] if facts is owner else [key, facts[key]] if facts is color else facts[key].split()[::2] if facts is where else [facts[key]]
+    want_oow_pas = False
+    if is_long:
+        avoid_pas = list(people) + list(things) + list(animals) + list(colors) + list(foods)
+        said_w, cmap_p, want_oow_pas, max_p_pas = _wrap_long_sents(
+            w, said, q_toks_est=22, avoid=avoid_pas, allow_oow=True, oow_prob=0.72, scatter=True
+        )
+        cand_pr = " ".join(said_w) + " " + q
+        if len(w.tok.enc(cand_pr)) <= max_p_pas:
+            said = said_w
+            src = {k: (cmap_p[si], at_c) for k, (si, at_c) in src.items()}
+            val = {k: (cmap_p[si], at_c) for k, (si, at_c) in val.items()}
+            w._used_long = True
+            if want_oow_pas:
+                # Queue 2-3 short Pass-0 direct dM follow-up turns querying DIFFERENT early facts from this same long OOW passage!
+                cands_fu = [x for x in wh if x[1] != q and x[2] != "it does not say"]
+                r.shuffle(cands_fu)
+                used_q = {q}
+                for _, fq, fa, _, _ in cands_fu:
+                    if fq in used_q:
+                        continue
+                    used_q.add(fq)
+                    # Pass-0 direct dM retrieval (steps=None): no wasted Pass-0 NOWHERE cue!
+                    w.long_followups.append((cap(fq), fa, None, None))
+                    if len(w.long_followups) >= (3 if w.left >= 760 else 2):
+                        break
     prompt = reword(w, " ".join(said) + " " + q, PASSAGE, 0.5)  # the passage stays as it is: the places below are in it
     start = lambda i: sum(len(x) + 1 for x in said[:i])  # where sentence i starts
     if about and about != NOWHERE:  # where the thing asked about stands in the sentence that answers the question
@@ -2404,6 +2513,17 @@ def passage(w, apart=None):
         found = [stands(start(i) + at, key)] + [QUIET] * len(gave) + [stands(start(j) + to, what), here]
         if all(found):  # (a place that is not the step's own tokens: the thoughts as they were, and no pointing)
             steps, spots = [key.lower()] + gave + [what.lower()] * 2, found
+    if want_oow_pas and w.at and len(w.tok):
+        # Strictly-OOW Pass-0 direct dM retrieval: avoid wasting Pass 0 on an OOW NOWHERE cue!
+        pos_p, ch_p = w.at
+        pred_p0 = pos_p + len(w.tok.enc(prompt)) + 1
+        base_p0 = max((pred_p0 // ch_p) - 1, 0) * ch_p
+        if fact and spots and spots[0] not in (NOWHERE, QUIET) and pos_p + spots[0][0] + 1 < base_p0:
+            # Yes/no OOW: Pass 0 recalls the OOW value `what` directly from dM and points at in-window `here` (symmetric yes/no!)
+            steps, spots = [steps[-1]], [spots[-1]]
+        elif not fact and about and about != NOWHERE and pos_p + about[0] + 1 < base_p0:
+            # Direct OOW WH fact: Pass 0 reads dM unconditionally and predicts the answer directly!
+            steps, spots = [], None
     think(w, steps, spots=spots)
     return prompt, say(a)
 
@@ -2649,8 +2769,15 @@ def classes(w):
             said = [f"{'No' if bar and i == len(run_) - 2 else 'Every'} {x} is {art(y)}." for run_, bar in zip(runs, barred) for i, (x, y) in enumerate(zip(run_, run_[1:]))]
             said += [f"{cap(who[0])} is {art(run[j])}."] + [f"{cap(p)} is {art(r.choice(home))}." for p in who[1:]]
         r.shuffle(said)
+        is_long = _want_long(w, 0.04)
+        max_p = ROOM
+        if is_long:
+            said, _, _, max_p = _wrap_long_sents(w, said, q_toks_est=18,
+                                                 avoid=list(atoms) + list(who), allow_oow=False, scatter=False)
         body, about = " ".join(said) + " ", (cap(who[0]), art(asked))
-        if len(w.tok.enc(body + WORDED["is a"][0].format(*about))) <= ROOM:
+        if len(w.tok.enc(body + WORDED["is a"][0].format(*about))) <= max_p:
+            if is_long:
+                w._used_long = True
             answer = "it does not say" if kind.startswith("unsaid") else kind[:3].strip(",")
             at = {x: sum(len(y) + 1 for y in said[:i]) + len(x) - 1 for i, x in enumerate(said)}  # each sentence -> where its last word ends
             if use_v:
@@ -3565,6 +3692,166 @@ T4_KIN_STEP = {
 }
 
 
+# ---- v13 long-prompt & strictly-OOW dM fact-retrieval expansion (training-only, 0 OOV, 0 D105 overlap) ----
+_OOW_PPL = ("Owen", "Nora", "Miles", "Clara", "Hugo", "Vera", "Caleb", "Mina", "Theo", "Iris",
+            "James", "Lina", "Arthur", "Grace", "Henry", "Hazel", "Oscar", "Ruby", "Simon", "Alice",
+            "Peter", "Laura", "David", "Helen", "Frank", "Marie", "Louis", "Susan", "Paul", "Ruth")
+_OOW_PLACES = ("road", "bench", "gate", "fence", "wall", "porch", "yard", "hill", "stream", "pond",
+               "field", "bridge", "lane", "path", "meadow", "orchard", "garden", "harbor", "valley", "square")
+_OOW_FOODS = ("bread", "fruit", "tea", "soup", "cake", "cheese", "apple", "honey", "milk", "rice", "pie", "toast")
+_OOW_GEAR = ("coat", "hat", "boots", "gloves", "blanket", "towel", "rope", "bell", "book", "note", "bag", "lamp", "scarf")
+_OOW_ROLES = ("neighbor", "teacher", "baker", "farmer", "miller", "driver", "singer", "painter", "clerk", "guard")
+_OOW_TIMES = ("morning", "afternoon", "evening", "sunset", "noon", "dusk", "dawn")
+_OOW_WEATHER = ("cool breeze", "soft wind", "warm sun", "light rain", "bright sky", "thin mist", "gentle fog")
+
+
+def _oow_filler_sents(r, tok, target_toks, avoid=()):
+    """Rich, varied, zero-OOV neutral narrative filler sentences whose names/nouns avoid `avoid`."""
+    if target_toks <= 0:
+        return []
+    av = {str(x).lower() for x in avoid}
+    ppl = [x for x in _OOW_PPL if x.lower() not in av] or list(_OOW_PPL[:4])
+    pls = [x for x in _OOW_PLACES if x.lower() not in av] or list(_OOW_PLACES[:4])
+    fds = [x for x in _OOW_FOODS if x.lower() not in av] or list(_OOW_FOODS[:4])
+    grs = [x for x in _OOW_GEAR if x.lower() not in av] or list(_OOW_GEAR[:4])
+    rls = [x for x in _OOW_ROLES if x.lower() not in av] or list(_OOW_ROLES[:4])
+    sents, n_tok = [], 0
+    while n_tok < target_toks:
+        k = r.randrange(16)
+        p1, p2 = r.sample(ppl, 2) if len(ppl) >= 2 else (ppl[0], ppl[0])
+        pl1, pl2 = r.sample(pls, 2) if len(pls) >= 2 else (pls[0], pls[0])
+        f1, f2 = r.sample(fds, 2) if len(fds) >= 2 else (fds[0], fds[0])
+        g1, g2 = r.sample(grs, 2) if len(grs) >= 2 else (grs[0], grs[0])
+        rl = r.choice(rls)
+        tm = r.choice(_OOW_TIMES)
+        wt = r.choice(_OOW_WEATHER)
+        if k == 0:
+            s = f"Later that {tm}, {p1} and {p2} walked slowly along the narrow {pl1} beside the tall trees."
+        elif k == 1:
+            s = f"A {wt} moved through the leaves while bright clouds drifted across the sky above the {pl1}."
+        elif k == 2:
+            s = f"Near the wooden {pl1}, {p1} paused on a stone bench to listen to birds singing in the grass."
+        elif k == 3:
+            s = f"{p2} opened a small basket and carefully folded a clean {g1} beside a dry {g2}."
+        elif k == 4:
+            s = f"Soon a friendly {rl} came down the {pl1} bringing fresh {f1} and sweet {f2} for the {tm}."
+        elif k == 5:
+            s = f"They rested in the cool shade near the {pl2} and shared warm {f1} with a slice of {f2}."
+        elif k == 6:
+            s = f"Before {tm}, a helpful {rl} waved from the {pl1} and checked a neat {g1} tied with string."
+        elif k == 7:
+            s = f"Everyone chatted quietly for a while until the air turned cool around the wide {pl1}."
+        elif k == 8:
+            s = f"Bright stars appeared slowly over the dark {pl1} as the small group headed home past the {pl2}."
+        elif k == 9:
+            s = f"Along the edge of the {pl1}, {p1} picked up two smooth stones and looked across the calm {pl2}."
+        elif k == 10:
+            s = f"Under a tall tree near the {pl1}, the {rl} set down a warm jug of {f1} beside the {g2}."
+        elif k == 11:
+            s = f"At the end of the long {tm}, {p2} glanced back toward the quiet {pl1} and folded a warm {g1}."
+        elif k == 12:
+            s = f"During the quiet {tm}, {p1} swept the front steps near the {pl1} while watching shadows grow long."
+        elif k == 13:
+            s = f"A cheerful {rl} stopped beside the {pl2} to trade stories about the weather and the old {pl1}."
+        elif k == 14:
+            s = f"{p1} and {p2} sat near the old {pl1} watching small boats drift slowly past the far {pl2}."
+        else:
+            s = f"After packing away the extra {f1} and {g1}, {p2} waited calmly by the wooden {pl1} until {tm}."
+        sents.append(s)
+        n_tok += len(s.split()) + 2  # fast token estimate (~19-21 tok/sent on 16k vocab, avoids per-sentence tok.enc!)
+    return sents
+
+
+def _want_long(w, prob, min_left=320):
+    """Whether a Stage-2 training turn should trigger v13 long-prompt / OOW mode."""
+    return bool(
+        w.long_oow > 0.0 and w.training and REACH > STEPS and len(w.tok)
+        and w.at and w.long_budget > 0 and w.left >= min_left
+        and w.r.random() < prob * w.long_oow
+    )
+
+
+def _oow_pad_budget(w, core_toks, allow_oow=True, oow_prob=0.68):
+    """Compute `(want_oow, post_fill_toks, max_prompt)` using exact `(pos, chunk)` chunk geometry so
+    strictly-OOW turns ALWAYS cross at least two chunk boundaries (`pos + core_toks + 1 < base`)."""
+    r = w.r
+    pos, chunk = w.at
+    c_ev = (pos + core_toks + 1) // chunk
+    oow_min = (c_ev + 2) * chunk - pos + 20
+    hi_oow = min(1060, w.left - 84)
+    if allow_oow and hi_oow >= oow_min and r.random() < oow_prob:
+        extra = r.randint(0, min(2 * chunk, max(0, hi_oow - oow_min)))
+        target = min(hi_oow, oow_min + extra)
+        return True, max(0, target - core_toks), min(1140, w.left - 64)
+    lo_c = chunk + 24
+    hi_c = min(2 * chunk - 44, w.left - 44)
+    if hi_c < lo_c:
+        target = max(core_toks, hi_c)
+    else:
+        target = r.randint(lo_c, hi_c)
+    return False, max(0, target - core_toks), min(2 * chunk - 28, w.left - 32)
+
+
+def _wrap_long_sents(w, core_sents, q_toks_est=24, avoid=(), allow_oow=True, oow_prob=0.68, scatter=True):
+    """Embed `core_sents` into a long cross-chunk or strictly-OOW narrative prompt with varied needle placement
+    (65% early, 20% mid-early, 15% scattered across early paragraphs) while keeping every core sentence's
+    exact new index in `core_map` and mathematically guaranteeing strict OOW when `want_oow=True`."""
+    r, tok = w.r, w.tok
+    pos_roll = r.random()
+    pre = []
+    if pos_roll < 0.65:
+        n_pre = r.choice((0, 0, 1, 2))
+        if n_pre:
+            pre = _oow_filler_sents(r, tok, n_pre * 20, avoid)[:n_pre]
+        inter = False
+    elif pos_roll < 0.85:
+        n_pre = r.randint(2, 4)
+        pre = _oow_filler_sents(r, tok, n_pre * 20, avoid)[:n_pre]
+        inter = False
+    else:
+        n_pre = r.choice((0, 1))
+        if n_pre:
+            pre = _oow_filler_sents(r, tok, n_pre * 20, avoid)[:n_pre]
+        inter = scatter and len(core_sents) >= 3
+
+    sents = list(pre)
+    core_map = {}
+    for ci, cs in enumerate(core_sents):
+        core_map[ci] = len(sents)
+        sents.append(cs)
+        if inter and ci + 1 < len(core_sents) and r.random() < 0.55:
+            sents.extend(_oow_filler_sents(r, tok, 18, avoid)[:1])
+
+    core_end_toks = len(tok.enc(" ".join(sents) + " "))
+    want_oow, post_need, max_prompt = _oow_pad_budget(w, core_end_toks, allow_oow=allow_oow, oow_prob=oow_prob)
+    post_fill_target = max(0, post_need - q_toks_est)
+    n_base = len(sents)
+    if post_fill_target > 0:
+        sents.extend(_oow_filler_sents(r, tok, post_fill_target, avoid))
+    # Trim any trailing overshoot so callers never spin retrying `len(tok.enc(prompt)) > max_prompt`
+    cap_body = max_prompt - q_toks_est - 16
+    while len(sents) > n_base and len(tok.enc(" ".join(sents) + " ")) > cap_body:
+        sents.pop()
+    return sents, core_map, want_oow, max_prompt
+
+
+def _make_oow_followup_turn(tid, prompt, answer, steps, tok, fs_files, spots=None):
+    """Build a short grounded follow-up Turn querying another early OOW fact from the preceding long turn."""
+    head = [USER] + tok.enc(prompt) + [ASST]
+    tail = tok.enc(answer) + [EOT]
+    trace, sp_map = {}, {}
+    if steps:
+        enc_steps = tuple(tuple(tok.enc(str(s))) for s in steps)
+        if all(1 <= len(x) <= SLOTS for x in enc_steps) and fits(len(enc_steps)):
+            trace[0] = enc_steps
+            if spots is not None and len(spots) == len(enc_steps):
+                sp_map[0] = tuple((i + 1, j + 1) if i >= 0 else (i, j) for i, j in spots)
+            else:
+                sp_map[0] = (NOWHERE,) * len(enc_steps)
+    return Turn(tid, prompt, answer, head + tail, [0] * len(head) + [1] * len(tail),
+                dict(fs_files), dict(fs_files), [], trace, sp_map, len(head), prompt)
+
+
 def _room(w):
     """Prompt token budget for Tier 4 turns: stays <= ROOM (120) normally, and opens up to 220 (chunk=128) or
     440 (chunk=256) whenever `w.training` and the turn has cross-chunk headroom (`2 * chunk - (pos % chunk) - 36 > ROOM`)
@@ -3883,6 +4170,32 @@ def t_rules_branch(w):
                 sents_meta.append((f"{h_d}are {a1}.", "dist", a1, len(h_d)))
 
             r.shuffle(sents_meta)
+            is_long_v = _want_long(w, 0.28)
+            room_v = room
+            want_oow_v = False
+            if is_long_v:
+                avoid_v = list(ents) + list(adjs) + [x for pair in verbs for x in pair]
+                oow_facts_v = r.random() < 0.55
+                if oow_facts_v:
+                    # Put base facts early (strictly OOW) + prose filler + in-window rules & query
+                    f_meta = [x for x in sents_meta if x[1] in ("fact", "fact_neg", "f0") or (x[1] == "dist" and not x[0].startswith(("When ", "If ", "Whenever ", "Anyone ", "Every ", "Any ", "All ")) and " things " not in x[0])]
+                    r_meta = [x for x in sents_meta if x not in f_meta]
+                    r_toks = len(w.tok.enc(" ".join(x[0] for x in r_meta) + " ")) if r_meta else 0
+                    wrap_f, cmap_v, want_oow_v, room_v = _wrap_long_sents(
+                        w, [x[0] for x in f_meta], q_toks_est=r_toks + 22, avoid=avoid_v, allow_oow=True, oow_prob=0.90, scatter=False
+                    )
+                    new_meta = [(s_f, "dist", "", 0) for s_f in wrap_f]
+                    for old_i, item_m in enumerate(f_meta):
+                        new_meta[cmap_v[old_i]] = item_m
+                    sents_meta = new_meta + r_meta
+                else:
+                    wrap_all, cmap_v, _, room_v = _wrap_long_sents(
+                        w, [x[0] for x in sents_meta], q_toks_est=22, avoid=avoid_v, allow_oow=False, scatter=False
+                    )
+                    new_meta = [(s_f, "dist", "", 0) for s_f in wrap_all]
+                    for old_i, item_m in enumerate(sents_meta):
+                        new_meta[cmap_v[old_i]] = item_m
+                    sents_meta = new_meta
             sents = [x[0] for x in sents_meta]
             body = " ".join(sents) + " "
             if ask_prop is not None:
@@ -3898,8 +4211,12 @@ def t_rules_branch(w):
                 prompt = ask(w, "verb", elbl(e0, True), q_v[1], elbl(q_o), q_v[0], body=body, capital=0.5)
                 answer = base_ans
                 q_target = q_o
-            if len(w.tok) and len(w.tok.enc(prompt)) > room:
+            if len(w.tok) and len(w.tok.enc(prompt)) > room_v:
                 continue
+            if is_long_v:
+                w._used_long = True
+            else:
+                w._used_long = False
 
             starts, off = [], 0
             for s in sents:
@@ -3934,6 +4251,12 @@ def t_rules_branch(w):
                 # Monotonic polarity invariant: answer=="yes" confirms against Q (`q_end_sp`), answer=="no" contradicts (`NOWHERE`)!
                 spots.append(q_end_sp if answer == "yes" else NOWHERE)
             if len(steps) == len(spots) and all(spots) and fits(len(steps)):
+                if want_oow_v and w.at and len(w.tok) and len(steps) >= 2 and spots[0] not in (NOWHERE, QUIET):
+                    pos_v, ch_v = w.at
+                    base_v = max(((pos_v + len(w.tok.enc(prompt)) + 1) // ch_v) - 1, 0) * ch_v
+                    if pos_v + spots[0][0] + 1 < base_v:
+                        # Pass-0 direct dM recall of OOW base fact -> straight to in-window rule pointer!
+                        steps, spots = steps[1:], spots[1:]
                 think(w, steps, spots=spots)
                 return prompt, say(answer)
             if not len(w.tok):
@@ -4222,11 +4545,41 @@ def t_rules_branch(w):
             items.append((fmt_rule("and", (x5, x6), x7, subj=q), ("and", (x5, x6), x7, False)))
 
         r.shuffle(items)
+        is_long_r = _want_long(w, 0.28)
+        room_r = room
+        want_oow_r = False
+        if is_long_r:
+            avoid_r = list(people) + list(props)
+            if r.random() < 0.65:
+                # Strictly-OOW base facts in chunk 0 + prose filler + in-window rules & query (dM -> loop bridge!)
+                f_items = [x for x in items if x[1][0] == "fact"]
+                r_items = [x for x in items if x[1][0] != "fact"]
+                r_toks = len(w.tok.enc(" ".join(s for s, _ in r_items) + " ")) if r_items else 0
+                wrap_f, cmap_r, want_oow_r, room_r = _wrap_long_sents(
+                    w, [s for s, _ in f_items], q_toks_est=r_toks + 18, avoid=avoid_r, allow_oow=True, oow_prob=0.90, scatter=False
+                )
+                new_items = [(s_f, ("fill", "", "", False)) for s_f in wrap_f]
+                for old_i, it_m in enumerate(f_items):
+                    new_items[cmap_r[old_i]] = it_m
+                items = new_items + r_items
+            else:
+                # Cross-chunk in-512w dense theory (directly bridges ProofWriter 257-512!)
+                wrap_all, cmap_r, _, room_r = _wrap_long_sents(
+                    w, [s for s, _ in items], q_toks_est=18, avoid=avoid_r, allow_oow=False, scatter=False
+                )
+                new_items = [(s_f, ("fill", "", "", False)) for s_f in wrap_all]
+                for old_i, it_m in enumerate(items):
+                    new_items[cmap_r[old_i]] = it_m
+                items = new_items
         sents = [s for s, _ in items]
         body = " ".join(sents) + " "
         q_kind = "prop neg" if ask_neg else "prop"
-        if len(w.tok) and len(w.tok.enc(body + WORDED[q_kind][0].format(p, goal))) > room:
+        if len(w.tok) and len(w.tok.enc(body + WORDED[q_kind][0].format(p, goal))) > room_r:
             continue
+        if is_long_r:
+            w._used_long = True
+        else:
+            w._used_long = False
         prompt = ask(w, q_kind, p, goal, body=body, capital=0.5)
         answer = ("no" if base_ans == "yes" else "yes" if base_ans == "no" else "it does not say") if ask_neg else base_ans
 
@@ -4260,7 +4613,7 @@ def t_rules_branch(w):
         rules_by_prem = {}
         gives_unary = {}
         for idx, (_, meta) in enumerate(items):
-            if meta[0] == "fact":
+            if meta[0] in ("fact", "fill"):
                 continue
             rk, prems, y, neg = meta
             for pr in prems:
@@ -4362,6 +4715,25 @@ def t_rules_branch(w):
                 break
 
         if len(steps) == len(spots) and all(spots) and fits(len(steps)):
+            if want_oow_r and w.at and len(w.tok) and len(steps) >= 2 and spots[0] not in (NOWHERE, QUIET):
+                pos_r, ch_r = w.at
+                base_r = max(((pos_r + len(w.tok.enc(prompt)) + 1) // ch_r) - 1, 0) * ch_r
+                if pos_r + spots[0][0] + 1 < base_r:
+                    # Strictly-OOW base fact: skip wasted Pass-0 `[people[0]]/NOWHERE` so Pass 0 recalls `f_prop` directly from dM and points at in-window rule!
+                    steps, spots = steps[1:], spots[1:]
+            if want_oow_r:
+                # Queue 2 short Pass-0 direct dM follow-up base-fact checks so write gate g opens sharply on ALL early trait facts!
+                pos_facts = [(meta[1], meta[2]) for _, meta in items if meta[0] == "fact" and not meta[3]]
+                seen_pf = set()
+                r.shuffle(pos_facts)
+                for p_nm, p_pr in pos_facts:
+                    if p_nm in seen_pf:
+                        continue
+                    seen_pf.add(p_nm)
+                    fq_r = r.choice((f"What is {cap(p_nm)}?", f"What trait does {cap(p_nm)} have?"))
+                    w.long_followups.append((fq_r, p_pr, None, None))
+                    if len(w.long_followups) >= 2:
+                        break
             think(w, steps, spots=spots)
             return prompt, say(answer)
         if not len(w.tok):
@@ -4591,6 +4963,20 @@ def t_world_track(w):
                 add_move(0, rooms[3])
                 add_move(1, rooms[4])
 
+            is_long_a = _want_long(w, 0.32)
+            room_a = room
+            want_oow_a = False
+            if is_long_a:
+                avoid_a = list(people_raw) + list(things) + list(rooms)
+                sents_w, cmap_a, want_oow_a, room_a = _wrap_long_sents(
+                    w, sents, q_toks_est=22, avoid=avoid_a, allow_oow=True, oow_prob=0.78, scatter=False
+                )
+                sents = sents_w
+                loc_src = {k: (cmap_a[si], off_c) for k, (si, off_c) in loc_src.items()}
+                hold_src = {k: (cmap_a[si], off_c, hcap) for k, (si, off_c, hcap) in hold_src.items()}
+                dropped = {k: (pl, rm, cmap_a[dsi], doff, dcap, cmap_a[lsi], loff)
+                           for k, (pl, rm, dsi, doff, dcap, lsi, loff) in dropped.items()}
+
             body = " ".join(sents) + " "
             starts = []
             off = 0
@@ -4689,8 +5075,38 @@ def t_world_track(w):
                     chains.append((0, [p_low, true_room], [_spot_word(w, prompt, starts[l_si] + l_off, true_room), here]))
                     answer = yn(yes)
 
-            if len(w.tok) and len(w.tok.enc(prompt)) > room:
+            if len(w.tok) and len(w.tok.enc(prompt)) > room_a:
                 continue
+            if is_long_a:
+                w._used_long = True
+                if want_oow_a and w.at and len(w.tok):
+                    pos_a, ch_a = w.at
+                    plen_a = len(w.tok.enc(prompt))
+                    # On strictly-OOW Mode A turns, avoid wasted Pass-0 NOWHERE cues:
+                    # - direct location ("in the room"): Pass-0 direct dM recall at `"the"` -> room!
+                    # - yes/no ("Is P in the R?"): Pass-0 dM recall of `[true_room]` pointing at in-window `here`!
+                    new_chains = []
+                    for at_c, st_c, sp_c in chains:
+                        if not all(sp_c):
+                            continue
+                        base_c = max(((pos_a + plen_a + 1 + at_c) // ch_a) - 1, 0) * ch_a
+                        if any(s not in (NOWHERE, QUIET) and pos_a + s[0] + 1 < base_c for s in sp_c):
+                            if answer in ("yes", "no"):
+                                new_chains.append((at_c, [st_c[-1]], [sp_c[-1]]))
+                            # else direct location / object-in-room -> omit chain for Pass-0 direct dM!
+                        else:
+                            new_chains.append((at_c, st_c, sp_c))
+                    chains = new_chains
+                    # Queue 2 short Pass-0 direct dM follow-up location queries on the other people/objects!
+                    fu_cands = [(f"Where is {people[pi]}?", f"in the {loc[people_raw[pi]]}") for pi in range(len(people_raw)) if people_raw[pi] in loc]
+                    for obj_f, hp_f in holder.items():
+                        fu_cands.append((f"Where is the {obj_f}?", f"in the {loc[hp_f]}"))
+                    r.shuffle(fu_cands)
+                    for fq_a, fa_a in fu_cands:
+                        if fq_a.lower() not in prompt.lower():
+                            w.long_followups.append((fq_a, fa_a, None, None))
+                            if len(w.long_followups) >= 2:
+                                break
             for at, steps, spots in chains:
                 if all(spots) and fits(len(steps)):
                     think(w, steps, at=at, spots=spots)
@@ -4915,6 +5331,41 @@ def t_world_track(w):
                 rem_hist[src] = [("empty", si, v_off, vw, src_off, src)]
                 last_empty[src] = (si, v_off, vw, src_off, src)
 
+        is_long_b = _want_long(w, 0.32)
+        room_b = room
+        want_oow_b = False
+        if is_long_b:
+            avoid_b = list(items) + [cname] + (list(keys) if not numbered else []) + [x.lower() for x in actors]
+            # Normalize trailing comma separators before wrapping so prose filler flows cleanly between sentences
+            segs = [(s_txt, ". ") for s_txt, _ in segs]
+            seg_sents = [s_txt + "." for s_txt, _ in segs]
+            if n_ops >= 1 and r.random() < 0.40:
+                # Split mode: initial container states strictly OOW in chunk 0 + filler + late in-window ops!
+                init_s, op_s = seg_sents[:n_c], seg_sents[n_c:]
+                op_toks = len(w.tok.enc(" ".join(op_s) + " "))
+                wrap_i, cmap_i, want_oow_b, room_b = _wrap_long_sents(
+                    w, init_s, q_toks_est=op_toks + 20, avoid=avoid_b, allow_oow=True, oow_prob=0.88, scatter=False
+                )
+                cmap_b = dict(cmap_i)
+                base_op = len(wrap_i)
+                for oi in range(len(op_s)):
+                    cmap_b[n_c + oi] = base_op + oi
+                segs = [(s.rstrip("."), ". ") for s in wrap_i] + [(s.rstrip("."), ". ") for s in op_s]
+            else:
+                wrap_all, cmap_b, want_oow_b, room_b = _wrap_long_sents(
+                    w, seg_sents, q_toks_est=20, avoid=avoid_b, allow_oow=True, oow_prob=0.78, scatter=False
+                )
+                segs = [(s.rstrip("."), ". ") for s in wrap_all]
+            state = {kk: [(it_n, cmap_b[si], ioff, koff) for it_n, si, ioff, koff in vs] for kk, vs in state.items()}
+            item_loc = {it_n: (kk, cmap_b[si], koff) for it_n, (kk, si, koff) in item_loc.items()}
+            rem_hist = {kk: [(tg, cmap_b[si], vo, vw, ko, kt) for tg, si, vo, vw, ko, kt in vs] for kk, vs in rem_hist.items()}
+            item_gone = {it_n: ((g[0], cmap_b[g[1]], g[2], g[3]) if g[0] == "removed"
+                                else (g[0], g[1], cmap_b[g[2]], g[3], cmap_b[g[4]], g[5], g[6]))
+                         for it_n, g in item_gone.items()}
+            last_empty = {kk: ((cmap_b[le[0]], le[1], le[2]) if len(le) == 3
+                               else (cmap_b[le[0]], le[1], le[2], le[3], le[4]))
+                          for kk, le in last_empty.items()}
+
         parts = []
         starts = []
         off = 0
@@ -5043,8 +5494,38 @@ def t_world_track(w):
                             # Universal conflict-free `<eot>` rule: Pass 0 points at next survivor (`and`) vs NOWHERE (`<eot>`) on BOTH untouched & mutated containers!
                             chains.append((nxt_at, [cur_key, "nothing"], [NOWHERE, NOWHERE]))
 
-        if len(w.tok) and len(w.tok.enc(prompt)) > room:
+        if len(w.tok) and len(w.tok.enc(prompt)) > room_b:
             continue
+        if is_long_b:
+            w._used_long = True
+            if want_oow_b and w.at and len(w.tok):
+                pos_b, ch_b = w.at
+                plen_b = len(w.tok.enc(prompt))
+                # Strictly-OOW untouched containers / queries: drop chains whose ONLY evidence spans are strictly OOW
+                # so Pass 0 reads dM unconditionally (proven 100% on `box`!), while keeping in-window mutation chains intact!
+                new_chains_b = []
+                for at_c, st_c, sp_c in chains:
+                    if not all(sp_c):
+                        continue
+                    base_c = max(((pos_b + plen_b + 1 + at_c) // ch_b) - 1, 0) * ch_b
+                    has_oow = any(s not in (NOWHERE, QUIET) and pos_b + s[0] + 1 < base_c for s in sp_c)
+                    has_inwin = any(s not in (NOWHERE, QUIET) and pos_b + s[0] + 1 >= base_c for s in sp_c)
+                    if has_oow and not has_inwin:
+                        if answer in ("yes", "no"):
+                            new_chains_b.append((at_c, [st_c[-1]], [sp_c[-1]]))
+                        # else direct list / location -> Pass-0 direct dM recall!
+                    else:
+                        new_chains_b.append((at_c, st_c, sp_c))
+                chains = new_chains_b
+            if want_oow_b and q_kind == "list":
+                # Queue 2 short Pass-0 direct dM follow-up container queries on DIFFERENT containers!
+                other_ks = [kk for kk in keys if kk != k]
+                r.shuffle(other_ks)
+                for k2 in other_ks[:2]:
+                    fq2 = f"What does {c_label[k2]} contain?"
+                    h2 = state[k2]
+                    fa2 = "nothing" if not h2 else " and ".join(f"the {x[0]}" for x in h2)
+                    w.long_followups.append((fq2, fa2, None, None))
         for at, steps, spots in chains:
             if all(spots) and fits(len(steps)):
                 think(w, steps, at=at, spots=spots)
@@ -5321,6 +5802,18 @@ def t_grid_steps(w):
                     edge_items.append((s, None, None, None, False, 0, 0, 0, ""))
 
         r.shuffle(edge_items)
+        is_long_g = _want_long(w, 0.14)
+        room_g = room
+        if is_long_g:
+            avoid_g = list(raw_ents)
+            wrap_g, cmap_g, _, room_g = _wrap_long_sents(
+                w, [x[0] for x in edge_items], q_toks_est=24, avoid=avoid_g,
+                allow_oow=False, scatter=False
+            )
+            new_edges = [(s_f, None, None, None, False, 0, 0, 0, "") for s_f in wrap_g]
+            for old_i, e_it in enumerate(edge_items):
+                new_edges[cmap_g[old_i]] = e_it
+            edge_items = new_edges
         sents = [x[0] for x in edge_items]
         body = " ".join(sents) + " "
         q_a, q_b = obj_lbl(chain[-1]), obj_lbl(chain[0])
@@ -5346,15 +5839,19 @@ def t_grid_steps(w):
                 wrong_ds = [dmap[k] for k in T4_DIR_STEPS if dmap[k] not in true_ds]
                 ask_d = r.choice(wrong_ds)
             q_kind = "grid ab" if ask_d in ("above", "below") else "grid yn"
-            if len(w.tok) and len(w.tok.enc(body + WORDED[q_kind][0].format(q_a, q_b, ask_d))) > room:
+            if len(w.tok) and len(w.tok.enc(body + WORDED[q_kind][0].format(q_a, q_b, ask_d))) > room_g:
                 continue
             prompt = ask(w, q_kind, q_a, q_b, ask_d, body=body, capital=0.5)
             answer = yn(yes)
         else:
-            if len(w.tok) and len(w.tok.enc(body + WORDED["grid"][0].format(q_a, q_b))) > room:
+            if len(w.tok) and len(w.tok.enc(body + WORDED["grid"][0].format(q_a, q_b))) > room_g:
                 continue
             prompt = ask(w, "grid", q_a, q_b, body=body, capital=0.5)
             answer = true_dir
+        if is_long_g:
+            w._used_long = True
+        else:
+            w._used_long = False
 
         starts, off = [], 0
         for s in sents:
@@ -5718,6 +6215,18 @@ def t_rel_compose(w):
             )), []))
 
         r.shuffle(sent_items)
+        is_long_rc = _want_long(w, 0.14)
+        room_rc = room
+        if is_long_rc:
+            avoid_rc = list(names_low) + list(extras_low)
+            wrap_rc, cmap_rc, _, room_rc = _wrap_long_sents(
+                w, [x[0] for x in sent_items], q_toks_est=24, avoid=avoid_rc,
+                allow_oow=False, scatter=False
+            )
+            new_sitems = [(s_f, []) for s_f in wrap_rc]
+            for old_i, s_it in enumerate(sent_items):
+                new_sitems[cmap_rc[old_i]] = s_it
+            sent_items = new_sitems
         sents = [x[0] for x in sent_items]
         body = " ".join(sents) + " "
         # 45% (when gender-consistent): reverse the question direction (`Who is names[0] to names[-1]?`) and walk
@@ -5744,8 +6253,12 @@ def t_rel_compose(w):
                 rev_rels = rr
 
         q_first, q_second = (names_cap[0], names_cap[-1]) if rev_rels is not None else (names_cap[-1], names_cap[0])
-        if len(w.tok) and len(w.tok.enc(body + WORDED["kin"][0].format(q_first, q_second))) > room:
+        if len(w.tok) and len(w.tok.enc(body + WORDED["kin"][0].format(q_first, q_second))) > room_rc:
             continue
+        if is_long_rc:
+            w._used_long = True
+        else:
+            w._used_long = False
         prompt = ask(w, "kin", q_first, q_second, body=body, capital=0.5)
 
         starts, off = [], 0
@@ -5831,13 +6344,21 @@ def t_story_pick(w):
     placed right at the first diverging & unique option tokens (fixing shared-prefix `Because ...` / `a ...` amnesia)."""
     r = w.r
     room = _room(w)
-    long_dm = bool(w.training and REACH > STEPS and len(w.tok) and w.at and w.left >= 380 and r.random() < 0.50)
+    use_v13_long = w.long_oow > 0.0
+    if use_v13_long:
+        long_dm = _want_long(w, 0.45, min_left=360)
+    else:
+        long_dm = bool(w.training and REACH > STEPS and len(w.tok) and w.at and w.left >= 380 and r.random() < 0.50)
     tries = 0
     while True:
         tries += 1
+        w.long_followups = []
+        w._used_long = False
         if tries > 20 and long_dm:
             long_dm = False
         big = long_dm or room >= 150
+        want_oow_sp = False
+        max_p_sp = min(460, w.left - 48) if long_dm else room
         ppl_pool = w.open("name", PEOPLE)
         if len(ppl_pool) < (6 if long_dm else 4):
             long_dm = False
@@ -5923,7 +6444,15 @@ def t_story_pick(w):
             sents = [s0, s1, s2, s3, s4]
 
         core_off = 0
-        if long_dm:
+        if long_dm and use_v13_long:
+            # v13 chunk-aware long_dm: stretches smoothly across 280-470 (cross-512w) AND 560-1120 (strictly OOW under chunk=256!)
+            avoid_sp = list(ppl_raw) + list(places) + list(items) + list(cols) + list(animals)
+            sents, cmap_sp, want_oow_sp, max_p_sp = _wrap_long_sents(
+                w, sents, q_toks_est=84, avoid=avoid_sp, allow_oow=True, oow_prob=0.75, scatter=False
+            )
+            core_off = cmap_sp[0]
+        elif long_dm:
+            # Legacy chunk=128 path (preserved when long_oow=0.0 for deterministic regression tests)
             # Place 10-14 rich continuation sentences around the core story (~180-270 tok) so evidence sits at
             # start (45%, chunk 0 OOW), early-mid (35%, chunk 0/1 OOW), or late-mid (20%, deep in-window search)!
             p4, p5 = ppl[4], ppl[5]
@@ -6173,14 +6702,42 @@ def t_story_pick(w):
             ev_strip = False
 
         r.shuffle(opts)
-        room_eff = min(460, w.left - 48) if long_dm else room
+        room_eff = max_p_sp if (long_dm and use_v13_long) else (min(460, w.left - 48) if long_dm else room)
         if len(w.tok):
             plen = len(w.tok.enc(body + WORDED["mc pick"][0].format(q_txt, *opts)))
-            if plen > room_eff or (long_dm and plen <= 260):
+            if plen > room_eff or (long_dm and not use_v13_long and plen <= 260):
                 continue
         prompt = ask(w, "mc pick", q_txt, opts[0], opts[1], opts[2], opts[3], body=body, capital=0.5)
         if len(w.tok) and len(w.tok.enc(prompt)) > room_eff:
             continue
+        if long_dm and use_v13_long:
+            w._used_long = True
+            if want_oow_sp:
+                # Queue 2 short OOW follow-up MC questions (Pass-0 direct dM recall of `f_kw` pointing straight at in-window `f_sp_m`!)
+                fu_specs = [(ai, ft) for ai in (0, 1, 2) for ft in ("where", "color", "who")]
+                r.shuffle(fu_specs)
+                used_golds = {gold}
+                for alt_i, fq_t in fu_specs:
+                    if fq_t == "where":
+                        fq_str = f"Where did {ppl[alt_i]} go?"
+                        f_opts, f_gold, f_kw = list(places), places[alt_i], places[alt_i]
+                    elif fq_t == "color":
+                        fq_str = f"What color was {ppl[alt_i]}'s {items[alt_i]}?"
+                        f_opts, f_gold, f_kw = list(cols), cols[alt_i], cols[alt_i]
+                    else:
+                        fq_str = f"Who carried the {cols[alt_i]} {items[alt_i]}?"
+                        f_opts, f_gold, f_kw = [ppl[0], ppl[1], ppl[2], ppl[3]], ppl[alt_i], ppl_raw[alt_i]
+                    if f_gold in used_golds:
+                        continue
+                    used_golds.add(f_gold)
+                    r.shuffle(f_opts)
+                    f_pr = f"{fq_str} which one: {f_opts[0]}, {f_opts[1]}, {f_opts[2]} or {f_opts[3]}?"
+                    f_opt_at = f_pr.index(f_gold, f_pr.index(": ") + 2)
+                    f_sp_m = _spot_word(w, f_pr, f_opt_at, f_gold, strip_cap=(fq_t == "who"))
+                    if f_sp_m:
+                        w.long_followups.append((f_pr, f_gold, [f_kw], [f_sp_m]))
+                        if len(w.long_followups) >= 2:
+                            break
 
         prompt_len = len(w.tok.enc(prompt)) if len(w.tok) else len(prompt)
 
@@ -6234,13 +6791,23 @@ def t_story_pick(w):
             sp0 = _win_spot(h0_si, h0_txt, h0_st, 0)
             sp1 = _win_spot(h1_si, h1_txt, h1_st, 0)
             if sp0 and sp1 and sp_match and fits(3):
-                think(w, [h0_w, h1_w, final_k], at=0, spots=[sp0, sp1, sp_match])
+                if use_v13_long and sp0 == NOWHERE and sp1 == NOWHERE:
+                    think(w, [final_k], at=0, spots=[sp_match])
+                elif use_v13_long and sp0 == NOWHERE:
+                    think(w, [h1_w, final_k], at=0, spots=[sp1, sp_match])
+                else:
+                    think(w, [h0_w, h1_w, final_k], at=0, spots=[sp0, sp1, sp_match])
                 placed = {0}
                 for dp in diff_positions:
                     sp0_d = _win_spot(h0_si, h0_txt, h0_st, dp)
                     sp1_d = _win_spot(h1_si, h1_txt, h1_st, dp)
                     if sp0_d and sp1_d and _in_win(sp_match, dp):
-                        think(w, [h0_w, h1_w, final_k], at=dp, spots=[sp0_d, sp1_d, sp_match])
+                        if use_v13_long and sp0_d == NOWHERE and sp1_d == NOWHERE:
+                            think(w, [final_k], at=dp, spots=[sp_match])
+                        elif use_v13_long and sp0_d == NOWHERE:
+                            think(w, [h1_w, final_k], at=dp, spots=[sp1_d, sp_match])
+                        else:
+                            think(w, [h0_w, h1_w, final_k], at=dp, spots=[sp0_d, sp1_d, sp_match])
                         placed.add(dp)
                 if " " in gold:
                     at_k = place(w, gold, gold.rindex(ev_tok_in_opt), ev_tok_in_opt)
@@ -6254,12 +6821,19 @@ def t_story_pick(w):
         sp_ev_use = _win_spot(ev_si, ev_txt, ev_strip, 0)
 
         if sp_ev_use and sp_match and fits(2):
-            think(w, [anchor, key_w], at=0, spots=[sp_ev_use, sp_match])
+            if use_v13_long and sp_ev_use == NOWHERE:
+                # Strictly-OOW story evidence: skip wasted Pass-0 `[anchor]/NOWHERE` so Pass 0 recalls `key_w` directly from dM and points at `sp_match`!
+                think(w, [key_w], at=0, spots=[sp_match])
+            else:
+                think(w, [anchor, key_w], at=0, spots=[sp_ev_use, sp_match])
             placed = {0}
             for dp in diff_positions:
                 sp_ev_d = _win_spot(ev_si, ev_txt, ev_strip, dp)
                 if sp_ev_d and _in_win(sp_match, dp):
-                    think(w, [anchor, key_w], at=dp, spots=[sp_ev_d, sp_match])
+                    if use_v13_long and sp_ev_d == NOWHERE:
+                        think(w, [key_w], at=dp, spots=[sp_match])
+                    else:
+                        think(w, [anchor, key_w], at=dp, spots=[sp_ev_d, sp_match])
                     placed.add(dp)
             if " " in gold:
                 at_k = place(w, gold, gold.rindex(ev_tok_in_opt), ev_tok_in_opt)
@@ -6360,6 +6934,8 @@ def build_turn(w, i, pos, chunk):
     name, fn, _ = TASKS[i]
     w.touch = w.kind = w.q = None
     w.trace, w.spots = {}, {}
+    w.long_followups = []
+    w._used_long = False
     w.at = pos, chunk  # (`t_mem_math` asks for a fact only once it has left the attention window)
     w.tidy()
     out = fn(w)
@@ -6371,11 +6947,23 @@ def build_turn(w, i, pos, chunk):
     answer = policy(env)
     w.named.update(named(prompt))
     tail, start = w.tok.enc(answer) + [EOT], len(head) + len(env.toks)
-    spots = {at: tuple((i + 1, j + 1) if i >= 0 else (i, j) for i, j in spots) for at, spots in w.spots.items()}  # the prompt starts after <user>
+    spots = {at: tuple((i + 1, j + 1) if i >= 0 else (i, j) for i, j in sps) for at, sps in w.spots.items()}  # the prompt starts after <user>
     for at, chain in env.trace.items():  # thoughts made after the calls; a pass can only point inside its attention window
         if at not in env.spots or start + at - min(i for i, _ in env.spots[at]) <= ROOM:
             w.trace[at] = chain
             spots.update({at: env.spots[at]} if at in env.spots else {})
+    # Universal OOW pointer safety: any evidence span strictly before the 2-chunk window base (`pos + i < base`) becomes NOWHERE.
+    # Also auto-pop a single wasted leading OOW step when followed immediately by an in-window step (`sps[1] >= base`) so
+    # Pass 0 reads dM unconditionally and bridges straight into the in-window pointer loop!
+    for at, sps in list(spots.items()):
+        pred_pos = pos + start + at - 1
+        base = max((pred_pos // chunk) - 1, 0) * chunk
+        if any(si >= 0 and pos + si < base for si, _ in sps):
+            if (w.long_oow > 0.0 and len(sps) >= 2 and sps[0][0] >= 0 and pos + sps[0][0] < base
+                    and sps[1][0] >= 0 and pos + sps[1][0] >= base and at in w.trace and len(w.trace[at]) == len(sps)):
+                w.trace[at] = w.trace[at][1:]
+                sps = sps[1:]
+            spots[at] = tuple(NOWHERE if (si >= 0 and pos + si < base) else (si, sj) for si, sj in sps)
     if w.touch is not None:
         if name.startswith("recall") and w.touch in w.seen:
             # far: every earlier mention sits before the previous chunk, out of attention's reach
@@ -6392,6 +6980,7 @@ NEAR = 0.5     # in TRAINING, how often a fact that has just been told is asked 
 INVIEW = 0.12  # ... and how often a turn asks for a fact last mentioned in the chunk it starts in, if there is one
 PROSE_CMP = 0.60    # in TRAINING (`slm.data`), share of `t_order`/`t_bigger` stated in natural prose comparatives
 VARIED_BODY = 0.65  # in TRAINING (`slm.data`), share of over-trained core tasks using varied statement bodies
+LONG_OOW = 1.0      # in TRAINING (`slm.data`), v13 long-prompt & strictly-OOW dM retrieval expansion (0.0 on eval/default)
 FOLLOW_RATE = 0.08  # in TRAINING (`slm.data`), how often a reasoning turn gets a brief conversational follow-up ("are you sure?", "why?")
 FOLLOW_TASKS = frozenset({
     "bool", "chain", "order", "bigger", "arith", "add", "sub", "mul", "if",
@@ -6435,7 +7024,7 @@ def _followup_turn(r, prev, tok, fs_files):
                 dict(fs_files), dict(fs_files), [], {}, {}, len(head), q)
 
 
-def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, follow=0.0, prose_cmp=0.0, varied_body=0.0):
+def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, follow=0.0, prose_cmp=0.0, varied_body=0.0, long_oow=0.0):
     """Turns sharing one world, encoded in vocabulary `tok`, sized to fit max_len tokens including <bos>.
     `cum`: cumulative task sampling weights (see `boosted`).
 
@@ -6465,6 +7054,8 @@ def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, fo
     w.training = bool(narrow or near)  # what training alone passes (`slm.data.Batches`): a test's conversations are drawn as they were (`t_bool`)
     w.prose_cmp = float(prose_cmp)
     w.varied_body = float(varied_body)
+    w.long_oow = float(long_oow)
+    w.long_budget = 0 if not long_oow else (1 if max_len <= 2048 else 2)
     few, every = bool(narrow) and r.random() < narrow, cum
     if few:
         keep = set(r.choices(range(len(TASKS)), cum_weights=cum, k=r.randint(1, 4)))
@@ -6493,7 +7084,17 @@ def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, fo
         loads.update((entry, n + at) for entry, at in turn.loads)
         n, last = n + len(turn.toks), i
         told = w.touch if i == REMEMBER else None
-        if follow and TASKS[i][0] in FOLLOW_TASKS and n + 48 < max_len and r.random() < follow:
+        if w._used_long:
+            w.long_budget = max(0, w.long_budget - 1)
+        if w.long_followups:
+            for fu_spec in w.long_followups:
+                fu_p, fu_a, fu_steps, fu_spots = fu_spec
+                fu_t = _make_oow_followup_turn(turn.tid, fu_p, fu_a, fu_steps, tok, w.fs.files, spots=fu_spots)
+                if n + len(fu_t.toks) <= max_len:
+                    turns.append(fu_t)
+                    n += len(fu_t.toks)
+            w.long_followups = []
+        elif follow and TASKS[i][0] in FOLLOW_TASKS and n + 48 < max_len and r.random() < follow:
             fu = _followup_turn(r, turn, tok, w.fs.files)
             if fu is not None and n + len(fu.toks) <= max_len:
                 turns.append(fu)
