@@ -750,6 +750,8 @@ def main(argv=None, carried=None):
                     help="v13: non-oscillating multi-scale decaying basis for `aim_span` (+0 extra weights; eliminates Fourier rebound at d=64..128)")
     ap.add_argument("--lex-ent", type=int, metavar="K", default=None,
                     help="v14: pre-loop signed-CountSketch lexical entity overlay size K (0 = off; 1024 = +37,444 base weights at d=192, dv=64, exact 0.0 at init)")
+    ap.add_argument("--lex-ent-stage2", action=argparse.BooleanOptionalAction, default=True,
+                    help="v15: keep LexEntOverlay bypassed during Stage 1 (step <= second_at, zero compute & exact init) and activate at Stage 2 when LONG_OOW begins")
     ap.add_argument("--task-ls", type=float, default=0.0, metavar="E",
                     help="v9: training-only label smoothing on task token/thought CE (strictly 0.0 on open text/stories; 0 = off)")
     ap.add_argument("--task-zloss", type=float, default=0.0, metavar="Z",
@@ -981,7 +983,9 @@ def main(argv=None, carried=None):
         print(f"v10/v11/v13/point: point={cfg.point} rope={cfg.point_rope} (nope={cfg.point - cfg.point_rope}) pos={cfg.point_pos} span={cfg.point_span} span_mono={cfg.point_span_mono} cap={cfg.point_pos_cap:g} pos_drop={a.point_pos_drop:g} rope_drop={a.point_rope_drop:g} (+{pp_n:,} pos/span weights)", flush=True)
     if cfg.lex_ent:
         le_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("lex_ent."))
-        print(f"v14/lex_ent: K={cfg.lex_ent} A=8 dv={cfg.dv} (+{le_n:,} base weights, strict 0..c-2 OOW-lag, causal write-IDF, bit-exact 0.0 init)", flush=True)
+        model._lex_active = not (a.lex_ent_stage2 and not second)
+        s_desc = "Stage-2 gated (bypassed in Stage 1)" if (a.lex_ent_stage2 and not second) else "active"
+        print(f"v14/v15 lex_ent: K={cfg.lex_ent} A=8 dv={cfg.dv} (+{le_n:,} base weights, strict 0..c-2 OOW-lag, causal write-IDF, {s_desc})", flush=True)
     assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.task_zloss and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0 and 0.0 <= a.point_pos_drop < 1.0 and 0.0 <= a.point_rope_drop < 1.0, "--task-ls, --point-ls, --aim-drop, --point-pos-drop, --point-rope-drop must be in [0, 1) and --task-zloss >= 0"
     if a.task_ls or a.task_zloss or a.point_ls or a.aim_drop:
         print(f"v9/v12/reg: task_ls={a.task_ls:g} task_zloss={a.task_zloss:g} point_ls={a.point_ls:g} aim_drop={a.aim_drop:g} (0 extra weights, 0 on open text)", flush=True)
@@ -1126,6 +1130,21 @@ def main(argv=None, carried=None):
         exact = ("there is no optim.pt beside the checkpoint" if saved is None else f"its optim.pt is of step {saved['step']}"
                  if saved["step"] != a.start_step else "its optim.pt is from before 21 November (no generators, mix or error rates in it)"
                  if "rng" not in saved else "its optimizer's state does not fit this run's" if not restored else None)
+    # Stage-2 OOW adapt floor + Tier-3 turn-squeeze compensation (applied deterministically inside Batches by `step > second_at`, zero prefetch race):
+    # - short-turn held_long eval cannot see OOW difficulty, so keep passage/who/color/where >= 0.70x & recall >= 0.85x base weight
+    # - long OOW prompts squeeze ~45% of Stage-2 word_math turns & ~18% of mem_math turns, so compensate in Stage 2 only (Stage 1 untouched!)
+    if tasks.LONG_OOW > 0.0:
+        s2_min = torch.zeros_like(mix)
+        for i, (nm, _, _) in enumerate(TASKS):
+            if nm in ("passage", "who", "color", "where"):
+                s2_min[i] = 0.70 * mix[i]
+            elif nm == "recall":
+                s2_min[i] = 0.85 * mix[i]
+            elif nm == "word_math":
+                s2_min[i] = (5.0 / 3.0) * mix[i]
+            elif nm == "mem_math":
+                s2_min[i] = (5.0 / 4.0) * mix[i]
+        data.stage2_min = s2_min
     if a.adapt and old:
         why_mix = mix_fits(saved, mix, a.adapt_by) if a.start_step and exact is None else None
         if a.start_step and exact is None and why_mix is None:
@@ -1160,11 +1179,15 @@ def main(argv=None, carried=None):
             if not second and step > second_at:
                 second, had = True, model.c.near
                 model.c.near = reads_inside(a.near, cfg.expand, second, had)  # (read by `forward` at every call: nothing is built for it)
+                had_lex = model._lex_active
+                if cfg.lex_ent and not had_lex:
+                    model._lex_active = True
                 if a.reach:
                     held_out, errors = held_long, None  # the error rates so far are of the short chains' test
                 print(f"step {step}: the second stage." + f" Chains of thought of up to {a.reach} steps from here on, "
                       f"and the evaluation is of conversations that have them." * bool(a.reach)
-                      + " A token reads what its own chunk has written from here on." * (model.c.near and not had), flush=True)
+                      + " A token reads what its own chunk has written from here on." * (model.c.near and not had)
+                      + " LexEnt overlay active from here on." * (cfg.lex_ent and not had_lex), flush=True)
             # read from the batch on the CPU, in the loader's worker (`Scan`); the copies below are queued, not waited for
             used, rows, held, feeding = got["used"], got["rows"], got["held"], got["feeding"]  # (`feeding`: thoughts or places the next pass reads back)
             story, far = got["story"], got["far"]  # (`story`: for the swap's counts alone; `far`: the tokens whose chains go past the passes every token runs)

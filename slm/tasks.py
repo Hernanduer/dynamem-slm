@@ -2270,10 +2270,10 @@ def passage(w, apart=None):
     `valued`); in `t_exists` and `t_cond` the pass that matches has what it matches read back
     from the pass before. Which of the two layouts is better is NOT measured."""
     r = w.r
-    is_long = _want_long(w, 0.16)
-    if is_long and apart is None and r.random() < 0.24:
-        # Single-turn KV-in-long-prose bridge: 3-4 remember-style facts embedded early in long narrative prose
-        k_n = r.randint(3, 4)
+    is_long = _want_long(w, 0.20 if apart == "color" else 0.16 if apart else 0.18)
+    if (is_long and apart is None and r.random() < 0.22) or (w.long_oow > 0.0 and w.training and not is_long and apart is None and len(w.tok) and r.random() < 0.06):
+        # Single-turn multi-fact KV-in-prose bridge: both long (cross-512 / strictly-OOW) AND short in-chunk (fixes v14 in_chunk gap!)
+        k_n = r.randint(3, 4) if is_long else r.randint(2, 3)
         heads = r.sample(w.open("name", PEOPLE) if r.random() < 0.65 else w.open("word", WORDS), k_n)
         kv_attrs = ("pet", "color", "age", "pin")
         kv_pairs = []
@@ -2291,41 +2291,54 @@ def passage(w, apart=None):
             st = r.choice((
                 f"Remember that {hd}'s {at_k} is {vv}.",
                 f"Note that {hd} has {at_k} {vv}.",
+                f"Note that {hd}'s {at_k} is {vv}.",
                 f"For {hd}, the {at_k} is {vv}.",
                 f"Keep in mind that {hd}'s {at_k} is {vv}.",
                 f"The {at_k} for {hd} is {vv}.",
             ))
             kv_pairs.append((hd, at_k, vv, st))
             kv_sents.append(st)
-        avoid_kv = [x for hd, ak, vv, _ in kv_pairs for x in (hd, ak, vv)]
-        sents_kv, cmap_kv, want_oow_kv, max_p_kv = _wrap_long_sents(
-            w, kv_sents, q_toks_est=18, avoid=avoid_kv, allow_oow=True, oow_prob=0.78, scatter=True
-        )
-        hd0, ak0, vv0, st0 = kv_pairs[0]
+        qi = r.randrange(k_n)
+        hd0, ak0, vv0, st0 = kv_pairs[qi]
         q_kv = r.choice((
             f"What is {hd0}'s {ak0}?",
             f"What {ak0} does {hd0} have?",
             f"What was the {ak0} of {hd0}?",
             f"Do you remember {hd0}'s {ak0}?",
         ))
-        pr_kv = " ".join(sents_kv) + " " + q_kv
-        if len(w.tok.enc(pr_kv)) <= max_p_kv:
-            w._used_long = True
-            if not want_oow_kv:
-                # Cross-512w in-window: full pointer chain; strictly-OOW uses Pass-0 direct dM recall (like recall/far)!
-                si0 = cmap_kv[0]
-                s_off0 = sum(len(x) + 1 for x in sents_kv[:si0])
-                v_pos0 = sents_kv[si0].rindex(vv0)
+        if is_long:
+            avoid_kv = [x for hd, ak, vv, _ in kv_pairs for x in (hd, ak, vv)]
+            sents_kv, cmap_kv, want_oow_kv, max_p_kv = _wrap_long_sents(
+                w, kv_sents, q_toks_est=18, avoid=avoid_kv, allow_oow=True, oow_prob=0.78, scatter=True
+            )
+            pr_kv = " ".join(sents_kv) + " " + q_kv
+            if len(w.tok.enc(pr_kv)) <= max_p_kv:
+                w._used_long = True
+                if not want_oow_kv:
+                    si0 = cmap_kv[qi]
+                    s_off0 = sum(len(x) + 1 for x in sents_kv[:si0])
+                    v_pos0 = sents_kv[si0].rindex(vv0)
+                    sp_v0 = place(w, pr_kv, s_off0 + v_pos0, vv0)
+                    if sp_v0:
+                        think(w, [hd0, vv0], spots=[sp_v0, NOWHERE])
+                if want_oow_kv:
+                    # Queue 2 short Pass-0 direct dM follow-up queries on OTHER early KV facts (3x OOW density, 0 extra filler!)
+                    others_kv = [kv_pairs[j] for j in range(k_n) if j != qi]
+                    r.shuffle(others_kv)
+                    for hd_k, ak_k, vv_k, _ in others_kv[:2]:
+                        fq_k = r.choice((f"What is {hd_k}'s {ak_k}?", f"And what was the {ak_k} of {hd_k}?"))
+                        w.long_followups.append((fq_k, vv_k, None, None))
+                return pr_kv, say(vv0)
+            is_long = False
+        else:
+            pr_kv = " ".join(kv_sents) + " " + q_kv
+            if len(w.tok.enc(pr_kv)) <= ROOM:
+                s_off0 = sum(len(x) + 1 for x in kv_sents[:qi])
+                v_pos0 = kv_sents[qi].rindex(vv0)
                 sp_v0 = place(w, pr_kv, s_off0 + v_pos0, vv0)
                 if sp_v0:
                     think(w, [hd0, vv0], spots=[sp_v0, NOWHERE])
-            if want_oow_kv:
-                # Queue 2 short Pass-0 direct dM follow-up queries on OTHER early KV facts (3x OOW density, 0 extra filler!)
-                for hd_k, ak_k, vv_k, _ in kv_pairs[1:3]:
-                    fq_k = r.choice((f"What is {hd_k}'s {ak_k}?", f"And what was the {ak_k} of {hd_k}?"))
-                    w.long_followups.append((fq_k, vv_k, None, None))
-            return pr_kv, say(vv0)
-        is_long = False
+                return pr_kv, say(vv0)
     n = r.randint(5, 8) if is_long else r.randint(2, 5)
     n_ppl_pool = w.open("name", PEOPLE) if r.random() < 0.75 else w.open("word", PEOPLE)
     if is_long and len(n_ppl_pool) < n + 1:
@@ -2444,7 +2457,7 @@ def passage(w, apart=None):
         lost += [("who" if len(likes) > 1 else "", f"who likes {f}?", [f], False) for f in foods if f not in likes.values()][:1]
         lost = [x for x in lost if x[0] == (apart or "") and (apart or not x[1].startswith("who") or r.random() >= HARD)]  # in `passage` a "who" is rare either way
     there, away = [x for x in lost if x[3]], [x for x in lost if not x[3]]
-    if apart or (mine and r.random() < 0.6):
+    if apart or (mine and r.random() < (0.78 if is_long else 0.6)):
         if not mine:
             return None
         k = (0.15 if is_long else 1.0) if apart else (0.10 if is_long else 0.5)  # `passage` asks few who / what color / where questions that it does say; keep long/OOW turns ~95% positive retrieval so dM commits instead of punting to "it does not say"
@@ -2485,9 +2498,10 @@ def passage(w, apart=None):
             val = {k: (cmap_p[si], at_c) for k, (si, at_c) in val.items()}
             w._used_long = True
             if want_oow_pas:
-                # Queue 2-3 short Pass-0 direct dM follow-up turns querying DIFFERENT early facts from this same long OOW passage!
+                # Queue 2-3 short Pass-0 direct dM/LexEnt follow-up turns; prioritize core who/color/where facts!
                 cands_fu = [x for x in wh if x[1] != q and x[2] != "it does not say"]
                 r.shuffle(cands_fu)
+                cands_fu.sort(key=lambda x: 0 if x[1].startswith(("who ", "what color ", "where ")) else 1)
                 used_q = {q}
                 for _, fq, fa, _, _ in cands_fu:
                     if fq in used_q:
@@ -3785,7 +3799,7 @@ def _oow_pad_budget(w, core_toks, allow_oow=True, oow_prob=0.68):
     # Keep L=1024 compact (<=780 tok) so short-task turn throughput stays high; full <=1040 on L=2048/4096
     hi_oow = min(1040 if w.left >= 1200 else 780, w.left - 84)
     if allow_oow and hi_oow >= oow_min and r.random() < oow_prob:
-        cap_extra = (2 * chunk) if r.random() < 0.25 else chunk
+        cap_extra = (2 * chunk) if (w.left >= 1200 and r.random() < 0.42) else chunk
         extra = r.randint(0, min(cap_extra, max(0, hi_oow - oow_min)))
         target = min(hi_oow, oow_min + extra)
         return True, max(0, target - core_toks), min(1140, w.left - 64)
@@ -4575,12 +4589,12 @@ def t_rules_branch(w):
             items.append((fmt_rule("and", (x5, x6), x7, subj=q), ("and", (x5, x6), x7, False)))
 
         r.shuffle(items)
-        is_long_r = _want_long(w, 0.28)
+        is_long_r = _want_long(w, 0.50)
         room_r = room
         want_oow_r = False
         if is_long_r:
             avoid_r = list(people) + list(props)
-            if r.random() < 0.38:
+            if r.random() < 0.55:
                 # v13b symmetric competing-polarity 2-rule OOW deduction:
                 # 2-3 early OOW facts (shuffled so person 0 isn't always first!) + filler + BOTH positive & negative rules for `goal` in-window!
                 # Forces dM to bind specific `person -> trait` (not just facts[0]!) and route Pass 0 into the matching rule polarity.
@@ -4796,7 +4810,7 @@ def t_rules_branch(w):
                         fq_r = r.choice((f"What is {cap(p_nm)}?", f"What trait does {cap(p_nm)} have?"))
                         fa_r = p_pr
                     w.long_followups.append((fq_r, fa_r, None, None))
-                    if len(w.long_followups) >= 2:
+                    if len(w.long_followups) >= (3 if w.left >= 760 else 2):
                         break
             think(w, steps, spots=spots)
             return prompt, say(answer)
@@ -5006,8 +5020,8 @@ def t_world_track(w):
                 holder.pop(obj, None)
                 dropped[obj] = (p_low, loc[p_low], len(sents) - 1, 0, p_cap, loc_src[p_low][0], loc_src[p_low][1])
 
-            is_long_a = _want_long(w, 0.32)
-            clean_oow_rooms = bool(is_long_a and r.random() < 0.30)
+            is_long_a = _want_long(w, 0.55)
+            clean_oow_rooms = bool(is_long_a and r.random() < 0.40)
             if clean_oow_rooms:
                 # v14 multi-entity OOW room binding: 3 distinct people placed via varied movement/init verbs (matches oow_probe room_gap!)
                 order_p = [0, 1, 2]
@@ -5403,7 +5417,7 @@ def t_world_track(w):
                 rem_hist[src] = [("empty", si, v_off, vw, src_off, src)]
                 last_empty[src] = (si, v_off, vw, src_off, src)
 
-        is_long_b = _want_long(w, 0.32)
+        is_long_b = _want_long(w, 0.55)
         room_b = room
         want_oow_b = False
         if is_long_b:
@@ -5411,7 +5425,7 @@ def t_world_track(w):
             # Normalize trailing comma separators before wrapping so prose filler flows cleanly between sentences
             segs = [(s_txt, ". ") for s_txt, _ in segs]
             seg_sents = [s_txt + "." for s_txt, _ in segs]
-            if n_ops >= 1 and r.random() < 0.40:
+            if n_ops >= 1 and r.random() < 0.35:
                 # Split mode: initial container states strictly OOW in chunk 0 + filler + late in-window ops!
                 init_s, op_s = seg_sents[:n_c], seg_sents[n_c:]
                 op_toks = len(w.tok.enc(" ".join(op_s) + " "))
@@ -5425,7 +5439,7 @@ def t_world_track(w):
                 segs = [(s.rstrip("."), ". ") for s in wrap_i] + [(s.rstrip("."), ". ") for s in op_s]
             else:
                 wrap_all, cmap_b, want_oow_b, room_b = _wrap_long_sents(
-                    w, seg_sents, q_toks_est=20, avoid=avoid_b, allow_oow=True, oow_prob=0.78, scatter=False
+                    w, seg_sents, q_toks_est=20, avoid=avoid_b, allow_oow=True, oow_prob=0.88, scatter=False
                 )
                 segs = [(s.rstrip("."), ". ") for s in wrap_all]
             state = {kk: [(it_n, cmap_b[si], ioff, koff) for it_n, si, ioff, koff in vs] for kk, vs in state.items()}
@@ -5590,10 +5604,10 @@ def t_world_track(w):
                         new_chains_b.append((at_c, st_c, sp_c))
                 chains = new_chains_b
             if want_oow_b and q_kind == "list":
-                # Queue 2 short Pass-0 direct dM follow-up container queries on DIFFERENT containers!
+                # Queue 2-3 short Pass-0 direct dM follow-up container queries on DIFFERENT containers!
                 other_ks = [kk for kk in keys if kk != k]
                 r.shuffle(other_ks)
-                for k2 in other_ks[:2]:
+                for k2 in other_ks[:(3 if w.left >= 760 else 2)]:
                     fq2 = f"What does {c_label[k2]} contain?"
                     h2 = state[k2]
                     fa2 = "nothing" if not h2 else " and ".join(f"the {x[0]}" for x in h2)
@@ -6418,7 +6432,7 @@ def t_story_pick(w):
     room = _room(w)
     use_v13_long = w.long_oow > 0.0
     if use_v13_long:
-        long_dm = _want_long(w, 0.45, min_left=360)
+        long_dm = _want_long(w, 0.55, min_left=360)
     else:
         long_dm = bool(w.training and REACH > STEPS and len(w.tok) and w.at and w.left >= 380 and r.random() < 0.50)
     tries = 0

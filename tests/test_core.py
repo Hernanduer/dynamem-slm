@@ -4984,3 +4984,9 @@ def test_lex_ent_overlay_zero_init_parity_and_swap():
         m_w.tok = Vocab(["sun", "is", "yellow"])
         m_g = grow(m_w, ["moon", "pale"])
         assert m_g.n_params() == m_w.n_params() and m_g.c.lex_ent == 64
+
+        # 7. v15 Stage-1 _lex_active=False bypass returns bit-exact base output with lex_dM=None
+        m._lex_active = False
+        y_byp, st_byp = m(idx, overlay=True)
+        assert torch.allclose(y_byp, y_init, atol=1e-12) and st_byp.get("lex_dM") is None
+        m._lex_active = True

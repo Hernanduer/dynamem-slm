@@ -523,6 +523,7 @@ class SLM(nn.Module):
                 nn.init.constant_(blk.agate.bias, 4.0)
         if c.lex_ent:  # v14: pre-loop signed-CountSketch lexical entity overlay (made last so base weight init/RNG stay untouched, o_ent = 0.0)
             self.lex_ent = LexEntOverlay(c.d, c.dv, K=c.lex_ent)
+        self._lex_active = True  # v15: set False during Stage 1 (--lex-ent-stage2) to prevent story-only drift before LONG_OOW activates
 
     @property
     def tok(self):
@@ -1755,7 +1756,7 @@ class SLM(nn.Module):
         D, top = c.max_loops, c.top
         x, cis, v0 = self._open(idx, cis, keep_v=True)
         lex_dM = None
-        if c.lex_ent and overlay:
+        if c.lex_ent and overlay and self._lex_active:
             x, lex_dM = self.lex_ent(
                 idx, x, C, keep_last=not deep,
                 quick_prep=self.quick_lex_prep if deep else None,

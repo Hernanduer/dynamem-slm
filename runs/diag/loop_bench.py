@@ -23,6 +23,7 @@ Usage:
 import argparse
 import json
 import math
+import os
 import random
 import time
 from collections import Counter, defaultdict
@@ -40,7 +41,8 @@ from slm.model import SLM, load
 from slm.stories import Corpus
 from slm.tok import ASST, BOS, EOT, LOAD, PAD, USER
 
-ROOT = Path("/home/lucas/agents/slm")
+_DFLT = Path(__file__).resolve().parent.parent.parent
+ROOT = Path(os.environ.get("SLM_ROOT") or (_DFLT if (_DFLT / "data").exists() else "/home/lucas/agents/slm"))
 HELD_JSON = ROOT / "data/mix/mix5-held.json"
 BENCH_DIR = ROOT / "data/bench"
 OPEN_SRCS = ("tinystories", "simplestories", "boolq", "esnli", "qasc", "squad2", "helen-textbook", "cosmopedia")

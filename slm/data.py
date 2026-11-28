@@ -46,6 +46,7 @@ class Batches(IterableDataset):
         self.mix_at = torch.tensor([start], dtype=torch.int64).share_memory_()
         self.every = 0      # train.py: --eval-every where the mix adapts (0: the mix never changes)
         self.stage2 = None  # train.py: (the step after which the second stage begins, its reach)
+        self.stage2_min = None  # v15: per-task Stage-2 floor (applied deterministically by step > stage2[0], zero prefetch race)
 
     def __iter__(self):
         info = get_worker_info()
@@ -64,7 +65,8 @@ class Batches(IterableDataset):
                 n = min(n, 1024)  # a story is a few hundred tokens; longer rows add nothing
                 convs = [story_conv(r, self.stories, n, self.tok) for _ in range(self.tokens // n)]
             else:
-                cum = list(accumulate(self.mix.tolist()))
+                w_mix = torch.maximum(self.mix, self.stage2_min) if (second and self.stage2_min is not None) else self.mix
+                cum = list(accumulate(w_mix.tolist()))
                 convs = [conversation(r, n, self.chunk, self.tok, cum, narrow=tasks.NARROW, near=tasks.NEAR,
                                       follow=tasks.FOLLOW_RATE, prose_cmp=tasks.PROSE_CMP, varied_body=tasks.VARIED_BODY,
                                       long_oow=tasks.LONG_OOW) for _ in range(self.tokens // n)]  # some about a few things only
