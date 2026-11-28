@@ -2447,7 +2447,7 @@ def passage(w, apart=None):
     if apart or (mine and r.random() < 0.6):
         if not mine:
             return None
-        k = 1 if apart else 0.5  # `passage` asks few who / what color / where questions that it does say: fewer of these too
+        k = (0.15 if is_long else 1.0) if apart else (0.10 if is_long else 0.5)  # `passage` asks few who / what color / where questions that it does say; keep long/OOW turns ~95% positive retrieval so dM commits instead of punting to "it does not say"
         unsaid = r.choice(there) if there and r.random() < k * UNSAID[0] else r.choice(away) if away and r.random() < k * UNSAID[1] else None
         if unsaid:
             (_, q, steps, _), a, about = unsaid, "it does not say", NOWHERE
@@ -3772,47 +3772,70 @@ def _want_long(w, prob, min_left=320):
 
 
 def _oow_pad_budget(w, core_toks, allow_oow=True, oow_prob=0.68):
-    """Compute `(want_oow, post_fill_toks, max_prompt)` using exact `(pos, chunk)` chunk geometry so
-    strictly-OOW turns ALWAYS cross at least two chunk boundaries (`pos + core_toks + 1 < base`)."""
+    """Compute `(want_oow, post_fill_toks, max_prompt)` using exact `(pos, chunk)` chunk geometry:
+      - When `want_oow=True` (`allow_oow=True`), crosses at least two chunk boundaries (`pos + core_toks + 1 < base`).
+      - When `want_oow=False` (always for `allow_oow=False`), strictly respects `inwin_max = (c_start + 2)*chunk - pos - 36`
+        subtracting `pos % chunk` so early core facts NEVER accidentally scroll out of the 2-chunk window."""
     r = w.r
     pos, chunk = w.at
+    c_start = (pos + 1) // chunk
+    inwin_max = min((c_start + 2) * chunk - pos - 36, w.left - 36)
     c_ev = (pos + core_toks + 1) // chunk
     oow_min = (c_ev + 2) * chunk - pos + 20
-    hi_oow = min(1060, w.left - 84)
+    # Keep L=1024 compact (<=780 tok) so short-task turn throughput stays high; full <=1040 on L=2048/4096
+    hi_oow = min(1040 if w.left >= 1200 else 780, w.left - 84)
     if allow_oow and hi_oow >= oow_min and r.random() < oow_prob:
-        extra = r.randint(0, min(2 * chunk, max(0, hi_oow - oow_min)))
+        cap_extra = (2 * chunk) if r.random() < 0.25 else chunk
+        extra = r.randint(0, min(cap_extra, max(0, hi_oow - oow_min)))
         target = min(hi_oow, oow_min + extra)
         return True, max(0, target - core_toks), min(1140, w.left - 64)
-    lo_c = chunk + 24
-    hi_c = min(2 * chunk - 44, w.left - 44)
-    if hi_c < lo_c:
-        target = max(core_toks, hi_c)
-    else:
-        target = r.randint(lo_c, hi_c)
-    return False, max(0, target - core_toks), min(2 * chunk - 28, w.left - 32)
+    lo_c = chunk + 20
+    hi_c = inwin_max - 12
+    if hi_c < lo_c or hi_c <= core_toks:
+        return False, 0, max(ROOM, inwin_max)
+    target = r.randint(max(lo_c, core_toks), hi_c)
+    return False, max(0, target - core_toks), max(ROOM, inwin_max)
 
 
 def _wrap_long_sents(w, core_sents, q_toks_est=24, avoid=(), allow_oow=True, oow_prob=0.68, scatter=True):
     """Embed `core_sents` into a long cross-chunk or strictly-OOW narrative prompt with varied needle placement
     (65% early, 20% mid-early, 15% scattered across early paragraphs) while keeping every core sentence's
-    exact new index in `core_map` and mathematically guaranteeing strict OOW when `want_oow=True`."""
+    exact new index in `core_map`, guaranteeing strict OOW when `want_oow=True`, and mathematically guaranteeing
+    strict 2-chunk in-window safety (zero accidental OOW pointer wipes!) whenever `want_oow=False`."""
     r, tok = w.r, w.tok
+    pos, chunk = w.at
+    c_start = (pos + 1) // chunk
+    inwin_max = min((c_start + 2) * chunk - pos - 36, w.left - 36)
+    raw_core = len(tok.enc(" ".join(core_sents) + " "))
+
+    # Decide OOW vs in-window headroom BEFORE adding any `pre`/`inter` filler so `allow_oow=False` can NEVER overflow `inwin_max`!
+    c_ev_raw = (pos + raw_core + 1) // chunk
+    oow_min_raw = (c_ev_raw + 2) * chunk - pos + 20
+    hi_oow_raw = min(1040 if w.left >= 1200 else 780, w.left - 84)
+    can_oow = bool(allow_oow and hi_oow_raw >= oow_min_raw)
+    if not can_oow and inwin_max < max(chunk + 16, raw_core + q_toks_est + 28):
+        # Not enough in-window headroom at this chunk offset -> leave turn unwrapped so pointers stay 100% in-window!
+        return list(core_sents), {i: i for i in range(len(core_sents))}, False, max(ROOM, inwin_max)
+
+    room_for_pre = can_oow or (inwin_max - raw_core - q_toks_est >= 84)
     pos_roll = r.random()
     pre = []
-    if pos_roll < 0.65:
+    if room_for_pre and pos_roll < 0.65:
         n_pre = r.choice((0, 0, 1, 2))
         if n_pre:
             pre = _oow_filler_sents(r, tok, n_pre * 20, avoid)[:n_pre]
         inter = False
-    elif pos_roll < 0.85:
-        n_pre = r.randint(2, 4)
+    elif room_for_pre and pos_roll < 0.85:
+        n_pre = r.randint(2, 4) if can_oow else r.randint(1, 2)
         pre = _oow_filler_sents(r, tok, n_pre * 20, avoid)[:n_pre]
         inter = False
-    else:
+    elif room_for_pre:
         n_pre = r.choice((0, 1))
         if n_pre:
             pre = _oow_filler_sents(r, tok, n_pre * 20, avoid)[:n_pre]
         inter = scatter and len(core_sents) >= 3
+    else:
+        inter = False
 
     sents = list(pre)
     core_map = {}
@@ -3824,15 +3847,22 @@ def _wrap_long_sents(w, core_sents, q_toks_est=24, avoid=(), allow_oow=True, oow
 
     core_end_toks = len(tok.enc(" ".join(sents) + " "))
     want_oow, post_need, max_prompt = _oow_pad_budget(w, core_end_toks, allow_oow=allow_oow, oow_prob=oow_prob)
+    if not want_oow and core_end_toks + q_toks_est + 12 > inwin_max:
+        # Pre/inter pushed close to the 2-chunk boundary -> fall back cleanly to raw core sentences
+        sents = list(core_sents)
+        core_map = {i: i for i in range(len(core_sents))}
+        core_end_toks = raw_core
+        post_need = max(0, (inwin_max - 12) - core_end_toks)
+        max_prompt = max(ROOM, inwin_max)
     post_fill_target = max(0, post_need - q_toks_est)
     n_base = len(sents)
     if post_fill_target > 0:
         sents.extend(_oow_filler_sents(r, tok, post_fill_target, avoid))
-    # Trim any trailing overshoot so callers never spin retrying `len(tok.enc(prompt)) > max_prompt`
-    cap_body = max_prompt - q_toks_est - 16
+    # Trim any trailing overshoot so callers stay strictly inside `max_prompt` (and `inwin_max` when `not want_oow`)
+    cap_body = (inwin_max if not want_oow else max_prompt) - q_toks_est - 12
     while len(sents) > n_base and len(tok.enc(" ".join(sents) + " ")) > cap_body:
         sents.pop()
-    return sents, core_map, want_oow, max_prompt
+    return sents, core_map, want_oow, (max(ROOM, inwin_max) if not want_oow else max_prompt)
 
 
 def _make_oow_followup_turn(tid, prompt, answer, steps, tok, fs_files, spots=None):
@@ -4550,7 +4580,36 @@ def t_rules_branch(w):
         want_oow_r = False
         if is_long_r:
             avoid_r = list(people) + list(props)
-            if r.random() < 0.65:
+            if r.random() < 0.38:
+                # v13b symmetric competing-polarity 2-rule OOW deduction:
+                # 2-3 early OOW facts (shuffled so person 0 isn't always first!) + filler + BOTH positive & negative rules for `goal` in-window!
+                # Forces dM to bind specific `person -> trait` (not just facts[0]!) and route Pass 0 into the matching rule polarity.
+                yes_2r = r.random() < 0.5
+                p0_a, p1_a = (a, b) if yes_2r else (b, a)
+                f_items = [
+                    (f"{p} is {p0_a}.", ("fact", people[0], p0_a, False)),
+                    (f"{q} is {p1_a}.", ("fact", people[1], p1_a, False)),
+                ]
+                if len(people) >= 3:
+                    f_items.append((f"{cap(people[2])} is {c}.", ("fact", people[2], c, False)))
+                r.shuffle(f_items)
+                r_items = [
+                    (fmt_rule("1", (a,), goal, neg=False), ("1", (a,), goal, False)),
+                    (fmt_rule("1", (b,), goal, neg=True), ("1", (b,), goal, True)),
+                ]
+                r.shuffle(r_items)
+                base_ans = "yes" if yes_2r else "no"
+                mode = "yes_1hop" if yes_2r else "no_1hop"
+                dist_props = set()
+                r_toks = len(w.tok.enc(" ".join(s for s, _ in r_items) + " "))
+                wrap_f, cmap_r, want_oow_r, room_r = _wrap_long_sents(
+                    w, [s for s, _ in f_items], q_toks_est=r_toks + 18, avoid=avoid_r, allow_oow=True, oow_prob=0.92, scatter=False
+                )
+                new_items = [(s_f, ("fill", "", "", False)) for s_f in wrap_f]
+                for old_i, it_m in enumerate(f_items):
+                    new_items[cmap_r[old_i]] = it_m
+                items = new_items + r_items
+            elif r.random() < 0.55:
                 # Strictly-OOW base facts in chunk 0 + prose filler + in-window rules & query (dM -> loop bridge!)
                 f_items = [x for x in items if x[1][0] == "fact"]
                 r_items = [x for x in items if x[1][0] != "fact"]
@@ -5802,7 +5861,7 @@ def t_grid_steps(w):
                     edge_items.append((s, None, None, None, False, 0, 0, 0, ""))
 
         r.shuffle(edge_items)
-        is_long_g = _want_long(w, 0.14)
+        is_long_g = _want_long(w, 0.08)
         room_g = room
         if is_long_g:
             avoid_g = list(raw_ents)
@@ -6215,7 +6274,7 @@ def t_rel_compose(w):
             )), []))
 
         r.shuffle(sent_items)
-        is_long_rc = _want_long(w, 0.14)
+        is_long_rc = _want_long(w, 0.08)
         room_rc = room
         if is_long_rc:
             avoid_rc = list(names_low) + list(extras_low)

@@ -690,7 +690,7 @@ def test_v13_long_oow_expansion():
                     new_t = F.pad(turn_id[:, 1:] != turn_id[:, :-1], (1, 0), value=True)
                     my_start = torch.where(new_t, pos_idx, 0).cummax(1).values
                     pred_base = (((pos_idx - 1).clamp(min=0) // chunk) - 1).clamp(min=0) * chunk
-                    oow_vec = (turn_id > 0) & (my_start < pred_base)
+                    oow_vec = (turn_id > 0) & ((my_start + 1) < pred_base)
                     last_oow_pos = torch.where(oow_vec, pos_idx, -10000).cummax(1).values
                     last_oow_tid = tid_t.gather(1, last_oow_pos.clamp(min=0))
                     oow_fu = (turn_id > 0) & (pos_idx - last_oow_pos <= 180) & (tid_t == last_oow_tid) & (my_start >= last_oow_pos)
@@ -698,7 +698,7 @@ def test_v13_long_oow_expansion():
                     for t in conv.turns:
                         for k_t in range(len(t.toks)):
                             p_abs = cur_p + k_t
-                            exp = cur_p < max(((p_abs - 1) // chunk) - 1, 0) * chunk
+                            exp = (cur_p + 1) < max(((p_abs - 1) // chunk) - 1, 0) * chunk
                             assert bool(oow_vec[0, p_abs].item()) == exp, (cur_p, p_abs, chunk)
                         cur_p += len(t.toks)
                     assert (oow_vec | oow_fu).sum() >= oow_vec.sum()
@@ -715,6 +715,72 @@ def test_v13_long_oow_expansion():
     assert len(oow_fams) >= 4, f"expected >=4 task families in OOW turns, got {oow_fams}"
     # Long-turn token share must stay lean (<40%) so core short tasks and mem/far are never starved
     assert 0.08 <= long_toks / max(tot_toks, 1) <= 0.40, (long_toks, tot_toks)
+
+
+def test_v13b_no_story_oow_distortion_and_no_accidental_oow_wipes():
+    """Regression tests for the two v13 bugs fixed in v13b:
+      1. `train.oow_loss_weights` MUST leave STORY batches (`tid == story_tid`) 100% untouched
+         (hard == 1.0 and ctx_w == ctx_weight even on 1024-token stories).
+      2. `allow_oow=False` tasks (`grid_steps`, `rel_compose`, `deref*`, `chain*`, `every`) MUST NEVER
+         accidentally scroll their prompt start outside the 2-chunk window (`pos + 1 >= base`) regardless
+         of `pos % chunk`."""
+    import torch
+    import train as TR
+
+    tok = Vocab(WORDS_16K_PATH.read_text().split()) if WORDS_16K_PATH.exists() else WORDS_4K
+    story_tid = T.KINDS.index("story")
+
+    # 1. Story batch invariance under oow_weight=3.5 and oow_ctx_norm=True
+    L = 1024
+    conv_s = torch.zeros((2, 4, L), dtype=torch.long)
+    conv_s[:, 0, :] = 10  # non-PAD tokens
+    conv_s[:, 1, 200:] = 1  # mask==1 after a 200-tok prompt (>128)
+    conv_s[:, 2, :] = story_tid
+    conv_s[:, 3, 1:800] = 1   # long >512 story turn
+    conv_s[:, 3, 800:] = 2    # second turn within 180 tok of turn 1
+    hard0 = torch.ones((2, L), dtype=torch.float32)
+    hard1, ctx1 = TR.oow_loss_weights(conv_s, hard0, 0.1, 256, 3.5, True, story_tid)
+    assert torch.equal(hard1, hard0), "oow_weight distorted a STORY batch!"
+    assert ctx1 == 0.1 if isinstance(ctx1, float) else bool((ctx1 == 0.1).all()), "oow_ctx_norm distorted a STORY batch!"
+
+    # Also verify mixed/task batch DOES trigger oow_weight & oow_ctx_norm on true OOW task turns
+    conv_t = conv_s.clone()
+    conv_t[:, 2, :] = T.KINDS.index("passage")
+    hard_t, ctx_t = TR.oow_loss_weights(conv_t, hard0, 0.1, 256, 3.5, True, story_tid)
+    assert float(hard_t[:, 600:].max()) == 3.5, "oow_weight failed to boost true OOW task turn"
+    assert float(hard_t[:, 820].max()) == 3.5, "oow_weight failed to boost OOW follow-up turn"
+    assert float(ctx_t[:, 50].min()) < 0.05, "oow_ctx_norm failed to normalize long task prompt"
+
+    # 2. Zero accidental OOW starts on allow_oow=False tasks across 60 Stage-2 conversations
+    no_oow_tasks = {"grid_steps", "rel_compose", "deref", "deref_multi", "deref_alike",
+                    "chain", "chain_multi", "chain_and", "chain_not", "every"}
+    cum = T.boosted({**{t[0]: 1 for t in T.TASKS}, "grid_steps": 10, "rel_compose": 10, "deref_multi": 6, "chain_multi": 6})
+    T.REACH = 24
+    T.FIT = 24
+    checked_no_oow = 0
+    try:
+        for L_c in (1024, 2048):
+            for si in range(30):
+                conv = T.conversation(
+                    random.Random(f"v13b-inwin-{L_c}-{si}"), L_c, 256, tok, cum,
+                    narrow=T.NARROW, near=T.NEAR, follow=T.FOLLOW_RATE,
+                    prose_cmp=T.PROSE_CMP, varied_body=T.VARIED_BODY, long_oow=1.0,
+                )
+                pos = 1
+                for t in conv.turns:
+                    name = T.task_name(t.tid)
+                    if name in no_oow_tasks:
+                        checked_no_oow += 1
+                        pred_end = pos + len(t.toks) - 2
+                        base = max((pred_end // 256) - 1, 0) * 256
+                        assert pos + 1 >= base, (
+                            f"Accidental OOW on allow_oow=False task {name}: pos={pos}, len={len(t.toks)}, base={base}"
+                        )
+                    pos += len(t.toks)
+    finally:
+        T.REACH = T.STEPS
+        T.FIT = None
+    assert checked_no_oow >= 100, checked_no_oow
 
 
 

@@ -54,6 +54,39 @@ from slm.tasks import KINDS, OVERLAY_ONLY, SLOTS, STEPS, TASKS, TRAIN, unpack
 from slm.tok import PAD, VOCAB, Vocab
 
 
+def oow_loss_weights(conv, hard, ctx_weight, chunk, oow_weight, oow_ctx_norm, story_tid):
+    """Compute v13b `(hard, ctx_w)` for long/strictly-OOW task turns while leaving story batches (`tid == story_tid`)
+    100% untouched (both `hard` and `ctx_w` stay bit-exact to base training on open text)."""
+    ctx_w = ctx_weight
+    if oow_weight <= 0.0 and not oow_ctx_norm:
+        return hard, ctx_w
+    tid = conv[:, 2].long()
+    turn_id = conv[:, 3].long()
+    is_task = (turn_id > 0) & (tid != story_tid)
+    pos_idx = torch.arange(turn_id.shape[1], device=turn_id.device)[None, :].expand_as(turn_id)
+    new_t = F.pad(turn_id[:, 1:] != turn_id[:, :-1], (1, 0), value=True)
+    my_start = torch.where(new_t, pos_idx, 0).cummax(1).values
+    if oow_weight > 0.0:
+        pred_base = (((pos_idx - 1).clamp(min=0) // chunk) - 1).clamp(min=0) * chunk
+        # First prompt token sits at `my_start + 1` (after `<user>`), matching `pos + 1 < base` in `slm.tasks`
+        oow_long = is_task & ((my_start + 1) < pred_base)
+        # Also boost short follow-up turns immediately following an OOW long turn (same task id, <=180 tok after OOW turn end)
+        last_oow_pos = torch.where(oow_long, pos_idx, -10000).cummax(1).values
+        last_oow_tid = tid.gather(1, last_oow_pos.clamp(min=0))
+        oow_fu = is_task & (pos_idx - last_oow_pos <= 180) & (tid == last_oow_tid) & (my_start >= last_oow_pos)
+        oow_turn = oow_long | oow_fu
+        hard = torch.where(oow_turn, hard.clamp(min=oow_weight), hard)
+    if oow_ctx_norm:
+        # Normalize read-only prompt LM weight on long task turns (>128 tok) so a 700-tok OOW prompt
+        # gets the same ~12.8 total prompt LM weight as a 128-tok prompt (0 open-text drift, stronger OOW ratio)
+        T_len = turn_id.shape[1]
+        end_t = F.pad(turn_id[:, :-1] != turn_id[:, 1:], (0, 1), value=True)
+        my_end = (T_len - 1) - torch.where(end_t, (T_len - 1) - pos_idx, 0).flip(1).cummax(1).values.flip(1)
+        t_len = (my_end - my_start + 1).clamp(min=1).float()
+        ctx_w = ctx_weight * torch.where(is_task & (t_len > 128.0), 128.0 / t_len, 1.0)
+    return hard, ctx_w
+
+
 def remix(score, before=None, lo=0.3, hi=5.0):
     """How to shift the task mix after an evaluation. -> (each task's error rate, each task's
     weight multiplier): its error over the mean error of the standard mix, within [lo, hi].
@@ -1030,6 +1063,7 @@ def main(argv=None, carried=None):
         unseen = as_tensor(fixed_convs(65536 // max(a.lens), max(a.lens), cfg.chunk, "unseen", tok), max(a.lens), cfg.chunk)
         tasks.SPLIT = "train"  # before any loader starts: the training stream never asks those pairs
     overlay_only = torch.tensor(OVERLAY_ONLY, device=dev)
+    story_tid = KINDS.index("story")
     assert not a.stories or Path(a.stories).exists(), f"no stories at {a.stories}: give --stories PATH, or --stories '' to train on the tasks alone"
     stories = Corpus(a.stories) if a.stories else None
     if stories:
@@ -1145,29 +1179,7 @@ def main(argv=None, carried=None):
                 thoughts, sheets = (plan.remap(t) if had else t for t, had in ((thoughts, got["thinks"]), (sheets, len(held))))
                 tally[int(story)] += torch.stack([t.float() for t in (words.new_ones(()), plan.real.sum(), plan.eligible.sum(), words, (idx >= VOCAB + len(tok)).sum())])
             hard = torch.where(torch.isin(tid, overlay_only), a.far_weight, 1.0)
-            ctx_w = a.ctx_weight
-            if a.oow_weight > 0.0 or a.oow_ctx_norm:
-                turn_id = conv[:, 3].long()
-                pos_idx = torch.arange(turn_id.shape[1], device=dev)[None, :].expand_as(turn_id)
-                new_t = F.pad(turn_id[:, 1:] != turn_id[:, :-1], (1, 0), value=True)
-                my_start = torch.where(new_t, pos_idx, 0).cummax(1).values
-                if a.oow_weight > 0.0:
-                    pred_base = (((pos_idx - 1).clamp(min=0) // cfg.chunk) - 1).clamp(min=0) * cfg.chunk
-                    oow_long = (turn_id > 0) & (my_start < pred_base)
-                    # Also boost short follow-up turns immediately following an OOW long turn (same task id, <=180 tok after OOW turn end)
-                    last_oow_pos = torch.where(oow_long, pos_idx, -10000).cummax(1).values
-                    last_oow_tid = tid.gather(1, last_oow_pos.clamp(min=0))
-                    oow_fu = (turn_id > 0) & (pos_idx - last_oow_pos <= 180) & (tid == last_oow_tid) & (my_start >= last_oow_pos)
-                    oow_turn = oow_long | oow_fu
-                    hard = torch.where(oow_turn, hard.clamp(min=a.oow_weight), hard)
-                if a.oow_ctx_norm:
-                    # Normalize read-only prompt LM weight on long task turns (>128 tok) so a 700-tok OOW prompt
-                    # gets the same ~12.8 total prompt LM weight as a 128-tok prompt (0 open-text drift, 5x stronger OOW ratio!)
-                    T_len = turn_id.shape[1]
-                    end_t = F.pad(turn_id[:, :-1] != turn_id[:, 1:], (0, 1), value=True)
-                    my_end = (T_len - 1) - torch.where(end_t, (T_len - 1) - pos_idx, 0).flip(1).cummax(1).values.flip(1)
-                    t_len = (my_end - my_start + 1).clamp(min=1).float()
-                    ctx_w = a.ctx_weight * torch.where((turn_id > 0) & (t_len > 128.0), 128.0 / t_len, 1.0)
+            hard, ctx_w = oow_loss_weights(conv, hard, a.ctx_weight, cfg.chunk, a.oow_weight, a.oow_ctx_norm, story_tid)
             weight = (mask * hard + ctx_w * (1 - mask)) * (idx != PAD)
             if a.swap:  # a swapped word where a row first shows it is no target, not even at --ctx-weight: nothing before it says what it is
                 weight = weight * ~plan.blind

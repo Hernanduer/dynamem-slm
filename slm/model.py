@@ -418,20 +418,18 @@ class SLM(nn.Module):
                     bands.append(torch.sin(a_b))
                 self.register_buffer("_pt_pos_basis", torch.stack(bands, -1), persistent=False)  # (2C, 8)
             if c.point_span and c.point_span_mono:
-                # v13 non-oscillating multi-scale monotonic span basis (8 channels, +0 extra weights):
-                # exact d==0 indicator + 5 exponential decay scales (tau=1.5, 4, 12, 36, 128) + smooth log & linear slopes.
+                # v13b smooth centered multi-scale monotonic span basis (8 channels, +0 extra weights):
+                # 6 smooth exponential decays (tau=1.0, 2.5, 6, 16, 48, 144) + log & linear slopes,
+                # mapped to [-0.75, +0.75] so row norms & SVD conditioning match Fourier without oscillation or a d==0 spike.
                 d_idx = torch.arange(2 * c.chunk, dtype=torch.float32)
                 d_lin = d_idx / float(2 * c.chunk)
                 d_log = torch.log1p(d_idx) / math.log(2 * c.chunk + 1.0)
                 span_bands = [
-                    (d_idx == 0).to(torch.float32),
-                    torch.exp(-d_idx / 1.5),
-                    torch.exp(-d_idx / 4.0),
-                    torch.exp(-d_idx / 12.0),
-                    torch.exp(-d_idx / 36.0),
-                    torch.exp(-d_idx / 128.0),
-                    d_log,
-                    d_lin,
+                    0.75 * (2.0 * torch.exp(-d_idx / tau) - 1.0)
+                    for tau in (1.0, 2.5, 6.0, 16.0, 48.0, 144.0)
+                ] + [
+                    0.75 * (2.0 * d_log - 1.0),
+                    0.75 * (2.0 * d_lin - 1.0),
                 ]
                 self.register_buffer("_pt_span_basis", torch.stack(span_bands, -1), persistent=False)  # (2C, 8)
             assert not c.point_span_mono or c.point_span, "point_span_mono requires point_span=True"
