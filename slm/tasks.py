@@ -2454,7 +2454,7 @@ def passage(w, apart=None):
         else:
             while True:
                 _, q, a, steps, about = r.choice(mine)
-                if apart or not (q.startswith("who") and r.random() < HARD):  # a "who" with one candidate
+                if apart or is_long or not (q.startswith("who") and r.random() < HARD):  # a "who" with one candidate (keep balanced on OOW)
                     break
     else:  # yes or no: half are true; a false one takes what the passage says of another
         kinds = [(d, ask, kind) for d, ask, kind in ((color, "is the {0} {1}?", "color"), (owner, "does {1} have the {0}?", "owner"),
@@ -4781,7 +4781,7 @@ def t_rules_branch(w):
                     # Strictly-OOW base fact: skip wasted Pass-0 `[people[0]]/NOWHERE` so Pass 0 recalls `f_prop` directly from dM and points at in-window rule!
                     steps, spots = steps[1:], spots[1:]
             if want_oow_r:
-                # Queue 2 short Pass-0 direct dM follow-up base-fact checks so write gate g opens sharply on ALL early trait facts!
+                # Queue 2-3 short Pass-0 direct dM/LexEnt follow-up base-fact checks (50% forward person->trait, 50% backward trait->person)
                 pos_facts = [(meta[1], meta[2]) for _, meta in items if meta[0] == "fact" and not meta[3]]
                 seen_pf = set()
                 r.shuffle(pos_facts)
@@ -4789,8 +4789,13 @@ def t_rules_branch(w):
                     if p_nm in seen_pf:
                         continue
                     seen_pf.add(p_nm)
-                    fq_r = r.choice((f"What is {cap(p_nm)}?", f"What trait does {cap(p_nm)} have?"))
-                    w.long_followups.append((fq_r, p_pr, None, None))
+                    if r.random() < 0.50:
+                        fq_r = r.choice((f"Who is {p_pr}?", f"Which person is {p_pr}?"))
+                        fa_r = cap(p_nm)
+                    else:
+                        fq_r = r.choice((f"What is {cap(p_nm)}?", f"What trait does {cap(p_nm)} have?"))
+                        fa_r = p_pr
+                    w.long_followups.append((fq_r, fa_r, None, None))
                     if len(w.long_followups) >= 2:
                         break
             think(w, steps, spots=spots)
@@ -5001,34 +5006,42 @@ def t_world_track(w):
                 holder.pop(obj, None)
                 dropped[obj] = (p_low, loc[p_low], len(sents) - 1, 0, p_cap, loc_src[p_low][0], loc_src[p_low][1])
 
-            add_move(0, rooms[0], verb="init")
-            add_move(1, rooms[1], verb="init")
-            add_pick(0, things[0])
-            add_move(0, rooms[2])
-            branch = r.randrange(3)
-            if branch == 0:
-                add_give(0, 1, things[0])
-                add_move(1, rooms[3])
-                if r.random() < 0.5:
-                    add_pick(0, things[1])
-                    add_move(0, rooms[4])
-            elif branch == 1:
-                add_drop(0, things[0])
-                add_move(0, rooms[3])
-                add_pick(1, things[1])
-                add_move(1, rooms[4])
-            else:
-                add_pick(1, things[1])
-                add_move(0, rooms[3])
-                add_move(1, rooms[4])
-
             is_long_a = _want_long(w, 0.32)
+            clean_oow_rooms = bool(is_long_a and r.random() < 0.30)
+            if clean_oow_rooms:
+                # v14 multi-entity OOW room binding: 3 distinct people placed via varied movement/init verbs (matches oow_probe room_gap!)
+                order_p = [0, 1, 2]
+                r.shuffle(order_p)
+                for pi in order_p:
+                    add_move(pi, rooms[pi], verb=("init" if r.random() < 0.45 else None))
+            else:
+                add_move(0, rooms[0], verb="init")
+                add_move(1, rooms[1], verb="init")
+                add_pick(0, things[0])
+                add_move(0, rooms[2])
+                branch = r.randrange(3)
+                if branch == 0:
+                    add_give(0, 1, things[0])
+                    add_move(1, rooms[3])
+                    if r.random() < 0.5:
+                        add_pick(0, things[1])
+                        add_move(0, rooms[4])
+                elif branch == 1:
+                    add_drop(0, things[0])
+                    add_move(0, rooms[3])
+                    add_pick(1, things[1])
+                    add_move(1, rooms[4])
+                else:
+                    add_pick(1, things[1])
+                    add_move(0, rooms[3])
+                    add_move(1, rooms[4])
+
             room_a = room
             want_oow_a = False
             if is_long_a:
                 avoid_a = list(people_raw) + list(things) + list(rooms)
                 sents_w, cmap_a, want_oow_a, room_a = _wrap_long_sents(
-                    w, sents, q_toks_est=22, avoid=avoid_a, allow_oow=True, oow_prob=0.78, scatter=False
+                    w, sents, q_toks_est=22, avoid=avoid_a, allow_oow=True, oow_prob=0.82, scatter=False
                 )
                 sents = sents_w
                 loc_src = {k: (cmap_a[si], off_c) for k, (si, off_c) in loc_src.items()}
@@ -5043,7 +5056,7 @@ def t_world_track(w):
                 starts.append(off)
                 off += len(s) + 1
 
-            q_roll = r.random()
+            q_roll = 0.65 if clean_oow_rooms else r.random()
             chains = []
             if q_roll < 0.14:
                 missing = things[2]
@@ -5077,7 +5090,7 @@ def t_world_track(w):
                     if at_room:
                         chains.append((at_room[0], [obj, f"left {p_low}", rm], [sp_d, sp_r, NOWHERE]))
             elif q_roll < 0.78:
-                p_idx = r.choice((0, 1))
+                p_idx = r.choice((0, 1, 2) if clean_oow_rooms else (0, 1))
                 p_low, p_cap = people_raw[p_idx], people[p_idx]
                 rm = loc[p_low]
                 l_si, l_off = loc_src[p_low]
@@ -6772,9 +6785,11 @@ def t_story_pick(w):
         if long_dm and use_v13_long:
             w._used_long = True
             if want_oow_sp:
-                # Queue 2 short OOW follow-up MC questions (Pass-0 direct dM recall of `f_kw` pointing straight at in-window `f_sp_m`!)
-                fu_specs = [(ai, ft) for ai in (0, 1, 2) for ft in ("where", "color", "who")]
+                # Queue 3 short OOW follow-up MC questions (including `who`, `what`, `color`, `where`; prioritize 1 `who` for LexEnt!)
+                fu_specs = [(ai, ft) for ai in (0, 1, 2) for ft in ("where", "color", "who", "what")]
                 r.shuffle(fu_specs)
+                if q_type != "who":
+                    fu_specs.sort(key=lambda x: 0 if x[1] == "who" else 1)
                 used_golds = {gold}
                 for alt_i, fq_t in fu_specs:
                     if fq_t == "where":
@@ -6783,6 +6798,10 @@ def t_story_pick(w):
                     elif fq_t == "color":
                         fq_str = f"What color was {ppl[alt_i]}'s {items[alt_i]}?"
                         f_opts, f_gold, f_kw = list(cols), cols[alt_i], cols[alt_i]
+                    elif fq_t == "what":
+                        fq_str = f"What item did {ppl[alt_i]} hold?"
+                        f_opts = [f"a {cols[j]} {items[j]}" for j in range(4)]
+                        f_gold, f_kw = f_opts[alt_i], items[alt_i]
                     else:
                         fq_str = f"Who carried the {cols[alt_i]} {items[alt_i]}?"
                         f_opts, f_gold, f_kw = [ppl[0], ppl[1], ppl[2], ppl[3]], ppl[alt_i], ppl_raw[alt_i]
@@ -6792,7 +6811,12 @@ def t_story_pick(w):
                     r.shuffle(f_opts)
                     f_pr = f"{fq_str} which one: {f_opts[0]}, {f_opts[1]}, {f_opts[2]} or {f_opts[3]}?"
                     f_opt_at = f_pr.index(f_gold, f_pr.index(": ") + 2)
-                    f_sp_m = _spot_word(w, f_pr, f_opt_at, f_gold, strip_cap=(fq_t == "who"))
+                    if fq_t == "what":
+                        f_sp0 = _spot_word(w, f_pr, f_opt_at, "a", strip_cap=False)
+                        f_sp1 = _spot_word(w, f_pr, f_opt_at + f_gold.rindex(items[alt_i]), items[alt_i], strip_cap=False)
+                        f_sp_m = (f_sp0[0], f_sp1[1]) if (f_sp0 and f_sp1 and f_sp0[0] <= f_sp1[1]) else f_sp1
+                    else:
+                        f_sp_m = _spot_word(w, f_pr, f_opt_at, f_gold, strip_cap=(fq_t == "who"))
                     if f_sp_m:
                         w.long_followups.append((f_pr, f_gold, [f_kw], [f_sp_m]))
                         if len(w.long_followups) >= 2:

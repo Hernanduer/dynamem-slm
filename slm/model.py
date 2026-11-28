@@ -53,7 +53,7 @@ from .layers import QK_TOP, Block, relu2, rope  # (moved: all still importable f
 from .head import HEAD, SOFT, _Head, _ce, _soft  # (the same objects: `compile_conv` and train.py set their entries)
 from .memory import Pending
 from .memory import kernels, on_triton
-from .memory import BLOCK, Loaded, Overlay, _Pairs, _Shared, _Top, compact_sets, exact, nearby_rows_scatter  # (moved: all still importable from here)
+from .memory import BLOCK, LexEntOverlay, Loaded, Overlay, _Pairs, _Shared, _Top, compact_sets, exact, nearby_rows_scatter  # (moved: all still importable from here)
 from .objectives import POINT_CE, Passes, _point_ce_smooth, objective, targets
 from .tok import ASST, BOS, BYTES, END, EOT, ERR, PAD, RES, USER, VOCAB, Vocab
 from .cache import Window
@@ -217,6 +217,7 @@ class Config:
     # v11 start-conditioned end pointer addressing (eliminates runaway 40-150 tok cross-sentence end-pointer jumps while keeping var_if intact).
     point_span: bool = False    # query-conditioned 8-band log+linear span-length bias on `w - first` in `score[:, 1]` (+8*d+8 weights, exact 0.0 at init)
     point_span_mono: bool = False  # v13: non-oscillating multi-scale decaying basis for `aim_span` (+0 extra weights; eliminates Fourier rebound at d=64..128)
+    lex_ent: int = 0            # v14: pre-loop signed-CountSketch lexical entity overlay size K (0 = off; 1024 -> +37,444 base weights, exact 0.0 at init)
 
     @property
     def hd(self):
@@ -520,6 +521,8 @@ class SLM(nn.Module):
             for blk in (*self.pre, *self.loop, *(self.coda if c.coda else ())):
                 nn.init.zeros_(blk.agate.weight)
                 nn.init.constant_(blk.agate.bias, 4.0)
+        if c.lex_ent:  # v14: pre-loop signed-CountSketch lexical entity overlay (made last so base weight init/RNG stay untouched, o_ent = 0.0)
+            self.lex_ent = LexEntOverlay(c.d, c.dv, K=c.lex_ent)
 
     @property
     def tok(self):
@@ -1751,6 +1754,13 @@ class SLM(nn.Module):
         C, n, table = c.chunk, idx.shape[1] // c.chunk, self.table() if head or not deep or thoughts is None else None
         D, top = c.max_loops, c.top
         x, cis, v0 = self._open(idx, cis, keep_v=True)
+        lex_dM = None
+        if c.lex_ent and overlay:
+            x, lex_dM = self.lex_ent(
+                idx, x, C, keep_last=not deep,
+                quick_prep=self.quick_lex_prep if deep else None,
+                quick_step=self.quick_lex_step if deep else None,
+            )
         x_pre = x
         if deep and c.halt_delta:
             self._x_pre = x
@@ -2029,9 +2039,13 @@ class SLM(nn.Module):
                 kept += [kept[-1].new_full(kept[-1].shape, -1)] * (D - 1 - len(kept))
         if c.coda:  # what the head reads: every token's final state through the blocks after the loop
             x = self._coda(x, cis)
+        info = {"dM": dM, "passes": passes, "tokens": real.sum()}
+        if c.lex_ent:
+            info["lex_dM"] = lex_dM
         if not head:  # the final states and the table that scores them: a caller that wants a few positions scores those (`evaluate.spoken`)
-            return self.norm(x), {"dM": dM, "passes": passes, "tokens": real.sum(), "table": table}
-        return F.linear(self.norm(x), table), {"dM": dM, "passes": passes, "tokens": real.sum()}
+            info["table"] = table
+            return self.norm(x), info
+        return F.linear(self.norm(x), table), info
 
     def _loaded(self, z, sets, load_at, n):
         """What tokens read from a set inside the chunk where it was loaded, from the load onwards.
@@ -2208,6 +2222,7 @@ class SLM(nn.Module):
 
     quick_rows = None  # set by `compile_conv(rows=True)`: `_rows_step`, compiled
     quick_write = None  # set by `compile_conv()`: `Overlay.write_gathered`, compiled: pass 0's write of a chunk, in training
+    quick_lex_prep = quick_lex_step = None  # set by `compile_conv()` when `c.lex_ent > 0`: batched prep + fused chunk fold/read
 
     def _rows_go(self, xk, lift, ck, wins, sees, wi, wj, ww, b, t, own, laid, sets, load_at, pairs, inner, shared, on=None, v0k=None, midk=None):
         """A pass of tokens run by themselves: compiled (`quick_rows`) where it can be (training: its sets, no `shared`), else
@@ -3228,8 +3243,9 @@ class SLM(nn.Module):
         torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, 32)
         torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 32)
         kernels()  # (slm/overlap_kernel.py, the read inside a chunk's Triton kernels, imported before anything is traced)
-        from .memory import _topk_kernels
+        from .memory import _lex_kernels, _topk_kernels
         _topk_kernels()
+        _lex_kernels()
         _span_kernels()
         _mhc_kernels()
         _aim_kernels()
@@ -3271,6 +3287,9 @@ class SLM(nn.Module):
             if self.c.halt_delta:  # fuse ~10 eager fp32 halt_delta ops on pass 0 & calm _quiet_halt
                 self.quick_pass0_halt = torch.compile(self._pass0_halt, fullgraph=True, dynamic=True)
                 self.quick_halt_only = torch.compile(self._halt, fullgraph=True, dynamic=True)
+            if self.c.lex_ent:  # v14: batched prep + per-chunk fused fold/read (`_Lay` gives contiguous 0-offset slices -> 0 Dynamo recompiles)
+                self.quick_lex_prep = torch.compile(self.lex_ent._prep_batch, dynamic=True)
+                self.quick_lex_step = torch.compile(self.lex_ent._fold_and_read, dynamic=True)
         if prelude and not whole:  # the blocks before the loop, in training (train.py's default from 20 November: --no-compile-prelude)
             self.quick_pre = torch.compile(self._prelude, fullgraph=True, dynamic=dyn)
         if rows and not whole:  # a pass of the tokens run by themselves in training (`beyond`, `_rows_tail`, `_rows_pass`)
@@ -3475,6 +3494,7 @@ class SLM(nn.Module):
             "pos": 0,                                   # tokens consumed
             **Window.fresh(len(self.pre) + len(self.loop) + self.c.coda),  # the window's entries (slm/cache.py)
             **Pending.fresh(self.c, B, device, self.emb.weight.dtype),  # the memory's: the overlay, the key before, the chunk's writes (slm/memory.py)
+            **(self.lex_ent.fresh(B, device, self.emb.weight.dtype) if self.c.lex_ent else {}),
             "passes": 0,                                # loop passes spent on real tokens, for reporting
             "tokens": 0,                                # real (non-padding) tokens consumed
         }
@@ -3520,6 +3540,8 @@ class SLM(nn.Module):
                 x, v0 = blk.step(x, cis, win.held(b, 0), keep_v=True, canon_buf=cbuf)
             else:
                 x = blk.step(x, cis, win.held(b, 0), v0=v0, canon_buf=cbuf)
+        if c.lex_ent and overlay:
+            x = self.lex_ent.read_and_file(tok, x, st)
         x_pre = x
         xa = self.anchor * x if c.anchor else None
         lanes = None
@@ -3721,6 +3743,8 @@ class SLM(nn.Module):
         st["pos"] += 1
         if st["pos"] % C == 0:  # chunk full: fold it into the overlay and slide the windows
             pend.end()
+            if c.lex_ent and overlay:
+                self.lex_ent.end(st)
             win.slide()  # with both halves full, the chunk just read is the chunk before from here on
         if isinstance(head, torch.Tensor):  # the streams that take the model's next token alone
             return F.linear(self.norm(x.index_select(0, head)), table)[:, 0]
@@ -3772,6 +3796,8 @@ class SLM(nn.Module):
                 x, v0 = blk.step(x, cis, win.run(b), keep_v=True, canon_buf=cbuf)
             else:
                 x = blk.step(x, cis, win.run(b), v0=v0, canon_buf=cbuf)
+        if c.lex_ent and overlay:
+            x = self.lex_ent.read_and_file(tok, x, st)
         xa = self.anchor * x if c.anchor else None
         if c.point:  # what a later pass points at: the prelude's state and its key
             here = F.rms_norm(x, x.shape[-1:])
@@ -3825,6 +3851,8 @@ class SLM(nn.Module):
         st["pos"] += L
         if st["pos"] % C == 0:  # chunk full: fold it into the overlay and slide the windows
             pend.end()
+            if c.lex_ent and overlay:
+                self.lex_ent.end(st)
             win.slide()
 
 

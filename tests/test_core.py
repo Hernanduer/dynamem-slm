@@ -4908,3 +4908,79 @@ def test_a_number_from_memory_is_written_first_and_worked_with_the_question_s():
         finally:
             T.SPLIT = "train"
     assert seen["far"] > 30 and seen["loaded"] > 60 and seen["sum"] >= 35 and seen["if"] >= 35 and seen["holds"] > 20, seen
+
+
+def test_lex_ent_overlay_zero_init_parity_and_swap():
+    """v14 `Config.lex_ent`: pre-loop signed-CountSketch lexical entity overlay.
+    Checks exact base weight delta, bit-exact 0.0 warm-start, fp64 parity across forward() / step() / prefill(),
+    overlay=False ablation, grow(), and --swap high token IDs."""
+    from dataclasses import replace
+    from slm.tok import ASST, USER
+
+    torch.manual_seed(14)
+    base = small(expand=256, active=8, words=40, in_proj=True, head=16, fed_once=True, near=True)
+    m0 = lively(base)
+    m = SLM(replace(base, lex_ent=64)).double().eval()
+    expected_delta = base.d + 3 * base.d * base.dv + 2 * (base.d + 1) + 2
+    assert m.n_params() - m0.n_params() == expected_delta
+    m.load_state_dict({**m.state_dict(), **m0.state_dict()})
+
+    # Mix words (>= VOCAB), digits (48..57), protocol tokens, and punctuation across 4 chunks of C=16 (T=64)
+    idx = torch.randint(VOCAB, VOCAB + 40, (2, 64))
+    idx[:, 0] = BOS
+    idx[:, 1] = USER
+    idx[:, 5] = ord(".")
+    idx[:, 9] = ord("3")
+    idx[:, 20] = idx[:, 4]      # repeated entity in chunk 1
+    idx[:, 35] = idx[:, 4]      # repeated entity in chunk 2
+    idx[:, 52] = ASST
+    idx[:, 55] = idx[:, 9]      # repeated digit in chunk 3
+    idx[:, 60] = EOT
+
+    with torch.no_grad():
+        # 1. Bit-exact 0.0 warm-start at init (o_ent == 0)
+        y0, _ = m0(idx)
+        y_init, _ = m(idx)
+        assert torch.equal(y0, y_init)
+
+        # 2. Activate o_ent -> strict OOW lag (0..c-2): chunks 0 & 1 stay bit-exact unchanged, chunks 2+ change!
+        m.lex_ent.o_ent.weight.normal_(std=0.2)
+        y_on, st_c = m(idx, overlay=True)
+        y_off, _ = m(idx, overlay=False)
+        y0_off, _ = m0(idx, overlay=False)
+        assert torch.allclose(y_off, y0_off, atol=1e-12)
+        assert torch.allclose(y_on[:, :32], y_init[:, :32], atol=1e-12)
+        assert not torch.allclose(y_on[:, 32:], y_init[:, 32:], atol=1e-3)
+        # Fast-path training skip on n <= 2 (L <= 2*chunk): returns exact x_pre and lex_dM=None
+        x_dummy = torch.randn(2, 32, base.d, dtype=torch.float64)
+        x_skip, dm_skip = m.lex_ent(idx[:, :32], x_dummy, 16, keep_last=False)
+        assert dm_skip is None and torch.equal(x_skip, x_dummy)
+
+        # 3. Exact fp64 parity: forward() vs token-by-token step() at both n=2 (T=32) and n=4 (T=64)
+        for T_chk in (32, 64):
+            y_chk, st_chk = m(idx[:, :T_chk], overlay=True)
+            st = m.init_state(2, "cpu")
+            stepped = torch.stack([m.step(idx[:, t], st) for t in range(T_chk)], 1)
+            assert torch.allclose(y_chk, stepped, atol=1e-9)
+            assert torch.allclose(st_chk["dM"], st["dM"], atol=1e-9)
+            assert torch.allclose(st_chk["lex_dM"], st["lex_dM"], atol=1e-9)
+
+        # 4. Exact fp64 parity: mixed prefill() + step() across chunk boundaries
+        st_p = m.init_state(2, "cpu")
+        taken = m.prefill(idx, st_p)
+        assert taken == 52  # up to ASST at pos 52
+        tail = torch.stack([m.step(idx[:, t], st_p) for t in range(taken, idx.shape[1])], 1)
+        assert torch.allclose(y_on[:, taken:], tail, atol=1e-9)
+        assert torch.allclose(st_c["lex_dM"], st_p["lex_dM"], atol=1e-9)
+
+        # 5. Swap-training high temp IDs (> VOCAB + words) & CountSketch unit norm
+        li, lv = m.lex_ent._hash(torch.tensor([VOCAB + 40 + 37, ord("7")]), torch.float64)
+        assert torch.allclose((lv * lv).sum(-1), torch.ones(2, dtype=torch.float64), atol=1e-12)
+        assert (li >= 0).all() and (li < 64).all()
+        assert (li[0].sort().values.diff() > 0).all()  # 8 strictly distinct blocks
+
+        # 6. grow() compatibility (zero vocab-size buffers in LexEntOverlay)
+        m_w = SLM(small(words=3, lex_ent=64)).eval()
+        m_w.tok = Vocab(["sun", "is", "yellow"])
+        m_g = grow(m_w, ["moon", "pale"])
+        assert m_g.n_params() == m_w.n_params() and m_g.c.lex_ent == 64

@@ -187,7 +187,7 @@ def word_table(dw=None, id_dim=None, id_scale=None, swap=None, old=None, words=T
 
 # The hidden matrices Muon trains (the user's design, 20 November): the blocks' four, the memory's three, the pointer's
 # three. NOT word, word_in, emb, vocab, the pass vectors or the gates, which have two dimensions too: AdamW trains those.
-MUON = re.compile(r"(pre|loop|coda)\.\d+\.(qkv|proj|fc|out)\.weight|mem\.(q|v|o)\.weight|(spot|aim|after)\.weight")
+MUON = re.compile(r"(pre|loop|coda)\.\d+\.(qkv|proj|fc|out)\.weight|mem\.(q|v|o)\.weight|(spot|aim|after)\.weight|lex_ent\.(v_self|v_sh1|o_ent)\.weight")
 
 
 class Both:
@@ -748,6 +748,8 @@ def main(argv=None, carried=None):
                     help="v11: query-conditioned 8-band log+linear span-length bias on `w - first` in `score[:, 1]` (+8*d+8 weights, exact 0.0 at init)")
     ap.add_argument("--point-span-mono", action=argparse.BooleanOptionalAction, default=None,
                     help="v13: non-oscillating multi-scale decaying basis for `aim_span` (+0 extra weights; eliminates Fourier rebound at d=64..128)")
+    ap.add_argument("--lex-ent", type=int, metavar="K", default=None,
+                    help="v14: pre-loop signed-CountSketch lexical entity overlay size K (0 = off; 1024 = +37,444 base weights at d=192, dv=64, exact 0.0 at init)")
     ap.add_argument("--task-ls", type=float, default=0.0, metavar="E",
                     help="v9: training-only label smoothing on task token/thought CE (strictly 0.0 on open text/stories; 0 = off)")
     ap.add_argument("--task-zloss", type=float, default=0.0, metavar="Z",
@@ -820,7 +822,7 @@ def main(argv=None, carried=None):
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
                  "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx", "aim_mlp",
-                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono"):
+                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono", "lex_ent"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
     assert cfg.chunk >= 16 and all(L % cfg.chunk == 0 for L in a.lens), f"--chunk ({cfg.chunk}) must divide every length in --lens ({a.lens})"
@@ -830,6 +832,8 @@ def main(argv=None, carried=None):
     assert not cfg.point_span_mono or cfg.point_span, "--point-span-mono requires --point-span"
     assert cfg.point_pos_cap >= 0.0 and (not cfg.point_pos_cap or cfg.point_pos or cfg.point_span), "--point-pos-cap >= 0 and requires --point-pos or --point-span"
     assert cfg.point_rope >= 0 and cfg.point_rope % 2 == 0 and (not cfg.point_rope or cfg.point_rope < cfg.point), "--point-rope must be even and in [0, --point)"
+    assert cfg.lex_ent == 0 or (cfg.lex_ent > 0 and cfg.lex_ent % 8 == 0 and ((cfg.lex_ent // 8) & ((cfg.lex_ent // 8) - 1)) == 0), \
+        "--lex-ent must be 0 or a positive multiple of 8 with power-of-2 block size (e.g. 1024)"
     if a.pass0_full is not None:
         cfg.pass0_full = {"stories": 1, "calm": 2}[a.pass0_full]
     assert cfg.lanes >= 1, "--lanes: at least 1"
@@ -975,6 +979,9 @@ def main(argv=None, carried=None):
     if cfg.point_pos or cfg.point_rope or cfg.point_span:
         pp_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("aim_pos.", "aim_span.")))
         print(f"v10/v11/v13/point: point={cfg.point} rope={cfg.point_rope} (nope={cfg.point - cfg.point_rope}) pos={cfg.point_pos} span={cfg.point_span} span_mono={cfg.point_span_mono} cap={cfg.point_pos_cap:g} pos_drop={a.point_pos_drop:g} rope_drop={a.point_rope_drop:g} (+{pp_n:,} pos/span weights)", flush=True)
+    if cfg.lex_ent:
+        le_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("lex_ent."))
+        print(f"v14/lex_ent: K={cfg.lex_ent} A=8 dv={cfg.dv} (+{le_n:,} base weights, strict 0..c-2 OOW-lag, causal write-IDF, bit-exact 0.0 init)", flush=True)
     assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.task_zloss and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0 and 0.0 <= a.point_pos_drop < 1.0 and 0.0 <= a.point_rope_drop < 1.0, "--task-ls, --point-ls, --aim-drop, --point-pos-drop, --point-rope-drop must be in [0, 1) and --task-zloss >= 0"
     if a.task_ls or a.task_zloss or a.point_ls or a.aim_drop:
         print(f"v9/v12/reg: task_ls={a.task_ls:g} task_zloss={a.task_zloss:g} point_ls={a.point_ls:g} aim_drop={a.aim_drop:g} (0 extra weights, 0 on open text)", flush=True)

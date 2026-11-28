@@ -6,6 +6,7 @@ operations the memory uses (`_Top`, `_Shared`, `_Pairs`; on the card `_Pairs`' s
 Moved here unchanged from slm/model.py (20 November: docs/reviews/2026-11-20-cleanup-astra.md, item 1); every name is
 still importable from `slm.model`. `BLOCK` is read here: a test that changes it changes `slm.memory.BLOCK`."""
 import functools
+import math
 import os
 
 import torch
@@ -13,6 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .layers import RMSNorm, wide
+from .tok import PAD, VOCAB
 
 # `Overlay.overlap` on the card by the Triton kernels of slm/overlap_kernel.py where Triton is there, which nothing waits for
 # (21 November: a review's T4, part B); `_Pairs` on the CPU, and on the card with SLM_TRITON=0 or train.py --no-triton-overlap
@@ -20,6 +22,7 @@ from .layers import RMSNorm, wide
 TRITON = os.environ.get("SLM_TRITON", "1") != "0"
 _KERNELS = None  # slm.overlap_kernel once imported (`kernels`), False without Triton
 _TOPK_KERNELS = None  # slm.topk_kernel once imported, False without Triton
+_LEX_KERNELS = None  # slm.lex_kernel once imported, False without Triton
 
 
 def kernels():
@@ -48,6 +51,19 @@ def _topk_kernels():
             topk_kernel = False
         _TOPK_KERNELS = topk_kernel
     return _TOPK_KERNELS or None
+
+
+def _lex_kernels():
+    global _LEX_KERNELS
+    if not TRITON:
+        return None
+    if _LEX_KERNELS is None:
+        try:
+            from . import lex_kernel
+        except ImportError:
+            lex_kernel = False
+        _LEX_KERNELS = lex_kernel
+    return _LEX_KERNELS or None
 
 
 def on_triton(t):
@@ -992,3 +1008,252 @@ def nearby_rows_scatter(mem, z, cut):
         dense = v.new_zeros(K, len(mem.R)).scatter(1, idx, v)  # a token's keys are all different: nothing is added
         both = (dense.gather(1, widx.flatten(1)).view(K, C, A) * wide(wval).to(v.dtype)).sum(-1)
         return ((both * weigh)[:, None] @ err)[:, 0]
+
+
+class LexEntOverlay(nn.Module):
+    """v14 Pre-Loop Signed-CountSketch Lexical Entity Overlay (`Config.lex_ent = K`, e.g. K=1024, A=8, dv=64).
+
+    Injects strictly-OOW (`0..c-2`) lexical entity memory right after the prelude (before `loop[0]`), where
+    backward entity queries receive full 2-loop + coda depth and 13-34x stronger gradients than post-loop readout:
+      - Strict OOW partitioning (`0..c-2` lag): chunks 0 & 1 read exact 0.0 (exact 2-chunk KV attention already
+        covers `2*chunk = 512` tokens -> zero overlap, zero short-range interference, zero perturbation on <=512
+        tasks/open-text, zero compute on `L <= 2*chunk` training batches & <512 decode steps!). Chunk `c >= 2`
+        reads chunks `0..c-2` exclusively.
+      - Exact deterministic 64-bit CountSketch key `z_lex(tok_id)` partitioned into A=8 disjoint blocks of K//A
+        (`z_lex(w) . z_lex(w) == +1.0` exactly, `E[z_lex(w1) . z_lex(w2)] == 0.0`, zero `topk`, zero vocab-size
+        buffer so `grow()` and `--swap` fresh IDs work automatically).
+      - Dual additive exact-delta writes onto key `z_lex(tok_id)` at chunk consolidation:
+          * self write    (`v_self(x_pre[t]) -> z_lex(idx[t])`)   for left-local attributes (e.g. color @ noun)
+          * shift-1 write (`v_sh1(x_pre[t])  -> z_lex(idx[t-1])`) for clause-end bindings (e.g. subject @ '.' -> noun/adj)
+      - Write-only chunk-TF IDF damping `1 / (1 + 0.5 * (cnt - 1)^2)` suppresses high-frequency function words
+        by ~40x at chunk-end consolidation while keeping reads 100% causal (exact `forward == prefill == step` parity).
+      - Zero-initialized readout `o_ent` -> bit-exact 0.0 identity warm-start on existing checkpoints.
+    """
+
+    A = 8
+
+    def __init__(self, d, dv, K=1024):
+        super().__init__()
+        A = self.A
+        assert K > 0 and K % A == 0 and ((K // A) & ((K // A) - 1)) == 0, \
+            f"lex_ent K ({K}) must be positive, divisible by {A}, with power-of-2 block size K//{A}"
+        self.K, self.dv, self.blk = K, dv, K // A
+        gen = torch.Generator().manual_seed(1414)
+        self.register_buffer("_h_mul1", torch.randint(1, 1 << 60, (A,), generator=gen, dtype=torch.int64) | 1, persistent=False)
+        self.register_buffer("_h_mul2", torch.randint(1, 1 << 60, (A,), generator=gen, dtype=torch.int64) | 1, persistent=False)
+        self.register_buffer("_h_add", torch.randint(1, 1 << 60, (A,), generator=gen, dtype=torch.int64), persistent=False)
+        self.register_buffer("_h_off", torch.arange(A, dtype=torch.int64) * self.blk, persistent=False)
+
+        self.in_norm = RMSNorm(d)
+        self.v_self = nn.Linear(d, dv, bias=False)
+        self.g_self = nn.Linear(d, 1)
+        self.v_sh1 = nn.Linear(d, dv, bias=False)
+        self.g_sh1 = nn.Linear(d, 1)
+        self.o_ent = nn.Linear(dv, d, bias=False)
+        self.eta0 = nn.Parameter(torch.zeros(()))
+        self.eta1 = nn.Parameter(torch.zeros(()))
+
+        nn.init.normal_(self.v_self.weight, std=0.10)
+        nn.init.normal_(self.v_sh1.weight, std=0.10)
+        nn.init.zeros_(self.g_self.weight)
+        nn.init.constant_(self.g_self.bias, -1.0)
+        nn.init.zeros_(self.g_sh1.weight)
+        nn.init.constant_(self.g_sh1.bias, -1.0)
+        nn.init.zeros_(self.o_ent.weight)
+
+    @staticmethod
+    def _is_key(ids):
+        """Word tokens (>= VOCAB, incl. grow/swap IDs) and ASCII digits ('0'..'9'); excludes PAD, protocol & punctuation."""
+        return (ids >= VOCAB) | ((ids >= 48) & (ids <= 57))
+
+    @staticmethod
+    def _idf(ids_bc, dtype):
+        """Per-chunk term-frequency damping at chunk-end consolidation: cnt=1 -> 1.0, cnt=2 -> 0.67, cnt=10 -> 0.024."""
+        cnt = (ids_bc.unsqueeze(2) == ids_bc.unsqueeze(1)).sum(dim=-1).to(dtype)
+        return (1.0 / (1.0 + 0.5 * (cnt - 1.0).clamp(min=0.0).square())).unsqueeze(-1)
+
+    def _hash(self, ids, dtype):
+        """Deterministic 64-bit CountSketch sparse code: ids (...) -> (slot_idx (..., A), signed_val (..., A))."""
+        x = ids.unsqueeze(-1).to(torch.int64) * self._h_mul1 + self._h_add
+        x = x ^ (x >> 17)
+        x = x * self._h_mul2
+        x = x ^ (x >> 13)
+        li = ((x >> 16) & (self.blk - 1)) + self._h_off
+        lv = (((x >> 24) & 1).to(dtype) * 2.0 - 1.0) / math.sqrt(self.A)
+        return li, lv
+
+    def _scale(self, li_x, g_x, eta_p):
+        B, C_loc, A = li_x.shape
+        lif = li_x.reshape(B, C_loc * A)
+        gw = g_x.expand(-1, -1, A).reshape(B, C_loc * A)
+        bins = gw.new_zeros(B, self.K).scatter_add(1, lif, gw)
+        crowd = bins.gather(1, lif).view(B, C_loc, A).mean(dim=-1, keepdim=True).clamp(min=1.0)
+        return 2.0 * torch.sigmoid(eta_p.to(g_x.dtype)) * g_x / crowd
+
+    def _project_writes(self, x_chunk, acc):
+        """Project write values & gates for one or more chunks: x_chunk (B, L, d) -> (v0, g0_raw, v1, g1_raw)."""
+        h = self.in_norm(x_chunk.to(self.v_self.weight.dtype))
+        v0 = self.v_self(h).to(acc)
+        g0_raw = torch.sigmoid(self.g_self(h).to(acc))
+        v1 = self.v_sh1(h).to(acc)
+        g1_raw = torch.sigmoid(self.g_sh1(h).to(acc))
+        return v0, g0_raw, v1, g1_raw
+
+    def _consolidate_chunk(self, dM, id0, id1, v0, g0_raw, v1, g1_raw):
+        """Fold one full chunk (B, C) into `dM` (B, K, dv) via symmetric exact-delta dual update (`v0 + v1`)."""
+        B, C_loc = id0.shape
+        acc = dM.dtype
+        ok0 = self._is_key(id0)
+        ok1 = self._is_key(id1) & (id0 != PAD)
+        g0 = g0_raw * ok0[..., None].to(acc) * self._idf(id0, acc)
+        g1 = g1_raw * ok1[..., None].to(acc) * self._idf(id1, acc)
+        li0, lv0 = self._hash(id0, acc)
+        li1, lv1 = self._hash(id1, acc)
+        s0 = self._scale(li0, g0, self.eta0)
+        s1 = self._scale(li1, g1, self.eta1)
+        rows_off = (torch.arange(B, device=dM.device) * self.K).view(B, 1, 1)
+        return self._fold_one(dM, li0 + rows_off, lv0, s0, v0, li1 + rows_off, lv1, s1, v1)
+
+    def _fold_one(self, dM, rows0, lv0, s0, v0, rows1, lv1, s1, v1):
+        """Exact-delta dual fold for one chunk using flattened row indices `rows = li + b*K` (0 extra args)."""
+        B, C_loc, A = rows0.shape
+        flat = dM.reshape(B * self.K, self.dv)
+        got0 = (flat.index_select(0, rows0.reshape(-1)).view(B, C_loc, A, self.dv) * lv0.unsqueeze(-1)).sum(dim=2)
+        got1 = (flat.index_select(0, rows1.reshape(-1)).view(B, C_loc, A, self.dv) * lv1.unsqueeze(-1)).sum(dim=2)
+        st0 = s0 * (v0 - 0.5 * got0)
+        st1 = s1 * (v1 - 0.5 * got1)
+        add0 = (lv0.unsqueeze(-1) * st0.unsqueeze(2)).reshape(-1, self.dv)
+        add1 = (lv1.unsqueeze(-1) * st1.unsqueeze(2)).reshape(-1, self.dv)
+        flat = flat.scatter_add(0, rows0.reshape(-1, 1).expand(-1, self.dv), add0)
+        flat = flat.scatter_add(0, rows1.reshape(-1, 1).expand(-1, self.dv), add1)
+        return flat.view(B, self.K, self.dv)
+
+    def _fold_and_read(self, dM, rows0, lv0, s0, v0, rows1, lv1, s1, v1, rows_r, lv_r):
+        """Fused per-chunk fold(chunk s-2) + read(chunk s): compiled via `SLM.compile_conv()` (`quick_lex_step`)."""
+        B, C_loc, A = rows0.shape
+        dM = self._fold_one(dM, rows0, lv0, s0, v0, rows1, lv1, s1, v1)
+        flat = dM.reshape(B * self.K, self.dv)
+        got_r = (flat.index_select(0, rows_r.reshape(-1)).view(B, C_loc, A, self.dv) * lv_r.unsqueeze(-1)).sum(dim=2)
+        return dM, got_r
+
+    def _prep_batch(self, idx, x_fold, n_fold, C_loc):
+        """Batched across-chunks preparation (project, hash, IDF, crowding scale) in one call; compiled as `quick_lex_prep`."""
+        B, T = idx.shape
+        n = T // C_loc
+        acc = torch.float32 if x_fold.element_size() < 4 else x_fold.dtype
+        v0, g0_raw, v1, g1_raw = self._project_writes(x_fold, acc)
+        idx_prev = F.pad(idx[:, :-1], (1, 0), value=PAD)
+        id0_c = idx.view(B, n, C_loc)
+        id0_f = id0_c[:, :n_fold]
+        id1_f = idx_prev[:, :n_fold * C_loc].view(B, n_fold, C_loc)
+        li0_all, lv0_all = self._hash(id0_c, acc)
+        li1_f, lv1_f = self._hash(id1_f, acc)
+        BN = B * n_fold
+        id0_bn = id0_f.reshape(BN, C_loc)
+        id1_bn = id1_f.reshape(BN, C_loc)
+        ok0 = self._is_key(id0_bn)
+        ok1 = self._is_key(id1_bn) & (id0_bn != PAD)
+        g0 = g0_raw.reshape(BN, C_loc, 1) * ok0[..., None].to(acc) * self._idf(id0_bn, acc)
+        g1 = g1_raw.reshape(BN, C_loc, 1) * ok1[..., None].to(acc) * self._idf(id1_bn, acc)
+        s0 = self._scale(li0_all[:, :n_fold].reshape(BN, C_loc, self.A), g0, self.eta0).view(B, n_fold, C_loc, 1)
+        s1 = self._scale(li1_f.reshape(BN, C_loc, self.A), g1, self.eta1).view(B, n_fold, C_loc, 1)
+        rows_off = (torch.arange(B, device=idx.device) * self.K).view(B, 1, 1, 1)
+        rows0_all = li0_all + rows_off
+        rows1_f = li1_f + rows_off
+        return (
+            rows0_all[:, :n_fold], lv0_all[:, :n_fold], s0, v0.view(B, n_fold, C_loc, self.dv),
+            rows1_f, lv1_f, s1, v1.view(B, n_fold, C_loc, self.dv),
+            rows0_all[:, 2:], lv0_all[:, 2:],
+        )
+
+    def forward(self, idx, x_pre, C_loc, keep_last=False, quick_prep=None, quick_step=None):
+        """Whole-conversation strictly-OOW (`0..c-2`) read + write. idx (B, n*C), x_pre (B, n*C, d) -> (x_out, dM)."""
+        B, T, _ = x_pre.shape
+        n = T // C_loc
+        if n <= 2 and not keep_last:
+            return x_pre, None
+        with torch.autocast("cuda", enabled=False):
+            acc = torch.float32 if x_pre.element_size() < 4 else x_pre.dtype
+            dM = x_pre.new_zeros(B, self.K, self.dv, dtype=acc)
+            if n <= 1:
+                return x_pre, dM
+            n_fold = (n - 1) if keep_last else (n - 2)
+            prep = quick_prep if quick_prep is not None else self._prep_batch
+            rows0, lv0, s0, v0, rows1, lv1, s1, v1, rows_r, lv_r = prep(idx, x_pre[:, :n_fold * C_loc], n_fold, C_loc)
+            n_read = n - 2
+            reads = []
+            if n_read > 0:
+                step = quick_step if quick_step is not None else self._fold_and_read
+                lay = _Lay.apply
+                # `_Lay.apply` slices each chunk into its own contiguous 0-offset tensor (zero Dynamo recompiles across `L` and `s`!)
+                chunks = list(zip(
+                    lay(rows0[:, :n_read]), lay(lv0[:, :n_read]), lay(s0[:, :n_read]), lay(v0[:, :n_read]),
+                    lay(rows1[:, :n_read]), lay(lv1[:, :n_read]), lay(s1[:, :n_read]), lay(v1[:, :n_read]),
+                    lay(rows_r), lay(lv_r),
+                ))
+                for args in chunks:
+                    dM, got_s = step(dM, *args)
+                    reads.append(got_s)
+            if keep_last:
+                f = n - 2
+                dM = self._fold_one(dM, rows0[:, f], lv0[:, f], s0[:, f], v0[:, f], rows1[:, f], lv1[:, f], s1[:, f], v1[:, f])
+            if not reads:
+                return x_pre, dM
+            out_tail = torch.cat(reads, dim=1) * self._is_key(idx[:, 2 * C_loc:])[..., None].to(acc)
+            delta_tail = self.o_ent(out_tail.to(self.o_ent.weight.dtype)).to(x_pre.dtype)
+            x_out = torch.cat((x_pre[:, :2 * C_loc], x_pre[:, 2 * C_loc:] + delta_tail), dim=1)
+            return x_out, dM
+
+    def fresh(self, B, device, dtype):
+        """Streaming state entries for `SLM.init_state`."""
+        acc = torch.float32 if torch.empty((), dtype=dtype).element_size() < 4 else dtype
+        return {
+            "lex_dM": torch.zeros(B, self.K, self.dv, device=device, dtype=acc),
+            "lex_prev": torch.full((B,), PAD, dtype=torch.long, device=device),
+            "lex_buf": [],
+            "lex_pend": None,
+            "lex_has": False,
+        }
+
+    def read_and_file(self, tok, x_pre, st):
+        """Streaming `step` (tok: (B,), x_pre: (B, 1, d)) or `prefill` (tok: (B, L), x_pre: (B, L, d)).
+        Zero GPU launches on chunks 0..1 (`not st['lex_has']`); fused 1-launch Triton read on CUDA fp32 inference."""
+        id0 = tok.unsqueeze(1) if tok.ndim == 1 else tok
+        st["lex_buf"].append((id0, x_pre))
+        if not st["lex_has"]:
+            return x_pre
+        dM = st["lex_dM"]
+        acc = dM.dtype
+        lk = _lex_kernels() if (dM.is_cuda and acc == torch.float32 and not torch.is_grad_enabled()) else None
+        with torch.autocast("cuda", enabled=False):
+            if lk is not None:
+                out = lk.lex_ent_read_triton(id0, dM, self._h_mul1, self._h_mul2, self._h_add, self._h_off, self.blk, VOCAB)
+            else:
+                B, L = id0.shape
+                li0, lv0 = self._hash(id0, acc)
+                rows_off = (torch.arange(B, device=dM.device) * self.K).view(B, 1, 1)
+                got0 = (dM.reshape(B * self.K, self.dv).index_select(0, (li0 + rows_off).reshape(-1)).view(B, L, self.A, self.dv)
+                        * lv0.unsqueeze(-1)).sum(dim=2)
+                out = got0 * self._is_key(id0)[..., None].to(acc)
+            delta = self.o_ent(out.to(self.o_ent.weight.dtype))
+            return x_pre + delta.to(x_pre.dtype)
+
+    def end(self, st):
+        """Chunk-end consolidation for streaming `step` / `prefill`: computes `id1` once per chunk, folds previous chunk
+        `c-1` (strict `0..c-2` lag), and queues chunk `c` into `lex_pend`, matching `forward` to fp64 precision."""
+        toks, xs = zip(*st["lex_buf"])
+        st["lex_buf"] = []
+        id0 = torch.cat(toks, dim=1)
+        x_chunk = torch.cat(xs, dim=1)
+        id1 = torch.cat((st["lex_prev"].unsqueeze(1), id0[:, :-1]), dim=1)
+        st["lex_prev"] = id0[:, -1].clone()
+        cur = (id0, id1, x_chunk)
+        pend = st["lex_pend"]
+        if pend is not None:
+            p_id0, p_id1, p_x = pend
+            acc = st["lex_dM"].dtype
+            with torch.autocast("cuda", enabled=False):
+                v0, g0_raw, v1, g1_raw = self._project_writes(p_x, acc)
+                st["lex_dM"] = self._consolidate_chunk(st["lex_dM"], p_id0, p_id1, v0, g0_raw, v1, g1_raw)
+            st["lex_has"] = True
+        st["lex_pend"] = cur
