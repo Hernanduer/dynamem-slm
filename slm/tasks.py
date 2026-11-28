@@ -2270,7 +2270,7 @@ def passage(w, apart=None):
     `valued`); in `t_exists` and `t_cond` the pass that matches has what it matches read back
     from the pass before. Which of the two layouts is better is NOT measured."""
     r = w.r
-    is_long = _want_long(w, 0.20 if apart == "color" else 0.16 if apart else 0.18)
+    is_long = _want_long(w, 0.22 if apart == "who" else 0.20 if apart == "color" else 0.16 if apart else 0.18)
     if (is_long and apart is None and r.random() < 0.22) or (w.long_oow > 0.0 and w.training and not is_long and apart is None and len(w.tok) and r.random() < 0.06):
         # Single-turn multi-fact KV-in-prose bridge: both long (cross-512 / strictly-OOW) AND short in-chunk (fixes v14 in_chunk gap!)
         k_n = r.randint(3, 4) if is_long else r.randint(2, 3)
@@ -5417,7 +5417,7 @@ def t_world_track(w):
                 rem_hist[src] = [("empty", si, v_off, vw, src_off, src)]
                 last_empty[src] = (si, v_off, vw, src_off, src)
 
-        is_long_b = _want_long(w, 0.55)
+        is_long_b = _want_long(w, 0.55 if n_ops <= 2 else 0.25)
         room_b = room
         want_oow_b = False
         if is_long_b:
@@ -5425,7 +5425,7 @@ def t_world_track(w):
             # Normalize trailing comma separators before wrapping so prose filler flows cleanly between sentences
             segs = [(s_txt, ". ") for s_txt, _ in segs]
             seg_sents = [s_txt + "." for s_txt, _ in segs]
-            if n_ops >= 1 and r.random() < 0.35:
+            if n_ops >= 3 or (n_ops >= 1 and r.random() < 0.35):
                 # Split mode: initial container states strictly OOW in chunk 0 + filler + late in-window ops!
                 init_s, op_s = seg_sents[:n_c], seg_sents[n_c:]
                 op_toks = len(w.tok.enc(" ".join(op_s) + " "))
@@ -6432,12 +6432,13 @@ def t_story_pick(w):
     room = _room(w)
     use_v13_long = w.long_oow > 0.0
     if use_v13_long:
-        long_dm = _want_long(w, 0.55, min_left=360)
+        long_dm = _want_long(w, 0.45, min_left=360)
     else:
         long_dm = bool(w.training and REACH > STEPS and len(w.tok) and w.at and w.left >= 380 and r.random() < 0.50)
     tries = 0
     while True:
         tries += 1
+        w.q = None
         w.long_followups = []
         w._used_long = False
         if tries > 20 and long_dm:
@@ -6590,7 +6591,10 @@ def t_story_pick(w):
             starts.append(off)
             off += len(s) + 1
 
-        q_pool = ("who", "where", "what", "color", "why", "sent", "synth", "quote") if big else ("who", "where", "what", "color", "why", "sent")
+        if use_v13_long and w.training:
+            q_pool = ("who", "who", "where", "what", "color", "why", "sent", "synth", "quote") if big else ("who", "who", "where", "what", "color", "why", "sent")
+        else:
+            q_pool = ("who", "where", "what", "color", "why", "sent", "synth", "quote") if big else ("who", "where", "what", "color", "why", "sent")
         q_type = r.choice(q_pool)
         if q_type in ("why", "sent") and not big:
             # Drop unused sentence in 1-chunk mode so 4 full clause/sentence options fit comfortably under 120 tok!
@@ -6789,22 +6793,29 @@ def t_story_pick(w):
 
         r.shuffle(opts)
         room_eff = max_p_sp if (long_dm and use_v13_long) else (min(460, w.left - 48) if long_dm else room)
-        if len(w.tok):
-            plen = len(w.tok.enc(body + WORDED["mc pick"][0].format(q_txt, *opts)))
-            if plen > room_eff or (long_dm and not use_v13_long and plen <= 260):
+        open_q = bool(use_v13_long and w.training and q_type in ("who", "where", "color", "what") and r.random() < 0.25)
+        if open_q:
+            if len(w.tok) and len(w.tok.enc(body + q_txt)) > room_eff:
                 continue
-        prompt = ask(w, "mc pick", q_txt, opts[0], opts[1], opts[2], opts[3], body=body, capital=0.5)
-        if len(w.tok) and len(w.tok.enc(prompt)) > room_eff:
-            continue
+            prompt = body + q_txt
+        else:
+            if len(w.tok):
+                plen = len(w.tok.enc(body + WORDED["mc pick"][0].format(q_txt, *opts)))
+                if plen > room_eff or (long_dm and not use_v13_long and plen <= 260):
+                    continue
+            prompt = ask(w, "mc pick", q_txt, opts[0], opts[1], opts[2], opts[3], body=body, capital=0.5)
+            if len(w.tok) and len(w.tok.enc(prompt)) > room_eff:
+                continue
         if long_dm and use_v13_long:
             w._used_long = True
             if want_oow_sp:
-                # Queue 3 short OOW follow-up MC questions (including `who`, `what`, `color`, `where`; prioritize 1 `who` for LexEnt!)
-                fu_specs = [(ai, ft) for ai in (0, 1, 2) for ft in ("where", "color", "who", "what")]
+                # Queue 2-3 short OOW follow-up questions (mix of option-free open-ended & MC; prioritize `who` & `color`!)
+                fu_specs = [(ai, ft) for ai in (0, 1, 2) for ft in ("who", "color", "where", "what")]
                 r.shuffle(fu_specs)
                 if q_type != "who":
-                    fu_specs.sort(key=lambda x: 0 if x[1] == "who" else 1)
+                    fu_specs.sort(key=lambda x: 0 if x[1] == "who" else 1 if x[1] == "color" else 2)
                 used_golds = {gold}
+                max_fu = 3 if w.left >= 760 else 2
                 for alt_i, fq_t in fu_specs:
                     if fq_t == "where":
                         fq_str = f"Where did {ppl[alt_i]} go?"
@@ -6822,19 +6833,23 @@ def t_story_pick(w):
                     if f_gold in used_golds:
                         continue
                     used_golds.add(f_gold)
-                    r.shuffle(f_opts)
-                    f_pr = f"{fq_str} which one: {f_opts[0]}, {f_opts[1]}, {f_opts[2]} or {f_opts[3]}?"
-                    f_opt_at = f_pr.index(f_gold, f_pr.index(": ") + 2)
-                    if fq_t == "what":
-                        f_sp0 = _spot_word(w, f_pr, f_opt_at, "a", strip_cap=False)
-                        f_sp1 = _spot_word(w, f_pr, f_opt_at + f_gold.rindex(items[alt_i]), items[alt_i], strip_cap=False)
-                        f_sp_m = (f_sp0[0], f_sp1[1]) if (f_sp0 and f_sp1 and f_sp0[0] <= f_sp1[1]) else f_sp1
+                    if r.random() < 0.50:
+                        # Option-free Pass-0 direct dM/LexEnt narrative recall (bridges oow_probe story_mc & MCTest!)
+                        w.long_followups.append((fq_str, f_gold, None, None))
                     else:
-                        f_sp_m = _spot_word(w, f_pr, f_opt_at, f_gold, strip_cap=(fq_t == "who"))
-                    if f_sp_m:
-                        w.long_followups.append((f_pr, f_gold, [f_kw], [f_sp_m]))
-                        if len(w.long_followups) >= 2:
-                            break
+                        r.shuffle(f_opts)
+                        f_pr = f"{fq_str} which one: {f_opts[0]}, {f_opts[1]}, {f_opts[2]} or {f_opts[3]}?"
+                        f_opt_at = f_pr.index(f_gold, f_pr.index(": ") + 2)
+                        if fq_t == "what":
+                            f_sp0 = _spot_word(w, f_pr, f_opt_at, "a", strip_cap=False)
+                            f_sp1 = _spot_word(w, f_pr, f_opt_at + f_gold.rindex(items[alt_i]), items[alt_i], strip_cap=False)
+                            f_sp_m = (f_sp0[0], f_sp1[1]) if (f_sp0 and f_sp1 and f_sp0[0] <= f_sp1[1]) else f_sp1
+                        else:
+                            f_sp_m = _spot_word(w, f_pr, f_opt_at, f_gold, strip_cap=(fq_t == "who"))
+                        if f_sp_m:
+                            w.long_followups.append((f_pr, f_gold, [f_kw], [f_sp_m]))
+                    if len(w.long_followups) >= max_fu:
+                        break
 
         prompt_len = len(w.tok.enc(prompt)) if len(w.tok) else len(prompt)
 
@@ -6855,6 +6870,12 @@ def t_story_pick(w):
             if long_dm and w.at:
                 return sp_x if _in_win(sp_x, at_off) else NOWHERE
             return sp_x
+
+        if open_q:
+            sp_ev_use = _win_spot(ev_si, ev_txt, ev_strip, 0)
+            if sp_ev_use and sp_ev_use != NOWHERE and fits(2):
+                think(w, [anchor, key_w], at=0, spots=[sp_ev_use, NOWHERE])
+            return prompt, say(gold)
 
         q_start = len(prompt) - len(w.q[2])
         opt_search = prompt.index(": ", q_start) + 2

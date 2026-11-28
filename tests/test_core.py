@@ -4990,3 +4990,46 @@ def test_lex_ent_overlay_zero_init_parity_and_swap():
         y_byp, st_byp = m(idx, overlay=True)
         assert torch.allclose(y_byp, y_init, atol=1e-12) and st_byp.get("lex_dM") is None
         m._lex_active = True
+
+
+def test_colab_runtime_preset_and_overrides(tmp_path, capsys, monkeypatch):
+    """D218 `--colab`: bundles Colab-specific runtime defaults without changing local defaults,
+    keeps swap=0 when no word table is active, and lets explicit CLI flags override."""
+    import argparse
+    import slm.tasks as T
+    import train
+
+    # 1. Local default vs --colab preset resolution
+    ns_local = argparse.Namespace(colab=False, batch_tokens=None, lr=None, workers=None, compile_workers=None, gpu_gb=None)
+    assert train.resolve_runtime(ns_local) == train.SWAP == 64
+    assert (ns_local.batch_tokens, ns_local.lr, ns_local.workers, ns_local.compile_workers, ns_local.gpu_gb) == (24576, 2e-3, 4, 1, 11.0)
+    assert train.word_table(default_swap=train.SWAP)[3] == 64
+
+    ns_colab = argparse.Namespace(colab=True, batch_tokens=None, lr=None, workers=None, compile_workers=None, gpu_gb=None)
+    d_swap = train.resolve_runtime(ns_colab)
+    assert d_swap == 128
+    assert (ns_colab.batch_tokens, ns_colab.lr, ns_colab.workers, ns_colab.compile_workers, ns_colab.gpu_gb) == (49152, 2e-3, 8, 8, 48.0)
+    assert train.word_table(default_swap=d_swap)[3] == 128
+    assert train.word_table(words=False, default_swap=d_swap)[3] == 0
+    assert train.word_table(swap=32, default_swap=d_swap)[3] == 32
+
+    # 2. Explicit CLI overrides win over --colab
+    ns_ov = argparse.Namespace(colab=True, batch_tokens=512, lr=1e-3, workers=2, compile_workers=3, gpu_gb=12.0)
+    assert train.resolve_runtime(ns_ov) == 128
+    assert (ns_ov.batch_tokens, ns_ov.lr, ns_ov.workers, ns_ov.compile_workers, ns_ov.gpu_gb) == (512, 1e-3, 2, 3, 12.0)
+
+    # 3. End-to-end tiny CPU run with --colab + overrides + --words '' (swap stays 0) + --task-zloss-s1 (S1 -> S2)
+    monkeypatch.setattr(T, "REACH", T.REACH)
+    monkeypatch.setattr(T, "FIT", T.FIT)
+    monkeypatch.setattr(train, "fixed_convs", lambda n, max_len, chunk, seed="eval", tok=Vocab(), real=train.fixed_convs: real(2, max_len, chunk, seed, tok))
+    monkeypatch.setattr(train.torch.cuda, "is_available", lambda: False)
+    out = tmp_path / "colab_smoke"
+    train.main([
+        "--out", str(out), "--colab", "--steps", "2", "--second-at", "1", "--eval-every", "10", "--batch-tokens", "512",
+        "--lens", "256", "--workers", "1", "--words", "", "--stories", "", "--no-compile",
+        "--task-zloss", "1e-4", "--task-zloss-s1", "5e-5",
+    ])
+    out_txt = capsys.readouterr().out
+    assert "colab preset (D218): batch_tokens=512 lr=0.002 swap=0 workers=1 compile_workers=8 gpu_gb=48" in out_txt
+    assert "task_zloss=0.0001 task_zloss_s1=5e-05" in out_txt
+    assert (out / "model.pt").exists()

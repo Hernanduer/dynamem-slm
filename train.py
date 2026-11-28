@@ -144,6 +144,18 @@ BASE = dict(n_pre=2, dk=160, no_m=True, after_spot=True, qk_norm=True, fed_once=
 # --id-dim 0 builds the table of before (one learned vector of 64 a word) and, with it, no swap training.
 TABLE = dict(dw=80, id_dim=32)
 SWAP = 64  # fresh rows a batch, with a split table
+# Colab GPU runtime preset (the user, 28 November, D218): folded behind `--colab` so local RTX 4080 defaults stay untouched.
+LOCAL_RUNTIME = dict(batch_tokens=24576, lr=2e-3, swap=SWAP, workers=4, compile_workers=1, gpu_gb=11.0)
+COLAB_RUNTIME = dict(batch_tokens=49152, lr=2e-3, swap=128, workers=8, compile_workers=8, gpu_gb=48.0)
+
+
+def resolve_runtime(a):
+    """Fill unset runtime options from LOCAL_RUNTIME (default) or COLAB_RUNTIME (--colab); explicit CLI flags win."""
+    preset = COLAB_RUNTIME if getattr(a, "colab", False) else LOCAL_RUNTIME
+    for k in ("batch_tokens", "lr", "workers", "compile_workers", "gpu_gb"):
+        if getattr(a, k) is None:
+            setattr(a, k, preset[k])
+    return preset["swap"]
 
 
 def reads_inside(near, expand, second, has=False):
@@ -165,13 +177,13 @@ def reads_inside(near, expand, second, has=False):
     return bool(has or (near and expand and second))
 
 
-def word_table(dw=None, id_dim=None, id_scale=None, swap=None, old=None, words=True):
+def word_table(dw=None, id_dim=None, id_scale=None, swap=None, old=None, words=True, default_swap=SWAP):
     """A run's word table and swap training -> (dw, id_dim, id_scale, swap), from the options (None: not given).
 
     A new model with a word list gets `TABLE` and the tag's length `Config.id_scale`; `id_dim` 0 is the table of before,
     64 wide unless `dw` says otherwise; without a word list there is no table. A checkpoint (`old`) keeps its own and
-    refuses other values. Swap training follows the table: `SWAP` rows a batch with a name tag, none without one (a fresh
-    row of an unsplit table at a = 1 would be its word's own row)."""
+    refuses other values. Swap training follows the table: `default_swap` (`SWAP` locally, `128` under `--colab`) rows
+    a batch with a name tag, none without one (a fresh row of an unsplit table at a = 1 would be its word's own row)."""
     if old:
         has = old.c.dw, old.c.id_dim, old.c.id_scale
         assert dw in (None, has[0]) and id_dim in (None, has[1]) and id_scale in (None, has[2] if has[1] else None), \
@@ -182,7 +194,7 @@ def word_table(dw=None, id_dim=None, id_scale=None, swap=None, old=None, words=T
         dw = (TABLE["dw"] if id_dim else Config.dw) if dw is None else dw
         assert id_dim or id_scale is None, "--id-scale: only a split table has a name tag (--id-dim)"
         id_scale = Config.id_scale if id_scale is None else id_scale
-    return dw, id_dim, id_scale, (SWAP if id_dim else 0) if swap is None else swap
+    return dw, id_dim, id_scale, (default_swap if id_dim else 0) if swap is None else swap
 
 
 # The hidden matrices Muon trains (the user's design, 20 November): the blocks' four, the memory's three, the pointer's
@@ -460,13 +472,16 @@ def main(argv=None, carried=None):
     carried model's to the bit, are put into the carried one."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="runs/v0")
+    ap.add_argument("--colab", action="store_true",
+                    help="Colab GPU runtime preset (D218): defaults --batch-tokens 49152, --lr 2e-3, --swap 128 (with split table), "
+                         "--workers 8, --compile-workers 8, --gpu-gb 48; explicit CLI flags still override")
     ap.add_argument("--steps", type=int, default=26000,
                     help="the steps the schedule is laid out for: the first stage, the second, and the rate's fall at the end of it "
                          "(D164: 14,000 + 8,000 + 4,000). --stop-at ends a run before it; --start-step carries one on")
-    ap.add_argument("--batch-tokens", type=int, default=24576, help="tokens per batch")
+    ap.add_argument("--batch-tokens", type=int, default=None, help="tokens per batch (default: 24576 locally, 49152 with --colab)")
     ap.add_argument("--lens", type=int, nargs="+", default=[512, 1024, 2048, 4096],
                     help="conversation lengths in tokens, one drawn per batch; multiples of the chunk size")
-    ap.add_argument("--lr", type=float, default=2e-3)
+    ap.add_argument("--lr", type=float, default=None, help="learning rate (default: 2e-3; unscaled under --colab per D218)")
     ap.add_argument("--warmup", type=int, help="steps of the learning rate's warm-up. Default: 500; 100 for a fine-tune (--resume without "
                                                "--start-step), which starts a fresh optimizer")
     ap.add_argument("--wd", type=float, default=0.05)
@@ -487,7 +502,7 @@ def main(argv=None, carried=None):
     ap.add_argument("--p-chain", type=float, default=0.0,
                     help="share of the positions with a chain of thought that run every pass whatever the gate says, on top of the above")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--workers", type=int, default=None, help="data loader workers (default: 4 locally, 8 with --colab)")
     ap.add_argument("--eval-every", type=int, default=1000)
     ap.add_argument("--resume", help="checkpoint to continue from (weights, and its vocabulary if it has one)")
     ap.add_argument("--start-step", type=int, default=0,
@@ -557,8 +572,8 @@ def main(argv=None, carried=None):
                     help="what torch.compile compiles on a GPU. `pass` (the default): one loop pass's blocks, about 50 s of compiling (15 s once "
                          "cached) for about a seventh more tokens a second. `whole`: the whole conversation pass, about ten minutes for a quarter more")
     ap.add_argument("--no-compile", dest="compile", action="store_const", const="off", help="compile nothing (on a CPU nothing is compiled anyway)")
-    ap.add_argument("--gpu-gb", type=float, default=11.0,
-                    help="most GPU memory the run may hold; past the card's own memory training slows more than tenfold")
+    ap.add_argument("--gpu-gb", type=float, default=None,
+                    help="most GPU memory the run may hold (default: 11 locally, 48 with --colab); past the card's own memory training slows more than tenfold")
     ap.add_argument("--no-feed", action="store_true", help="the loop does not read back the thoughts its passes say")
     ap.add_argument("--slot-weight", type=float, default=8.0, help="loss weight of a thought token in a slot after the first")
     ap.add_argument("--point", type=int, default=32,
@@ -663,10 +678,10 @@ def main(argv=None, carried=None):
                     help="Muon's step with torch.optim.Muon's math in a few launches (train.Muon: the matrices of one shape as one batch; "
                          "20 November). --no-muon-fused: torch.optim.Muon's own step")
     ap.add_argument("--compile-muon", action="store_true", help="with --muon-fused, on a GPU: its Newton-Schulz compiled too (a switch, to be timed on the card)")
-    ap.add_argument("--compile-workers", type=int, default=1,
-                    help="processes that compile the kernels at a start. 1 is the home machine's limit (each is a process of its own; one "
-                         "for every core ran 15 GB of memory out). Where memory is free, 8 take about a quarter off a cold start "
-                         "(Colab, 20 November: 3 min 48 s against 4 min 59 s for a start and 300 steps); 24 add nothing")
+    ap.add_argument("--compile-workers", type=int, default=None,
+                    help="processes that compile the kernels at a start (default: 1 locally, 8 with --colab). 1 is the home machine's limit "
+                         "(each is a process of its own; one for every core ran 15 GB of memory out). Where memory is free, 8 take about a "
+                         "quarter off a cold start (Colab, 20 November: 3 min 48 s against 4 min 59 s for a start and 300 steps); 24 add nothing")
     ap.add_argument("--head-block", type=int, default=HEAD["block"], help="rows the loss head scores at a time (slm.model.HEAD): the same numbers to rounding")
     ap.add_argument("--head-fold", action=argparse.BooleanOptionalAction, default=HEAD["fold"],
                     help="the head takes each row's coefficient into its gradient once, inside the softmax kernel (slm.model.HEAD): the same numbers to rounding")
@@ -756,6 +771,8 @@ def main(argv=None, carried=None):
                     help="v9: training-only label smoothing on task token/thought CE (strictly 0.0 on open text/stories; 0 = off)")
     ap.add_argument("--task-zloss", type=float, default=0.0, metavar="Z",
                     help="v12: training-only logit z-loss Z*logsumexp(logits)^2 on task token/thought CE (strictly 0.0 on open text/stories; 0 = off)")
+    ap.add_argument("--task-zloss-s1", type=float, default=None, metavar="Z",
+                    help="v16: optional Stage-1 (step <= second_at) logit z-loss override (default None = use --task-zloss throughout)")
     ap.add_argument("--point-ls", type=float, default=0.0, metavar="E",
                     help="v9: training-only masked label smoothing on pointer CE over valid window + nowhere (0 = off)")
     ap.add_argument("--aim-drop", type=float, default=0.0, metavar="P",
@@ -772,6 +789,7 @@ def main(argv=None, carried=None):
                          "a second process (19 November, build/es1)")
     ap.add_argument("--then-log", metavar="FILE", help="with --then: where the second run's output goes (appended), as a second process's would")
     a = ap.parse_args(argv)
+    default_swap = resolve_runtime(a)
 
     last = a.stop_at or a.steps
     assert a.start_step >= 0 and a.stop_at >= 0, "--start-step and --stop-at cannot be negative"
@@ -807,7 +825,9 @@ def main(argv=None, carried=None):
     assert 0 <= fall <= a.steps and 0 < a.floor <= 1, "--fall: at most --steps; --floor: in (0, 1]"
     if a.warmup is None:
         a.warmup = 100 if tune else 500
-    dw, id_dim, id_scale, a.swap = word_table(a.dw, a.id_dim, a.id_scale, a.swap, old, bool(len(tok)))
+    dw, id_dim, id_scale, a.swap = word_table(a.dw, a.id_dim, a.id_scale, a.swap, old, bool(len(tok)), default_swap=default_swap)
+    if a.colab:
+        print(f"colab preset (D218): batch_tokens={a.batch_tokens} lr={a.lr:g} swap={a.swap} workers={a.workers} compile_workers={a.compile_workers} gpu_gb={a.gpu_gb:g}", flush=True)
     cfg = (replace(old.c, expand=old.c.expand if a.expand is None else a.expand, **think) if old else
            Config(**BASE, small_emb=bool(len(tok)), expand=expand, words=len(tok), in_proj=bool(len(tok)), head=a.head, kv_heads=a.kv_heads,
                   mlp=384 if a.mlp is None else a.mlp,
@@ -986,9 +1006,10 @@ def main(argv=None, carried=None):
         model._lex_active = not (a.lex_ent_stage2 and not second)
         s_desc = "Stage-2 gated (bypassed in Stage 1)" if (a.lex_ent_stage2 and not second) else "active"
         print(f"v14/v15 lex_ent: K={cfg.lex_ent} A=8 dv={cfg.dv} (+{le_n:,} base weights, strict 0..c-2 OOW-lag, causal write-IDF, {s_desc})", flush=True)
-    assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.task_zloss and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0 and 0.0 <= a.point_pos_drop < 1.0 and 0.0 <= a.point_rope_drop < 1.0, "--task-ls, --point-ls, --aim-drop, --point-pos-drop, --point-rope-drop must be in [0, 1) and --task-zloss >= 0"
-    if a.task_ls or a.task_zloss or a.point_ls or a.aim_drop:
-        print(f"v9/v12/reg: task_ls={a.task_ls:g} task_zloss={a.task_zloss:g} point_ls={a.point_ls:g} aim_drop={a.aim_drop:g} (0 extra weights, 0 on open text)", flush=True)
+    assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.task_zloss and (a.task_zloss_s1 is None or a.task_zloss_s1 >= 0.0) and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0 and 0.0 <= a.point_pos_drop < 1.0 and 0.0 <= a.point_rope_drop < 1.0, "--task-ls, --point-ls, --aim-drop, --point-pos-drop, --point-rope-drop must be in [0, 1) and --task-zloss/--task-zloss-s1 >= 0"
+    if a.task_ls or a.task_zloss or a.task_zloss_s1 or a.point_ls or a.aim_drop:
+        zs1 = f" task_zloss_s1={a.task_zloss_s1:g}" if a.task_zloss_s1 is not None else ""
+        print(f"v9/v12/v16 reg: task_ls={a.task_ls:g} task_zloss={a.task_zloss:g}{zs1} point_ls={a.point_ls:g} aim_drop={a.aim_drop:g} (0 extra weights, 0 on open text)", flush=True)
     if cfg.id_dim:
         print(f"a word's row: a learned idea of {cfg.dw - cfg.id_dim} numbers and a name tag of {cfg.id_dim} from its spelling, of length "
               f"{float(model.id_scale):.4g}", flush=True)
@@ -1144,6 +1165,8 @@ def main(argv=None, carried=None):
                 s2_min[i] = (5.0 / 3.0) * mix[i]
             elif nm == "mem_math":
                 s2_min[i] = (5.0 / 4.0) * mix[i]
+            elif nm in ("world_track", "rules_branch", "grid_steps", "rel_compose", "story_pick"):
+                s2_min[i] = 1.15 * mix[i]
         data.stage2_min = s2_min
     if a.adapt and old:
         why_mix = mix_fits(saved, mix, a.adapt_by) if a.start_step and exact is None else None
@@ -1236,7 +1259,7 @@ def main(argv=None, carried=None):
                                          write_cost=a.write_cost, thoughts=thoughts, p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
                                          points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
                                          regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost, fed_rows=feeding, read_cost=a.read_cost,
-                                         task_ls=a.task_ls, task_zloss=a.task_zloss, point_ls=a.point_ls, aim_drop=a.aim_drop,
+                                         task_ls=a.task_ls, task_zloss=(a.task_zloss if (second or a.task_zloss_s1 is None) else a.task_zloss_s1), point_ls=a.point_ls, aim_drop=a.aim_drop,
                                          point_pos_drop=a.point_pos_drop, point_rope_drop=a.point_rope_drop,
                                          **({"step_drop": model.c.step_drop, "whole_drop": model.c.whole_drop, "self_feed": model.c.self_feed}
                                             if second and (model.c.step_drop or model.c.whole_drop or model.c.self_feed) else {}))
