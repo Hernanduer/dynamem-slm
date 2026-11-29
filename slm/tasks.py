@@ -6287,7 +6287,7 @@ def t_rel_compose(w):
             if h == hops - 1:
                 inlaw_c = [(e, nxt) for e, nxt in cands if "-" in nxt]
                 plain_c = [(e, nxt) for e, nxt in cands if "-" not in nxt]
-                if inlaw_c and r.random() < 0.12:
+                if inlaw_c and r.random() < 0.22:
                     e_next, r_next = r.choice(inlaw_c)
                 else:
                     pool_f = plain_c or cands
@@ -7492,6 +7492,25 @@ def t_chat_mem(w):
 
     # Sub-mode 1 (48%, or 100% when delayed recall triggered): Multi-turn conversational personal/session memory
     if recall_only or r.random() < 0.48:
+        if not recall_only and not w.chat_facts and w.left >= 180 and r.random() < 0.12:
+            # Natural casual greeting Turn 0 -> immediate real tell/recall follow-up (fixes Alpaca refusal on greetings!)
+            greet_pairs = (
+                ("hey how is it going?", "Doing well, thanks! How can I help you today?"),
+                ("how is it going?", "Doing well, thanks! What can I help you with?"),
+                ("hey, how are you?", "I'm doing well, thanks! How can I help?"),
+                ("hi there!", "Hi! How can I help you today?"),
+                ("what's up?", "Not much! What can I help you with today?"),
+            )
+            gp, ga = r.choice(greet_pairs)
+            k0 = r.choice(CHAT_KEYS)
+            v0 = _chat_val_for(w, k0)
+            t0_p, t0_a, t0_ch = _make_tell_turn(k0, v0, is_update=False)
+            w.chat_facts[k0] = v0
+            w.long_followups.append((t0_p, t0_a, [], None, t0_ch))
+            if r.random() < 0.55:
+                r0_p, r0_a, r0_ch = _make_recall_turn(k0, v0, after_update=False)
+                w.long_followups.append((r0_p, r0_a, [], None, r0_ch))
+            return _humanize_prompt(r, gp), say(ga)
         if recall_only and w.chat_facts:
             action = "recall" if r.random() < 0.72 else "unknown"
         elif not w.chat_facts or r.random() < 0.44:
@@ -8248,12 +8267,14 @@ def _build_prose_sheet(r, w, tok, max_sheet_toks):
     subjs = [cap(x) for x in r.sample(name_pool, min(n_subj, len(name_pool)))]
     mentors = [cap(x) for x in r.sample([n for n in name_pool if cap(n) not in subjs] or list(name_pool), min(n_subj + 2, len(name_pool)))]
     paras, pos_qas, neg_qas = [], [], []
+    subj_meta = []  # (s, c2, missing_preds)
+    present_preds = set()
     used_toks = 0
     for si, s in enumerate(subjs):
         preds = r.sample(range(9), r.randint(4, 6))
         missing = [p for p in range(9) if p not in preds]
         sents = []
-        s_pos, s_neg = [], []
+        s_pos = []
         c1, c2 = r.sample(_PROSE_CITIES, 2)
         if 0 in preds:
             yr = str(r.randint(1840, 2005))
@@ -8308,24 +8329,6 @@ def _build_prose_sheet(r, w, tok, max_sheet_toks):
             sents.append(f"{s} was trained by {mnt} and taught {cnt} students.")
             s_pos.append((f"Who trained {s}?", mnt))
             s_pos.append((f"How many students did {s} teach?", cnt))
-        # Hard same-subject unanswerables for omitted predicates!
-        for mp in missing[:2]:
-            if mp == 0:
-                s_neg.append((f"When was {s} born?", "it does not say"))
-            elif mp == 1:
-                s_neg.append((f"What did {s} work as?", "it does not say"))
-            elif mp == 2:
-                s_neg.append((f"What book did {s} publish?", "it does not say"))
-            elif mp == 3:
-                s_neg.append((f"What did {s} invent?", "it does not say"))
-            elif mp == 4:
-                s_neg.append((f"Why did {s} move to {c2}?", "it does not say"))
-            elif mp == 6:
-                s_neg.append((f"What prize did {s} win?", "it does not say"))
-            elif mp == 7:
-                s_neg.append((f"What hobby did {s} enjoy?", "it does not say"))
-            elif mp == 8:
-                s_neg.append((f"Who trained {s}?", "it does not say"))
         para = " ".join(sents)
         pt = len(tok.enc(para)) + 2
         if used_toks + pt > max_sheet_toks:
@@ -8334,8 +8337,31 @@ def _build_prose_sheet(r, w, tok, max_sheet_toks):
             para = tok.dec(tok.enc(para)[:max_sheet_toks], specials=False)
         paras.append(para)
         pos_qas.extend(s_pos)
-        neg_qas.extend(s_neg)
+        present_preds.update(preds)
+        subj_meta.append((s, c2, missing))
         used_toks += pt
+    # Adversarial cross-subject unanswerables: prioritize asking subject `s` about predicates that ANOTHER
+    # subject in the same sheet DOES have -> teaches entity-scoped abstention ("it does not say")!
+    for s, c2, missing in subj_meta:
+        cross_m = [mp for mp in missing if mp in present_preds]
+        other_m = [mp for mp in missing if mp not in present_preds]
+        for mp in (cross_m + other_m)[:3]:
+            if mp == 0:
+                neg_qas.append((f"When was {s} born?", "it does not say"))
+            elif mp == 1:
+                neg_qas.append((f"What did {s} work as?", "it does not say"))
+            elif mp == 2:
+                neg_qas.append((f"What book did {s} publish?", "it does not say"))
+            elif mp == 3:
+                neg_qas.append((f"What did {s} invent?", "it does not say"))
+            elif mp == 4:
+                neg_qas.append((f"Why did {s} move to {c2}?", "it does not say"))
+            elif mp == 6:
+                neg_qas.append((f"What prize did {s} win?", "it does not say"))
+            elif mp == 7:
+                neg_qas.append((f"What hobby did {s} enjoy?", "it does not say"))
+            elif mp == 8:
+                neg_qas.append((f"Who trained {s}?", "it does not say"))
     r.shuffle(pos_qas)
     r.shuffle(neg_qas)
     head = subjs[0].lower() if (r.random() < 0.55 and (not len(tok) or len(tok.enc(subjs[0].lower())) == 1)) else r.choice(_WIKI_HEADS)
@@ -8343,19 +8369,19 @@ def _build_prose_sheet(r, w, tok, max_sheet_toks):
 
 
 def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
-    """Three-kind cleared-context fact-sheet memory conversation (D228, v16-t6):
-      Kind 1 (30% with wiki_sheets, else 70%): Dense structured 'a is b' sheets (15..115 facts,
+    """Three-kind cleared-context fact-sheet memory conversation (D228, v17):
+      Kind 1 (34% with wiki_sheets, else 70%): Dense structured 'a is b' sheets (15..115 facts,
         single- or 2-sheet coexistence) -> `<load>` -> multi-turn recall + hard negative misses ('unknown').
-      Kind 2 (25% with wiki_sheets, else 30%): Natural Wikipedia-style prose fact sheets (2..5 subjects,
-        12..25 facts in prose sentences + hard same-subject unanswerables) bridging KV and real Wikipedia.
-      Kind 3 (45% with wiki_sheets): Real Wikipedia sections (SQuAD v2 84%) + FairytaleQA/CoQA prose passages
+      Kind 2 (24% with wiki_sheets, else 30%): Natural Wikipedia-style prose fact sheets (2..5 subjects,
+        12..25 facts + adversarial cross-subject unanswerables, diverse word orders) bridging KV and real Wikipedia.
+      Kind 3 (42% with wiki_sheets): Real Wikipedia sections (SQuAD v2 84%) + FairytaleQA/CoQA prose passages
         (16%), cleaner 1-section focus (50% S=1 / 50% S=2) + balanced unanswerables ('it does not say').
     Every sheet is written in pass-0 via `SLM.write_sets` (zero sheet tokens in the KV attention window)."""
     max_sheet_toks = 4 * chunk - 1
     has_wiki = wiki_sheets is not None and len(wiki_sheets) >= 2
     mode_u = r.random()
-    mode = ("kv" if mode_u < (0.30 if has_wiki else 0.70)
-            else "prose" if mode_u < (0.55 if has_wiki else 1.0)
+    mode = ("kv" if mode_u < (0.34 if has_wiki else 0.70)
+            else "prose" if mode_u < (0.58 if has_wiki else 1.0)
             else "wiki")
 
     if mode == "kv":
@@ -8537,7 +8563,7 @@ def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
             n += len(t0.toks)
         pi, ni = 1, 0
         while n < max_len - 16:
-            if ni < len(neg1) and (pi >= len(pos1) or r.random() < 0.28):
+            if ni < len(neg1) and (pi >= len(pos1) or r.random() < 0.36):
                 q, a = neg1[ni]
                 ni += 1
                 tid = _LOOKUP_MISS_TID

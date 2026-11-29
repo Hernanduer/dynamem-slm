@@ -840,9 +840,14 @@ def test_v16_t2_boxes_deep_hops_and_anticycle():
         assert rc_deep >= 20 and rc_colloq >= 15 and rc_tok1_deep >= 5, (rc_deep, rc_colloq, rc_tok1_deep)
 
         # 3. world_track Mode B: notX->survivor strictly dominates notX->nothing + dense ops >= 8 sents
+        w_wt = T.World(random.Random(20261128 + 3), 0, tok)
+        w_wt.at = (10, 256)
+        w_wt.left = 900
+        w_wt.training = True
+        w_wt.long_oow = 1.0
         not_surv = not_empty = dense_ops = 0
         for _ in range(400):
-            t = T.build_turn(w, names.index("world_track"), 1, 256)
+            t = T.build_turn(w_wt, names.index("world_track"), 1, 256)
             _check_turn(t, tok, max_steps=24, max_prompt=1024)
             tr = [tok.dec(x).strip() for x in t.trace.get(0, [])]
             has_not = any(s.startswith("not ") for s in tr)

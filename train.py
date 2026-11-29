@@ -199,7 +199,7 @@ def word_table(dw=None, id_dim=None, id_scale=None, swap=None, old=None, words=T
 
 # The hidden matrices Muon trains (the user's design, 20 November): the blocks' four, the memory's three, the pointer's
 # three. NOT word, word_in, emb, vocab, the pass vectors or the gates, which have two dimensions too: AdamW trains those.
-MUON = re.compile(r"(pre|loop|coda)\.\d+\.(qkv|proj|fc|out)\.weight|mem\.(q|v|o)\.weight|(spot|aim|after)\.weight|lex_ent\.(v_self|v_sh1|o_ent)\.weight")
+MUON = re.compile(r"(pre|loop|coda)\.\d+\.(qkv|proj|fc|out)\.weight|mem\.(q|v|o|retro_qp|retro_kp|retro_k)\.weight|(spot|aim|after)\.weight|lex_ent\.(v_self|v_sh1|o_ent)\.weight")
 
 
 class Both:
@@ -785,6 +785,8 @@ def main(argv=None, carried=None):
                     help="Stage-2 share of dedicated cleared-context fact-sheet recall batches (50%% dense 'a is b' KV sheets + 50%% Wikipedia sections; default 0.0)")
     ap.add_argument("--wiki-sheets", default=None, metavar="PATH",
                     help="optional SQuAD-style QA text file for wiki_sheet recall batches (default: SQuAD v2 slice of --stories)")
+    ap.add_argument("--retro-bind", type=int, default=None, metavar="D",
+                    help="v17 (D230): causal retrospective pointer-gathered dM binder head dim (0 = off; 64 = +55,617 base weights, FlashAttention-2 native)")
     ap.add_argument("--swa-cooldown", action="store_true",
                     help="Stage-3 SWA (N370): accumulate CPU weight average over the second half of cooldown (steps - fall//2 .. steps) into OUT/swa/")
     ap.add_argument("--swa-from", type=int, default=0, metavar="STEP",
@@ -852,10 +854,12 @@ def main(argv=None, carried=None):
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
                  "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx", "aim_mlp",
-                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono", "lex_ent"):
+                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono", "lex_ent", "retro_bind"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
     assert cfg.chunk >= 16 and all(L % cfg.chunk == 0 for L in a.lens), f"--chunk ({cfg.chunk}) must divide every length in --lens ({a.lens})"
+    assert cfg.retro_bind == 0 or (cfg.retro_bind > 0 and cfg.retro_bind % 8 == 0 and cfg.retro_bind <= 128), \
+        f"--retro-bind ({cfg.retro_bind}) must be 0 or a multiple of 8 in [8, 128]"
     assert cfg.aim_mlp >= 0 and (not cfg.aim_mlp or cfg.point > 0), "--aim-mlp requires --point > 0 and R >= 0"
     assert not cfg.point_pos or cfg.point > 0, "--point-pos requires --point > 0"
     assert not cfg.point_span or cfg.point > 0, "--point-span requires --point > 0"
@@ -955,6 +959,9 @@ def main(argv=None, carried=None):
                 w_new = torch.zeros_like(v)
                 w_new[:state[k].shape[0]] = state[k]
                 merged[k] = w_new
+            elif k == "mem.retro_k.weight" and k not in state and "mem.q.weight" in state and state["mem.q.weight"].shape == v.shape:
+                # Warm-start retro_k inside the trained `mem.q` key subspace so sparse top-k codes overlap from step 0
+                merged[k] = state["mem.q.weight"].clone()
             else:
                 merged[k] = v
         model.load_state_dict(merged)
@@ -1014,6 +1021,9 @@ def main(argv=None, carried=None):
         model._lex_active = not (a.lex_ent_stage2 and not second)
         s_desc = "Stage-2 gated (bypassed in Stage 1)" if (a.lex_ent_stage2 and not second) else "active"
         print(f"v14/v15 lex_ent: K={cfg.lex_ent} A=8 dv={cfg.dv} (+{le_n:,} base weights, strict 0..c-2 OOW-lag, causal write-IDF, {s_desc})", flush=True)
+    if cfg.retro_bind:
+        rb_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("mem.retro_"))
+        print(f"v17 retro_bind (D230): dp={cfg.retro_bind} dv={cfg.dv} (+{rb_n:,} base weights, causal 2-chunk pointer-gathered dM write)", flush=True)
     assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.task_zloss and (a.task_zloss_s1 is None or a.task_zloss_s1 >= 0.0) and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0 and 0.0 <= a.point_pos_drop < 1.0 and 0.0 <= a.point_rope_drop < 1.0, "--task-ls, --point-ls, --aim-drop, --point-pos-drop, --point-rope-drop must be in [0, 1) and --task-zloss/--task-zloss-s1 >= 0"
     if a.task_ls or a.task_zloss or a.task_zloss_s1 or a.point_ls or a.aim_drop:
         zs1 = f" task_zloss_s1={a.task_zloss_s1:g}" if a.task_zloss_s1 is not None else ""

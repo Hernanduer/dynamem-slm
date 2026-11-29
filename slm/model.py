@@ -218,6 +218,7 @@ class Config:
     point_span: bool = False    # query-conditioned 8-band log+linear span-length bias on `w - first` in `score[:, 1]` (+8*d+8 weights, exact 0.0 at init)
     point_span_mono: bool = False  # v13: non-oscillating multi-scale decaying basis for `aim_span` (+0 extra weights; eliminates Fourier rebound at d=64..128)
     lex_ent: int = 0            # v14: pre-loop signed-CountSketch lexical entity overlay size K (0 = off; 1024 -> +37,444 base weights, exact 0.0 at init)
+    retro_bind: int = 0         # v17 (D230): causal retrospective pointer-gathered dM binder head dim (0 = off; 64 -> +55,617 base weights)
 
     @property
     def hd(self):
@@ -827,9 +828,20 @@ class SLM(nn.Module):
             h, q, z = self.mem.query(y)
         fold = lambda t: t.unflatten(1, (-1, self.c.chunk))
         kq, kz = fold(_shift(q)), self.mem.each(z, lambda t: fold(_shift(t)))
-        v, g = map(fold, self.mem.record(h, idx != PAD))
+        v_flat, g_flat = self.mem.record(h, idx != PAD)
+        v, g = fold(v_flat), fold(g_flat)
         if spent is not None:
             spent.append(g.sum())
+        if self.mem.retro_d:
+            cis_r = rope(0, idx.shape[1], self.mem.retro_d, idx.device)
+            kq_r, kz_r, v_r, g_r = self.mem.retro_record(h, v_flat, idx != PAD, cis_r, self.c.chunk)
+            if spent is not None:
+                spent.append(g_r.sum())
+            kq, kz, v, g = self.mem.join_writes(
+                (kq, kz, v, g),
+                (fold(kq_r), self.mem.each(kz_r, fold), fold(v_r), fold(g_r)),
+                dim=2,
+            )
         dM = q.new_zeros(len(idx), self.c.expand or self.c.dk, self.c.dv)
         if compiled and self.quick_write is not None and self.c.expand:  # `consolidate` as `plan` and the compiled `write` (`forward`'s pass 0)
             plan, zero = self.mem.plan(kq, kz, v, g), dM
@@ -1896,12 +1908,24 @@ class SLM(nn.Module):
                     mid, kv_mid = out_t[4], out_t[5]
                 if r == 0:  # the overlay as each chunk sees it: everything written by the chunks before
                     kq, kz = fold(_shift(q)), self.mem.each(z, lambda t: fold(_shift(t)))  # write keys: the token before
-                    v, g = map(fold, self.mem.record(h, real))
+                    v_flat, g_flat = self.mem.record(h, real)
+                    v, g = fold(v_flat), fold(g_flat)
                     if spent is not None:
                         spent.append(g.sum())
+                    kq_w, kz_w, v_w, g_w = kq, kz, v, g
+                    if self.mem.retro_d and overlay:
+                        cis_r = rope(0, T, self.mem.retro_d, dev)
+                        kq_r, kz_r, v_r, g_r = self.mem.retro_record(h, v_flat, real, cis_r, C)
+                        if spent is not None:
+                            spent.append(g_r.sum())
+                        kq_w, kz_w, v_w, g_w = self.mem.join_writes(
+                            (kq, kz, v, g),
+                            (fold(kq_r), self.mem.each(kz_r, fold), fold(v_r), fold(g_r)),
+                            dim=2,
+                        )
                     dM, seen = q.new_zeros(B, c.expand or c.dk, c.dv), []
                     zero = dM  # (the overlay before anything is written: the first chunk's write, where no set joins it, is `write_first`)
-                    plan = self.mem.plan(kq, kz, v, g) if overlay and c.expand else None
+                    plan = self.mem.plan(kq_w, kz_w, v_w, g_w) if overlay and c.expand else None
                     write = self.quick_write if deep and self.quick_write is not None else self.mem.write  # (training: compiled)
                     # (`back_reuse`, training with the read inside a chunk: what each chunk's write reads is kept for `inside`)
                     backs = [] if (c.near and overlay and plan is not None and deep and self.back_reuse and self.mem.fast_near
@@ -1914,11 +1938,11 @@ class SLM(nn.Module):
                             dM = sets.add_to(dM, s) if isinstance(sets, Loaded) else dM + torch.einsum("bs,bskv->bkv", (load_at // C == s).to(sets.dtype), sets)
                         if plan and backs is not None:
                             dM, read = (self.mem.write_first if dM is zero else write)(dM, *plan[s], keep=True)
-                            backs.append(read)
+                            backs.append(read[:, :C])
                         elif plan:
                             dM = (self.mem.write_first if dM is zero else write)(dM, *plan[s])
                         elif overlay:
-                            dM = self.mem.consolidate(dM, kq[:, s], kz[:, s], v[:, s], g[:, s])
+                            dM = self.mem.consolidate(dM, kq_w[:, s], self.mem.each(kz_w, lambda t: t[:, s]), v_w[:, s], g_w[:, s])
                     last = seen[-1]  # (the overlay as the last chunk finds it)
                     seen = torch.stack(seen, 1)
                     if deep and self.quick is not None:
@@ -3630,7 +3654,7 @@ class SLM(nn.Module):
                     x_new = y
                 else:
                     if r == 0:
-                        pend.file(h, q, code, real)  # this token's write, kept for the chunk's end
+                        pend.file(h, q, code, real, pos=st["pos"])  # this token's write, kept for the chunk's end
                     if not any_read:
                         x_new = y  # (E2) no stream reads at this pass
                     else:
@@ -3817,7 +3841,7 @@ class SLM(nn.Module):
             x = y
         else:
             h, q, code = self.mem.query(y)
-            pend.file_run(h, q, code, real)
+            pend.file_run(h, q, code, real, pos=st["pos"])
             x = y + pend.read_run(q, code)
         st["passes"] = st["passes"] + real.sum()  # (pass 0 of every token: the halt gate's word is not asked, `fed_once` stops them)
         if "each" in st:

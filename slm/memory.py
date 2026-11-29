@@ -12,8 +12,9 @@ import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.attention.bias import causal_lower_right
 
-from .layers import RMSNorm, wide
+from .layers import QK_TOP, RMSNorm, _flash_on, rope, wide
 from .tok import PAD, VOCAB
 
 # `Overlay.overlap` on the card by the Triton kernels of slm/overlap_kernel.py where Triton is there, which nothing waits for
@@ -308,6 +309,7 @@ class Overlay(nn.Module):
     def __init__(self, c):
         super().__init__()
         self.active = c.active
+        self.dv = c.dv
         if c.expand:  # rebuilt from the seed on every load, so it is neither trained nor stored
             rows = torch.randn(c.expand, c.dk, generator=torch.Generator().manual_seed(0))
             self.register_buffer("R", F.normalize(rows, dim=-1), persistent=False)
@@ -321,6 +323,23 @@ class Overlay(nn.Module):
             self.M = nn.Parameter(torch.zeros(c.dv, c.dk))
         self.eta = nn.Parameter(torch.zeros(()))  # write step size = 2 * sigmoid(eta)
         nn.init.constant_(self.gate.bias, -1.0)
+        # v17 (`Config.retro_bind`, D230): causal retrospective pointer-gathered binder writing into the same dM.
+        # At token t (when a subject/head-noun arrives after an earlier value, e.g. "Born in Miami in 1961, Peter..."
+        # or "red fox"), a single causal pointer head attends back over the 2-chunk window to copy v_fwd[j] = mem.v(h[j])
+        # and binds it under decoupled query-space key k_retro(h[t]). Covers all 6 permutations of (S, P, V) with
+        # identical (K, dv) dM format, zero read-time cost, and exact forward == prefill == step == write_set parity.
+        self.retro_d = getattr(c, "retro_bind", 0)
+        if self.retro_d:
+            assert self.retro_d % 8 == 0 and self.retro_d <= 128, f"retro_bind ({self.retro_d}) must be a multiple of 8 <= 128"
+            self.retro_qp = nn.Linear(c.d, self.retro_d, bias=False)
+            self.retro_kp = nn.Linear(c.d, self.retro_d, bias=False)
+            gain = math.sqrt(QK_TOP / math.sqrt(self.retro_d))
+            self.retro_gq = nn.Parameter(torch.full((self.retro_d,), gain))
+            self.retro_gk = nn.Parameter(torch.full((self.retro_d,), gain))
+            self.retro_k = nn.Linear(c.d, c.dk, bias=False)
+            self.retro_g = nn.Linear(c.d, 1)
+            nn.init.zeros_(self.retro_g.weight)
+            nn.init.constant_(self.retro_g.bias, -3.0)
 
     @exact
     def query(self, x):
@@ -708,6 +727,77 @@ class Overlay(nn.Module):
         """What a token would write: its value, and a gate that is shut on padding."""
         return self.v(h), torch.sigmoid(wide(self.gate(h))) * valid[..., None]  # (in 32 bits: in 16 a logit of 6.5 was a gate of 1, with no gradient)
 
+    def _retro_qk(self, h, cis_r, out_dtype):
+        """Retrospective pointer queries & keys with QK-norm + RoPE: h (B, L, d) -> qp, kp (B, 1, L, retro_d)."""
+        qp = F.rms_norm(wide(self.retro_qp(h)), (self.retro_d,), eps=1e-6) * wide(self.retro_gq)
+        kp = F.rms_norm(wide(self.retro_kp(h)), (self.retro_d,), eps=1e-6) * wide(self.retro_gk)
+        cos, sin = cis_r[:, 0, 0].unbind(-1)  # (L, retro_d // 2)
+        qa, qb = qp.unflatten(-1, (-1, 2)).unbind(-1)
+        ka, kb = kp.unflatten(-1, (-1, 2)).unbind(-1)
+        qp = torch.stack((qa * cos - qb * sin, qa * sin + qb * cos), -1).flatten(-2).to(out_dtype)
+        kp = torch.stack((ka * cos - kb * sin, ka * sin + kb * cos), -1).flatten(-2).to(out_dtype)
+        return qp[:, None], kp[:, None]
+
+    def _retro_sdpa(self, qp, kp, v_f, C):
+        """2-chunk causal sliding-window SDPA matching `Block._sdpa`: qp, kp (B, 1, T, dp), v_f (B, 1, T, dv) -> (B, T, dv)."""
+        B, _, T, dp = qp.shape
+        n = T // C
+        qp_c, kp_c, vf_c = qp.unflatten(2, (n, C)), kp.unflatten(2, (n, C)), v_f.unflatten(2, (n, C))
+        att = F.scaled_dot_product_attention(qp_c[:, :, 0], kp_c[:, :, 0], vf_c[:, :, 0], is_causal=True)[:, :, None]
+        if n > 1:
+            qr = qp_c[:, :, 1:].transpose(1, 2).flatten(0, 1)  # (B*(n-1), 1, C, dp)
+            kr = torch.cat((kp_c[:, :, :-1], kp_c[:, :, 1:]), 3).transpose(1, 2).flatten(0, 1)  # (B*(n-1), 1, 2C, dp)
+            vr = torch.cat((vf_c[:, :, :-1], vf_c[:, :, 1:]), 3).transpose(1, 2).flatten(0, 1)  # (B*(n-1), 1, 2C, dv)
+            if qr.is_cuda and qr.dtype in (torch.float16, torch.bfloat16) and dp == self.dv and dp % 8 == 0 and dp <= 128 \
+                    and torch.cuda.get_device_properties(qr.device).major >= 8 and _flash_on():
+                rest = torch.ops.aten._scaled_dot_product_flash_attention(qr, kr, vr, 0.0, is_causal=True, scale=1 / math.sqrt(dp))[0]
+            elif torch.compiler.is_compiling():
+                bias = torch.arange(2 * C, device=qp.device) - C <= torch.arange(C, device=qp.device)[:, None]
+                rest = F.scaled_dot_product_attention(qr, kr, vr, attn_mask=bias)
+            else:
+                rest = F.scaled_dot_product_attention(qr, kr, vr, attn_mask=causal_lower_right(C, 2 * C))
+            att = torch.cat((att, rest.unflatten(0, (B, n - 1)).transpose(1, 2)), 2)
+        return att.flatten(2, 3)[:, 0]
+
+    @exact
+    def retro_record(self, h, v_f, valid, cis_r, C):
+        """Batched (`forward`, `write_set`) retrospective pointer-gathered writes -> (kq_r, kz_r, v_r, g_r)."""
+        qp, kp = self._retro_qk(h, cis_r, v_f.dtype)
+        v_r = self._retro_sdpa(qp, kp, v_f[:, None], C)
+        kq_r = F.normalize(self.retro_k(h), dim=-1)
+        kz_r = self.code(kq_r)
+        g_r = torch.sigmoid(wide(self.retro_g(h))) * valid[..., None]
+        return kq_r, kz_r, v_r, g_r
+
+    @exact
+    def retro_step(self, h, v_f, valid, cis_r, kv_buf, n):
+        """Streaming (`step`, `prefill`) retrospective pointer-gathered writes over 2-chunk ring buffer `kv_buf`.
+        -> ((kq_r, kz_r, v_r, g_r), n + L)."""
+        L = h.shape[1]
+        qp, kp = self._retro_qk(h, cis_r, v_f.dtype)
+        kv_buf[:, :, n:n + L] = torch.cat((kp, v_f[:, None]), -1).to(kv_buf.dtype)
+        k_all, v_all = kv_buf[:, :, :n + L].to(qp.dtype).split((self.retro_d, self.dv), dim=-1)
+        if L == 1:
+            att = F.scaled_dot_product_attention(qp, k_all, v_all)
+        elif n == 0:
+            att = F.scaled_dot_product_attention(qp, k_all, v_all, is_causal=True)
+        else:
+            mask = torch.arange(n + L, device=qp.device) <= n + torch.arange(L, device=qp.device)[:, None]
+            att = F.scaled_dot_product_attention(qp, k_all, v_all, attn_mask=mask)
+        v_r = att[:, 0]
+        kq_r = F.normalize(self.retro_k(h), dim=-1)
+        kz_r = self.code(kq_r)
+        g_r = torch.sigmoid(wide(self.retro_g(h))) * valid[..., None]
+        return (kq_r, kz_r, v_r, g_r), n + L
+
+    @staticmethod
+    def join_writes(fwd, retro, dim):
+        """Concatenate forward and retrospective write tuples `(kq, kz, v, g)` along `dim`."""
+        kq, kz, v, g = fwd
+        rkq, rkz, rv, rg = retro
+        kz_j = tuple(torch.cat((a, b), dim) for a, b in zip(kz, rkz)) if isinstance(kz, tuple) else torch.cat((kz, rkz), dim)
+        return torch.cat((kq, rkq), dim), kz_j, torch.cat((v, rv), dim), torch.cat((g, rg), dim)
+
     @exact
     def consolidate(self, dM, q, z, v, g):
         """One preconditioned delta-rule step on sum_t g_t |v_t - (M q_t + dM z_t)|^2, for the write
@@ -855,22 +945,32 @@ class Pending:
         at the first token that reads inside its chunk."""
         kw = {"device": device, "dtype": dtype}
         code = (torch.zeros(B, 1, c.active, dtype=torch.long, device=device), torch.zeros(B, 1, c.active, **kw)) if c.expand else torch.zeros(B, 1, c.dk, **kw)
-        return {
+        out = {
             "dM": torch.zeros(B, c.expand or c.dk, c.dv, **kw),  # the overlay
             "key": (torch.zeros(B, 1, c.dk, **kw), code),  # previous token's query and key code, in the form `Overlay.code` gives
             "buf": [],                                  # this chunk's pending writes: keys, values, gates, per token
         }
+        if getattr(c, "retro_bind", 0):
+            out["retro_kv"] = torch.zeros(B, 1, 2 * c.chunk, c.retro_bind + c.dv, **kw)
+            out["retro_n"] = 0
+            out["retro_buf"] = []
+        return out
 
-    def file(self, h, q, code, real):
+    def file(self, h, q, code, real, pos=None):
         """Pass 0: what this token writes (from h, the normed state `Overlay.query` gave; a shut gate where not `real`),
         bound to the key of the token before it and kept for the chunk's end; its own query and code q, code are the key
         of the next token's write. With `inside`, what the chunk's tokens before it would write is taken first."""
         mem, st = self.mem, self.st
-        new = (*st["key"], *mem.record(h, real))
+        v_f, g_f = mem.record(h, real)
+        new = (*st["key"], v_f, g_f)
         if self.inside:  # what the chunk's tokens so far would write, for this token to read (`Overlay.inside`)
             self.near = mem.near_now(st["near"]) if st.get("near") else None
             st["near"] = mem.near_add(st.get("near"), new[1], new[3], mem.miss(new[0], new[1], new[2], st["dM"]), self.C)
         st["buf"].append(new)
+        if mem.retro_d and self.overlay:
+            cis_r = rope(pos, 1, mem.retro_d, h.device, grown=True)
+            retro, st["retro_n"] = mem.retro_step(h, v_f, real, cis_r, st["retro_kv"], st["retro_n"])
+            st["retro_buf"].append(retro)
         st["key"] = (q, code)  # a sparse code stays sparse: the chunk's write then touches its few rows only
 
     def read(self, q, code):
@@ -891,17 +991,22 @@ class Pending:
         ]
         return mem.out(q, parts)
 
-    def file_run(self, h, q, code, real):
+    def file_run(self, h, q, code, real, pos=None):
         """`file` for a run of L tokens a stream (`SLM.prefill`): h, q, code (B, L, .), real (B, L). Each token's write is bound
         to the key of the token before it (the run's first to the state's), and the run's writes are kept as one entry of the
         chunk's, which `end` joins by position as it joins a token's."""
         mem, st = self.mem, self.st
         kq, kz = st["key"]
         shift = lambda was, now: torch.cat((was, now[:, :-1]), 1)
-        new = (shift(kq, q), tuple(map(shift, kz, code)) if isinstance(code, tuple) else shift(kz, code), *mem.record(h, real))
+        v_f, g_f = mem.record(h, real)
+        new = (shift(kq, q), tuple(map(shift, kz, code)) if isinstance(code, tuple) else shift(kz, code), v_f, g_f)
         if self.inside:  # the run's writes for its own tokens and the chunk's after it to read (`Overlay.near_run`)
             st["near"], self.near = mem.near_run(st.get("near"), new[1], new[3], mem.miss(new[0], new[1], new[2], st["dM"]), self.C)
         st["buf"].append(new)
+        if mem.retro_d and self.overlay:
+            cis_r = rope(pos, h.shape[1], mem.retro_d, h.device, grown=True)
+            retro, st["retro_n"] = mem.retro_step(h, v_f, real, cis_r, st["retro_kv"], st["retro_n"])
+            st["retro_buf"].append(retro)
         st["key"] = (q[:, -1:].clone(), mem.each(code, lambda part: part[:, -1:].clone()))
 
     def read_run(self, q, code):
@@ -917,8 +1022,18 @@ class Pending:
             join = lambda parts: torch.cat(parts, 1)
             kq, kz, v, g = zip(*st["buf"])
             kz = tuple(map(join, zip(*kz))) if isinstance(kz[0], tuple) else join(kz)
-            st["dM"] = self.mem.consolidate(st["dM"], join(kq), kz, join(v), join(g))
+            kq, v, g = join(kq), join(v), join(g)
+            if self.mem.retro_d and st.get("retro_buf"):
+                rkq, rkz, rv, rg = zip(*st["retro_buf"])
+                rkz = tuple(map(join, zip(*rkz))) if isinstance(rkz[0], tuple) else join(rkz)
+                kq, kz, v, g = self.mem.join_writes((kq, kz, v, g), (join(rkq), rkz, join(rv), join(rg)), dim=1)
+            st["dM"] = self.mem.consolidate(st["dM"], kq, kz, v, g)
         st["buf"], st["near"] = [], None
+        if self.mem.retro_d:
+            st["retro_buf"] = []
+            if st["retro_n"] == 2 * self.C:
+                st["retro_kv"][:, :, :self.C] = st["retro_kv"][:, :, self.C:]
+                st["retro_n"] = self.C
 
 
 class Loaded:
