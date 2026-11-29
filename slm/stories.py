@@ -194,7 +194,7 @@ class Corpus:
                 w_p = float(p["share"]) / float(p["tok_per_text"])
                 acc += w_p
                 draw.append(acc)
-                parts.append({"file": fp, "start": lo, "len": hi - lo, "how": p["how"], "chat": bool(p.get("chat"))})
+                parts.append({"name": p.get("name", ""), "file": fp, "start": lo, "len": hi - lo, "how": p["how"], "chat": bool(p.get("chat"))})
                 if p.get("chat") if any_chat_tag else (p["how"] in ("qa", "ask", "talk")):
                     c_acc += w_p
                     chat_idx.append(k_i)
@@ -317,3 +317,85 @@ def story_conv(r, corpus, max_len, tok):
             turns.append(Turn(STORY, prompt, text, toks, ([0] * len(head) + [1] * len(tail))[:len(toks)], {}, {}, []))
             n += len(toks)
     return Conv(turns, {}, {}, tok)
+
+
+_WIKI_STOP = frozenset({
+    "the", "and", "for", "are", "was", "were", "has", "had", "not", "but", "his", "her", "its", "she", "one", "two",
+    "this", "that", "these", "those", "from", "with", "during", "after", "before", "into", "over", "under", "between",
+    "many", "most", "some", "there", "their", "where", "when", "while", "which", "about", "through", "such", "also",
+    "other", "first", "second", "third", "new", "all", "can", "may", "out", "now", "own", "way", "who", "how", "sir",
+})
+
+
+class WikiSheets:
+    """Read-only index of realistic Wikipedia section sheets + verified positive/unanswerable QAs
+    (extracted once in the parent process from the SQuAD v2 training slice for COW sharing across workers)."""
+
+    def __init__(self, items):
+        self.items = tuple(items)  # tuple of (para, head, pos_tuple, neg_tuple)
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, i):
+        return self.items[i]
+
+    @classmethod
+    def _build_from_range(cls, corpus, lo, hi, tok):
+        by_para = {}
+        for idx in range(lo, hi):
+            turns = marked(corpus[idx])
+            if not turns or "\n" not in turns[0][0]:
+                continue
+            para, q0 = turns[0][0].rsplit("\n", 1)
+            para = para.strip()
+            if not (120 <= len(para) <= 1500):
+                continue
+            rec = by_para.setdefault(para, ([], [], set()))
+            pos_l, neg_l, seen_q = rec
+            for u, a in [(q0.strip(), turns[0][1].strip())] + [(x.strip(), y.strip()) for x, y in turns[1:]]:
+                if not u or not a:
+                    continue
+                qk = u.lower()
+                if qk in seen_q:
+                    continue
+                seen_q.add(qk)
+                if a.lower() in ("it does not say", "it does not say."):
+                    neg_l.append((u, "it does not say"))
+                else:
+                    pos_l.append((u, a))
+        items = []
+        has_words = bool(len(tok))
+        for para, (pos_l, neg_l, _) in by_para.items():
+            if not pos_l:
+                continue
+            head = "wiki"
+            for cand in re.findall(r"[A-Za-z]{3,14}", para)[:8]:
+                lw = cand.lower()
+                if lw not in _WIKI_STOP and (not has_words or len(tok.enc(lw)) == 1):
+                    head = lw
+                    break
+            items.append((para, head, tuple(pos_l), tuple(neg_l)))
+        return cls(items)
+
+    @classmethod
+    def from_file(cls, path, tok, lo=0, hi=None):
+        c = Corpus(str(path))
+        hi = len(c) - 1 if hi is None else min(hi, len(c))
+        return cls._build_from_range(c, lo, hi, tok)
+
+    @classmethod
+    def from_corpus(cls, corpus, tok):
+        """Extract the SQuAD v2 Wikipedia section slice from a mix Corpus (zero overlap with held squad2.txt)."""
+        if corpus is None:
+            return None
+        parts = getattr(corpus, "_parts", None)
+        if parts:
+            for p in parts:
+                if "squad" in p.get("name", "").lower():
+                    c = corpus._files[p["file"]]
+                    return cls._build_from_range(c, p["start"], p["start"] + p["len"], tok)
+        # Fallback for raw mix4/mix5 text corpora
+        if len(corpus) in (1098350, 1109135):
+            return cls._build_from_range(corpus, 882485, 891573, tok)
+        return None

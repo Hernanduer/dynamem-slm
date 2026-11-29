@@ -637,7 +637,7 @@ def test_v13_long_oow_expansion():
         for chunk in (256, 128):
             lens = (1024, 2048, 4096) if chunk == 256 else (1024,)
             for L in lens:
-                for si in range(8 if chunk == 256 else 4):
+                for si in range(12 if chunk == 256 else 4):
                     conv = T.conversation(
                         random.Random(f"v13-oow-{chunk}-{L}-{si}"), L, chunk, tok, cum,
                         narrow=T.NARROW, near=T.NEAR, follow=T.FOLLOW_RATE,

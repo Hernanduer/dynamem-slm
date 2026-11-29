@@ -3892,19 +3892,29 @@ def _wrap_long_sents(w, core_sents, q_toks_est=24, avoid=(), allow_oow=True, oow
     return sents, core_map, want_oow, (max(ROOM, inwin_max) if not want_oow else max_prompt)
 
 
-def _make_oow_followup_turn(tid, prompt, answer, steps, tok, fs_files, spots=None):
-    """Build a short grounded follow-up Turn querying another early OOW fact from the preceding long turn."""
+def _make_oow_followup_turn(tid, prompt, answer, steps, tok, fs_files, spots=None, extra_chains=None):
+    """Build a short grounded follow-up Turn querying another early OOW fact or multi-turn chat follow-up."""
     head = [USER] + tok.enc(prompt) + [ASST]
     tail = tok.enc(answer) + [EOT]
     trace, sp_map = {}, {}
+    base = len(head)
+    def _add(mode, at_k, st_list, sp_list):
+        if not st_list or at_k < 0 or at_k >= len(tail):
+            return
+        enc_steps = tuple(tuple(tok.enc(str(s))) for s in st_list)
+        if not (all(1 <= len(x) <= SLOTS for x in enc_steps) and fits(len(enc_steps))):
+            return
+        trace[at_k] = enc_steps
+        if sp_list is not None and len(sp_list) == len(enc_steps):
+            off = base if mode == "ans" else 1
+            sp_map[at_k] = tuple((i + off, j + off) if i >= 0 else (i, j) for i, j in sp_list)
+        else:
+            sp_map[at_k] = (NOWHERE,) * len(enc_steps)
     if steps:
-        enc_steps = tuple(tuple(tok.enc(str(s))) for s in steps)
-        if all(1 <= len(x) <= SLOTS for x in enc_steps) and fits(len(enc_steps)):
-            trace[0] = enc_steps
-            if spots is not None and len(spots) == len(enc_steps):
-                sp_map[0] = tuple((i + 1, j + 1) if i >= 0 else (i, j) for i, j in spots)
-            else:
-                sp_map[0] = (NOWHERE,) * len(enc_steps)
+        _add("prompt", 0, steps, spots)
+    if extra_chains:
+        for mode, at_k, st_list, sp_list in extra_chains:
+            _add(mode, at_k, st_list, sp_list)
     return Turn(tid, prompt, answer, head + tail, [0] * len(head) + [1] * len(tail),
                 dict(fs_files), dict(fs_files), [], trace, sp_map, len(head), prompt)
 
@@ -7294,89 +7304,138 @@ def _chat_val_for(w, k, avoid=None):
 
 def t_chat_mem(w):
     """Natural human-style conversational memory, updates, honest abstention, informal bidirectional equality/logic
-    chains (`=`, `==`, `is`, `equals`, `means`), casual word math, and pasted mini-note Q&A with crisp `<eot>` stops."""
+    chains (`=`, `==`, `is`, `equals`, `means`), columnar casual word math, and pasted mini-note Q&A with crisp `<eot>` stops."""
     r = w.r
     recall_only = bool(getattr(w, "chat_recall_only", False))
     w.chat_recall_only = False
+    _NAMED_KEYS = ("dog", "cat", "pet", "sister", "brother", "friend", "boss", "teacher")
 
-    # Sub-mode 1 (48%, or 100% when delayed recall triggered): Multi-turn conversational personal/session memory
-    if recall_only or r.random() < 0.48:
-        if recall_only and w.chat_facts:
-            action = "recall" if r.random() < 0.80 else "unknown"
-        elif not w.chat_facts or r.random() < 0.46:
-            action = "update" if (w.chat_facts and r.random() < 0.30) else "tell"
-        elif r.random() < 0.72:
-            action = "recall"
+    def _tok_at(text, sub, from_right=True):
+        pos = text.rfind(sub) if from_right else text.find(sub)
+        if pos < 0:
+            return None
+        pl = place(w, text, pos, sub)
+        return pl[0] if pl else None
+
+    def _key_head(k):
+        return k.split()[-1]
+
+    def _val_low(v):
+        return v if (len(v) == 1 and v.isupper()) else v.lower()
+
+    def _spot_key(prompt, k):
+        kh = _key_head(k)
+        pos = prompt.rfind(k)
+        if pos >= 0:
+            sp = _spot_word(w, prompt, pos, k)
+            if sp:
+                return sp
+        pos2 = prompt.rfind(kh)
+        return _spot_word(w, prompt, pos2, kh) if pos2 >= 0 else None
+
+    def _fits_slot(s):
+        return (not len(w.tok)) or (1 <= len(w.tok.enc(s)) <= SLOTS)
+
+    def _tell_chains(prompt, answer, k, v):
+        """Return extra_chains list placing [k_head] right before k and [v_low] right before v in answer."""
+        out = []
+        if not len(w.tok):
+            return out
+        kh = _key_head(k)
+        vl = _val_low(v)
+        sp_k = _spot_key(prompt, k)
+        at_k = _tok_at(answer, k, from_right=False)
+        if sp_k and at_k is not None and _fits_slot(kh):
+            out.append(("prompt", at_k, [kh], [sp_k]))
+        v_pos = prompt.rfind(v)
+        sp_v = _spot_word(w, prompt, v_pos, v, strip_cap=(len(v) > 1 and v[0].isupper())) if v_pos >= 0 else None
+        at_v = _tok_at(answer, v, from_right=True)
+        if sp_v and at_v is not None and _fits_slot(vl):
+            out.append(("prompt", at_v, [vl], [sp_v]))
+        return out
+
+    def _recall_chains(prompt, answer, k, v):
+        """Unified 2-pass memory circuit: pass 0 points at queried key k in prompt, pass 1 retrieves latest v_low;
+        also confirms [v_low] right before v when v is not at token 0."""
+        out = []
+        if not len(w.tok):
+            return out
+        kh = _key_head(k)
+        vl = _val_low(v)
+        sp_qk = _spot_key(prompt, k) or NOWHERE
+        if _fits_slot(kh) and _fits_slot(vl) and fits(2):
+            out.append(("prompt", 0, [kh, vl], [sp_qk, NOWHERE]))
+        at_v = _tok_at(answer, v, from_right=True)
+        if at_v is not None and at_v > 0 and _fits_slot(vl):
+            out.append(("prompt", at_v, [vl], [NOWHERE]))
+        return out
+
+    def _unknown_chains(prompt, k):
+        """Unified 2-pass abstention: pass 0 points at queried key k in prompt, pass 1 emits 'nothing'."""
+        if not len(w.tok):
+            return []
+        kh = _key_head(k)
+        sp_qk = _spot_key(prompt, k) or NOWHERE
+        if _fits_slot(kh) and fits(2):
+            return [("prompt", 0, [kh, "nothing"], [sp_qk, NOWHERE])]
+        return [("prompt", 0, ["nothing"], [NOWHERE])]
+
+    def _make_tell_turn(k, v, is_update=False, old_v=None):
+        if is_update:
+            t_forms = [
+                f"actually change my {k} to {v}",
+                f"wait, change my {k} to {v}",
+                f"wait actually change my {k} to {v}",
+                f"no, I told you my {k} is {v}",
+                f"I told you me {k} is {v}",
+                f"sorry, my {k} is {v} now",
+                f"actually my {k} is {v} now",
+            ]
+            if old_v:
+                t_forms.append(f"update my {k} to {v}, not {old_v}")
+            a_forms = [
+                f"Got it, I've updated your {k} to {v}.",
+                f"Okay, noted: your {k} is {v} now.",
+                f"Sorry about that, I'll remember your {k} is {v}.",
+            ]
         else:
-            action = "unknown" if r.random() < 0.75 else "meta"
+            t_forms = [
+                f"I want you to remember that my {k} is {v}",
+                f"hey remember my {k} is {v}",
+                f"remember that my {k} is {v}",
+                f"please remember my {k} is {v}",
+                f"just so you know, my {k} is {v}",
+                f"note that my {k} is {v}",
+                f"my {k} is {v}, don't forget",
+                f"my {k} is {v}",
+                f"also my {k} is {v}",
+            ]
+            if k == "name":
+                t_forms.extend([f"hi, I'm {v}", f"hey my name is {v}"])
+            if k in _NAMED_KEYS:
+                t_forms.extend([
+                    f"my {k} is named {v}",
+                    f"hey remember my {k} is named {v}",
+                    f"remember my {k} is called {v}",
+                ])
+            a_forms = [
+                f"Got it, I'll remember your {k} is {v}.",
+                f"Okay, noted: your {k} is {v}.",
+                f"Sure, I'll remember that your {k} is {v}.",
+            ]
+        p = _humanize_prompt(r, r.choice(t_forms))
+        a = r.choice(a_forms)
+        return p, a, _tell_chains(p, a, k, v)
 
-        if action in ("tell", "update"):
-            if action == "update":
-                k = r.choice(sorted(w.chat_facts))
-                old_v = w.chat_facts[k]
-                v = _chat_val_for(w, k, avoid=old_v)
-                t_forms = [
-                    f"actually change my {k} to {v}",
-                    f"wait, change my {k} to {v}",
-                    f"wait actually change my {k} to {v}",
-                    f"no, I told you my {k} is {v}",
-                    f"I told you me {k} is {v}",
-                    f"update my {k} to {v}, not {old_v}",
-                    f"sorry, my {k} is {v} now",
-                    f"actually my {k} is {v} now",
-                ]
-                a_forms = [
-                    f"Got it, I've updated your {k} to {v}.",
-                    f"Okay, noted: your {k} is {v} now.",
-                    f"Sorry about that, I'll remember your {k} is {v}.",
-                ]
-            else:
-                avail = [k for k in CHAT_KEYS if k not in w.chat_facts]
-                k = r.choice(avail or list(CHAT_KEYS))
-                v = _chat_val_for(w, k)
-                t_forms = [
-                    f"I want you to remember that my {k} is {v}",
-                    f"hey remember my {k} is {v}",
-                    f"remember that my {k} is {v}",
-                    f"please remember my {k} is {v}",
-                    f"just so you know, my {k} is {v}",
-                    f"note that my {k} is {v}",
-                    f"my {k} is {v}, don't forget",
-                    f"my {k} is {v}",
-                ]
-                if k == "name":
-                    t_forms.extend([f"hi, I'm {v}", f"hey my name is {v}"])
-                if k in ("dog", "cat", "pet", "sister", "brother", "friend", "boss", "teacher"):
-                    t_forms.extend([
-                        f"my {k} is named {v}",
-                        f"hey remember my {k} is named {v}",
-                        f"remember my {k} is called {v}",
-                    ])
-                a_forms = [
-                    f"Got it, I'll remember your {k} is {v}.",
-                    f"Okay, noted: your {k} is {v}.",
-                    f"Sure, I'll remember that your {k} is {v}.",
-                ]
-            prompt = _humanize_prompt(r, r.choice(t_forms))
-            answer = r.choice(a_forms)
-            w.chat_facts[k] = v
-            # Ground the acknowledgment with a pointed thought on `v` inside the prompt
-            v_pos = prompt.rfind(v)
-            v_low = v if (len(v) == 1 and v.isupper()) else v.lower()
-            if v_pos >= 0 and len(w.tok):
-                sp_v = _spot_word(w, prompt, v_pos, v, strip_cap=(len(v) > 1 and v[0].isupper()))
-                if sp_v and 1 <= len(w.tok.enc(v_low)) <= SLOTS:
-                    think(w, [v_low], at=0, spots=[sp_v])
-            if action == "update" and r.random() < 0.50 and w.left >= 140:
-                fu_q = _humanize_prompt(r, r.choice((f"ok what's my {k} now?", f"what is my {k} now?", f"so what is my {k}?")))
-                fu_a = r.choice((f"Your {k} is {v}.", f"You told me your {k} is {v}.", f"It's {v}."))
-                fu_st = [v_low] if (not len(w.tok) or 1 <= len(w.tok.enc(v_low)) <= SLOTS) else []
-                w.long_followups.append((fu_q, fu_a, fu_st, [NOWHERE] * len(fu_st)))
-            return prompt, say(answer)
-
-        if action == "recall" and w.chat_facts:
-            k = r.choice(sorted(w.chat_facts))
-            v = w.chat_facts[k]
+    def _make_recall_turn(k, v, after_update=False):
+        if after_update:
+            q_forms = [
+                f"ok what's my {k} now?",
+                f"what is my {k} now?",
+                f"so what is my {k}?",
+                f"and what's my {k} now?",
+            ]
+        else:
             q_forms = [
                 f"can you tell me what my {k} is?",
                 f"now can you tell me what my {k} is?",
@@ -7388,42 +7447,137 @@ def t_chat_mem(w):
                 f"tell me my {k}",
                 f"do you still remember my {k}?",
             ]
-            if k in ("dog", "cat", "pet", "sister", "brother", "friend", "boss", "teacher"):
+            if k in _NAMED_KEYS:
                 q_forms.extend([
                     f"what is my {k}'s name?",
                     f"what's my {k}s name again?",
                     f"who is my {k}?",
                 ])
-            a_forms = [
-                f"Your {k} is {v}.",
-                f"You told me your {k} is {v}.",
-                f"It's {v}.",
-                f"{v}.",
-            ]
-            prompt = _humanize_prompt(r, r.choice(q_forms))
-            answer = r.choice(a_forms)
+        a_forms = [
+            f"Your {k} is {v}.",
+            f"You told me your {k} is {v}.",
+            f"It's {v}.",
+            f"{v}.",
+        ]
+        p = _humanize_prompt(r, r.choice(q_forms))
+        a = r.choice(a_forms)
+        return p, a, _recall_chains(p, a, k, v)
+
+    def _make_unknown_turn(k):
+        q_forms = [
+            f"what is my {k}?",
+            f"do you remember my {k}?",
+            f"can you tell me my {k}?",
+            f"what did I say my {k} was?",
+        ]
+        if k in _NAMED_KEYS:
+            q_forms.extend([
+                f"what is my {k}'s name?",
+                f"what's my {k}s name?",
+                f"who is my {k}?",
+            ])
+        a_forms = [
+            f"You haven't told me your {k} yet.",
+            f"I don't know, you didn't mention your {k}.",
+            f"I'm not sure, you haven't shared your {k}.",
+        ]
+        if k in _NAMED_KEYS:
+            a_forms.append(f"You haven't told me your {k}'s name yet.")
+        p = _humanize_prompt(r, r.choice(q_forms))
+        a = r.choice(a_forms)
+        return p, a, _unknown_chains(p, k)
+
+    # Sub-mode 1 (48%, or 100% when delayed recall triggered): Multi-turn conversational personal/session memory
+    if recall_only or r.random() < 0.48:
+        if recall_only and w.chat_facts:
+            action = "recall" if r.random() < 0.72 else "unknown"
+        elif not w.chat_facts or r.random() < 0.44:
+            action = "update" if (w.chat_facts and r.random() < 0.32) else "tell"
+        elif r.random() < 0.56:
+            action = "recall"
+        else:
+            action = "unknown" if r.random() < 0.80 else "meta"
+
+        if action in ("tell", "update"):
+            if action == "update":
+                k = r.choice(sorted(w.chat_facts))
+                old_v = w.chat_facts[k]
+                v = _chat_val_for(w, k, avoid=old_v)
+                prompt, answer, chains = _make_tell_turn(k, v, is_update=True, old_v=old_v)
+                w.chat_facts[k] = v
+                for _, at_c, st_c, sp_c in chains:
+                    think(w, st_c, at=at_c, spots=sp_c)
+                if r.random() < 0.65 and w.left >= 140:
+                    fu_p, fu_a, fu_ch = _make_recall_turn(k, v, after_update=True)
+                    w.long_followups.append((fu_p, fu_a, [], None, fu_ch))
+                return prompt, say(answer)
+
+            avail = [k for k in CHAT_KEYS if k not in w.chat_facts]
+            k = r.choice(avail or list(CHAT_KEYS))
+            v = _chat_val_for(w, k)
+            prompt, answer, chains = _make_tell_turn(k, v, is_update=False)
+            w.chat_facts[k] = v
+            for _, at_c, st_c, sp_c in chains:
+                think(w, st_c, at=at_c, spots=sp_c)
+
+            # 24% rich multi-turn memory episode: adversarial key-overlap abstention OR multi-key live overwrite!
+            if w.left >= 320 and r.random() < 0.24:
+                avail2 = [k2 for k2 in CHAT_KEYS if k2 not in w.chat_facts]
+                if avail2 and r.random() < 0.50:
+                    # Episode A: Adversarial key-overlap abstention (e.g., tell "name" -> ask "sister's name?" -> abstain -> tell -> recall)
+                    if k == "name":
+                        cand = [k2 for k2 in _NAMED_KEYS if k2 in avail2]
+                        k2 = r.choice(cand or avail2)
+                    elif k in _NAMED_KEYS:
+                        cand = [k2 for k2 in ("name",) + _NAMED_KEYS if k2 in avail2]
+                        k2 = r.choice(cand or avail2)
+                    else:
+                        k2 = r.choice(avail2)
+                    u_p, u_a, u_ch = _make_unknown_turn(k2)
+                    w.long_followups.append((u_p, u_a, [], None, u_ch))
+                    if r.random() < 0.50:
+                        v2 = _chat_val_for(w, k2, avoid=v)
+                        t2_p, t2_a, t2_ch = _make_tell_turn(k2, v2, is_update=False)
+                        w.chat_facts[k2] = v2
+                        w.long_followups.append((t2_p, t2_a, [], None, t2_ch))
+                        r2_p, r2_a, r2_ch = _make_recall_turn(k2, v2, after_update=False)
+                        w.long_followups.append((r2_p, r2_a, [], None, r2_ch))
+                elif avail2:
+                    # Episode B: Multi-key tell -> (optional recall k1) -> overwrite k2 -> verify updated k2!
+                    k2 = r.choice(avail2)
+                    v2 = _chat_val_for(w, k2, avoid=v)
+                    v2_new = _chat_val_for(w, k2, avoid=v2)
+                    t2_p, t2_a, t2_ch = _make_tell_turn(k2, v2, is_update=False)
+                    up_p, up_a, up_ch = _make_tell_turn(k2, v2_new, is_update=True, old_v=v2)
+                    r2_p, r2_a, r2_ch = _make_recall_turn(k2, v2_new, after_update=True)
+                    w.chat_facts[k2] = v2_new
+                    w.long_followups.append((t2_p, t2_a, [], None, t2_ch))
+                    if r.random() < 0.55:
+                        r1_p, r1_a, r1_ch = _make_recall_turn(k, v, after_update=False)
+                        w.long_followups.append((r1_p, r1_a, [], None, r1_ch))
+                    w.long_followups.append((up_p, up_a, [], None, up_ch))
+                    w.long_followups.append((r2_p, r2_a, [], None, r2_ch))
+            return prompt, say(answer)
+
+        if action == "recall" and w.chat_facts:
+            k = r.choice(sorted(w.chat_facts))
+            v = w.chat_facts[k]
+            prompt, answer, chains = _make_recall_turn(k, v, after_update=False)
+            for _, at_c, st_c, sp_c in chains:
+                think(w, st_c, at=at_c, spots=sp_c)
             return prompt, say(answer)
 
         if action == "unknown":
             missing = [k for k in CHAT_KEYS if k not in w.chat_facts]
-            k = r.choice(missing or list(CHAT_KEYS))
-            q_forms = [
-                f"what is my {k}?",
-                f"do you remember my {k}?",
-                f"can you tell me my {k}?",
-                f"what did I say my {k} was?",
-            ]
-            if k in ("dog", "cat", "pet", "sister", "brother", "friend", "boss", "teacher"):
-                q_forms.append(f"what is my {k}'s name?")
-            a_forms = [
-                f"You haven't told me your {k} yet.",
-                f"I don't know, you didn't mention your {k}.",
-                f"I'm not sure, you haven't shared your {k}.",
-            ]
-            prompt = _humanize_prompt(r, r.choice(q_forms))
-            answer = r.choice(a_forms)
-            if len(w.tok):
-                think(w, ["nothing"], at=0, spots=[NOWHERE])
+            # Prefer colliding named keys when "name" is already stored
+            if "name" in w.chat_facts and r.random() < 0.50:
+                coll = [k for k in _NAMED_KEYS if k in missing]
+                k = r.choice(coll or missing or list(CHAT_KEYS))
+            else:
+                k = r.choice(missing or list(CHAT_KEYS))
+            prompt, answer, chains = _make_unknown_turn(k)
+            for _, at_c, st_c, sp_c in chains:
+                think(w, st_c, at=at_c, spots=sp_c)
             return prompt, say(answer)
 
         # Brief conversational meta / feedback exchange (prevents SODA / UltraChat drift!)
@@ -7442,15 +7596,16 @@ def t_chat_mem(w):
         mp, ma = r.choice(meta_pairs)
         return _humanize_prompt(r, mp), say(ma)
 
-    # Sub-mode 2 (32%): Informal bidirectional equality chains, casual math, & quick syllogisms/ordering
+    # Sub-mode 2 (32%): Informal bidirectional equality chains, columnar casual math, & quick syllogisms/ordering
     if r.random() < 0.62:
         sr = r.random()
-        if sr < 0.56:
+        if sr < 0.54:
             # Bidirectional informal equality chain (`if A is b and C is D, and if b == C, then what is D?`)
-            def _make_eq_chain(avoid_ch=()):
+            # Thought chain sits at `at_ans` (exact answer value token in `ans`) so multi-word replies (`S is P.`) never lose state!
+            def _make_eq_chain(avoid_ch=(), force_num=None):
                 L_ = r.randint(2, 4)
-                use_num_ = r.random() < 0.45
-                if SPLIT != "held" and r.random() < 0.65:
+                use_num_ = (r.random() < 0.45) if force_num is None else force_num
+                if SPLIT != "held" and r.random() < 0.68:
                     pool = [ch for ch in T4_UPPER if ch not in avoid_ch and ch.lower() not in avoid_ch]
                     letters_ = r.sample(pool if len(pool) >= L_ + 1 else T4_UPPER, L_ + (0 if use_num_ else 1))
                     nodes_ = [ch.lower() if r.random() < 0.45 else ch for ch in letters_]
@@ -7481,7 +7636,7 @@ def t_chat_mem(w):
                 lead_ = r.choice(("if ", "suppose ", "say ", "given "))
                 q_t = r.choice((f"then what is {q_n}?", f"what is {q_n}?", f"what does {q_n} equal?", f"whats {q_n}?"))
                 p_ = _humanize_prompt(r, f"{lead_}{body_}, {q_t}")
-                ans_ = r.choice((f"{a_n}.", f"{q_n} is {a_n}.", f"It's {a_n}."))
+                ans_ = r.choice((f"{a_n}.", f"{a_n}, so {q_n} is {a_n}.", f"{a_n}. That's what {q_n} equals."))
                 walk_ = list(reversed(nodes_)) if ask_r else list(nodes_)
                 emap_ = {}
                 for es_, eu_, ev_ in edges_:
@@ -7494,74 +7649,94 @@ def t_chat_mem(w):
                     pos_e_, es_, tw_ = emap_[(uu, vv)]
                     t_in = es_.rfind(tw_) if es_.endswith(tw_) else es_.find(tw_)
                     sp1 = _spot_word(w, p_, pos_e_ + t_in, tw_, strip_cap=(len(tw_) > 1 and tw_[0].isupper()))
-                    u_st = uu if (len(uu) == 1 and uu.isupper()) else uu.lower()
-                    if not sp1 or (len(w.tok) and not (1 <= len(w.tok.enc(u_st)) <= SLOTS)):
+                    v_st = _val_low(vv)
+                    if not sp1 or not _fits_slot(v_st):
                         ok_ = False
                         break
-                    st_.append(u_st)
+                    st_.append(v_st)
                     sp_.append(sp1)
-                if ok_:
-                    a_st = a_n if (len(a_n) == 1 and a_n.isupper()) else a_n.lower()
-                    if not len(w.tok) or 1 <= len(w.tok.enc(a_st)) <= SLOTS:
-                        st_.append(a_st)
-                        sp_.append(NOWHERE)
-                    else:
-                        ok_ = False
-                return p_, ans_, nodes_, use_num_, q_n, (st_ if ok_ and all(sp_) and fits(len(st_)) else []), (sp_ if ok_ and all(sp_) and fits(len(st_)) else [])
+                at_a = _tok_at(ans_, a_n, from_right=False)
+                valid = ok_ and all(sp_) and fits(len(st_)) and at_a is not None
+                return p_, ans_, nodes_, use_num_, q_n, (st_ if valid else []), (sp_ if valid else []), (at_a if valid else 0)
 
-            prompt, ans, nodes, use_num, q_node, steps, spots = _make_eq_chain()
+            prompt, ans, nodes, use_num, q_node, steps, spots, at_ans = _make_eq_chain()
             if steps:
-                think(w, steps, at=0, spots=spots)
-            # Follow-up: either live-update when ending in a number, OR a fresh independent second chain (prevents Turn-1 bleed!)
-            if use_num and r.random() < 0.35 and w.left >= 180:
-                new_val = str(r.randint(2, 99))
-                fu_p = _humanize_prompt(r, f"wait what if {nodes[-2]} was {new_val} instead, what is {q_node} now?")
-                fu_a = r.choice((f"{new_val}.", f"{q_node} would be {new_val}.", f"It's {new_val}."))
-                w.long_followups.append((fu_p, fu_a, [new_val], [NOWHERE]))
-            elif r.random() < 0.35 and w.left >= 200:
-                avoid = {ch.upper() for ch in nodes if len(ch) == 1}
-                fu_p, fu_a, _, _, _, fu_st, fu_sp = _make_eq_chain(avoid_ch=avoid)
-                w.long_followups.append((fu_p, fu_a, fu_st, fu_sp))
+                think(w, steps, at=at_ans, spots=spots)
+
+            def _make_eq_update(var_node, target_q):
+                nv = str(r.randint(2, 99))
+                fp = _humanize_prompt(r, f"wait what if {var_node} was {nv} instead, what is {target_q} now?")
+                fa = r.choice((f"{nv}.", f"It's {nv}.", f"{nv} now."))
+                ex = []
+                if len(w.tok):
+                    p_nv = fp.rfind(nv)
+                    sp_nv = _spot_word(w, fp, p_nv, nv) if p_nv >= 0 else None
+                    at_nv = _tok_at(fa, nv, from_right=False)
+                    if sp_nv and at_nv is not None and _fits_slot(nv):
+                        ex.append(("prompt", at_nv, [nv], [sp_nv]))
+                return (fp, fa, [], None, ex)
+
+            # Follow-ups: 3-turn (Chain 1 -> independent Chain 2 -> update Chain 1), OR 2-turn update, OR 2-turn independent chain!
+            avoid1 = {ch.upper() for ch in nodes if len(ch) == 1}
+            if use_num and w.left >= 280 and r.random() < 0.42:
+                fu2_p, fu2_a, _, _, _, fu2_st, fu2_sp, fu2_at = _make_eq_chain(avoid_ch=avoid1, force_num=False)
+                fu2_ex = [("prompt", fu2_at, fu2_st, fu2_sp)] if fu2_st else []
+                w.long_followups.append((fu2_p, fu2_a, [], None, fu2_ex))
+                w.long_followups.append(_make_eq_update(nodes[-2], q_node))
+            elif use_num and w.left >= 180 and r.random() < 0.45:
+                w.long_followups.append(_make_eq_update(nodes[-2], q_node))
+            elif w.left >= 200 and r.random() < 0.40:
+                fu2_p, fu2_a, _, _, _, fu2_st, fu2_sp, fu2_at = _make_eq_chain(avoid_ch=avoid1)
+                fu2_ex = [("prompt", fu2_at, fu2_st, fu2_sp)] if fu2_st else []
+                w.long_followups.append((fu2_p, fu2_a, [], None, fu2_ex))
             return prompt, say(ans)
 
         if sr < 0.80:
-            # Casual multi-turn word arithmetic (`say I have 12 apples and give 5 away, how many left?`)
+            # Casual multi-turn word arithmetic using proven columnar `written()` chains!
             item = r.choice(FOODS)
-            a = r.randint(6, 40)
+            a = r.randint(6, 45)
             sub = r.random() < 0.55
             b = r.randint(1, a - 1) if sub else r.randint(2, 25)
+            op1 = "-" if sub else "+"
             ans1 = a - b if sub else a + b
             if sub:
                 prompt = _humanize_prompt(r, r.choice((
                     f"say I have {a} {item} and give {b} away, how many left?",
                     f"if I start with {a} {item} and lose {b}, how many do I have left?",
                 )))
-                ans = r.choice((f"{ans1}.", f"You have {ans1} left."))
+                ans = r.choice((f"{a} - {b} = {ans1}, so you have {ans1} left.", f"{a} - {b} = {ans1}. You have {ans1} left."))
             else:
                 prompt = _humanize_prompt(r, r.choice((
                     f"say I have {a} {item} and get {b} more, how many do I have?",
                     f"if I start with {a} {item} and find {b} more, how many total?",
                 )))
-                ans = r.choice((f"{ans1}.", f"You have {ans1}."))
-            if len(w.tok):
-                pa = prompt.find(str(a))
-                pb = prompt.rfind(str(b))
-                spa = _spot_word(w, prompt, pa, str(a)) if pa >= 0 else None
-                spb = _spot_word(w, prompt, pb, str(b)) if pb >= 0 else None
-                if spa and spb and fits(3):
-                    think(w, [str(a), str(b), str(ans1)], at=0, spots=[spa, spb, NOWHERE])
-            if r.random() < 0.50 and w.left >= 160:
+                ans = r.choice((f"{a} + {b} = {ans1}, so you have {ans1}.", f"{a} + {b} = {ans1}. You have {ans1}."))
+            if r.random() < 0.60 and w.left >= 200:
                 c = r.randint(2, 20)
-                if r.random() < 0.65:
-                    ans2 = ans1 + c
+                if r.random() < 0.65 or ans1 <= 2:
+                    op2, ans2 = "+", ans1 + c
                     fu_p = _humanize_prompt(r, f"then my friend gives me {c} more, now how many?")
+                    fu_a = r.choice((f"{ans1} + {c} = {ans2}, so now you have {ans2}.", f"{ans1} + {c} = {ans2}. Now you have {ans2}."))
                 else:
                     c = min(c, max(1, ans1 - 1))
-                    ans2 = ans1 - c
+                    op2, ans2 = "-", ans1 - c
                     fu_p = _humanize_prompt(r, f"then I give {c} away, now how many?")
-                fu_a = r.choice((f"{ans2}.", f"Now you have {ans2}."))
-                w.long_followups.append((fu_p, fu_a, [str(ans1), str(c), str(ans2)], [NOWHERE, NOWHERE, NOWHERE]))
-            return prompt, say(ans)
+                    fu_a = r.choice((f"{ans1} - {c} = {ans2}, so now you have {ans2}.", f"{ans1} - {c} = {ans2}. Now you have {ans2}."))
+                _, fu_chains = written(w, fu_a, 0, ans1, c, op2)
+                fu_ex = [("ans", k_t, ch, wh) for ch, k_t, wh in fu_chains if wh and all(wh)]
+                w.long_followups.append((fu_p, fu_a, [], None, fu_ex))
+                if r.random() < 0.45:
+                    thx_p = _humanize_prompt(r, r.choice(("nice thanks", "thanks!", "cool, thanks")))
+                    thx_a = r.choice(("You're welcome!", "Glad that helped!"))
+                    w.long_followups.append((thx_p, thx_a, [], None, []))
+
+            def math_policy(env):
+                _, chains = written(w, ans, 0, a, b, op1)
+                for chain, k_t, where in chains:
+                    if where and all(where):
+                        env.think(chain, k_t, [(env.base + i, env.base + j) for i, j in where])
+                return ans
+            return prompt, math_policy
 
         # Casual syllogism or 3-way ordering
         if r.random() < 0.5:
@@ -7584,7 +7759,7 @@ def t_chat_mem(w):
             if yes and r.random() < 0.40 and w.left >= 150:
                 fu_p = _humanize_prompt(r, r.choice((f"who was the {an} in that question?", f"who was the {an}?")))
                 fu_a = r.choice((f"{nm}.", f"{nm} was the {an}."))
-                fu_st = [nm.lower()] if (not len(w.tok) or 1 <= len(w.tok.enc(nm.lower())) <= SLOTS) else []
+                fu_st = [nm.lower()] if _fits_slot(nm.lower()) else []
                 w.long_followups.append((fu_p, fu_a, fu_st, [NOWHERE] * len(fu_st)))
             return prompt, say(ans)
 
@@ -7898,8 +8073,12 @@ def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, fo
             w.long_budget = max(0, w.long_budget - 1)
         if w.long_followups:
             for fu_spec in w.long_followups:
-                fu_p, fu_a, fu_steps, fu_spots = fu_spec
-                fu_t = _make_oow_followup_turn(turn.tid, fu_p, fu_a, fu_steps, tok, w.fs.files, spots=fu_spots)
+                if len(fu_spec) == 5:
+                    fu_p, fu_a, fu_steps, fu_spots, fu_extra = fu_spec
+                    fu_t = _make_oow_followup_turn(turn.tid, fu_p, fu_a, fu_steps, tok, w.fs.files, spots=fu_spots, extra_chains=fu_extra)
+                else:
+                    fu_p, fu_a, fu_steps, fu_spots = fu_spec
+                    fu_t = _make_oow_followup_turn(turn.tid, fu_p, fu_a, fu_steps, tok, w.fs.files, spots=fu_spots)
                 if n + len(fu_t.toks) <= max_len:
                     turns.append(fu_t)
                     n += len(fu_t.toks)
@@ -7910,6 +8089,459 @@ def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, fo
                 turns.append(fu)
                 n += len(fu.toks)
     sheets = {head: "\n".join(f"{head} {a} is {v}" for a, v in entry.items()) for head, entry in w.library.items()}
+    return Conv(turns, sheets, loads, tok)
+
+
+_LOOKUP_TID = KINDS.index("lookup")
+_LOOKUP_AGAIN_TID = KINDS.index("lookup/again")
+_LOOKUP_MISS_TID = KINDS.index("lookup/miss")
+_SHEET_HEADS = ("facts", "notes", "records", "sheet", "roster", "catalog", "log", "data", "profile", "table", "list", "archive", "specs", "ref")
+_WIKI_HEADS = ("wiki", "notes", "article", "section", "page", "doc", "entry", "brief")
+_sheet_pool_cache = {}
+
+
+_SHEET_ATTR_BAN = frozenset({
+    "unknown", "nothing", "the", "and", "for", "that", "with", "this", "from", "have", "are", "was", "were",
+    "not", "but", "what", "when", "where", "who", "why", "how", "can", "will", "would", "could", "should",
+    "they", "them", "their", "there", "here", "then", "than", "into", "onto", "over", "under", "about",
+    "after", "before", "because", "while", "until", "since", "very", "just", "also", "more", "most", "some",
+    "any", "all", "each", "both", "few", "many", "such", "other", "only", "own", "same", "its", "his", "her",
+    "our", "your", "she", "him", "you", "one", "two", "out", "off", "too", "yet", "now", "has", "had", "did",
+    "does", "been", "being", "said", "says", "told", "tell", "like", "know", "said", "make", "made", "take",
+})
+_EXTRA_ATTR_NOUNS = (
+    "rank", "score", "code", "tag", "level", "grade", "price", "model", "room", "team", "port", "zone",
+    "tier", "key", "goal", "path", "role", "unit", "type", "kind", "mark", "line", "form", "plan", "rate",
+    "step", "cost", "item", "card", "book", "song", "film", "game", "tree", "bird", "fish", "star", "rock",
+    "tool", "city", "town", "park", "road", "home", "shop", "club", "band", "ship", "flag", "coat", "ring",
+    "bell", "cake", "soup", "wine", "milk", "seed", "leaf", "root", "bark", "wing", "tail", "horn", "skin",
+    "bone", "mask", "lamp", "desk", "door", "wall", "roof", "yard", "gate", "lock", "pipe", "wire", "gear",
+    "lens", "disk", "tape", "file", "note", "sign", "seal", "coin", "bill", "gift", "seat", "lane", "peak",
+    "pond", "lake", "hill", "cave", "mine", "farm", "camp", "fort", "port", "dock", "pier", "deck", "hull",
+)
+
+
+def _sheet_pools(w, tok):
+    key = (id(tok), SPLIT)
+    hit = _sheet_pool_cache.get(key)
+    if hit is not None:
+        return hit
+    raw_ents = list(dict.fromkeys(list(NAMES) + list(PEOPLE) + list(THINGS)
+                                  + (list(MANY["name"]) + list(MANY["thing"]) if (len(tok) and SPLIT != "short") else [])))
+    if len(tok):
+        ents = tuple(x for x in raw_ents if x in tok and len(tok.enc(x)) == 1 and x != "unknown")
+        extra_attrs = [x for x in list(_EXTRA_ATTR_NOUNS) + list(tok.plain[250:900])
+                       if x.isalpha() and len(x) >= 3 and x not in _SHEET_ATTR_BAN and len(tok.enc(x)) == 1]
+        attrs = tuple(dict.fromkeys([x for x in ATTRS if len(tok.enc(x)) == 1] + extra_attrs))
+    else:
+        ents = tuple(x for x in raw_ents if x != "unknown")
+        attrs = tuple(dict.fromkeys(list(ATTRS) + list(_EXTRA_ATTR_NOUNS) + list(THINGS[:60])))
+    _sheet_pool_cache[key] = (ents, attrs)
+    return ents, attrs
+
+
+def _sheet_turn(tok, tid, prompt, ans, load_head=None):
+    """Build one cleared-context sheet recall turn with exact `Rec.load` offset parity."""
+    head_toks = [USER] + tok.enc(prompt) + [ASST]
+    if load_head is not None:
+        args = tok.enc(load_head)
+        res = [RES] + tok.enc("ok") + [END]
+        call_toks = [LOAD] + args + [END] + res
+        call_mask = [1] * (len(args) + 2) + [0] * len(res)
+        turn_loads = [(load_head, len(head_toks) + len(args) + 1)]
+    else:
+        call_toks, call_mask, turn_loads = [], [], []
+    tail = tok.enc(ans) + [EOT]
+    return Turn(tid, prompt, ans, head_toks + call_toks + tail,
+                [0] * len(head_toks) + call_mask + [1] * len(tail),
+                {}, {}, turn_loads, {}, {}, len(head_toks) + len(call_toks), prompt)
+
+
+def _kv_line(style, e, a, v):
+    if style == 0:
+        return f"{e} {a} is {v}"
+    if style == 1:
+        return f"{e}'s {a} is {v}."
+    if style == 2:
+        return f"{e}: {a} = {v}"
+    if style == 3:
+        return f"{e} has {a} {v}."
+    return f"the {a} of {e} is {v}."
+
+
+def _kv_ask(r, e, a):
+    c = r.randrange(5)
+    if c == 0:
+        return f"what is {e} {a}?"
+    if c == 1:
+        return f"what is {e}'s {a}?"
+    if c == 2:
+        return f"tell me {e} {a}"
+    if c == 3:
+        return f"what's the {a} of {e}?"
+    return f"{e} {a}?"
+
+
+def _sheet_load_prompt(r, head, q, wiki=False, second=False):
+    if second:
+        forms = (
+            f"now load {head}: {q}",
+            f"switch to the {head} notes: {q}",
+            f"also check {head}: {q}",
+            f"pull up {head} too: {q}",
+        )
+        return r.choice(forms)
+    if wiki:
+        forms = (
+            f"from the {head} notes: {q}",
+            f"load {head}: {q}",
+            f"check the {head} section: {q}",
+            f"using the {head} article, {q}",
+            f"I saved the {head} section earlier. {q}",
+            f"from {head}, {q}",
+        )
+        return r.choice(forms)
+    forms = (
+        f"load {head}: {q}",
+        f"from {head}, {q}",
+        f"check {head}: {q}",
+        f"using the {head} sheet, {q}",
+        f"I saved the {head} facts earlier. {q}",
+        f"pull up {head}: {q}",
+    )
+    return r.choice(forms)
+
+
+def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
+    """Two-kind cleared-context fact-sheet memory conversation (D228):
+      Kind 1 (50%, or 100% without wiki_sheets): Dense structured 'a is b' sheets (15..115 facts,
+        single- or 2-sheet coexistence) -> `<load>` -> multi-turn recall + hard negative misses ('unknown').
+      Kind 2 (50% with wiki_sheets): Real Wikipedia sections (SQuAD v2 train, 1- or 2-section dense sheets,
+        single- or 2-sheet coexistence) -> `<load>` -> multi-turn prose recall + unanswerables ('it does not say').
+    Every sheet is written in pass-0 via `SLM.write_sets` (zero sheet tokens in the KV attention window)."""
+    max_sheet_toks = 4 * chunk - 1
+    use_wiki = wiki_sheets is not None and len(wiki_sheets) >= 2 and r.random() < 0.50
+
+    if not use_wiki:
+        w = World(r, 0, tok)
+        ents_pool, attrs_pool = _sheet_pools(w, tok)
+        two = r.random() < 0.15 and len(ents_pool) >= 12
+
+        def _build_kv_sheet(n_target, allowed_ents, head_pool, tok_cap):
+            style = 0 if r.random() < 0.55 else r.randint(1, 4)
+            if r.random() < 0.25:
+                n_ents = min(len(allowed_ents), r.randint(1, 3))
+            else:
+                lo_e = max(3, min(len(allowed_ents), n_target // 6))
+                hi_e = max(lo_e, min(len(allowed_ents), n_target // 2))
+                n_ents = r.randint(lo_e, hi_e)
+            chosen_ents = r.sample(allowed_ents, n_ents)
+            facts, used_keys, lines, used_toks = [], set(), [], 0
+            for _ in range(n_target * 6):
+                if len(facts) >= n_target:
+                    break
+                e = r.choice(chosen_ents)
+                a = r.choice(attrs_pool)
+                if (e, a) in used_keys:
+                    continue
+                v = w.value(a)
+                ln = _kv_line(style, e, a, v)
+                lt = len(tok.enc(ln)) + 1
+                if used_toks + lt > tok_cap:
+                    break
+                used_keys.add((e, a))
+                facts.append((e, a, v))
+                lines.append(ln)
+                used_toks += lt
+            head = r.choice(head_pool)
+            return head, "\n".join(lines), facts, used_keys, chosen_ents
+
+        if two:
+            ents_shuf = list(ents_pool)
+            r.shuffle(ents_shuf)
+            mid = len(ents_shuf) // 2
+            h1, s1, f1, uk1, ce1 = _build_kv_sheet(r.randint(15, 50), ents_shuf[:mid], _SHEET_HEADS, 3 * chunk - 1)
+            h2_pool = [h for h in _SHEET_HEADS if h != h1]
+            h2, s2, f2, uk2, ce2 = _build_kv_sheet(r.randint(15, 50), ents_shuf[mid:], h2_pool, 3 * chunk - 1)
+            sheets = {h1: s1, h2: s2}
+            # Schedule questions: turn 0 loads h1, 2..4 turns on h1, then load h2, then interleave h1 & h2 + misses
+            p1 = list(f1)
+            p2 = list(f2)
+            r.shuffle(p1)
+            r.shuffle(p2)
+            all_uk = uk1 | uk2
+            all_ents = ce1 + ce2
+            unseen_ents = [e for e in ents_pool if e not in set(all_ents)]
+
+            def _make_miss(ents_src, stored_attrs):
+                if unseen_ents and stored_attrs and r.random() < 0.45:
+                    return (_kv_ask(r, r.choice(unseen_ents), r.choice(stored_attrs)), "unknown", False)
+                for _ in range(30):
+                    e, a = r.choice(ents_src), r.choice(attrs_pool)
+                    if (e, a) not in all_uk:
+                        return (_kv_ask(r, e, a), "unknown", False)
+                return None
+
+            turns, loads, n = [], {}, 1
+            e0, a0, v0 = p1[0]
+            t0 = _sheet_turn(tok, _LOOKUP_TID, _sheet_load_prompt(r, h1, _kv_ask(r, e0, a0), wiki=False), v0, load_head=h1)
+            turns.append(t0)
+            loads[h1] = n + t0.loads[0][1]
+            n += len(t0.toks)
+
+            # A few turns on h1 before loading h2
+            pre_k = r.randint(2, 4)
+            s_attrs1 = [a for _, a, _ in f1]
+            idx1 = 1
+            for _ in range(pre_k):
+                if r.random() < 0.22:
+                    ms = _make_miss(ce1, s_attrs1)
+                    if ms is None:
+                        continue
+                    q, ans, is_pos = ms
+                elif idx1 < len(p1):
+                    e, a, v = p1[idx1]
+                    idx1 += 1
+                    q, ans, is_pos = _kv_ask(r, e, a), v, True
+                else:
+                    break
+                t = _sheet_turn(tok, _LOOKUP_AGAIN_TID if is_pos else _LOOKUP_MISS_TID, q, ans)
+                if n + len(t.toks) > max_len - 48:
+                    break
+                turns.append(t)
+                n += len(t.toks)
+
+            # Load h2 if room remains
+            e20, a20, v20 = p2[0]
+            t_l2 = _sheet_turn(tok, _LOOKUP_TID, _sheet_load_prompt(r, h2, _kv_ask(r, e20, a20), wiki=False, second=True), v20, load_head=h2)
+            if n + len(t_l2.toks) <= max_len:
+                turns.append(t_l2)
+                loads[h2] = n + t_l2.loads[0][1]
+                n += len(t_l2.toks)
+                idx2 = 1
+                s_attrs_all = [a for _, a, _ in f1] + [a for _, a, _ in f2]
+                while n < max_len - 16:
+                    if r.random() < 0.22:
+                        ms = _make_miss(all_ents, s_attrs_all)
+                        if ms is None:
+                            break
+                        q, ans, is_pos = ms
+                    else:
+                        use_first = (idx1 < len(p1)) and (idx2 >= len(p2) or r.random() < 0.5)
+                        if use_first:
+                            e, a, v = p1[idx1]
+                            idx1 += 1
+                        elif idx2 < len(p2):
+                            e, a, v = p2[idx2]
+                            idx2 += 1
+                        else:
+                            break
+                        q, ans, is_pos = _kv_ask(r, e, a), v, True
+                    t = _sheet_turn(tok, _LOOKUP_AGAIN_TID if is_pos else _LOOKUP_MISS_TID, q, ans)
+                    if n + len(t.toks) > max_len:
+                        break
+                    turns.append(t)
+                    n += len(t.toks)
+            else:
+                sheets = {h1: s1}
+            return Conv(turns, sheets, loads, tok)
+
+        # Single dense kv_sheet: 15..115 facts
+        u = r.random()
+        n_target = r.randint(15, 35) if u < 0.25 else r.randint(36, 70) if u < 0.60 else r.randint(71, 115)
+        h1, s1, f1, uk1, ce1 = _build_kv_sheet(n_target, list(ents_pool), _SHEET_HEADS, max_sheet_toks)
+        pos_q = list(f1)
+        r.shuffle(pos_q)
+        unseen_ents = [e for e in ents_pool if e not in set(ce1)]
+        s_attrs = [a for _, a, _ in f1]
+
+        turns, loads, n = [], {}, 1
+        e0, a0, v0 = pos_q[0]
+        t0 = _sheet_turn(tok, _LOOKUP_TID, _sheet_load_prompt(r, h1, _kv_ask(r, e0, a0), wiki=False), v0, load_head=h1)
+        turns.append(t0)
+        loads[h1] = n + t0.loads[0][1]
+        n += len(t0.toks)
+
+        qi = 1
+        while n < max_len - 16:
+            if r.random() < 0.22:
+                q_miss = None
+                if unseen_ents and s_attrs and r.random() < 0.45:
+                    q_miss = _kv_ask(r, r.choice(unseen_ents), r.choice(s_attrs))
+                else:
+                    for _ in range(30):
+                        e, a = r.choice(ce1), r.choice(attrs_pool)
+                        if (e, a) not in uk1:
+                            q_miss = _kv_ask(r, e, a)
+                            break
+                if q_miss is None:
+                    continue
+                t = _sheet_turn(tok, _LOOKUP_MISS_TID, q_miss, "unknown")
+            elif qi < len(pos_q):
+                e, a, v = pos_q[qi]
+                qi += 1
+                t = _sheet_turn(tok, _LOOKUP_AGAIN_TID, _kv_ask(r, e, a), v)
+            else:
+                break
+            if n + len(t.toks) > max_len:
+                break
+            turns.append(t)
+            n += len(t.toks)
+        return Conv(turns, {h1: s1}, loads, tok)
+
+    # Kind 2: Realistic Wikipedia section sheets (SQuAD v2) -> cleared context `<load>` -> multi-turn Q&A + unanswerables
+    n_ws = len(wiki_sheets)
+    two = n_ws >= 3 and r.random() < 0.15
+
+    def _pick_wiki_sheet(avoid_idx, avoid_heads, allow_merge):
+        i1 = r.randrange(n_ws)
+        for _ in range(8):
+            if i1 not in avoid_idx:
+                break
+            i1 = r.randrange(n_ws)
+        para1, h_auto, pos1, neg1 = wiki_sheets[i1]
+        used_idx = {i1}
+        sheet_txt = para1
+        pos_all, neg_all = list(pos1), list(neg1)
+        if allow_merge and r.random() < 0.30 and n_ws >= 3:
+            i2 = r.randrange(n_ws)
+            if i2 not in avoid_idx and i2 != i1:
+                para2, _, pos2, neg2 = wiki_sheets[i2]
+                comb = para1 + "\n\n" + para2
+                if len(tok.enc(comb)) <= 3 * chunk - 1:
+                    sheet_txt = comb
+                    pos_all.extend(pos2)
+                    neg_all.extend(neg2)
+                    used_idx.add(i2)
+        if len(tok.enc(sheet_txt)) > max_sheet_toks:
+            sheet_txt = tok.dec(tok.enc(sheet_txt)[:max_sheet_toks], specials=False)
+        head = h_auto if (r.random() < 0.65 and h_auto not in avoid_heads) else r.choice([h for h in _WIKI_HEADS if h not in avoid_heads] or list(_WIKI_HEADS))
+        if head in avoid_heads:
+            head = next((h for h in _WIKI_HEADS if h not in avoid_heads), "wiki2")
+        # Add 1 cross-section unanswerable when section has no native SQuAD v2 unanswerables
+        if not neg_all and r.random() < 0.35:
+            j = r.randrange(n_ws)
+            if j not in used_idx:
+                other_pos = wiki_sheets[j][2]
+                if other_pos:
+                    neg_all.append((r.choice(other_pos)[0], "it does not say"))
+        r.shuffle(pos_all)
+        r.shuffle(neg_all)
+        return head, sheet_txt, pos_all, neg_all, used_idx
+
+    if two:
+        h1, s1, pos1, neg1, u1 = _pick_wiki_sheet(set(), set(), allow_merge=False)
+        h2, s2, pos2, neg2, u2 = _pick_wiki_sheet(u1, {h1}, allow_merge=False)
+        sheets = {h1: s1, h2: s2}
+        turns, loads, n = [], {}, 1
+        q0, a0 = pos1[0]
+        t0 = _sheet_turn(tok, _LOOKUP_TID, _sheet_load_prompt(r, h1, q0, wiki=True), a0, load_head=h1)
+        if n + len(t0.toks) <= max_len:
+            turns.append(t0)
+            loads[h1] = n + t0.loads[0][1]
+            n += len(t0.toks)
+        p1_i, n1_i = 1, 0
+        for _ in range(r.randint(2, 3)):
+            if neg1 and n1_i < len(neg1) and r.random() < 0.25:
+                q, a = neg1[n1_i]
+                n1_i += 1
+                tid = _LOOKUP_MISS_TID
+            elif p1_i < len(pos1):
+                q, a = pos1[p1_i]
+                p1_i += 1
+                tid = _LOOKUP_AGAIN_TID
+            else:
+                break
+            t = _sheet_turn(tok, tid, q, a)
+            if n + len(t.toks) > max_len - 64:
+                break
+            turns.append(t)
+            n += len(t.toks)
+        q20, a20 = pos2[0]
+        t_l2 = _sheet_turn(tok, _LOOKUP_TID, _sheet_load_prompt(r, h2, q20, wiki=True, second=True), a20, load_head=h2)
+        if n + len(t_l2.toks) <= max_len:
+            turns.append(t_l2)
+            loads[h2] = n + t_l2.loads[0][1]
+            n += len(t_l2.toks)
+            rem = [(q, a, True) for q, a in pos1[p1_i:]] + [(q, a, True) for q, a in pos2[1:]]
+            rem_n = [(q, a, False) for q, a in neg1[n1_i:]] + [(q, a, False) for q, a in neg2]
+            r.shuffle(rem)
+            r.shuffle(rem_n)
+            pi = ni = 0
+            while n < max_len - 16:
+                if ni < len(rem_n) and (pi >= len(rem) or r.random() < 0.25):
+                    q, a, is_pos = rem_n[ni]
+                    ni += 1
+                elif pi < len(rem):
+                    q, a, is_pos = rem[pi]
+                    pi += 1
+                else:
+                    break
+                t = _sheet_turn(tok, _LOOKUP_AGAIN_TID if is_pos else _LOOKUP_MISS_TID, q, a)
+                if n + len(t.toks) > max_len:
+                    break
+                turns.append(t)
+                n += len(t.toks)
+        else:
+            sheets = {h1: s1}
+        return Conv(turns, sheets, loads, tok)
+
+    h1, s1, pos1, neg1, u1 = _pick_wiki_sheet(set(), set(), allow_merge=True)
+    sheets = {h1: s1}
+    turns, loads, n = [], {}, 1
+    q0, a0 = pos1[0]
+    t0 = _sheet_turn(tok, _LOOKUP_TID, _sheet_load_prompt(r, h1, q0, wiki=True), a0, load_head=h1)
+    if n + len(t0.toks) <= max_len:
+        turns.append(t0)
+        loads[h1] = n + t0.loads[0][1]
+        n += len(t0.toks)
+
+    pi, ni = 1, 0
+    while n < max_len - 16:
+        if ni < len(neg1) and (pi >= len(pos1) or r.random() < 0.25):
+            q, a = neg1[ni]
+            ni += 1
+            tid = _LOOKUP_MISS_TID
+        elif pi < len(pos1):
+            q, a = pos1[pi]
+            pi += 1
+            tid = _LOOKUP_AGAIN_TID
+        else:
+            break
+        t = _sheet_turn(tok, tid, q, a)
+        if n + len(t.toks) > max_len:
+            break
+        turns.append(t)
+        n += len(t.toks)
+
+    # If the first wiki section finished with plenty of room left in `max_len`, load a second wiki section (S <= 2)
+    # so the 512-token row stays densely packed with real wiki recall supervision!
+    if n <= max_len - 120 and len(loads) < 2 and n_ws >= 3:
+        h2, s2, pos2, neg2, _ = _pick_wiki_sheet(u1, {h1}, allow_merge=False)
+        q20, a20 = pos2[0]
+        t_l2 = _sheet_turn(tok, _LOOKUP_TID, _sheet_load_prompt(r, h2, q20, wiki=True, second=True), a20, load_head=h2)
+        if n + len(t_l2.toks) <= max_len:
+            sheets[h2] = s2
+            turns.append(t_l2)
+            loads[h2] = n + t_l2.loads[0][1]
+            n += len(t_l2.toks)
+            pi2, ni2 = 1, 0
+            while n < max_len - 16:
+                if ni2 < len(neg2) and (pi2 >= len(pos2) or r.random() < 0.25):
+                    q, a = neg2[ni2]
+                    ni2 += 1
+                    tid = _LOOKUP_MISS_TID
+                elif pi2 < len(pos2):
+                    q, a = pos2[pi2]
+                    pi2 += 1
+                    tid = _LOOKUP_AGAIN_TID
+                else:
+                    break
+                t = _sheet_turn(tok, tid, q, a)
+                if n + len(t.toks) > max_len:
+                    break
+                turns.append(t)
+                n += len(t.toks)
     return Conv(turns, sheets, loads, tok)
 
 

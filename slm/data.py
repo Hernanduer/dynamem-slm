@@ -36,12 +36,13 @@ class Batches(IterableDataset):
     worker drew one stream seeded by the seed plus --start-step, so a run carried on saw other batches; --workers changed
     them; and a new mix or the second stage's reach began a few batches late, at whatever batch the workers had reached.)"""
 
-    def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0):
+    def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0):
         self.seed, self.tokens, self.lens, self.chunk, self.tok, self.scan, self.start = seed, tokens, lens, chunk, tok, scan, start
         cum = boosted(boost) if boost else CUM
         self.mix = torch.tensor([b - a for a, b in zip([0] + cum, cum)], dtype=torch.float64).share_memory_()
         self.stories, self.p_story = stories, p_story if stories is not None else 0.0
         self.mix_chat = float(mix_chat) if stories is not None else 0.0
+        self.wiki_sheets, self.p_sheet = wiki_sheets, float(p_sheet)
         self.reach = torch.tensor([tasks.REACH]).share_memory_()
         self.fit = torch.tensor([tasks.FIT or 0]).share_memory_()
         self.mix_at = torch.tensor([start], dtype=torch.int64).share_memory_()
@@ -65,6 +66,9 @@ class Batches(IterableDataset):
             if r.random() < self.p_story:
                 n = min(n, 1024)  # a story is a few hundred tokens; longer rows add nothing
                 convs = [story_conv(r, self.stories, n, self.tok) for _ in range(self.tokens // n)]
+            elif self.p_sheet > 0 and (self.stage2 is None or second) and r.random() < self.p_sheet / max(1.0 - self.p_story, 1e-6):
+                n = min(n, 512)  # cleared-context fact-sheet recall: S <= 2, pass-0 write_sets
+                convs = [tasks.sheet_conv(r, n, self.chunk, self.tok, self.wiki_sheets) for _ in range(self.tokens // n)]
             else:
                 w_mix = torch.maximum(self.mix, self.stage2_min) if (second and self.stage2_min is not None) else self.mix
                 cum = list(accumulate(w_mix.tolist()))
@@ -87,14 +91,19 @@ class Scan:
 
     def __init__(self, chunk, passes=None, swap=False, unforced=None, calmable=None):
         self.chunk, self.passes, self.swap, self.unforced, self.calmable = chunk, passes, swap, unforced, calmable
+        self.sheet_tids = (tasks.KINDS.index("lookup"), tasks.KINDS.index("lookup/again"), tasks.KINDS.index("lookup/miss"))
 
     def __call__(self, conv, sheets, load_at):
         """-> dict: used (`chunks_used`), rows (`pointed`), held (`loads`), story (a batch of stories, for the swap's counts),
-        far (`afar`), rest (a batch of the unforced kind, none forced), quiet (some token can be calm), feeding (`fed`), and
-        thinks (some thought of the data is a token: where none is, the swap's draw is given no thoughts, as none is a word)."""
+        far (`afar`), rest (a batch of the unforced kind, none forced), quiet (some token can be calm), feeding (`fed`),
+        thinks (some thought of the data is a token: where none is, the swap's draw is given no thoughts, as none is a word),
+        and sheet (a dedicated cleared-context fact-sheet recall batch)."""
         kind, turn = conv[:, 2], conv[:, 3]
-        return dict(used=chunks_used(sheets, self.chunk), rows=pointed(conv), held=loads(load_at),
+        held = loads(load_at)
+        t0, t1, t2 = self.sheet_tids
+        return dict(used=chunks_used(sheets, self.chunk), rows=pointed(conv), held=held,
                     story=self.swap and bool(((kind == tasks.KINDS.index("story")) | (turn == 0)).all()),
+                    sheet=bool(len(held) and ((kind == t0) | (kind == t1) | (kind == t2) | (turn == 0)).all()),
                     far=None if self.passes is None else afar(conv, self.passes),
                     rest=self.unforced is not None and bool(((kind == self.unforced) | (turn == 0)).all()),
                     quiet=bool(self.calmable[kind.long()].any()), feeding=fed(conv), thinks=bool((unpack(conv)[0] >= 0).any()))
@@ -106,11 +115,11 @@ def most_sheets(max_len):
     return max(2, max_len // 256)
 
 
-def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0):
+def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0):
     """Yields batches as `as_tensor` builds them, encoded in vocabulary `tok`, those of the steps from `start` + 1 on (`Batches`).
     `boost` replaces the sampling weight of some tasks for this stream, as in {"chain": 24}. With `scan` (a `Scan`), each
     batch comes with what it reads from it, a fourth entry, and its step."""
-    return DataLoader(Batches(seed, tokens, lens, chunk, tok, stories, p_story, boost, scan, start, mix_chat=mix_chat), batch_size=None, num_workers=workers,
+    return DataLoader(Batches(seed, tokens, lens, chunk, tok, stories, p_story, boost, scan, start, mix_chat=mix_chat, wiki_sheets=wiki_sheets, p_sheet=p_sheet), batch_size=None, num_workers=workers,
                       pin_memory=True, prefetch_factor=4, persistent_workers=True)
 
 

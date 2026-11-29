@@ -1,0 +1,256 @@
+"""Held-out Two-Kind Fact-Sheet Memory Probe (D228, R003).
+
+Tests cleared-context recall purely from saved memory sets (`write_set` + `<load>`, ZERO sheet tokens in KV window):
+  Kind 1 (`kv_sheet`): Dense structured `"a is b"` sheets of N = 25, 50, 100 facts -> `<load>` -> recall of 12 random
+                       facts spread across the sheet + 4 negative miss checks ("unknown"/"it does not say").
+  Kind 2 (`wiki_sheet`): Held-out Wikipedia sections (`data/mix4-src/held/squad2.txt`, 589 unseen wiki paragraphs)
+                         -> saved via `write_set` -> `<load>` -> multi-question factual recall + unanswerable checks
+                         (measured by exact/token-F1 + answer NLL `gNLL`, overlay=True vs overlay=False).
+
+Tests both `sweeps=1` (single-pass online save speed) and `sweeps=4` (offline `/ingest` multi-sweep save).
+
+Usage:
+  PYTHONPATH=build/wt-main OMP_NUM_THREADS=4 CUDA_VISIBLE_DEVICES= .venv/bin/python runs/diag/sheet_probe.py CKPT [--dev cpu]
+"""
+import argparse
+import json
+import random
+import re
+import sys
+import time
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+ROOT = Path("/home/lucas/agents/slm")
+if str(ROOT / "build/wt-main") not in sys.path and not Path("slm").is_dir():
+    sys.path.insert(0, str(ROOT / "build/wt-main"))
+
+from slm.model import load
+from slm.stories import Corpus, marked
+from slm.tasks import ATTRS, COLORS, NAMES, PEOPLE, THINGS, World, pack_sheets
+from slm.tok import ASST, BOS, END, EOT, LOAD, PAD, RES, USER
+
+
+def _norm_txt(s):
+    return " ".join(re.findall(r"[a-z0-9]+", s.lower()))
+
+
+def _token_f1(pred, gold):
+    p, g = _norm_txt(pred).split(), _norm_txt(gold).split()
+    if not p or not g:
+        return float(p == g)
+    common = {}
+    for w in p:
+        common[w] = common.get(w, 0) + 1
+    hit = 0
+    for w in g:
+        if common.get(w, 0) > 0:
+            hit += 1
+            common[w] -= 1
+    if not hit:
+        return 0.0
+    prec, rec = hit / len(p), hit / len(g)
+    return 2 * prec * rec / (prec + rec)
+
+
+def _pad_chunk(ids, chunk):
+    r = len(ids) % chunk
+    return ids + [PAD] * ((chunk - r) % chunk)
+
+
+def build_kv_cases(tok, n_facts, n_sheets=8, n_ask=10, n_miss=2, seed=42):
+    """Build dense N-fact structured `a is b` sheets + cleared-context `<load>` recall/miss conversations."""
+    rng = random.Random(seed + n_facts * 31)
+    cases = []
+    # Pool of distinct entities and clean non-stopword attributes (clean vocab words)
+    ents_pool = [w for w in (list(NAMES) + list(PEOPLE) + list(THINGS)) if len(tok.enc(w)) == 1 and w != "unknown"]
+    _ban = {"unknown", "nothing", "the", "and", "for", "that", "with", "this", "from", "have", "are", "was", "were",
+            "not", "but", "what", "when", "where", "who", "why", "how", "can", "will", "would", "could", "should",
+            "they", "them", "their", "there", "here", "then", "than", "into", "over", "about", "after", "before",
+            "because", "while", "since", "very", "just", "also", "more", "most", "some", "any", "all", "each", "its",
+            "his", "her", "our", "your", "she", "him", "you", "one", "two", "out", "off", "too", "yet", "now", "has", "had"}
+    attrs_pool = list(dict.fromkeys([w for w in (list(ATTRS) + list(tok.plain[250:700]))
+                                     if len(tok.enc(w)) == 1 and w.isalpha() and len(w) >= 3 and w not in _ban]))
+    for si in range(n_sheets):
+        w = World(random.Random(f"sp-kv-{n_facts}-{si}"), 0, tok)
+        head = rng.choice(("facts", "notes", "records", "sheet", "roster"))
+        facts = []
+        used_keys = set()
+        # Multi-entity dense table: ~n_facts//3 entities x 3 attrs each (realistic high-key fan-out)
+        n_ents = max(4, min(len(ents_pool), n_facts // 3))
+        chosen_ents = rng.sample(ents_pool, n_ents)
+        for _ in range(n_facts * 6):
+            if len(facts) >= n_facts:
+                break
+            e = rng.choice(chosen_ents)
+            a = rng.choice(attrs_pool)
+            if (e, a) in used_keys:
+                continue
+            used_keys.add((e, a))
+            v = w.value(a)
+            facts.append((e, a, v))
+        sheet_txt = "\n".join(f"{e} {a} is {v}" for e, a, v in facts)
+        # Pick evenly spaced positive recalls across the whole sheet (early, middle, late!)
+        idxs = [int(k * len(facts) / n_ask) for k in range(n_ask)]
+        qs = [(f"what is {facts[j][0]} {facts[j][1]}?", facts[j][2], True) for j in idxs]
+        # Add negative miss checks (known entity + unstored attribute)
+        for _ in range(n_miss):
+            e = rng.choice(chosen_ents)
+            for _t in range(40):
+                a = rng.choice(attrs_pool)
+                if (e, a) not in used_keys:
+                    qs.append((f"what is {e} {a}?", "unknown", False))
+                    break
+        cases.append({"head": head, "sheet": sheet_txt, "n_facts": len(facts), "qs": qs})
+    return cases
+
+
+def build_wiki_cases(tok, n_sections=24, max_qs=6, seed=77):
+    """Build held-out realistic Wikipedia section sheets from data/mix4-src/held/squad2.txt."""
+    held_p = ROOT / "data/mix4-src/held/squad2.txt"
+    c = Corpus(str(held_p))
+    cands = []
+    for i in range(len(c) - 1):
+        turns = marked(c[i])
+        if not turns or len(turns) < 3 or "\n" not in turns[0][0]:
+            continue
+        para, q0 = turns[0][0].rsplit("\n", 1)
+        para = para.strip()
+        if not (180 <= len(para) <= 1400):
+            continue
+        qas = [(q0.strip(), turns[0][1].strip())] + [(u.strip(), a.strip()) for u, a in turns[1:]]
+        pos_qas = [(q, a) for q, a in qas if a.lower() not in ("it does not say", "it does not say.")]
+        neg_qas = [(q, a) for q, a in qas if a.lower() in ("it does not say", "it does not say.")]
+        if len(pos_qas) < 2:
+            continue
+        # Extract clean single-word lowercase topic handle
+        m_w = re.findall(r"[A-Za-z]{3,14}", para)
+        head = "wiki"
+        for cand_w in m_w[:8]:
+            lw = cand_w.lower()
+            if lw not in ("the", "and", "for", "are", "was", "were", "has", "had", "not", "but", "his", "her", "its", "she",
+                          "one", "two", "this", "that", "from", "with", "during", "after", "before", "many", "most", "some",
+                          "sir", "new", "all", "can", "may", "out") and len(tok.enc(lw)) == 1:
+                head = lw
+                break
+        pick = pos_qas[:max_qs - 1] + neg_qas[:1]
+        cands.append({"head": head, "sheet": para, "qs": [(q, a, a.lower() not in ("it does not say", "it does not say.")) for q, a in pick]})
+    rng = random.Random(seed)
+    rng.shuffle(cands)
+    return cands[:n_sections]
+
+
+@torch.no_grad()
+def eval_sheet_cases(model, dev, cases, sweeps=1, overlay=True, kind="kv"):
+    """Teacher-forced exact/NLL + top-1 token accuracy on cleared-context `<load>` sheet conversations."""
+    tok, C = model.tok, model.c.chunk
+    pos_exact = pos_tok_ok = pos_tok_tot = pos_tot = 0
+    neg_exact = neg_tot = 0
+    pos_nll_sum = 0.0
+    neg_nll_sum = 0.0
+
+    for case in cases:
+        head, sheet_txt, qs = case["head"], case["sheet"], case["qs"]
+        # Encode sheet & write memory set (pass-0 only via write_set!)
+        sh = torch.tensor(pack_sheets([sheet_txt], C, tok), dtype=torch.long, device=dev)  # (1, L_sh)
+        dM = model.write_set(sh, sweeps=sweeps) if overlay else model.mem.q.weight.new_zeros(1, model.c.expand or model.c.dk, model.c.dv)
+        sets = dM[:, None]  # (1, 1, keys, dv)
+
+        # Build cleared-context conversation: Turn 0 loads `head`, Turns 1..K query directly from overlay!
+        conv_ids = [BOS]
+        load_pos = -1
+        ans_spans = []  # (start_idx, end_idx, is_pos, gold_str)
+        for ti, (q, ans, is_pos) in enumerate(qs):
+            u_txt = f"from the {head} notes: {q}" if (ti == 0 and kind == "wiki") else (
+                f"load {head}: {q}" if ti == 0 else q
+            )
+            conv_ids += [USER] + tok.enc(u_txt) + [ASST]
+            if ti == 0:
+                args = tok.enc(head)
+                conv_ids += [LOAD] + args + [END]
+                load_pos = len(conv_ids) - 1  # exact `<end>` of `<load>NAME<end>` matching Rec.load / harness!
+                conv_ids += [RES] + tok.enc("ok") + [END]
+            a_ids = tok.enc(ans)
+            a_start = len(conv_ids)
+            conv_ids += a_ids + [EOT]
+            ans_spans.append((a_start, a_start + len(a_ids), is_pos, ans))
+
+        padded = _pad_chunk(conv_ids, C)
+        idx = torch.tensor([padded], dtype=torch.long, device=dev)
+        load_at = torch.tensor([[load_pos if overlay else -1]], dtype=torch.long, device=dev)
+        logits, _ = model(idx, overlay=overlay, sets=sets if overlay else None, load_at=load_at if overlay else None)
+
+        for a0, a1, is_pos, gold in ans_spans:
+            if a1 <= a0:
+                continue
+            lg = logits[0, a0 - 1:a1 - 1].float()
+            tgt = idx[0, a0:a1]
+            pred = lg.argmax(-1)
+            nll = float(F.cross_entropy(lg, tgt, reduction="mean"))
+            ok_all = bool((pred == tgt).all())
+            ok_toks = int((pred == tgt).sum())
+            if is_pos:
+                pos_tot += 1
+                pos_exact += int(ok_all)
+                pos_tok_ok += ok_toks
+                pos_tok_tot += len(tgt)
+                pos_nll_sum += nll
+            else:
+                neg_tot += 1
+                neg_exact += int(ok_all)
+                neg_nll_sum += nll
+
+    return {
+        "pos_exact": round(100.0 * pos_exact / max(pos_tot, 1), 1),
+        "pos_tok": round(100.0 * pos_tok_ok / max(pos_tok_tot, 1), 1),
+        "pos_nll": round(pos_nll_sum / max(pos_tot, 1), 3),
+        "pos_n": pos_tot,
+        "neg_exact": round(100.0 * neg_exact / max(neg_tot, 1), 1) if neg_tot else None,
+        "neg_nll": round(neg_nll_sum / max(neg_tot, 1), 3) if neg_tot else None,
+        "neg_n": neg_tot,
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("ckpt")
+    ap.add_argument("--dev", default="cpu")
+    ap.add_argument("--kv-sheets", type=int, default=8)
+    ap.add_argument("--wiki-sections", type=int, default=24)
+    ap.add_argument("--json", help="optional JSON output path")
+    a = ap.parse_args()
+
+    t0 = time.time()
+    m = load(a.ckpt, a.dev).eval()
+    res = {"ckpt": str(a.ckpt), "params": m.n_params(), "kv": {}, "wiki": {}}
+
+    print(f"=== FACT-SHEET MEMORY PROBE: {a.ckpt} ({m.n_params():,} base weights, dev={a.dev}) ===")
+    print("\n--- [Kind 1: Dense 'a is b' Fact Sheets (cleared context, <load>)] ---")
+    for nf in (25, 50, 100):
+        cases = build_kv_cases(m.tok, nf, n_sheets=a.kv_sheets)
+        r1 = eval_sheet_cases(m, a.dev, cases, sweeps=1, overlay=True, kind="kv")
+        r4 = eval_sheet_cases(m, a.dev, cases, sweeps=4, overlay=True, kind="kv")
+        roff = eval_sheet_cases(m, a.dev, cases, sweeps=1, overlay=False, kind="kv")
+        res["kv"][str(nf)] = {"s1": r1, "s4": r4, "off": roff}
+        print(f"  kv_{nf:3d} facts | 1-sweep: exact={r1['pos_exact']:5.1f}% (nll={r1['pos_nll']:.2f}, miss={r1['neg_exact']:5.1f}%) | "
+              f"4-sweep: exact={r4['pos_exact']:5.1f}% (nll={r4['pos_nll']:.2f}) | off={roff['pos_exact']:4.1f}% (nll={roff['pos_nll']:.2f})")
+
+    print("\n--- [Kind 2: Realistic Held-Out Wikipedia Sections (cleared context, <load>)] ---")
+    wcases = build_wiki_cases(m.tok, n_sections=a.wiki_sections)
+    w1 = eval_sheet_cases(m, a.dev, wcases, sweeps=1, overlay=True, kind="wiki")
+    w4 = eval_sheet_cases(m, a.dev, wcases, sweeps=4, overlay=True, kind="wiki")
+    woff = eval_sheet_cases(m, a.dev, wcases, sweeps=1, overlay=False, kind="wiki")
+    res["wiki"] = {"s1": w1, "s4": w4, "off": woff}
+    print(f"  wiki ({len(wcases)} secs, {w1['pos_n']} pos / {w1['neg_n']} neg Qs):")
+    print(f"    1-sweep: exact={w1['pos_exact']:5.1f}% tok={w1['pos_tok']:5.1f}% nll={w1['pos_nll']:.3f} | unans={w1['neg_exact']}% (nll={w1['neg_nll']})")
+    print(f"    4-sweep: exact={w4['pos_exact']:5.1f}% tok={w4['pos_tok']:5.1f}% nll={w4['pos_nll']:.3f} | unans={w4['neg_exact']}% (nll={w4['neg_nll']})")
+    print(f"    off    : exact={woff['pos_exact']:5.1f}% tok={woff['pos_tok']:5.1f}% nll={woff['pos_nll']:.3f} (dM_nll_gain: 1s={w1['pos_nll']-woff['pos_nll']:+.3f}, 4s={w4['pos_nll']-woff['pos_nll']:+.3f})")
+    print(f"\nDone in {time.time() - t0:.1f}s.")
+    if a.json:
+        Path(a.json).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
