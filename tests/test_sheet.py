@@ -27,7 +27,7 @@ def test_sheet_conv_kv_and_wiki_structure():
     tok = _tok()
     ws = WikiSheets.from_corpus(Corpus(str(MIX9_TRAIN)), tok) if MIX9_TRAIN.exists() else None
     rng = random.Random(2026)
-    convs = [sheet_conv(rng, 512, 256, tok, ws) for _ in range(32)]
+    convs = [sheet_conv(rng, 512, 256, tok, ws) for _ in range(48)]
     saw_kv = saw_wiki = saw_s2 = saw_miss = 0
     for c in convs:
         assert 1 <= len(c.loads) <= 2

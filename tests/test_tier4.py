@@ -912,7 +912,7 @@ def test_chat_mem_oov_d105_and_mix_chat():
                             assert 0 <= i <= j < t.start + at
         if WORDS_16K_PATH.exists():
             for word in re.findall(r"[A-Za-z]{2,}", t.prompt + " " + t.answer):
-                if any(97 <= x <= 122 for x in tok.enc(word)):
+                if word.lower() not in {"im"} and any(97 <= x <= 122 for x in tok.enc(word)):
                     oov.append(word)
         if bench_ngrams:
             ws = t.prompt.lower().split()

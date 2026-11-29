@@ -1146,7 +1146,8 @@ def main(argv=None, carried=None):
         if wiki_sheets and len(wiki_sheets):
             n_pos = sum(len(x[2]) for x in wiki_sheets.items)
             n_neg = sum(len(x[3]) for x in wiki_sheets.items)
-            print(f"sheet recall (--p-sheet {a.p_sheet:g}): 50% dense kv_sheet (15..115 facts) + 50% wiki_sheet ({len(wiki_sheets):,} sections, {n_pos:,} pos / {n_neg:,} unans QAs)", flush=True)
+            n_ex = len(getattr(wiki_sheets, "extra_items", ()))
+            print(f"sheet recall (--p-sheet {a.p_sheet:g}): 30% kv_sheet + 25% prose_sheet + 45% wiki/prose ({len(wiki_sheets):,} SQuAD2 [{n_pos:,} pos/{n_neg:,} unans] + {n_ex:,} FairytaleQA/CoQA)", flush=True)
         else:
             print(f"sheet recall (--p-sheet {a.p_sheet:g}): 100% dense kv_sheet (no wiki_sheets found)", flush=True)
     # The batches of the steps from --start-step + 1 on, each drawn by the seed and its step (`Batches`, 21 November)

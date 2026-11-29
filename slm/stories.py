@@ -329,10 +329,12 @@ _WIKI_STOP = frozenset({
 
 class WikiSheets:
     """Read-only index of realistic Wikipedia section sheets + verified positive/unanswerable QAs
-    (extracted once in the parent process from the SQuAD v2 training slice for COW sharing across workers)."""
+    (extracted once in the parent process from the SQuAD v2 training slice, plus optional FairytaleQA/CoQA
+    prose reading passages from the same mix corpus, for COW sharing across DataLoader workers)."""
 
-    def __init__(self, items):
-        self.items = tuple(items)  # tuple of (para, head, pos_tuple, neg_tuple)
+    def __init__(self, items, extra_items=()):
+        self.items = tuple(items)            # SQuAD v2 Wikipedia: (para, head, pos_tuple, neg_tuple)
+        self.extra_items = tuple(extra_items)  # FairytaleQA / CoQA: (para, head, pos_tuple, neg_tuple, ordered)
 
     def __len__(self):
         return len(self.items)
@@ -341,7 +343,35 @@ class WikiSheets:
         return self.items[i]
 
     @classmethod
-    def _build_from_range(cls, corpus, lo, hi, tok):
+    def _extract_head(cls, para, tok, has_words, default="wiki"):
+        for cand in re.findall(r"[A-Za-z]{3,14}", para)[:8]:
+            lw = cand.lower()
+            if lw not in _WIKI_STOP and (not has_words or len(tok.enc(lw)) == 1):
+                return lw
+        return default
+
+    @classmethod
+    def _build_from_range(cls, corpus, lo, hi, tok, max_chars=1500, ordered=False):
+        has_words = bool(len(tok))
+        if ordered:
+            # Ordered conversational passages (e.g., CoQA): keep each conversation's turns in exact order
+            out = []
+            for idx in range(lo, hi):
+                turns = marked(corpus[idx])
+                if not turns or len(turns) < 2 or "\n" not in turns[0][0]:
+                    continue
+                para, q0 = turns[0][0].rsplit("\n", 1)
+                para = para.strip()
+                if not (120 <= len(para) <= max_chars):
+                    continue
+                qas = []
+                for u, a in [(q0.strip(), turns[0][1].strip())] + [(x.strip(), y.strip()) for x, y in turns[1:]]:
+                    if u and a:
+                        qas.append((u, "it does not say" if a.lower() in ("unknown", "unknown.", "it does not say", "it does not say.") else a))
+                if len(qas) >= 2:
+                    head = cls._extract_head(para, tok, has_words, default="story")
+                    out.append((para, head, tuple(qas), (), True))
+            return out
         by_para = {}
         for idx in range(lo, hi):
             turns = marked(corpus[idx])
@@ -349,7 +379,7 @@ class WikiSheets:
                 continue
             para, q0 = turns[0][0].rsplit("\n", 1)
             para = para.strip()
-            if not (120 <= len(para) <= 1500):
+            if not (120 <= len(para) <= max_chars):
                 continue
             rec = by_para.setdefault(para, ([], [], set()))
             pos_l, neg_l, seen_q = rec
@@ -365,37 +395,42 @@ class WikiSheets:
                 else:
                     pos_l.append((u, a))
         items = []
-        has_words = bool(len(tok))
         for para, (pos_l, neg_l, _) in by_para.items():
             if not pos_l:
                 continue
-            head = "wiki"
-            for cand in re.findall(r"[A-Za-z]{3,14}", para)[:8]:
-                lw = cand.lower()
-                if lw not in _WIKI_STOP and (not has_words or len(tok.enc(lw)) == 1):
-                    head = lw
-                    break
+            head = cls._extract_head(para, tok, has_words, default="wiki")
             items.append((para, head, tuple(pos_l), tuple(neg_l)))
-        return cls(items)
+        return items
 
     @classmethod
     def from_file(cls, path, tok, lo=0, hi=None):
         c = Corpus(str(path))
         hi = len(c) - 1 if hi is None else min(hi, len(c))
-        return cls._build_from_range(c, lo, hi, tok)
+        return cls(cls._build_from_range(c, lo, hi, tok))
 
     @classmethod
     def from_corpus(cls, corpus, tok):
-        """Extract the SQuAD v2 Wikipedia section slice from a mix Corpus (zero overlap with held squad2.txt)."""
+        """Extract SQuAD v2 Wikipedia sections (plus FairytaleQA & CoQA prose passages) from a mix Corpus."""
         if corpus is None:
             return None
         parts = getattr(corpus, "_parts", None)
         if parts:
+            wiki_items = []
+            extra_items = []
             for p in parts:
-                if "squad" in p.get("name", "").lower():
-                    c = corpus._files[p["file"]]
-                    return cls._build_from_range(c, p["start"], p["start"] + p["len"], tok)
+                nm = p.get("name", "").lower()
+                c = corpus._files[p["file"]]
+                lo, hi = p["start"], p["start"] + p["len"]
+                if "squad" in nm:
+                    wiki_items.extend(cls._build_from_range(c, lo, hi, tok, max_chars=1500, ordered=False))
+                elif "fairytaleqa" in nm:
+                    for para, head, pos_t, neg_t in cls._build_from_range(c, lo, hi, tok, max_chars=1800, ordered=False):
+                        extra_items.append((para, head, pos_t, neg_t, False))
+                elif "coqa" in nm:
+                    extra_items.extend(cls._build_from_range(c, lo, hi, tok, max_chars=1900, ordered=True))
+            if wiki_items:
+                return cls(wiki_items, extra_items)
         # Fallback for raw mix4/mix5 text corpora
         if len(corpus) in (1098350, 1109135):
-            return cls._build_from_range(corpus, 882485, 891573, tok)
+            return cls(cls._build_from_range(corpus, 882485, 891573, tok))
         return None

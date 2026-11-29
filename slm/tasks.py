@@ -7260,10 +7260,13 @@ def _humanize_prompt(r, s):
         s = s[0].lower() + s[1:]
     if r.random() < 0.30 and s.endswith((".", "?")):
         s = s[:-1]
-    if r.random() < 0.25:
-        s = s.replace("what is ", "whats ").replace("What is ", "Whats ")
-    if r.random() < 0.20:
-        s = s.replace("don't ", "dont ").replace("can't ", "cant ")
+    if r.random() < 0.30:
+        s = s.replace("what is ", "whats ").replace("What is ", "Whats ").replace("what's ", "whats ").replace("What's ", "Whats ")
+    if r.random() < 0.35:
+        s = (s.replace("I'm ", "im ").replace("i'm ", "im ")
+             .replace("don't ", "dont ").replace("can't ", "cant ").replace("didn't ", "didnt ")
+             .replace("that's ", "thats ").replace("it's ", "its ")
+             .replace("dog's ", "dogs ").replace("cat's ", "cats ").replace("sister's ", "sisters ").replace("brother's ", "brothers "))
     return s
 
 
@@ -7411,7 +7414,7 @@ def t_chat_mem(w):
                 f"also my {k} is {v}",
             ]
             if k == "name":
-                t_forms.extend([f"hi, I'm {v}", f"hey my name is {v}"])
+                t_forms.extend([f"hi, I'm {v}", f"hi im {v}", f"hey im {v}", f"hey my name is {v}"])
             if k in _NAMED_KEYS:
                 t_forms.extend([
                     f"my {k} is named {v}",
@@ -7543,18 +7546,17 @@ def t_chat_mem(w):
                         r2_p, r2_a, r2_ch = _make_recall_turn(k2, v2, after_update=False)
                         w.long_followups.append((r2_p, r2_a, [], None, r2_ch))
                 elif avail2:
-                    # Episode B: Multi-key tell -> (optional recall k1) -> overwrite k2 -> verify updated k2!
+                    # Episode B: Multi-key tell -> non-recency recall of k1 (prevents k2 overwriting k1!) -> overwrite k2 -> verify updated k2!
                     k2 = r.choice(avail2)
                     v2 = _chat_val_for(w, k2, avoid=v)
                     v2_new = _chat_val_for(w, k2, avoid=v2)
                     t2_p, t2_a, t2_ch = _make_tell_turn(k2, v2, is_update=False)
+                    r1_p, r1_a, r1_ch = _make_recall_turn(k, v, after_update=False)
                     up_p, up_a, up_ch = _make_tell_turn(k2, v2_new, is_update=True, old_v=v2)
                     r2_p, r2_a, r2_ch = _make_recall_turn(k2, v2_new, after_update=True)
                     w.chat_facts[k2] = v2_new
                     w.long_followups.append((t2_p, t2_a, [], None, t2_ch))
-                    if r.random() < 0.55:
-                        r1_p, r1_a, r1_ch = _make_recall_turn(k, v, after_update=False)
-                        w.long_followups.append((r1_p, r1_a, [], None, r1_ch))
+                    w.long_followups.append((r1_p, r1_a, [], None, r1_ch))
                     w.long_followups.append((up_p, up_a, [], None, up_ch))
                     w.long_followups.append((r2_p, r2_a, [], None, r2_ch))
             return prompt, say(answer)
@@ -7580,7 +7582,7 @@ def t_chat_mem(w):
                 think(w, st_c, at=at_c, spots=sp_c)
             return prompt, say(answer)
 
-        # Brief conversational meta / feedback exchange (prevents SODA / UltraChat drift!)
+        # Brief conversational meta / greeting / feedback exchange (prevents SODA / Alpaca refusal drift!)
         meta_pairs = (
             ("thanks!", "You're welcome! Let me know if you need anything else."),
             ("nice, thanks", "You're welcome! Glad that helped."),
@@ -7588,6 +7590,10 @@ def t_chat_mem(w):
             ("keep it short", "Got it, I'll keep my answers brief."),
             ("just give me a straight answer", "Sure, I'll keep it short and direct."),
             ("hey how is it going?", "Doing well, thanks! How can I help you today?"),
+            ("how is it going?", "Doing well, thanks! What can I help you with?"),
+            ("hey, how are you?", "I'm doing well, thanks! How can I help?"),
+            ("hi there!", "Hi! How can I help you today?"),
+            ("what's up?", "Not much! What can I help you with today?"),
             ("interesting, good to know", "Glad to hear it! Ask anytime."),
             ("well that's a better breakdown than before", "Glad that was clearer! Let me know what else you want to test."),
             ("interesting that your outputs are like that", "Yep, I try to keep my replies simple and direct."),
@@ -7776,7 +7782,7 @@ def t_chat_mem(w):
                 think(w, [ans_p.lower()], at=0, spots=[sp_p])
         return prompt, say(ans)
 
-    # Sub-mode 3 (20%): Casual pasted mini-schedule / note with multi-turn follow-up & negative check
+    # Sub-mode 3 (20%): Casual pasted mini-schedule / note (50% standalone paste + follow-ups, 50% inline question)
     days = r.sample(CHAT_DAYS, 4)
     used_days, missing_day = days[:3], days[3]
     subjs = r.sample(CHAT_SUBJS, 3)
@@ -7784,6 +7790,19 @@ def t_chat_mem(w):
     body_d = ", ".join(f"{d} is {s}" for d, s in pairs_d)
     ask_i = r.randrange(3)
     d0, s0 = pairs_d[ask_i]
+    d1, s1 = pairs_d[(ask_i + 1) % 3]
+    if w.left >= 240 and r.random() < 0.50:
+        prompt = _humanize_prompt(r, f"here is my schedule: {body_d}.")
+        ans = r.choice(("Got it, I've noted your schedule.", "Okay, noted! What would you like to check?"))
+        w.long_followups.append((_humanize_prompt(r, f"what do I have on {d0}?"), r.choice((f"{s0}.", f"You have {s0} on {d0}.")), [s0], [NOWHERE]))
+        w.long_followups.append((_humanize_prompt(r, f"and {d1}?"), r.choice((f"{s1}.", f"You have {s1} on {d1}.")), [s1], [NOWHERE]))
+        if r.random() < 0.75:
+            w.long_followups.append((
+                _humanize_prompt(r, f"do I have anything on {missing_day}?"),
+                f"No, you didn't list anything for {missing_day}.",
+                ["nothing"], [NOWHERE],
+            ))
+        return prompt, say(ans)
     prompt = _humanize_prompt(r, f"here is my schedule: {body_d}. what do I have on {d0}?")
     ans = r.choice((f"{s0}.", f"You have {s0} on {d0}."))
     if len(w.tok):
@@ -7791,7 +7810,6 @@ def t_chat_mem(w):
         if sp_s and fits(1):
             think(w, [s0], at=0, spots=[sp_s])
     if w.left >= 180:
-        d1, s1 = pairs_d[(ask_i + 1) % 3]
         w.long_followups.append((_humanize_prompt(r, f"and {d1}?"), r.choice((f"{s1}.", f"You have {s1} on {d1}.")), [s1], [NOWHERE]))
         if r.random() < 0.65:
             w.long_followups.append((
@@ -8126,18 +8144,22 @@ def _sheet_pools(w, tok):
     hit = _sheet_pool_cache.get(key)
     if hit is not None:
         return hit
-    raw_ents = list(dict.fromkeys(list(NAMES) + list(PEOPLE) + list(THINGS)
-                                  + (list(MANY["name"]) + list(MANY["thing"]) if (len(tok) and SPLIT != "short") else [])))
+    raw_names = list(dict.fromkeys(list(NAMES) + list(PEOPLE) + (list(MANY["name"]) if (len(tok) and SPLIT != "short") else [])))
+    raw_ents = list(dict.fromkeys(raw_names + list(THINGS) + (list(MANY["thing"]) if (len(tok) and SPLIT != "short") else [])))
     if len(tok):
         ents = tuple(x for x in raw_ents if x in tok and len(tok.enc(x)) == 1 and x != "unknown")
+        names = tuple(x for x in raw_names if x.isalpha() and len(x) >= 3 and x in tok and len(tok.enc(x)) == 1)
         extra_attrs = [x for x in list(_EXTRA_ATTR_NOUNS) + list(tok.plain[250:900])
                        if x.isalpha() and len(x) >= 3 and x not in _SHEET_ATTR_BAN and len(tok.enc(x)) == 1]
         attrs = tuple(dict.fromkeys([x for x in ATTRS if len(tok.enc(x)) == 1] + extra_attrs))
+        anims = tuple(x for x in ANIMALS if x in tok and len(tok.enc(x)) == 1) or tuple(ANIMALS)
     else:
         ents = tuple(x for x in raw_ents if x != "unknown")
+        names = tuple(x for x in raw_names if x.isalpha() and len(x) >= 3)
         attrs = tuple(dict.fromkeys(list(ATTRS) + list(_EXTRA_ATTR_NOUNS) + list(THINGS[:60])))
-    _sheet_pool_cache[key] = (ents, attrs)
-    return ents, attrs
+        anims = tuple(ANIMALS)
+    _sheet_pool_cache[key] = (ents, attrs, names or tuple(NAMES), anims)
+    return _sheet_pool_cache[key]
 
 
 def _sheet_turn(tok, tid, prompt, ans, load_head=None):
@@ -8212,19 +8234,133 @@ def _sheet_load_prompt(r, head, q, wiki=False, second=False):
     return r.choice(forms)
 
 
+_PROSE_CITIES = ("Boston", "Austin", "Miami", "Chicago", "Paris", "London", "Rome", "Berlin", "York", "Spain", "France", "Italy", "Egypt", "Japan", "India", "China")
+_PROSE_MATS = ("wood", "iron", "gold", "silver", "glass", "stone", "clay", "steel", "copper", "paper", "cloth", "leather")
+_PROSE_AWARDS = ("gold", "silver", "grand", "royal", "crown", "star", "oak", "sun", "river", "harbor", "summit", "beacon")
+_PROSE_BOOKS = ("Red Valley", "Iron River", "Cold Harbor", "Green Hills", "Silver Moon", "Dark Forest", "Quiet Lake", "Bright Star", "Old Bridge", "North Road", "Wild Coast", "Deep Cave")
+
+
+def _build_prose_sheet(r, w, tok, max_sheet_toks):
+    """Build a natural multi-sentence Wikipedia-style prose fact sheet (2..5 subjects, 12..25 facts)
+    bridging dense KV sheets and real SQuAD v2 Wikipedia sections (100% in-vocab, swap-compatible)."""
+    _, _, name_pool, anim_pool = _sheet_pools(w, tok)
+    n_subj = r.randint(2, 5)
+    subjs = [cap(x) for x in r.sample(name_pool, min(n_subj, len(name_pool)))]
+    mentors = [cap(x) for x in r.sample([n for n in name_pool if cap(n) not in subjs] or list(name_pool), min(n_subj + 2, len(name_pool)))]
+    paras, pos_qas, neg_qas = [], [], []
+    used_toks = 0
+    for si, s in enumerate(subjs):
+        preds = r.sample(range(9), r.randint(4, 6))
+        missing = [p for p in range(9) if p not in preds]
+        sents = []
+        s_pos, s_neg = [], []
+        c1, c2 = r.sample(_PROSE_CITIES, 2)
+        if 0 in preds:
+            yr = str(r.randint(1840, 2005))
+            sents.append(r.choice((f"{s} was born in {yr} in {c1}.", f"Born in {c1} in {yr}, {s} grew up near the coast.")))
+            s_pos.append((r.choice((f"When was {s} born?", f"In what year was {s} born?")), yr))
+            s_pos.append((r.choice((f"Where was {s} born?", f"In what city was {s} born?")), c1))
+        if 1 in preds:
+            job = r.choice(CHAT_JOBS)
+            yrs = str(r.randint(4, 35))
+            sents.append(r.choice((f"{s} worked as a {job} for {yrs} years.", f"For {yrs} years, {s} served as a {job}.")))
+            s_pos.append((r.choice((f"What did {s} work as?", f"What was {s}'s job?")), job))
+            s_pos.append((f"How many years did {s} work as a {job}?", yrs))
+        if 2 in preds:
+            yr2 = str(r.randint(1870, 2020))
+            bk = r.choice(_PROSE_BOOKS)
+            sents.append(r.choice((f"In {yr2}, {s} published a famous book called {bk}.", f"{s} wrote the book {bk}, first published in {yr2}.")))
+            s_pos.append((r.choice((f"What book did {s} publish?", f"What was the name of the book {s} wrote?")), bk))
+            s_pos.append((f"When did {s} publish {bk}?", yr2))
+        if 3 in preds:
+            th = r.choice(THINGS)
+            mt = r.choice(_PROSE_MATS)
+            sents.append(r.choice((f"{s} invented a new {th} made of {mt}.", f"A famous {mt} {th} was built by {s}.")))
+            s_pos.append((f"What did {s} invent?", th))
+            s_pos.append((f"What was {s}'s {th} made of?", mt))
+        if 4 in preds:
+            sb = r.choice(CHAT_SUBJS)
+            sents.append(r.choice((f"Later, {s} moved to {c2} to study {sb}.", f"{s} later went to {c2} to study {sb}.")))
+            s_pos.append((f"Where did {s} move later?", c2))
+            s_pos.append((f"Why did {s} move to {c2}?", f"to study {sb}"))
+        if 5 in preds:
+            col = r.choice(COLORS)
+            an = r.choice(anim_pool)
+            pet = r.choice(CHAT_PETS)
+            sents.append(f"{s} kept a {col} {an} named {pet}.")
+            s_pos.append((f"What was {s}'s {an} named?", pet))
+            s_pos.append((f"What color was {s}'s {an}?", col))
+        if 6 in preds:
+            tm = r.choice(THINGS)
+            aw = r.choice(_PROSE_AWARDS)
+            sents.append(f"{s} led the {tm} team and won the {aw} prize.")
+            s_pos.append((f"What prize did {s} win?", aw))
+            s_pos.append((f"Which team did {s} lead?", tm))
+        if 7 in preds:
+            fd = r.choice(FOODS)
+            hb = r.choice(CHAT_HOBBIES)
+            sents.append(f"Friends noted that {s} loved {fd} and enjoyed {hb}.")
+            s_pos.append((f"What hobby did {s} enjoy?", hb))
+            s_pos.append((f"What food did {s} love?", fd))
+        if 8 in preds:
+            mnt = mentors[si % len(mentors)]
+            cnt = str(r.randint(12, 95))
+            sents.append(f"{s} was trained by {mnt} and taught {cnt} students.")
+            s_pos.append((f"Who trained {s}?", mnt))
+            s_pos.append((f"How many students did {s} teach?", cnt))
+        # Hard same-subject unanswerables for omitted predicates!
+        for mp in missing[:2]:
+            if mp == 0:
+                s_neg.append((f"When was {s} born?", "it does not say"))
+            elif mp == 1:
+                s_neg.append((f"What did {s} work as?", "it does not say"))
+            elif mp == 2:
+                s_neg.append((f"What book did {s} publish?", "it does not say"))
+            elif mp == 3:
+                s_neg.append((f"What did {s} invent?", "it does not say"))
+            elif mp == 4:
+                s_neg.append((f"Why did {s} move to {c2}?", "it does not say"))
+            elif mp == 6:
+                s_neg.append((f"What prize did {s} win?", "it does not say"))
+            elif mp == 7:
+                s_neg.append((f"What hobby did {s} enjoy?", "it does not say"))
+            elif mp == 8:
+                s_neg.append((f"Who trained {s}?", "it does not say"))
+        para = " ".join(sents)
+        pt = len(tok.enc(para)) + 2
+        if used_toks + pt > max_sheet_toks:
+            if paras:
+                break
+            para = tok.dec(tok.enc(para)[:max_sheet_toks], specials=False)
+        paras.append(para)
+        pos_qas.extend(s_pos)
+        neg_qas.extend(s_neg)
+        used_toks += pt
+    r.shuffle(pos_qas)
+    r.shuffle(neg_qas)
+    head = subjs[0].lower() if (r.random() < 0.55 and (not len(tok) or len(tok.enc(subjs[0].lower())) == 1)) else r.choice(_WIKI_HEADS)
+    return head, "\n\n".join(paras), pos_qas, neg_qas
+
+
 def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
-    """Two-kind cleared-context fact-sheet memory conversation (D228):
-      Kind 1 (50%, or 100% without wiki_sheets): Dense structured 'a is b' sheets (15..115 facts,
+    """Three-kind cleared-context fact-sheet memory conversation (D228, v16-t6):
+      Kind 1 (30% with wiki_sheets, else 70%): Dense structured 'a is b' sheets (15..115 facts,
         single- or 2-sheet coexistence) -> `<load>` -> multi-turn recall + hard negative misses ('unknown').
-      Kind 2 (50% with wiki_sheets): Real Wikipedia sections (SQuAD v2 train, 1- or 2-section dense sheets,
-        single- or 2-sheet coexistence) -> `<load>` -> multi-turn prose recall + unanswerables ('it does not say').
+      Kind 2 (25% with wiki_sheets, else 30%): Natural Wikipedia-style prose fact sheets (2..5 subjects,
+        12..25 facts in prose sentences + hard same-subject unanswerables) bridging KV and real Wikipedia.
+      Kind 3 (45% with wiki_sheets): Real Wikipedia sections (SQuAD v2 84%) + FairytaleQA/CoQA prose passages
+        (16%), cleaner 1-section focus (50% S=1 / 50% S=2) + balanced unanswerables ('it does not say').
     Every sheet is written in pass-0 via `SLM.write_sets` (zero sheet tokens in the KV attention window)."""
     max_sheet_toks = 4 * chunk - 1
-    use_wiki = wiki_sheets is not None and len(wiki_sheets) >= 2 and r.random() < 0.50
+    has_wiki = wiki_sheets is not None and len(wiki_sheets) >= 2
+    mode_u = r.random()
+    mode = ("kv" if mode_u < (0.30 if has_wiki else 0.70)
+            else "prose" if mode_u < (0.55 if has_wiki else 1.0)
+            else "wiki")
 
-    if not use_wiki:
+    if mode == "kv":
         w = World(r, 0, tok)
-        ents_pool, attrs_pool = _sheet_pools(w, tok)
+        ents_pool, attrs_pool, _, _ = _sheet_pools(w, tok)
         two = r.random() < 0.15 and len(ents_pool) >= 12
 
         def _build_kv_sheet(n_target, allowed_ents, head_pool, tok_cap):
@@ -8389,7 +8525,60 @@ def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
             n += len(t.toks)
         return Conv(turns, {h1: s1}, loads, tok)
 
-    # Kind 2: Realistic Wikipedia section sheets (SQuAD v2) -> cleared context `<load>` -> multi-turn Q&A + unanswerables
+    if mode == "prose":
+        w = World(r, 0, tok)
+        h1, s1, pos1, neg1 = _build_prose_sheet(r, w, tok, min(3 * chunk - 1, max_sheet_toks))
+        turns, loads, n = [], {}, 1
+        q0, a0 = pos1[0]
+        t0 = _sheet_turn(tok, _LOOKUP_TID, _sheet_load_prompt(r, h1, q0, wiki=True), a0, load_head=h1)
+        if n + len(t0.toks) <= max_len:
+            turns.append(t0)
+            loads[h1] = n + t0.loads[0][1]
+            n += len(t0.toks)
+        pi, ni = 1, 0
+        while n < max_len - 16:
+            if ni < len(neg1) and (pi >= len(pos1) or r.random() < 0.28):
+                q, a = neg1[ni]
+                ni += 1
+                tid = _LOOKUP_MISS_TID
+            elif pi < len(pos1):
+                q, a = pos1[pi]
+                pi += 1
+                tid = _LOOKUP_AGAIN_TID
+            else:
+                break
+            t = _sheet_turn(tok, tid, q, a)
+            if n + len(t.toks) > max_len:
+                break
+            turns.append(t)
+            n += len(t.toks)
+        return Conv(turns, {h1: s1}, loads, tok)
+
+    # Kind 3: Realistic Wikipedia sections (SQuAD v2 84%) + FairytaleQA / CoQA prose passages (16%)
+    extra_ws = getattr(wiki_sheets, "extra_items", ())
+    if extra_ws and r.random() < 0.16:
+        para, h_auto, pos_t, neg_t, ordered = r.choice(extra_ws)
+        sheet_txt = para if len(tok.enc(para)) <= max_sheet_toks else tok.dec(tok.enc(para)[:max_sheet_toks], specials=False)
+        head = h_auto if r.random() < 0.65 else r.choice(_WIKI_HEADS)
+        q_list = list(pos_t)
+        if not ordered:
+            r.shuffle(q_list)
+        turns, loads, n = [], {}, 1
+        q0, a0 = q_list[0]
+        t0 = _sheet_turn(tok, _LOOKUP_TID, _sheet_load_prompt(r, head, q0, wiki=True), a0, load_head=head)
+        if n + len(t0.toks) <= max_len:
+            turns.append(t0)
+            loads[head] = n + t0.loads[0][1]
+            n += len(t0.toks)
+        for q, a in q_list[1:]:
+            tid = _LOOKUP_MISS_TID if a == "it does not say" else _LOOKUP_AGAIN_TID
+            t = _sheet_turn(tok, tid, q, a)
+            if n + len(t.toks) > max_len:
+                break
+            turns.append(t)
+            n += len(t.toks)
+        return Conv(turns, {head: sheet_txt}, loads, tok)
+
     n_ws = len(wiki_sheets)
     two = n_ws >= 3 and r.random() < 0.15
 
@@ -8403,7 +8592,8 @@ def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
         used_idx = {i1}
         sheet_txt = para1
         pos_all, neg_all = list(pos1), list(neg1)
-        if allow_merge and r.random() < 0.30 and n_ws >= 3:
+        merged = False
+        if allow_merge and r.random() < 0.15 and n_ws >= 3:
             i2 = r.randrange(n_ws)
             if i2 not in avoid_idx and i2 != i1:
                 para2, _, pos2, neg2 = wiki_sheets[i2]
@@ -8413,25 +8603,27 @@ def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
                     pos_all.extend(pos2)
                     neg_all.extend(neg2)
                     used_idx.add(i2)
+                    merged = True
         if len(tok.enc(sheet_txt)) > max_sheet_toks:
             sheet_txt = tok.dec(tok.enc(sheet_txt)[:max_sheet_toks], specials=False)
         head = h_auto if (r.random() < 0.65 and h_auto not in avoid_heads) else r.choice([h for h in _WIKI_HEADS if h not in avoid_heads] or list(_WIKI_HEADS))
         if head in avoid_heads:
             head = next((h for h in _WIKI_HEADS if h not in avoid_heads), "wiki2")
-        # Add 1 cross-section unanswerable when section has no native SQuAD v2 unanswerables
-        if not neg_all and r.random() < 0.35:
-            j = r.randrange(n_ws)
-            if j not in used_idx:
-                other_pos = wiki_sheets[j][2]
-                if other_pos:
-                    neg_all.append((r.choice(other_pos)[0], "it does not say"))
+        # Add 1-2 cross-section unanswerables when section has few/no native SQuAD v2 unanswerables
+        if len(neg_all) < 2 and r.random() < 0.65:
+            for _ in range(2 - len(neg_all)):
+                j = r.randrange(n_ws)
+                if j not in used_idx:
+                    other_pos = wiki_sheets[j][2]
+                    if other_pos:
+                        neg_all.append((r.choice(other_pos)[0], "it does not say"))
         r.shuffle(pos_all)
         r.shuffle(neg_all)
-        return head, sheet_txt, pos_all, neg_all, used_idx
+        return head, sheet_txt, pos_all, neg_all, used_idx, merged
 
     if two:
-        h1, s1, pos1, neg1, u1 = _pick_wiki_sheet(set(), set(), allow_merge=False)
-        h2, s2, pos2, neg2, u2 = _pick_wiki_sheet(u1, {h1}, allow_merge=False)
+        h1, s1, pos1, neg1, u1, _ = _pick_wiki_sheet(set(), set(), allow_merge=False)
+        h2, s2, pos2, neg2, u2, _ = _pick_wiki_sheet(u1, {h1}, allow_merge=False)
         sheets = {h1: s1, h2: s2}
         turns, loads, n = [], {}, 1
         q0, a0 = pos1[0]
@@ -8442,7 +8634,7 @@ def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
             n += len(t0.toks)
         p1_i, n1_i = 1, 0
         for _ in range(r.randint(2, 3)):
-            if neg1 and n1_i < len(neg1) and r.random() < 0.25:
+            if neg1 and n1_i < len(neg1) and r.random() < 0.28:
                 q, a = neg1[n1_i]
                 n1_i += 1
                 tid = _LOOKUP_MISS_TID
@@ -8469,7 +8661,7 @@ def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
             r.shuffle(rem_n)
             pi = ni = 0
             while n < max_len - 16:
-                if ni < len(rem_n) and (pi >= len(rem) or r.random() < 0.25):
+                if ni < len(rem_n) and (pi >= len(rem) or r.random() < 0.28):
                     q, a, is_pos = rem_n[ni]
                     ni += 1
                 elif pi < len(rem):
@@ -8486,7 +8678,7 @@ def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
             sheets = {h1: s1}
         return Conv(turns, sheets, loads, tok)
 
-    h1, s1, pos1, neg1, u1 = _pick_wiki_sheet(set(), set(), allow_merge=True)
+    h1, s1, pos1, neg1, u1, merged1 = _pick_wiki_sheet(set(), set(), allow_merge=True)
     sheets = {h1: s1}
     turns, loads, n = [], {}, 1
     q0, a0 = pos1[0]
@@ -8498,7 +8690,7 @@ def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
 
     pi, ni = 1, 0
     while n < max_len - 16:
-        if ni < len(neg1) and (pi >= len(pos1) or r.random() < 0.25):
+        if ni < len(neg1) and (pi >= len(pos1) or r.random() < 0.28):
             q, a = neg1[ni]
             ni += 1
             tid = _LOOKUP_MISS_TID
@@ -8514,10 +8706,9 @@ def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
         turns.append(t)
         n += len(t.toks)
 
-    # If the first wiki section finished with plenty of room left in `max_len`, load a second wiki section (S <= 2)
-    # so the 512-token row stays densely packed with real wiki recall supervision!
-    if n <= max_len - 120 and len(loads) < 2 and n_ws >= 3:
-        h2, s2, pos2, neg2, _ = _pick_wiki_sheet(u1, {h1}, allow_merge=False)
+    # 50% clean single-section focus (S=1, zero multi-article crowding in dM); 50% load a 2nd section if room left
+    if not merged1 and r.random() < 0.50 and n <= max_len - 120 and len(loads) < 2 and n_ws >= 3:
+        h2, s2, pos2, neg2, _, _ = _pick_wiki_sheet(u1, {h1}, allow_merge=False)
         q20, a20 = pos2[0]
         t_l2 = _sheet_turn(tok, _LOOKUP_TID, _sheet_load_prompt(r, h2, q20, wiki=True, second=True), a20, load_head=h2)
         if n + len(t_l2.toks) <= max_len:
@@ -8527,7 +8718,7 @@ def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
             n += len(t_l2.toks)
             pi2, ni2 = 1, 0
             while n < max_len - 16:
-                if ni2 < len(neg2) and (pi2 >= len(pos2) or r.random() < 0.25):
+                if ni2 < len(neg2) and (pi2 >= len(pos2) or r.random() < 0.28):
                     q, a = neg2[ni2]
                     ni2 += 1
                     tid = _LOOKUP_MISS_TID
