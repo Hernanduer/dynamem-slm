@@ -3309,7 +3309,7 @@ class SLM(nn.Module):
              thoughts=None, p_chain=0.0, says_weight=0.5, slot_weight=1.0, block=None, sheets_used=None, regret=0.0, rest=False, loads=None,
              points=None, point_rows=None, point_weight=1.0, calm=None, far=None, calm_cost=0.0, fed_rows=None, read_cost=0.0,
              step_drop=0.0, whole_drop=0.0, self_feed=0.0, task_ls=0.0, point_ls=0.0, aim_drop=0.0,
-             point_pos_drop=0.0, point_rope_drop=0.0, task_zloss=0.0):
+             point_pos_drop=0.0, point_rope_drop=0.0, task_zloss=0.0, no_says=None):
         """Training loss. weight: (B, T) per-target-token weight (0 on padding).
         think: (B, T) bool, positions whose next token the model must produce (the rest it only reads).
         sheets: (B, S, n * chunk) fact sheets whose memory sets the conversations load at load_at (B, S).
@@ -3412,7 +3412,7 @@ class SLM(nn.Module):
         try:
             loss, stats = self._loss(idx, weight, think, sheets, load_at, p_seq, p_think, delta, halt_weight, write_cost, thoughts, p_chain, says_weight, slot_weight, block,
                                      sheets_used, regret, rest, loads, points, point_rows, point_weight, calm, far, calm_cost, fed_rows, step_drop, whole_drop, self_feed,
-                                     task_ls=task_ls, point_ls=point_ls, task_zloss=task_zloss)
+                                     task_ls=task_ls, point_ls=point_ls, task_zloss=task_zloss, no_says=no_says)
             if self._reads:  # (E2) `read_cost` times the mean read probability of the running tokens at the passes after the first
                 p, opened, n = torch.stack(self._reads).sum(0)
                 loss = loss + read_cost * p / n.clamp(min=1)
@@ -3424,7 +3424,7 @@ class SLM(nn.Module):
 
     def _loss(self, idx, weight, think, sheets, load_at, p_seq, p_think, delta, halt_weight, write_cost, thoughts, p_chain, says_weight, slot_weight, block,
               sheets_used, regret, rest, loads, points, point_rows, point_weight, calm, far, calm_cost, fed_rows, step_drop=0.0, whole_drop=0.0, self_feed=0.0,
-              task_ls=0.0, point_ls=0.0, task_zloss=0.0):
+              task_ls=0.0, point_ls=0.0, task_zloss=0.0, no_says=None):
         # The model's part of `loss`: the batch's targets and the tokens that explore (`targets`), the memory sets, the pass over the
         # conversations, then the objective (`objective`), with the pass's result by name (`Passes`): slm/objectives.py
         dev, c = idx.device, self.c
@@ -3488,7 +3488,7 @@ class SLM(nn.Module):
         return objective(self, run, idx, weight, cis, explore, at, given, aim, once, calm, sheets, spent, idle, points, point_rows, keyed, bare, rest,
                          delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=drop, nf=nf,
                          u1_rand=self._u1_rand, u1_score=self._u1_score, u1_gdrop=self._u1_gdrop, task_ls=0.0 if rest else float(task_ls), point_ls=float(point_ls),
-                         task_zloss=0.0 if rest else float(task_zloss))
+                         task_zloss=0.0 if rest else float(task_zloss), no_says=no_says)
 
     def init_state(self, B, device):
         return {

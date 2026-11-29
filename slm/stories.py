@@ -173,12 +173,15 @@ class Corpus:
     def __init__(self, path, how=None):
         self.path, self._map, self.how = path, None, how  # how: every text given so (`given`), else by its part
         self._parts = self._ends = self._draw = self._files = None
+        self._chat_idx = self._chat_draw = None
         if str(path).endswith(".json"):
             base = os.path.dirname(os.path.abspath(path))
             spec = json.loads(open(path, encoding="utf-8").read())
             parts, ends, draw, acc, n = [], [], [], 0.0, 0
+            chat_idx, chat_draw, c_acc = [], [], 0.0
             files = {}
-            for p in spec["parts"]:
+            any_chat_tag = any(p.get("chat") for p in spec["parts"])
+            for k_i, p in enumerate(spec["parts"]):
                 fp = p["file"] if os.path.isabs(p["file"]) else os.path.normpath(os.path.join(base, p["file"]))
                 if fp not in files:
                     files[fp] = Corpus(fp)
@@ -188,10 +191,17 @@ class Corpus:
                 assert 0 <= lo < hi <= len(c), (fp, lo, hi, len(c))
                 n += hi - lo
                 ends.append(n)
-                acc += float(p["share"]) / float(p["tok_per_text"])
+                w_p = float(p["share"]) / float(p["tok_per_text"])
+                acc += w_p
                 draw.append(acc)
-                parts.append({"file": fp, "start": lo, "len": hi - lo, "how": p["how"]})
+                parts.append({"file": fp, "start": lo, "len": hi - lo, "how": p["how"], "chat": bool(p.get("chat"))})
+                if p.get("chat") if any_chat_tag else (p["how"] in ("qa", "ask", "talk")):
+                    c_acc += w_p
+                    chat_idx.append(k_i)
+                    chat_draw.append(c_acc)
             self._parts, self._ends, self._draw, self._files = parts, ends, draw, files
+            if chat_idx:
+                self._chat_idx, self._chat_draw = chat_idx, chat_draw
             self.cuts = None
             return
         if not os.path.exists(path + ".idx.npy"):
@@ -249,6 +259,44 @@ def pick(r, corpus):
     k = bisect.bisect(draw, r.random() * draw[-1])
     ends = PARTS[len(corpus)]
     return r.randrange(ends[k - 1][0] if k else 0, ends[k][0])
+
+
+def pick_chat(r, corpus):
+    """Draw a text index from real chat/QA parts of `corpus` (tagged `chat: true` in JSON, or `qa/ask/talk`),
+    falling back to `pick(r, corpus)` for plain corpora."""
+    if getattr(corpus, "_chat_draw", None):
+        j = bisect.bisect(corpus._chat_draw, r.random() * corpus._chat_draw[-1])
+        k = corpus._chat_idx[min(j, len(corpus._chat_idx) - 1)]
+        lo = corpus._ends[k - 1] if k else 0
+        return r.randrange(lo, corpus._ends[k])
+    return pick(r, corpus)
+
+
+def chat_turns(r, corpus, max_toks, tok, max_turns=3):
+    """Draw 1..max_turns complete `(user, assistant)` Turn(STORY, ...) exchanges from `corpus` that fit
+    strictly inside `max_toks` tokens (never truncating mid-answer), for interleaving real human chat into
+    mixed chat+reasoning training conversations."""
+    if max_toks < 24:
+        return []
+    for _ in range(8):
+        i = pick_chat(r, corpus)
+        text = corpus[i]
+        if not text:
+            continue
+        ps = pairs(r, text, given(corpus, i), tok)
+        if not ps:
+            continue
+        out, used = [], 0
+        for prompt, ans in ps[:max_turns]:
+            head, tail = [USER] + tok.enc(prompt) + [ASST], tok.enc(ans) + [EOT]
+            toks = head + tail
+            if used + len(toks) > max_toks:
+                break
+            out.append(Turn(STORY, prompt, ans, toks, [0] * len(head) + [1] * len(tail), {}, {}, []))
+            used += len(toks)
+        if out:
+            return out
+    return []
 
 
 def story_conv(r, corpus, max_len, tok):

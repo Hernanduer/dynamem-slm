@@ -482,6 +482,8 @@ class World:
         self._used_long = False
         self.at = None     # set by `build_turn`: (where the turn being built starts in the conversation, the chunk), for `t_mem_math`
         self.left = 0      # set by `conversation`: tokens remaining in the conversation, for multi-chunk `t_story_pick`
+        self.chat_facts = {}  # conversational personal/session facts shared across turns (`t_chat_mem`)
+        self.chat_recall_only = False  # set by `conversation` to trigger a delayed recall after intervening turns
         for _ in range(entries):
             head = r.choice(self.open("name", NAMES)) if r.random() < 0.4 else self.word()
             many = r.random() < 0.2  # a long sheet, which takes several chunks to write
@@ -3545,6 +3547,7 @@ T4_ROOMS = (
 T4_CONTAINERS = ("bag", "basket", "jar", "bucket", "bowl", "crate", "chest", "pouch", "trunk")
 T4_NUM_CONTAINERS = ("bin", "jar", "tray", "pot", "sack", "tub", "bag", "crate", "chest", "case", "pouch")
 T4_GRID_NOUNS = ("dot", "mark", "pin", "piece", "block", "spot", "point", "item", "symbol", "token")
+T4_GRID_SHAPES = ("block", "ring", "cube", "star", "disc", "plate", "tile", "bar", "card", "stone")
 T4_PLACES = (
     "meadow", "harbor", "garden", "hill", "lake", "beach", "cabin",
     "valley", "bridge", "orchard", "market", "pond", "park", "village",
@@ -5732,11 +5735,35 @@ def t_grid_steps(w):
                 hops = 1 if r.random() < 0.30 else size(r, 2, 3, max(3, max_h))
         else:
             hops = 2
-        n_dist = (2 if (room >= 150 and hops <= 7) else 1) if hops >= 4 else (4 if (room >= 150 and hops <= 3) else (3 if hops <= 2 else 2))
         ent_roll = r.random()
-        if ent_roll < 0.50 and SPLIT != "held":
+        if ent_roll < 0.44 and SPLIT != "held":
             ent_mode = "letter"
-            raw_ents = r.sample(T4_UPPER, hops + 1 + n_dist)
+            pool_e = T4_UPPER
+        elif ent_roll < 0.60:
+            ent_mode = "cshape"
+            if hops <= 4 and r.random() < 0.70:
+                c_sub = r.sample(COLORS[:8], 4)
+                s_sub = r.sample(T4_GRID_SHAPES, 4)
+                pool_e = [f"{col} {shp}" for col in c_sub for shp in s_sub]
+            else:
+                pool_e = [f"{col} {shp}" for col in COLORS[:8] for shp in T4_GRID_SHAPES]
+        elif ent_roll < 0.80:
+            ent_mode = "name"
+            pool_e = w.open("name", PEOPLE)
+        else:
+            ent_mode = "thing"
+            pool_e = w.open("thing", THINGS)
+        if hops <= 2 and ((ent_mode == "cshape" and r.random() < 0.45) or r.random() < 0.12):
+            n_dist = 0
+        elif hops >= 3 and room >= 150:
+            n_dist = r.randint(2, 6)
+        else:
+            n_dist = (2 if (room >= 150 and hops <= 7) else 1) if hops >= 4 else (4 if (room >= 150 and hops <= 3) else (3 if hops <= 2 else 2))
+        if len(pool_e) < hops + 1:
+            continue
+        n_dist = min(n_dist, len(pool_e) - (hops + 1))
+        raw_ents = r.sample(pool_e, hops + 1 + n_dist)
+        if ent_mode == "letter":
             wrap_roll = r.random()
             if wrap_roll < 0.40:
                 gnoun = None
@@ -5751,14 +5778,10 @@ def t_grid_steps(w):
                 tag = r.choice(("marked", "named", "called"))
                 subj_lbl = lambda x, gn=gnoun, tg=tag: f"The {gn} {tg} {x}"
                 obj_lbl = lambda x, gn=gnoun, tg=tag: f"the {gn} {tg} {x}"
-        elif ent_roll < 0.75:
-            ent_mode = "name"
-            raw_ents = r.sample(w.open("name", PEOPLE), hops + 1 + n_dist)
+        elif ent_mode == "name":
             subj_lbl = lambda x: cap(x)
             obj_lbl = lambda x: cap(x)
         else:
-            ent_mode = "thing"
-            raw_ents = r.sample(w.open("thing", THINGS), hops + 1 + n_dist)
             subj_lbl = lambda x: f"The {x}"
             obj_lbl = lambda x: f"the {x}"
         chain = raw_ents[:hops + 1]
@@ -5864,8 +5887,8 @@ def t_grid_steps(w):
                         dw, d_off = v_w, s.rindex(f"and {v_w} from") + 4
                 elif df == 7:
                     v_prep = "above" if dy > 0 else "below"
-                    s = f"{a_s} lies {v_prep} {b_s} and off to the {h_w} of {b_s}."
-                    return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.rindex(f"the {h_w} of") + 4, h_w
+                    s = f"{a_s} lies {v_prep} {b_s} and off toward the {h_w} from {b_s}."
+                    return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.rindex(f"the {h_w} from") + 4, h_w
                 elif df == 8:
                     v_prep = "above" if dy > 0 else "below"
                     s = f"{a_s} sits diagonally {v_prep} {b_s} toward the {h_w}."
@@ -5896,8 +5919,8 @@ def t_grid_steps(w):
                     if vf == 4:
                         s = f"{a_s} waits on top of {b_s}."
                         return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("top", len(a_s)), "top"
-                    s = f"{a_s} and {b_s} share a column, with {a_low} on top and {b_s} at the bottom."
-                    return s, s.index(f"with {a_low} on top") + 5 + a_low_in, s.rindex(f"and {b_s} at") + 4 + b_in_s, s.rindex("bottom"), "bottom"
+                    s = f"{a_s} and {b_s} share a column, with {a_low} above and {b_s} underneath."
+                    return s, s.index(f"with {a_low} above") + 5 + a_low_in, s.rindex(f"and {b_s} underneath") + 4 + b_in_s, s.rindex("underneath"), "underneath"
                 if dy == -1:
                     vf = r.randrange(6)
                     if vf == 0:
@@ -5915,8 +5938,8 @@ def t_grid_steps(w):
                     if vf == 4:
                         s = f"{a_s} lies directly under {b_s}."
                         return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("under", len(a_s)), "under"
-                    s = f"{a_s} and {b_s} line up vertically, with {b_s} on top and {a_low} at the bottom."
-                    return s, s.rindex(f"and {a_low} at") + 4 + a_low_in, s.index(f"with {b_s} on top") + 5 + b_in_s, s.rindex("bottom"), "bottom"
+                    s = f"{a_s} and {b_s} line up vertically, with {b_s} above and {a_low} underneath."
+                    return s, s.rindex(f"and {a_low} underneath") + 4 + a_low_in, s.index(f"with {b_s} above") + 5 + b_in_s, s.rindex("underneath"), "underneath"
                 hf = r.randrange(4)
                 if hf == 0:
                     s = f"{a_s} and {b_s} share a row, with {a_low} directly {d} from {b_s}."
@@ -5983,12 +6006,18 @@ def t_grid_steps(w):
                 return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, d_off, last_d
             # Standard direct phrasing — causally-complete LAST direction word (`last_d`)!
             if d in ("above", "below"):
-                v = r.choice(("stands just", "sits right", "stays directly", "waits right", "rests just"))
-                s = f"{a_s} {v} {d} {b_s}."
+                if ent_mode != "letter" and r.random() < 0.35:
+                    s = f"{a_s} is {d} {b_s}."
+                else:
+                    v = r.choice(("stands just", "sits right", "stays directly", "waits right", "rests just"))
+                    s = f"{a_s} {v} {d} {b_s}."
                 return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index(d, len(a_s)), d
             if dx != 0 and dy != 0 and r.random() < 0.35:
                 s = f"{a_s} {r.choice(('sits', 'lies', 'rests', 'stays'))} at the {d_sp} corner from {b_s}."
                 return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index(f"the {d_sp} corner", len(a_s)) + 4 + len(d_sp) - len(last_d), last_d
+            if not card and ent_mode != "letter" and r.random() < 0.35:
+                s = f"{a_s} is to the {d_sp} of {b_s}."
+                return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index(f"the {d_sp} of", len(a_s)) + 4 + len(d_sp) - len(last_d), last_d
             v = r.choice(v_leads)
             s = f"{a_s} {v} {d} of {b_s}."
             return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index(f" {d} of", len(a_s)) + 1 + len(d) - len(last_d), last_d
@@ -6031,10 +6060,10 @@ def t_grid_steps(w):
                     edge_items.append((s, None, None, None, False, 0, 0, 0, ""))
 
         r.shuffle(edge_items)
-        is_long_g = _want_long(w, 0.08)
+        is_long_g = _want_long(w, 0.28)
         room_g = room
         if is_long_g:
-            avoid_g = list(raw_ents)
+            avoid_g = [tok_w for x in raw_ents for tok_w in x.split()]
             wrap_g, cmap_g, _, room_g = _wrap_long_sents(
                 w, [x[0] for x in edge_items], q_toks_est=24, avoid=avoid_g,
                 allow_oow=False, scatter=False
@@ -6052,7 +6081,7 @@ def t_grid_steps(w):
         sy = 0 if fy == 5 else (1 if fy > 5 else -1)
         true_dir = ("overlap" if len(w.tok) > 5000 else "same spot") if (sx, sy) == (0, 0) else dmap[(sx, sy)]
 
-        ask_yn = (sx, sy) != (0, 0) and r.random() < 0.20
+        ask_yn = (sx, sy) != (0, 0) and r.random() < (0.45 if ent_mode == "cshape" else 0.24)
         if ask_yn:
             # Geometrically exact spatial truth: a diagonal `(sx, sy)` also satisfies both component axes `(sx, 0)` and `(0, sy)`!
             true_ds = [dmap[(sx, sy)]]
@@ -6642,6 +6671,28 @@ def t_story_pick(w):
         reasons = r.sample(T4_ST_REASONS, 4)
         animals = r.sample(T4_ANIMALS, 4)
         quotes = r.sample(T4_ST_QUOTES, 4)
+        sp_adjs = r.sample(("dark", "cold", "steep", "quiet", "muddy", "noisy", "narrow", "foggy", "slippery", "crowded"), 4)
+        # Smoke A (MCTest multi-word shared-prefix clauses): 50% of training stories use shared-prefix reason clauses
+        # so all 4 `why` options share a 4-6 word prefix and diverge deep inside the answer (`first_diff >= 4`).
+        sp_why_shared = bool(w.training and r.random() < 0.50)
+        if sp_why_shared:
+            why_pat = r.randrange(3)
+            if why_pat == 0:
+                sp_reasons = [(sp_adjs[i], f"the {places[0]} was too {sp_adjs[i]}") for i in range(4)]
+                sp_reasons1 = [(sp_adjs[i], f"the {places[1]} was too {sp_adjs[i]}") for i in range(4)]
+                sp_reasons2 = [(sp_adjs[i], f"the {places[2]} was too {sp_adjs[i]}") for i in range(4)]
+            elif why_pat == 1:
+                sp_reasons = [(items[i], f"they wanted to find the {cols[i]} {items[i]}") for i in range(4)]
+                sp_reasons1 = sp_reasons
+                sp_reasons2 = sp_reasons
+            else:
+                sp_reasons = [(sp_adjs[i], f"it was too {sp_adjs[i]} along the {places[0]}") for i in range(4)]
+                sp_reasons1 = [(sp_adjs[i], f"it was too {sp_adjs[i]} along the {places[1]}") for i in range(4)]
+                sp_reasons2 = [(sp_adjs[i], f"it was too {sp_adjs[i]} along the {places[2]}") for i in range(4)]
+            r_for_who = (sp_reasons, sp_reasons1, sp_reasons2)
+            reasons = [sp_reasons[0], sp_reasons1[1], sp_reasons2[2], sp_reasons[3]]
+        else:
+            r_for_who = (reasons, reasons, reasons)
 
         # Build a varied natural synthetic story about 3 characters (concise in 1-chunk <=120 tok mode so full `Because ...` options fit!)
         v_st = bool(w.varied_body and VARIED)
@@ -6776,10 +6827,11 @@ def t_story_pick(w):
             off += len(s) + 1
 
         if use_v13_long and w.training:
-            q_pool = ("who", "who", "where", "what", "color", "why", "sent", "synth", "quote") if big else ("who", "who", "where", "what", "color", "why", "sent")
+            q_pool = ("who", "who", "where", "what", "color", "why", "why", "sent", "sent", "synth", "quote") if big else ("who", "who", "where", "what", "color", "why", "why", "sent")
         else:
             q_pool = ("who", "where", "what", "color", "why", "sent", "synth", "quote") if big else ("who", "where", "what", "color", "why", "sent")
         q_type = r.choice(q_pool)
+        ev_span_txt = None
         if q_type in ("why", "sent") and not big:
             # Drop unused sentence in 1-chunk mode so 4 full clause/sentence options fit comfortably under 120 tok!
             sents = [s0, s2, s3, s4]
@@ -6863,8 +6915,8 @@ def t_story_pick(w):
             ev_si = core_off + (0, 1, 3)[who_i]
             ev_txt, ev_strip = gold, False
         elif q_type == "sent":
-            # Full-sentence 5-9 word MC options (mirrors MCTest's multi-word clause options)
-            if big and r.random() < 0.50:
+            # Full-sentence 5-9 word MC options (mirrors MCTest's multi-word clause options, incl. shared 4-word prefixes)
+            if big and r.random() < 0.45:
                 q_txt = r.choice((
                     f"What did {ppl[2]} plan to do after the trip?",
                     f"What did {ppl[2]} want to do with the {items[2]}?",
@@ -6872,15 +6924,33 @@ def t_story_pick(w):
                 ))
                 opts = [
                     f"Share the {items[2]} with {ppl[1]}.",
-                    f"Share the {items[0]} with {ppl[0]}.",
-                    f"Share the {items[1]} with {ppl[3]}.",
-                    f"Share the {items[3]} with {ppl[2]}.",
+                    f"Share the {items[2]} with {ppl[0]}.",
+                    f"Share the {items[2]} with {ppl[3]}.",
+                    f"Share the {items[0]} with {ppl[2]}.",
                 ]
                 gold = opts[0]
                 anchor = ppl_raw[2]
                 key_w = ppl_raw[1]
                 ev_si = core_off + 6
                 ev_txt, ev_strip = ppl[1], True
+                ev_span_txt = f"share the {items[2]} with {ppl[1]}"
+            elif r.random() < 0.50:
+                q_txt = r.choice((
+                    f"Where did {ppl[0]} go with the {cols[0]} {items[0]}?",
+                    f"What happened when {ppl[0]} carried the {cols[0]} {items[0]}?",
+                ))
+                opts = [
+                    f"{ppl[0]} went to the {places[0]} with a {cols[0]} {items[0]}.",
+                    f"{ppl[0]} went to the {places[1]} with a {cols[0]} {items[0]}.",
+                    f"{ppl[0]} went to the {places[2]} with a {cols[0]} {items[0]}.",
+                    f"{ppl[0]} went to the {places[3]} with a {cols[0]} {items[0]}.",
+                ]
+                gold = opts[0]
+                anchor = ppl_raw[0]
+                key_w = places[0]
+                ev_si = core_off + 0
+                ev_txt, ev_strip = places[0], False
+                ev_span_txt = f"the {places[0]}"
             else:
                 q_txt = r.choice((
                     f"What did {ppl[0]} take on the walk?",
@@ -6898,6 +6968,7 @@ def t_story_pick(w):
                 key_w = places[0]
                 ev_si = core_off + 0
                 ev_txt, ev_strip = places[0], False
+                ev_span_txt = f"a {cols[0]} {items[0]}"
         elif q_type == "quote":
             q_txt = r.choice((
                 f"What did {ppl[1]} say to {ppl[0]}?",
@@ -6910,6 +6981,7 @@ def t_story_pick(w):
             key_w = quotes[0][0]
             ev_si = core_off + 7
             ev_txt, ev_strip = quotes[0][0], False
+            ev_span_txt = quotes[0][1]
         elif q_type == "synth":
             # 2-sentence multi-hop narrative synthesis (resolves person in s0/s3 -> links to s5/s6!)
             if r.random() < 0.50:
@@ -6967,17 +7039,22 @@ def t_story_pick(w):
                     f"Why did {ppl[2]} fetch the {items[2]} from the {places[2]}?",
                     f"For what reason did {ppl[2]} carry the {items[2]}?",
                 ))
-            opts = [f"Because {reasons[i][1]}." for i in range(4)]
+            r_list = r_for_who[who_i]
+            opts = [f"Because {r_list[i][1]}." for i in range(4)]
             gold = opts[who_i]
             anchor = ppl_raw[who_i]
-            key_w = reasons[who_i][0]
+            key_w = r_list[who_i][0]
             ev_si = (1, 3, 2)[who_i] if not big else core_off + (2, 4, 3)[who_i]
-            ev_txt = reasons[who_i][0]
+            ev_txt = r_list[who_i][0]
+            ev_span_txt = r_list[who_i][1]
             ev_strip = False
 
         r.shuffle(opts)
         room_eff = max_p_sp if (long_dm and use_v13_long) else (min(460, w.left - 48) if long_dm else room)
-        open_q = bool(use_v13_long and w.training and q_type in ("who", "where", "color", "what") and r.random() < 0.25)
+        open_q = bool(use_v13_long and w.training and (
+            (q_type in ("who", "where", "color", "what") and r.random() < 0.25)
+            or (q_type in ("why", "quote") and r.random() < 0.20)
+        ))
         if open_q:
             if len(w.tok) and len(w.tok.enc(body + q_txt)) > room_eff:
                 continue
@@ -7048,15 +7125,20 @@ def t_story_pick(w):
                 return pos + sp_x[0] + 1 >= base
             return True
 
-        def _win_spot(si_x, txt_x, strip_x, at_off=0):
-            m_x = re.search(rf"\b{re.escape(txt_x)}\b", sents[si_x])
-            sp_x = m_x and _spot_word(w, prompt, starts[si_x] + m_x.start(), txt_x, strip_cap=strip_x)
+        def _win_spot(si_x, txt_x, strip_x, at_off=0, span_x=None):
+            sp_x = None
+            if span_x and span_x in sents[si_x]:
+                pos_s = sents[si_x].index(span_x)
+                sp_x = _spot_word(w, prompt, starts[si_x] + pos_s, span_x, strip_cap=False)
+            if not sp_x:
+                m_x = re.search(rf"\b{re.escape(txt_x)}\b", sents[si_x])
+                sp_x = m_x and _spot_word(w, prompt, starts[si_x] + m_x.start(), txt_x, strip_cap=strip_x)
             if long_dm and w.at:
                 return sp_x if _in_win(sp_x, at_off) else NOWHERE
             return sp_x
 
         if open_q:
-            sp_ev_use = _win_spot(ev_si, ev_txt, ev_strip, 0)
+            sp_ev_use = _win_spot(ev_si, ev_txt, ev_strip, 0, span_x=ev_span_txt)
             if sp_ev_use and sp_ev_use != NOWHERE and fits(2):
                 think(w, [anchor, key_w], at=0, spots=[sp_ev_use, NOWHERE])
             return prompt, say(gold)
@@ -7067,7 +7149,10 @@ def t_story_pick(w):
         sp_opt_first = _spot_word(w, prompt, opt_at, gold.split()[0], strip_cap=False)
         ev_tok_in_opt = ev_txt if ev_txt in gold else gold.split()[-1].rstrip(".")
         sp_opt_key = _spot_word(w, prompt, opt_at + gold.rindex(ev_tok_in_opt), ev_tok_in_opt, strip_cap=ev_strip)
-        sp_match = (sp_opt_first[0], sp_opt_key[1]) if (sp_opt_first and sp_opt_key and sp_opt_first[0] <= sp_opt_key[1]) else sp_opt_key
+        last_tok_in_opt = gold.split()[-1].rstrip(".")
+        sp_opt_last = _spot_word(w, prompt, opt_at + gold.rindex(last_tok_in_opt), last_tok_in_opt, strip_cap=False)
+        sp_end_use = sp_opt_last if (sp_opt_last and sp_opt_first and sp_opt_first[0] <= sp_opt_last[1]) else sp_opt_key
+        sp_match = (sp_opt_first[0], sp_end_use[1]) if (sp_opt_first and sp_end_use and sp_opt_first[0] <= sp_end_use[1]) else sp_opt_key
 
         if not _in_win(sp_match, 0):
             continue
@@ -7120,7 +7205,7 @@ def t_story_pick(w):
                 return prompt, say(gold)
             continue
 
-        sp_ev_use = _win_spot(ev_si, ev_txt, ev_strip, 0)
+        sp_ev_use = _win_spot(ev_si, ev_txt, ev_strip, 0, span_x=ev_span_txt)
 
         if sp_ev_use and sp_match and fits(2):
             if use_v13_long and sp_ev_use == NOWHERE:
@@ -7130,7 +7215,7 @@ def t_story_pick(w):
                 think(w, [anchor, key_w], at=0, spots=[sp_ev_use, sp_match])
             placed = {0}
             for dp in diff_positions:
-                sp_ev_d = _win_spot(ev_si, ev_txt, ev_strip, dp)
+                sp_ev_d = _win_spot(ev_si, ev_txt, ev_strip, dp, span_x=ev_span_txt)
                 if sp_ev_d and _in_win(sp_match, dp):
                     if use_v13_long and sp_ev_d == NOWHERE:
                         think(w, [key_w], at=dp, spots=[sp_match])
@@ -7146,6 +7231,363 @@ def t_story_pick(w):
             return prompt, say(gold)
 
 
+CHAT_KEYS = (
+    "name", "favorite color", "dog", "cat", "pet", "city", "job", "hobby",
+    "lucky number", "code", "secret word", "team", "food", "friend",
+    "sister", "brother", "car", "goal", "project", "age",
+)
+CHAT_PETS = ("Max", "Rex", "Luna", "Milo", "Duke", "Ruby", "Bear", "Spot", "Dash", "Buddy")
+CHAT_CITIES = ("Boston", "Austin", "Miami", "Chicago", "Phoenix", "Paris", "London", "Rome", "Berlin")
+CHAT_JOBS = ("nurse", "chef", "pilot", "teacher", "artist", "baker", "writer", "doctor", "coach", "painter")
+CHAT_HOBBIES = ("chess", "hiking", "cooking", "reading", "drawing", "music", "soccer", "tennis", "swimming", "painting")
+CHAT_DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+CHAT_SUBJS = ("math", "art", "gym", "science", "history", "music", "reading", "cooking", "chess", "tennis")
+
+
+def _humanize_prompt(r, s):
+    """Apply natural casual human typing variations (lowercase start, dropped punctuation, informal contractions)."""
+    if r.random() < 0.45 and s and s[0].isupper() and not (len(s) > 1 and s[1] in " '"):
+        s = s[0].lower() + s[1:]
+    if r.random() < 0.30 and s.endswith((".", "?")):
+        s = s[:-1]
+    if r.random() < 0.25:
+        s = s.replace("what is ", "whats ").replace("What is ", "Whats ")
+    if r.random() < 0.20:
+        s = s.replace("don't ", "dont ").replace("can't ", "cant ")
+    return s
+
+
+def _chat_val_for(w, k, avoid=None):
+    r = w.r
+    for _ in range(12):
+        if k in ("name", "friend", "sister", "brother"):
+            if r.random() < 0.28 and SPLIT != "held":
+                v = r.choice(T4_UPPER)
+            else:
+                v = cap(r.choice(w.open("name", PEOPLE)))
+        elif k == "favorite color":
+            v = r.choice(COLORS)
+        elif k in ("dog", "cat", "pet"):
+            v = r.choice(CHAT_PETS) if r.random() < 0.65 else cap(r.choice(w.open("name", PEOPLE)))
+        elif k == "city":
+            v = r.choice(CHAT_CITIES)
+        elif k == "job":
+            v = r.choice(CHAT_JOBS)
+        elif k == "hobby":
+            v = r.choice(CHAT_HOBBIES)
+        elif k == "food":
+            v = r.choice(FOODS)
+        elif k == "age":
+            v = str(r.randint(18, 72))
+        elif k == "lucky number":
+            v = str(r.randint(2, 99))
+        elif k == "code":
+            v = str(r.randint(100, 999))
+        elif k in ("team", "car", "goal", "project", "secret word"):
+            v = r.choice(w.open("thing", THINGS))
+        else:
+            v = cap(r.choice(w.open("name", PEOPLE)))
+        if v != avoid:
+            return v
+    return "Sam"
+
+
+def t_chat_mem(w):
+    """Natural human-style conversational memory, updates, honest abstention, informal bidirectional equality/logic
+    chains (`=`, `==`, `is`, `equals`, `means`), casual word math, and pasted mini-note Q&A with crisp `<eot>` stops."""
+    r = w.r
+    recall_only = bool(getattr(w, "chat_recall_only", False))
+    w.chat_recall_only = False
+
+    # Sub-mode 1 (48%, or 100% when delayed recall triggered): Multi-turn conversational personal/session memory
+    if recall_only or r.random() < 0.48:
+        if recall_only and w.chat_facts:
+            action = "recall" if r.random() < 0.80 else "unknown"
+        elif not w.chat_facts or r.random() < 0.46:
+            action = "update" if (w.chat_facts and r.random() < 0.30) else "tell"
+        elif r.random() < 0.72:
+            action = "recall"
+        else:
+            action = "unknown" if r.random() < 0.75 else "meta"
+
+        if action in ("tell", "update"):
+            if action == "update":
+                k = r.choice(sorted(w.chat_facts))
+                old_v = w.chat_facts[k]
+                v = _chat_val_for(w, k, avoid=old_v)
+                t_forms = [
+                    f"actually change my {k} to {v}",
+                    f"wait, change my {k} to {v}",
+                    f"no, I told you my {k} is {v}",
+                    f"I told you me {k} is {v}",
+                    f"update my {k} to {v}, not {old_v}",
+                    f"sorry, my {k} is {v} now",
+                ]
+                a_forms = [
+                    f"Got it, I've updated your {k} to {v}.",
+                    f"Okay, noted: your {k} is {v} now.",
+                    f"Sorry about that, I'll remember your {k} is {v}.",
+                ]
+            else:
+                avail = [k for k in CHAT_KEYS if k not in w.chat_facts]
+                k = r.choice(avail or list(CHAT_KEYS))
+                v = _chat_val_for(w, k)
+                t_forms = [
+                    f"I want you to remember that my {k} is {v}",
+                    f"hey remember my {k} is {v}",
+                    f"remember that my {k} is {v}",
+                    f"please remember my {k} is {v}",
+                    f"just so you know, my {k} is {v}",
+                    f"note that my {k} is {v}",
+                    f"my {k} is {v}, don't forget",
+                    f"my {k} is {v}",
+                ]
+                if k == "name":
+                    t_forms.extend([f"hi, I'm {v}", f"hey my name is {v}"])
+                a_forms = [
+                    f"Got it, I'll remember your {k} is {v}.",
+                    f"Okay, noted: your {k} is {v}.",
+                    f"Sure, I'll remember that your {k} is {v}.",
+                ]
+            prompt = _humanize_prompt(r, r.choice(t_forms))
+            answer = r.choice(a_forms)
+            w.chat_facts[k] = v
+            # Ground the acknowledgment with a pointed thought on `v` inside the prompt
+            v_pos = prompt.rfind(v)
+            if v_pos >= 0 and len(w.tok):
+                sp_v = _spot_word(w, prompt, v_pos, v, strip_cap=(len(v) > 1 and v[0].isupper()))
+                v_low = v if (len(v) == 1 and v.isupper()) else v.lower()
+                if sp_v and 1 <= len(w.tok.enc(v_low)) <= SLOTS:
+                    think(w, [v_low], at=0, spots=[sp_v])
+            return prompt, say(answer)
+
+        if action == "recall" and w.chat_facts:
+            k = r.choice(sorted(w.chat_facts))
+            v = w.chat_facts[k]
+            q_forms = [
+                f"can you tell me what my {k} is?",
+                f"now can you tell me what my {k} is?",
+                f"do you remember what my {k} is?",
+                f"can you remember what my {k} is?",
+                f"what is my {k} again?",
+                f"what's my {k}?",
+                f"hey, what did I say my {k} was?",
+                f"tell me my {k}",
+                f"do you still remember my {k}?",
+            ]
+            a_forms = [
+                f"Your {k} is {v}.",
+                f"You told me your {k} is {v}.",
+                f"It's {v}.",
+                f"{v}.",
+            ]
+            prompt = _humanize_prompt(r, r.choice(q_forms))
+            answer = r.choice(a_forms)
+            return prompt, say(answer)
+
+        if action == "unknown":
+            missing = [k for k in CHAT_KEYS if k not in w.chat_facts]
+            k = r.choice(missing or list(CHAT_KEYS))
+            q_forms = [
+                f"what is my {k}?",
+                f"do you remember my {k}?",
+                f"can you tell me my {k}?",
+                f"what did I say my {k} was?",
+            ]
+            a_forms = [
+                f"You haven't told me your {k} yet.",
+                f"I don't know, you didn't mention your {k}.",
+                f"I'm not sure, you haven't shared your {k}.",
+            ]
+            prompt = _humanize_prompt(r, r.choice(q_forms))
+            answer = r.choice(a_forms)
+            if len(w.tok):
+                think(w, ["nothing"], at=0, spots=[NOWHERE])
+            return prompt, say(answer)
+
+        # Brief conversational meta / feedback exchange (prevents SODA / UltraChat drift!)
+        meta_pairs = (
+            ("thanks!", "You're welcome! Let me know if you need anything else."),
+            ("nice, thanks", "Glad that helped!"),
+            ("okay that makes sense", "Great, let me know what you'd like to do next."),
+            ("keep it short", "Got it, I'll keep my answers brief."),
+            ("just give me a straight answer", "Sure, I'll keep it short and direct."),
+            ("hey how is it going?", "Doing well, thanks! How can I help you today?"),
+            ("interesting, good to know", "Glad to hear it! Ask anytime."),
+        )
+        mp, ma = r.choice(meta_pairs)
+        return _humanize_prompt(r, mp), say(ma)
+
+    # Sub-mode 2 (32%): Informal bidirectional equality chains, casual math, & quick syllogisms/ordering
+    if r.random() < 0.62:
+        sr = r.random()
+        if sr < 0.56:
+            # Bidirectional informal equality chain (`if A is b and C is D, and if b == C, then what is D?`)
+            L = r.randint(2, 4)
+            use_num = r.random() < 0.45
+            if SPLIT != "held" and r.random() < 0.65:
+                letters = r.sample(T4_UPPER, L + (0 if use_num else 1))
+                nodes = [ch.lower() if r.random() < 0.45 else ch for ch in letters]
+                if use_num:
+                    nodes.append(str(r.randint(2, 99)))
+            else:
+                ws = r.sample(w.open("thing", THINGS), L + (0 if use_num else 1))
+                nodes = list(ws)
+                if use_num:
+                    nodes.append(str(r.randint(2, 99)))
+            ops = (" is ", " = ", " == ", " equals ", " means ")
+            edges = []
+            for i in range(L):
+                u, v = nodes[i], nodes[i + 1]
+                op = r.choice(ops)
+                if r.random() < 0.5:
+                    edges.append((f"{u}{op}{v}", u, v))
+                else:
+                    edges.append((f"{v}{op}{u}", v, u))
+            r.shuffle(edges)
+            if len(edges) == 2:
+                body = f"{edges[0][0]} and {edges[1][0]}"
+            else:
+                body = ", ".join(e[0] for e in edges[:-1]) + f", and {'if ' if r.random() < 0.45 else ''}{edges[-1][0]}"
+            ask_right = (not use_num) and (r.random() < 0.5)
+            q_node = nodes[-1] if ask_right else nodes[0]
+            ans_node = nodes[0] if ask_right else nodes[-1]
+            lead = r.choice(("if ", "suppose ", "say ", "given "))
+            q_tail = r.choice((f"then what is {q_node}?", f"what is {q_node}?", f"what does {q_node} equal?", f"whats {q_node}?"))
+            prompt = _humanize_prompt(r, f"{lead}{body}, {q_tail}")
+            ans = r.choice((f"{ans_node}.", f"{q_node} is {ans_node}.", f"It's {ans_node}."))
+            # Build exact pointed backward/forward walk along the bidirectional edges
+            walk = list(reversed(nodes)) if ask_right else list(nodes)
+            edge_map = {}
+            for es, eu, ev in edges:
+                pos_e = prompt.find(es)
+                edge_map[(eu, ev)] = (pos_e, es, ev)
+                edge_map[(ev, eu)] = (pos_e, es, eu)
+            steps, spots = [], []
+            ok = True
+            for u, v in zip(walk, walk[1:]):
+                pos_e, es, target_w = edge_map[(u, v)]
+                t_in_e = es.rfind(target_w) if es.endswith(target_w) else es.find(target_w)
+                sp = _spot_word(w, prompt, pos_e + t_in_e, target_w, strip_cap=(len(target_w) > 1 and target_w[0].isupper()))
+                u_step = u if (len(u) == 1 and u.isupper()) else u.lower()
+                if not sp or (len(w.tok) and not (1 <= len(w.tok.enc(u_step)) <= SLOTS)):
+                    ok = False
+                    break
+                steps.append(u_step)
+                spots.append(sp)
+            if ok:
+                a_step = ans_node if (len(ans_node) == 1 and ans_node.isupper()) else ans_node.lower()
+                if not len(w.tok) or 1 <= len(w.tok.enc(a_step)) <= SLOTS:
+                    steps.append(a_step)
+                    spots.append(NOWHERE)
+                    if all(spots) and fits(len(steps)):
+                        think(w, steps, at=0, spots=spots)
+            # 35% live-update follow-up when ending in a number (`wait what if z was 12 instead, whats x now?`)
+            if use_num and r.random() < 0.35 and w.left >= 180:
+                new_val = str(r.randint(2, 99))
+                fu_p = _humanize_prompt(r, f"wait what if {nodes[-2]} was {new_val} instead, what is {q_node} now?")
+                fu_a = r.choice((f"{new_val}.", f"{q_node} would be {new_val}."))
+                w.long_followups.append((fu_p, fu_a, [new_val], [NOWHERE]))
+            return prompt, say(ans)
+
+        if sr < 0.80:
+            # Casual multi-turn word arithmetic (`say I have 12 apples and give 5 away, how many left?`)
+            item = r.choice(FOODS)
+            a = r.randint(6, 40)
+            sub = r.random() < 0.55
+            b = r.randint(1, a - 1) if sub else r.randint(2, 25)
+            ans1 = a - b if sub else a + b
+            if sub:
+                prompt = _humanize_prompt(r, r.choice((
+                    f"say I have {a} {item} and give {b} away, how many left?",
+                    f"if I start with {a} {item} and lose {b}, how many do I have left?",
+                )))
+                ans = r.choice((f"{ans1}.", f"You have {ans1} left."))
+            else:
+                prompt = _humanize_prompt(r, r.choice((
+                    f"say I have {a} {item} and get {b} more, how many do I have?",
+                    f"if I start with {a} {item} and find {b} more, how many total?",
+                )))
+                ans = r.choice((f"{ans1}.", f"You have {ans1}."))
+            if len(w.tok):
+                pa = prompt.find(str(a))
+                pb = prompt.rfind(str(b))
+                spa = _spot_word(w, prompt, pa, str(a)) if pa >= 0 else None
+                spb = _spot_word(w, prompt, pb, str(b)) if pb >= 0 else None
+                if spa and spb and fits(2):
+                    think(w, [str(a), str(ans1)], at=0, spots=[spa, spb])
+            if r.random() < 0.50 and w.left >= 160:
+                c = r.randint(2, 20)
+                if r.random() < 0.65:
+                    ans2 = ans1 + c
+                    fu_p = _humanize_prompt(r, f"then my friend gives me {c} more, now how many?")
+                else:
+                    c = min(c, max(1, ans1 - 1))
+                    ans2 = ans1 - c
+                    fu_p = _humanize_prompt(r, f"then I give {c} away, now how many?")
+                fu_a = r.choice((f"{ans2}.", f"Now you have {ans2}."))
+                w.long_followups.append((fu_p, fu_a, [str(ans2)], [NOWHERE]))
+            return prompt, say(ans)
+
+        # Casual syllogism or 3-way ordering
+        if r.random() < 0.5:
+            an = r.choice([x for x in ANIMALS if x not in ("mouse", "fish", "sheep")])
+            adj = r.choice(("clever", "brave", "bright", "calm", "fast", "kind"))
+            nm = cap(r.choice(w.open("name", PEOPLE)))
+            yes = r.random() < 0.65
+            an_pl = (an[:-1] + "ies") if an.endswith("y") else (an + ("es" if an.endswith(("s", "x")) else "s"))
+            if yes:
+                prompt = _humanize_prompt(r, f"quick question: if all {an_pl} are {adj} and {nm} is a {an}, is {nm} {adj}?")
+                ans = r.choice((f"Yes, {nm} is {adj}.", "Yes."))
+            else:
+                other = r.choice([x for x in ANIMALS if x != an])
+                prompt = _humanize_prompt(r, f"quick question: if all {an_pl} are {adj} and {nm} is a {other}, is {nm} {adj}?")
+                ans = r.choice((f"We can't tell, we only know {nm} is a {other}.", "Not necessarily."))
+            if len(w.tok):
+                sp_a = _spot_word(w, prompt, prompt.find(adj), adj)
+                if sp_a and fits(2):
+                    think(w, [an, adj if yes else "nothing"], at=0, spots=[sp_a, NOWHERE])
+            return prompt, say(ans)
+
+        ps = [cap(x) for x in r.sample(w.open("name", PEOPLE), 3)]
+        adj_c, hi_w, lo_w = r.choice((("taller", "tallest", "shortest"), ("older", "oldest", "youngest"), ("faster", "fastest", "slowest")))
+        ask_hi = r.random() < 0.5
+        want_w = hi_w if ask_hi else lo_w
+        ans_p = ps[0] if ask_hi else ps[2]
+        prompt = _humanize_prompt(r, f"if {ps[0]} is {adj_c} than {ps[1]} and {ps[1]} is {adj_c} than {ps[2]}, who is {want_w}?")
+        ans = r.choice((f"{ans_p}.", f"{ans_p} is the {want_w}."))
+        if len(w.tok):
+            sp_p = _spot_word(w, prompt, prompt.find(ans_p), ans_p, strip_cap=True)
+            if sp_p and fits(1):
+                think(w, [ans_p.lower()], at=0, spots=[sp_p])
+        return prompt, say(ans)
+
+    # Sub-mode 3 (20%): Casual pasted mini-schedule / note with multi-turn follow-up & negative check
+    days = r.sample(CHAT_DAYS, 4)
+    used_days, missing_day = days[:3], days[3]
+    subjs = r.sample(CHAT_SUBJS, 3)
+    pairs_d = list(zip(used_days, subjs))
+    body_d = ", ".join(f"{d} is {s}" for d, s in pairs_d)
+    ask_i = r.randrange(3)
+    d0, s0 = pairs_d[ask_i]
+    prompt = _humanize_prompt(r, f"here is my schedule: {body_d}. what do I have on {d0}?")
+    ans = r.choice((f"{s0}.", f"You have {s0} on {d0}."))
+    if len(w.tok):
+        sp_s = _spot_word(w, prompt, prompt.find(f"{d0} is {s0}") + len(d0) + 4, s0)
+        if sp_s and fits(1):
+            think(w, [s0], at=0, spots=[sp_s])
+    if w.left >= 180:
+        d1, s1 = pairs_d[(ask_i + 1) % 3]
+        w.long_followups.append((_humanize_prompt(r, f"and {d1}?"), r.choice((f"{s1}.", f"You have {s1} on {d1}.")), [s1], [NOWHERE]))
+        if r.random() < 0.65:
+            w.long_followups.append((
+                _humanize_prompt(r, f"do I have anything on {missing_day}?"),
+                f"No, you didn't list anything for {missing_day}.",
+                ["nothing"], [NOWHERE],
+            ))
+    return prompt, say(ans)
+
+
 TASKS = [  # (name, generator, sampling weight of the evaluation sets: fixed, so that scores compare from model to model)
     ("bool", t_bool, 4), ("chain", t_chain, 8), ("order", t_order, 2), ("bigger", t_bigger, 3), ("arith", t_arith, 2),
     ("add", t_add, 1), ("sub", t_sub, 1), ("mul", t_mul, 1), ("str", t_str, 4), ("sort", t_sort, 1),
@@ -7159,10 +7601,11 @@ TASKS = [  # (name, generator, sampling weight of the evaluation sets: fixed, so
     ("solve", t_solve, 3), ("evalto", t_evalto, 3),
     ("remember", t_remember, 8), ("recall", t_recall, 16), ("recall_write", t_recall_write, 5),
     ("lookup", t_lookup, 14),
-    # weight 0 (D176, Tier 4): the evaluation sets, CUM and every conversation drawn by them are what they were; training draws these by TRAIN
+    # weight 0 (D176, Tier 4 + chat_mem): the evaluation sets, CUM and every conversation drawn by them are what they were; training draws these by TRAIN
     ("word_math", t_word_math, 0), ("mem_math", t_mem_math, 0),
     ("rules_branch", t_rules_branch, 0), ("world_track", t_world_track, 0), ("grid_steps", t_grid_steps, 0),
     ("rel_compose", t_rel_compose, 0), ("story_pick", t_story_pick, 0),
+    ("chat_mem", t_chat_mem, 0),
 ]
 CUM = list(accumulate(t[2] for t in TASKS))
 # The weights training draws by, where they are not the ones above (`train.py`; the evaluation sets keep the weights above).
@@ -7187,6 +7630,7 @@ TRAIN = {
     "add": 2, "sub": 2, "mul": 4, "chain_multi": 8, "if": 4, "arith": 4, "order": 4,
     "word_math": 3, "mem_math": 4,
     "rules_branch": 5, "world_track": 5, "grid_steps": 5, "rel_compose": 5, "story_pick": 4,
+    "chat_mem": 8,
 }
 
 
@@ -7197,6 +7641,7 @@ def boosted(weights):
     return list(accumulate(weights.get(name, w) for name, _, w in TASKS))
 REMEMBER = [t[0] for t in TASKS].index("remember")
 RECALL = [t[0] for t in TASKS].index("recall")
+CHAT_MEM = [t[0] for t in TASKS].index("chat_mem")
 # Every name a turn can be filed under. "/far": the fact has left the attention window.
 # "lookup/again": the entry is already loaded. "lookup/miss": the entry lacks the attribute.
 # "story": text from a corpus rather than a task (see stories.py).
@@ -7326,7 +7771,7 @@ def _followup_turn(r, prev, tok, fs_files):
                 dict(fs_files), dict(fs_files), [], {}, {}, len(head), q)
 
 
-def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, follow=0.0, prose_cmp=0.0, varied_body=0.0, long_oow=0.0):
+def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, follow=0.0, prose_cmp=0.0, varied_body=0.0, long_oow=0.0, stories=None, mix_chat=0.0):
     """Turns sharing one world, encoded in vocabulary `tok`, sized to fit max_len tokens including <bos>.
     `cum`: cumulative task sampling weights (see `boosted`).
 
@@ -7358,13 +7803,33 @@ def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, fo
     w.varied_body = float(varied_body)
     w.long_oow = float(long_oow)
     w.long_budget = 0 if not long_oow else (1 if max_len <= 2048 else 2)
+    want_mix = stories is not None and mix_chat > 0 and r.random() < mix_chat
+    mid_chat_at = -1
+    if want_mix:
+        from .stories import chat_turns
+        if r.random() < 0.65:
+            lead_ts = chat_turns(r, stories, min(max_len // 4, 240), tok, max_turns=2)
+            for ct in lead_ts:
+                if n + len(ct.toks) < max_len - 96:
+                    turns.append(ct)
+                    n += len(ct.toks)
+        if r.random() < 0.65:
+            mid_chat_at = r.randint(1, 3)
     few, every = bool(narrow) and r.random() < narrow, cum
     if few:
         keep = set(r.choices(range(len(TASKS)), cum_weights=cum, k=r.randint(1, 4)))
         cum = list(accumulate(b - a if i in keep else 0 for i, (a, b) in enumerate(zip([0] + list(cum), cum))))
+    syn_count = 0
     while misses < 3:
         if dead >= 40:  # the few need what none of them makes (a file to read, a fact to recall): the rest is drawn from every task
             cum, few, dead = every, False, 0
+        if mid_chat_at > 0 and syn_count == mid_chat_at:
+            mid_chat_at = -1
+            mid_ts = chat_turns(r, stories, min(max_len // 5, 200, max_len - n - 96), tok, max_turns=2)
+            for ct in mid_ts:
+                if n + len(ct.toks) < max_len - 64:
+                    turns.append(ct)
+                    n += len(ct.toks)
         i = r.choices(range(len(TASKS)), cum_weights=cum)[0]
         if last == REMEMBER and r.random() < 0.5:
             i = REMEMBER  # facts often arrive in runs, which loads the memory densely
@@ -7374,15 +7839,19 @@ def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, fo
             fresh = sorted(k for k in w.facts if k in w.seen and w.seen[k] // chunk == n // chunk)
             if fresh:
                 i, w.back = RECALL, r.choice(fresh)
-        saved = dict(w.fs.files), dict(w.facts), dict(w.seen), set(w.loaded)
+        elif w.chat_facts and last != CHAT_MEM and r.random() < 0.16:
+            i, w.chat_recall_only = CHAT_MEM, True  # delayed conversational recall after intervening chat/tasks
+        saved = dict(w.fs.files), dict(w.facts), dict(w.seen), set(w.loaded), dict(w.chat_facts)
         w.left = max_len - n
         turn = build_turn(w, i, n, chunk)
         if turn is None or n + len(turn.toks) > max_len:
-            w.fs.files, w.facts, w.seen, w.loaded = saved
+            w.fs.files, w.facts, w.seen, w.loaded, w.chat_facts = saved
+            w.chat_recall_only = False
             misses += turn is not None
             dead += few and turn is None  # a task that needs what none of the few makes (a file to read) ends the conversation
             continue
         turns.append(turn)
+        syn_count += 1
         loads.update((entry, n + at) for entry, at in turn.loads)
         n, last = n + len(turn.toks), i
         told = w.touch if i == REMEMBER else None

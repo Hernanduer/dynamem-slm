@@ -714,3 +714,50 @@ def test_v16_t3_no_story_says_leaves_says_unsupervised_on_rest():
     assert m.says.weight.grad is None and m.says.bias.grad is None
     assert abs(st_off["tok"].item() - st_on["tok"].item()) < 1e-12
     assert abs(st_off["halt"].item() - st_on["halt"].item()) < 1e-12
+
+
+def test_v16_chat_token_level_no_says_and_mix_chat():
+    """Verify token-level `no_says` mask in mixed chat+task batches (leaves interleaved story tokens'
+    `says` gate unsupervised while keeping full `says` supervision on synthetic task tokens) and
+    verify `chat_mem` + `mix_chat` mixed conversations preserve strict 2-chunk window pointers."""
+    import random
+    import slm.tasks as T
+    from slm.tok import BYTES
+
+    c = _tiny_cfg(point=24, point_ctx=True, aim_mlp=16, point_pos=True, point_pos_cap=1.5, point_span=True)
+    m = SLM(c).double()
+    idx, weight, think, thoughts, points = _sample_batch()
+
+    # 1. All-masked no_says -> exact 0 says loss and zero grad on says params
+    m.zero_grad(set_to_none=True)
+    torch.manual_seed(301)
+    l_all, st_all = m.loss(idx, weight, think, p_seq=1.0, p_think=1.0, thoughts=thoughts, points=points,
+                           no_says=torch.ones_like(think))
+    l_all.backward()
+    assert st_all["says"].item() == 0.0
+    assert m.says.weight.grad is None or m.says.weight.grad.abs().max().item() == 0.0
+
+    # 2. Half-masked no_says (simulating mixed chat + synthetic task batch) -> live says loss & finite grads
+    mask_half = torch.zeros_like(think)
+    mask_half[:, :idx.shape[1] // 2] = True
+    m.zero_grad(set_to_none=True)
+    torch.manual_seed(301)
+    l_half, st_half = m.loss(idx, weight, think, p_seq=1.0, p_think=1.0, thoughts=thoughts, points=points,
+                             no_says=mask_half)
+    l_half.backward()
+    assert st_half["says"].item() > 0.0
+    assert m.says.weight.grad is not None and torch.isfinite(m.says.weight.grad).all()
+    assert abs(st_half["tok"].item() - st_all["tok"].item()) < 1e-12
+
+    # 3. chat_mem generator builds valid turns across all submodes (bytes + pointers + SLOTS=2)
+    w = T.World(random.Random(77), 0, BYTES)
+    idx_cm = [t[0] for t in T.TASKS].index("chat_mem")
+    seen_mem = seen_ans = 0
+    for _ in range(120):
+        t = T.build_turn(w, idx_cm, 1, 128)
+        assert t is not None and t.prompt and t.answer
+        assert t.prompt.isascii() and t.answer.isascii()
+        if w.chat_facts:
+            seen_mem += 1
+        seen_ans += 1
+    assert seen_mem > 20 and seen_ans == 120

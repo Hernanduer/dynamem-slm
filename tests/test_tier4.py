@@ -868,6 +868,61 @@ def test_v16_t2_boxes_deep_hops_and_anticycle():
         T.FIT = None
 
 
+def test_chat_mem_oov_d105_and_mix_chat():
+    """Verify `chat_mem` (conversational personal memory, informal equality chains, casual math, mini-notes):
+    1. Pure ASCII, zero multi-letter OOV on 16384-endings.txt, and 0% 8-gram overlap with ALL data/bench/*.
+    2. Valid SLOTS=2 thoughts & 2-chunk window pointers whenever traces are emitted.
+    3. `CUM` evaluation weights untouched (`chat_mem` weight == 0 in `TASKS`, positive in `TRAIN`)."""
+    names = [t[0] for t in T.TASKS]
+    cm_idx = names.index("chat_mem")
+    assert T.TASKS[cm_idx][2] == 0
+    assert T.TRAIN["chat_mem"] > 0
+
+    tok = Vocab(WORDS_16K_PATH.read_text().split()) if WORDS_16K_PATH.exists() else WORDS_4K
+    bench_ngrams = set()
+    if BENCH_DIR.exists():
+        for bdir in sorted(BENCH_DIR.iterdir()):
+            ip = bdir / "items.jsonl"
+            if ip.exists():
+                with open(ip) as f:
+                    for line in f:
+                        ws = json.loads(line).get("prompt", "").lower().split()
+                        for j in range(max(0, len(ws) - 7)):
+                            bench_ngrams.add(" ".join(ws[j:j + 8]))
+
+    w = T.World(random.Random(20261129), 0, tok)
+    oov = []
+    hits = 0
+    n_traced = 0
+    for _ in range(300):
+        t = T.build_turn(w, cm_idx, 10, 256)
+        assert t is not None and t.prompt and t.answer
+        assert t.prompt.isascii() and t.answer.isascii()
+        assert len(tok.enc(t.prompt)) <= 256
+        if t.trace:
+            n_traced += 1
+            for at, chain in t.trace.items():
+                assert 1 <= len(chain) <= T.STEPS
+                for item in chain:
+                    assert 1 <= len(item) <= T.SLOTS
+                if at in t.spots:
+                    assert len(t.spots[at]) == len(chain)
+                    for i, j in t.spots[at]:
+                        if i >= 0:
+                            assert 0 <= i <= j < t.start + at
+        if WORDS_16K_PATH.exists():
+            for word in re.findall(r"[A-Za-z]{2,}", t.prompt + " " + t.answer):
+                if any(97 <= x <= 122 for x in tok.enc(word)):
+                    oov.append(word)
+        if bench_ngrams:
+            ws = t.prompt.lower().split()
+            if any(" ".join(ws[j:j + 8]) in bench_ngrams for j in range(max(0, len(ws) - 7))):
+                hits += 1
+    assert not oov, set(oov)
+    assert hits == 0, hits
+    assert len(w.chat_facts) >= 5 and n_traced >= 120, (len(w.chat_facts), n_traced)
+
+
 
 
 

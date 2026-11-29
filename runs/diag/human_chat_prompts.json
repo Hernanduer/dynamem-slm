@@ -1,0 +1,95 @@
+{
+  "description": "Extensible human-style chat & reasoning evaluation suite for SLM (add new conversations to 'sessions' anytime).",
+  "sessions": [
+    {
+      "id": "session3_exact",
+      "desc": "User's exact Session 3 test (casual memory, typo correction, informal equality chain, long recall)",
+      "turns": [
+        {"user": "I want you to remember that my name is H", "expect_contains": ["H"], "max_words": 40},
+        {"user": "now can you tell me what my name is?", "expect_contains": ["H"], "max_words": 30},
+        {"user": "I told you me name is H", "expect_contains": ["H"], "max_words": 40},
+        {"user": "interesting that your outputs are unmodified", "max_words": 60},
+        {"user": "if A is b and C is D, and if b == C, then what is D?", "expect_contains": ["A"], "max_words": 50},
+        {"user": "well that's a better breakdown than before", "max_words": 60},
+        {"user": "can you remember what my name is?", "expect_contains": ["H"], "max_words": 30}
+      ]
+    },
+    {
+      "id": "memory_casual_update",
+      "desc": "Casual lowercase + typos + updating an earlier personal fact",
+      "turns": [
+        {"user": "hey remember my dog is named Max", "expect_contains": ["Max"], "max_words": 35},
+        {"user": "also my favorite color is green", "expect_contains": ["green"], "max_words": 35},
+        {"user": "whats my dogs name again?", "expect_contains": ["Max"], "max_words": 30},
+        {"user": "wait actually change my favorite color to blue", "expect_contains": ["blue"], "max_words": 35},
+        {"user": "ok whats my favorite color now?", "expect_contains": ["blue"], "forbid_contains": ["green"], "max_words": 30}
+      ]
+    },
+    {
+      "id": "memory_honest_unknown",
+      "desc": "Abstain honestly on unmentioned personal facts instead of hallucinating or soap-opera deflection",
+      "turns": [
+        {"user": "hi im Sam", "expect_contains": ["Sam"], "max_words": 35},
+        {"user": "what is my sister's name?", "expect_any": ["don't know", "not sure", "haven't told", "didn't tell", "didn't mention", "not mentioned", "did not"], "forbid_contains": ["keep up with you"], "max_words": 40},
+        {"user": "okay remember my sister is Maya", "expect_contains": ["Maya"], "max_words": 35},
+        {"user": "now who is my sister?", "expect_contains": ["Maya"], "max_words": 30}
+      ]
+    },
+    {
+      "id": "informal_equality_chains",
+      "desc": "Informal mixed-operator equality chains (=, ==, is, means) + live update",
+      "turns": [
+        {"user": "suppose x == y and y is z, and z = 7, whats x?", "expect_contains": ["7"], "max_words": 40},
+        {"user": "if P is q and R is S and q == R then what is S?", "expect_contains": ["P"], "max_words": 40},
+        {"user": "wait what if z was 12 instead, whats x now?", "expect_contains": ["12"], "max_words": 40}
+      ]
+    },
+    {
+      "id": "informal_math_followup",
+      "desc": "Casual multi-turn arithmetic with concise-output meta-instruction",
+      "turns": [
+        {"user": "say i have 12 apples and give 5 away, how many left?", "expect_contains": ["7"], "max_words": 40},
+        {"user": "then my friend gives me 8 more, now how many?", "expect_contains": ["15"], "max_words": 40},
+        {"user": "nice thanks", "max_words": 35}
+      ]
+    },
+    {
+      "id": "mixed_chat_then_logic",
+      "desc": "Natural greeting -> sudden logical puzzle -> follow-up recall",
+      "turns": [
+        {"user": "hey how is it going?", "forbid_contains": ["keep up with you"], "max_words": 45},
+        {"user": "quick question: if all foxes are clever and Rex is a fox, is Rex clever?", "expect_any": ["yes", "Yes", "clever"], "max_words": 40},
+        {"user": "who was the fox in that question?", "expect_contains": ["Rex"], "max_words": 30}
+      ]
+    },
+    {
+      "id": "context_note_qa",
+      "desc": "Short pasted schedule note with multi-turn recall + negative check",
+      "turns": [
+        {"user": "here is my schedule: Monday is math, Tuesday is art, Wednesday is music.", "max_words": 40},
+        {"user": "what do i have on Tuesday?", "expect_contains": ["art"], "max_words": 30},
+        {"user": "and Wednesday?", "expect_contains": ["music"], "max_words": 30},
+        {"user": "do i have anything on Thursday?", "expect_any": ["no", "No", "didn't", "haven't", "not", "nothing"], "max_words": 40}
+      ]
+    },
+    {
+      "id": "direct_helpful_qa",
+      "desc": "Short everyday human-assistant questions (concise, no soap-opera or essay bloat)",
+      "turns": [
+        {"user": "why is the sky blue in one sentence?", "forbid_contains": ["keep up with you"], "max_words": 60},
+        {"user": "give me three simple snack ideas", "forbid_contains": ["keep up with you"], "max_words": 70},
+        {"user": "thanks!", "max_words": 35}
+      ]
+    },
+    {
+      "id": "long_memory_after_chitchat",
+      "desc": "Remember a secret code across intervening unrelated turns",
+      "turns": [
+        {"user": "please remember my secret code is 482", "expect_contains": ["482"], "max_words": 35},
+        {"user": "what is 9 + 6?", "expect_contains": ["15"], "max_words": 30},
+        {"user": "if Bob is taller than Tim and Tim is taller than Sam, who is shortest?", "expect_contains": ["Sam"], "max_words": 35},
+        {"user": "okay do you still remember my secret code?", "expect_contains": ["482"], "max_words": 30}
+      ]
+    }
+  ]
+}

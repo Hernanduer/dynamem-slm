@@ -36,11 +36,12 @@ class Batches(IterableDataset):
     worker drew one stream seeded by the seed plus --start-step, so a run carried on saw other batches; --workers changed
     them; and a new mix or the second stage's reach began a few batches late, at whatever batch the workers had reached.)"""
 
-    def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None, scan=None, start=0):
+    def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0):
         self.seed, self.tokens, self.lens, self.chunk, self.tok, self.scan, self.start = seed, tokens, lens, chunk, tok, scan, start
         cum = boosted(boost) if boost else CUM
         self.mix = torch.tensor([b - a for a, b in zip([0] + cum, cum)], dtype=torch.float64).share_memory_()
         self.stories, self.p_story = stories, p_story if stories is not None else 0.0
+        self.mix_chat = float(mix_chat) if stories is not None else 0.0
         self.reach = torch.tensor([tasks.REACH]).share_memory_()
         self.fit = torch.tensor([tasks.FIT or 0]).share_memory_()
         self.mix_at = torch.tensor([start], dtype=torch.int64).share_memory_()
@@ -69,7 +70,8 @@ class Batches(IterableDataset):
                 cum = list(accumulate(w_mix.tolist()))
                 convs = [conversation(r, n, self.chunk, self.tok, cum, narrow=tasks.NARROW, near=tasks.NEAR,
                                       follow=tasks.FOLLOW_RATE, prose_cmp=tasks.PROSE_CMP, varied_body=tasks.VARIED_BODY,
-                                      long_oow=tasks.LONG_OOW) for _ in range(self.tokens // n)]  # some about a few things only
+                                      long_oow=tasks.LONG_OOW, stories=self.stories if self.mix_chat > 0 else None,
+                                      mix_chat=self.mix_chat) for _ in range(self.tokens // n)]  # some about a few things only
             batch = as_tensor(convs, n, self.chunk, most_sheets(n))
             yield batch if self.scan is None else (*batch, {**self.scan(*batch), "step": step})  # (after the draws: none of them is changed)
 
@@ -104,11 +106,11 @@ def most_sheets(max_len):
     return max(2, max_len // 256)
 
 
-def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None, scan=None, start=0):
+def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0):
     """Yields batches as `as_tensor` builds them, encoded in vocabulary `tok`, those of the steps from `start` + 1 on (`Batches`).
     `boost` replaces the sampling weight of some tasks for this stream, as in {"chain": 24}. With `scan` (a `Scan`), each
     batch comes with what it reads from it, a fourth entry, and its step."""
-    return DataLoader(Batches(seed, tokens, lens, chunk, tok, stories, p_story, boost, scan, start), batch_size=None, num_workers=workers,
+    return DataLoader(Batches(seed, tokens, lens, chunk, tok, stories, p_story, boost, scan, start, mix_chat=mix_chat), batch_size=None, num_workers=workers,
                       pin_memory=True, prefetch_factor=4, persistent_workers=True)
 
 

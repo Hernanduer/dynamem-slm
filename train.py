@@ -778,7 +778,9 @@ def main(argv=None, carried=None):
     ap.add_argument("--aim-drop", type=float, default=0.0, metavar="P",
                     help="v9: training-only dropout inside pointer query `_aim_q` & `aim_mlp` (0.0 at eval & on open text)")
     ap.add_argument("--story-says", action=argparse.BooleanOptionalAction, default=True,
-                    help="supervise `says` gate to 0 on open-text (`rest`) batches (default True; --no-story-says leaves thoughts unforced on open text)")
+                    help="supervise `says` gate to 0 on open-text (`rest` & interleaved chat) tokens (default True; --no-story-says leaves thoughts unforced on open text)")
+    ap.add_argument("--mix-chat", type=float, default=0.0, metavar="SHARE",
+                    help="share of task conversations that interleave real chat turns from --stories inside the same sequence (default 0.0)")
     ap.add_argument("--swa-cooldown", action="store_true",
                     help="Stage-3 SWA (N370): accumulate CPU weight average over the second half of cooldown (steps - fall//2 .. steps) into OUT/swa/")
     ap.add_argument("--swa-from", type=int, default=0, metavar="STEP",
@@ -1013,7 +1015,9 @@ def main(argv=None, carried=None):
         zs1 = f" task_zloss_s1={a.task_zloss_s1:g}" if a.task_zloss_s1 is not None else ""
         print(f"v9/v12/v16 reg: task_ls={a.task_ls:g} task_zloss={a.task_zloss:g}{zs1} point_ls={a.point_ls:g} aim_drop={a.aim_drop:g} (0 extra weights, 0 on open text)", flush=True)
     if not a.story_says:
-        print("v16-t3: --no-story-says active (says gate unsupervised on open-text rest batches; +0 weights)", flush=True)
+        print("v16-t3: --no-story-says active (says gate unsupervised on open-text rest & mixed-chat tokens; +0 weights)", flush=True)
+    if a.mix_chat > 0:
+        print(f"v16-chat: --mix-chat {a.mix_chat:g} active (interleaving real chat turns into task conversations; +0 weights)", flush=True)
     if cfg.id_dim:
         print(f"a word's row: a learned idea of {cfg.dw - cfg.id_dim} numbers and a name tag of {cfg.id_dim} from its spelling, of length "
               f"{float(model.id_scale):.4g}", flush=True)
@@ -1133,7 +1137,7 @@ def main(argv=None, carried=None):
     elif a.oow_weight > 0.0 or a.oow_ctx_norm:
         print(f"v13/oow: LONG_OOW={tasks.LONG_OOW:g} oow_weight={a.oow_weight:g} oow_ctx_norm={a.oow_ctx_norm}", flush=True)
     # The batches of the steps from --start-step + 1 on, each drawn by the seed and its step (`Batches`, 21 November)
-    batches = loader(a.seed, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost, scan, start=a.start_step)
+    batches = loader(a.seed, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost, scan, start=a.start_step, mix_chat=a.mix_chat)
     data = batches.dataset  # (what the workers read: shared memory, or set here before they start)
     mix, errors = data.mix.clone(), None  # the mix the run was given, and each task's error rate so far
     if a.flex and a.reach and cfg.cap > cfg.max_loops and has_first:
@@ -1169,7 +1173,7 @@ def main(argv=None, carried=None):
                 s2_min[i] = (5.0 / 3.0) * mix[i]
             elif nm == "mem_math":
                 s2_min[i] = (5.0 / 4.0) * mix[i]
-            elif nm in ("world_track", "rules_branch", "grid_steps", "rel_compose", "story_pick"):
+            elif nm in ("world_track", "rules_branch", "grid_steps", "rel_compose", "story_pick", "chat_mem"):
                 s2_min[i] = 1.15 * mix[i]
         data.stage2_min = s2_min
     if a.adapt and old:
@@ -1258,13 +1262,14 @@ def main(argv=None, carried=None):
             p_seq = curriculum(step, second_at, a.p_seq) if fresh else a.p_seq
             if a.compile_graphs and dev == "cuda":  # a new step for the CUDA graphs: the last step's outputs may be written over
                 torch.compiler.cudagraph_mark_step_begin()
+            no_says = (F.pad(tid[:, 1:], (0, 1), value=0) == story_tid) if (not a.story_says and not rest and quiet) else None
             with standing(model, plan.rows(model.vocab, model.id_scale if cfg.id_dim else None)) if a.swap else nullcontext(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
                 loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
                                          write_cost=a.write_cost, thoughts=(None if (rest and not a.story_says) else thoughts), p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
                                          points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
                                          regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost, fed_rows=feeding, read_cost=a.read_cost,
                                          task_ls=a.task_ls, task_zloss=(a.task_zloss if (second or a.task_zloss_s1 is None) else a.task_zloss_s1), point_ls=a.point_ls, aim_drop=a.aim_drop,
-                                         point_pos_drop=a.point_pos_drop, point_rope_drop=a.point_rope_drop,
+                                         point_pos_drop=a.point_pos_drop, point_rope_drop=a.point_rope_drop, no_says=no_says,
                                          **({"step_drop": model.c.step_drop, "whole_drop": model.c.whole_drop, "self_feed": model.c.self_feed}
                                             if second and (model.c.step_drop or model.c.whole_drop or model.c.self_feed) else {}))
             opt.zero_grad(set_to_none=True)

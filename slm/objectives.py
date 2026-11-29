@@ -174,7 +174,7 @@ def _ponder(logits, cost, ran, weight):
 
 def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm, sheets, spent, idle, points, point_rows, keyed, bare, rest,
               delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=None, nf=0, u1_rand=None, u1_score=None, u1_gdrop=None,
-              task_ls=0.0, point_ls=0.0, task_zloss=0.0):
+              task_ls=0.0, point_ls=0.0, task_zloss=0.0, no_says=None):
     """The loss of a training batch and its statistics, from what the pass gave (`run`, a `Passes`), the batch's targets
     (`targets`; `cis`: the rotary table the pass had) and `SLM.loss`'s settings, each term as `SLM.loss` describes it.
     spent: every write gate's sum, of the sets and of the pass; idle: weights that only parts not run here use (a gradient
@@ -412,6 +412,8 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
         at0, h0 = used0
         want = (step >= 0).flatten(0, 2).index_select(0, at0).to(stop.dtype)
         m = (at0 < n * B * T) if lost is None else (at0 < n * B * T) & ~lost.flatten().index_select(0, at0)
+        if no_says is not None:
+            m = m & ~no_says.flatten().index_select(0, at0 % (B * T))
         m = m.to(stop.dtype)
         if c.point:
             # With a place for "nowhere" a pass that should point at nothing still POINTS, as far as this gate goes: whether
@@ -429,6 +431,8 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
                 want = torch.cat((want, points_at(after(aim)[..., 0])[..., None].to(stop.dtype)), -1)
             each = F.binary_cross_entropy_with_logits(wide(model.says(lh)), want, reduction="none")
             lm = lran if llost is None else lran & ~llost
+            if no_says is not None:
+                lm = lm & ~no_says[lb, lt][None]
             num, den = num + (weigh(each, want) * lm).sum(), den + lm.sum()
         says = num / den.clamp(min=1)
     if idle:
