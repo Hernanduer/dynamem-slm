@@ -4704,7 +4704,7 @@ def test_the_tasks_of_d176_leave_every_other_draw_as_it_was():
     assert [t[2] for t in T.TASKS[-8:]] == [0, 0, 0, 0, 0, 0, 0, 0] and T.CUM[-1] == 196
     assert T.KINDS[len(names):] == ["recall/far", "recall_write/far", "lookup/again", "lookup/miss", "story"]
     assert [T.KINDS[i] for i in T.OVERLAY_ONLY] == ["recall/far", "recall_write/far", "lookup", "lookup/again", "mem_math"]
-    assert T.TRAIN["word_math"] == 3 and T.TRAIN["mem_math"] == 4 and T.boosted(T.TRAIN)[-1] == T.boosted(old)[-1] + 39
+    assert T.TRAIN["word_math"] == 3 and T.TRAIN["mem_math"] == 4 and T.boosted(T.TRAIN)[-1] == T.boosted(old)[-1] + 36
     score = Counter({(i, col): (10 if col else 1 if name == "sub" else 9) for i, (name, _, w) in enumerate(T.TASKS) if w for col in (0, 1)})
     errors, times = train.remix(score)  # every task the evaluation asks right 9 times in 10, `sub` once
     assert all(times[names.index(k)] == 1.0 for k in names[-8:]) and times[names.index("sub")] == 5.0 > 1 > times[names.index("add")]

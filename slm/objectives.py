@@ -341,7 +341,7 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
         l_last = (lran.sum(0) - 1).clamp(min=0)[None]
         lbest = torch.where(s_idx < l_last, torch.cat((lsuf[1:], lend[None]), 0), lend[None])
         return lce - lbest
-    if c.ponder_calm and calm is not None:  # U1-H: calm-only open-text halt (task halt untouched)
+    if c.ponder_calm and calm is not None and rest:  # U1-H: calm-only open-text halt (pure rest batches only; never spike mixed task batches)
         own = calm & real & (w > 0) & ~steps.any(0) & ~explore & (ran.sum(0) > 1)
         if once is not None:
             own = own & ~once

@@ -761,3 +761,21 @@ def test_v16_chat_token_level_no_says_and_mix_chat():
             seen_mem += 1
         seen_ans += 1
     assert seen_mem > 20 and seen_ans == 120
+
+    # 4. Regression test: ponder_calm must NOT fire on rest=False mixed task batches when calm is non-None!
+    c_p = _tiny_cfg(point=24, ponder_calm=0.01, halt_best=True)
+    m_p = SLM(c_p).double()
+    with torch.no_grad():
+        m_p.halt.bias.fill_(-1.5)  # force calm tokens to run >1 pass if unchecked
+    calm_mix = torch.zeros_like(think)
+    calm_mix[:, :idx.shape[1] // 4] = True
+    torch.manual_seed(302)
+    _, st_mix = m_p.loss(idx, weight, think, p_seq=0.5, p_think=0.25, thoughts=thoughts, points=points,
+                         calm=calm_mix, rest=False, regret=4.0)
+    m_p.c.ponder_calm = 0.0
+    torch.manual_seed(302)
+    _, st_ref = m_p.loss(idx, weight, think, p_seq=0.5, p_think=0.25, thoughts=thoughts, points=points,
+                         calm=calm_mix, rest=False, regret=4.0)
+    assert abs(st_mix["halt"].item() - st_ref["halt"].item()) < 1e-12, (
+        f"ponder_calm fired on rest=False mixed batch: {st_mix['halt'].item()} vs {st_ref['halt'].item()}"
+    )

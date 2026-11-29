@@ -7318,10 +7318,12 @@ def t_chat_mem(w):
                 t_forms = [
                     f"actually change my {k} to {v}",
                     f"wait, change my {k} to {v}",
+                    f"wait actually change my {k} to {v}",
                     f"no, I told you my {k} is {v}",
                     f"I told you me {k} is {v}",
                     f"update my {k} to {v}, not {old_v}",
                     f"sorry, my {k} is {v} now",
+                    f"actually my {k} is {v} now",
                 ]
                 a_forms = [
                     f"Got it, I've updated your {k} to {v}.",
@@ -7344,6 +7346,12 @@ def t_chat_mem(w):
                 ]
                 if k == "name":
                     t_forms.extend([f"hi, I'm {v}", f"hey my name is {v}"])
+                if k in ("dog", "cat", "pet", "sister", "brother", "friend", "boss", "teacher"):
+                    t_forms.extend([
+                        f"my {k} is named {v}",
+                        f"hey remember my {k} is named {v}",
+                        f"remember my {k} is called {v}",
+                    ])
                 a_forms = [
                     f"Got it, I'll remember your {k} is {v}.",
                     f"Okay, noted: your {k} is {v}.",
@@ -7354,11 +7362,16 @@ def t_chat_mem(w):
             w.chat_facts[k] = v
             # Ground the acknowledgment with a pointed thought on `v` inside the prompt
             v_pos = prompt.rfind(v)
+            v_low = v if (len(v) == 1 and v.isupper()) else v.lower()
             if v_pos >= 0 and len(w.tok):
                 sp_v = _spot_word(w, prompt, v_pos, v, strip_cap=(len(v) > 1 and v[0].isupper()))
-                v_low = v if (len(v) == 1 and v.isupper()) else v.lower()
                 if sp_v and 1 <= len(w.tok.enc(v_low)) <= SLOTS:
                     think(w, [v_low], at=0, spots=[sp_v])
+            if action == "update" and r.random() < 0.50 and w.left >= 140:
+                fu_q = _humanize_prompt(r, r.choice((f"ok what's my {k} now?", f"what is my {k} now?", f"so what is my {k}?")))
+                fu_a = r.choice((f"Your {k} is {v}.", f"You told me your {k} is {v}.", f"It's {v}."))
+                fu_st = [v_low] if (not len(w.tok) or 1 <= len(w.tok.enc(v_low)) <= SLOTS) else []
+                w.long_followups.append((fu_q, fu_a, fu_st, [NOWHERE] * len(fu_st)))
             return prompt, say(answer)
 
         if action == "recall" and w.chat_facts:
@@ -7375,6 +7388,12 @@ def t_chat_mem(w):
                 f"tell me my {k}",
                 f"do you still remember my {k}?",
             ]
+            if k in ("dog", "cat", "pet", "sister", "brother", "friend", "boss", "teacher"):
+                q_forms.extend([
+                    f"what is my {k}'s name?",
+                    f"what's my {k}s name again?",
+                    f"who is my {k}?",
+                ])
             a_forms = [
                 f"Your {k} is {v}.",
                 f"You told me your {k} is {v}.",
@@ -7394,6 +7413,8 @@ def t_chat_mem(w):
                 f"can you tell me my {k}?",
                 f"what did I say my {k} was?",
             ]
+            if k in ("dog", "cat", "pet", "sister", "brother", "friend", "boss", "teacher"):
+                q_forms.append(f"what is my {k}'s name?")
             a_forms = [
                 f"You haven't told me your {k} yet.",
                 f"I don't know, you didn't mention your {k}.",
@@ -7408,12 +7429,15 @@ def t_chat_mem(w):
         # Brief conversational meta / feedback exchange (prevents SODA / UltraChat drift!)
         meta_pairs = (
             ("thanks!", "You're welcome! Let me know if you need anything else."),
-            ("nice, thanks", "Glad that helped!"),
+            ("nice, thanks", "You're welcome! Glad that helped."),
             ("okay that makes sense", "Great, let me know what you'd like to do next."),
             ("keep it short", "Got it, I'll keep my answers brief."),
             ("just give me a straight answer", "Sure, I'll keep it short and direct."),
             ("hey how is it going?", "Doing well, thanks! How can I help you today?"),
             ("interesting, good to know", "Glad to hear it! Ask anytime."),
+            ("well that's a better breakdown than before", "Glad that was clearer! Let me know what else you want to test."),
+            ("interesting that your outputs are like that", "Yep, I try to keep my replies simple and direct."),
+            ("gotcha", "Sounds good, ask whenever you're ready."),
         )
         mp, ma = r.choice(meta_pairs)
         return _humanize_prompt(r, mp), say(ma)
@@ -7423,71 +7447,81 @@ def t_chat_mem(w):
         sr = r.random()
         if sr < 0.56:
             # Bidirectional informal equality chain (`if A is b and C is D, and if b == C, then what is D?`)
-            L = r.randint(2, 4)
-            use_num = r.random() < 0.45
-            if SPLIT != "held" and r.random() < 0.65:
-                letters = r.sample(T4_UPPER, L + (0 if use_num else 1))
-                nodes = [ch.lower() if r.random() < 0.45 else ch for ch in letters]
-                if use_num:
-                    nodes.append(str(r.randint(2, 99)))
-            else:
-                ws = r.sample(w.open("thing", THINGS), L + (0 if use_num else 1))
-                nodes = list(ws)
-                if use_num:
-                    nodes.append(str(r.randint(2, 99)))
-            ops = (" is ", " = ", " == ", " equals ", " means ")
-            edges = []
-            for i in range(L):
-                u, v = nodes[i], nodes[i + 1]
-                op = r.choice(ops)
-                if r.random() < 0.5:
-                    edges.append((f"{u}{op}{v}", u, v))
+            def _make_eq_chain(avoid_ch=()):
+                L_ = r.randint(2, 4)
+                use_num_ = r.random() < 0.45
+                if SPLIT != "held" and r.random() < 0.65:
+                    pool = [ch for ch in T4_UPPER if ch not in avoid_ch and ch.lower() not in avoid_ch]
+                    letters_ = r.sample(pool if len(pool) >= L_ + 1 else T4_UPPER, L_ + (0 if use_num_ else 1))
+                    nodes_ = [ch.lower() if r.random() < 0.45 else ch for ch in letters_]
+                    if use_num_:
+                        nodes_.append(str(r.randint(2, 99)))
                 else:
-                    edges.append((f"{v}{op}{u}", v, u))
-            r.shuffle(edges)
-            if len(edges) == 2:
-                body = f"{edges[0][0]} and {edges[1][0]}"
-            else:
-                body = ", ".join(e[0] for e in edges[:-1]) + f", and {'if ' if r.random() < 0.45 else ''}{edges[-1][0]}"
-            ask_right = (not use_num) and (r.random() < 0.5)
-            q_node = nodes[-1] if ask_right else nodes[0]
-            ans_node = nodes[0] if ask_right else nodes[-1]
-            lead = r.choice(("if ", "suppose ", "say ", "given "))
-            q_tail = r.choice((f"then what is {q_node}?", f"what is {q_node}?", f"what does {q_node} equal?", f"whats {q_node}?"))
-            prompt = _humanize_prompt(r, f"{lead}{body}, {q_tail}")
-            ans = r.choice((f"{ans_node}.", f"{q_node} is {ans_node}.", f"It's {ans_node}."))
-            # Build exact pointed backward/forward walk along the bidirectional edges
-            walk = list(reversed(nodes)) if ask_right else list(nodes)
-            edge_map = {}
-            for es, eu, ev in edges:
-                pos_e = prompt.find(es)
-                edge_map[(eu, ev)] = (pos_e, es, ev)
-                edge_map[(ev, eu)] = (pos_e, es, eu)
-            steps, spots = [], []
-            ok = True
-            for u, v in zip(walk, walk[1:]):
-                pos_e, es, target_w = edge_map[(u, v)]
-                t_in_e = es.rfind(target_w) if es.endswith(target_w) else es.find(target_w)
-                sp = _spot_word(w, prompt, pos_e + t_in_e, target_w, strip_cap=(len(target_w) > 1 and target_w[0].isupper()))
-                u_step = u if (len(u) == 1 and u.isupper()) else u.lower()
-                if not sp or (len(w.tok) and not (1 <= len(w.tok.enc(u_step)) <= SLOTS)):
-                    ok = False
-                    break
-                steps.append(u_step)
-                spots.append(sp)
-            if ok:
-                a_step = ans_node if (len(ans_node) == 1 and ans_node.isupper()) else ans_node.lower()
-                if not len(w.tok) or 1 <= len(w.tok.enc(a_step)) <= SLOTS:
-                    steps.append(a_step)
-                    spots.append(NOWHERE)
-                    if all(spots) and fits(len(steps)):
-                        think(w, steps, at=0, spots=spots)
-            # 35% live-update follow-up when ending in a number (`wait what if z was 12 instead, whats x now?`)
+                    ws_ = r.sample(w.open("thing", THINGS), L_ + (0 if use_num_ else 1))
+                    nodes_ = list(ws_)
+                    if use_num_:
+                        nodes_.append(str(r.randint(2, 99)))
+                ops_ = (" is ", " = ", " == ", " equals ", " means ")
+                edges_ = []
+                for ii in range(L_):
+                    uu, vv = nodes_[ii], nodes_[ii + 1]
+                    op_ = r.choice(ops_)
+                    if r.random() < 0.5:
+                        edges_.append((f"{uu}{op_}{vv}", uu, vv))
+                    else:
+                        edges_.append((f"{vv}{op_}{uu}", vv, uu))
+                r.shuffle(edges_)
+                if len(edges_) == 2:
+                    body_ = f"{edges_[0][0]} and {edges_[1][0]}"
+                else:
+                    body_ = ", ".join(e[0] for e in edges_[:-1]) + f", and {'if ' if r.random() < 0.45 else ''}{edges_[-1][0]}"
+                ask_r = (not use_num_) and (r.random() < 0.5)
+                q_n = nodes_[-1] if ask_r else nodes_[0]
+                a_n = nodes_[0] if ask_r else nodes_[-1]
+                lead_ = r.choice(("if ", "suppose ", "say ", "given "))
+                q_t = r.choice((f"then what is {q_n}?", f"what is {q_n}?", f"what does {q_n} equal?", f"whats {q_n}?"))
+                p_ = _humanize_prompt(r, f"{lead_}{body_}, {q_t}")
+                ans_ = r.choice((f"{a_n}.", f"{q_n} is {a_n}.", f"It's {a_n}."))
+                walk_ = list(reversed(nodes_)) if ask_r else list(nodes_)
+                emap_ = {}
+                for es_, eu_, ev_ in edges_:
+                    pos_e_ = p_.find(es_)
+                    emap_[(eu_, ev_)] = (pos_e_, es_, ev_)
+                    emap_[(ev_, eu_)] = (pos_e_, es_, eu_)
+                st_, sp_ = [], []
+                ok_ = True
+                for uu, vv in zip(walk_, walk_[1:]):
+                    pos_e_, es_, tw_ = emap_[(uu, vv)]
+                    t_in = es_.rfind(tw_) if es_.endswith(tw_) else es_.find(tw_)
+                    sp1 = _spot_word(w, p_, pos_e_ + t_in, tw_, strip_cap=(len(tw_) > 1 and tw_[0].isupper()))
+                    u_st = uu if (len(uu) == 1 and uu.isupper()) else uu.lower()
+                    if not sp1 or (len(w.tok) and not (1 <= len(w.tok.enc(u_st)) <= SLOTS)):
+                        ok_ = False
+                        break
+                    st_.append(u_st)
+                    sp_.append(sp1)
+                if ok_:
+                    a_st = a_n if (len(a_n) == 1 and a_n.isupper()) else a_n.lower()
+                    if not len(w.tok) or 1 <= len(w.tok.enc(a_st)) <= SLOTS:
+                        st_.append(a_st)
+                        sp_.append(NOWHERE)
+                    else:
+                        ok_ = False
+                return p_, ans_, nodes_, use_num_, q_n, (st_ if ok_ and all(sp_) and fits(len(st_)) else []), (sp_ if ok_ and all(sp_) and fits(len(st_)) else [])
+
+            prompt, ans, nodes, use_num, q_node, steps, spots = _make_eq_chain()
+            if steps:
+                think(w, steps, at=0, spots=spots)
+            # Follow-up: either live-update when ending in a number, OR a fresh independent second chain (prevents Turn-1 bleed!)
             if use_num and r.random() < 0.35 and w.left >= 180:
                 new_val = str(r.randint(2, 99))
                 fu_p = _humanize_prompt(r, f"wait what if {nodes[-2]} was {new_val} instead, what is {q_node} now?")
-                fu_a = r.choice((f"{new_val}.", f"{q_node} would be {new_val}."))
+                fu_a = r.choice((f"{new_val}.", f"{q_node} would be {new_val}.", f"It's {new_val}."))
                 w.long_followups.append((fu_p, fu_a, [new_val], [NOWHERE]))
+            elif r.random() < 0.35 and w.left >= 200:
+                avoid = {ch.upper() for ch in nodes if len(ch) == 1}
+                fu_p, fu_a, _, _, _, fu_st, fu_sp = _make_eq_chain(avoid_ch=avoid)
+                w.long_followups.append((fu_p, fu_a, fu_st, fu_sp))
             return prompt, say(ans)
 
         if sr < 0.80:
@@ -7514,8 +7548,8 @@ def t_chat_mem(w):
                 pb = prompt.rfind(str(b))
                 spa = _spot_word(w, prompt, pa, str(a)) if pa >= 0 else None
                 spb = _spot_word(w, prompt, pb, str(b)) if pb >= 0 else None
-                if spa and spb and fits(2):
-                    think(w, [str(a), str(ans1)], at=0, spots=[spa, spb])
+                if spa and spb and fits(3):
+                    think(w, [str(a), str(b), str(ans1)], at=0, spots=[spa, spb, NOWHERE])
             if r.random() < 0.50 and w.left >= 160:
                 c = r.randint(2, 20)
                 if r.random() < 0.65:
@@ -7526,7 +7560,7 @@ def t_chat_mem(w):
                     ans2 = ans1 - c
                     fu_p = _humanize_prompt(r, f"then I give {c} away, now how many?")
                 fu_a = r.choice((f"{ans2}.", f"Now you have {ans2}."))
-                w.long_followups.append((fu_p, fu_a, [str(ans2)], [NOWHERE]))
+                w.long_followups.append((fu_p, fu_a, [str(ans1), str(c), str(ans2)], [NOWHERE, NOWHERE, NOWHERE]))
             return prompt, say(ans)
 
         # Casual syllogism or 3-way ordering
@@ -7547,6 +7581,11 @@ def t_chat_mem(w):
                 sp_a = _spot_word(w, prompt, prompt.find(adj), adj)
                 if sp_a and fits(2):
                     think(w, [an, adj if yes else "nothing"], at=0, spots=[sp_a, NOWHERE])
+            if yes and r.random() < 0.40 and w.left >= 150:
+                fu_p = _humanize_prompt(r, r.choice((f"who was the {an} in that question?", f"who was the {an}?")))
+                fu_a = r.choice((f"{nm}.", f"{nm} was the {an}."))
+                fu_st = [nm.lower()] if (not len(w.tok) or 1 <= len(w.tok.enc(nm.lower())) <= SLOTS) else []
+                w.long_followups.append((fu_p, fu_a, fu_st, [NOWHERE] * len(fu_st)))
             return prompt, say(ans)
 
         ps = [cap(x) for x in r.sample(w.open("name", PEOPLE), 3)]
@@ -7630,7 +7669,7 @@ TRAIN = {
     "add": 2, "sub": 2, "mul": 4, "chain_multi": 8, "if": 4, "arith": 4, "order": 4,
     "word_math": 3, "mem_math": 4,
     "rules_branch": 5, "world_track": 5, "grid_steps": 5, "rel_compose": 5, "story_pick": 4,
-    "chat_mem": 8,
+    "chat_mem": 5,
 }
 
 
@@ -7839,7 +7878,7 @@ def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, fo
             fresh = sorted(k for k in w.facts if k in w.seen and w.seen[k] // chunk == n // chunk)
             if fresh:
                 i, w.back = RECALL, r.choice(fresh)
-        elif w.chat_facts and last != CHAT_MEM and r.random() < 0.16:
+        elif w.chat_facts and last != CHAT_MEM and r.random() < 0.12:
             i, w.chat_recall_only = CHAT_MEM, True  # delayed conversational recall after intervening chat/tasks
         saved = dict(w.fs.files), dict(w.facts), dict(w.seen), set(w.loaded), dict(w.chat_facts)
         w.left = max_len - n

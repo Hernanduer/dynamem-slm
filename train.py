@@ -1242,6 +1242,8 @@ def main(argv=None, carried=None):
             hard = torch.where(torch.isin(tid, overlay_only), a.far_weight, 1.0)
             hard, ctx_w = oow_loss_weights(conv, hard, a.ctx_weight, cfg.chunk, a.oow_weight, a.oow_ctx_norm, story_tid)
             weight = (mask * hard + ctx_w * (1 - mask)) * (idx != PAD)
+            if not rest and quiet:  # cap interleaved real-chat reply weight inside task batches so synthetic/OOW share stays intact
+                weight = torch.where(tid == story_tid, weight * 0.30, weight)
             if a.swap:  # a swapped word where a row first shows it is no target, not even at --ctx-weight: nothing before it says what it is
                 weight = weight * ~plan.blind
             think = F.pad(mask[:, 1:], (0, 1)) > 0  # positions whose next token the model must produce
