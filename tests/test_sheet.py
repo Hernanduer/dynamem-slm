@@ -11,7 +11,7 @@ from slm.model import SLM, Config
 from slm.stories import Corpus, WikiSheets, marked
 from slm.swap import draw, standing
 from slm.tasks import KINDS, World, sheet_conv, t_chat_mem
-from slm.tok import END, LOAD, PAD, RES, Vocab
+from slm.tok import CAP, END, LOAD, PAD, RES, Vocab
 
 ROOT = Path("/home/lucas/agents/slm")
 WORDS_16K = ROOT / "runs/diag/words/16384-endings.txt"
@@ -117,13 +117,20 @@ def test_chat_mem_eq_chain_always_at_zero():
     w.left = 512
     w.training = True
     checked = 0
+    saw_cap_confirm = 0
     for _ in range(300):
         w.trace, w.spots, w.long_followups = {}, {}, []
         out = t_chat_mem(w)
         if out and any(op in out[0] for op in (" == ", " = ", " equals ", " means ")):
             p_toks = tok.enc(out[0])
+            a_toks = tok.enc(out[1](None))
             for at_k, chain in w.trace.items():
-                assert at_k == 0
+                if at_k == 1:
+                    # 1-pass CAP confirmation right on the uppercase answer letter token (v17-t2)
+                    assert len(tok) and a_toks[0] == CAP and len(chain) == 1
+                    saw_cap_confirm += 1
+                else:
+                    assert at_k == 0
                 sps = w.spots[at_k]
                 assert len(sps) == len(chain)
                 for step_ids, (i, j) in zip(chain, sps):
@@ -134,6 +141,8 @@ def test_chat_mem_eq_chain_always_at_zero():
                     assert pointed.lower() == said.lower(), (pointed, said, out[0])
                 checked += 1
     assert checked >= 20
+    if len(tok):
+        assert saw_cap_confirm >= 5
 
 
 def test_oov_defs_disjoint_clean_and_d105_free():
@@ -214,4 +223,64 @@ def test_prose_sheet_inverse_and_cross_unans():
         if any("pet?" in q for q, _ in neg_q):
             saw_pet_neg += 1
     assert saw_inv_who >= 30 and saw_team_neg >= 10 and saw_pet_neg >= 10
+
+
+def test_oov_prefix_2letter_autonomous_load():
+    """Verify autonomous zero-hint 2-letter prefix OOV dictionary (`def_{c0}_{c1}`, D232):
+    uniform 5-token handle encoding, zero sheet-name hint in Turn 0, valid load_at alignment,
+    1- and 2-prefix coexistence, and same-prefix absent-word abstention."""
+    tok = _tok()
+    if not len(tok):
+        return
+    train_d = WikiSheets.load_oov_defs(tok, "train")
+    if not train_d:
+        return
+    from slm.tasks import _build_oov_prefix_conv
+    rng = random.Random(232)
+    saw_two = saw_miss = 0
+    for _ in range(40):
+        c = _build_oov_prefix_conv(rng, 512, 256, tok, train_d, 1023, neg_p=0.38)
+        assert c is not None and 1 <= len(c.loads) <= 2 and len(c.turns) >= 1
+        if len(c.loads) == 2:
+            saw_two += 1
+        packed, _, _ = as_tensor([c], 512, 256, 2)
+        ids = packed[0, 0].tolist()
+        for h, pos in c.loads.items():
+            assert h.startswith("def_") and len(h) == 7 and h[5] == "_"
+            assert len(tok.enc(h)) == 5, (h, tok.enc(h))
+            assert h in c.sheets
+            assert ids[pos] == END and ids[pos + 1] == RES
+            assert h not in c.turns[0].prompt
+        # Turn 0 prompt must contain zero standalone 'a'/'I' (swap parity) and zero sheet name
+        p0_words = [w.strip(".,?!").lower() for w in c.turns[0].prompt.split()]
+        assert "a" not in p0_words and "i" not in p0_words, c.turns[0].prompt
+        if any(t.answer == "it does not say" for t in c.turns):
+            saw_miss += 1
+    assert saw_two >= 5 and saw_miss >= 15
+
+
+def test_chat_mem_cap_alignment():
+    """Verify `_tell_chains` and `_recall_chains` shift `at_v` past leading `CAP` onto the actual name token."""
+    tok = _tok()
+    if not len(tok):
+        return
+    w = World(random.Random(20261129), 0, tok)
+    w.left = 512
+    w.training = True
+    dummy_env = type("E", (), {"base": 0, "think": staticmethod(lambda *a: None)})()
+    checked_cap = 0
+    for _ in range(250):
+        w.trace, w.spots, w.long_followups = {}, {}, []
+        out = t_chat_mem(w)
+        if not out:
+            continue
+        ans = out[1](dummy_env)
+        a_ids = tok.enc(ans)
+        if any(k in ans for k in ("your sister is ", "your brother is ", "your friend is ", "your dog is ", "your name is ")):
+            for at_k in w.trace:
+                if at_k > 0 and at_k < len(a_ids):
+                    assert a_ids[at_k] != CAP, (ans, at_k, a_ids)
+                    checked_cap += 1
+    assert checked_cap >= 15
+
 

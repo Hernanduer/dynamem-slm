@@ -166,12 +166,52 @@ def build_oov_def_cases(tok, n_sheets=12, n_words=16, n_ask=6, n_miss=2, seed=23
     return cases
 
 
+def build_oov_prefix_cases(tok, n_sheets=16, max_words=14, max_ask=5, seed=232):
+    """Build HELD-OUT zero-hint 2-letter prefix OOV dictionary cases (`def_{c0}_{c1}`, D232):
+    Turn 0 mentions NO sheet name; every case tests BOTH autonomous `<load>def_{c0}_{c1}<end>` routing AND
+    verbatim definition recall + same-prefix absent-word abstention ('it does not say')."""
+    held = list(WikiSheets.load_oov_defs(tok, "held"))
+    by_p = {}
+    for item in held:
+        w = item[0]
+        if len(w) >= 2 and w[:2].isalpha():
+            by_p.setdefault(w[:2].lower(), []).append(item)
+    prefs = [p for p in sorted(by_p) if len(by_p[p]) >= 4]
+    if not prefs:
+        return []
+    rng = random.Random(seed)
+    rng.shuffle(prefs)
+    cases = []
+    for pref in prefs[:n_sheets]:
+        buck = list(by_p[pref])
+        rng.shuffle(buck)
+        n_miss = min(2, max(1, len(buck) // 4))
+        entries = buck[:min(max_words, len(buck) - n_miss)]
+        absent = buck[len(entries):len(entries) + n_miss]
+        lines = []
+        for idx_e, (w_oov, pos, defn) in enumerate(entries):
+            body = defn[:-1] if defn.endswith(".") else defn
+            if idx_e % 4 == 3 and body.startswith(("A ", "An ", "The ", "To ")) and w_oov not in body.lower():
+                lines.append(f"{body} is called {w_oov}.")
+            else:
+                lines.append(f"{w_oov} ({pos}): {defn}")
+        ask_k = min(max_ask, len(entries))
+        ask_entries = [entries[int(k * len(entries) / ask_k)] for k in range(ask_k)]
+        qs = [(f"What does {w_oov} mean?", defn, True) for w_oov, _, defn in ask_entries]
+        qs += [(f"What does {wa} mean?", "it does not say", False) for wa, _, _ in absent]
+        cases.append({"head": f"def_{pref[0]}_{pref[1]}", "pref": pref, "sheet": "\n".join(lines), "qs": qs})
+    return cases
+
+
 @torch.no_grad()
 def eval_sheet_cases(model, dev, cases, sweeps=1, overlay=True, kind="kv"):
-    """Teacher-forced exact/NLL + top-1 token accuracy on cleared-context `<load>` sheet conversations."""
+    """Teacher-forced exact/NLL + top-1 token accuracy on cleared-context `<load>` sheet conversations.
+    When `kind == "oov_prefix"`, Turn 0 uses a ZERO-HINT user prompt and also scores exact autonomous
+    `<load>def_{c0}_{c1}<end>` emission accuracy."""
     tok, C = model.tok, model.c.chunk
     pos_exact = pos_tok_ok = pos_tok_tot = pos_tot = 0
     neg_exact = neg_tot = 0
+    load_exact = load_tot = 0
     pos_nll_sum = 0.0
     neg_nll_sum = 0.0
 
@@ -185,16 +225,24 @@ def eval_sheet_cases(model, dev, cases, sweeps=1, overlay=True, kind="kv"):
         # Build cleared-context conversation: Turn 0 loads `head`, Turns 1..K query directly from overlay!
         conv_ids = [BOS]
         load_pos = -1
+        load_span = None
         ans_spans = []  # (start_idx, end_idx, is_pos, gold_str)
         for ti, (q, ans, is_pos) in enumerate(qs):
-            u_txt = f"from the {head} notes: {q}" if (ti == 0 and kind == "wiki") else (
-                f"load {head}: {q}" if ti == 0 else q
-            )
+            if ti == 0 and kind == "oov_prefix":
+                u_txt = q  # ZERO sheet/file hint!
+            elif ti == 0 and kind == "wiki":
+                u_txt = f"from the {head} notes: {q}"
+            elif ti == 0:
+                u_txt = f"load {head}: {q}"
+            else:
+                u_txt = q
             conv_ids += [USER] + tok.enc(u_txt) + [ASST]
             if ti == 0:
                 args = tok.enc(head)
+                l0 = len(conv_ids)
                 conv_ids += [LOAD] + args + [END]
                 load_pos = len(conv_ids) - 1  # exact `<end>` of `<load>NAME<end>` matching Rec.load / harness!
+                load_span = (l0, len(conv_ids))
                 conv_ids += [RES] + tok.enc("ok") + [END]
             a_ids = tok.enc(ans)
             a_start = len(conv_ids)
@@ -205,6 +253,12 @@ def eval_sheet_cases(model, dev, cases, sweeps=1, overlay=True, kind="kv"):
         idx = torch.tensor([padded], dtype=torch.long, device=dev)
         load_at = torch.tensor([[load_pos if overlay else -1]], dtype=torch.long, device=dev)
         logits, _ = model(idx, overlay=overlay, sets=sets if overlay else None, load_at=load_at if overlay else None)
+
+        if load_span is not None:
+            l0, l1 = load_span
+            l_pred = logits[0, l0 - 1:l1 - 1].float().argmax(-1)
+            load_tot += 1
+            load_exact += int((l_pred == idx[0, l0:l1]).all())
 
         for a0, a1, is_pos, gold in ans_spans:
             if a1 <= a0:
@@ -234,6 +288,8 @@ def eval_sheet_cases(model, dev, cases, sweeps=1, overlay=True, kind="kv"):
         "neg_exact": round(100.0 * neg_exact / max(neg_tot, 1), 1) if neg_tot else None,
         "neg_nll": round(neg_nll_sum / max(neg_tot, 1), 3) if neg_tot else None,
         "neg_n": neg_tot,
+        "load_exact": round(100.0 * load_exact / max(load_tot, 1), 1) if load_tot else None,
+        "load_n": load_tot,
     }
 
 
@@ -283,6 +339,19 @@ def main():
         print(f"    1-sweep: exact={o1['pos_exact']:5.1f}% tok={o1['pos_tok']:5.1f}% nll={o1['pos_nll']:.3f} | unans={o1['neg_exact']}% (nll={o1['neg_nll']})")
         print(f"    4-sweep: exact={o4['pos_exact']:5.1f}% tok={o4['pos_tok']:5.1f}% nll={o4['pos_nll']:.3f} | unans={o4['neg_exact']}% (nll={o4['neg_nll']})")
         print(f"    off    : exact={ooff['pos_exact']:5.1f}% tok={ooff['pos_tok']:5.1f}% nll={ooff['pos_nll']:.3f} (dM_nll_gain: 1s={o1['pos_nll']-ooff['pos_nll']:+.3f}, 4s={o4['pos_nll']-ooff['pos_nll']:+.3f})")
+
+    pcases = build_oov_prefix_cases(m.tok)
+    if pcases:
+        print("\n--- [Kind 4: Autonomous Zero-Hint 2-Letter Prefix OOV Dictionary (`def_{c0}_{c1}`, D232)] ---")
+        p1 = eval_sheet_cases(m, a.dev, pcases, sweeps=1, overlay=True, kind="oov_prefix")
+        p4 = eval_sheet_cases(m, a.dev, pcases, sweeps=4, overlay=True, kind="oov_prefix")
+        poff = eval_sheet_cases(m, a.dev, pcases, sweeps=1, overlay=False, kind="oov_prefix")
+        res["oov_prefix"] = {"s1": p1, "s4": p4, "off": poff}
+        print(f"  oov_prefix ({len(pcases)} held prefixes, {p1['pos_n']} pos / {p1['neg_n']} same-prefix neg Qs):")
+        print(f"    auto_load (`<load>def_x_y<end>`, 0 user hint): {p1['load_exact']:5.1f}% ({p1['load_n']} cases)")
+        print(f"    1-sweep: exact={p1['pos_exact']:5.1f}% tok={p1['pos_tok']:5.1f}% nll={p1['pos_nll']:.3f} | unans={p1['neg_exact']}% (nll={p1['neg_nll']})")
+        print(f"    4-sweep: exact={p4['pos_exact']:5.1f}% tok={p4['pos_tok']:5.1f}% nll={p4['pos_nll']:.3f} | unans={p4['neg_exact']}% (nll={p4['neg_nll']})")
+        print(f"    off    : exact={poff['pos_exact']:5.1f}% tok={poff['pos_tok']:5.1f}% nll={poff['pos_nll']:.3f} (dM_nll_gain: 1s={p1['pos_nll']-poff['pos_nll']:+.3f}, 4s={p4['pos_nll']-poff['pos_nll']:+.3f})")
     print(f"\nDone in {time.time() - t0:.1f}s.")
     if a.json:
         Path(a.json).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")

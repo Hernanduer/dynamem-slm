@@ -27,7 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from .harness import MemFS, execute, load_set
-from .tok import APPEND, ASST, BOS, BYTES, END, EOT, ERR, LOAD, LS, PAD, READ, RES, SEP, USER, WRITE, Vocab, inflect
+from .tok import APPEND, ASST, BOS, BYTES, CAP, END, EOT, ERR, LOAD, LS, PAD, READ, RES, SEP, USER, WRITE, Vocab, inflect
 
 WORDS = ("cat dog sun moon tree rock fish bird red blue green gold salt milk rain snow wind fire lake hill "
          "road ship door lamp book cup map box pen ink egg rice tea jam nut fig oak elm ant bee owl fox hen "
@@ -7349,6 +7349,15 @@ def t_chat_mem(w):
     def _fits_slot(s):
         return (not len(w.tok)) or (1 <= len(w.tok.enc(s)) <= SLOTS)
 
+    def _skip_cap(text, at):
+        """When `at` lands on a leading `CAP` prefix token, advance to the actual word token right after it."""
+        if at is None or not len(w.tok):
+            return at
+        ids = w.tok.enc(text)
+        if at < len(ids) and ids[at] == CAP and at + 1 < len(ids):
+            return at + 1
+        return at
+
     def _tell_chains(prompt, answer, k, v):
         """Return extra_chains list placing [k_head] right before k and [v_low] right before v in answer."""
         out = []
@@ -7362,14 +7371,14 @@ def t_chat_mem(w):
             out.append(("prompt", at_k, [kh], [sp_k]))
         v_pos = prompt.rfind(v)
         sp_v = _spot_word(w, prompt, v_pos, v, strip_cap=(len(v) > 1 and v[0].isupper())) if v_pos >= 0 else None
-        at_v = _tok_at(answer, v, from_right=True)
+        at_v = _skip_cap(answer, _tok_at(answer, v, from_right=True))
         if sp_v and at_v is not None and _fits_slot(vl):
             out.append(("prompt", at_v, [vl], [sp_v]))
         return out
 
     def _recall_chains(prompt, answer, k, v):
         """Unified 2-pass memory circuit: pass 0 points at queried key k in prompt, pass 1 retrieves latest v_low;
-        also confirms [v_low] right before v when v is not at token 0."""
+        also confirms [v_low] directly on the value token (past any leading CAP prefix)."""
         out = []
         if not len(w.tok):
             return out
@@ -7378,7 +7387,7 @@ def t_chat_mem(w):
         sp_qk = _spot_key(prompt, k) or NOWHERE
         if _fits_slot(kh) and _fits_slot(vl) and fits(2):
             out.append(("prompt", 0, [kh, vl], [sp_qk, NOWHERE]))
-        at_v = _tok_at(answer, v, from_right=True)
+        at_v = _skip_cap(answer, _tok_at(answer, v, from_right=True))
         if at_v is not None and at_v > 0 and _fits_slot(vl):
             out.append(("prompt", at_v, [vl], [NOWHERE]))
         return out
@@ -7692,11 +7701,20 @@ def t_chat_mem(w):
                     sp_.append(sp1)
                 at_a = _tok_at(ans_, a_n, from_right=False)
                 valid = ok_ and all(sp_) and fits(len(st_)) and at_a is not None
-                return p_, ans_, nodes_, use_num_, q_n, (st_ if valid else []), (sp_ if valid else []), (at_a if valid else 0)
+                ex_ = []
+                if valid:
+                    ex_.append(("prompt", at_a, st_, sp_))
+                    # When an uppercase single-letter answer starts with CAP (270), attach a 1-pass confirmation
+                    # thought right on the letter token (`at_a + 1`) pointing at the final node so CAP does not drop state.
+                    if len(w.tok) and len(a_n) == 1 and a_n.isupper():
+                        a_ids = w.tok.enc(ans_)
+                        if at_a < len(a_ids) and a_ids[at_a] == CAP and at_a + 1 < len(a_ids) and _fits_slot(a_n.lower()):
+                            ex_.append(("prompt", at_a + 1, [a_n.lower()], [sp_[-1]]))
+                return p_, ans_, nodes_, use_num_, q_n, ex_
 
-            prompt, ans, nodes, use_num, q_node, steps, spots, at_ans = _make_eq_chain()
-            if steps:
-                think(w, steps, at=at_ans, spots=spots)
+            prompt, ans, nodes, use_num, q_node, eq_ex = _make_eq_chain()
+            for _, at_c, st_c, sp_c in eq_ex:
+                think(w, st_c, at=at_c, spots=sp_c)
 
             def _make_eq_update(var_node, target_q):
                 nv = str(r.randint(2, 99))
@@ -7714,15 +7732,13 @@ def t_chat_mem(w):
             # Follow-ups: 3-turn (Chain 1 -> independent Chain 2 -> update Chain 1), OR 2-turn update, OR 2-turn independent chain!
             avoid1 = {ch.upper() for ch in nodes if len(ch) == 1}
             if use_num and w.left >= 280 and r.random() < 0.42:
-                fu2_p, fu2_a, _, _, _, fu2_st, fu2_sp, fu2_at = _make_eq_chain(avoid_ch=avoid1, force_num=False)
-                fu2_ex = [("prompt", fu2_at, fu2_st, fu2_sp)] if fu2_st else []
+                fu2_p, fu2_a, _, _, _, fu2_ex = _make_eq_chain(avoid_ch=avoid1, force_num=False)
                 w.long_followups.append((fu2_p, fu2_a, [], None, fu2_ex))
                 w.long_followups.append(_make_eq_update(nodes[-2], q_node))
             elif use_num and w.left >= 180 and r.random() < 0.45:
                 w.long_followups.append(_make_eq_update(nodes[-2], q_node))
             elif w.left >= 200 and r.random() < 0.40:
-                fu2_p, fu2_a, _, _, _, fu2_st, fu2_sp, fu2_at = _make_eq_chain(avoid_ch=avoid1)
-                fu2_ex = [("prompt", fu2_at, fu2_st, fu2_sp)] if fu2_st else []
+                fu2_p, fu2_a, _, _, _, fu2_ex = _make_eq_chain(avoid_ch=avoid1)
                 w.long_followups.append((fu2_p, fu2_a, [], None, fu2_ex))
             return prompt, say(ans)
 
@@ -8282,7 +8298,7 @@ def _build_prose_sheet(r, w, tok, max_sheet_toks):
     mentors = [cap(x) for x in r.sample([n for n in name_pool if cap(n) not in subjs] or list(name_pool), min(n_subj + 2, len(name_pool)))]
     paras, pos_qas, neg_qas = [], [], []
     subj_meta = []  # (s, c2, missing_preds)
-    present_preds = set()
+    pred_counts = {}
     inv_cands = []  # (key_kind, key_val, q, ans): emit inverse "Who ...?" only when key_val is unique across subjects!
     key_counts = {}
     used_toks = 0
@@ -8364,19 +8380,21 @@ def _build_prose_sheet(r, w, tok, max_sheet_toks):
         for kk, iq, ia in s_inv:
             key_counts[kk] = key_counts.get(kk, 0) + 1
             inv_cands.append((kk, iq, ia))
-        present_preds.update(preds)
+        for p in preds:
+            pred_counts[p] = pred_counts.get(p, 0) + 1
         subj_meta.append((s, c2, missing))
         used_toks += pt
     # Include unique inverse (object -> subject / modifier) queries so retro_bind trains all binding directions!
     uniq_inv = [(iq, ia) for kk, iq, ia in inv_cands if key_counts.get(kk, 0) == 1]
     r.shuffle(uniq_inv)
     pos_qas.extend(uniq_inv[:max(2, len(pos_qas) // 3)])
-    # Adversarial cross-subject unanswerables: prioritize asking subject `s` about predicates that ANOTHER
-    # subject in the same sheet DOES have (including team, prize, pet/color) -> entity-scoped abstention!
+    # Adversarial cross-subject unanswerables: shuffle missing predicates uniformly first (no 0..4 index bias!),
+    # then prioritize 2+-to-1 contrast predicates (`pred_counts[mp] >= 2` on OTHER subjects in the same sheet).
     for s, c2, missing in subj_meta:
-        cross_m = [mp for mp in missing if mp in present_preds]
-        other_m = [mp for mp in missing if mp not in present_preds]
-        for mp in (cross_m + other_m)[:4]:
+        miss_shuf = list(missing)
+        r.shuffle(miss_shuf)
+        miss_shuf.sort(key=lambda mp: pred_counts.get(mp, 0), reverse=True)
+        for mp in miss_shuf[:5]:
             if mp == 0:
                 neg_qas.append((f"When was {s} born?", "it does not say"))
             elif mp == 1:
@@ -8390,7 +8408,8 @@ def _build_prose_sheet(r, w, tok, max_sheet_toks):
             elif mp == 5:
                 neg_qas.append((f"What color was {s}'s pet?", "it does not say"))
             elif mp == 6:
-                neg_qas.append((r.choice((f"What prize did {s} win?", f"Which team did {s} lead?")), "it does not say"))
+                neg_qas.append((f"What prize did {s} win?", "it does not say"))
+                neg_qas.append((f"Which team did {s} lead?", "it does not say"))
             elif mp == 7:
                 neg_qas.append((f"What hobby did {s} enjoy?", "it does not say"))
             elif mp == 8:
@@ -8402,15 +8421,26 @@ def _build_prose_sheet(r, w, tok, max_sheet_toks):
 
 
 _OOV_HEADS = ("word", "term", "note", "guide", "list", "sheet", "book")
+_oov_prefix_cache = {}
 
 
-def _build_oov_def_sheet(r, tok, oov_defs, max_sheet_toks):
-    """Build a cleared-context byte-spelled OOV definition sheet (D231 dry-run):
-    12..26 OOV words (spelled letter-by-letter as byte tokens) paired with concise 100% in-vocab
-    SimpleWiktionary definitions in mixed forward + inverted word orders, plus unseen-OOV misses."""
-    n_want = min(len(oov_defs) - 6, r.randint(12, 26))
-    chosen = r.sample(oov_defs, n_want + 6)
-    entries, absent = chosen[:n_want], chosen[n_want:]
+def _oov_by_prefix(oov_defs):
+    key = (id(oov_defs), len(oov_defs))
+    hit = _oov_prefix_cache.get(key)
+    if hit is not None:
+        return hit
+    by_p = {}
+    for item in oov_defs:
+        w_oov = item[0]
+        if len(w_oov) >= 2 and w_oov[:2].isalpha():
+            by_p.setdefault(w_oov[:2].lower(), []).append(item)
+    prefs = sorted(by_p)
+    wts = [len(by_p[p]) ** 0.5 for p in prefs]
+    _oov_prefix_cache[key] = (by_p, prefs, wts)
+    return _oov_prefix_cache[key]
+
+
+def _oov_format_lines(r, tok, entries, max_sheet_toks):
     lines, kept, used_toks = [], [], 0
     for w_oov, pos, defn in entries:
         body = defn[:-1] if defn.endswith(".") else defn
@@ -8431,6 +8461,33 @@ def _build_oov_def_sheet(r, tok, oov_defs, max_sheet_toks):
         lines.append(ln)
         kept.append((w_oov, pos, defn))
         used_toks += lt
+    return "\n".join(lines), kept
+
+
+def _oov_ask_zero_hint(r, w_oov, allow_ctx=True):
+    """Zero-hint OOV definition query (no sheet/file handle and no standalone 'a'/'I' for swap parity)."""
+    if allow_ctx and r.random() < 0.25:
+        return r.choice((
+            f"The word {w_oov} came up in the text. What does {w_oov} mean?",
+            f"Someone used the term {w_oov}. Define {w_oov}.",
+            f"That note mentions {w_oov}. What is the meaning of {w_oov}?",
+        ))
+    return r.choice((
+        f"What does {w_oov} mean?",
+        f"Define {w_oov}.",
+        f"What is the meaning of {w_oov}?",
+        f"Explain the term {w_oov}.",
+    ))
+
+
+def _build_oov_def_sheet(r, tok, oov_defs, max_sheet_toks):
+    """Build a cleared-context byte-spelled OOV definition sheet (D231 dry-run):
+    12..26 OOV words (spelled letter-by-letter as byte tokens) paired with concise 100% in-vocab
+    SimpleWiktionary definitions in mixed forward + inverted word orders, plus unseen-OOV misses."""
+    n_want = min(len(oov_defs) - 6, r.randint(12, 26))
+    chosen = r.sample(oov_defs, n_want + 6)
+    entries, absent = chosen[:n_want], chosen[n_want:]
+    txt, kept = _oov_format_lines(r, tok, entries, max_sheet_toks)
     pos_qas = []
     for w_oov, pos, defn in kept:
         pos_qas.append((r.choice((f"What does {w_oov} mean?", f"Define {w_oov}.", f"What is the meaning of {w_oov}?")), defn))
@@ -8439,19 +8496,140 @@ def _build_oov_def_sheet(r, tok, oov_defs, max_sheet_toks):
     neg_qas = [(r.choice((f"What does {wa} mean?", f"Define {wa}.")), "it does not say") for wa, _, _ in absent]
     r.shuffle(pos_qas)
     r.shuffle(neg_qas)
-    return r.choice(_OOV_HEADS), "\n".join(lines), pos_qas, neg_qas
+    return r.choice(_OOV_HEADS), txt, pos_qas, neg_qas
+
+
+def _build_oov_prefix_conv(r, max_len, chunk, tok, oov_defs, max_sheet_toks, neg_p=0.38):
+    """Autonomous zero-hint 2-letter prefix OOV dictionary conversation (D232):
+    Memory sets are sharded by 2-letter word prefix (`def_{c0}_{c1}`, e.g. `def_a_s`, uniform 5 tokens across
+    all 676 prefixes). Turn 0 mentions NO sheet name — the model reads the first two byte-spelled letters of the
+    OOV word and autonomously emits `<load>def_{c0}_{c1}<end>`. Supports 1-prefix (65%) and 2-prefix (35%)
+    coexistence plus same-prefix absent-word abstention ('it does not say')."""
+    by_p, prefs, wts = _oov_by_prefix(oov_defs)
+    if not prefs:
+        return None
+    sheet_cap = min(3 * chunk - 1, max_sheet_toks)
+
+    def _make_pref_sheet(pref):
+        head = f"def_{pref[0]}_{pref[1]}"
+        buck = list(by_p[pref])
+        r.shuffle(buck)
+        if len(buck) >= 6:
+            n_abs = min(4, max(2, len(buck) // 4))
+            n_ent = min(len(buck) - n_abs, r.randint(12, 22))
+            entries, absent = buck[:n_ent], buck[n_ent:n_ent + n_abs]
+        elif len(buck) >= 2:
+            entries, absent = buck[:-1], buck[-1:]
+        else:
+            entries, absent = buck, []
+        txt, kept = _oov_format_lines(r, tok, entries, sheet_cap)
+        load_q = (_oov_ask_zero_hint(r, kept[0][0], allow_ctx=True), kept[0][2])
+        pos_rest = []
+        for w_oov, _, defn in kept[1:]:
+            pos_rest.append((_oov_ask_zero_hint(r, w_oov, allow_ctx=True), defn))
+            if r.random() < 0.20:
+                pos_rest.append((f"Which word means: {defn}", w_oov))
+        neg_rest = [(_oov_ask_zero_hint(r, wa, allow_ctx=False), "it does not say") for wa, _, _ in absent]
+        r.shuffle(pos_rest)
+        r.shuffle(neg_rest)
+        return head, txt, load_q, pos_rest, neg_rest
+
+    p1 = r.choices(prefs, weights=wts, k=1)[0]
+    h1, s1, lq1, pos1, neg1 = _make_pref_sheet(p1)
+    sheets = {h1: s1}
+    turns, loads, n = [], {}, 1
+    t0 = _sheet_turn(tok, _LOOKUP_TID, lq1[0], lq1[1], load_head=h1)
+    if n + len(t0.toks) <= max_len:
+        turns.append(t0)
+        loads[h1] = n + t0.loads[0][1]
+        n += len(t0.toks)
+
+    two = len(prefs) >= 2 and r.random() < 0.55
+    pi1 = ni1 = 0
+    if two:
+        for _ in range(r.randint(1, 2)):
+            if ni1 < len(neg1) and (pi1 >= len(pos1) or r.random() < neg_p):
+                q, a = neg1[ni1]
+                ni1 += 1
+                tid = _LOOKUP_MISS_TID
+            elif pi1 < len(pos1):
+                q, a = pos1[pi1]
+                pi1 += 1
+                tid = _LOOKUP_AGAIN_TID
+            else:
+                break
+            t = _sheet_turn(tok, tid, q, a)
+            if n + len(t.toks) > max_len - 80:
+                break
+            turns.append(t)
+            n += len(t.toks)
+
+        p2 = p1
+        for _ in range(12):
+            cand = r.choices(prefs, weights=wts, k=1)[0]
+            if cand != p1:
+                p2 = cand
+                break
+        if p2 != p1:
+            h2, s2, lq2, pos2, neg2 = _make_pref_sheet(p2)
+            t_l2 = _sheet_turn(tok, _LOOKUP_TID, lq2[0], lq2[1], load_head=h2)
+            if n + len(t_l2.toks) <= max_len:
+                sheets[h2] = s2
+                turns.append(t_l2)
+                loads[h2] = n + t_l2.loads[0][1]
+                n += len(t_l2.toks)
+                rem_pos = pos1[pi1:] + pos2
+                rem_neg = neg1[ni1:] + neg2
+                r.shuffle(rem_pos)
+                r.shuffle(rem_neg)
+                pi = ni = 0
+                while n < max_len - 16:
+                    if ni < len(rem_neg) and (pi >= len(rem_pos) or r.random() < neg_p):
+                        q, a = rem_neg[ni]
+                        ni += 1
+                        tid = _LOOKUP_MISS_TID
+                    elif pi < len(rem_pos):
+                        q, a = rem_pos[pi]
+                        pi += 1
+                        tid = _LOOKUP_AGAIN_TID
+                    else:
+                        break
+                    t = _sheet_turn(tok, tid, q, a)
+                    if n + len(t.toks) > max_len:
+                        break
+                    turns.append(t)
+                    n += len(t.toks)
+                return Conv(turns, sheets, loads, tok)
+
+    while n < max_len - 16:
+        if ni1 < len(neg1) and (pi1 >= len(pos1) or r.random() < neg_p):
+            q, a = neg1[ni1]
+            ni1 += 1
+            tid = _LOOKUP_MISS_TID
+        elif pi1 < len(pos1):
+            q, a = pos1[pi1]
+            pi1 += 1
+            tid = _LOOKUP_AGAIN_TID
+        else:
+            break
+        t = _sheet_turn(tok, tid, q, a)
+        if n + len(t.toks) > max_len:
+            break
+        turns.append(t)
+        n += len(t.toks)
+    return Conv(turns, sheets, loads, tok)
 
 
 def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
-    """Four-kind cleared-context fact-sheet memory conversation (D228, D231, v17-t1):
-      Kind 1 (28% with wiki+oov, 32% wiki-only, 70% else): Dense structured 'a is b' sheets (15..115 facts,
+    """Four-kind cleared-context fact-sheet memory conversation (D228, D231, D232, v17-t2):
+      Kind 1 (26% with wiki+oov, 32% wiki-only, 70% else): Dense structured 'a is b' sheets (15..115 facts,
         single- or 2-sheet coexistence) -> `<load>` -> multi-turn recall + hard negative misses ('unknown').
       Kind 2 (26% with wiki, 30% else): Natural Wikipedia-style prose fact sheets (2..5 subjects,
-        diverse word orders + inverse 'Who?' + adj-noun + adversarial cross-subject unanswerables).
-      Kind 3 (34% with wiki+oov, 42% wiki-only): Real Wikipedia sections (SQuAD v2 84%) + FairytaleQA/CoQA
+        diverse word orders + inverse 'Who?' + adj-noun + 2+-to-1 cross-subject contrast unanswerables).
+      Kind 3 (30% with wiki+oov, 42% wiki-only): Real Wikipedia sections (SQuAD v2 84%) + FairytaleQA/CoQA
         prose passages (16%), 50% clean S=1 focus + balanced unanswerables ('it does not say').
-      Kind 4 (12% when oov_defs available): Byte-spelled OOV word definition sheets (SimpleWiktionary,
-        100% in-vocab definitions, mixed forward/inverted orders + OOV misses; D231 dry-run).
+      Kind 4 (18% when oov_defs available): Byte-spelled OOV word definitions (65% autonomous zero-hint
+        2-letter prefix dictionary `def_{c0}_{c1}` w/ 1- & 2-prefix loads + 35% named glossary sheets, D231/D232).
     Every sheet is written in pass-0 via `SLM.write_sets` (zero sheet tokens in the KV attention window)."""
     max_sheet_toks = 4 * chunk - 1
     has_wiki = wiki_sheets is not None and len(wiki_sheets) >= 2
@@ -8459,11 +8637,11 @@ def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
     has_oov = len(oov_defs) >= 40
     mode_u = r.random()
     if has_wiki and has_oov:
-        mode = ("kv" if mode_u < 0.28 else "prose" if mode_u < 0.54 else "oov_def" if mode_u < 0.66 else "wiki")
+        mode = ("kv" if mode_u < 0.26 else "prose" if mode_u < 0.52 else "oov_def" if mode_u < 0.70 else "wiki")
     elif has_wiki:
         mode = ("kv" if mode_u < 0.32 else "prose" if mode_u < 0.58 else "wiki")
     elif has_oov:
-        mode = ("kv" if mode_u < 0.55 else "prose" if mode_u < 0.80 else "oov_def")
+        mode = ("kv" if mode_u < 0.52 else "prose" if mode_u < 0.76 else "oov_def")
     else:
         mode = ("kv" if mode_u < 0.70 else "prose")
 
@@ -8635,13 +8813,17 @@ def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
         return Conv(turns, {h1: s1}, loads, tok)
 
     if mode in ("prose", "oov_def"):
+        if mode == "oov_def" and r.random() < 0.65:
+            conv_pref = _build_oov_prefix_conv(r, max_len, chunk, tok, oov_defs, max_sheet_toks, neg_p=0.38)
+            if conv_pref is not None:
+                return conv_pref
         if mode == "prose":
             w = World(r, 0, tok)
             h1, s1, pos1, neg1 = _build_prose_sheet(r, w, tok, min(3 * chunk - 1, max_sheet_toks))
-            neg_p = 0.36
+            neg_p = 0.44
         else:
             h1, s1, pos1, neg1 = _build_oov_def_sheet(r, tok, oov_defs, min(3 * chunk - 1, max_sheet_toks))
-            neg_p = 0.25
+            neg_p = 0.38
         turns, loads, n = [], {}, 1
         q0, a0 = pos1[0]
         t0 = _sheet_turn(tok, _LOOKUP_TID, _sheet_load_prompt(r, h1, q0, wiki=True), a0, load_head=h1)

@@ -1158,7 +1158,7 @@ def main(argv=None, carried=None):
             n_neg = sum(len(x[3]) for x in wiki_sheets.items)
             n_ex = len(getattr(wiki_sheets, "extra_items", ()))
             n_oov = len(getattr(wiki_sheets, "oov_defs", ()))
-            mix_desc = "28% kv + 26% prose + 34% wiki + 12% oov_def" if n_oov >= 40 else "32% kv + 26% prose + 42% wiki"
+            mix_desc = "26% kv + 26% prose + 30% wiki + 18% oov_def (2-letter prefix + named)" if n_oov >= 40 else "32% kv + 26% prose + 42% wiki"
             print(f"sheet recall (--p-sheet {a.p_sheet:g}): {mix_desc} ({len(wiki_sheets):,} SQuAD2 [{n_pos:,} pos/{n_neg:,} unans] + {n_ex:,} FairytaleQA/CoQA + {n_oov:,} OOV defs)", flush=True)
         else:
             print(f"sheet recall (--p-sheet {a.p_sheet:g}): 100% dense kv_sheet (no wiki_sheets found)", flush=True)
