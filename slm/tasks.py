@@ -965,8 +965,12 @@ def chain(w, multi=False):
     r, pool = w.r, w.open("word", WORDS)
     use_v = bool(w.varied_body and VARIED and r.random() < w.varied_body)
     while True:
-        n = size(r, 3, 10 if len(w.tok) else 4, 22 if len(w.tok) else 0)
+        deep_cap = _room(w) if (REACH > 24 and w.training and _room(w) >= 180 and r.random() < 0.25) else ROOM
+        far_n = min(REACH - 2, 34) if (deep_cap > ROOM and len(w.tok)) else (22 if len(w.tok) else 0)
+        n = size(r, 3, 10 if len(w.tok) else 4, far_n)
         extra = r.randint(2, 4 if len(w.tok) else 2)
+        if not multi and n + extra > len(pool):
+            continue
         atoms = w.things(n + extra, lambda: r.choice(pool), pool) if multi else r.sample(pool, n + extra)
         cut = r.randrange(2, n - 1) if n > 3 and r.random() < 0.4 else n  # the link into atoms[cut] is left out
         runs = [run for run in (atoms[:cut], atoms[cut:n], atoms[n:]) if run]  # atoms linked end to end, 2 or more
@@ -1012,7 +1016,7 @@ def chain(w, multi=False):
                 return prompt, yn(kind.startswith("yes")), kind, path, a
         else:
             prompt = f"{'. '.join(rules)}. {fact}. is {b} true?"
-            if len(w.tok.enc(prompt)) <= ROOM:
+            if len(w.tok.enc(prompt)) <= deep_cap:
                 w._rule_map = rule_map
                 return prompt, yn(kind.startswith("yes")), kind, path, a
 
@@ -1976,7 +1980,9 @@ def deref(w, multi=False, alike=False, varied=False, allow_long=False):
     of either: every miss of theirs on these questions was that."""
     r, short, pool = w.r, w.open("word", LETTERS), w.open("word", WORDS)
     while True:
-        n = size(r, 3, 10 if len(w.tok) else 6, min(24, len(short)) if len(w.tok) else 0)
+        deep_cap = _room(w) if (REACH > 24 and w.training and _room(w) >= 180 and r.random() < 0.25) else ROOM
+        far_n = min(REACH - 2, 34 if multi else len(short)) if (deep_cap > ROOM and len(w.tok)) else (min(24, len(short)) if len(w.tok) else 0)
+        n = size(r, 3, 10 if len(w.tok) else 6, far_n)
         names, val, hops, stmts, ref = w.things(n, lambda: r.choice(short), pool) if multi else r.sample(short, n), {}, {}, [], {}
         stmt_map = {} if varied else None
         for i, v in enumerate(names):
@@ -2009,7 +2015,7 @@ def deref(w, multi=False, alike=False, varied=False, allow_long=False):
                 return prompt, val[q], f"{hops[q]:2d} hops", follow(ref, q), q
         else:
             prompt = f"{'. '.join(stmts)}. {q}?"
-            if len(w.tok.enc(prompt)) <= ROOM:
+            if len(w.tok.enc(prompt)) <= deep_cap:
                 w._deref_map = stmt_map
                 return prompt, val[q], f"{hops[q]:2d} hops", follow(ref, q), q
 
@@ -3588,6 +3594,8 @@ T4_OOV_F = (
     "annika", "calista", "delphine", "elodie", "estelle", "giselle",
     "helena", "isolde", "jovanna", "katrina", "lavinia", "marisol",
     "nadine", "ophelia", "paloma", "ramona", "imogen", "valeria",
+    "beatrix", "fiorina", "noemi", "quinnla", "seraphina", "tatiana",
+    "ursula", "veronika", "winona", "xenia", "yasmin", "zelda",
 )
 T4_OOV_M = (
     "kellan", "dorian", "harlan", "caspian", "leland", "soren",
@@ -3595,6 +3603,8 @@ T4_OOV_M = (
     "alaric", "vaughn", "cedric", "darius", "emilian", "fabian",
     "gideon", "henrik", "ignacio", "alastair", "kieran", "lucian",
     "cassian", "nikolai", "octavio", "desmond", "raphael", "tristan",
+    "bastian", "malcolm", "quentin", "ulric", "weston", "xander",
+    "yves", "zachary", "finley", "joachim", "orion", "pascal",
 )
 T4_OOV_NAMES = frozenset(T4_OOV_F) | frozenset(T4_OOV_M)
 
@@ -4315,7 +4325,7 @@ def t_rules_branch(w):
         people = r.sample(w.open("name", PEOPLE), n_ppl)
         p, q = cap(people[0]), cap(people[1])
         has_q = r.random() < 0.8
-        n_props = 19 if big else 11
+        n_props = 21 if big else 11
         props = r.sample(T4_ADJS, n_props)
         a, b, c, d, e, f, goal = props[:7]
         z0, z1, z2, z3 = props[7:11]
@@ -4547,33 +4557,63 @@ def t_rules_branch(w):
             base_ans = "it does not say"
 
         dist_props = set()
+        add_cycle = big and r.random() < 0.35
         if mode in ("yes_direct", "no_direct") and r.random() < 0.85:
-            # Active & dead-end distractor facts on subject `p`: direct-fact check runs FIRST (2 passes) and HALTS!
+            # Active, dead-end, and explicit 2-cycle distractor facts on subject `p`: trains anti-cycle & ordered backtracking!
             items.append((f"{p} is {z0}.", ("fact", people[0], z0, False)))
-            if r.random() < 0.50:
+            if add_cycle:
+                items.append((fmt_rule("1", (z0,), z2), ("1", (z0,), z2, False)))
+                items.append((fmt_rule("1", (z2,), z0), ("1", (z2,), z0, False)))
+            elif r.random() < 0.50:
                 items.append((fmt_rule("1", (z0,), z2), ("1", (z0,), z2, False)))
             else:
                 items.append((fmt_rule("and", (z0, z1), z2), ("and", (z0, z1), z2, False)))
             dist_props.add(z0)
             if big or r.random() < 0.60:
                 items.append((f"{p} is {z3}.", ("fact", people[0], z3, False)))
+                if big and len(extra_props) >= 8 and r.random() < 0.50:
+                    items.append((fmt_rule("and", (z3, extra_props[7]), extra_props[6]), ("and", (z3, extra_props[7]), extra_props[6], False)))
                 dist_props.add(z3)
-        elif mode in ("yes_1hop", "no_1hop") and r.random() < 0.65:
+        elif mode in ("yes_1hop", "no_1hop") and r.random() < 0.72:
             items.append((f"{p} is {z0}.", ("fact", people[0], z0, False)))
-            items.append((fmt_rule("and", (z0, z1), z2), ("and", (z0, z1), z2, False)))
+            if add_cycle:
+                items.append((fmt_rule("1", (z0,), z2), ("1", (z0,), z2, False)))
+                items.append((fmt_rule("1", (z2,), z0), ("1", (z2,), z0, False)))
+            else:
+                items.append((fmt_rule("and", (z0, z1), z2), ("and", (z0, z1), z2, False)))
             dist_props.add(z0)
             if big:
                 items.append((f"{p} is {z3}.", ("fact", people[0], z3, False)))
+                if len(extra_props) >= 8 and r.random() < 0.45:
+                    items.append((fmt_rule("and", (z3, extra_props[7]), extra_props[6]), ("and", (z3, extra_props[7]), extra_props[6], False)))
                 dist_props.add(z3)
-        elif mode in ("yes_2lvl", "no_neg") and (FIT or REACH) >= 10 and r.random() < 0.55:
+        elif mode in ("yes_2lvl", "no_neg") and (FIT or REACH) >= 10 and r.random() < 0.60:
             items.append((f"{p} is {z0}.", ("fact", people[0], z0, False)))
             items.append((fmt_rule("and", (z0, z1), z2), ("and", (z0, z1), z2, False)))
             dist_props.add(z0)
-        elif mode == "unsaid" and r.random() < 0.55:
-            # Multi-fact dead-end chains on `p` in unprovable theories: teaches clean `'nothing'` halt without cycling!
+            if big and r.random() < 0.40:
+                items.append((f"{p} is {z3}.", ("fact", people[0], z3, False)))
+                dist_props.add(z3)
+        elif mode == "unsaid" and r.random() < 0.70:
+            # Multi-fact dead-end & cyclic branches on `p` in unprovable theories: teaches clean `'nothing'` halt without cycling!
             items.append((f"{p} is {z0}.", ("fact", people[0], z0, False)))
             items.append((fmt_rule("1", (z0,), z2), ("1", (z0,), z2, False)))
+            if add_cycle:
+                items.append((fmt_rule("1", (z2,), z0), ("1", (z2,), z0, False)))
             dist_props.add(z0)
+            if big and r.random() < 0.55:
+                items.append((f"{p} is {z3}.", ("fact", people[0], z3, False)))
+                if len(extra_props) >= 8:
+                    items.append((fmt_rule("and", (z3, extra_props[7]), extra_props[6]), ("and", (z3, extra_props[7]), extra_props[6], False)))
+                dist_props.add(z3)
+        if big and len(extra_props) >= 10 and r.random() < 0.60:
+            # 3rd-4th disjoint base fact on subject `p` (matching ProofWriter's 3-5 facts/entity without rescanning!)
+            z4, z5 = extra_props[8], extra_props[9]
+            items.append((f"{p} is {z4}.", ("fact", people[0], z4, False)))
+            dist_props.add(z4)
+            if r.random() < 0.45:
+                items.append((f"{p} is {z5}.", ("fact", people[0], z5, False)))
+                dist_props.add(z5)
 
         if big and len(extra_props) >= 8:
             p3 = cap(people[2])
@@ -4673,14 +4713,11 @@ def t_rules_branch(w):
 
         p_facts = [(idx, meta[2], meta[3]) for idx, (_, meta) in enumerate(items) if meta[0] == "fact" and meta[1] == people[0]]
         if mode in ("yes_direct", "no_direct"):
-            # 72%: check direct `p is [not] goal` fact FIRST (2-pass fast halt);
-            # 28%: visit dead-end distractor first -> `'nothing X'` -> recover to `p is [not] goal` (prevents `'nothing X'` -> false `'no'`!).
-            if r.random() < 0.72:
+            # 85%: goal-directed direct-fact shortcut (keeps d0 sharp amid 3-5 facts!); 15%: strictly monotonic left-to-right scan (never jumps backward!)
+            if r.random() < 0.85:
                 p_facts.sort(key=lambda x: 0 if x[1] == goal else 1)
-            elif dist_props:
-                p_facts.sort(key=lambda x: 0 if x[1] in dist_props else 1)
-        elif mode != "unsaid" and dist_props and r.random() < 0.78:
-            # 78%: select goal-relevant fact(s) on `p` first; 22%: visit dead-end distractor first and recover!
+        elif mode != "unsaid" and dist_props and r.random() < 0.75:
+            # 75%: winning-fact shortcut (keeps d1 sharp!); 25%: strictly monotonic left-to-right scan over p's facts -> zero backward cycles!
             p_facts.sort(key=lambda x: 1 if x[1] in dist_props else 0)
         p_fact_set = {prop for _, prop, is_neg in p_facts if not is_neg}
         rules_by_prem = {}
@@ -4705,6 +4742,7 @@ def t_rules_branch(w):
                 sp_not = _spot_word(w, prompt, len(prompt) - len(w.q[2]) + m_not.start(), "not")
                 if sp_not:
                     goal_q_spot = (sp_not[0], goal_q_spot[1])
+        seen_cur = set()
         for fi, (f_idx, f_prop, f_neg) in enumerate(p_facts):
             spots.append(end_word(f_idx, f_prop))
             if f_neg:
@@ -4716,6 +4754,7 @@ def t_rules_branch(w):
                 solved = True
                 break
             cur = f_prop
+            seen_cur.add(cur)
             while True:
                 steps.append(cur)
                 if cur == goal:
@@ -4723,7 +4762,7 @@ def t_rules_branch(w):
                     spots.append(NOWHERE if ask_neg else goal_q_spot)
                     solved = True
                     break
-                cand = rules_by_prem.get(cur, [])
+                cand = [x for x in rules_by_prem.get(cur, []) if x[3] not in seen_cur]
                 if not cand:
                     if fi + 1 < len(p_facts):
                         break
@@ -4744,6 +4783,7 @@ def t_rules_branch(w):
                         solved = True
                         break
                     cur = y
+                    seen_cur.add(cur)
                 else:
                     others = [pr for pr in prems if pr != cur]
                     all_ok = True
@@ -4784,6 +4824,7 @@ def t_rules_branch(w):
                         solved = True
                         break
                     cur = y
+                    seen_cur.add(cur)
             if solved:
                 break
 
@@ -5214,7 +5255,7 @@ def t_world_track(w):
             keys = r.sample(COLORS[:8], n_c)
             c_label = {k: f"the {k} {cname}" for k in keys}
         pool = w.open("thing", THINGS)
-        n_items = min(len(pool), n_c * 2 + 8)
+        n_items = min(len(pool), n_c * 2 + 12)
         if n_items < n_c + 4:
             continue
         items = r.sample(pool, n_items)
@@ -5239,7 +5280,7 @@ def t_world_track(w):
             cnt = min(cnt, max(0, len(items) - it_idx - 3))
             sep = ", " if (comma_init and ci < len(keys) - 1) else ". "
             if cnt == 3:
-                xs = items[it_idx:it_idx + 3]
+                xs = sorted(items[it_idx:it_idx + 3])
                 it_idx += 3
                 s = (f"{lbl} {init_verb} the {xs[0]}, the {xs[1]} and the {xs[2]}" if (init_verb == "contains" or r.random() < 0.50) else
                      f"{lbl} {init_verb} the {xs[0]} and the {xs[1]} and the {xs[2]}")
@@ -5249,7 +5290,7 @@ def t_world_track(w):
                     state[k].append((x, si, s.index(f"the {x}") + 4, k_off))
                     item_loc[x] = (k, si, k_off)
             elif cnt == 2:
-                xs = items[it_idx:it_idx + 2]
+                xs = sorted(items[it_idx:it_idx + 2])
                 it_idx += 2
                 s = f"{lbl} {init_verb} the {xs[0]} and the {xs[1]}"
                 si = len(segs)
@@ -5275,9 +5316,13 @@ def t_world_track(w):
                 w_e = "empty" if "empty" in s else "nothing"
                 last_empty[k] = (si, s.index(w_e), w_e)
 
+        init_empty = {k for k in keys if not state[k]}
         spare = list(items[it_idx:])
         touched = set()
-        n_ops = 0 if r.random() < 0.18 else (r.randint(1, 7) if big else r.randint(1, 5))
+        if big and len(w.tok):
+            n_ops = 0 if r.random() < 0.14 else (r.randint(6, 12) if r.random() < 0.48 else r.randint(1, 5))
+        else:
+            n_ops = 0 if r.random() < 0.18 else (r.randint(1, 7) if big else r.randint(1, 5))
         for _ in range(n_ops):
             non_empty = [k for k in keys if state[k]]
             choices = []
@@ -5291,7 +5336,19 @@ def t_world_track(w):
                 dst = r.choice(keys)
                 touched.add(dst)
                 dst_s = cap(c_label[dst]) if numbered and r.random() < 0.5 else c_label[dst]
-                if len(spare) >= 2 and r.random() < 0.30:
+                if len(spare) >= 3 and not state[dst] and r.random() < 0.15:
+                    a0, a1, a2 = spare.pop(0), spare.pop(0), spare.pop(0)
+                    v_p = r.choice(("puts", "puts", "places", "adds", "drops", "sets", "packs", "tucks")) if decl_ops else r.choice(("Put", "Place", "Add", "Drop", "Set", "Pack", "Tuck"))
+                    prep = "to" if v_p.lower().startswith("add") else r.choice(("into", "inside", "in"))
+                    s = f"{act} {v_p} the {a0} and the {a1} and the {a2} {prep} {dst_s}" if decl_ops else f"{v_p} the {a0} and the {a1} and the {a2} {prep} {dst_s}"
+                    si = len(segs)
+                    segs.append((s, ". "))
+                    k_off = s.rindex(dst)
+                    for it in (a0, a1, a2):
+                        state[dst].append((it, si, s.index(f"the {it}") + 4, k_off))
+                        item_loc[it] = (dst, si, k_off)
+                        item_gone.pop(it, None)
+                elif len(spare) >= 2 and r.random() < 0.30:
                     a0, a1 = spare.pop(0), spare.pop(0)
                     v_p = r.choice(("puts", "puts", "places", "adds", "drops", "sets", "packs", "tucks")) if decl_ops else r.choice(("Put", "Place", "Add", "Drop", "Set", "Pack", "Tuck"))
                     prep = "to" if v_p.lower().startswith("add") else r.choice(("into", "inside", "in"))
@@ -5417,7 +5474,7 @@ def t_world_track(w):
                 rem_hist[src] = [("empty", si, v_off, vw, src_off, src)]
                 last_empty[src] = (si, v_off, vw, src_off, src)
 
-        is_long_b = _want_long(w, 0.55 if n_ops <= 2 else 0.25)
+        is_long_b = _want_long(w, 0.55 if n_ops <= 2 else (0.15 if n_ops == 3 else 0.0))
         room_b = room
         want_oow_b = False
         if is_long_b:
@@ -5518,16 +5575,35 @@ def t_world_track(w):
                         NOWHERE,
                     ]))
             answer = yn(yes)
-        else:  # list contents of a container — 65% touched, 35% untouched so `<eot>` learns both mutated & untouched stop!
-            pool_ks = [kk for kk in keys if kk in touched] if (touched and r.random() < 0.65) else keys
-            buckets = {}
-            for kk in pool_ks:
-                buckets.setdefault(min(len(state[kk]), 3), []).append(kk)
-            non_empty_b = [b for b in (1, 2, 3) if b in buckets]
-            if 0 in buckets and (not non_empty_b or r.random() < 0.30):
-                k = r.choice(buckets[0])
+        else:  # list contents of a container — Goldilocks balance: ~28% empty (emptied + untouched) & ~72% non-empty (partial-rem, empty-filled, untouched-amid-ops)
+            part_rem = [kk for kk in keys if rem_hist[kk] and state[kk]]
+            empty_filled = [kk for kk in keys if kk in init_empty and state[kk]]
+            untouched_ne = [kk for kk in keys if kk not in touched and state[kk]]
+            emptied_by_op = [kk for kk in keys if not state[kk] and kk in touched]
+            empty_all = [kk for kk in keys if not state[kk]]
+            pick_roll = r.random()
+            if not want_oow_b and empty_all and pick_roll < 0.32:
+                if n_ops >= 1 and emptied_by_op and r.random() < 0.42:
+                    k = r.choice(emptied_by_op)
+                else:
+                    k = r.choice(empty_all)
+            elif n_ops >= 1 and part_rem and pick_roll < 0.62:
+                multi_pr = [kk for kk in part_rem if len(state[kk]) >= 2]
+                k = r.choice(multi_pr) if (multi_pr and r.random() < 0.55) else r.choice(part_rem)
+            elif n_ops >= 1 and empty_filled and pick_roll < 0.76:
+                k = r.choice(empty_filled)
+            elif n_ops >= 1 and untouched_ne and pick_roll < 0.88:
+                k = r.choice(untouched_ne)
             else:
-                k = r.choice(buckets[r.choice(non_empty_b)])
+                pool_ks = [kk for kk in keys if kk in touched] if (touched and r.random() < 0.65) else keys
+                buckets = {}
+                for kk in pool_ks:
+                    buckets.setdefault(min(len(state[kk]), 3), []).append(kk)
+                non_empty_b = [b for b in (1, 2, 3) if b in buckets]
+                if non_empty_b:
+                    k = r.choice(buckets[r.choice(non_empty_b)])
+                else:
+                    k = r.choice(buckets[0])
             prompt = ask(w, "in c", c_label[k], body=body, capital=0.5)
 
             def _op_span(si_x, v_off_x, vw_x, k_off_x, k_txt_x):
@@ -5535,8 +5611,8 @@ def t_world_track(w):
                 sp1 = _spot_word(w, prompt, starts[si_x] + k_off_x, k_txt_x)
                 return (sp0[0], sp1[1]) if (sp0 and sp1 and sp0[0] <= sp1[1]) else sp0
 
-            held_items = state[k]
-            rems = rem_hist[k][-2:]
+            held_items = sorted(state[k], key=lambda x: x[0])
+            rems = rem_hist[k][-3:] if (REACH > STEPS and len(rem_hist[k]) >= 3) else rem_hist[k][-2:]
             if not held_items:
                 le = last_empty[k]
                 answer = "nothing"
@@ -5551,8 +5627,16 @@ def t_world_track(w):
                     si, w_off, w_txt = le
                     chains.append((0, [k, "nothing"], [_spot_word(w, prompt, starts[si] + w_off, w_txt, strip_cap=True), NOWHERE]))
             else:
+                def _add_spot(x_ent):
+                    it_nm, si_x, it_off_x, k_off_x = x_ent
+                    sp_it = _spot_word(w, prompt, starts[si_x] + it_off_x, it_nm)
+                    if k_off_x > it_off_x:
+                        sp_k = _spot_word(w, prompt, starts[si_x] + k_off_x, k)
+                        if sp_it and sp_k and sp_it[0] <= sp_k[1]:
+                            return (sp_it[0], sp_k[1])
+                    return sp_it
                 answer = " and ".join(f"the {x[0]}" for x in held_items)
-                item_spots = [_spot_word(w, prompt, starts[x[1]] + x[2], x[0]) for x in held_items]
+                item_spots = [_add_spot(x) for x in held_items]
                 # Mutation-aware trace at token 0: explicitly eliminate recent removals/empties on container `k` before first survivor!
                 steps0, spots0 = [k], []
                 for tag_txt, r_si, r_voff, r_vw, r_koff, r_ktxt in rems:
@@ -5609,7 +5693,7 @@ def t_world_track(w):
                 r.shuffle(other_ks)
                 for k2 in other_ks[:(3 if w.left >= 760 else 2)]:
                     fq2 = f"What does {c_label[k2]} contain?"
-                    h2 = state[k2]
+                    h2 = sorted(state[k2], key=lambda x: x[0])
                     fa2 = "nothing" if not h2 else " and ".join(f"the {x[0]}" for x in h2)
                     w.long_followups.append((fq2, fa2, None, None))
         for at, steps, spots in chains:
@@ -5634,11 +5718,21 @@ def t_grid_steps(w):
         card = r.random() < 0.18
         dmap = T4_DIRS_CARD if card else T4_DIRS_REL
         if len(w.tok):
-            max_h = 8 if (room >= 150 and REACH > STEPS) else 6
-            hops = 1 if r.random() < 0.32 else size(r, 2, 3, max_h)
+            max_h = min(15, (REACH - 1) // 2) if REACH > STEPS else 3
+            if REACH >= 32 and room >= 150 and max_h >= 14:
+                hops = r.choices((1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14),
+                                 (15, 14, 14, 12, 10, 8, 7, 5, 4, 4, 2, 2, 2, 1))[0]
+            elif REACH > STEPS and room >= 150 and max_h >= 10:
+                hops = r.choices((1, 2, 3, 4, 5, 6, 7, 8, 9, 10), (16, 15, 15, 13, 11, 9, 7, 6, 4, 4))[0]
+            elif REACH > STEPS and max_h >= 6:
+                hs = tuple(range(2, min(max_h, 8) + 1))
+                ws = (22, 22, 18, 14, 10, 8, 6)[:len(hs)]
+                hops = 1 if r.random() < 0.25 else r.choices(hs, ws)[0]
+            else:
+                hops = 1 if r.random() < 0.30 else size(r, 2, 3, max(3, max_h))
         else:
             hops = 2
-        n_dist = 1 if hops >= 6 else (4 if (room >= 150 and hops <= 3) else (3 if hops <= 2 else 2))
+        n_dist = (2 if (room >= 150 and hops <= 7) else 1) if hops >= 4 else (4 if (room >= 150 and hops <= 3) else (3 if hops <= 2 else 2))
         ent_roll = r.random()
         if ent_roll < 0.50 and SPLIT != "held":
             ent_mode = "letter"
@@ -5675,7 +5769,7 @@ def t_grid_steps(w):
         ok = True
         for i in range(hops):
             x, y = coords[-1]
-            pool_d = T4_DIR_STEPS[:4] if (hops >= 3 and r.random() < 0.65) else T4_DIR_STEPS
+            pool_d = T4_DIR_STEPS[:4] if (hops >= 3 and r.random() < 0.35) else T4_DIR_STEPS
             cands = [(dx, dy) for dx, dy in pool_d if 1 <= x + dx <= 9 and 1 <= y + dy <= 9]
             if not cands:
                 ok = False
@@ -5695,10 +5789,12 @@ def t_grid_steps(w):
             d_sp = d.replace("-", " ")
             st = r.random()
             v_leads = ("sits", "lies", "rests", "stands", "is set", "stays", "waits", "is kept", "is found", "appears")
-            # Clock-face idiom (18% when relative) — always keeps `a` BEFORE `hr` BEFORE `b` for orientation pointers!
-            if not card and st < 0.18:
+            # Clock-face idiom (20% when relative, including center-first and between-hour diagonal marks)
+            if not card and st < 0.20:
                 hr = r.choice(T4_CLOCK_DIR[(dx, dy)])
-                cf = r.randrange(8)
+                a_low = obj_lbl(a_raw)
+                a_low_in = len(a_low) - len(a_raw)
+                cf = r.randrange(10 if (dx != 0 and dy != 0) else 9)
                 if cf == 0:
                     s = f"{a_s} sits at the {hr}:00 spot from {b_s}."
                     return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index(f"{hr}:00"), hr
@@ -5720,15 +5816,27 @@ def t_grid_steps(w):
                 if cf == 6:
                     s = f"{a_s} is found at the {hr}:00 mark from {b_s}."
                     return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index(f"{hr}:00"), hr
-                s = f"{a_s} appears at {hr} o'clock relative to {b_s}."
-                return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index(f"{hr} o'clock"), hr
-            # Compound axis-split diagonals (28% when relative diagonal) — point at the LAST direction word
-            # (causally complete after `pre` blocks, so `place[p0]` encodes BOTH axes; `--point-ctx` adds `p0-1` too!)
-            if not card and dx != 0 and dy != 0 and st < 0.44:
+                if cf == 7:
+                    s = f"{a_s} appears at {hr} o'clock relative to {b_s}."
+                    return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index(f"{hr} o'clock"), hr
+                if cf == 8:
+                    s = f"With {b_s} at the clock center, {a_low} sits at {hr} o'clock."
+                    return s, s.index(f", {a_low} sits") + 2 + a_low_in, 5 + b_in_s, s.rindex(f"at {hr} o'clock") + 3, hr
+                h1, h2 = r.choice({
+                    (1, 1): (("1", "2"), ("2", "3")),
+                    (1, -1): (("4", "5"), ("3", "5")),
+                    (-1, -1): (("7", "8"), ("6", "8")),
+                    (-1, 1): (("10", "11"), ("9", "11")),
+                }[(dx, dy)])
+                s = f"With {b_s} at the clock center, {a_low} rests between {h1} and {h2}."
+                bet = f"between {h1} and {h2}"
+                return s, s.index(f", {a_low} rests") + 2 + a_low_in, 5 + b_in_s, s.rindex(bet), bet
+            # Compound axis-split diagonals (including split-around-anchor where `b` sits between vertical and horizontal axes!)
+            if not card and dx != 0 and dy != 0 and st < 0.50:
                 v_w = r.choice(("up", "above")) if dy > 0 else r.choice(("down", "below"))
                 h_w = "right" if dx > 0 else "left"
                 v_lead = r.choice(v_leads)
-                df = r.randrange(7)
+                df = r.randrange(10)
                 if df == 0:
                     s = f"{a_s} sits diagonally {v_w} and {h_w} from {b_s}."
                     dw, d_off = h_w, s.rindex(f"and {h_w} from") + 4
@@ -5747,14 +5855,32 @@ def t_grid_steps(w):
                 elif df == 5:
                     s = f"{a_s} {v_lead} {v_w} and toward the {h_w} from {b_s}."
                     dw, d_off = h_w, s.rindex(f"the {h_w} from") + 4
+                elif df == 6:
+                    if r.random() < 0.5:
+                        s = f"{a_s} sits at a 45 degree angle {v_w} and {h_w} from {b_s}."
+                        dw, d_off = h_w, s.rindex(f"and {h_w} from") + 4
+                    else:
+                        s = f"{a_s} sits at a 45 degree angle {h_w} and {v_w} from {b_s}."
+                        dw, d_off = v_w, s.rindex(f"and {v_w} from") + 4
+                elif df == 7:
+                    v_prep = "above" if dy > 0 else "below"
+                    s = f"{a_s} lies {v_prep} {b_s} and off to the {h_w} of {b_s}."
+                    return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.rindex(f"the {h_w} of") + 4, h_w
+                elif df == 8:
+                    v_prep = "above" if dy > 0 else "below"
+                    s = f"{a_s} sits diagonally {v_prep} {b_s} toward the {h_w}."
+                    return s, a_in_s, s.index(b_s, len(a_s)) + b_in_s, s.rindex(f"the {h_w}.") + 4, h_w
                 else:
-                    s = f"{a_s} sits at a 45 degree angle {v_w} and {h_w} from {b_s}."
-                    dw, d_off = h_w, s.rindex(f"and {h_w} from") + 4
+                    v_prep = "above" if dy > 0 else "below"
+                    s = f"{a_s} stands {h_w} of {b_s} and {v_prep} {b_s}."
+                    return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.rindex(f"and {v_prep} ") + 4, v_prep
                 return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, d_off, dw
-            # Vertical / horizontal natural idioms (22% when relative orthogonal)
-            if not card and (dx == 0 or dy == 0) and st < 0.38:
+            # Vertical / horizontal natural idioms (including vertical column pairs alongside horizontal row pairs!)
+            if not card and (dx == 0 or dy == 0) and st < 0.42:
+                a_low = obj_lbl(a_raw)
+                a_low_in = len(a_low) - len(a_raw)
                 if dy == 1:
-                    vf = r.randrange(5)
+                    vf = r.randrange(6)
                     if vf == 0:
                         s = f"{a_s} rests on top of {b_s}."
                         return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("top", len(a_s)), "top"
@@ -5767,10 +5893,13 @@ def t_grid_steps(w):
                     if vf == 3:
                         s = f"{a_s} stays directly over {b_s}."
                         return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("over", len(a_s)), "over"
-                    s = f"{a_s} waits on top of {b_s}."
-                    return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("top", len(a_s)), "top"
+                    if vf == 4:
+                        s = f"{a_s} waits on top of {b_s}."
+                        return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("top", len(a_s)), "top"
+                    s = f"{a_s} and {b_s} share a column, with {a_low} on top and {b_s} at the bottom."
+                    return s, s.index(f"with {a_low} on top") + 5 + a_low_in, s.rindex(f"and {b_s} at") + 4 + b_in_s, s.rindex("bottom"), "bottom"
                 if dy == -1:
-                    vf = r.randrange(5)
+                    vf = r.randrange(6)
                     if vf == 0:
                         s = f"{a_s} rests right under {b_s}."
                         return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("under", len(a_s)), "under"
@@ -5783,10 +5912,11 @@ def t_grid_steps(w):
                     if vf == 3:
                         s = f"{a_s} stays directly beneath {b_s}."
                         return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("beneath", len(a_s)), "beneath"
-                    s = f"{a_s} lies directly under {b_s}."
-                    return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("under", len(a_s)), "under"
-                a_low = obj_lbl(a_raw)
-                a_low_in = len(a_low) - len(a_raw)
+                    if vf == 4:
+                        s = f"{a_s} lies directly under {b_s}."
+                        return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, s.index("under", len(a_s)), "under"
+                    s = f"{a_s} and {b_s} line up vertically, with {b_s} on top and {a_low} at the bottom."
+                    return s, s.rindex(f"and {a_low} at") + 4 + a_low_in, s.index(f"with {b_s} on top") + 5 + b_in_s, s.rindex("bottom"), "bottom"
                 hf = r.randrange(4)
                 if hf == 0:
                     s = f"{a_s} and {b_s} share a row, with {a_low} directly {d} from {b_s}."
@@ -5807,8 +5937,18 @@ def t_grid_steps(w):
                 a_off = s.index(f"with {a_low} {d}") + 5 + a_low_in
                 b_off = len(s) - 1 - len(b_s) + b_in_s
                 return s, a_off, b_off, s.rindex(f" {d} from") + 1, d
-            # Prepositional / unhyphenated phrasing (30%) — point at causally-complete LAST direction word (`last_d`)!
+            # Prepositional / unhyphenated phrasing & pronoun back-reference (`b rests there, and a sits ... of it`)
             last_d = d_sp.split()[-1]
+            if not card and st < 0.54:
+                b_cap_s = subj_lbl(b_raw)
+                b_cap_in = len(b_cap_s) - len(b_raw)
+                a_low = obj_lbl(a_raw)
+                a_low_in = len(a_low) - len(a_raw)
+                if d in ("above", "below"):
+                    s = f"{b_cap_s} rests over there, and {a_low} sits straight {d} it."
+                    return s, s.index(f"and {a_low} sits") + 4 + a_low_in, b_cap_in, s.rindex(f"straight {d} it") + 9, d
+                s = f"{b_cap_s} is set down there, and {a_low} lies {d_sp} of it."
+                return s, s.index(f"and {a_low} lies") + 4 + a_low_in, b_cap_in, s.rindex(f" {d_sp} of it") + 1 + len(d_sp) - len(last_d), last_d
             if st < 0.70:
                 v_lead = r.choice(v_leads)
                 if d in ("above", "below"):
@@ -5835,8 +5975,11 @@ def t_grid_steps(w):
                     s = f"{a_s} {v_lead} in the {d_sp} spot from {b_s}."
                     d_off = s.index(f"the {d_sp} spot", len(a_s)) + 4 + len(d_sp) - len(last_d)
                 else:
-                    s = f"{a_s} {v_lead} just {d_sp} from {b_s}."
-                    d_off = s.index(f"just {d_sp} from", len(a_s)) + 5 + len(d_sp) - len(last_d)
+                    s = r.choice((
+                        f"{a_s} {v_lead} just {d_sp} from {b_s}.",
+                        f"{a_s} shows {d_sp} to {b_s}.",
+                    ))
+                    d_off = (s.index(f"shows {d_sp} to", len(a_s)) + 6 if "shows " in s else s.index(f"just {d_sp} from", len(a_s)) + 5) + len(d_sp) - len(last_d)
                 return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, d_off, last_d
             # Standard direct phrasing — causally-complete LAST direction word (`last_d`)!
             if d in ("above", "below"):
@@ -5964,10 +6107,11 @@ def t_grid_steps(w):
             sp_d = _spot_word(w, prompt, starts[si] + d_off, dw)
             x0, y0 = coords[i]
             x1, y1 = coords[i + 1]
-            # Pass 2*i: forward -> (dir_last, u); inverse -> (u, dir_last)
+            # Order-safe span covering both anchor `u` and direction token `d` regardless of clause order
             steps.append(f"{x0}{y0}")
             if sp_u and sp_d:
-                spots.append((sp_u[0], sp_d[1]) if inv else (sp_d[0], sp_u[1]))
+                lo_s, hi_s = (sp_u, sp_d) if sp_u[0] <= sp_d[0] else (sp_d, sp_u)
+                spots.append((lo_s[0], hi_s[1]))
             else:
                 spots.append(None)
             steps.append(f"{x1}{y1}")
@@ -6030,13 +6174,20 @@ def t_rel_compose(w):
         return two if len(w.tok.enc(two)) <= SLOTS else low[0]
 
     while True:
-        max_h = 8 if (room >= 150 and REACH > STEPS) else 4
+        max_h = min(15, (REACH - 1) // 2) if REACH > STEPS else 3
         if not len(w.tok):
             hops = 2
-        elif room >= 150 and REACH > STEPS:
-            hops = r.choices((2, 3, 4, 5, 6, 7), (22, 26, 22, 16, 9, 5))[0]
+        elif REACH >= 32 and room >= 150 and max_h >= 12:
+            hops = r.choices((2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12),
+                             (20, 22, 18, 13, 9, 6, 4, 3, 2, 2, 1))[0]
+        elif room >= 150 and REACH > STEPS and max_h >= 10:
+            hops = r.choices((2, 3, 4, 5, 6, 7, 8, 9, 10), (20, 22, 18, 13, 9, 6, 4, 4, 4))[0]
+        elif REACH > STEPS and max_h >= 6:
+            hs = tuple(range(2, min(max_h, 7) + 1))
+            ws = (24, 24, 20, 14, 10, 8)[:len(hs)]
+            hops = r.choices(hs, ws)[0]
         else:
-            hops = size(r, 2, 3, max_h)
+            hops = size(r, 2, 3, max(3, max_h))
         gendered = (SPLIT != "held") and (not len(w.tok) or r.random() < 0.80)
         use_oov = len(w.tok) > 5000 and r.random() < 0.50
         n_dist = 1 if hops >= 6 else (r.choice((1, 2, 3)) if room >= 150 else r.choice((1, 2)))
@@ -6067,8 +6218,8 @@ def t_rel_compose(w):
             cand0 = _pop_oov(oov_m if g0 == "m" else oov_f) if (use_oov and r.random() < 0.35) else None
             anchor_low = cand0 if cand0 is not None else pool_n.pop()
 
-        # 36% on 2..3 hops: start from a 2nd-order kinship relation (`grandson`, `uncle`, `grandfather`, ...) as input edge!
-        if hops <= 3 and r.random() < 0.36:
+        # 24% on 2..3 hops: start from a 2nd-order kinship relation (`grandson`, `uncle`, `grandfather`, ...) as input edge
+        if hops <= 3 and r.random() < 0.24:
             e1 = r.choice(ext_edges)
         else:
             valid_e1 = [e for e in base_edges if not (e == "husband" and g0 == "m") and not (e == "wife" and g0 == "f")]
@@ -6076,18 +6227,39 @@ def t_rel_compose(w):
         edges = [e1]
         rels = [e1]
         ok = True
+        sink_rels = ("grandfather", "grandmother", "grandson", "granddaughter", "nephew", "niece")
         for h in range(1, hops):
             cur = rels[-1]
             cands = list(out_edges.get(cur, []))
             if h == 1 and cur in ("son", "daughter"):
                 cands.append(("mother", "wife") if g0 == "m" else ("father", "husband"))
+            # Forbid impossible consecutive spouse chains (`A's wife B, B's husband C, C's wife D...`)
+            if edges[-1] in ("husband", "wife"):
+                cands = [(e, nxt) for e, nxt in cands if e not in ("husband", "wife")]
             if h < hops - 1:
-                cands = [(e, nxt) for e, nxt in cands if "-" not in nxt]
+                # Avoid trapping deep walks in `-in-law` or `grand*` spouse-only sinks before the final hop
+                cands = [(e, nxt) for e, nxt in cands if "-" not in nxt and nxt not in ("grandfather", "grandmother")]
+                non_sink = [(e, nxt) for e, nxt in cands if nxt not in sink_rels]
+                if non_sink and r.random() < 0.92:
+                    cands = non_sink
             if not cands:
                 ok = False
                 break
-            inlaw_c = [(e, nxt) for e, nxt in cands if "-" in nxt] if h == hops - 1 else []
-            e_next, r_next = r.choice(inlaw_c) if (inlaw_c and r.random() < 0.35) else r.choice(cands)
+            if h == hops - 1:
+                inlaw_c = [(e, nxt) for e, nxt in cands if "-" in nxt]
+                plain_c = [(e, nxt) for e, nxt in cands if "-" not in nxt]
+                if inlaw_c and r.random() < 0.12:
+                    e_next, r_next = r.choice(inlaw_c)
+                else:
+                    pool_f = plain_c or cands
+                    non_grand = [(e, nxt) for e, nxt in pool_f if not nxt.startswith("grand")]
+                    grand_c = [(e, nxt) for e, nxt in pool_f if nxt.startswith("grand")]
+                    if non_grand and grand_c:
+                        e_next, r_next = r.choice(non_grand if r.random() < 0.80 else grand_c)
+                    else:
+                        e_next, r_next = r.choice(pool_f)
+            else:
+                e_next, r_next = r.choice(cands)
             edges.append(e_next)
             rels.append(r_next)
         if not ok:
@@ -6137,6 +6309,10 @@ def t_rel_compose(w):
                     or gendered or (names_low[0] in T4_OOV_NAMES))
 
         def fmt_prose(sa, sb, ga, srel):
+            # 22% colloquial kinship aliases (`dad`/`mom`/`grandpa`/`grandma`) in natural prose; pointer still targets alias!
+            colloq = {"father": "dad", "mother": "mom", "grandfather": "grandpa", "grandmother": "grandma"}
+            if srel in colloq and r.random() < 0.22:
+                srel = colloq[srel]
             pron = "his" if ga == "m" else "her"
             pl = r.choice(T4_PLACES)
             ml = r.choice(T4_MEALS)
@@ -6268,6 +6444,14 @@ def t_rel_compose(w):
                 pl = r.choice(T4_PLACES)
                 dy = r.choice(T4_DAYS)
                 ml = r.choice(T4_MEALS)
+                if gendered and ir1 in ("son", "daughter") and r2 in ("son", "daughter") and r.random() < 0.35:
+                    if r.random() < 0.5:
+                        s = f"{m_c} has two children, {u_c} and {v_c}."
+                    else:
+                        s = f"{m_c}'s children, {u_c} and {v_c}, {act}."
+                    sent_items.append((s, [(i, u_c, m_c, "children"), (i + 1, m_c, v_c, "children")]))
+                    i += 2
+                    continue
                 mf = r.randrange(7)
                 if mf == 0:
                     s = f"{m_c}'s {ir1}, {u_c}, and {pron_m} {r2}, {v_c}, {act}."
@@ -6414,8 +6598,8 @@ def t_rel_compose(w):
 
         if all(spots) and fits(len(steps)):
             think(w, steps, spots=spots)
-            if hops <= 3 and len(w.tok) and answer.split("-")[0] in ("father", "mother", "son", "daughter"):
-                # Supervise token 1 (`<eot>` vs `-` for `-in-law`) so plain vs `-in-law` never confuses after token 0!
+            if hops <= 4 and len(w.tok) and answer.split("-")[0] in ("father", "mother", "son", "daughter"):
+                # Supervise token 1 (`<eot>` vs `-` for `-in-law`) with balanced plain >> -in-law prior
                 think(w, steps, at=1, spots=spots)
             return prompt, say(answer)
         if not len(w.tok):

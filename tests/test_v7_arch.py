@@ -683,3 +683,34 @@ def test_v13_point_span_mono_basis_parity_and_grads():
     loss.backward()
     for nm in ("aim_span.weight", "aim_span.bias"):
         assert dict(m_mono.named_parameters())[nm].grad.abs().sum().item() > 0.0, nm
+
+
+def test_v16_t3_no_story_says_leaves_says_unsupervised_on_rest():
+    """Verify `--no-story-says` path (`thoughts=None` on `rest=True`):
+    1. `stats['says'] == 0.0` and `says.weight.grad is None` / `says.bias.grad is None`.
+    2. Token and halt losses match legacy `thoughts=-1` identically (`< 1e-12`)."""
+    c = _tiny_cfg(point=24, point_ctx=True, aim_mlp=16, point_pos=True, point_pos_cap=1.5, point_span=True)
+    m = SLM(c).double()
+    idx, weight, think, thoughts, points = _sample_batch()
+    calm = torch.ones_like(think)
+    empty_th = torch.full_like(thoughts, -1)
+    empty_pt = torch.full_like(points, -1)
+    m.zero_grad(set_to_none=True)
+    torch.manual_seed(201)
+    l_on, st_on = m.loss(idx, weight, think, p_seq=0.0, p_think=0.0, calm=calm, rest=True,
+                         thoughts=empty_th, points=empty_pt, fed_rows=torch.zeros(0, 3, dtype=torch.long),
+                         point_rows=torch.zeros(0, 3, dtype=torch.long))
+    l_on.backward()
+    assert st_on["says"].item() > 0.0
+    assert m.says.weight.grad is not None and m.says.bias.grad is not None
+
+    m.zero_grad(set_to_none=True)
+    torch.manual_seed(201)
+    l_off, st_off = m.loss(idx, weight, think, p_seq=0.0, p_think=0.0, calm=calm, rest=True,
+                           thoughts=None, points=empty_pt, fed_rows=torch.zeros(0, 3, dtype=torch.long),
+                           point_rows=torch.zeros(0, 3, dtype=torch.long))
+    l_off.backward()
+    assert st_off["says"].item() == 0.0
+    assert m.says.weight.grad is None and m.says.bias.grad is None
+    assert abs(st_off["tok"].item() - st_on["tok"].item()) < 1e-12
+    assert abs(st_off["halt"].item() - st_on["halt"].item()) < 1e-12

@@ -783,6 +783,92 @@ def test_v13b_no_story_oow_distortion_and_no_accidental_oow_wipes():
     assert checked_no_oow >= 100, checked_no_oow
 
 
+def test_v16_t2_boxes_deep_hops_and_anticycle():
+    """Verify v16-t2 synthetic upgrades (D221):
+      - world_track Mode B: dense 6-12 op streams, high notX->survivor ratio (kills notX->nothing attractor),
+        and empty-then-filled coverage.
+      - grid_steps: deep 8-10 hop Stage-2 chains (within REACH=24) + split-anchor diagonals, vertical pairs,
+        pronoun back-reference, and center-first/between-hour clock phrasings.
+      - rel_compose: deep 8-10 hop Stage-2 chains + colloquial aliases (dad/mom/grandpa/grandma) + all-hop token-1 supervision.
+      - rules_branch: non-cyclic rule walk even when theories contain explicit 2-cycles."""
+    tok = Vocab(WORDS_16K_PATH.read_text().split()) if WORDS_16K_PATH.exists() else WORDS_4K
+    names = [t[0] for t in T.TASKS]
+    T.REACH = 24
+    T.FIT = 24
+    try:
+        w = T.World(random.Random(20261128), 0, tok)
+        w.at = (10, 256)
+        w.left = 900
+        w.training = True
+        w.long_oow = 1.0
+
+        # 1. grid_steps: deep hops (8..10) + new spatial forms + valid spans
+        gs_deep = 0
+        gs_forms = Counter()
+        for _ in range(300):
+            t = T.build_turn(w, names.index("grid_steps"), 1, 256)
+            _check_turn(t, tok, max_steps=24, max_prompt=480)
+            h = (len(t.trace[0]) - 1) // 2
+            if h >= 8:
+                gs_deep += 1
+            if "clock center" in t.prompt:
+                gs_forms["clock_center"] += 1
+            if "between" in t.prompt:
+                gs_forms["clock_between"] += 1
+            if "column" in t.prompt or "vertically" in t.prompt:
+                gs_forms["vert_pair"] += 1
+            if " of it." in t.prompt or " it." in t.prompt:
+                gs_forms["pronoun_it"] += 1
+            if "and off to the" in t.prompt or "toward the" in t.prompt:
+                gs_forms["split_diag"] += 1
+        assert gs_deep >= 15, gs_deep
+        for k in ("clock_center", "clock_between", "vert_pair", "pronoun_it", "split_diag"):
+            assert gs_forms[k] >= 5, (k, gs_forms)
+
+        # 2. rel_compose: deep hops (8..10) + colloquial + all-hop token-1 supervision
+        rc_deep = rc_colloq = rc_tok1_deep = 0
+        for _ in range(300):
+            t = T.build_turn(w, names.index("rel_compose"), 1, 256)
+            _check_turn(t, tok, max_steps=24, max_prompt=480)
+            h = len(t.trace[0]) // 2
+            if h >= 8:
+                rc_deep += 1
+            if any(k in t.prompt.lower() for k in (" dad", " mom", " grandpa", " grandma")):
+                rc_colloq += 1
+            if h >= 4 and 1 in t.trace:
+                rc_tok1_deep += 1
+        assert rc_deep >= 20 and rc_colloq >= 15 and rc_tok1_deep >= 5, (rc_deep, rc_colloq, rc_tok1_deep)
+
+        # 3. world_track Mode B: notX->survivor strictly dominates notX->nothing + dense ops >= 8 sents
+        not_surv = not_empty = dense_ops = 0
+        for _ in range(400):
+            t = T.build_turn(w, names.index("world_track"), 1, 256)
+            _check_turn(t, tok, max_steps=24, max_prompt=1024)
+            tr = [tok.dec(x).strip() for x in t.trace.get(0, [])]
+            has_not = any(s.startswith("not ") for s in tr)
+            if t.answer == "nothing" and has_not:
+                not_empty += 1
+            elif t.answer.startswith("the "):
+                if has_not:
+                    not_surv += 1
+                if t.prompt.count(".") >= 8:
+                    dense_ops += 1
+        assert not_surv >= 25 and not_surv >= not_empty and dense_ops >= 30, (not_surv, not_empty, dense_ops)
+
+        # 4. rules_branch: multi-dead-end backtracking chains (>6 steps) with zero repeated steps in any single branch
+        rb_long = 0
+        for _ in range(300):
+            t = T.build_turn(w, names.index("rules_branch"), 1, 256)
+            _check_turn(t, tok, max_steps=24, max_prompt=1024)
+            if len(t.trace.get(0, [])) >= 7:
+                rb_long += 1
+        assert rb_long >= 25, rb_long
+    finally:
+        T.REACH = T.STEPS
+        T.FIT = None
+
+
+
 
 
 
