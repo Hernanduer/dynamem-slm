@@ -28,7 +28,7 @@ if str(ROOT / "build/wt-main") not in sys.path and not Path("slm").is_dir():
     sys.path.insert(0, str(ROOT / "build/wt-main"))
 
 from slm.model import load
-from slm.stories import Corpus, marked
+from slm.stories import Corpus, WikiSheets, marked
 from slm.tasks import ATTRS, COLORS, NAMES, PEOPLE, THINGS, World, pack_sheets
 from slm.tok import ASST, BOS, END, EOT, LOAD, PAD, RES, USER
 
@@ -142,6 +142,30 @@ def build_wiki_cases(tok, n_sections=24, max_qs=6, seed=77):
     return cands[:n_sections]
 
 
+def build_oov_def_cases(tok, n_sheets=12, n_words=16, n_ask=6, n_miss=2, seed=231):
+    """Build cleared-context sheets of HELD-OUT byte-spelled OOV words paired with 100% in-vocab definitions (D231)."""
+    held = list(WikiSheets.load_oov_defs(tok, "held"))
+    if len(held) < n_words + n_miss:
+        return []
+    rng = random.Random(seed)
+    cases = []
+    for si in range(n_sheets):
+        chosen = rng.sample(held, n_words + n_miss)
+        entries, absent = chosen[:n_words], chosen[n_words:]
+        lines = []
+        for idx_e, (w_oov, pos, defn) in enumerate(entries):
+            body = defn[:-1] if defn.endswith(".") else defn
+            if idx_e % 4 == 3 and body.startswith(("A ", "An ", "The ", "To ")) and w_oov not in body.lower():
+                lines.append(f"{body} is called {w_oov}.")
+            else:
+                lines.append(f"{w_oov} ({pos}): {defn}")
+        ask_entries = [entries[int(k * len(entries) / n_ask)] for k in range(n_ask)]
+        qs = [(f"What does {w_oov} mean?", defn, True) for w_oov, _, defn in ask_entries]
+        qs += [(f"What does {wa} mean?", "it does not say", False) for wa, _, _ in absent]
+        cases.append({"head": rng.choice(("word", "term", "note", "guide", "list", "sheet")), "sheet": "\n".join(lines), "qs": qs})
+    return cases
+
+
 @torch.no_grad()
 def eval_sheet_cases(model, dev, cases, sweeps=1, overlay=True, kind="kv"):
     """Teacher-forced exact/NLL + top-1 token accuracy on cleared-context `<load>` sheet conversations."""
@@ -247,6 +271,18 @@ def main():
     print(f"    1-sweep: exact={w1['pos_exact']:5.1f}% tok={w1['pos_tok']:5.1f}% nll={w1['pos_nll']:.3f} | unans={w1['neg_exact']}% (nll={w1['neg_nll']})")
     print(f"    4-sweep: exact={w4['pos_exact']:5.1f}% tok={w4['pos_tok']:5.1f}% nll={w4['pos_nll']:.3f} | unans={w4['neg_exact']}% (nll={w4['neg_nll']})")
     print(f"    off    : exact={woff['pos_exact']:5.1f}% tok={woff['pos_tok']:5.1f}% nll={woff['pos_nll']:.3f} (dM_nll_gain: 1s={w1['pos_nll']-woff['pos_nll']:+.3f}, 4s={w4['pos_nll']-woff['pos_nll']:+.3f})")
+
+    ocases = build_oov_def_cases(m.tok)
+    if ocases:
+        print("\n--- [Kind 3: Held-Out Byte-Spelled OOV Definitions (15% unseen OOV split, cleared context <load>)] ---")
+        o1 = eval_sheet_cases(m, a.dev, ocases, sweeps=1, overlay=True, kind="wiki")
+        o4 = eval_sheet_cases(m, a.dev, ocases, sweeps=4, overlay=True, kind="wiki")
+        ooff = eval_sheet_cases(m, a.dev, ocases, sweeps=1, overlay=False, kind="wiki")
+        res["oov_def"] = {"s1": o1, "s4": o4, "off": ooff}
+        print(f"  oov_def ({len(ocases)} sheets x 16 OOV words, {o1['pos_n']} pos / {o1['neg_n']} neg Qs):")
+        print(f"    1-sweep: exact={o1['pos_exact']:5.1f}% tok={o1['pos_tok']:5.1f}% nll={o1['pos_nll']:.3f} | unans={o1['neg_exact']}% (nll={o1['neg_nll']})")
+        print(f"    4-sweep: exact={o4['pos_exact']:5.1f}% tok={o4['pos_tok']:5.1f}% nll={o4['pos_nll']:.3f} | unans={o4['neg_exact']}% (nll={o4['neg_nll']})")
+        print(f"    off    : exact={ooff['pos_exact']:5.1f}% tok={ooff['pos_tok']:5.1f}% nll={ooff['pos_nll']:.3f} (dM_nll_gain: 1s={o1['pos_nll']-ooff['pos_nll']:+.3f}, 4s={o4['pos_nll']-ooff['pos_nll']:+.3f})")
     print(f"\nDone in {time.time() - t0:.1f}s.")
     if a.json:
         Path(a.json).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")

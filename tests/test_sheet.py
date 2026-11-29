@@ -134,3 +134,84 @@ def test_chat_mem_eq_chain_always_at_zero():
                     assert pointed.lower() == said.lower(), (pointed, said, out[0])
                 checked += 1
     assert checked >= 20
+
+
+def test_oov_defs_disjoint_clean_and_d105_free():
+    """Verify byte-spelled OOV definition sheets (D231): disjoint 85/15 train/held splits, strict OOV headwords,
+    100% in-vocab definitions, and 0 8-gram overlap with outside benchmarks (D105)."""
+    tok = _tok()
+    if not len(tok):
+        return
+    train_d = WikiSheets.load_oov_defs(tok, "train")
+    held_d = WikiSheets.load_oov_defs(tok, "held")
+    if not train_d:
+        return
+    assert len(train_d) >= 3000 and len(held_d) >= 500
+    train_w = {w for w, _, _ in train_d}
+    held_w = {w for w, _, _ in held_d}
+    assert len(train_w & held_w) == 0, "train/held OOV def split leaked!"
+    vset = set(tok.words)
+    assert all(w not in vset and len(tok.enc(w)) >= 5 for w in list(train_w)[:200])
+
+    # Verify _build_oov_def_sheet generates both forward & inverted orders + misses cleanly
+    from slm.tasks import _build_oov_def_sheet
+    rng = random.Random(231)
+    saw_inv = saw_rev = 0
+    for _ in range(30):
+        hd, txt, pos_q, neg_q = _build_oov_def_sheet(rng, tok, train_d, 767)
+        assert len(tok.enc(hd)) == 1 and len(tok.enc(txt)) <= 768
+        assert len(pos_q) >= 8 and len(neg_q) >= 4
+        if " is called " in txt or " - this term is " in txt:
+            saw_inv += 1
+        if any(q.startswith("Which word means:") for q, _ in pos_q):
+            saw_rev += 1
+    assert saw_inv >= 5 and saw_rev >= 10
+
+    # Verify 0 8-gram overlap with outside benchmarks (D105: data/bench/*/items.jsonl)
+    bench_dir = ROOT / "data/bench"
+    if bench_dir.exists():
+        import json
+        bench_8 = set()
+        for bdir in sorted(bench_dir.iterdir()):
+            ip = bdir / "items.jsonl"
+            if ip.exists():
+                for line in ip.read_text().splitlines():
+                    ws = json.loads(line).get("prompt", "").lower().split()
+                    for i in range(max(0, len(ws) - 7)):
+                        bench_8.add(" ".join(ws[i:i + 8]))
+        overlap = 0
+        for _, _, d in train_d:
+            ws = d.lower().split()
+            for i in range(max(0, len(ws) - 7)):
+                if " ".join(ws[i:i + 8]) in bench_8:
+                    overlap += 1
+        assert overlap == 0, f"D105 overlap in OOV defs: {overlap}"
+
+
+def test_prose_sheet_inverse_and_cross_unans():
+    """Verify v17-t1 prose_sheet includes inverse 'Who?' + adj_n + team/prize/pet cross_unans with 0 OOV."""
+    tok = _tok()
+    if not len(tok):
+        return
+    from slm.tasks import _build_prose_sheet
+    rng = random.Random(20261129)
+    w = World(random.Random(20261129), 0, tok)
+    saw_inv_who = saw_team_neg = saw_pet_neg = 0
+    for _ in range(60):
+        hd, txt, pos_q, neg_q = _build_prose_sheet(rng, w, tok, 767)
+        ids = tok.enc(txt)
+        run = 0
+        for t in ids:
+            if 97 <= t <= 122:
+                run += 1
+                assert run < 3, f"OOV word in prose_sheet: {txt}"
+            else:
+                run = 0
+        if any(q.startswith(("Who wrote ", "Who published ", "Who built ", "Who invented ", "Who owned ", "Who won ", "Who led ")) for q, _ in pos_q):
+            saw_inv_who += 1
+        if any(q.startswith("Which team did ") for q, _ in neg_q):
+            saw_team_neg += 1
+        if any("pet?" in q for q, _ in neg_q):
+            saw_pet_neg += 1
+    assert saw_inv_who >= 30 and saw_team_neg >= 10 and saw_pet_neg >= 10
+

@@ -5,10 +5,12 @@
 The corpus is one text file of stories separated by <|endoftext|> (the TinyStories layout).
 """
 import bisect
+import hashlib
 import json
 import mmap
 import os
 import re
+from pathlib import Path
 
 import numpy as np
 
@@ -327,14 +329,66 @@ _WIKI_STOP = frozenset({
 })
 
 
+_OOV_BAD_DEF = re.compile(
+    r"^(plural|past|present|comparative|superlative|alternative|misspelling|abbreviation|short|diminutive|"
+    r"feminine|masculine|form|variant|obsolete|archaic)\s+(of|for|spelling|tense|participle)\b",
+    re.I,
+)
+_OOV_SHORT_OK = frozenset(("a", "i", "s", "t", "d", "m", "re", "ve", "ll"))
+
+
 class WikiSheets:
     """Read-only index of realistic Wikipedia section sheets + verified positive/unanswerable QAs
     (extracted once in the parent process from the SQuAD v2 training slice, plus optional FairytaleQA/CoQA
-    prose reading passages from the same mix corpus, for COW sharing across DataLoader workers)."""
+    prose reading passages and byte-spelled OOV SimpleWiktionary definitions for D231, for COW sharing across workers)."""
 
-    def __init__(self, items, extra_items=()):
-        self.items = tuple(items)            # SQuAD v2 Wikipedia: (para, head, pos_tuple, neg_tuple)
+    def __init__(self, items, extra_items=(), oov_defs=()):
+        self.items = tuple(items)              # SQuAD v2 Wikipedia: (para, head, pos_tuple, neg_tuple)
         self.extra_items = tuple(extra_items)  # FairytaleQA / CoQA: (para, head, pos_tuple, neg_tuple, ordered)
+        self.oov_defs = tuple(oov_defs)        # Clean byte-spelled OOV words w/ 100% in-vocab defs: (word, pos, defn)
+
+    @classmethod
+    def load_oov_defs(cls, tok, split="train", path=None):
+        """Load clean non-inflection OOV words (spelled letter-by-letter by `tok`) with 100% in-vocab definitions
+        from SimpleWiktionary (`data/dict/simplewiktionary/defs.tsv`), deterministically split 85% train / 15% held."""
+        if not len(tok):
+            return ()
+        cands = ([Path(path)] if path else [
+            Path(__file__).resolve().parents[1] / "data/dict/simplewiktionary/defs.tsv",
+            Path("/home/lucas/agents/slm/data/dict/simplewiktionary/defs.tsv"),
+        ])
+        src = next((p for p in cands if p.exists()), None)
+        if src is None:
+            return ()
+        vset = set(tok.words)
+        seen = set()
+        out = []
+        for line in src.read_text(errors="ignore").splitlines():
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            w, pos, d = parts[0].strip().lower(), parts[1].strip().lower(), parts[2].strip()
+            if w in seen or not (w.isalpha() and 5 <= len(w) <= 13) or w in vset:
+                continue
+            # Require genuinely byte-spelled OOV words (no stem+ending split; D231: "spelled letter by letter")
+            w_ids = tok.enc(w)
+            if len(w_ids) != len(w) or any(t >= VOCAB for t in w_ids):
+                continue
+            if not d.isascii() or _OOV_BAD_DEF.search(d) or "etc." in d.lower() or "e.g." in d.lower():
+                continue
+            d1 = re.split(r"(?<=[.!?])\s+", d)[0].strip().strip('" ')
+            if not (18 <= len(d1) <= 105) or not d1.endswith("."):
+                continue
+            words_d = [t.strip(".,;:()?!\"'-").lower() for t in d1.split() if any(c.isalpha() for c in t)]
+            if len(words_d) < 4:
+                continue
+            if not all(wd == w or wd in vset or wd in _OOV_SHORT_OK for wd in words_d):
+                continue
+            seen.add(w)
+            h = int.from_bytes(hashlib.blake2b(b"slm-oovdef-v1:" + w.encode(), digest_size=4).digest(), "big") % 100
+            if (split == "train" and h < 85) or (split == "held" and h >= 85) or split == "all":
+                out.append((w, pos, d1))
+        return tuple(out)
 
     def __len__(self):
         return len(self.items)
@@ -406,13 +460,14 @@ class WikiSheets:
     def from_file(cls, path, tok, lo=0, hi=None):
         c = Corpus(str(path))
         hi = len(c) - 1 if hi is None else min(hi, len(c))
-        return cls(cls._build_from_range(c, lo, hi, tok))
+        return cls(cls._build_from_range(c, lo, hi, tok), oov_defs=cls.load_oov_defs(tok, "train"))
 
     @classmethod
     def from_corpus(cls, corpus, tok):
-        """Extract SQuAD v2 Wikipedia sections (plus FairytaleQA & CoQA prose passages) from a mix Corpus."""
+        """Extract SQuAD v2 Wikipedia sections (plus FairytaleQA & CoQA prose passages and OOV defs) from a mix Corpus."""
         if corpus is None:
             return None
+        oov = cls.load_oov_defs(tok, "train")
         parts = getattr(corpus, "_parts", None)
         if parts:
             wiki_items = []
@@ -429,8 +484,8 @@ class WikiSheets:
                 elif "coqa" in nm:
                     extra_items.extend(cls._build_from_range(c, lo, hi, tok, max_chars=1900, ordered=True))
             if wiki_items:
-                return cls(wiki_items, extra_items)
+                return cls(wiki_items, extra_items, oov)
         # Fallback for raw mix4/mix5 text corpora
         if len(corpus) in (1098350, 1109135):
-            return cls(cls._build_from_range(corpus, 882485, 891573, tok))
+            return cls(cls._build_from_range(corpus, 882485, 891573, tok), oov_defs=oov)
         return None
