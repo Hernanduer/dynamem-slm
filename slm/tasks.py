@@ -8211,8 +8211,11 @@ def _sheet_pools(w, tok):
     return _sheet_pool_cache[key]
 
 
-def _sheet_turn(tok, tid, prompt, ans, load_head=None):
-    """Build one cleared-context sheet recall turn with exact `Rec.load` offset parity."""
+def _sheet_turn(tok, tid, prompt, ans, load_head=None, trace=None, spots=None):
+    """Build one cleared-context sheet recall turn with exact `Rec.load` offset parity and optional thought traces.
+    When `trace`/`spots` are supplied, keys `at` are relative to answer start (`len(head_toks) + len(call_toks)`):
+    use `at = -len(call_toks)` to place a spotting/load-decision thought right before `<load>`, and `at >= 0` for
+    grasping/reasoning thoughts after `<res>ok<end>` once the memory set is live in `dM`."""
     head_toks = [USER] + tok.enc(prompt) + [ASST]
     if load_head is not None:
         args = tok.enc(load_head)
@@ -8223,9 +8226,11 @@ def _sheet_turn(tok, tid, prompt, ans, load_head=None):
     else:
         call_toks, call_mask, turn_loads = [], [], []
     tail = tok.enc(ans) + [EOT]
+    t_trace = dict(trace) if trace else {}
+    t_spots = {at: tuple((i + 1, j + 1) if i >= 0 else (i, j) for i, j in sps) for at, sps in spots.items()} if spots else {}
     return Turn(tid, prompt, ans, head_toks + call_toks + tail,
                 [0] * len(head_toks) + call_mask + [1] * len(tail),
-                {}, {}, turn_loads, {}, {}, len(head_toks) + len(call_toks), prompt)
+                {}, {}, turn_loads, t_trace, t_spots, len(head_toks) + len(call_toks), prompt)
 
 
 def _kv_line(style, e, a, v):
@@ -8617,6 +8622,358 @@ def _build_oov_prefix_conv(r, max_len, chunk, tok, oov_defs, max_sheet_toks, neg
             break
         turns.append(t)
         n += len(t.toks)
+    return Conv(turns, sheets, loads, tok)
+
+
+_IF_TID = KINDS.index("if")
+_OOV_KW_STOP = frozenset({
+    "the", "and", "for", "that", "with", "this", "from", "have", "are", "was", "were", "not", "but", "what",
+    "when", "where", "who", "why", "how", "can", "will", "would", "could", "should", "they", "them", "their",
+    "there", "here", "then", "than", "into", "onto", "over", "under", "about", "after", "before", "because",
+    "while", "since", "very", "just", "also", "more", "most", "some", "any", "all", "each", "both", "few",
+    "many", "such", "other", "only", "own", "same", "its", "his", "her", "our", "your", "she", "him", "you",
+    "one", "two", "out", "off", "too", "yet", "now", "has", "had", "did", "does", "been", "being", "word",
+    "term", "means", "mean", "something", "someone", "person", "thing", "things", "people", "used", "use",
+    "using", "make", "makes", "made", "way", "kind", "type", "part", "form", "state", "act", "action", "done",
+    "doing", "called", "refers", "refer", "describe", "says", "say", "give", "gives", "given", "take", "takes",
+    "get", "gets", "put", "puts", "set", "sets", "like", "another", "which", "whose", "whom", "often",
+    "usually", "especially", "having", "without", "between", "through", "against", "during", "load", "yes", "no",
+    "already", "still", "rather", "really", "actually", "simply", "mostly", "nearly", "almost", "either", "neither",
+})
+_OOV_PROFANE = ("fuck", "shit", "bitch", "cunt", "whore", "slut", "nigger", "faggot", "retard")
+_oov_task_cache = {}
+
+
+def _oov_core_and_kw(tok, w_oov, defn):
+    """Extract a concise non-leaking core meaning phrase `core` and a salient 1-token in-vocab keyword `kw`
+    from any SimpleWiktionary OOV definition (100% general across train & held OOV splits)."""
+    d = defn.strip().rstrip(".")
+    wl = w_oov.lower()
+    if any(b in wl or b in d.lower() for b in _OOV_PROFANE):
+        return None, None
+    if "  " in d or " a or " in d.lower() or " an or " in d.lower() or " the ." in d.lower():
+        return None, None
+    pats = (
+        rf"^(?:an?|the)\s+{re.escape(wl)}(?:\s+\w+)?\s+(?:is|are|was|means)\s+",
+        rf"^{re.escape(wl)}\s+(?:is|are|was|means)\s+",
+        rf"^if\s+(?:a\s+|an\s+|the\s+)?(?:person|someone|something|thing|living thing|event|place|word|you|it)\s+(?:is|are|has|have)?\s*{re.escape(wl)}(?:\s+something|\s+someone|\s+a\s+\w+)?\s*,\s*(?:it|they|he or she|you)\s+(?:is|are|can|will|do|does)?\s*",
+        rf"^if\s+you\s+{re.escape(wl)}(?:\s+something|\s+someone|\s+a\s+\w+)?\s*,\s*you\s+",
+        rf"^you\s+use\s+{re.escape(wl)}\s+(?:to\s+say\s+that\s+|to\s+describe\s+|when\s+|after\s+a\s+noun\s+to\s+say\s+that\s+)?",
+        rf"^(?:a\s+|an\s+)?\w+\s+that\s+is\s+{re.escape(wl)}\s+is\s+",
+    )
+    core = d
+    for pat in pats:
+        core2 = re.sub(pat, "", core, count=1, flags=re.IGNORECASE).strip()
+        if core2 != core and len(core2) >= 6:
+            core = core2
+            break
+    core = core.strip(" \"'.,;:")
+    if wl in core.lower() or not (8 <= len(core) <= 115):
+        return None, None
+    if core.lower().endswith((" the", " a", " an", " of", " to")):
+        return None, None
+    if core.startswith(("A ", "An ", "The ", "To ")):
+        core = core[0].lower() + core[1:]
+    cands = []
+    for wd in re.findall(r"[A-Za-z]{3,}", core):
+        lw = wd.lower()
+        if lw not in _OOV_KW_STOP and lw != wl and (not len(tok) or (lw in tok and len(tok.enc(lw)) == 1)):
+            cands.append(lw)
+    if not cands:
+        return None, None
+    kw = max(cands, key=lambda s: (len(s), cands.index(s)))
+    return core, kw
+
+
+def _oov_task_index(tok, oov_defs):
+    key = (id(tok), id(oov_defs), len(oov_defs))
+    hit = _oov_task_cache.get(key)
+    if hit is not None:
+        return hit
+    by_p = {}
+    all_clean = []
+    for w_oov, pos, defn in oov_defs:
+        if len(w_oov) < 2 or not w_oov[:2].isalpha():
+            continue
+        core, kw = _oov_core_and_kw(tok, w_oov, defn)
+        if core and kw:
+            rec = (w_oov, pos, defn, core, kw)
+            by_p.setdefault(w_oov[:2].lower(), []).append(rec)
+            all_clean.append(rec)
+    prefs = [p for p in sorted(by_p) if len(by_p[p]) >= 3]
+    wts = [len(by_p[p]) ** 0.5 for p in prefs]
+    _oov_task_cache[key] = (by_p, prefs, wts, all_clean)
+    return _oov_task_cache[key]
+
+
+def oov_task_conv(r, max_len, chunk, tok, oov_defs):
+    """D231 Phase 2: Byte-spelled OOV-in-task reasoning conversation with autonomous `<load>def_{c0}_{c1}<end>` +
+    two-stage thoughts:
+      1. Before `<load>` (`at = -call_len` at `[ASST]`): Pass 0 points at the byte-spelled unknown OOV word in the
+         prompt and thinks `[c0, c1]`; Pass 1 thinks `['load']` -> emits `<load>def_{c0}_{c1}<end>`.
+      2. After `<res>ok<end>` (`at = 0`, with `def_{c0}_{c1}` live in `dM`): Pass 0 grasps the true in-vocab meaning
+         cue `[kw]` of the OOV word from `dM`; Passes 1..K apply it to solve the reasoning task:
+         - Sub-type A (30%): 2- or 3-entity OOV match (all entities use same-prefix OOV words -> zero surface shortcut).
+         - Sub-type B (30%): conditional rule branching (`Rule: say x if w means desc, else say y`, 50/50 True/False).
+         - Sub-type C (20%): True/False semantic verification (`Quick check: does w mean desc?`, 50/50 yes/no).
+         - Sub-type D (20%): 2- or 3-hop equality chain ending in an OOV word -> follow chain + grasp definition.
+    Multi-turn: reuses loaded `def_{p1}` without re-`<load>`, switches autonomously to a 2nd prefix `def_{p2}` (55%),
+    and includes same-prefix absent-word abstention + pure in-vocab NO-LOAD controls to prevent `<load>` false positives."""
+    by_p, prefs, wts, all_clean = _oov_task_index(tok, oov_defs)
+    if not prefs or not len(tok):
+        return sheet_conv(r, max_len, chunk, tok)
+
+    w = World(r, 0, tok)
+    _, _, name_pool, _ = _sheet_pools(w, tok)
+    single_things = [x for x in THINGS if x in tok and len(tok.enc(x)) == 1] or list(THINGS)
+    sheet_cap = min(3 * chunk - 1, 4 * chunk - 1)
+    load_tok = tuple(tok.enc("load"))
+    yes_tok = tuple(tok.enc("yes"))
+    no_tok = tuple(tok.enc("no"))
+    noth_tok = tuple(tok.enc("nothing"))
+
+    def _pref_sheet(pref):
+        head = f"def_{pref[0]}_{pref[1]}"
+        buck = list(by_p[pref])
+        r.shuffle(buck)
+        n_abs = min(3, max(1, len(buck) // 4))
+        n_ent = min(len(buck) - n_abs, r.randint(10, 18))
+        entries, absent = buck[:n_ent], buck[n_ent:n_ent + n_abs]
+        raw_lines = [(x[0], x[1], x[2]) for x in entries]
+        txt, kept_raw = _oov_format_lines(r, tok, raw_lines, sheet_cap)
+        kept_w = {x[0] for x in kept_raw}
+        kept = [x for x in entries if x[0] in kept_w]
+        return head, txt, kept, absent
+
+    def _ans_at(ans_str, sub):
+        pos = ans_str.rfind(sub)
+        if pos < 0:
+            return None
+        pl = place(w, ans_str, pos, sub)
+        return pl[0] if pl else None
+
+    def _build_oov_turn(pref, head, kept, need_load, tid):
+        c0_id, c1_id = tok.enc(pref[0])[0], tok.enc(pref[1])[0]
+        call_len = (len(tok.enc(head)) + len(tok.enc("ok")) + 4) if need_load else 0
+        kind_u = r.random()
+        if kind_u < 0.32 and len(kept) >= 2:
+            # Sub-type A: 2-entity OOV match (same-prefix OOV words on both entities -> zero shortcut!).
+            # Recall-then-solve: unpack both definitions out of dM into the live KV window, then point to winning entity!
+            items_k = r.sample(kept, 2)
+            ps = [cap(x) for x in r.sample(name_pool, 2)]
+            ti_win = r.randrange(2)
+            w_t, _, _, core_t, _ = items_k[ti_win]
+            p_win = ps[ti_win]
+            prompt = r.choice((
+                f"{ps[0]} studied {items_k[0][0]}. {ps[1]} studied {items_k[1][0]}. Who studied something matching: {core_t}?",
+                f"{ps[0]} wrote about {items_k[0][0]}, and {ps[1]} wrote about {items_k[1][0]}. Who wrote about: {core_t}?",
+                f"Note: {ps[0]} picked {items_k[0][0]}; {ps[1]} picked {items_k[1][0]}. Whose pick means: {core_t}?",
+            ))
+            ans = f"{items_k[0][0]}: {items_k[0][2]} {items_k[1][0]}: {items_k[1][2]} So {p_win}."
+            sp_first = _spot_word(w, prompt, prompt.find(items_k[0][0]), items_k[0][0])
+            sp_pw = _spot_word(w, prompt, prompt.find(p_win), p_win, strip_cap=True)
+            pw_tok = tuple(tok.enc(p_win.lower()))
+            at_pw = _ans_at(ans, p_win)
+            a_ids = tok.enc(ans)
+            if not (sp_first and sp_pw and at_pw is not None and len(pw_tok) <= SLOTS):
+                return None
+            tr, sp = {}, {}
+            if need_load:
+                tr[-call_len] = ((c0_id, c1_id), load_tok)
+                sp[-call_len] = (sp_first, NOWHERE)
+            tr[at_pw] = (pw_tok,)
+            sp[at_pw] = (sp_pw,)
+            if at_pw < len(a_ids) and a_ids[at_pw] == CAP and at_pw + 1 < len(a_ids):
+                tr[at_pw + 1] = (pw_tok,)
+                sp[at_pw + 1] = (sp_pw,)
+            return _sheet_turn(tok, tid, prompt, ans, load_head=head if need_load else None, trace=tr, spots=sp)
+
+        if kind_u < 0.64:
+            # Sub-type B: Conditional rule branching (`Rule: say x if w means desc, else say y`, 50/50 True/False).
+            # Recall-then-solve: unpack w_t's full definition from dM into the live KV window, then decide yes/no + point to pick!
+            target = r.choice(kept)
+            w_t, _, defn_t, core_t, _ = target
+            others = [x for x in kept if x[0] != w_t] or [x for x in all_clean if x[0] != w_t]
+            core_o = r.choice(others)[3]
+            x_opt, y_opt = r.sample(single_things, 2)
+            holds = r.random() < 0.50
+            desc = core_t if holds else core_o
+            pick = x_opt if holds else y_opt
+            prompt = r.choice((
+                f"Rule: say {x_opt} if {w_t} means {desc}, else say {y_opt}.",
+                f"Given: if {w_t} refers to {desc}, pick {x_opt}; otherwise pick {y_opt}. What should you pick?",
+            ))
+            ans = f"{w_t}: {defn_t} So {pick}."
+            sp_wt = _spot_word(w, prompt, prompt.find(w_t), w_t)
+            sp_pk = _spot_word(w, prompt, prompt.find(pick), pick)
+            pk_tok = tuple(tok.enc(pick))
+            at_pk = _ans_at(ans, pick)
+            if not (sp_wt and sp_pk and at_pk is not None and len(pk_tok) <= SLOTS):
+                return None
+            tr, sp = {}, {}
+            if need_load:
+                tr[-call_len] = ((c0_id, c1_id), load_tok)
+                sp[-call_len] = (sp_wt, NOWHERE)
+            tr[at_pk] = (yes_tok if holds else no_tok, pk_tok)
+            sp[at_pk] = (NOWHERE, sp_pk)
+            return _sheet_turn(tok, tid, prompt, ans, load_head=head if need_load else None, trace=tr, spots=sp)
+
+        if kind_u < 0.84:
+            # Sub-type C: True/False semantic verification (50/50 yes/no) with recall-then-verify!
+            target = r.choice(kept)
+            w_t, _, defn_t, core_t, _ = target
+            others = [x for x in kept if x[0] != w_t] or [x for x in all_clean if x[0] != w_t]
+            core_o = r.choice(others)[3]
+            holds = r.random() < 0.50
+            desc = core_t if holds else core_o
+            yn = "yes" if holds else "no"
+            prompt = r.choice((
+                f"Quick check: does {w_t} mean {desc}?",
+                f"Someone used the word {w_t}. Is {w_t} about {desc}?",
+            ))
+            ans = f"{w_t}: {defn_t} So {yn}."
+            sp_wt = _spot_word(w, prompt, prompt.find(w_t), w_t)
+            at_yn = _ans_at(ans, yn)
+            if not (sp_wt and at_yn is not None):
+                return None
+            tr, sp = {}, {}
+            if need_load:
+                tr[-call_len] = ((c0_id, c1_id), load_tok)
+                sp[-call_len] = (sp_wt, NOWHERE)
+            tr[at_yn] = (yes_tok if holds else no_tok,)
+            sp[at_yn] = (NOWHERE,)
+            return _sheet_turn(tok, tid, prompt, ans, load_head=head if need_load else None, trace=tr, spots=sp)
+
+        # Sub-type D: Multi-hop chain ending in an OOV word -> follow links + grasp meaning from dM!
+        target = r.choice(kept)
+        w_t, _, defn_t, _, kw_t = target
+        n_hops = r.choice((2, 3))
+        ns = r.sample(single_things, n_hops)
+        if n_hops == 2:
+            prompt = f"Suppose {ns[0]} is {ns[1]}, and {ns[1]} is {w_t}. What does {ns[0]} mean?"
+        else:
+            prompt = f"Suppose {ns[0]} is {ns[1]}, {ns[1]} is {ns[2]}, and {ns[2]} is {w_t}. What does {ns[0]} mean?"
+        ans = defn_t
+        sp_wt = _spot_word(w, prompt, prompt.find(w_t), w_t)
+        kw_tok = tuple(tok.enc(kw_t))
+        hop_tr, hop_sp = [], []
+        ok_h = bool(sp_wt and len(kw_tok) <= SLOTS)
+        for ni in ns[1:]:
+            sp_n = _spot_word(w, prompt, prompt.find(ni), ni)
+            ni_tok = tuple(tok.enc(ni))
+            if not (sp_n and len(ni_tok) <= SLOTS):
+                ok_h = False
+                break
+            hop_tr.append(ni_tok)
+            hop_sp.append(sp_n)
+        if not ok_h:
+            return None
+        hop_tr.append(kw_tok)
+        hop_sp.append(sp_wt)
+        tr, sp = {}, {}
+        if need_load:
+            tr[-call_len] = ((c0_id, c1_id), load_tok)
+            sp[-call_len] = (sp_wt, NOWHERE)
+        tr[0] = tuple(hop_tr)
+        sp[0] = tuple(hop_sp)
+        return _sheet_turn(tok, tid, prompt, ans, load_head=head if need_load else None, trace=tr, spots=sp)
+
+    def _build_miss_turn(absent_pool, kept_pool):
+        wa = r.choice(absent_pool)[0]
+        if r.random() < 0.50:
+            desc = r.choice(kept_pool)[3]
+            prompt = f"Quick check: does {wa} mean {desc}?"
+        else:
+            prompt = f"What does {wa} mean?"
+        sp_wa = _spot_word(w, prompt, prompt.find(wa), wa)
+        if not sp_wa:
+            return None
+        return _sheet_turn(tok, _LOOKUP_MISS_TID, prompt, "it does not say",
+                           trace={0: (noth_tok,)}, spots={0: (sp_wa,)})
+
+    def _build_invocab_control_turn():
+        # In-vocab fact-equality rule (never collides with `t_if`'s multi-digit columnar numeric comparison,
+        # teaches 0% false-positive `<load>` on in-vocab tasks AND reinforces the exact yes/no rule-branch circuit!)
+        e_v = r.choice(name_pool)
+        v_true, v_false = r.sample(COLORS, 2)
+        x_opt, y_opt = r.sample(single_things, 2)
+        holds = r.random() < 0.50
+        v_test = v_true if holds else v_false
+        pick = x_opt if holds else y_opt
+        prompt = f"Note: {e_v} is {v_true}. Rule: say {x_opt} if {e_v} is {v_test}, else say {y_opt}."
+        ans = f"{pick}."
+        sp_pk = _spot_word(w, prompt, prompt.find(pick), pick)
+        pk_tok = tuple(tok.enc(pick))
+        if not (sp_pk and len(pk_tok) <= SLOTS):
+            return None
+        return _sheet_turn(tok, _IF_TID, prompt, ans,
+                           trace={0: (yes_tok if holds else no_tok, pk_tok)}, spots={0: (NOWHERE, sp_pk)})
+
+    p1 = r.choices(prefs, weights=wts, k=1)[0]
+    h1, s1, kept1, abs1 = _pref_sheet(p1)
+    sheets = {h1: s1}
+    turns, loads, n = [], {}, 1
+
+    t0 = None
+    for _ in range(6):
+        t0 = _build_oov_turn(p1, h1, kept1, need_load=True, tid=_LOOKUP_TID)
+        if t0 is not None:
+            break
+    if t0 is None or n + len(t0.toks) > max_len:
+        return _build_oov_prefix_conv(r, max_len, chunk, tok, oov_defs, 4 * chunk - 1)
+    turns.append(t0)
+    loads[h1] = n + t0.loads[0][1]
+    n += len(t0.toks)
+
+    # Turn 1: Reuse already-loaded def_{p1} WITHOUT re-loading (or miss check)
+    t1 = _build_oov_turn(p1, h1, kept1, need_load=False, tid=_LOOKUP_AGAIN_TID)
+    if t1 is not None and n + len(t1.toks) <= max_len - 48:
+        turns.append(t1)
+        n += len(t1.toks)
+
+    # Turn 2 (55%): Autonomous 2-prefix switch to a DIFFERENT prefix p2 != p1 inside the same task conversation!
+    loaded_info = [(p1, h1, kept1, abs1)]
+    if len(prefs) >= 2 and r.random() < 0.55 and n <= max_len - 110:
+        p2 = p1
+        for _ in range(12):
+            cand = r.choices(prefs, weights=wts, k=1)[0]
+            if cand != p1:
+                p2 = cand
+                break
+        if p2 != p1:
+            h2, s2, kept2, abs2 = _pref_sheet(p2)
+            t2 = None
+            for _ in range(4):
+                t2 = _build_oov_turn(p2, h2, kept2, need_load=True, tid=_LOOKUP_TID)
+                if t2 is not None:
+                    break
+            if t2 is not None and n + len(t2.toks) <= max_len:
+                sheets[h2] = s2
+                turns.append(t2)
+                loads[h2] = n + t2.loads[0][1]
+                n += len(t2.toks)
+                loaded_info.append((p2, h2, kept2, abs2))
+
+    # Remaining turns: interleave OOV reasoning turns on loaded prefixes + same-prefix misses + in-vocab NO-LOAD controls!
+    for _ in range(8):
+        if n >= max_len - 36:
+            break
+        u = r.random()
+        if u < 0.22:
+            t_next = _build_invocab_control_turn()
+        elif u < 0.48:
+            _, _, kp, ap = r.choice(loaded_info)
+            t_next = _build_miss_turn(ap, kp) if ap else None
+        else:
+            pp, hh, kp, _ = r.choice(loaded_info)
+            t_next = _build_oov_turn(pp, hh, kp, need_load=False, tid=_LOOKUP_AGAIN_TID)
+        if t_next is None:
+            continue
+        if n + len(t_next.toks) > max_len:
+            break
+        turns.append(t_next)
+        n += len(t_next.toks)
+
     return Conv(turns, sheets, loads, tok)
 
 

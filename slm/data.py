@@ -36,13 +36,13 @@ class Batches(IterableDataset):
     worker drew one stream seeded by the seed plus --start-step, so a run carried on saw other batches; --workers changed
     them; and a new mix or the second stage's reach began a few batches late, at whatever batch the workers had reached.)"""
 
-    def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0):
+    def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0, p_oov_task=0.0):
         self.seed, self.tokens, self.lens, self.chunk, self.tok, self.scan, self.start = seed, tokens, lens, chunk, tok, scan, start
         cum = boosted(boost) if boost else CUM
         self.mix = torch.tensor([b - a for a, b in zip([0] + cum, cum)], dtype=torch.float64).share_memory_()
         self.stories, self.p_story = stories, p_story if stories is not None else 0.0
         self.mix_chat = float(mix_chat) if stories is not None else 0.0
-        self.wiki_sheets, self.p_sheet = wiki_sheets, float(p_sheet)
+        self.wiki_sheets, self.p_sheet, self.p_oov_task = wiki_sheets, float(p_sheet), float(p_oov_task)
         self.reach = torch.tensor([tasks.REACH]).share_memory_()
         self.fit = torch.tensor([tasks.FIT or 0]).share_memory_()
         self.mix_at = torch.tensor([start], dtype=torch.int64).share_memory_()
@@ -63,12 +63,21 @@ class Batches(IterableDataset):
             n = r.choice(self.lens)
             second = self.stage2 is not None and step > self.stage2[0]
             tasks.REACH, tasks.FIT = self.stage2[1] if second else int(self.reach), int(self.fit) or None
-            if r.random() < self.p_story:
+            # Split p_sheet 50/50 from stories and tasks (v17-t3) so Stage-2 task volume is never starved.
+            p_sh = self.p_sheet if (self.p_sheet > 0 and (self.stage2 is None or second)) else 0.0
+            p_st = max(0.0, self.p_story - 0.5 * p_sh) if self.p_story > 0 else 0.0
+            u = r.random()
+            if u < p_st:
                 n = min(n, 1024)  # a story is a few hundred tokens; longer rows add nothing
                 convs = [story_conv(r, self.stories, n, self.tok) for _ in range(self.tokens // n)]
-            elif self.p_sheet > 0 and (self.stage2 is None or second) and r.random() < self.p_sheet / max(1.0 - self.p_story, 1e-6):
+            elif u < p_st + p_sh:
                 n = min(n, 512)  # cleared-context fact-sheet recall: S <= 2, pass-0 write_sets
                 convs = [tasks.sheet_conv(r, n, self.chunk, self.tok, self.wiki_sheets) for _ in range(self.tokens // n)]
+            elif (self.p_oov_task > 0 and (self.stage2 is None or second)
+                  and self.wiki_sheets is not None and len(getattr(self.wiki_sheets, "oov_defs", ())) >= 40
+                  and r.random() < self.p_oov_task):
+                n = min(n, 1024)  # D231 Phase 2: byte-spelled OOV-in-task recall-then-solve reasoning with <load>def_x_y<end> + thoughts
+                convs = [tasks.oov_task_conv(r, n, self.chunk, self.tok, self.wiki_sheets.oov_defs) for _ in range(self.tokens // n)]
             else:
                 w_mix = torch.maximum(self.mix, self.stage2_min) if (second and self.stage2_min is not None) else self.mix
                 cum = list(accumulate(w_mix.tolist()))
@@ -115,11 +124,11 @@ def most_sheets(max_len):
     return max(2, max_len // 256)
 
 
-def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0):
+def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0, p_oov_task=0.0):
     """Yields batches as `as_tensor` builds them, encoded in vocabulary `tok`, those of the steps from `start` + 1 on (`Batches`).
     `boost` replaces the sampling weight of some tasks for this stream, as in {"chain": 24}. With `scan` (a `Scan`), each
     batch comes with what it reads from it, a fourth entry, and its step."""
-    return DataLoader(Batches(seed, tokens, lens, chunk, tok, stories, p_story, boost, scan, start, mix_chat=mix_chat, wiki_sheets=wiki_sheets, p_sheet=p_sheet), batch_size=None, num_workers=workers,
+    return DataLoader(Batches(seed, tokens, lens, chunk, tok, stories, p_story, boost, scan, start, mix_chat=mix_chat, wiki_sheets=wiki_sheets, p_sheet=p_sheet, p_oov_task=p_oov_task), batch_size=None, num_workers=workers,
                       pin_memory=True, prefetch_factor=4, persistent_workers=True)
 
 

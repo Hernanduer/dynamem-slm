@@ -782,7 +782,9 @@ def main(argv=None, carried=None):
     ap.add_argument("--mix-chat", type=float, default=0.0, metavar="SHARE",
                     help="share of task conversations that interleave real chat turns from --stories inside the same sequence (default 0.0)")
     ap.add_argument("--p-sheet", type=float, default=0.0, metavar="SHARE",
-                    help="Stage-2 share of dedicated cleared-context fact-sheet recall batches (50%% dense 'a is b' KV sheets + 50%% Wikipedia sections; default 0.0)")
+                    help="Stage-2 share of dedicated cleared-context fact-sheet recall batches (split 50/50 from stories and tasks; default 0.0)")
+    ap.add_argument("--p-oov-task", type=float, default=-1.0, metavar="SHARE",
+                    help="D231 Phase 2: share of Stage-2 task batches using byte-spelled OOV-in-task reasoning with <load>def_x_y<end> + thoughts (-1 = auto 0.12 when --p-sheet > 0 and OOV defs exist; 0 = off)")
     ap.add_argument("--wiki-sheets", default=None, metavar="PATH",
                     help="optional SQuAD-style QA text file for wiki_sheet recall batches (default: SQuAD v2 slice of --stories)")
     ap.add_argument("--retro-bind", type=int, default=None, metavar="D",
@@ -1151,20 +1153,25 @@ def main(argv=None, carried=None):
     elif a.oow_weight > 0.0 or a.oow_ctx_norm:
         print(f"v13/oow: LONG_OOW={tasks.LONG_OOW:g} oow_weight={a.oow_weight:g} oow_ctx_norm={a.oow_ctx_norm}", flush=True)
     wiki_sheets = None
-    if a.p_sheet > 0.0:
+    p_oov_task = 0.0
+    if a.p_sheet > 0.0 or a.p_oov_task > 0.0:
         wiki_sheets = WikiSheets.from_file(a.wiki_sheets, tok) if a.wiki_sheets else WikiSheets.from_corpus(stories, tok)
+        n_oov = len(getattr(wiki_sheets, "oov_defs", ())) if wiki_sheets else 0
+        p_oov_task = (0.12 if (a.p_sheet > 0.0 and n_oov >= 40) else 0.0) if a.p_oov_task < 0.0 else (a.p_oov_task if n_oov >= 40 else 0.0)
+        p_st_s2 = max(0.0, a.p_story - 0.5 * a.p_sheet) if a.p_story > 0 else 0.0
+        p_tk_s2 = max(0.0, 1.0 - p_st_s2 - a.p_sheet)
         if wiki_sheets and len(wiki_sheets):
             n_pos = sum(len(x[2]) for x in wiki_sheets.items)
             n_neg = sum(len(x[3]) for x in wiki_sheets.items)
             n_ex = len(getattr(wiki_sheets, "extra_items", ()))
-            n_oov = len(getattr(wiki_sheets, "oov_defs", ()))
             mix_desc = "26% kv + 26% prose + 30% wiki + 18% oov_def (2-letter prefix + named)" if n_oov >= 40 else "32% kv + 26% prose + 42% wiki"
-            print(f"sheet recall (--p-sheet {a.p_sheet:g}): {mix_desc} ({len(wiki_sheets):,} SQuAD2 [{n_pos:,} pos/{n_neg:,} unans] + {n_ex:,} FairytaleQA/CoQA + {n_oov:,} OOV defs)", flush=True)
+            print(f"sheet recall (--p-sheet {a.p_sheet:g}, Stage-2 split {100*p_st_s2:.1f}% story / {100*a.p_sheet:.1f}% sheet / {100*p_tk_s2:.1f}% task [oov_task {100*p_oov_task:.1f}%]): "
+                  f"{mix_desc} ({len(wiki_sheets):,} SQuAD2 [{n_pos:,} pos/{n_neg:,} unans] + {n_ex:,} FairytaleQA/CoQA + {n_oov:,} OOV defs)", flush=True)
         else:
             print(f"sheet recall (--p-sheet {a.p_sheet:g}): 100% dense kv_sheet (no wiki_sheets found)", flush=True)
     # The batches of the steps from --start-step + 1 on, each drawn by the seed and its step (`Batches`, 21 November)
     batches = loader(a.seed, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost, scan, start=a.start_step,
-                     mix_chat=a.mix_chat, wiki_sheets=wiki_sheets, p_sheet=a.p_sheet)
+                     mix_chat=a.mix_chat, wiki_sheets=wiki_sheets, p_sheet=a.p_sheet, p_oov_task=p_oov_task)
     data = batches.dataset  # (what the workers read: shared memory, or set here before they start)
     mix, errors = data.mix.clone(), None  # the mix the run was given, and each task's error rate so far
     if a.flex and a.reach and cfg.cap > cfg.max_loops and has_first:
@@ -1294,7 +1301,7 @@ def main(argv=None, carried=None):
             no_says = (F.pad(tid[:, 1:], (0, 1), value=0) == story_tid) if (not a.story_says and not rest and quiet) else None
             with standing(model, plan.rows(model.vocab, model.id_scale if cfg.id_dim else None)) if a.swap else nullcontext(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
                 loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
-                                         write_cost=a.write_cost, thoughts=(None if ((rest or got.get("sheet")) and not a.story_says) else thoughts), p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
+                                         write_cost=a.write_cost, thoughts=(None if ((rest or (got.get("sheet") and not got.get("thinks"))) and not a.story_says) else thoughts), p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
                                          points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
                                          regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost, fed_rows=feeding, read_cost=a.read_cost,
                                          task_ls=a.task_ls, task_zloss=(a.task_zloss if (second or a.task_zloss_s1 is None) else a.task_zloss_s1), point_ls=a.point_ls, aim_drop=a.aim_drop,

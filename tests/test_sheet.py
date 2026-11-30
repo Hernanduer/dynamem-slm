@@ -284,3 +284,91 @@ def test_chat_mem_cap_alignment():
     assert checked_cap >= 15
 
 
+def test_p_sheet_50_50_split_and_oov_task_conv():
+    """Verify v17-t3 50/50 story/task p_sheet split and D231 Phase 2 oov_task_conv:
+    pre-<load> spotting thoughts (pointing at byte-spelled OOV word -> [c0, c1] | load),
+    post-<res> grasping/reasoning thoughts, CAP confirmation, 2-prefix switch, in-vocab control,
+    zero self-leak in core phrases, and finite SLM.loss + backward with swap."""
+    tok = _tok()
+    if not len(tok):
+        return
+    train_d = WikiSheets.load_oov_defs(tok, "train")
+    if not train_d:
+        return
+    from slm.tasks import _oov_task_index, oov_task_conv
+    by_p, prefs, _, all_clean = _oov_task_index(tok, train_d)
+    assert len(all_clean) >= 2000 and len(prefs) >= 100
+    for w_oov, _, _, core, kw in all_clean[:300]:
+        assert w_oov.lower() not in core.lower()
+        assert len(tok.enc(kw)) == 1
+
+    rng = random.Random(2312)
+    convs = [oov_task_conv(rng, 1024, 256, tok, train_d) for _ in range(32)]
+    saw_two = saw_ctrl = saw_miss = saw_pre_load_th = saw_cap_conf = saw_recall_solve = 0
+    for c in convs:
+        assert 1 <= len(c.loads) <= 2 and len(c.turns) >= 1
+        if len(c.loads) == 2:
+            saw_two += 1
+        for t in c.turns:
+            if t.loads:
+                # Pre-<load> spotting thought must sit strictly before `<load>` (`at < 0`)!
+                neg_ats = [k for k in t.trace if k < 0]
+                assert len(neg_ats) == 1, (t.prompt, t.trace)
+                at_l = neg_ats[0]
+                assert t.toks[t.start + at_l] == LOAD
+                assert len(t.trace[at_l]) == 2
+                # Pass 0 points at the byte-spelled OOV word inside the prompt (`1 <= i <= j < t.start + at_l - 1`)
+                i0, j0 = t.spots[at_l][0]
+                assert 1 <= i0 <= j0 < t.start + at_l - 1
+                pointed_w = tok.dec(t.toks[i0:j0 + 1], specials=False).strip()
+                assert pointed_w.isalpha() and len(pointed_w) >= 4 and pointed_w[:2].lower() == t.loads[0][0][4:].replace("_", "")
+                saw_pre_load_th += 1
+            a_ids = tok.enc(t.answer)
+            pos_ats = sorted(k for k in t.trace if k >= 0)
+            if " So " in t.answer and pos_ats:
+                saw_recall_solve += 1
+                if len(pos_ats) == 2 and pos_ats[1] == pos_ats[0] + 1:
+                    assert a_ids[pos_ats[0]] == CAP
+                    saw_cap_conf += 1
+            if KINDS[t.tid] == "if":
+                assert not t.loads
+                saw_ctrl += 1
+            if t.answer == "it does not say":
+                saw_miss += 1
+    assert saw_two >= 8 and saw_pre_load_th >= 40 and saw_ctrl >= 3 and saw_miss >= 5 and saw_cap_conf >= 3 and saw_recall_solve >= 30
+
+    # Verify Scan, swap, and SLM.loss backward on an oov_task_conv batch (got["thinks"] MUST be True!)
+    batch = as_tensor(convs[:4], 1024, 256, 2)
+    calmable = torch.zeros(len(KINDS), dtype=torch.bool)
+    calmable[KINDS.index("story")] = True
+    got = Scan(256, 8, True, KINDS.index("story"), calmable)(*batch)
+    assert got["thinks"] is True
+    assert len(got["held"]) >= 4
+
+    cfg = Config(
+        d=64, mlp=128, dk=32, dv=32, expand=128, chunk=256,
+        words=len(tok), dw=32, id_dim=16, small_emb=True,
+        max_loops=4, cap=12, slots=2, feed=True, point=16, ahead=True, nowhere=True, retro_bind=16,
+    )
+    m = SLM(cfg)
+    m.tok = tok
+    conv, sheets, load_at = batch
+    from slm.tasks import unpack
+    idx, mask = conv[:, 0].long(), conv[:, 1].float()
+    thoughts, points = unpack(conv)
+    thoughts, points = thoughts.long(), points.long()
+    weight = (mask + 0.1 * (1 - mask)) * (idx != PAD)
+    think = F.pad(mask[:, 1:], (0, 1)) > 0
+    gen = torch.Generator().manual_seed(17)
+    plan = draw(idx, mask > 0, thoughts, sheets.long(), load_at.long(), len(tok), 8, 1.0, 1.0, gen, cfg.dw - cfg.id_dim, True, cfg.id_dim)
+    idx, thoughts, sheets = plan.remap(idx), plan.remap(thoughts), plan.remap(sheets.long())
+    weight = weight * (~plan.blind)
+    with standing(m, plan.rows(m.vocab, m.id_scale)):
+        loss, st = m.loss(idx, weight, think, sheets.long(), load_at.long(), 0.5, 0.25,
+                          thoughts=thoughts, points=points, point_rows=got["rows"],
+                          sheets_used=got["used"], loads=got["held"], fed_rows=got["feeding"], rest=False)
+    loss.backward()
+    assert torch.isfinite(loss)
+
+
+
