@@ -49,12 +49,13 @@ tag are made from its spelling) are memory. How the count got here is in `docs/R
 | `slm/data.py` | Streams generated conversations into training; builds fixed evaluation sets |
 | `slm/model.py` | The model: prelude blocks, looped core, halt gate, the block after the loop, vocabulary table |
 | `slm/objectives.py` | The training objective: what each pass is held to and how the loss scores it (`SLM.loss` is its entry point) |
+| `slm/rlvr.py` | Parallel teacher-forced Dr. GRPO RLVR over latent loop decisions (`PickTF`, `replay`, `grpo_loss`, `freeze_base_params`) |
 | `slm/memory.py` | The overlay memory (`Overlay`: addressing, recall, consolidation) and the memory sets as training loads them |
 | `slm/layers.py` | What the model and its memory are built of: `RMSNorm`, `wide`, the rotary phases, the transformer block |
 | `slm/head.py` | The loss head of training: every scored row against the word table, a block of rows at a time |
 | `slm/swap.py` | Swap training: words of a batch stand in the table as fresh words, their own rows as decoys |
 | `slm/cache.py` | The window of `SLM.step`: which token stands in which slot of the cached keys and values, and the slide at a chunk's end |
-| `train.py`, `evaluate.py`, `chat.py` | Training, scoring, and an interactive session |
+| `train.py`, `rlvr.py`, `evaluate.py`, `chat.py` | SFT training, RLVR (Dr. GRPO) post-training, scoring, and an interactive session |
 | `probe.py` | How many facts one overlay holds, and how many loaded sets coexist |
 | `hops.py` | Whether the loop earns its passes: accuracy by number of reasoning steps, pass by pass |
 | `tell.py` | Prints stories a trained model tells, sampled at a temperature |

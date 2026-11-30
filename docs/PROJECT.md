@@ -14,6 +14,7 @@ slm is a language model with about 1M base weights that takes text prompts, reas
 | --- | --- |
 | `slm/model.py` | The model: prelude blocks, looped core, halt gate, thought slots and pointer, the block after the loop, vocabulary table |
 | `slm/objectives.py` | The training objective: the targets and the tokens that explore (`targets`), the training pass's result by name (`Passes`), the loss's terms and statistics (`objective`); `SLM.loss` is its entry point |
+| `slm/rlvr.py` | Parallel teacher-forced Dr. GRPO RLVR over latent loop decisions (`PickTF`, `rollout_tf`, `replay`, `grpo_loss`, `freeze_base_params`) |
 | `slm/memory.py` | The overlay memory (`Overlay`, the model's `mem`: addressing, recall, consolidation, the read inside a chunk), the memory sets as training loads them (`Loaded`, `compact_sets`) and the autograd operations they use (`_Top`, `_Shared`, `_Pairs`); its names are importable from `slm.model` too |
 | `slm/layers.py` | What the model and its memory are built of: `RMSNorm`, `wide`, `relu2`, the rotary phases (`rope`), the transformer block (`Block`); importable from `slm.model` too |
 | `slm/head.py` | The loss head of training (`_Head`, a block of rows at a time; `_soft`, compiled on the card; the settings `HEAD`); importable from `slm.model` too |
@@ -24,9 +25,10 @@ slm is a language model with about 1M base weights that takes text prompts, reas
 | `slm/harness.py` | File tools, memory sets, the tool-call parser, and the loop that drives the model |
 | `slm/tok.py`, `slm/words.txt` | Bytes, protocol tokens and word tokens; the 4,096-word list |
 | `slm/pools.txt` | The long lists of names and things the tasks draw from; every word is drawn in training (until 19 November one in eight was held out, `slm.tasks.held`) |
-| `train.py`, `evaluate.py`, `chat.py` | Training, scoring, an interactive session |
+| `train.py`, `rlvr.py`, `evaluate.py`, `chat.py` | SFT training, RLVR (Dr. GRPO) post-training, scoring, an interactive session |
 | `hops.py`, `probe.py`, `tell.py`, `make_words.py`, `make_pools.py` | Chains by number of steps, memory capacity, sampled stories, the word list, the long lists |
 | `tests/test_core.py` | The project's tests (parallel training equals token-by-token inference, chains cannot be answered from their two ends, and more) |
+| `tests/test_rlvr.py` | RLVR trajectory/replay parity (`<1e-9` fp64), `aims_split`/`kn_full` cache parity (`<1e-12`), `beyond()` compaction SFT gradient parity (`<1e-11`), `freeze_base_params`, and end-to-end CLI smoke |
 | `tests/test_split.py`, `tests/test_swap.py` | The split table (tags, their length, old checkpoints, `grow`) and swap training (the rule, remapping, gradients, nothing kept) |
 
 ## Invariants
