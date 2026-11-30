@@ -185,17 +185,27 @@ def inspect_retro_pointer(model, dev):
     g_r = torch.sigmoid(model.mem.retro_g(h).float()) * (sh != PAD)[..., None]
 
     L = len(ids)
-    scores = (qp[0, 0, :L].float() @ kp[0, 0, :L].float().T) / (model.mem.retro_d ** 0.5)
+    H = getattr(model.mem, "retro_h", 1)
     causal = torch.tril(torch.ones(L, L, dtype=torch.bool, device=dev))
-    probs = scores.masked_fill(~causal, float("-inf")).softmax(-1)
+    probs_h = []
+    for hi in range(H):
+        scores = (qp[0, hi, :L].float() @ kp[0, hi, :L].float().T) / (model.mem.retro_d ** 0.5)
+        probs_h.append(scores.masked_fill(~causal, float("-inf")).softmax(-1))
     toks = [tok.dec([i], specials=False) for i in ids]
     rows = []
     for t in range(L):
-        gr = float(g_r[0, t, 0])
         gf = float(g_f[0, t, 0])
-        topv, topi = probs[t, :t + 1].topk(min(2, t + 1))
-        ptrs = [(toks[int(j)], round(float(v), 2)) for v, j in zip(topv, topi)]
-        rows.append({"t": t, "tok": toks[t], "g_fwd": round(gf, 3), "g_retro": round(gr, 3), "ptrs": ptrs})
+        grs = [float(g_r[0, t, hi]) for hi in range(H)]
+        if H == 1:
+            topv, topi = probs_h[0][t, :t + 1].topk(min(2, t + 1))
+            ptrs = [(toks[int(j)], round(float(v), 2)) for v, j in zip(topv, topi)]
+            rows.append({"t": t, "tok": toks[t], "g_fwd": round(gf, 3), "g_retro": round(grs[0], 3), "ptrs": ptrs})
+        else:
+            ptrs = []
+            for hi in range(H):
+                topv, topi = probs_h[hi][t, :t + 1].topk(min(2, t + 1))
+                ptrs.append((f"h{hi}:{grs[hi]:.2f}", [(toks[int(j)], round(float(v), 2)) for v, j in zip(topv, topi)]))
+            rows.append({"t": t, "tok": toks[t], "g_fwd": round(gf, 3), "g_retro": round(max(grs), 3), "ptrs": ptrs})
     return rows
 
 
@@ -214,7 +224,7 @@ def main():
     r4 = eval_word_orders(m, a.dev, cases, sweeps=4, overlay=True)
     roff = eval_word_orders(m, a.dev, cases, sweeps=1, overlay=False)
 
-    print(f"=== WORD-ORDER BINDER PROBE: {a.ckpt} ({m.n_params():,} base, retro_bind={getattr(m.c, 'retro_bind', 0)}, dev={a.dev}) ===")
+    print(f"=== WORD-ORDER BINDER PROBE: {a.ckpt} ({m.n_params():,} base, retro_bind={getattr(m.c, 'retro_bind', 0)}x{getattr(m.c, 'retro_heads', 1)}, dev={a.dev}) ===")
     for k in ("fwd_svo", "inv_vs", "adj_n", "cross_unans"):
         a1, a4, ao = r1[k], r4[k], roff[k]
         print(f"  {k:11s} (n={a1['n']:3d}) | 1s: exact={a1['exact']:5.1f}% tok={a1['tok']:5.1f}% nll={a1['nll']:.3f} | "

@@ -309,6 +309,7 @@ class Overlay(nn.Module):
     def __init__(self, c):
         super().__init__()
         self.active = c.active
+        self.dk = c.dk
         self.dv = c.dv
         if c.expand:  # rebuilt from the seed on every load, so it is neither trained nor stored
             rows = torch.randn(c.expand, c.dk, generator=torch.Generator().manual_seed(0))
@@ -329,15 +330,18 @@ class Overlay(nn.Module):
         # and binds it under decoupled query-space key k_retro(h[t]). Covers all 6 permutations of (S, P, V) with
         # identical (K, dv) dM format, zero read-time cost, and exact forward == prefill == step == write_set parity.
         self.retro_d = getattr(c, "retro_bind", 0)
+        self.retro_h = getattr(c, "retro_heads", 1) if self.retro_d else 0
         if self.retro_d:
             assert self.retro_d % 8 == 0 and self.retro_d <= 128, f"retro_bind ({self.retro_d}) must be a multiple of 8 <= 128"
-            self.retro_qp = nn.Linear(c.d, self.retro_d, bias=False)
-            self.retro_kp = nn.Linear(c.d, self.retro_d, bias=False)
-            gain = math.sqrt(QK_TOP / math.sqrt(self.retro_d))
-            self.retro_gq = nn.Parameter(torch.full((self.retro_d,), gain))
-            self.retro_gk = nn.Parameter(torch.full((self.retro_d,), gain))
-            self.retro_k = nn.Linear(c.d, c.dk, bias=False)
-            self.retro_g = nn.Linear(c.d, 1)
+            assert self.retro_h >= 1, f"retro_heads ({self.retro_h}) must be >= 1"
+            H, dp = self.retro_h, self.retro_d
+            self.retro_qp = nn.Linear(c.d, H * dp, bias=False)
+            self.retro_kp = nn.Linear(c.d, H * dp, bias=False)
+            gain = math.sqrt(QK_TOP / math.sqrt(dp))
+            self.retro_gq = nn.Parameter(torch.full((H * dp,), gain))
+            self.retro_gk = nn.Parameter(torch.full((H * dp,), gain))
+            self.retro_k = nn.Linear(c.d, H * c.dk, bias=False)
+            self.retro_g = nn.Linear(c.d, H)
             nn.init.zeros_(self.retro_g.weight)
             nn.init.constant_(self.retro_g.bias, -3.0)
 
@@ -728,26 +732,30 @@ class Overlay(nn.Module):
         return self.v(h), torch.sigmoid(wide(self.gate(h))) * valid[..., None]  # (in 32 bits: in 16 a logit of 6.5 was a gate of 1, with no gradient)
 
     def _retro_qk(self, h, cis_r, out_dtype):
-        """Retrospective pointer queries & keys with QK-norm + RoPE: h (B, L, d) -> qp, kp (B, 1, L, retro_d)."""
-        qp = F.rms_norm(wide(self.retro_qp(h)), (self.retro_d,), eps=1e-6) * wide(self.retro_gq)
-        kp = F.rms_norm(wide(self.retro_kp(h)), (self.retro_d,), eps=1e-6) * wide(self.retro_gk)
+        """Retrospective pointer queries & keys with QK-norm + RoPE: h (B, L, d) -> qp, kp (B, H, L, retro_d)."""
+        B, L, _ = h.shape
+        H, dp = self.retro_h, self.retro_d
+        qp = F.rms_norm(wide(self.retro_qp(h)).view(B, L, H, dp), (dp,), eps=1e-6) * wide(self.retro_gq).view(H, dp)
+        kp = F.rms_norm(wide(self.retro_kp(h)).view(B, L, H, dp), (dp,), eps=1e-6) * wide(self.retro_gk).view(H, dp)
         cos, sin = cis_r[:, 0, 0].unbind(-1)  # (L, retro_d // 2)
+        c_, s_ = cos[None, :, None, :], sin[None, :, None, :]
         qa, qb = qp.unflatten(-1, (-1, 2)).unbind(-1)
         ka, kb = kp.unflatten(-1, (-1, 2)).unbind(-1)
-        qp = torch.stack((qa * cos - qb * sin, qa * sin + qb * cos), -1).flatten(-2).to(out_dtype)
-        kp = torch.stack((ka * cos - kb * sin, ka * sin + kb * cos), -1).flatten(-2).to(out_dtype)
-        return qp[:, None], kp[:, None]
+        qp = torch.stack((qa * c_ - qb * s_, qa * s_ + qb * c_), -1).flatten(-2).to(out_dtype).transpose(1, 2)
+        kp = torch.stack((ka * c_ - kb * s_, ka * s_ + kb * c_), -1).flatten(-2).to(out_dtype).transpose(1, 2)
+        return qp, kp
 
     def _retro_sdpa(self, qp, kp, v_f, C):
-        """2-chunk causal sliding-window SDPA matching `Block._sdpa`: qp, kp (B, 1, T, dp), v_f (B, 1, T, dv) -> (B, T, dv)."""
-        B, _, T, dp = qp.shape
+        """2-chunk causal sliding-window SDPA matching `Block._sdpa`: qp, kp (B, H, T, dp), v_f (B, 1, T, dv) -> (B, H, T, dv)."""
+        B, H, T, dp = qp.shape
         n = T // C
-        qp_c, kp_c, vf_c = qp.unflatten(2, (n, C)), kp.unflatten(2, (n, C)), v_f.unflatten(2, (n, C))
+        vf_h = v_f.expand(-1, H, -1, -1) if v_f.shape[1] == 1 and H > 1 else v_f
+        qp_c, kp_c, vf_c = qp.unflatten(2, (n, C)), kp.unflatten(2, (n, C)), vf_h.unflatten(2, (n, C))
         att = F.scaled_dot_product_attention(qp_c[:, :, 0], kp_c[:, :, 0], vf_c[:, :, 0], is_causal=True)[:, :, None]
         if n > 1:
-            qr = qp_c[:, :, 1:].transpose(1, 2).flatten(0, 1)  # (B*(n-1), 1, C, dp)
-            kr = torch.cat((kp_c[:, :, :-1], kp_c[:, :, 1:]), 3).transpose(1, 2).flatten(0, 1)  # (B*(n-1), 1, 2C, dp)
-            vr = torch.cat((vf_c[:, :, :-1], vf_c[:, :, 1:]), 3).transpose(1, 2).flatten(0, 1)  # (B*(n-1), 1, 2C, dv)
+            qr = qp_c[:, :, 1:].transpose(1, 2).flatten(0, 1)  # (B*(n-1), H, C, dp)
+            kr = torch.cat((kp_c[:, :, :-1], kp_c[:, :, 1:]), 3).transpose(1, 2).flatten(0, 1)  # (B*(n-1), H, 2C, dp)
+            vr = torch.cat((vf_c[:, :, :-1], vf_c[:, :, 1:]), 3).transpose(1, 2).flatten(0, 1)  # (B*(n-1), H, 2C, dv)
             if qr.is_cuda and qr.dtype in (torch.float16, torch.bfloat16) and dp == self.dv and dp % 8 == 0 and dp <= 128 \
                     and torch.cuda.get_device_properties(qr.device).major >= 8 and _flash_on():
                 rest = torch.ops.aten._scaled_dot_product_flash_attention(qr, kr, vr, 0.0, is_causal=True, scale=1 / math.sqrt(dp))[0]
@@ -757,25 +765,29 @@ class Overlay(nn.Module):
             else:
                 rest = F.scaled_dot_product_attention(qr, kr, vr, attn_mask=causal_lower_right(C, 2 * C))
             att = torch.cat((att, rest.unflatten(0, (B, n - 1)).transpose(1, 2)), 2)
-        return att.flatten(2, 3)[:, 0]
+        return att.flatten(2, 3)
 
     @exact
     def retro_record(self, h, v_f, valid, cis_r, C):
-        """Batched (`forward`, `write_set`) retrospective pointer-gathered writes -> (kq_r, kz_r, v_r, g_r)."""
+        """Batched (`forward`, `write_set`) retrospective pointer-gathered writes -> (kq_r, kz_r, v_r, g_r) laid out as (B, T*H, ...)."""
+        B, T, _ = h.shape
+        H = self.retro_h
         qp, kp = self._retro_qk(h, cis_r, v_f.dtype)
-        v_r = self._retro_sdpa(qp, kp, v_f[:, None], C)
-        kq_r = F.normalize(self.retro_k(h), dim=-1)
+        v_r = self._retro_sdpa(qp, kp, v_f[:, None], C).transpose(1, 2).flatten(1, 2)
+        kq_r = F.normalize(self.retro_k(h).view(B, T, H, self.dk), dim=-1).flatten(1, 2)
         kz_r = self.code(kq_r)
-        g_r = torch.sigmoid(wide(self.retro_g(h))) * valid[..., None]
+        g_r = (torch.sigmoid(wide(self.retro_g(h))) * valid[..., None]).flatten(1, 2).unsqueeze(-1)
         return kq_r, kz_r, v_r, g_r
 
     @exact
     def retro_step(self, h, v_f, valid, cis_r, kv_buf, n):
         """Streaming (`step`, `prefill`) retrospective pointer-gathered writes over 2-chunk ring buffer `kv_buf`.
         -> ((kq_r, kz_r, v_r, g_r), n + L)."""
-        L = h.shape[1]
+        B, L, _ = h.shape
+        H = self.retro_h
         qp, kp = self._retro_qk(h, cis_r, v_f.dtype)
-        kv_buf[:, :, n:n + L] = torch.cat((kp, v_f[:, None]), -1).to(kv_buf.dtype)
+        vf_h = v_f[:, None].expand(-1, H, -1, -1) if H > 1 else v_f[:, None]
+        kv_buf[:, :, n:n + L] = torch.cat((kp, vf_h), -1).to(kv_buf.dtype)
         k_all, v_all = kv_buf[:, :, :n + L].to(qp.dtype).split((self.retro_d, self.dv), dim=-1)
         if L == 1:
             att = F.scaled_dot_product_attention(qp, k_all, v_all)
@@ -784,10 +796,10 @@ class Overlay(nn.Module):
         else:
             mask = torch.arange(n + L, device=qp.device) <= n + torch.arange(L, device=qp.device)[:, None]
             att = F.scaled_dot_product_attention(qp, k_all, v_all, attn_mask=mask)
-        v_r = att[:, 0]
-        kq_r = F.normalize(self.retro_k(h), dim=-1)
+        v_r = att.transpose(1, 2).flatten(1, 2)
+        kq_r = F.normalize(self.retro_k(h).view(B, L, H, self.dk), dim=-1).flatten(1, 2)
         kz_r = self.code(kq_r)
-        g_r = torch.sigmoid(wide(self.retro_g(h))) * valid[..., None]
+        g_r = (torch.sigmoid(wide(self.retro_g(h))) * valid[..., None]).flatten(1, 2).unsqueeze(-1)
         return (kq_r, kz_r, v_r, g_r), n + L
 
     @staticmethod
@@ -951,7 +963,7 @@ class Pending:
             "buf": [],                                  # this chunk's pending writes: keys, values, gates, per token
         }
         if getattr(c, "retro_bind", 0):
-            out["retro_kv"] = torch.zeros(B, 1, 2 * c.chunk, c.retro_bind + c.dv, **kw)
+            out["retro_kv"] = torch.zeros(B, getattr(c, "retro_heads", 1), 2 * c.chunk, c.retro_bind + c.dv, **kw)
             out["retro_n"] = 0
             out["retro_buf"] = []
         return out

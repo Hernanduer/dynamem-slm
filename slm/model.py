@@ -219,6 +219,7 @@ class Config:
     point_span_mono: bool = False  # v13: non-oscillating multi-scale decaying basis for `aim_span` (+0 extra weights; eliminates Fourier rebound at d=64..128)
     lex_ent: int = 0            # v14: pre-loop signed-CountSketch lexical entity overlay size K (0 = off; 1024 -> +37,444 base weights, exact 0.0 at init)
     retro_bind: int = 0         # v17 (D230): causal retrospective pointer-gathered dM binder head dim (0 = off; 64 -> +55,617 base weights)
+    retro_heads: int = 1        # v18 (D235): number of independent retrospective pointer heads (1 = v17 default; 2 x 64 -> +55,617 over v17)
 
     @property
     def hd(self):
@@ -837,9 +838,10 @@ class SLM(nn.Module):
             kq_r, kz_r, v_r, g_r = self.mem.retro_record(h, v_flat, idx != PAD, cis_r, self.c.chunk)
             if spent is not None:
                 spent.append(g_r.sum())
+            fold_r = lambda t: t.unflatten(1, (-1, self.c.chunk * self.mem.retro_h))
             kq, kz, v, g = self.mem.join_writes(
                 (kq, kz, v, g),
-                (fold(kq_r), self.mem.each(kz_r, fold), fold(v_r), fold(g_r)),
+                (fold_r(kq_r), self.mem.each(kz_r, fold_r), fold_r(v_r), fold_r(g_r)),
                 dim=2,
             )
         dM = q.new_zeros(len(idx), self.c.expand or self.c.dk, self.c.dv)
@@ -1918,9 +1920,10 @@ class SLM(nn.Module):
                         kq_r, kz_r, v_r, g_r = self.mem.retro_record(h, v_flat, real, cis_r, C)
                         if spent is not None:
                             spent.append(g_r.sum())
+                        fold_r = lambda t: t.unflatten(1, (-1, C * self.mem.retro_h))
                         kq_w, kz_w, v_w, g_w = self.mem.join_writes(
                             (kq, kz, v, g),
-                            (fold(kq_r), self.mem.each(kz_r, fold), fold(v_r), fold(g_r)),
+                            (fold_r(kq_r), self.mem.each(kz_r, fold_r), fold_r(v_r), fold_r(g_r)),
                             dim=2,
                         )
                     dM, seen = q.new_zeros(B, c.expand or c.dk, c.dv), []

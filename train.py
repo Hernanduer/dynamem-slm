@@ -789,6 +789,8 @@ def main(argv=None, carried=None):
                     help="optional SQuAD-style QA text file for wiki_sheet recall batches (default: SQuAD v2 slice of --stories)")
     ap.add_argument("--retro-bind", type=int, default=None, metavar="D",
                     help="v17 (D230): causal retrospective pointer-gathered dM binder head dim (0 = off; 64 = +55,617 base weights, FlashAttention-2 native)")
+    ap.add_argument("--retro-heads", type=int, default=None, metavar="H",
+                    help="v18 (D235): number of independent retrospective pointer heads (default 1; 2 x 64 = +55,617 over v17)")
     ap.add_argument("--swa-cooldown", action="store_true",
                     help="Stage-3 SWA (N370): accumulate CPU weight average over the second half of cooldown (steps - fall//2 .. steps) into OUT/swa/")
     ap.add_argument("--swa-from", type=int, default=0, metavar="STEP",
@@ -856,12 +858,13 @@ def main(argv=None, carried=None):
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
                  "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx", "aim_mlp",
-                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono", "lex_ent", "retro_bind"):
+                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono", "lex_ent", "retro_bind", "retro_heads"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
     assert cfg.chunk >= 16 and all(L % cfg.chunk == 0 for L in a.lens), f"--chunk ({cfg.chunk}) must divide every length in --lens ({a.lens})"
     assert cfg.retro_bind == 0 or (cfg.retro_bind > 0 and cfg.retro_bind % 8 == 0 and cfg.retro_bind <= 128), \
         f"--retro-bind ({cfg.retro_bind}) must be 0 or a multiple of 8 in [8, 128]"
+    assert cfg.retro_heads >= 1, f"--retro-heads ({cfg.retro_heads}) must be >= 1"
     assert cfg.aim_mlp >= 0 and (not cfg.aim_mlp or cfg.point > 0), "--aim-mlp requires --point > 0 and R >= 0"
     assert not cfg.point_pos or cfg.point > 0, "--point-pos requires --point > 0"
     assert not cfg.point_span or cfg.point > 0, "--point-span requires --point > 0"
@@ -961,9 +964,22 @@ def main(argv=None, carried=None):
                 w_new = torch.zeros_like(v)
                 w_new[:state[k].shape[0]] = state[k]
                 merged[k] = w_new
-            elif k == "mem.retro_k.weight" and k not in state and "mem.q.weight" in state and state["mem.q.weight"].shape == v.shape:
+            elif k == "mem.retro_k.weight" and k not in state and "mem.q.weight" in state and state["mem.q.weight"].shape[1] == v.shape[1] and v.shape[0] % state["mem.q.weight"].shape[0] == 0:
                 # Warm-start retro_k inside the trained `mem.q` key subspace so sparse top-k codes overlap from step 0
-                merged[k] = state["mem.q.weight"].clone()
+                reps = v.shape[0] // state["mem.q.weight"].shape[0]
+                merged[k] = state["mem.q.weight"].repeat(reps, 1).clone()
+            elif k.startswith("mem.retro_") and k in state and state[k].ndim == v.ndim and state[k].shape[0] < v.shape[0] and state[k].shape[1:] == v.shape[1:]:
+                # Warm-start widened retro_heads (e.g. 1 -> 2): copy trained head 0 verbatim, keep new heads cleanly initialized
+                # (with new retro_k heads placed inside the trained `mem.q` subspace and new retro_g initialized at bias=-3 / w=0).
+                w_new = v.clone()
+                n0 = state[k].shape[0]
+                w_new[:n0] = state[k]
+                if k == "mem.retro_k.weight" and "mem.q.weight" in state and state["mem.q.weight"].shape[1] == v.shape[1]:
+                    dk0 = state["mem.q.weight"].shape[0]
+                    for off_h in range(n0, v.shape[0], dk0):
+                        if off_h + dk0 <= v.shape[0]:
+                            w_new[off_h:off_h + dk0] = state["mem.q.weight"]
+                merged[k] = w_new
             else:
                 merged[k] = v
         model.load_state_dict(merged)
@@ -1025,7 +1041,7 @@ def main(argv=None, carried=None):
         print(f"v14/v15 lex_ent: K={cfg.lex_ent} A=8 dv={cfg.dv} (+{le_n:,} base weights, strict 0..c-2 OOW-lag, causal write-IDF, {s_desc})", flush=True)
     if cfg.retro_bind:
         rb_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("mem.retro_"))
-        print(f"v17 retro_bind (D230): dp={cfg.retro_bind} dv={cfg.dv} (+{rb_n:,} base weights, causal 2-chunk pointer-gathered dM write)", flush=True)
+        print(f"v17/v18 retro_bind (D230/D235): heads={cfg.retro_heads} dp={cfg.retro_bind} dv={cfg.dv} (+{rb_n:,} base weights, causal 2-chunk pointer-gathered dM write)", flush=True)
     assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.task_zloss and (a.task_zloss_s1 is None or a.task_zloss_s1 >= 0.0) and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0 and 0.0 <= a.point_pos_drop < 1.0 and 0.0 <= a.point_rope_drop < 1.0, "--task-ls, --point-ls, --aim-drop, --point-pos-drop, --point-rope-drop must be in [0, 1) and --task-zloss/--task-zloss-s1 >= 0"
     if a.task_ls or a.task_zloss or a.task_zloss_s1 or a.point_ls or a.aim_drop:
         zs1 = f" task_zloss_s1={a.task_zloss_s1:g}" if a.task_zloss_s1 is not None else ""

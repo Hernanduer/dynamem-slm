@@ -8,14 +8,14 @@ from slm.model import Config, SLM, load, save
 from slm.tok import ASST, BOS, END, EOT, PAD, RES, USER, VOCAB
 
 
-def _make_model(expand=64, retro_bind=16, near=True, no_m=True, fed_once=True, lex_ent=64, dtype=torch.float64):
+def _make_model(expand=64, retro_bind=16, retro_heads=1, near=True, no_m=True, fed_once=True, lex_ent=64, dtype=torch.float64):
     torch.manual_seed(7)
     cfg = Config(
         d=32, n_head=4, head=8, kv_heads=2, mlp=64, n_pre=2, n_loop=2, coda=1,
         max_loops=4, cap=8, chunk=16, dk=24, dv=16, expand=expand, active=4,
         point=8, ahead=True, nowhere=True, feed=True, slots=2,
         no_m=no_m, near=near, qk_norm=True, fed_once=fed_once, mem_gate=True,
-        relu2=True, anchor=True, lex_ent=lex_ent, retro_bind=retro_bind,
+        relu2=True, anchor=True, lex_ent=lex_ent, retro_bind=retro_bind, retro_heads=retro_heads,
     )
     m = SLM(cfg).to(dtype).eval()
     return m
@@ -178,3 +178,111 @@ def test_retro_bind_save_load_and_param_count():
         with torch.no_grad():
             y1, info1 = m_loaded(idx)
         assert torch.equal(y0, y1) and torch.equal(info0["dM"], info1["dM"])
+
+
+def test_retro_heads_2_parity_grads_and_param_count():
+    """Verify v18 (D235) 2-head retro_bind (`retro_heads=2`): exact fp64 forward/step/prefill/write_set parity,
+    fast-path loss/gradient parity, save/load round-trip, and exact +111,234 (+55,617 over v17) at 2x64."""
+    m1 = SLM(Config(d=192, n_head=6, head=32, kv_heads=2, mlp=768, loop_mlp=1024, coda_mlp=768,
+                    n_pre=2, n_loop=2, coda=1, chunk=256, dk=160, dv=64, expand=4096, active=32,
+                    words=64, dw=80, in_proj=True, id_dim=32,
+                    point=64, ahead=True, nowhere=True, feed=True, slots=4, no_m=True, small_emb=True,
+                    after_spot=True, near=True, qk_norm=True, fed_once=True, mem_gate=True, relu2=True,
+                    lex_ent=1024, retro_bind=64, retro_heads=1))
+    m2 = SLM(Config(d=192, n_head=6, head=32, kv_heads=2, mlp=768, loop_mlp=1024, coda_mlp=768,
+                    n_pre=2, n_loop=2, coda=1, chunk=256, dk=160, dv=64, expand=4096, active=32,
+                    words=64, dw=80, in_proj=True, id_dim=32,
+                    point=64, ahead=True, nowhere=True, feed=True, slots=4, no_m=True, small_emb=True,
+                    after_spot=True, near=True, qk_norm=True, fed_once=True, mem_gate=True, relu2=True,
+                    lex_ent=1024, retro_bind=64, retro_heads=2))
+    assert m2.n_params() - m1.n_params() == 55_617, f"unexpected delta {m2.n_params() - m1.n_params()}"
+
+    # 1. fp64 forward == step == prefill+step == write_set parity with retro_heads=2
+    m = _make_model(expand=64, retro_bind=16, retro_heads=2, near=True, fed_once=True, lex_ent=64)
+    with torch.no_grad():
+        m.mem.retro_g.weight.normal_(0, 0.5)
+        m.mem.retro_g.bias.copy_(torch.tensor([0.3, -0.2], dtype=torch.float64))
+    idx = _sample_conv(B=2, T=48)
+    with torch.no_grad():
+        whole, info = m(idx)
+        st = m.init_state(2, "cpu")
+        stepped = torch.stack([m.step(idx[:, t], st) for t in range(idx.shape[1])], 1)
+        mask = idx != PAD
+        assert torch.allclose(whole[mask], stepped[mask], atol=1e-9), f"h2 step diff {(whole - stepped)[mask].abs().max()}"
+        assert torch.allclose(info["dM"], st["dM"], atol=1e-9), f"h2 step dM diff {(info['dM'] - st['dM']).abs().max()}"
+
+        st2 = m.init_state(2, "cpu")
+        t, outs = 0, []
+        while t < idx.shape[1]:
+            taken = m.prefill(idx[:, t:], st2)
+            if taken:
+                outs.extend([None] * taken)
+                t += taken
+            if t < idx.shape[1]:
+                outs.append(m.step(idx[:, t], st2))
+                t += 1
+        assert torch.allclose(info["dM"], st2["dM"], atol=1e-9), f"h2 prefill dM diff {(info['dM'] - st2['dM']).abs().max()}"
+        for t, o in enumerate(outs):
+            if o is not None:
+                vt = idx[:, t] != PAD
+                assert torch.allclose(whole[vt, t], o[vt], atol=1e-9), f"h2 prefill+step diff at t={t}"
+
+        sh = torch.randint(32, 120, (2, 2 * m.c.chunk))
+        sh[1, 20:] = PAD
+        assert torch.allclose(m.write_set(sh, sweeps=1), m(sh)[1]["dM"], atol=1e-9)
+
+    # 2. Fast-path loss & full gradients across both heads
+    mr = _make_model(expand=64, retro_bind=16, retro_heads=2, near=True, lex_ent=0, dtype=torch.float32).train()
+    with torch.no_grad():
+        mr.mem.retro_g.weight.normal_(0, 0.3)
+        mr.mem.retro_g.bias.copy_(torch.tensor([-0.5, -0.8]))
+    mf = _make_model(expand=64, retro_bind=16, retro_heads=2, near=True, lex_ent=0, dtype=torch.float32).train()
+    mf.load_state_dict(mr.state_dict())
+    mf.mem.fast_crowd = mf.mem.fast_near = mf.mem.near_half = mf.mem.near_reuse = mf.mem.one_back = mf.back_reuse = True
+    B, C = 2, mr.c.chunk
+    idx3 = _sample_conv(B, 3 * C, seed=31)
+    sh3 = torch.randint(32, 120, (B, 1, 2 * C))
+    la3 = torch.tensor([[4], [C + 2]])
+    torch.manual_seed(77)
+    lr, _ = mr.loss(idx3, (idx3 != PAD).float(), idx3 != PAD, sheets=sh3, load_at=la3, write_cost=0.01)
+    lr.backward()
+    torch.manual_seed(77)
+    lf, _ = mf.loss(idx3, (idx3 != PAD).float(), idx3 != PAD, sheets=sh3, load_at=la3, write_cost=0.01)
+    lf.backward()
+    assert torch.allclose(lr, lf, atol=1e-4, rtol=1e-4), (lr.item(), lf.item())
+    for n, p in mf.named_parameters():
+        if n.startswith("mem.retro_"):
+            assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum().item() > 0, n
+            # Both head halves receive non-zero gradient!
+            half = p.shape[0] // 2
+            assert p.grad[:half].abs().sum().item() > 0 and p.grad[half:].abs().sum().item() > 0, f"dead head grad on {n}"
+
+    # 3. Save/load round-trip preserves retro_heads=2
+    with tempfile.TemporaryDirectory() as td:
+        mr.eval()
+        save(mr, td)
+        ml = load(str(Path(td) / "model.pt"), "cpu")
+        assert ml.c.retro_bind == 16 and ml.c.retro_heads == 2
+        with torch.no_grad():
+            assert torch.equal(mr(idx3)[0], ml(idx3)[0])
+
+    # 4. Warm-start widening 1 -> 2 heads keeps head 0 exact and head 1 near-zero gate
+    m_old = _make_model(expand=64, retro_bind=16, retro_heads=1, dtype=torch.float32)
+    m_new = _make_model(expand=64, retro_bind=16, retro_heads=2, dtype=torch.float32)
+    old_sd = m_old.state_dict()
+    merged = {}
+    for k, v in m_new.state_dict().items():
+        if k in old_sd and old_sd[k].shape == v.shape:
+            merged[k] = old_sd[k]
+        elif k.startswith("mem.retro_") and k in old_sd and old_sd[k].shape[0] < v.shape[0]:
+            w_new = v.clone()
+            w_new[:old_sd[k].shape[0]] = old_sd[k]
+            merged[k] = w_new
+        else:
+            merged[k] = v
+    m_new.load_state_dict(merged)
+    assert torch.equal(m_new.mem.retro_qp.weight[:16], m_old.mem.retro_qp.weight)
+    assert torch.equal(m_new.mem.retro_k.weight[:24], m_old.mem.retro_k.weight)
+    assert float(m_new.mem.retro_g.bias[1].detach()) == -3.0 and float(m_new.mem.retro_g.weight[1].detach().abs().max()) < 0.1
+
+
