@@ -127,8 +127,8 @@ def test_chat_mem_eq_chain_always_at_zero():
             a_toks = tok.enc(out[1](None))
             for at_k, chain in w.trace.items():
                 if at_k == 1:
-                    # 1-pass CAP confirmation right on the uppercase answer letter token (v17-t2)
-                    assert len(tok) and a_toks[0] == CAP and len(chain) == 1
+                    # Full-chain CAP confirmation right on the uppercase answer letter token (CAP carries no letter identity!)
+                    assert len(tok) and a_toks[0] == CAP and chain == w.trace[0]
                     saw_cap_confirm += 1
                 else:
                     assert at_k == 0
@@ -333,6 +333,17 @@ def test_p_sheet_50_50_split_and_oov_task_conv():
             pos_ats = sorted(k for k in t.trace if k >= 0)
             if " So " in t.answer and pos_ats:
                 saw_recall_solve += 1
+                at0 = pos_ats[0]
+                # At `" So ..."`, at least one pass MUST point directly into the unpacked definition inside `t.answer` (`pointed == said`)!
+                ans_hits = [
+                    (ia, ja, pi) for pi, (ia, ja) in enumerate(t.spots[at0])
+                    if t.start <= ia <= ja < t.start + at0
+                ]
+                assert ans_hits, (t.start, t.spots[at0], t.start + at0, t.answer)
+                ia, ja, pi = ans_hits[0]
+                pt_kw = tok.dec(t.toks[ia:ja + 1], specials=False).strip().lower()
+                sd_kw = tok.dec(list(t.trace[at0][pi]), specials=False).strip().lower()
+                assert pt_kw == sd_kw, (pt_kw, sd_kw, t.answer)
                 if len(pos_ats) == 2 and pos_ats[1] == pos_ats[0] + 1:
                     assert a_ids[pos_ats[0]] == CAP
                     saw_cap_conf += 1

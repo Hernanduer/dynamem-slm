@@ -470,13 +470,20 @@ def test_tier4_v6_polarity_arrival_and_rule_variety():
     assert saw_and3 >= 20, saw_and3
     assert saw_neg_q_no >= 25 and saw_neg_q_yes >= 25, (saw_neg_q_no, saw_neg_q_yes)
 
-    # 2b. world_track Mode B: mutated containers emit >=3-pass removal/empty elimination chains at token 0
+    # 2b. world_track Mode B: 1-to-1 aligned removal elimination chains (`not X -> survivor`, zero stale `empty` on non-empty!)
     saw_mut_chain = 0
     for _ in range(300):
         t = T.build_turn(w, names.index("world_track"), 1, 128)
         _check_turn(t, tok)
-        if t.answer.startswith("the ") and len(t.trace[0]) >= 3:
-            saw_mut_chain += 1
+        if t.answer.startswith("the ") and 0 in t.trace:
+            tr0 = [tok.dec(list(x), specials=False).strip() for x in t.trace[0]]
+            assert "empty" not in tr0, (t.prompt, t.answer, tr0)
+            if len(tr0) >= 2 and any(s.startswith("not ") for s in tr0):
+                sp_last = t.spots[0][-1]
+                assert sp_last[0] >= 0
+                pointed_last = tok.dec(t.toks[sp_last[0]:sp_last[1] + 1], specials=False).strip().lower()
+                assert tr0[-1].lower() in pointed_last, (tr0, pointed_last, t.prompt)
+                saw_mut_chain += 1
     assert saw_mut_chain >= 20, saw_mut_chain
 
     # 3. grid_steps & rel_compose arrival pointer on final hop points strictly into the question
@@ -926,6 +933,73 @@ def test_chat_mem_oov_d105_and_mix_chat():
     assert not oov, set(oov)
     assert hits == 0, hits
     assert len(w.chat_facts) >= 5 and n_traced >= 120, (len(w.chat_facts), n_traced)
+
+
+def test_v17_t4_causal_pointers_and_full_diag_spans():
+    """Verify v17-t4 root-cause pointer fixes:
+      1. `grid_steps`: relative diagonal edge spans ALWAYS contain both vertical and horizontal axis words.
+      2. `story_pick`: backward in-window evidence emits 2-pass backward anchor (`sp[0] > sp[1]`), OOW MC turns
+         anchor Pass 0 on the query cue inside the question (past the 4 options), and `a {col} {item}` thinks
+         the exact color token at `at=1`."""
+    tok = Vocab(WORDS_16K_PATH.read_text().split()) if WORDS_16K_PATH.exists() else WORDS_4K
+    names = [t[0] for t in T.TASKS]
+
+    # 1. grid_steps full 2-axis diagonal spans
+    w_g = T.World(random.Random(17041), 2, tok)
+    w_g.training = True
+    checked_diag = 0
+    v_cues = ("upper", "lower", "up", "down", "above", "below")
+    h_cues = ("left", "right")
+    for _ in range(250):
+        t = T.build_turn(w_g, names.index("grid_steps"), 1, 256)
+        _check_turn(t, tok, max_prompt=300)
+        sps = t.spots[0]
+        for pi in range(0, len(sps) - 1, 2):
+            sp = sps[pi]
+            if sp[0] < 0:
+                continue
+            span_txt = tok.dec(t.toks[sp[0]:sp[1] + 1], specials=False).lower()
+            has_v = any(re.search(rf"\b{c}\b", span_txt) for c in v_cues)
+            has_h = any(re.search(rf"\b{c}\b", span_txt) for c in h_cues)
+            if has_v and has_h:
+                checked_diag += 1
+            # Never clip half of a compound relative diagonal: the token immediately before `sp[0]` must NEVER be
+            # "upper"/"lower" (clipping "upper right" -> "right of X") or "and" (clipping "up and right" -> "right from X")!
+            if sp[0] > 1 and not has_v and re.match(r"^(?:left|right)\b", span_txt):
+                prev_w = tok.dec([t.toks[sp[0] - 1]], specials=False).strip().lower()
+                assert prev_w not in ("upper", "lower", "and"), (prev_w, span_txt, t.prompt)
+    assert checked_diag >= 60, checked_diag
+
+    # 2. story_pick backward 2-pass + OOW Q-anchor + exact first_diff color pointer
+    T.REACH = 24
+    saw_back = saw_oow_q = saw_col_diff = 0
+    try:
+        w_s = T.World(random.Random(17042), 2, tok)
+        w_s.training = True
+        w_s.at = (10, 256)
+        w_s.left = 900
+        w_s.long_oow = 1.0
+        for _ in range(300):
+            w_s.long_budget = 10
+            t = T.build_turn(w_s, names.index("story_pick"), 1, 256)
+            if 0 in t.trace and 0 in t.spots:
+                sps0 = t.spots[0]
+                if len(sps0) == 3 and sps0[0][0] >= 0 and sps0[1][0] >= 0 and sps0[0][0] > sps0[1][1]:
+                    saw_back += 1
+                if len(tok.enc(t.prompt)) > 550 and len(sps0) == 2 and sps0[0][0] >= 400:
+                    saw_oow_q += 1
+            if t.answer.startswith("a ") and 1 in t.trace and 1 in t.spots:
+                col_w = t.answer.split()[1].lower()
+                said1 = tok.dec(list(t.trace[1][-1]), specials=False).strip().lower()
+                sp1 = t.spots[1][-1]
+                if sp1[0] >= 0 and said1 == col_w:
+                    pt1 = tok.dec(t.toks[sp1[0]:sp1[1] + 1], specials=False).strip().lower()
+                    assert pt1 == col_w, (said1, pt1, t.answer)
+                    saw_col_diff += 1
+    finally:
+        T.REACH = T.STEPS
+    assert saw_back >= 15 and saw_oow_q >= 15 and saw_col_diff >= 5, (saw_back, saw_oow_q, saw_col_diff)
+
 
 
 

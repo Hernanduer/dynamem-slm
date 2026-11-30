@@ -6,7 +6,7 @@ import torch
 import chat
 from slm.harness import MemFS, Stream, _pick_token
 from slm.model import Config, SLM, save
-from slm.tok import EOT, READ, VOCAB
+from slm.tok import CAP, EOT, READ, VOCAB
 
 
 def test_open_transcript_increments_sessions(tmp_path):
@@ -29,6 +29,12 @@ def test_decoding_guards_block_word_loops_without_touching_digits_or_calls():
     logits[275] = 5.0
     logits[276] = 2.0
     assert _pick_token(logits, s, temp=0.0, top_p=1.0, min_p=0.0, rep_penalty=1.0, rep_window=64, no_repeat_ngram=4) == 276
+    # Short letter+punctuation loop (" D: D:"): only 1 word token in 3-tok prefix must STILL be blocked by 4-gram guard!
+    s.answer = [ord(" "), CAP, ord("d"), ord(":"), ord(" "), CAP, ord("d")]
+    logits = torch.full((VOCAB + 16,), -10.0)
+    logits[ord(":")] = 5.0
+    logits[ord(".")] = 2.0
+    assert _pick_token(logits, s, temp=0.0, top_p=1.0, min_p=0.0, rep_penalty=1.0, rep_window=64, no_repeat_ngram=4) == ord(".")
     # Digits like "2222" are NEVER blocked by ngram guard or penalized by rep_penalty
     s.answer = [ord("2"), ord("2"), ord("2")]
     logits = torch.full((VOCAB + 16,), -10.0)

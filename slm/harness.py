@@ -261,8 +261,9 @@ def _pick_token(row, stream, temp, top_p, min_p, rep_penalty, rep_window, no_rep
         if no_repeat_ngram >= 2 and len(gen) >= no_repeat_ngram - 1:
             n = no_repeat_ngram
             prefix = gen[-(n - 1):]
-            # Only block word/letter n-grams (never repeated digits like "2222" or punctuation).
-            if sum(_is_word_tok(t) for t in prefix) >= 2:
+            # Block any word/letter n-gram (including short letter+punctuation loops like " D: D: D:"),
+            # while leaving pure digit sequences ("2222") and pure punctuation untouched.
+            if any(_is_word_tok(t) for t in prefix):
                 banned = {gen[j + n - 1] for j in range(len(gen) - n + 1) if gen[j:j + n - 1] == prefix}
                 banned = {t for t in banned if t != EOT and t not in OPS}
                 if banned:
