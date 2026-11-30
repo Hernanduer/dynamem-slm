@@ -371,7 +371,7 @@ def test_v5_r3_benchmark_targeted_skills():
             gs_clock += 1
         if "45 degree" in t.prompt or "stay level" in t.prompt or "off to the" in t.prompt:
             gs_45 += 1
-        if len(t.trace[0]) == 3:
+        if len(t.trace[0]) in (4, 5):
             gs_1hop += 1
     assert gs_clock >= 10, gs_clock
     assert gs_45 >= 15, gs_45
@@ -493,12 +493,17 @@ def test_tier4_v6_polarity_arrival_and_rule_variety():
             t = T.build_turn(w, idx, 1, 128)
             _check_turn(t, tok)
             sps = t.spots[0]
-            # Last hop spot is sps[-2] on grid_steps (followed by dir_thought) and sps[-1] on rel_compose (unified plain & -in-law!)
+            # Last hop spot is sps[-2] on grid_steps (preceded by body sp_v at sps[-3] with matching coord,
+            # followed by dir_thought) and sps[-1] on rel_compose (unified plain & -in-law!)
             arr = sps[-2] if name == "grid_steps" else sps[-1]
             assert arr != T.QUIET and arr != T.NOWHERE, (name, t.prompt, t.answer, sps)
             q_char = t.prompt.rfind(". ") + 2
             q_tok_start = len(tok.enc(t.prompt[:q_char]))
             assert arr[0] >= q_tok_start, (name, arr, q_tok_start, t.prompt)
+            if name == "grid_steps":
+                body_v = sps[-3]
+                assert body_v[0] >= 0 and body_v[1] < q_tok_start, (body_v, q_tok_start, t.prompt)
+                assert t.trace[0][-3] == t.trace[0][-2], (t.trace[0], t.prompt)
 
 
 def test_v12_round3_varied_body_diversity():
@@ -815,7 +820,7 @@ def test_v16_t2_boxes_deep_hops_and_anticycle():
         for _ in range(300):
             t = T.build_turn(w, names.index("grid_steps"), 1, 256)
             _check_turn(t, tok, max_steps=24, max_prompt=480)
-            h = (len(t.trace[0]) - 1) // 2
+            h = (len(t.trace[0]) - 2) // 2
             if h >= 8:
                 gs_deep += 1
             if "clock center" in t.prompt:
