@@ -220,6 +220,7 @@ class Config:
     lex_ent: int = 0            # v14: pre-loop signed-CountSketch lexical entity overlay size K (0 = off; 1024 -> +37,444 base weights, exact 0.0 at init)
     retro_bind: int = 0         # v17 (D230): causal retrospective pointer-gathered dM binder head dim (0 = off; 64 -> +55,617 base weights)
     retro_heads: int = 1        # v18 (D235): number of independent retrospective pointer heads (1 = v17 default; 2 x 64 -> +55,617 over v17)
+    mem_read_heads: int = 1     # v19: parallel dM read query heads (1 = default; 2 = +q_extra/+o_extra decoupled read head, zero write gate)
 
     @property
     def hd(self):
@@ -1970,6 +1971,18 @@ class SLM(nn.Module):
                 elif near is not None:  # ... through `o` once
                     parts.append(self.mem.nearby(self.mem.each(z, one), *near[:3]).unflatten(0, (B, n)))
                 got = self.mem.out(fold(q), parts)
+                if self.mem.read_h > 1:
+                    q_ex, p_ex = [], []
+                    for qe, ze in self.mem.query_extra(h):
+                        ze_f = self.mem.each(ze, fold)
+                        pe = [self.mem.recall(ze_f, seen, shared)]
+                        if sets is not None:
+                            pe.append(sets.loaded(self.mem, ze_f, n) if isinstance(sets, Loaded) else self._loaded(ze_f, sets, load_at, n))
+                        if near is not None:
+                            pe.append(self.mem.nearby(self.mem.each(ze_f, one), *near[:3]).unflatten(0, (B, n)))
+                        q_ex.append(fold(qe))
+                        p_ex.append(pe)
+                    got = got + self.mem.out_extra(q_ex, p_ex)
                 if r and c.mem_gate:  # (E2) a pass after the first: the read counts where the token's gate opens
                     got = got * self._read_gate(y, on).unflatten(1, (n, C))
                 x_new = y + got.flatten(1, 2)
@@ -2209,7 +2222,7 @@ class SLM(nn.Module):
     def _rows_mem(self, y, b, t, own, laid, sets, load_at, pairs, cut, shared=None):
         """What tokens run by themselves read from the memory after a pass's blocks: their overlays (`pick`), the sets loaded
         in their chunk, and their chunk's own writes (`nearby_rows_scatter`). -> (K, d)."""
-        _, q, z = self.mem.query(y[None])
+        h, q, z = self.mem.query(y[None])
         z = self.mem.each(z, lambda part: part[0])
         parts = [self.mem.picked(z, laid, own, shared)]
         if isinstance(sets, Loaded):
@@ -2219,7 +2232,22 @@ class SLM(nn.Module):
             parts.append(self._loaded_rows(z, sets, load_at, b, t))
         if cut is not None:
             parts.append(nearby_rows_scatter(self.mem, z, cut))
-        return self.mem.out(q[0], parts)  # through `o` once
+        got = self.mem.out(q[0], parts)  # through `o` once
+        if self.mem.read_h > 1:
+            q_ex, p_ex = [], []
+            for qe, ze in self.mem.query_extra(h[0]):
+                pe = [self.mem.picked(ze, laid, own, shared)]
+                if isinstance(sets, Loaded):
+                    if pairs is not None:
+                        pe.append(sets.loaded_pairs(ze, pairs, len(b)))
+                elif sets is not None:
+                    pe.append(self._loaded_rows(ze, sets, load_at, b, t))
+                if cut is not None:
+                    pe.append(nearby_rows_scatter(self.mem, ze, cut))
+                q_ex.append(qe)
+                p_ex.append(pe)
+            got = got + self.mem.out_extra(q_ex, p_ex)
+        return got
 
     def _rows_step(self, xk, lift, ck, wins, sees, wi, wj, ww, laid, own, compact, pk, pl, cut, on=None, gated=False, v0k=None, midk=None):
         """`_rows_blocks` and `_rows_mem` for training's sets (`Loaded`: compact (L, keys, dv), pairs pk, pl) or none, in
@@ -2239,6 +2267,19 @@ class SLM(nn.Module):
         if cut is not None:
             parts.append(nearby_rows_scatter(self.mem, z, cut))
         got, counts = self.mem.out(q[0], parts), None
+        if self.mem.read_h > 1:
+            q_ex, p_ex = [], []
+            for qe, ze in self.mem.query_extra(h[0]):
+                pe = [self.mem.picked(ze, laid, own)]
+                if pk is not None:
+                    (idx_e, val_e), (keys, dv) = ze, compact.shape[-2:]
+                    ge = F.embedding_bag(idx_e[pk] + pl[:, None] * keys, compact.reshape(-1, dv), per_sample_weights=val_e[pk].to(compact.dtype), mode="sum")
+                    pe.append(ge.new_zeros(len(xk), dv).index_add(0, pk, ge))
+                if cut is not None:
+                    pe.append(nearby_rows_scatter(self.mem, ze, cut))
+                q_ex.append(qe)
+                p_ex.append(pe)
+            got = got + self.mem.out_extra(q_ex, p_ex)
         if gated:
             gate, counts = self._read_gate_parts(y, None if on is None else on[:, None], h[0])  # (the norm `query` made)
             got = got * gate
@@ -2317,7 +2358,7 @@ class SLM(nn.Module):
         (a review of that day, part 2, item 2 and the bonus)."""
         h = self.mem.norm(yk.to(self.mem.q.weight.dtype))
         q = F.normalize(self.mem.q(h), dim=-1)
-        return h if self.c.mem_gate else None, q if self.mem.slow else None, self.mem.code(q)
+        return h if (self.c.mem_gate or self.mem.read_h > 1) else None, q if self.mem.slow else None, self.mem.code(q)
 
     def _thin_go(self, x, h, stop, lift, cis, on, thin, spots, seen, shared, sets, load_at, pairs, near, deep, xa=None, lanes=None, v0=None, mid=None, phist=None, hm=None, kv_mid=None):
         """A pass after the first with `thin_fed`: the blocks over everything, and for its rows (b, t) (K,) alone the memory's
@@ -2392,7 +2433,9 @@ class SLM(nn.Module):
                     more.append(self._loaded_rows(z, sets, load_at, b, t))
                 if near is not None:
                     more.append(self.mem.nearby_at(z, *near[:3], own, at))
-                out_r = self._thin_read(x, h, stop, yk, hk, q, z, b, t, on, own, laid, compact, pk, pl, more, shared, bk=bk, lk=lk, hnk=hnk, gd=gdk, ph=phk)
+                ds_ex = (sets, load_at) if (sets is not None and not isinstance(sets, Loaded)) else None
+                nt_ex = (*near[:3], at) if near is not None else None
+                out_r = self._thin_read(x, h, stop, yk, hk, q, z, b, t, on, own, laid, compact, pk, pl, more, shared, bk=bk, lk=lk, hnk=hnk, gd=gdk, ph=phk, near_t=nt_ex, dense_sets=ds_ex)
                 x, h, stop, counts = out_r[:4]
                 po = 4
                 if lk is not None:
@@ -2434,10 +2477,12 @@ class SLM(nn.Module):
                     more.append(self._loaded_rows(z, sets, load_at, b, t))
                 if near is not None:
                     more.append(self.mem.nearby_at(z, *near[:3], own, at))
-                if quick and self.quick_thin_read is not None:
+                ds_ex = (sets, load_at) if (sets is not None and not isinstance(sets, Loaded)) else None
+                nt_ex = (*near[:3], at) if near is not None else None
+                if quick and self.quick_thin_read is not None and (self.mem.read_h == 1 or (nt_ex is None and ds_ex is None)):
                     x, h, stop, counts = self.quick_thin_read(x, h, stop, yk, hk, q, z, b, t, on, own, laid, compact, pk, pl, more, shared=shared, gd=gdk)
                 else:
-                    x, h, stop, counts = self._thin_read(x, h, stop, yk, hk, q, z, b, t, on, own, laid, compact, pk, pl, more, shared, gd=gdk)
+                    x, h, stop, counts = self._thin_read(x, h, stop, yk, hk, q, z, b, t, on, own, laid, compact, pk, pl, more, shared, gd=gdk, near_t=nt_ex, dense_sets=ds_ex)
         if counts is not None and self._reads is not None:  # (E2) the read gate's numbers for the loss
             self._reads.append(counts)
         return x, h, stop, lanes, mid, phist, kv_mid
@@ -2462,7 +2507,7 @@ class SLM(nn.Module):
             pk, pl = pairs.unbind(1)
         return compact, pk, pl
 
-    def _thin_read(self, x, h, stop, yk, hk, q, z, b, t, on, own, laid, compact, pk, pl, more=(), shared=None, bk=None, lk=None, hnk=None, gd=None, ph=None):
+    def _thin_read(self, x, h, stop, yk, hk, q, z, b, t, on, own, laid, compact, pk, pl, more=(), shared=None, bk=None, lk=None, hnk=None, gd=None, ph=None, near_t=None, dense_sets=None):
         """The memory's read of a pass with `thin_fed`, after its blocks and query (`thin_pass`).
         Reuses `hnk = norm(x[b, t])` when provided by `_thin_begin_mhc` and takes `gd` explicitly (no attribute guard)."""
         onk = on[b, t]
@@ -2472,6 +2517,21 @@ class SLM(nn.Module):
             got = F.embedding_bag(idx[pk] + pl[:, None] * keys, compact.reshape(-1, dv), per_sample_weights=val[pk].to(compact.dtype), mode="sum")
             parts.append(got.new_zeros(len(b), dv).index_add(0, pk, got))
         got, counts = self.mem.out(q, parts + list(more)), None
+        if self.mem.read_h > 1:
+            q_ex, p_ex = [], []
+            for qe, ze in self.mem.query_extra(hk):
+                pe = [self.mem.picked(ze, laid, own, shared)]
+                if pk is not None:
+                    (idx_e, val_e), (keys, dv) = ze, compact.shape[-2:]
+                    ge = F.embedding_bag(idx_e[pk] + pl[:, None] * keys, compact.reshape(-1, dv), per_sample_weights=val_e[pk].to(compact.dtype), mode="sum")
+                    pe.append(ge.new_zeros(len(b), dv).index_add(0, pk, ge))
+                if dense_sets is not None:
+                    pe.append(self._loaded_rows(ze, dense_sets[0], dense_sets[1], b, t))
+                if near_t is not None:
+                    pe.append(self.mem.nearby_at(ze, near_t[0], near_t[1], near_t[2], own, near_t[3]))
+                q_ex.append(qe)
+                p_ex.append(pe)
+            got = got + self.mem.out_extra(q_ex, p_ex)
         if self.c.mem_gate:  # (E2) the read counts where the token's gate opens
             gate, counts = self._read_gate_parts(yk, onk, hk)
             got = got * gate
@@ -2524,7 +2584,7 @@ class SLM(nn.Module):
         begin, bk, hnk = self._thin_begin_mhc(x, on, b, t, xa, lk, ph, hm)
         out_p = self.thin_pass(begin, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid)
         yk, hk, q, z = out_p[:4]
-        out_r = self._thin_read(x, h, stop, yk, hk, q, z, b, t, on, own, laid, compact, pk, pl, [self.mem.nearby_at(z, table, weigh, err, own, at)], shared=shared, bk=bk, lk=lk, hnk=hnk, gd=gd, ph=ph)
+        out_r = self._thin_read(x, h, stop, yk, hk, q, z, b, t, on, own, laid, compact, pk, pl, [self.mem.nearby_at(z, table, weigh, err, own, at)], shared=shared, bk=bk, lk=lk, hnk=hnk, gd=gd, ph=ph, near_t=(table, weigh, err, at))
         return (*out_r, *out_p[4:]) if mid is not None else out_r
 
     def _thin_step(self, x, h, stop, lift, cis, on, b, t, own, laid, compact, pk, pl, begin=None, v0=None, mid=None, kv_mid=None, gd=None, shared=None):
@@ -2543,7 +2603,7 @@ class SLM(nn.Module):
         """`_thin_step` with the read inside a chunk (`Config.near`, the second stage)."""
         out_p = self.thin_pass(x if begin is None else begin, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid)
         yk, hk, q, z = out_p[:4]
-        out_r = self._thin_read(x, h, stop, yk, hk, q, z, b, t, on, own, laid, compact, pk, pl, [self.mem.nearby_at(z, table, weigh, err, own, at)], shared=shared, gd=gd)
+        out_r = self._thin_read(x, h, stop, yk, hk, q, z, b, t, on, own, laid, compact, pk, pl, [self.mem.nearby_at(z, table, weigh, err, own, at)], shared=shared, gd=gd, near_t=(table, weigh, err, at))
         return (*out_r, *out_p[4:]) if mid is not None else out_r
 
     def _near_in_graph(self, near, x):
@@ -2670,6 +2730,19 @@ class SLM(nn.Module):
         if cut is not None:
             parts.append(nearby_rows_scatter(self.mem, z, cut))
         got, counts = self.mem.out(q[0], parts), None
+        if self.mem.read_h > 1:
+            q_ex, p_ex = [], []
+            for qe, ze in self.mem.query_extra(h_m[0]):
+                pe = [self.mem.picked(ze, laid, own, shared)]
+                if pk is not None:
+                    (idx_e, val_e), (keys, dv) = ze, compact.shape[-2:]
+                    ge = F.embedding_bag(idx_e[pk] + pl[:, None] * keys, compact.reshape(-1, dv), per_sample_weights=val_e[pk].to(compact.dtype), mode="sum")
+                    pe.append(ge.new_zeros(len(xk), dv).index_add(0, pk, ge))
+                if cut is not None:
+                    pe.append(nearby_rows_scatter(self.mem, ze, cut))
+                q_ex.append(qe)
+                p_ex.append(pe)
+            got = got + self.mem.out_extra(q_ex, p_ex)
         if self.c.mem_gate:
             gate, counts = self._read_gate_parts(y, on[:, None], h_m[0])
             got = got * gate
@@ -2937,7 +3010,7 @@ class SLM(nn.Module):
             if mid is not None:
                 vkw["mid"] = [m.index_select(0, dense) for m in mid]
             out_t = think(begin_d, lift, on, cis, **vkw)
-            y, _, q, z = out_t[:4]
+            y, h_m, q, z = out_t[:4]
             if mid is not None:
                 mid = [m.index_copy(0, dense, md.to(m.dtype)) for m, md in zip(mid, out_t[4])]
             fold = lambda t: t.unflatten(1, (n, C))
@@ -2950,6 +3023,19 @@ class SLM(nn.Module):
                 one = lambda t: t.flatten(0, 1)
                 parts.append(self.mem.nearby((one(idx), one(val)), near[0], near[1].index_select(0, chunks), near[2].index_select(0, chunks), chunks).unflatten(0, (len(dense), n)))
             got = self.mem.out(fold(q), parts).flatten(1, 2)
+            if self.mem.read_h > 1:
+                q_ex, p_ex = [], []
+                one = lambda t: t.flatten(0, 1)
+                for qe, ze in self.mem.query_extra(h_m):
+                    idx_e, val_e = self.mem.each(ze, fold)
+                    pe = [self.mem.bag((idx_e + chunks.view(-1, n, 1, 1) * keys).flatten(0, -2), seen.reshape(-1, dv), val_e.flatten(0, -2), shared).view(*val_e.shape[:-1], dv)]
+                    if kept is not None:
+                        pe.append(kept.loaded(self.mem, (idx_e, val_e), n))
+                    if near is not None:
+                        pe.append(self.mem.nearby((one(idx_e), one(val_e)), near[0], near[1].index_select(0, chunks), near[2].index_select(0, chunks), chunks).unflatten(0, (len(dense), n)))
+                    q_ex.append(fold(qe))
+                    p_ex.append(pe)
+                got = got + self.mem.out_extra(q_ex, p_ex).flatten(1, 2)
             x_new_d = y + (got * self._read_gate(y, on) if c.mem_gate else got)  # (E2: where the gate opens)
             if r and c.step_gate:
                 dx_d = x_new_d - xd_prev
@@ -3626,7 +3712,7 @@ class SLM(nn.Module):
                     rd, yr = (few, y) if k is None else (few.index_select(0, k), y.index_select(0, k))
                     if len(rd):
                         h, q, code = self.mem.query(yr)
-                        got = pend.pick(q, code, rd)
+                        got = pend.pick(q, code, rd, h=h)
                         y = yr + got if k is None else y.index_copy(0, k, yr + got)
                     x_new_f = y.to(x.dtype)
                 if c.step_gate:
@@ -3661,7 +3747,7 @@ class SLM(nn.Module):
                     if not any_read:
                         x_new = y  # (E2) no stream reads at this pass
                     else:
-                        got = pend.read(q, code)
+                        got = pend.read(q, code, h=h)
                         x_new = y + (got if shut is None else got * shut)
                 if r and c.step_gate:
                     dx = x_new - x
@@ -3845,7 +3931,7 @@ class SLM(nn.Module):
         else:
             h, q, code = self.mem.query(y)
             pend.file_run(h, q, code, real, pos=st["pos"])
-            x = y + pend.read_run(q, code)
+            x = y + pend.read_run(q, code, h=h)
         st["passes"] = st["passes"] + real.sum()  # (pass 0 of every token: the halt gate's word is not asked, `fed_once` stops them)
         if "each" in st:
             st["each"][:, 0] += real.sum(1)

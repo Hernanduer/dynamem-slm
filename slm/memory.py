@@ -319,6 +319,14 @@ class Overlay(nn.Module):
         self.v = nn.Linear(c.d, c.dv, bias=False)
         self.o = nn.Linear(c.dv, c.d, bias=False)
         self.gate = nn.Linear(c.d, 1)
+        # v19 (`Config.mem_read_heads`): extra parallel read-only dM query heads (zero write gate -> cannot collapse;
+        # decoupled from pass-0 write keys so multi-clue questions can query entity + predicate simultaneously).
+        self.read_h = getattr(c, "mem_read_heads", 1)
+        assert self.read_h >= 1, f"mem_read_heads ({self.read_h}) must be >= 1"
+        if self.read_h > 1:
+            self.q_extra = nn.Linear(c.d, (self.read_h - 1) * c.dk, bias=False)
+            self.o_extra = nn.Linear((self.read_h - 1) * c.dv, c.d, bias=False)
+            nn.init.normal_(self.o_extra.weight, std=1e-3)
         self.slow = not c.no_m  # without M a read is what the conversation wrote and nothing else: a written key returns its value
         if self.slow:           # either way (the write stores v - M q, the read adds M q back), so M only speaks where nothing was written
             self.M = nn.Parameter(torch.zeros(c.dv, c.dk))
@@ -351,6 +359,23 @@ class Overlay(nn.Module):
         h = self.norm(x.to(self.q.weight.dtype))
         q = F.normalize(self.q(h), dim=-1)
         return h, q, self.code(q)
+
+    @exact
+    def query_extra(self, h):
+        """Extra parallel read-only queries (`mem_read_heads > 1`) from normalised state h (..., d)
+        -> list of `(q_i, z_i)` for heads 1..read_h-1."""
+        qs = F.normalize(self.q_extra(h.to(self.q_extra.weight.dtype)).unflatten(-1, (self.read_h - 1, self.dk)), dim=-1)
+        return [(qs[..., i, :], self.code(qs[..., i, :])) for i in range(self.read_h - 1)]
+
+    @exact
+    def out_extra(self, q_list, parts_list):
+        """Project extra read heads through `o_extra`: q_list (H-1 tensors of (..., dk)),
+        parts_list (H-1 lists of (..., dv)) -> (..., d)."""
+        vals = []
+        for q_i, parts_i in zip(q_list, parts_list):
+            g_i = sum(parts_i[1:], parts_i[0])
+            vals.append(q_i @ self.M.T + g_i if self.slow else g_i)
+        return self.o_extra(torch.cat(vals, dim=-1))
 
     def code(self, q):
         """Key code of a query. With `expand`, q is projected through a fixed random matrix and only
@@ -985,23 +1010,46 @@ class Pending:
             st["retro_buf"].append(retro)
         st["key"] = (q, code)  # a sparse code stays sparse: the chunk's write then touches its few rows only
 
-    def read(self, q, code):
+    def read(self, q, code, h=None):
         """A pass's read, every stream: the overlay, and with `inside` the chunk's earlier writes -> (B, 1, d)."""
         if self.near is None:
-            return self.mem.read(q, code, self.st["dM"])
-        return self.mem.out(q, [self.mem.recall(code, self.st["dM"]), self.mem.nearby_now(code, *self.near)])
+            got = self.mem.read(q, code, self.st["dM"])
+        else:
+            got = self.mem.out(q, [self.mem.recall(code, self.st["dM"]), self.mem.nearby_now(code, *self.near)])
+        if self.mem.read_h > 1:
+            q_ex, p_ex = [], []
+            for qe, ze in self.mem.query_extra(h):
+                pe = [self.mem.recall(ze, self.st["dM"])]
+                if self.near is not None:
+                    pe.append(self.mem.nearby_now(ze, *self.near))
+                q_ex.append(qe)
+                p_ex.append(pe)
+            got = got + self.mem.out_extra(q_ex, p_ex)
+        return got
 
-    def pick(self, q, code, rows):
+    def pick(self, q, code, rows, h=None):
         """`read` for the streams `rows` alone (a pass that the others did not run): q, code theirs -> (len(rows), 1, d)."""
         mem = self.mem
         if self.near is None:
-            return mem.pick(q[:, 0], mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]
-        writes, weigh, err = self.near
-        parts = [
-            mem.picked(mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None],
-            mem.nearby_now(code, mem.each(writes, lambda part: part.index_select(0, rows)), weigh.index_select(0, rows), err.index_select(0, rows)),
-        ]
-        return mem.out(q, parts)
+            got = mem.pick(q[:, 0], mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]
+        else:
+            writes, weigh, err = self.near
+            parts = [
+                mem.picked(mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None],
+                mem.nearby_now(code, mem.each(writes, lambda part: part.index_select(0, rows)), weigh.index_select(0, rows), err.index_select(0, rows)),
+            ]
+            got = mem.out(q, parts)
+        if mem.read_h > 1:
+            q_ex, p_ex = [], []
+            for qe, ze in mem.query_extra(h):
+                pe = [mem.picked(mem.each(ze, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]]
+                if self.near is not None:
+                    writes, weigh, err = self.near
+                    pe.append(mem.nearby_now(ze, mem.each(writes, lambda part: part.index_select(0, rows)), weigh.index_select(0, rows), err.index_select(0, rows)))
+                q_ex.append(qe)
+                p_ex.append(pe)
+            got = got + mem.out_extra(q_ex, p_ex)
+        return got
 
     def file_run(self, h, q, code, real, pos=None):
         """`file` for a run of L tokens a stream (`SLM.prefill`): h, q, code (B, L, .), real (B, L). Each token's write is bound
@@ -1021,11 +1069,23 @@ class Pending:
             st["retro_buf"].append(retro)
         st["key"] = (q[:, -1:].clone(), mem.each(code, lambda part: part[:, -1:].clone()))
 
-    def read_run(self, q, code):
+    def read_run(self, q, code, h=None):
         """`read` for `file_run`'s run: the overlay, and with `inside` each token's chunk's writes before it -> (B, L, d)."""
-        if self.near is not None and self.st["near"][5] > 1:  # (a chunk's first token alone reads nothing of it)
-            return self.mem.out(q, [self.mem.recall(code, self.st["dM"]), self.mem.nearby_run(code, self.st["near"], *self.near)])
-        return self.mem.read(q, code, self.st["dM"])
+        has_near = self.near is not None and self.st["near"][5] > 1  # (a chunk's first token alone reads nothing of it)
+        if has_near:
+            got = self.mem.out(q, [self.mem.recall(code, self.st["dM"]), self.mem.nearby_run(code, self.st["near"], *self.near)])
+        else:
+            got = self.mem.read(q, code, self.st["dM"])
+        if self.mem.read_h > 1:
+            q_ex, p_ex = [], []
+            for qe, ze in self.mem.query_extra(h):
+                pe = [self.mem.recall(ze, self.st["dM"])]
+                if has_near:
+                    pe.append(self.mem.nearby_run(ze, self.st["near"], *self.near))
+                q_ex.append(qe)
+                p_ex.append(pe)
+            got = got + self.mem.out_extra(q_ex, p_ex)
+        return got
 
     def end(self):
         """At a chunk's end: its writes folded into the overlay (one `Overlay.consolidate` step), and a new chunk begun."""
@@ -1117,7 +1177,15 @@ def compact_sets(model, sheets, load_at, spent, used, loads=None):
     loads = loads[torch.argsort(loads[:, 2] // C, stable=True)]  # by the chunk they are loaded in
     keep, chunks = (loads[:, 0] * sheets.shape[1] + loads[:, 1]).tolist(), (loads[:, 2] // C).tolist()
     lb, ls, lat = ((loads.long().pin_memory() if sheets.is_cuda else loads.long()).to(sheets.device, non_blocking=True)).unbind(1)  # one copy (until 19 November three)
-    compact = model.write_sets(sheets[lb, ls][:, None], spent=spent, used=None if used is None else [used[i] for i in keep])[:, 0]
+    sweeps = 1
+    if getattr(model, "multi_sweep", False) and model.training and len(loads) <= 32:
+        # Calibrate dM recall & abstention across BOTH 1-sweep (online) and multi-sweep (2/4, offline /ingest) with
+        # zero extra transformer passes (`write_set` reuses `plan` and only repeats the fast compiled `quick_write`).
+        cnt = getattr(model, "_sweep_ctr", 0)
+        model._sweep_ctr = cnt + 1
+        r_m = cnt % 20
+        sweeps = 4 if r_m == 19 else (2 if r_m in (6, 13) else 1)  # 85% 1s, 10% 2s, 5% 4s: calibrates 4s without softening 1s
+    compact = model.write_sets(sheets[lb, ls][:, None], sweeps=sweeps, spent=spent, used=None if used is None else [used[i] for i in keep])[:, 0]
     return Loaded(compact, lb, lat, C, chunks)
 
 

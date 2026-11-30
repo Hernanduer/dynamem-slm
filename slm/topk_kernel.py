@@ -62,7 +62,7 @@ def _topk_bf16_op(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Ten
     top_i = torch.empty((N, k), dtype=torch.int64, device=scores.device)
     if N == 0:
         return top_v, top_i
-    _topk_2hist_kernel[(N,)](scores, top_v, top_i, scores.stride(0), K_COLS=K, K_OUT=k, num_warps=4)
+    _topk_2hist_kernel[(N,)](scores, top_v, top_i, scores.stride(0), K_COLS=K, K_OUT=k, num_warps=8 if K >= 8192 else 4)
     return top_v, top_i
 
 
@@ -75,7 +75,7 @@ def _(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
 def can_triton_topk(scores: torch.Tensor, k: int) -> bool:
     K = scores.shape[-1]
     return (scores.is_cuda and scores.dtype == torch.bfloat16 and 0 < k <= 64
-            and K in (1024, 2048, 4096) and scores.stride(-1) == 1)
+            and K in (1024, 2048, 4096, 8192) and scores.stride(-1) == 1)
 
 
 def topk_bf16(scores: torch.Tensor, k: int):

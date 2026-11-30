@@ -286,3 +286,35 @@ def test_retro_heads_2_parity_grads_and_param_count():
     assert float(m_new.mem.retro_g.bias[1].detach()) == -3.0 and float(m_new.mem.retro_g.weight[1].detach().abs().max()) < 0.1
 
 
+def test_dv_128_retro_128_parity_and_param_count():
+    """Verify widened dv=128 + retro_bind=128 (retro_heads=1): exact param delta and fp64 parity."""
+    c64 = Config(d=192, dk=160, dv=64, expand=4096, active=32, no_m=True, lex_ent=1024, retro_bind=64, retro_heads=1)
+    c128 = Config(d=192, dk=160, dv=128, expand=4096, active=32, no_m=True, lex_ent=1024, retro_bind=128, retro_heads=1)
+    # +64 dims on mem.v, mem.o, lex.v_self, lex.v_sh1, lex.o_ent, retro_qp, retro_kp (7*192*64=86,016) + 2*64 gains = 86,144
+    assert SLM(c128).n_params() - SLM(c64).n_params() == 86_144
+
+    # fp64 forward == step == prefill == write_set parity with dv=32, retro_bind=32 (doubled vs small test default 16)
+    torch.manual_seed(13)
+    cfg = Config(
+        d=32, n_head=4, head=8, kv_heads=2, mlp=64, n_pre=2, n_loop=2, coda=1,
+        max_loops=4, cap=8, chunk=16, dk=24, dv=32, expand=64, active=4,
+        point=8, ahead=True, nowhere=True, feed=True, slots=2,
+        no_m=True, near=True, qk_norm=True, fed_once=True, mem_gate=True,
+        relu2=True, anchor=True, lex_ent=64, retro_bind=32, retro_heads=1,
+    )
+    m = SLM(cfg).to(torch.float64).eval()
+    with torch.no_grad():
+        m.mem.retro_g.weight.normal_(0, 0.4)
+        m.mem.retro_g.bias.fill_(-0.3)
+        m.lex_ent.o_ent.weight.normal_(0, 0.1)
+    idx = _sample_conv(2, 3 * cfg.chunk, seed=71)
+    whole, info = m(idx)
+    st = m.init_state(2, "cpu")
+    stepped = torch.stack([m.step(idx[:, t], st) for t in range(idx.shape[1])], 1)
+    mask = idx != PAD
+    assert torch.allclose(whole[mask], stepped[mask], atol=1e-9)
+    assert torch.allclose(info["dM"], st["dM"], atol=1e-9)
+    sh = torch.randint(32, 120, (2, 2 * cfg.chunk))
+    assert torch.allclose(m.write_set(sh, sweeps=1), m(sh)[1]["dM"], atol=1e-9)
+
+

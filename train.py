@@ -515,6 +515,8 @@ def main(argv=None, carried=None):
                          "fit (an older checkpoint), a fresh optimizer with the warm-up. --no-carry-optim: a fresh one always")
     ap.add_argument("--stop-at", type=int, default=0, help="stop after this step, with the schedule still laid out for --steps")
     ap.add_argument("--expand", type=int, help="size of the overlay's expanded key space (0 = off). Default: 4096 for a new model, a checkpoint's own")
+    ap.add_argument("--dv", type=int, default=None, metavar="D",
+                    help="overlay dM & LexEnt value dimension (default 64; 128 doubles dM & LexEnt capacity, FlashAttention-2 native with --retro-bind 128)")
     ap.add_argument("--words", default=str(HERE / "slm" / "words.txt"),
                     help="word list for a new model, one word per line (default: slm/words.txt); '' = the model reads bytes only")
     ap.add_argument("--head", type=int, default=32, help="new model: width of an attention head (a multiple of 8 keeps 16-bit attention fast)")
@@ -791,6 +793,10 @@ def main(argv=None, carried=None):
                     help="v17 (D230): causal retrospective pointer-gathered dM binder head dim (0 = off; 64 = +55,617 base weights, FlashAttention-2 native)")
     ap.add_argument("--retro-heads", type=int, default=None, metavar="H",
                     help="v18 (D235): number of independent retrospective pointer heads (default 1; 2 x 64 = +55,617 over v17)")
+    ap.add_argument("--mem-read-heads", type=int, default=None, metavar="H",
+                    help="v19: parallel dM read query heads (default 1; 2 = +q_extra/+o_extra decoupled read head, zero write gate)")
+    ap.add_argument("--multi-sweep", action="store_true",
+                    help="v19: train sheet `compact_sets` across sweeps in {1 (85%), 2 (10%), 4 (5%)} (reuses `plan`, +0 weights)")
     ap.add_argument("--swa-cooldown", action="store_true",
                     help="Stage-3 SWA (N370): accumulate CPU weight average over the second half of cooldown (steps - fall//2 .. steps) into OUT/swa/")
     ap.add_argument("--swa-from", type=int, default=0, metavar="STEP",
@@ -858,13 +864,14 @@ def main(argv=None, carried=None):
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
                  "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx", "aim_mlp",
-                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono", "lex_ent", "retro_bind", "retro_heads"):
+                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono", "lex_ent", "retro_bind", "retro_heads", "dv", "mem_read_heads"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
     assert cfg.chunk >= 16 and all(L % cfg.chunk == 0 for L in a.lens), f"--chunk ({cfg.chunk}) must divide every length in --lens ({a.lens})"
     assert cfg.retro_bind == 0 or (cfg.retro_bind > 0 and cfg.retro_bind % 8 == 0 and cfg.retro_bind <= 128), \
         f"--retro-bind ({cfg.retro_bind}) must be 0 or a multiple of 8 in [8, 128]"
     assert cfg.retro_heads >= 1, f"--retro-heads ({cfg.retro_heads}) must be >= 1"
+    assert cfg.mem_read_heads >= 1, f"--mem-read-heads ({cfg.mem_read_heads}) must be >= 1"
     assert cfg.aim_mlp >= 0 and (not cfg.aim_mlp or cfg.point > 0), "--aim-mlp requires --point > 0 and R >= 0"
     assert not cfg.point_pos or cfg.point > 0, "--point-pos requires --point > 0"
     assert not cfg.point_span or cfg.point > 0, "--point-span requires --point > 0"
@@ -968,17 +975,60 @@ def main(argv=None, carried=None):
                 # Warm-start retro_k inside the trained `mem.q` key subspace so sparse top-k codes overlap from step 0
                 reps = v.shape[0] // state["mem.q.weight"].shape[0]
                 merged[k] = state["mem.q.weight"].repeat(reps, 1).clone()
-            elif k.startswith("mem.retro_") and k in state and state[k].ndim == v.ndim and state[k].shape[0] < v.shape[0] and state[k].shape[1:] == v.shape[1:]:
-                # Warm-start widened retro_heads (e.g. 1 -> 2): copy trained head 0 verbatim, keep new heads cleanly initialized
-                # (with new retro_k heads placed inside the trained `mem.q` subspace and new retro_g initialized at bias=-3 / w=0).
+            elif k == "mem.q_extra.weight" and "mem.q.weight" in state and state["mem.q.weight"].shape[1] == v.shape[1] and v.shape[0] % state["mem.q.weight"].shape[0] == 0 and (k not in state or state[k].shape[0] < v.shape[0]):
+                # Warm-start extra read queries (1->H or H_old->H_new) near trained `mem.q` key manifold with symmetry-breaking noise
+                reps = v.shape[0] // state["mem.q.weight"].shape[0]
+                q0 = state["mem.q.weight"].repeat(reps, 1).clone()
+                noise = torch.randn_like(q0) * (q0.std().clamp(min=1e-3) * 0.45)
+                w_new = q0 * 0.8 + noise
+                if k in state and state[k].shape[1] == v.shape[1]:
+                    w_new[:state[k].shape[0]] = state[k]
+                merged[k] = w_new
+            elif k == "mem.o_extra.weight" and k in state and state[k].ndim == 2 and state[k].shape[1] < v.shape[1] and state[k].shape[0] == v.shape[0]:
+                # Warm-start widened mem_read_heads readout (e.g. 2->3): preserve trained readout in [:, :old], tiny 1e-3 in new cols
+                w_new = torch.randn_like(v) * 1e-3
+                w_new[:, :state[k].shape[1]] = state[k]
+                merged[k] = w_new
+            elif k in ("mem.v.weight", "lex_ent.v_self.weight", "lex_ent.v_sh1.weight") and k in state and state[k].ndim == 2 and state[k].shape[0] < v.shape[0] and state[k].shape[1] == v.shape[1]:
+                # Warm-start widened dv (e.g. 64 -> 128): preserve trained value channels in [:dv_old], random init in [dv_old:]
                 w_new = v.clone()
-                n0 = state[k].shape[0]
-                w_new[:n0] = state[k]
-                if k == "mem.retro_k.weight" and "mem.q.weight" in state and state["mem.q.weight"].shape[1] == v.shape[1]:
+                w_new[:state[k].shape[0]] = state[k]
+                merged[k] = w_new
+            elif k in ("mem.o.weight", "lex_ent.o_ent.weight") and k in state and state[k].ndim == 2 and state[k].shape[1] < v.shape[1] and state[k].shape[0] == v.shape[0]:
+                # Warm-start widened dv readout: preserve trained readout in [:, :dv_old], tiny 1e-3 init in [:, dv_old:] for near-identity + instant grad
+                w_new = torch.randn_like(v) * 1e-3
+                w_new[:, :state[k].shape[1]] = state[k]
+                merged[k] = w_new
+            elif k.startswith("mem.retro_") and k in state and state[k].ndim == v.ndim and state[k].shape != v.shape and state[k].shape[1:] == v.shape[1:]:
+                # Warm-start retro_bind head count / dim changes (e.g. 64x2 -> 128x1 or 64x1 -> 64x2):
+                # extract the strongest active head(s) when shrinking H, and place into [:dp_old] when widening dp!
+                h_old = state["mem.retro_g.weight"].shape[0] if "mem.retro_g.weight" in state else 1
+                h_new = cfg.retro_heads
+                sz_old = state[k].shape[0] // h_old
+                sz_new = v.shape[0] // h_new
+                if h_old > h_new and "mem.retro_g.weight" in state:
+                    order = torch.argsort(state["mem.retro_g.weight"].norm(dim=1), descending=True).tolist()
+                else:
+                    order = list(range(h_old))
+                w_new = v.clone()
+                if k in ("mem.retro_qp.weight", "mem.retro_kp.weight"):
+                    w_new.normal_(0, 0.01)
+                elif k in ("mem.retro_gq", "mem.retro_gk"):
+                    w_new.mul_(0.1)
+                for hi_new in range(min(h_old, h_new)):
+                    src_h = order[hi_new]
+                    src_slice = state[k][src_h * sz_old : (src_h + 1) * sz_old]
+                    n_cp = min(sz_old, sz_new)
+                    dst_off = hi_new * sz_new
+                    if k in ("mem.retro_gq", "mem.retro_gk") and sz_new > sz_old:
+                        # Compensate rms_norm + 1/sqrt(dp) scale when widening dp so step-0 attention logits match!
+                        w_new[dst_off : dst_off + n_cp] = src_slice[:n_cp] * ((sz_old / sz_new) ** 0.25)
+                    else:
+                        w_new[dst_off : dst_off + n_cp] = src_slice[:n_cp]
+                if h_new > h_old and k == "mem.retro_k.weight" and "mem.q.weight" in state and state["mem.q.weight"].shape[1] == v.shape[1]:
                     dk0 = state["mem.q.weight"].shape[0]
-                    for off_h in range(n0, v.shape[0], dk0):
-                        if off_h + dk0 <= v.shape[0]:
-                            w_new[off_h:off_h + dk0] = state["mem.q.weight"]
+                    for hi_new in range(h_old, h_new):
+                        w_new[hi_new * sz_new : hi_new * sz_new + dk0] = state["mem.q.weight"]
                 merged[k] = w_new
             else:
                 merged[k] = v
@@ -997,6 +1047,7 @@ def main(argv=None, carried=None):
     model.alone, model.split, model.mem.one_back, model.alone_fed, model.thin_fed, model.thin_mlp = a.alone, a.split_rows, a.one_back, a.alone_fed, a.thin_fed, a.thin_mlp
     model.thin_once = a.thin_once
     model.mem.near_half, model.mem.near_reuse, model.back_reuse = a.near_half, a.near_reuse, a.back_reuse
+    model.multi_sweep = a.multi_sweep
     memory.TRITON, model.thin_near_step = a.triton_overlap, a.thin_near_step
     HEAD.update(block=a.head_block, fold=a.head_fold)
     assert not (cfg.mem_gate and dev == "cuda" and a.compile == "whole"), "a read gate (Config.mem_gate) counts its reads in Python: not in the whole pass compiled"
@@ -1042,6 +1093,11 @@ def main(argv=None, carried=None):
     if cfg.retro_bind:
         rb_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("mem.retro_"))
         print(f"v17/v18 retro_bind (D230/D235): heads={cfg.retro_heads} dp={cfg.retro_bind} dv={cfg.dv} (+{rb_n:,} base weights, causal 2-chunk pointer-gathered dM write)", flush=True)
+    if cfg.mem_read_heads > 1:
+        mr_n = sum(p.numel() for n, p in model.named_parameters() if n in ("mem.q_extra.weight", "mem.o_extra.weight"))
+        print(f"v19 mem_read_heads: heads={cfg.mem_read_heads} dk={cfg.dk} dv={cfg.dv} (+{mr_n:,} base weights, parallel decoupled dM read, zero write gate)", flush=True)
+    if a.multi_sweep:
+        print("v19 multi_sweep: compact_sets training across sweeps in {1 (85%), 2 (10%), 4 (5%)} (+0 weights)", flush=True)
     assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.task_zloss and (a.task_zloss_s1 is None or a.task_zloss_s1 >= 0.0) and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0 and 0.0 <= a.point_pos_drop < 1.0 and 0.0 <= a.point_rope_drop < 1.0, "--task-ls, --point-ls, --aim-drop, --point-pos-drop, --point-rope-drop must be in [0, 1) and --task-zloss/--task-zloss-s1 >= 0"
     if a.task_ls or a.task_zloss or a.task_zloss_s1 or a.point_ls or a.aim_drop:
         zs1 = f" task_zloss_s1={a.task_zloss_s1:g}" if a.task_zloss_s1 is not None else ""

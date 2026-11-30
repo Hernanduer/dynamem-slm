@@ -493,8 +493,8 @@ def test_tier4_v6_polarity_arrival_and_rule_variety():
             t = T.build_turn(w, idx, 1, 128)
             _check_turn(t, tok)
             sps = t.spots[0]
-            # Last hop spot is sps[-2] on grid_steps (followed by dir_thought) and sps[-1] (or sps[-2] for -in-law) on rel_compose
-            arr = sps[-2] if (name == "grid_steps" or "-" in t.answer) else sps[-1]
+            # Last hop spot is sps[-2] on grid_steps (followed by dir_thought) and sps[-1] on rel_compose (unified plain & -in-law!)
+            arr = sps[-2] if name == "grid_steps" else sps[-1]
             assert arr != T.QUIET and arr != T.NOWHERE, (name, t.prompt, t.answer, sps)
             q_char = t.prompt.rfind(". ") + 2
             q_tok_start = len(tok.enc(t.prompt[:q_char]))
@@ -944,31 +944,33 @@ def test_v17_t4_causal_pointers_and_full_diag_spans():
     tok = Vocab(WORDS_16K_PATH.read_text().split()) if WORDS_16K_PATH.exists() else WORDS_4K
     names = [t[0] for t in T.TASKS]
 
-    # 1. grid_steps full 2-axis diagonal spans
+    # 1. grid_steps zero-blind-spot diagonal spans: adjacent 2-word diagonals put both axes on dedicated
+    # `_span_read` slots `{p0-1, p0, p1, p1+1}`, while separated diagonals decompose into 2 full-weight axis passes!
     w_g = T.World(random.Random(17041), 2, tok)
     w_g.training = True
-    checked_diag = 0
-    v_cues = ("upper", "lower", "up", "down", "above", "below")
-    h_cues = ("left", "right")
+    checked_adj = checked_split = 0
+    v_cues = {"upper", "lower", "up", "down", "above", "below"}
+    h_cues = {"left", "right"}
     for _ in range(250):
         t = T.build_turn(w_g, names.index("grid_steps"), 1, 256)
         _check_turn(t, tok, max_prompt=300)
         sps = t.spots[0]
-        for pi in range(0, len(sps) - 1, 2):
+        tr = [tok.dec(list(x), specials=False).strip() for x in t.trace[0]]
+        for pi in range(len(sps) - 1):
             sp = sps[pi]
-            if sp[0] < 0:
+            if sp[0] < 0 or not (len(tr[pi]) == 2 and tr[pi].isdigit()):
                 continue
-            span_txt = tok.dec(t.toks[sp[0]:sp[1] + 1], specials=False).lower()
-            has_v = any(re.search(rf"\b{c}\b", span_txt) for c in v_cues)
-            has_h = any(re.search(rf"\b{c}\b", span_txt) for c in h_cues)
-            if has_v and has_h:
-                checked_diag += 1
-            # Never clip half of a compound relative diagonal: the token immediately before `sp[0]` must NEVER be
-            # "upper"/"lower" (clipping "upper right" -> "right of X") or "and" (clipping "up and right" -> "right from X")!
-            if sp[0] > 1 and not has_v and re.match(r"^(?:left|right)\b", span_txt):
-                prev_w = tok.dec([t.toks[sp[0] - 1]], specials=False).strip().lower()
-                assert prev_w not in ("upper", "lower", "and"), (prev_w, span_txt, t.prompt)
-    assert checked_diag >= 60, checked_diag
+            # Dedicated full-weight `_span_read` slots: `vl=p0-1, v0=p0, v1=p1, vr=p1+1`
+            slot_idxs = [j for j in (sp[0] - 1, sp[0], sp[1], sp[1] + 1) if 0 <= j < len(t.toks)]
+            slot_words = {tok.dec([t.toks[j]], specials=False).strip().lower() for j in slot_idxs}
+            if (slot_words & v_cues) and (slot_words & h_cues):
+                checked_adj += 1
+            if pi + 1 < len(tr) - 1 and len(tr[pi + 1]) == 2 and tr[pi + 1].isdigit():
+                c0, c1 = tr[pi], tr[pi + 1]
+                # Single-axis step between two consecutive coordinate thoughts = compositional 2-pass diagonal split!
+                if (c0[0] != c1[0]) ^ (c0[1] != c1[1]):
+                    checked_split += 1
+    assert checked_adj >= 40 and checked_split >= 40, (checked_adj, checked_split)
 
     # 2. story_pick backward 2-pass + OOW Q-anchor + exact first_diff color pointer
     T.REACH = 24
