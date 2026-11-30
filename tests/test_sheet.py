@@ -118,6 +118,7 @@ def test_chat_mem_eq_chain_always_at_zero():
     w.training = True
     checked = 0
     saw_cap_confirm = 0
+    saw_back_2pass = 0
     for _ in range(300):
         w.trace, w.spots, w.long_followups = {}, {}, []
         out = t_chat_mem(w)
@@ -133,14 +134,19 @@ def test_chat_mem_eq_chain_always_at_zero():
                     assert at_k == 0
                 sps = w.spots[at_k]
                 assert len(sps) == len(chain)
+                prev_said = None
                 for step_ids, (i, j) in zip(chain, sps):
                     assert i >= 0 and j >= i
                     # Universal pointer invariant: each pass says the word its pointer points at!
                     pointed = tok.dec(p_toks[i:j + 1], specials=False).strip()
                     said = tok.dec(list(step_ids), specials=False).strip()
                     assert pointed.lower() == said.lower(), (pointed, said, out[0])
+                    if at_k == 0 and prev_said is not None and said.lower() == prev_said.lower():
+                        saw_back_2pass += 1
+                    prev_said = said
                 checked += 1
     assert checked >= 20
+    assert saw_back_2pass >= 10
     if len(tok):
         assert saw_cap_confirm >= 5
 

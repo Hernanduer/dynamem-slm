@@ -7661,11 +7661,12 @@ def t_chat_mem(w):
                     if use_num_:
                         nodes_.append(str(r.randint(2, 99)))
                 ops_ = (" is ", " = ", " == ", " equals ", " means ")
+                all_ltr = r.random() < 0.30  # ensure plenty of pure all-backward chains (all edges left-to-right, queried from right)
                 edges_ = []
                 for ii in range(L_):
                     uu, vv = nodes_[ii], nodes_[ii + 1]
                     op_ = r.choice(ops_)
-                    if r.random() < 0.5:
+                    if all_ltr or r.random() < 0.5:
                         edges_.append((f"{uu}{op_}{vv}", uu, vv))
                     else:
                         edges_.append((f"{vv}{op_}{uu}", vv, uu))
@@ -7685,13 +7686,26 @@ def t_chat_mem(w):
                 emap_ = {}
                 for es_, eu_, ev_ in edges_:
                     pos_e_ = p_.find(es_)
-                    emap_[(eu_, ev_)] = (pos_e_, es_, ev_)
-                    emap_[(ev_, eu_)] = (pos_e_, es_, eu_)
+                    # (pos_e, edge_str, target_node, is_backward): backward hops (ev -> eu) first anchor on the
+                    # right-hand node ev inside es (whose causal prelude state already attended to eu behind it!),
+                    # then step to eu — strictly causally feasible across == (4 bytes) and CAP with 100% pointed==said.
+                    emap_[(eu_, ev_)] = (pos_e_, es_, ev_, False)
+                    emap_[(ev_, eu_)] = (pos_e_, es_, eu_, True)
                 st_, sp_ = [], []
                 ok_ = True
                 for uu, vv in zip(walk_, walk_[1:]):
-                    pos_e_, es_, tw_ = emap_[(uu, vv)]
-                    t_in = es_.rfind(tw_) if es_.endswith(tw_) else es_.find(tw_)
+                    pos_e_, es_, tw_, is_back_ = emap_[(uu, vv)]
+                    if is_back_:
+                        # Pass A: anchor on right-hand node uu inside es_ (`place[uu]` holds vv from prelude attention)
+                        u_in = es_.rfind(uu)
+                        sp_u = _spot_word(w, p_, pos_e_ + u_in, uu, strip_cap=(len(uu) > 1 and uu[0].isupper()))
+                        u_st = _val_low(uu)
+                        if not sp_u or not _fits_slot(u_st):
+                            ok_ = False
+                            break
+                        st_.append(u_st)
+                        sp_.append(sp_u)
+                    t_in = es_.rfind(tw_) if not is_back_ else es_.find(tw_)
                     sp1 = _spot_word(w, p_, pos_e_ + t_in, tw_, strip_cap=(len(tw_) > 1 and tw_[0].isupper()))
                     v_st = _val_low(vv)
                     if not sp1 or not _fits_slot(v_st):
