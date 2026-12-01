@@ -277,7 +277,7 @@ def test_prose_comparatives_and_followups_training_only():
     import slm.tasks as T
     from slm.tok import Vocab
 
-    tok = Vocab(open("runs/diag/words/16384-endings.txt").read().split())
+    tok = Vocab(WORDS_16K_PATH.read_text().split()) if WORDS_16K_PATH.exists() else WORDS_4K
     names = [t[0] for t in T.TASKS]
 
     # Eval (prose_cmp=0) must remain purely symbolic ">"
@@ -504,6 +504,9 @@ def test_tier4_v6_polarity_arrival_and_rule_variety():
                 body_v = sps[-3]
                 assert body_v[0] >= 0 and body_v[1] < q_tok_start, (body_v, q_tok_start, t.prompt)
                 assert t.trace[0][-3] == t.trace[0][-2], (t.trace[0], t.prompt)
+            else:
+                body_v = sps[-2]
+                assert body_v[0] >= 0 and body_v[1] < q_tok_start, (body_v, q_tok_start, t.prompt)
 
 
 def test_v12_round3_varied_body_diversity():
@@ -683,7 +686,7 @@ def test_v13_long_oow_expansion():
                                     )
                         if chunk == 256 and plen > 256:
                             checked_prompts += 1
-                            if WORDS_16K_PATH.exists() and name in ("passage", "who", "color", "where", "story_pick", "world_track", "rules_branch", "every"):
+                            if WORDS_16K_PATH.exists() and (name in ("passage", "who", "color", "where", "world_track", "rules_branch", "every") or (name == "story_pick" and plen > 350)):
                                 ids = tok.enc(t.prompt + " " + t.answer)
                                 bad = [chr(b) for b in ids if 97 <= b <= 122]
                                 assert not bad, (name, bad, t.prompt[:200])
@@ -842,7 +845,7 @@ def test_v16_t2_boxes_deep_hops_and_anticycle():
         for _ in range(300):
             t = T.build_turn(w, names.index("rel_compose"), 1, 256)
             _check_turn(t, tok, max_steps=24, max_prompt=480)
-            h = len(t.trace[0]) // 2
+            h = (len(t.trace[0]) - 1) // 2
             if h >= 8:
                 rc_deep += 1
             if any(k in t.prompt.lower() for k in (" dad", " mom", " grandpa", " grandma")):
@@ -1006,6 +1009,101 @@ def test_v17_t4_causal_pointers_and_full_diag_spans():
     finally:
         T.REACH = T.STEPS
     assert saw_back >= 15 and saw_oow_q >= 15 and saw_col_diff >= 5, (saw_back, saw_oow_q, saw_col_diff)
+
+
+def test_v21_boxes_clutrr_mctest_fixes():
+    """Verify v21 root-cause fixes for Boxes (world_track), CLUTRR (rel_compose), and MCTest (RACE real-story MC):
+      1. world_track Mode B: 'contains the X and the Y and the Z' emitted (~50% of 3-item contains),
+         verb-to-container _op_span on Put/Move-to Pass 1 + exact 1-token sp_it Pass 2, intervening active_rems.
+      2. rel_compose: new T4_KIN_STEP closures, 2-sentence pronoun coreference, reduced -in-law share,
+         and causal body sp_v before q_first_spot.
+      3. story_pick Stage-2 real-passage RACE MC: valid in-window & OOW pointers, multi-turn follow-ups,
+         and 0% 8-gram overlap with ALL D105 outside benchmarks."""
+    tok = Vocab(WORDS_16K_PATH.read_text().split()) if WORDS_16K_PATH.exists() else WORDS_4K
+    names = [t[0] for t in T.TASKS]
+
+    # 1. world_track Mode B: 'contains the X and the Y and the Z' + multi-token _op_span on Put/Move-to
+    w1 = T.World(random.Random(2101), 2, tok)
+    w1.training = True
+    saw_and3_contains = saw_put_opspan = 0
+    for _ in range(300):
+        t = T.build_turn(w1, names.index("world_track"), 1, 256)
+        _check_turn(t, tok, max_prompt=320)
+        if re.search(r"(holds|keeps|has|stores|carries) the \w+ and the \w+ and the \w+", t.prompt):
+            saw_and3_contains += 1
+        if t.answer.startswith("the ") and 0 in t.spots and len(t.spots[0]) >= 3:
+            sp_mid = t.spots[0][-2]
+            if sp_mid[0] >= 0 and sp_mid[1] > sp_mid[0]:
+                pt_mid = tok.dec(t.toks[sp_mid[0]:sp_mid[1] + 1], specials=False).strip().lower()
+                if any(v in pt_mid for v in ("put", "move", "place", "add", "shift", "carry", "bring", "drop", "set", "pack", "tuck", "transfer")):
+                    saw_put_opspan += 1
+    assert saw_and3_contains >= 10, saw_and3_contains
+    assert saw_put_opspan >= 15, saw_put_opspan
+
+    # 2. rel_compose: 2-sentence coref + reduced -in-law prior + T4_KIN_STEP closure present
+    assert T.T4_KIN_STEP[("son", "grandmother")] == "mother"
+    assert T.T4_KIN_STEP[("daughter", "grandfather")] == "father"
+    w2 = T.World(random.Random(2102), 2, tok)
+    saw_2sent = saw_inlaw = 0
+    for _ in range(300):
+        t = T.build_turn(w2, names.index("rel_compose"), 1, 256)
+        _check_turn(t, tok, max_prompt=320)
+        if " is named " in t.prompt or " is called " in t.prompt or " name is " in t.prompt or " adopted " in t.prompt:
+            saw_2sent += 1
+        if "-in-law" in t.answer:
+            saw_inlaw += 1
+    assert saw_2sent >= 20, saw_2sent
+    assert 1 <= saw_inlaw <= 35, saw_inlaw
+
+    # 3. story_pick Stage-2 real-passage RACE MC (only when 16k vocab & race-train.txt exist)
+    if WORDS_16K_PATH.exists() and T._load_race_mc():
+        bench_ngrams = set()
+        if BENCH_DIR.exists():
+            for bdir in sorted(BENCH_DIR.iterdir()):
+                ip = bdir / "items.jsonl"
+                if ip.exists():
+                    with open(ip) as f:
+                        for line in f:
+                            ws = json.loads(line).get("prompt", "").lower().split()
+                            for j in range(max(0, len(ws) - 7)):
+                                bench_ngrams.add(" ".join(ws[j:j + 8]))
+        T.REACH = 24
+        T.FIT = 24
+        try:
+            w3 = T.World(random.Random(2103), 2, tok)
+            w3.training = True
+            w3.at = (10, 256)
+            w3.left = 960
+            w3.long_oow = 1.0
+            n_race = n_traced = n_fu = n_syn_oow = hits = 0
+            for _ in range(200):
+                w3.long_budget = 10
+                t = T.build_turn(w3, names.index("story_pick"), 1, 256)
+                assert t is not None and t.prompt and t.answer
+                assert len(tok.enc(t.prompt)) <= 960
+                for at, sps in t.spots.items():
+                    assert len(sps) == len(t.trace[at]) <= 24
+                    for s0, s1 in sps:
+                        assert (s0, s1) == T.NOWHERE or (0 <= s0 <= s1 < len(t.toks))
+                if w3._used_race:
+                    assert not w3._used_long, "RACE MC must never steal w.long_budget"
+                    n_race += 1
+                    if 0 in t.trace:
+                        n_traced += 1
+                    if w3.long_followups:
+                        n_fu += 1
+                elif w3._used_long:
+                    n_syn_oow += 1
+                if bench_ngrams:
+                    ws = t.prompt.lower().split()
+                    if any(" ".join(ws[j:j + 8]) in bench_ngrams for j in range(max(0, len(ws) - 7))):
+                        hits += 1
+            assert n_syn_oow >= 60, f"synthetic OOW story_mc starved: {n_syn_oow}/200"
+            assert 12 <= n_race <= 55 and n_traced >= 8 and n_fu >= 3, (n_race, n_traced, n_fu)
+            assert hits == 0, hits
+        finally:
+            T.REACH = T.STEPS
+            T.FIT = None
 
 
 

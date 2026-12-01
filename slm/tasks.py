@@ -482,6 +482,7 @@ class World:
         self.long_budget = 0   # remaining long-prompt turns allowed in this conversation (keeps token share bounded)
         self.long_followups = []  # queued short follow-up turns querying other early facts from the same long OOW prompt
         self._used_long = False
+        self._used_race = False
         self.at = None     # set by `build_turn`: (where the turn being built starts in the conversation, the chunk), for `t_mem_math`
         self.left = 0      # set by `conversation`: tokens remaining in the conversation, for multi-chunk `t_story_pick`
         self.chat_facts = {}  # conversational personal/session facts shared across turns (`t_chat_mem`)
@@ -3728,6 +3729,19 @@ T4_KIN_STEP = {
     ("brother", "aunt"): "aunt", ("sister", "aunt"): "aunt",
     ("husband", "grandson"): "grandson", ("wife", "grandson"): "grandson",
     ("husband", "granddaughter"): "granddaughter", ("wife", "granddaughter"): "granddaughter",
+    # child + grandparent/aunt/uncle & grandchild/nibling + parent closures (fixes multi-hop kinship chains!)
+    ("son", "grandfather"): "father", ("daughter", "grandfather"): "father",
+    ("son", "grandmother"): "mother", ("daughter", "grandmother"): "mother",
+    ("son", "uncle"): "brother", ("daughter", "uncle"): "brother",
+    ("son", "aunt"): "sister", ("daughter", "aunt"): "sister",
+    ("grandson", "father"): "son", ("granddaughter", "father"): "son",
+    ("grandson", "mother"): "daughter", ("granddaughter", "mother"): "daughter",
+    ("nephew", "father"): "brother", ("niece", "father"): "brother",
+    ("nephew", "mother"): "sister", ("niece", "mother"): "sister",
+    ("father", "grandson"): "son", ("mother", "grandson"): "son",
+    ("father", "granddaughter"): "daughter", ("mother", "granddaughter"): "daughter",
+    ("grandfather", "son"): "father", ("grandmother", "son"): "father",
+    ("grandfather", "daughter"): "mother", ("grandmother", "daughter"): "mother",
 }
 
 
@@ -5402,19 +5416,19 @@ def t_world_track(w):
         for ci, k in enumerate(keys):
             lbl = cap(c_label[k])
             k_off = lbl.rindex(k)
-            cnt = r.choices((0, 1, 2, 3), (24, 32, 26, 18))[0]
+            cnt = r.choices((0, 1, 2, 3), (20, 24, 28, 28))[0]
             cnt = min(cnt, max(0, len(items) - it_idx - 3))
             sep = ", " if (comma_init and ci < len(keys) - 1) else ". "
             if cnt == 3:
-                xs = sorted(items[it_idx:it_idx + 3])
+                xs = items[it_idx:it_idx + 3]
                 it_idx += 3
-                s = (f"{lbl} {init_verb} the {xs[0]}, the {xs[1]} and the {xs[2]}" if (init_verb == "contains" or r.random() < 0.50) else
+                s = (f"{lbl} {init_verb} the {xs[0]}, the {xs[1]} and the {xs[2]}" if (init_verb == "contains" or r.random() < 0.20) else
                      f"{lbl} {init_verb} the {xs[0]} and the {xs[1]} and the {xs[2]}")
                 si = len(segs)
                 segs.append((s, sep))
                 for x in xs:
                     it_off_x = s.index(f"the {x}") + 4
-                    state[k].append((x, si, it_off_x, k_off))
+                    state[k].append((x, si, it_off_x, k_off, None, None))
                     item_loc[x] = (k, si, k_off, it_off_x)
             elif cnt == 2:
                 xs = sorted(items[it_idx:it_idx + 2])
@@ -5424,7 +5438,7 @@ def t_world_track(w):
                 segs.append((s, sep))
                 for x in xs:
                     it_off_x = s.index(f"the {x}") + 4
-                    state[k].append((x, si, it_off_x, k_off))
+                    state[k].append((x, si, it_off_x, k_off, None, None))
                     item_loc[x] = (k, si, k_off, it_off_x)
             elif cnt == 1:
                 x0 = items[it_idx]
@@ -5433,7 +5447,7 @@ def t_world_track(w):
                 si = len(segs)
                 segs.append((s, sep))
                 it_off_x = s.index(f"the {x0}") + 4
-                state[k].append((x0, si, it_off_x, k_off))
+                state[k].append((x0, si, it_off_x, k_off, None, None))
                 item_loc[x0] = (k, si, k_off, it_off_x)
             else:
                 s = r.choice((
@@ -5470,6 +5484,7 @@ def t_world_track(w):
                 if len(spare) >= 3 and not state[dst] and r.random() < 0.15:
                     a0, a1, a2 = spare.pop(0), spare.pop(0), spare.pop(0)
                     v_p = r.choice(("puts", "puts", "places", "adds", "drops", "sets", "packs", "tucks")) if decl_ops else r.choice(("Put", "Place", "Add", "Drop", "Set", "Pack", "Tuck"))
+                    v_off_p = len(act) + 1 if decl_ops else 0
                     prep = "to" if v_p.lower().startswith("add") else r.choice(("into", "inside", "in"))
                     s = f"{act} {v_p} the {a0} and the {a1} and the {a2} {prep} {dst_s}" if decl_ops else f"{v_p} the {a0} and the {a1} and the {a2} {prep} {dst_s}"
                     si = len(segs)
@@ -5477,13 +5492,14 @@ def t_world_track(w):
                     k_off = s.rindex(dst)
                     for it in (a0, a1, a2):
                         it_off_x = s.index(f"the {it}") + 4
-                        state[dst].append((it, si, it_off_x, k_off))
+                        state[dst].append((it, si, it_off_x, k_off, v_off_p, v_p))
                         item_loc[it] = (dst, si, k_off, it_off_x)
                         item_gone.pop(it, None)
                         rem_hist[dst] = [e for e in rem_hist[dst] if e[0] != "empty" and e[0] != f"not {it}"]
                 elif len(spare) >= 2 and r.random() < 0.30:
                     a0, a1 = spare.pop(0), spare.pop(0)
                     v_p = r.choice(("puts", "puts", "places", "adds", "drops", "sets", "packs", "tucks")) if decl_ops else r.choice(("Put", "Place", "Add", "Drop", "Set", "Pack", "Tuck"))
+                    v_off_p = len(act) + 1 if decl_ops else 0
                     prep = "to" if v_p.lower().startswith("add") else r.choice(("into", "inside", "in"))
                     s = f"{act} {v_p} the {a0} and the {a1} {prep} {dst_s}" if decl_ops else f"{v_p} the {a0} and the {a1} {prep} {dst_s}"
                     si = len(segs)
@@ -5491,20 +5507,21 @@ def t_world_track(w):
                     k_off = s.rindex(dst)
                     for it in (a0, a1):
                         it_off_x = s.index(f"the {it}") + 4
-                        state[dst].append((it, si, it_off_x, k_off))
+                        state[dst].append((it, si, it_off_x, k_off, v_off_p, v_p))
                         item_loc[it] = (dst, si, k_off, it_off_x)
                         item_gone.pop(it, None)
                         rem_hist[dst] = [e for e in rem_hist[dst] if e[0] != "empty" and e[0] != f"not {it}"]
                 else:
                     it = spare.pop(0)
                     v_p = r.choice(("puts", "puts", "places", "adds", "drops", "sets", "packs", "tucks")) if decl_ops else r.choice(("Put", "Place", "Add", "Drop", "Set", "Pack", "Tuck"))
+                    v_off_p = len(act) + 1 if decl_ops else 0
                     prep = "to" if v_p.lower().startswith("add") else r.choice(("into", "inside", "in"))
                     s = f"{act} {v_p} the {it} {prep} {dst_s}" if decl_ops else f"{v_p} the {it} {prep} {dst_s}"
                     si = len(segs)
                     segs.append((s, ". "))
                     k_off = s.rindex(dst)
                     it_off_x = s.index(f"the {it}") + 4
-                    state[dst].append((it, si, it_off_x, k_off))
+                    state[dst].append((it, si, it_off_x, k_off, v_off_p, v_p))
                     item_loc[it] = (dst, si, k_off, it_off_x)
                     item_gone.pop(it, None)
                     rem_hist[dst] = [e for e in rem_hist[dst] if e[0] != "empty" and e[0] != f"not {it}"]
@@ -5530,7 +5547,7 @@ def t_world_track(w):
                     dst_off = s.rindex(dst)
                     for it in (a0, a1):
                         it_off_x = s.index(f"the {it}") + 4
-                        state[dst].append((it, si, it_off_x, dst_off))
+                        state[dst].append((it, si, it_off_x, dst_off, v_off, vw))
                         item_loc[it] = (dst, si, dst_off, it_off_x)
                         rem_hist[dst] = [e for e in rem_hist[dst] if e[0] != "empty" and e[0] != f"not {it}"]
                         rem_hist[src].append((f"not {it}", si, v_off, vw, src_off, src))
@@ -5549,7 +5566,7 @@ def t_world_track(w):
                     src_off = s.index(src_s) + src_s.rindex(src)
                     dst_off = s.rindex(dst)
                     it_off_x = s.index(f"the {it}") + 4
-                    state[dst].append((it, si, it_off_x, dst_off))
+                    state[dst].append((it, si, it_off_x, dst_off, v_off, vw))
                     item_loc[it] = (dst, si, dst_off, it_off_x)
                     rem_hist[dst] = [e for e in rem_hist[dst] if e[0] != "empty" and e[0] != f"not {it}"]
                     rem_hist[src].append((f"not {it}", si, v_off, vw, src_off, src))
@@ -5606,7 +5623,7 @@ def t_world_track(w):
                 si = len(segs)
                 segs.append((s, ". "))
                 src_off = s.rindex(src)
-                for it, p_si, p_it_off, p_k_off in state[src]:
+                for it, p_si, p_it_off, p_k_off, _, _ in state[src]:
                     item_loc.pop(it, None)
                     item_gone[it] = ("emptied", src, p_si, p_k_off, p_it_off, si, v_off, vw)
                 state[src] = []
@@ -5638,7 +5655,7 @@ def t_world_track(w):
                     w, seg_sents, q_toks_est=20, avoid=avoid_b, allow_oow=True, oow_prob=0.88, scatter=False
                 )
                 segs = [(s.rstrip("."), ". ") for s in wrap_all]
-            state = {kk: [(it_n, cmap_b[si], ioff, koff) for it_n, si, ioff, koff in vs] for kk, vs in state.items()}
+            state = {kk: [(it_n, cmap_b[si], ioff, koff, vo, vw) for it_n, si, ioff, koff, vo, vw in vs] for kk, vs in state.items()}
             item_loc = {it_n: (kk, cmap_b[si], koff, ioff) for it_n, (kk, si, koff, ioff) in item_loc.items()}
             rem_hist = {kk: [(tg, cmap_b[si], vo, vw, ko, kt) for tg, si, vo, vw, ko, kt in vs] for kk, vs in rem_hist.items()}
             item_gone = {it_n: ((g[0], cmap_b[g[1]], g[2], g[3]) if g[0] == "removed"
@@ -5793,32 +5810,42 @@ def t_world_track(w):
                         chains.append((0, ["nothing"], [sp_em]))
             else:
                 def _item_hops(x_ent):
-                    """100% causally feasible 1-token hop(s) from container `k` to item `it_nm`.
+                    """100% causally feasible hop(s) from container `k` to item `it_nm`.
                     When `k_off_x < it_off_x` (e.g. 'Bag 2 keeps the castle and the pig'), `sp_it` already saw `k`
                     -> 1 tight 1-token hop `([it_nm], [sp_it])`.
-                    When `k_off_x > it_off_x` (e.g. 'Bring the apple and the hat from crate 1 to crate 2'), `sp_it`
-                    is causally blind to `k`, while `sp_k` already saw `it_nm` -> 2 tight 1-token hops
-                    `([k, it_nm], [sp_k, sp_it])` (ZERO 9-11 token spans!)."""
-                    it_nm, si_x, it_off_x, k_off_x = x_ent
+                    When `k_off_x > it_off_x` (e.g. 'Move the branch from crate 1 to crate 3'), Pass 1 points at the
+                    verb-to-destination `_op_span` (`'Move the branch from crate 1 to crate 3'`, matching Remove/Move-from
+                    so verb + item + destination are all in `_span_read`!), followed by exact 1-token `sp_it`!"""
+                    it_nm, si_x, it_off_x, k_off_x, v_off_x, vw_x = x_ent
                     sp_it = _spot_word(w, prompt, starts[si_x] + it_off_x, it_nm)
                     if k_off_x > it_off_x:
-                        sp_k = _spot_word(w, prompt, starts[si_x] + k_off_x, k)
+                        sp_k = (_op_span(si_x, v_off_x, vw_x, k_off_x, k)
+                                if (v_off_x is not None and vw_x is not None)
+                                else _spot_word(w, prompt, starts[si_x] + k_off_x, k))
                         return [k, it_nm], [sp_k, sp_it]
                     return [it_nm], [sp_it]
 
                 answer = " and ".join(f"the {x[0]}" for x in held_items)
                 item_hops = [_item_hops(x) for x in held_items]
                 active_rems = [rm for rm in rems if rm[0] != "empty"]
-                steps0, spots0 = [], []
-                for tag_txt, r_si, r_voff, r_vw, r_koff, r_ktxt in active_rems:
-                    spots0.append(_op_span(r_si, r_voff, r_vw, r_koff, r_ktxt))
-                    steps0.append(tag_txt)
-                steps0.extend(item_hops[0][0])
-                spots0.extend(item_hops[0][1])
+                rem_pairs = [(tag_txt, _op_span(r_si, r_voff, r_vw, r_koff, r_ktxt))
+                             for tag_txt, r_si, r_voff, r_vw, r_koff, r_ktxt in active_rems]
+                steps0 = [t_r for t_r, _ in rem_pairs] + item_hops[0][0]
+                spots0 = [s_r for _, s_r in rem_pairs] + item_hops[0][1]
                 if sp_q_k:
                     chains.append((0, [k] + steps0, [sp_q_k] + spots0))
                 else:
                     chains.append((0, list(steps0), list(spots0)))
+
+                def _intervening_rems(lo_name, hi_name=None):
+                    st_r, sp_r = [], []
+                    for tag_txt, sp_rm in rem_pairs:
+                        rm_nm = tag_txt[4:] if tag_txt.startswith("not ") else ""
+                        if rm_nm and rm_nm > lo_name and (hi_name is None or rm_nm < hi_name):
+                            st_r.append(tag_txt)
+                            sp_r.append(sp_rm)
+                    return st_r, sp_r
+
                 search_from = 0
                 for k_i, x in enumerate(held_items):
                     it_name = x[0]
@@ -5832,23 +5859,26 @@ def t_world_track(w):
                             else:
                                 chains.append((at_k[0], list(steps0), list(spots0)))
                         else:
+                            rm_st, rm_sp = _intervening_rems(held_items[k_i - 1][0], it_name)
                             st_i, sp_i = item_hops[k_i]
                             if sp_q_k:
-                                chains.append((at_k[0], [k] + st_i, [sp_q_k] + sp_i))
+                                chains.append((at_k[0], [k] + rm_st + st_i, [sp_q_k] + rm_sp + sp_i))
                             else:
-                                chains.append((at_k[0], list(st_i), list(sp_i)))
+                                chains.append((at_k[0], rm_st + list(st_i), rm_sp + list(sp_i)))
                         nxt_at = at_k[1] + 1
                         if k_i + 1 < len(held_items):
+                            rm_st, rm_sp = _intervening_rems(it_name, held_items[k_i + 1][0])
                             st_n, sp_n = item_hops[k_i + 1]
                             if sp_q_k:
-                                chains.append((nxt_at, [k] + st_n, [sp_q_k] + sp_n))
+                                chains.append((nxt_at, [k] + rm_st + st_n, [sp_q_k] + rm_sp + sp_n))
                             else:
-                                chains.append((nxt_at, list(st_n), list(sp_n)))
+                                chains.append((nxt_at, rm_st + list(st_n), rm_sp + list(sp_n)))
                         else:
+                            rm_st, rm_sp = _intervening_rems(it_name, None)
                             if sp_q_k:
-                                chains.append((nxt_at, [k, "nothing"], [sp_q_k, NOWHERE]))
+                                chains.append((nxt_at, [k] + rm_st + ["nothing"], [sp_q_k] + rm_sp + [NOWHERE]))
                             else:
-                                chains.append((nxt_at, ["nothing"], [NOWHERE]))
+                                chains.append((nxt_at, rm_st + ["nothing"], rm_sp + [NOWHERE]))
 
         if len(w.tok) and len(w.tok.enc(prompt)) > room_b:
             continue
@@ -6302,14 +6332,36 @@ def t_grid_steps(w):
                 dx_d, dy_d = r.choice(T4_DIR_STEPS)
                 if ei == 0:
                     host = chain[1]
+                    s = fmt_edge(ex, host, dx_d, dy_d)[0] if r.random() < 0.5 else fmt_edge(host, ex, dx_d, dy_d)[0]
+                    edge_items.append((s, None, None, None, False, 0, 0, ()))
                 elif ei == 1:
+                    # Single degree-1 dead-end off start chain[0]: in Stage 2 (REACH > STEPS), tag as deterministic
+                    # DFS backtrack branch ("bt", 0) so hops==1 follows the exact same left-to-right rule as hops>=2!
+                    if REACH > STEPS:
+                        bx0, by0 = coords[0]
+                        bt_cands = [(dx_b, dy_b) for dx_b, dy_b in T4_DIR_STEPS if 1 <= bx0 + dx_b <= 9 and 1 <= by0 + dy_b <= 9]
+                        if bt_cands:
+                            bt_dx, bt_dy = r.choice(bt_cands)
+                            bt_delta = (bt_dx, bt_dy)
+                            bt_inv = r.random() < 0.50
+                            if bt_inv:
+                                s_bt, u_off_b, v_off_b, d_specs_b = fmt_edge(chain[0], ex, -bt_dx, -bt_dy)
+                            else:
+                                s_bt, v_off_b, u_off_b, d_specs_b = fmt_edge(ex, chain[0], bt_dx, bt_dy)
+                            edge_items.append((s_bt, ("bt", 0), chain[0], ex, bt_inv, u_off_b, v_off_b, d_specs_b))
+                            continue
                     host = chain[0]
+                    s = fmt_edge(ex, host, dx_d, dy_d)[0] if r.random() < 0.5 else fmt_edge(host, ex, dx_d, dy_d)[0]
+                    edge_items.append((s, None, None, None, False, 0, 0, ()))
                 elif ei == 2:
-                    host = r.choice((chain[1], extras[0])) if r.random() < 0.65 else chain[0]
+                    # 2nd branch / 2-hop continuation strictly off target chain[1] (never double-branch chain[0]!)
+                    host = r.choice((chain[1], extras[0]))
+                    s = fmt_edge(ex, host, dx_d, dy_d)[0] if r.random() < 0.5 else fmt_edge(host, ex, dx_d, dy_d)[0]
+                    edge_items.append((s, None, None, None, False, 0, 0, ()))
                 else:
-                    host = r.choice((chain[0], chain[1], extras[0], extras[1]))
-                s = fmt_edge(ex, host, dx_d, dy_d)[0] if r.random() < 0.5 else fmt_edge(host, ex, dx_d, dy_d)[0]
-                edge_items.append((s, None, None, None, False, 0, 0, ()))
+                    host = r.choice((chain[1], extras[0], extras[2]))
+                    s = fmt_edge(ex, host, dx_d, dy_d)[0] if r.random() < 0.5 else fmt_edge(host, ex, dx_d, dy_d)[0]
+                    edge_items.append((s, None, None, None, False, 0, 0, ()))
         else:
             if extras:
                 # Primary dead-end branch off target chain[-1]
@@ -6527,14 +6579,14 @@ def t_rel_compose(w):
         return two if len(w.tok.enc(two)) <= SLOTS else low[0]
 
     while True:
-        max_h = min(15, (REACH - 1) // 2) if REACH > STEPS else 3
+        max_h = min(15, (REACH - 2) // 2) if REACH > STEPS else 3
         if not len(w.tok):
             hops = 2
         elif REACH >= 32 and room >= 150 and max_h >= 12:
             hops = r.choices((2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12),
                              (20, 22, 18, 13, 9, 6, 4, 3, 2, 2, 1))[0]
         elif room >= 150 and REACH > STEPS and max_h >= 10:
-            hops = r.choices((2, 3, 4, 5, 6, 7, 8, 9, 10), (20, 22, 18, 13, 9, 6, 4, 4, 4))[0]
+            hops = r.choices((2, 3, 4, 5, 6, 7, 8, 9, 10), (19, 21, 17, 13, 9, 6, 5, 5, 5))[0]
         elif REACH > STEPS and max_h >= 6:
             hs = tuple(range(2, min(max_h, 7) + 1))
             ws = (24, 24, 20, 14, 10, 8)[:len(hs)]
@@ -6584,7 +6636,7 @@ def t_rel_compose(w):
         for h in range(1, hops):
             cur = rels[-1]
             cands = list(out_edges.get(cur, []))
-            if h == 1 and cur in ("son", "daughter"):
+            if cur in ("son", "daughter") and edges[-1] not in ("husband", "wife"):
                 cands.append(("mother", "wife") if g0 == "m" else ("father", "husband"))
             # Forbid impossible consecutive spouse chains (`A's wife B, B's husband C, C's wife D...`)
             if edges[-1] in ("husband", "wife"):
@@ -6601,7 +6653,7 @@ def t_rel_compose(w):
             if h == hops - 1:
                 inlaw_c = [(e, nxt) for e, nxt in cands if "-" in nxt]
                 plain_c = [(e, nxt) for e, nxt in cands if "-" not in nxt]
-                if inlaw_c and r.random() < 0.22:
+                if inlaw_c and r.random() < 0.05:
                     e_next, r_next = r.choice(inlaw_c)
                 else:
                     pool_f = plain_c or cands
@@ -6661,17 +6713,20 @@ def t_rel_compose(w):
                     or (rel == "sister" and g_a == "f")
                     or gendered or (names_low[0] in T4_OOV_NAMES))
 
-        def fmt_prose(sa, sb, ga, srel):
+        def fmt_prose(sa, sb, ga, gb, srel):
             # 22% colloquial kinship aliases (`dad`/`mom`/`grandpa`/`grandma`) in natural prose; pointer still targets alias!
+            srel_base = srel
             colloq = {"father": "dad", "mother": "mom", "grandfather": "grandpa", "grandmother": "grandma"}
             if srel in colloq and r.random() < 0.22:
                 srel = colloq[srel]
             pron = "his" if ga == "m" else "her"
+            pron_b_sub = "He" if gb == "m" else "She"
+            pron_b_poss = "His" if gb == "m" else "Her"
             pl = r.choice(T4_PLACES)
             ml = r.choice(T4_MEALS)
             dy = r.choice(T4_DAYS)
             act = r.choice(T4_KIN_ACTS)
-            nf = r.randrange(32)
+            nf = r.randrange(36 if hops <= 5 else 32)
             if nf == 0:
                 return f"{sa}'s {srel} {sb} {act}.", srel
             if nf == 1:
@@ -6734,7 +6789,18 @@ def t_rel_compose(w):
                 return f"{sb}, {sa}'s {srel}, came by the {pl} on {dy}.", srel
             if nf == 30:
                 return f"Before {ml}, {sa} waved to {pron} {srel} {sb}.", srel
-            return f"{sa} and {sb}, who is {pron} {srel}, walked near the {pl}.", srel
+            if nf == 31:
+                return f"{sa} and {sb}, who is {pron} {srel}, walked near the {pl}.", srel
+            # Two-sentence pronoun coreference & adoption patterns (fixes cross-sentence identity splits!)
+            if nf == 32:
+                return f"{sa} went to the {pl} with {pron} {srel}. {pron_b_sub} is named {sb}.", srel
+            if nf == 33:
+                return f"{sa} shared {ml} with {pron} {srel}. That {srel} is called {sb}.", srel
+            if nf == 34:
+                return f"{sa} spent {dy} with {pron} {srel}. {pron_b_poss} name is {sb}.", srel
+            if srel_base in ("son", "daughter"):
+                return f"{sa} adopted {sb} as {pron} {srel_base}.", srel_base
+            return f"{sa} walked with {pron} {srel} near the {pl}. {pron_b_poss} name is {sb}.", srel
 
         def fmt_kin(a_cap, b_cap, g_a, g_b, rel):
             c_inv = (rel in ("husband", "wife")
@@ -6744,8 +6810,8 @@ def t_rel_compose(w):
             # 68%: natural narrative prose (48% inverted so the model traverses B -> A stories backwards!)
             if r.random() < 0.68:
                 if c_inv and r.random() < 0.48:
-                    return fmt_prose(b_cap, a_cap, g_b, inv_rel(rel, g_a))
-                return fmt_prose(a_cap, b_cap, g_a, rel)
+                    return fmt_prose(b_cap, a_cap, g_b, g_a, inv_rel(rel, g_a))
+                return fmt_prose(a_cap, b_cap, g_a, g_b, rel)
             if c_inv and r.random() < 0.35:
                 if rel == "brother" and g_a == "m" and r.random() < 0.5:
                     return f"{a_cap} and {b_cap} are brothers.", "brothers"
@@ -6797,8 +6863,11 @@ def t_rel_compose(w):
                 pl = r.choice(T4_PLACES)
                 dy = r.choice(T4_DAYS)
                 ml = r.choice(T4_MEALS)
-                if gendered and ir1 in ("son", "daughter") and r2 in ("son", "daughter") and r.random() < 0.35:
-                    if r.random() < 0.5:
+                if gendered and ir1 in ("son", "daughter") and r2 in ("son", "daughter") and r.random() < 0.40:
+                    if extras_low and r.random() < 0.35:
+                        d_sib = cap(extras_low.pop())
+                        s = f"{m_c} has three children: {u_c}, {d_sib} and {v_c}."
+                    elif r.random() < 0.5:
                         s = f"{m_c} has two children, {u_c} and {v_c}."
                     else:
                         s = f"{m_c}'s children, {u_c} and {v_c}, {act}."
@@ -6864,7 +6933,7 @@ def t_rel_compose(w):
                     break
                 re_k = inv_rel(edges[k], genders[k])
                 cur_r = rr[-1]
-                if step_i == 1 and cur_r in ("son", "daughter") and re_k == ("mother" if genders[-1] == "m" else "father"):
+                if cur_r in ("son", "daughter") and re_k == ("mother" if genders[-1] == "m" else "father"):
                     nxt_r = "wife" if genders[-1] == "m" else "husband"
                 else:
                     nxt_r = T4_KIN_STEP.get((cur_r, re_k))
@@ -6903,71 +6972,311 @@ def t_rel_compose(w):
                         _spot_word(w, prompt, len(prompt) - len(w.q[2]) + q_first_at, q_first, strip_cap=True))
 
         steps, spots = [], []
+
+        def _kin_edge_span(sp_r_x, sp_dst, sp_src):
+            """Tight edge span: prefer `(sp_r, sp_dst)` normally, EXCEPT when a 2-edge sentence places `sp_dst`
+            >6 tokens away across a 3rd person (`m's brother, u, and his grandmother, v`) while `sp_src` sits
+            right next to `sp_r` — use tight `(sp_r, sp_src)` instead of a 17-token 3-person span!"""
+            if not sp_r_x:
+                return None
+            pick = sp_dst
+            if sp_dst and sp_src and abs(sp_r_x[0] - sp_dst[0]) > 6 and abs(sp_r_x[0] - sp_src[0]) + 2 < abs(sp_r_x[0] - sp_dst[0]):
+                pick = sp_src
+            if not pick:
+                return None
+            lo, hi = (sp_r_x, pick) if sp_r_x[0] <= pick[0] else (pick, sp_r_x)
+            return (lo[0], hi[1])
+
         if rev_rels is not None:
             for step_i in range(hops):
                 ek = hops - 1 - step_i
                 si, u_cap, v_cap, rw = by_edge[ek]
                 sp_u = find_word(si, u_cap, strip_cap=True)
+                sp_v = find_word(si, v_cap, strip_cap=True)
                 sp_r = find_word(si, rw, strip_cap=False)
                 steps.append(name_key(names_low[-1], single=False) if step_i == 0 else rev_rels[step_i - 1])
-                if sp_u and sp_r:
-                    lo, hi = (sp_r, sp_u) if sp_r[0] <= sp_u[0] else (sp_u, sp_r)
-                    spots.append((lo[0], hi[1]))
-                else:
-                    spots.append(None)
+                spots.append(_kin_edge_span(sp_r, sp_u, sp_v))
                 c_now = rev_rels[step_i]
                 base = c_now.split("-")[0]
+                # 100% causally feasible arrival confirmation: ALWAYS read body endpoint `sp_u` first, then confirm
+                # arrival against `q_first_spot` on the final hop (eliminates final-hop causal blindness & early/late stops)!
+                steps.append(f"{name_key(names_low[ek], single=True)} {'in' if '-' in c_now else base}")
+                spots.append(sp_u)
                 if step_i == hops - 1:
                     steps.append(f"in {base}" if "-" in c_now else f"{name_key(names_low[ek], single=True)} {base}")
                     spots.append(q_first_spot)
-                else:
-                    steps.append(f"{name_key(names_low[ek], single=True)} {'in' if '-' in c_now else base}")
-                    spots.append(sp_u)
             answer = rev_rels[-1]
         else:
             for i in range(hops):
                 si, u_cap, v_cap, rw = by_edge[i]
+                sp_u = find_word(si, u_cap, strip_cap=True)
                 sp_v = find_word(si, v_cap, strip_cap=True)
                 sp_r = find_word(si, rw, strip_cap=False)
                 steps.append(name_key(names_low[0], single=False) if i == 0 else rels[i - 1])
-                if sp_v and sp_r:
-                    lo, hi = (sp_r, sp_v) if sp_r[0] <= sp_v[0] else (sp_v, sp_r)
-                    spots.append((lo[0], hi[1]))
-                else:
-                    spots.append(None)
+                spots.append(_kin_edge_span(sp_r, sp_v, sp_u))
                 c_now = rels[i]
                 base = c_now.split("-")[0]
+                steps.append(f"{name_key(names_low[i + 1], single=True)} {'in' if '-' in c_now else base}")
+                spots.append(sp_v)
                 if i == hops - 1:
                     steps.append(f"in {base}" if "-" in c_now else f"{name_key(names_low[i + 1], single=True)} {base}")
                     spots.append(q_first_spot)
-                else:
-                    steps.append(f"{name_key(names_low[i + 1], single=True)} {'in' if '-' in c_now else base}")
-                    spots.append(sp_v)
             answer = rels[-1]
 
         if all(spots) and fits(len(steps)):
             think(w, steps, spots=spots)
-            if hops <= 4 and len(w.tok) and answer.split("-")[0] in ("father", "mother", "son", "daughter"):
-                # Supervise token 1 (`<eot>` vs `-` for `-in-law`) with balanced plain >> -in-law prior
+            if len(w.tok) and answer.split("-")[0] in ("father", "mother", "son", "daughter"):
+                # Supervise token 1 (`<eot>` vs `-` for `-in-law`) across ALL hop depths with strong plain >> -in-law prior
                 think(w, steps, at=1, spots=spots)
             return prompt, say(answer)
         if not len(w.tok):
             return prompt, say(answer)
 
 
+_RACE_MC_CACHE = None
+_RACE_MC_SHORT = None
+_RACE_STOP = frozenset(
+    "the a an is are was were be been being have has had do did does can could will would shall should may might must "
+    "to of in on at by for with from into onto out up down over under about after before during through between "
+    "that this these those it its he him his she her hers they them their we us our you your i me my "
+    "and or but not no yes if then when where why how what which who whom whose all any some each every both few more most "
+    "other such only own same so than too very just also there here now then one two "
+    "following according true false best main think thought said says mean means".split()
+)
+
+
+def _load_race_mc():
+    """Lazy-load clean 4-option real reading-comprehension passages from data/mix7-src/race-train.txt
+    (already in mix9-train.json, 0% 8-gram overlap with ALL D105 benchmarks including MCTest)."""
+    global _RACE_MC_CACHE, _RACE_MC_SHORT
+    if _RACE_MC_CACHE is not None:
+        return _RACE_MC_CACHE
+    cands = (
+        Path(__file__).resolve().parent.parent / "data/mix7-src/race-train.txt",
+        Path("/home/lucas/agents/slm/data/mix7-src/race-train.txt"),
+    )
+    src = next((p for p in cands if p.exists()), None)
+    if src is None:
+        _RACE_MC_CACHE = ()
+        return _RACE_MC_CACHE
+    docs_out = []
+    raw = src.read_text(encoding="utf-8", errors="ignore")
+    for doc in raw.split("<|endoftext|>"):
+        doc = doc.strip()
+        if not doc:
+            continue
+        turns = doc.split("<|user|>")
+        p0 = turns[0].split("<|reply|>")
+        if len(p0) != 2:
+            continue
+        head, a0 = p0[0].strip(), p0[1].strip()
+        lines = [ln.strip() for ln in head.split("\n") if ln.strip()]
+        if len(lines) < 2:
+            continue
+        passage = " ".join(lines[:-1])
+        if not (80 <= len(passage) <= 2200):
+            continue
+        qa_raw = [(lines[-1], a0)]
+        for t in turns[1:]:
+            pt = t.split("<|reply|>")
+            if len(pt) == 2:
+                qa_raw.append((pt[0].strip(), pt[1].strip()))
+        qas = []
+        for qr, ans in qa_raw:
+            if " Options: " not in qr or not ans:
+                continue
+            qt, opt_s = qr.split(" Options: ", 1)
+            qt = qt.strip()
+            if len(qt) < 10 or "(blank)" in qt or "_" in qt:
+                continue
+            opts = [o.strip() for o in opt_s.split("; ")]
+            if len(opts) != 4 or ans not in opts or len(set(opts)) != 4:
+                continue
+            if any(not o or "\n" in o or len(o) > 140 for o in opts):
+                continue
+            qas.append((qt, tuple(opts), ans))
+        if qas:
+            docs_out.append((passage, tuple(qas)))
+    _RACE_MC_CACHE = tuple(docs_out)
+    _RACE_MC_SHORT = tuple(d for d in _RACE_MC_CACHE if len(d[0]) <= 1350)
+    return _RACE_MC_CACHE
+
+
+def _t_race_mc(w, room):
+    """Real-passage 4-option reading comprehension MC (training-only, Stage 2, strictly in-window so it never
+    steals `w.long_budget` or starves synthetic OOW `story_mc`) formatted with WORDED['mc pick'] and causal
+    extractive pointer supervision so 'which one: A, B, C or D?' generalizes to real narratives."""
+    docs = _load_race_mc()
+    short_docs = _RACE_MC_SHORT or docs
+    if not short_docs or not len(w.tok):
+        return None
+    r = w.r
+    # Strictly in-window (<= 340 tok, well inside 2*chunk=512); never consume `w.long_budget`!
+    max_p = min(340, w.left - 64) if w.left >= 360 else min(room, 250)
+
+    def _one_tok_word(text, prefer=None):
+        ws = [m.group(0) for m in re.finditer(r"[A-Za-z]{3,}", text)]
+        cands = []
+        for cw in ws:
+            low = cw.lower()
+            if low in _RACE_STOP:
+                continue
+            if len(w.tok.enc(low)) == 1:
+                cands.append((1 if (prefer and low in prefer) else 0, len(low), cw, low))
+        if not cands:
+            return None, None
+        cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        return cands[0][2], cands[0][3]
+
+    for _ in range(16):
+        w.q = None
+        w.long_followups = []
+        w._used_long = False
+        passage, qas = r.choice(short_docs)
+        qi = r.randrange(len(qas))
+        q_txt, opts_t, gold = qas[qi]
+        opts = list(opts_t)
+        r.shuffle(opts)
+        body = passage + " "
+        prompt = ask(w, "mc pick", q_txt, opts[0], opts[1], opts[2], opts[3], body=body, capital=0.5)
+        plen = len(w.tok.enc(prompt))
+        if plen > max_p or plen + len(w.tok.enc(gold)) + 4 > (w.left if w.at else 1024):
+            continue
+        q_start = len(prompt) - len(w.q[2])
+        if ": " not in prompt[q_start:]:
+            continue
+        opt_search = prompt.index(": ", q_start) + 2
+        if gold not in prompt[opt_search:]:
+            continue
+        opt_at = prompt.index(gold, opt_search)
+        g_words = gold.split()
+        sp_opt_first = _spot_word(w, prompt, opt_at, g_words[0], strip_cap=False)
+        last_w = g_words[-1].rstrip(".,!?") or g_words[-1]
+        sp_opt_last = _spot_word(w, prompt, opt_at + gold.rindex(last_w), last_w, strip_cap=False) if last_w in gold else sp_opt_first
+        sp_match = (sp_opt_first[0], sp_opt_last[1]) if (sp_opt_first and sp_opt_last and sp_opt_first[0] <= sp_opt_last[1]) else (sp_opt_first or sp_opt_last)
+        if not sp_match:
+            continue
+
+        def _in_win_r(sp_x, at_off=0):
+            if not sp_x:
+                return False
+            if w.at:
+                pos, chunk = w.at
+                pred_pos = pos + plen + 1 + at_off
+                base = max((pred_pos // chunk) - 1, 0) * chunk
+                return pos + sp_x[0] + 1 >= base
+            return True
+
+        if not _in_win_r(sp_match, 0):
+            continue
+
+        # Locate best question cue & best lexical-overlap evidence word in the passage
+        q_head = prompt[q_start:opt_search]
+        q_cw, q_low = _one_tok_word(q_head)
+        sp_q_cue = None
+        if q_cw:
+            mq = re.search(rf"\b{re.escape(q_cw)}\b", q_head)
+            if mq:
+                sp_q_cue = _spot_word(w, prompt, q_start + mq.start(), mq.group(0), strip_cap=mq.group(0)[0].isupper())
+
+        q_wset = {x.lower() for x in re.findall(r"[A-Za-z]{3,}", q_txt) if x.lower() not in _RACE_STOP}
+        a_wset = {x.lower() for x in re.findall(r"[A-Za-z]{3,}", gold) if x.lower() not in _RACE_STOP and len(w.tok.enc(x.lower())) == 1}
+        sp_ev, ev_low = None, None
+        if a_wset:
+            sents_p = [m for m in re.finditer(r"[^.!?]+[.!?]?", passage) if len(m.group(0).strip()) >= 12]
+            best_sc, best_m, best_kw = 0, None, None
+            for sm in sents_p:
+                stxt = sm.group(0)
+                sw = {x.lower() for x in re.findall(r"[A-Za-z]{3,}", stxt) if x.lower() not in _RACE_STOP}
+                ov_a = sw & a_wset
+                if not ov_a:
+                    continue
+                sc = 2 * len(ov_a) + len(sw & q_wset)
+                if sc > best_sc:
+                    best_sc, best_m, best_kw = sc, sm, max(ov_a, key=len)
+            if best_m is not None and best_kw is not None:
+                mev = re.search(rf"\b{re.escape(best_kw)}\b", best_m.group(0), re.IGNORECASE)
+                if mev:
+                    sp_ev = _spot_word(w, prompt, best_m.start() + mev.start(), mev.group(0), strip_cap=mev.group(0)[0].isupper())
+                    ev_low = best_kw
+
+        opt_cw, opt_low = _one_tok_word(gold)
+        kw_use = ev_low or opt_low
+
+        # First diverging token for shared-prefix options (`Because ...`, `He ...`, etc.)
+        gold_toks = w.tok.enc(gold)
+        other_toks = [w.tok.enc(o) for o in opts if o != gold]
+        first_diff = next((ti for ti in range(len(gold_toks))
+                           if any(ti >= len(ot) or ot[ti] != gold_toks[ti] for ot in other_toks)), 0)
+        diff_pos = [0] + ([first_diff] if first_diff > 0 else [])
+
+        # Causal pointer supervision:
+        #   - In-window grounded evidence: `[q_cue, ev_kw, ev_kw] @ [sp_q_cue, sp_ev, sp_match]`
+        #   - OOW or abstractive: 70% `[q_cue, kw_use] @ [sp_q_cue, sp_match]` (query dM cleanly past options!),
+        #     30% Pass-0 direct dM (no thought supervised, prevents bogus hallucinated thoughts on real prose!)
+        do_oow_thought = r.random() < 0.70
+        for at_p in diff_pos:
+            if not _in_win_r(sp_match, at_p):
+                continue
+            if sp_ev and _in_win_r(sp_ev, at_p) and ev_low:
+                if sp_q_cue and q_low and _in_win_r(sp_q_cue, at_p) and fits(3):
+                    think(w, [q_low, ev_low, ev_low], at=at_p, spots=[sp_q_cue, sp_ev, sp_match])
+                elif fits(2):
+                    think(w, [ev_low, ev_low], at=at_p, spots=[sp_ev, sp_match])
+            elif do_oow_thought and sp_q_cue and q_low and kw_use and _in_win_r(sp_q_cue, at_p) and fits(2):
+                think(w, [q_low, kw_use], at=at_p, spots=[sp_q_cue, sp_match])
+
+        # Queue 1 optional follow-up question on the same passage (strictly in-window; never sets `_used_long`)
+        if len(qas) >= 2 and w.left >= plen + 160 and r.random() < 0.50:
+            other_qis = [j for j in range(len(qas)) if j != qi]
+            r.shuffle(other_qis)
+            for qj in other_qis[:1]:
+                fq, fopts_t, fgold = qas[qj]
+                fopts = list(fopts_t)
+                r.shuffle(fopts)
+                fpr = f"{fq} which one: {fopts[0]}, {fopts[1]}, {fopts[2]} or {fopts[3]}?"
+                if r.random() < 0.45:
+                    w.long_followups.append((fpr, fgold, None, None))
+                else:
+                    f_opt_at = fpr.index(fgold, fpr.index(": ") + 2)
+                    fg_ws = fgold.split()
+                    fsp0 = _spot_word(w, fpr, f_opt_at, fg_ws[0], strip_cap=False)
+                    flw = fg_ws[-1].rstrip(".,!?") or fg_ws[-1]
+                    fsp1 = _spot_word(w, fpr, f_opt_at + fgold.rindex(flw), flw, strip_cap=False) if flw in fgold else fsp0
+                    fsp_m = (fsp0[0], fsp1[1]) if (fsp0 and fsp1 and fsp0[0] <= fsp1[1]) else (fsp0 or fsp1)
+                    fq_cw, fq_low = _one_tok_word(fq)
+                    _, fo_low = _one_tok_word(fgold)
+                    fsp_q = None
+                    if fq_cw:
+                        mfq = re.search(rf"\b{re.escape(fq_cw)}\b", fq)
+                        if mfq:
+                            fsp_q = _spot_word(w, fpr, mfq.start(), mfq.group(0), strip_cap=mfq.group(0)[0].isupper())
+                    if fsp_m and fsp_q and fq_low and fo_low:
+                        w.long_followups.append((fpr, fgold, [fq_low, fo_low], [fsp_q, fsp_m]))
+                    else:
+                        w.long_followups.append((fpr, fgold, None, None))
+        w._used_race = True
+        return prompt, say(gold)
+    return None
+
+
 def t_story_pick(w):
     """Passage-grounded multiple-choice reading comprehension (`which one: A, B, C or D?`), 100% synthetic
-    from SLM's own pools (0% overlap with MCTest, D105). Teaches reading a 5-8 sentence story (up to 204 tok
-    in 2-chunk mode), plus 50% multi-chunk `dM` overlay prose narratives (`265-460` tok, `>256` OOW) in Stage 2
-    training so the model writes and retrieves narrative facts through `dM` across chunks, with retrieval chains
-    placed right at the first diverging & unique option tokens (fixing shared-prefix `Because ...` / `a ...` amnesia)."""
+    from SLM's own pools (0% overlap with MCTest, D105) plus Stage-2 training-only in-window real-passage
+    RACE MC (~15-18% effective share, skipped on `long_dm` draws so synthetic OOW `story_mc` is never starved)."""
     r = w.r
+    w._used_race = False
     room = _room(w)
     use_v13_long = w.long_oow > 0.0
     if use_v13_long:
         long_dm = _want_long(w, 0.45, min_left=360)
     else:
         long_dm = bool(w.training and REACH > STEPS and len(w.tok) and w.at and w.left >= 380 and r.random() < 0.50)
+    if (not long_dm and w.training and use_v13_long and REACH > STEPS
+            and len(w.tok) > 5000 and room >= 150 and r.random() < 0.25):
+        race_turn = _t_race_mc(w, room)
+        if race_turn is not None:
+            return race_turn
     tries = 0
     while True:
         tries += 1
