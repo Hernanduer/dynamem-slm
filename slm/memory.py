@@ -1353,13 +1353,14 @@ def compact_sets(model, sheets, load_at, spent, used, loads=None):
     keep, chunks = (loads[:, 0] * sheets.shape[1] + loads[:, 1]).tolist(), (loads[:, 2] // C).tolist()
     lb, ls, lat = ((loads.long().pin_memory() if sheets.is_cuda else loads.long()).to(sheets.device, non_blocking=True)).unbind(1)  # one copy (until 19 November three)
     sweeps = 1
-    if getattr(model, "multi_sweep", False) and model.training and len(loads) <= 32:
+    if getattr(model, "multi_sweep", False) and model.training:
         # Calibrate dM recall & abstention across BOTH 1-sweep (online) and multi-sweep (2/4, offline /ingest) with
         # zero extra transformer passes (`write_set` reuses `plan` and only repeats the fast compiled `quick_write`).
+        # `write_sets` already chunks into bounded `32768 // (n*C)` groups, so no `len(loads) <= 32` cap needed.
         cnt = getattr(model, "_sweep_ctr", 0)
         model._sweep_ctr = cnt + 1
-        r_m = cnt % 20
-        sweeps = 4 if r_m == 19 else (2 if r_m in (6, 13) else 1)  # 85% 1s, 10% 2s, 5% 4s: calibrates 4s without softening 1s
+        r_m = cnt % 8
+        sweeps = 4 if r_m == 7 else (2 if r_m == 3 else 1)  # 75% 1s, 12.5% 2s, 12.5% 4s: calibrates 4s without softening 1s
     compact = model.write_sets(sheets[lb, ls][:, None], sweeps=sweeps, spent=spent, used=None if used is None else [used[i] for i in keep])[:, 0]
     return Loaded(compact, lb, lat, C, chunks)
 

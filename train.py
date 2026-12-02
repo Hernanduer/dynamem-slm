@@ -1160,7 +1160,7 @@ def main(argv=None, carried=None):
         mr_n = sum(p.numel() for n, p in model.named_parameters() if n in ("mem.q_extra.weight", "mem.o_extra.weight"))
         print(f"v19 mem_read_heads: heads={cfg.mem_read_heads} dk={cfg.dk} dv={cfg.dv} (+{mr_n:,} base weights, parallel decoupled dM read, zero write gate)", flush=True)
     if a.multi_sweep:
-        print("v19 multi_sweep: compact_sets training across sweeps in {1 (85%), 2 (10%), 4 (5%)} (+0 weights)", flush=True)
+        print("v19/v26 multi_sweep: compact_sets training across sweeps in {1 (75%), 2 (12.5%), 4 (12.5%)} (+0 weights)", flush=True)
     assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.task_zloss and (a.task_zloss_s1 is None or a.task_zloss_s1 >= 0.0) and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0 and 0.0 <= a.point_pos_drop < 1.0 and 0.0 <= a.point_rope_drop < 1.0, "--task-ls, --point-ls, --aim-drop, --point-pos-drop, --point-rope-drop must be in [0, 1) and --task-zloss/--task-zloss-s1 >= 0"
     if a.task_ls or a.task_zloss or a.task_zloss_s1 or a.point_ls or a.aim_drop:
         zs1 = f" task_zloss_s1={a.task_zloss_s1:g}" if a.task_zloss_s1 is not None else ""
@@ -1300,7 +1300,7 @@ def main(argv=None, carried=None):
             n_pos = sum(len(x[2]) for x in wiki_sheets.items)
             n_neg = sum(len(x[3]) for x in wiki_sheets.items)
             n_ex = len(getattr(wiki_sheets, "extra_items", ()))
-            mix_desc = "26% kv + 26% prose + 30% wiki + 18% oov_def (2-letter prefix + named)" if n_oov >= 40 else "32% kv + 26% prose + 42% wiki"
+            mix_desc = "20% kv + 32% prose + 30% wiki + 18% oov_def (2-letter prefix + named)" if n_oov >= 40 else "32% kv + 26% prose + 42% wiki"
             print(f"sheet recall (--p-sheet {a.p_sheet:g}, Stage-2 split {100*p_st_s2:.1f}% story / {100*a.p_sheet:.1f}% sheet / {100*p_tk_s2:.1f}% task [oov_task {100*p_oov_task:.1f}%]): "
                   f"{mix_desc} ({len(wiki_sheets):,} SQuAD2 [{n_pos:,} pos/{n_neg:,} unans] + {n_ex:,} FairytaleQA/CoQA + {n_oov:,} OOV defs)", flush=True)
         else:

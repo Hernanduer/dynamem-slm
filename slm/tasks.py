@@ -4201,7 +4201,7 @@ def t_rules_branch(w):
                     add_vrule("a", a1, "v", ((v2s, v2b), e1), "dist")
                     chain_tags = [("f0", f"{v0b} {e1}"), ("r1", a0), ("r2", f"{v1b} {e2}")]
                     q_v, q_o = (v1s, v1b), e2
-                elif dr < 0.86:
+                elif dr < 0.80:
                     # 2-hop verb -> verb -> adj: e0 v0 e1 -> e0 v1 e2 -> e0 is a0
                     add_vfact(e0, (v0s, v0b), e1, "f0")
                     add_vrule("v", ((v0s, v0b), e1), "v", ((v1s, v1b), e2), "r1")
@@ -4210,7 +4210,7 @@ def t_rules_branch(w):
                     add_vrule("a", a1, "v", ((v2s, v2b), e1), "dist")
                     chain_tags = [("f0", f"{v0b} {e1}"), ("r1", f"{v1b} {e2}"), ("r2", a0)]
                     ask_prop = a0
-                else:
+                elif dr < 0.90:
                     # 2-hop adj -> adj -> verb: e0 is a0 -> e0 is a1 -> e0 v1 e2
                     add_afact(e0, a0, "f0")
                     add_vrule("a", a0, "a", a1, "r1")
@@ -4219,6 +4219,16 @@ def t_rules_branch(w):
                     add_vrule("v", ((v0s, v0b), e1), "v", ((v2s, v2b), e3), "dist")
                     chain_tags = [("f0", a0), ("r1", a1), ("r2", f"{v1b} {e2}")]
                     q_v, q_o = (v1s, v1b), e2
+                else:
+                    # 3-hop relational chain: e0 v0 e1 -> e0 v1 e2 -> e0 is a0 -> e0 is a1
+                    add_vfact(e0, (v0s, v0b), e1, "f0")
+                    add_vrule("v", ((v0s, v0b), e1), "v", ((v1s, v1b), e2), "r1")
+                    add_vrule("v", ((v1s, v1b), e2), "a", a0, "r2")
+                    add_vrule("a", a0, "a", a1, "r3")
+                    add_afact(e3, a2, "dist")
+                    add_vrule("a", a2, "v", ((v2s, v2b), e1), "dist")
+                    chain_tags = [("f0", f"{v0b} {e1}"), ("r1", f"{v1b} {e2}"), ("r2", a0), ("r3", a1)]
+                    ask_prop = a1
                 base_ans = "yes"
             elif outcome == "no":
                 dr = r.random()
@@ -4446,8 +4456,8 @@ def t_rules_branch(w):
         base_style = r.randrange(14)
         ask_neg = r.random() < 0.35
         mode = r.choices(
-            ("yes_direct", "yes_1hop", "yes_or", "yes_2lvl", "yes_chain_and", "no_direct", "no_1hop", "no_neg", "unsaid"),
-            (11, 12, 7, 7, 7, 10, 10, 10, 26),
+            ("yes_direct", "yes_1hop", "yes_or", "yes_2lvl", "yes_chain_and", "yes_deep", "no_direct", "no_1hop", "no_neg", "unsaid"),
+            (10, 10, 6, 6, 7, 8, 9, 9, 9, 26),
         )[0]
 
         def fmt_rule(kind, xs, y, neg=False, subj=None):
@@ -4531,11 +4541,11 @@ def t_rules_branch(w):
             base_ans = "yes"
         elif mode == "yes_1hop":
             yr = r.random()
-            if yr < 0.40:
+            if yr < 0.36:
                 items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
                 items.append((fmt_rule("1", (a,), goal), ("1", (a,), goal, False)))
                 items.append((fmt_rule("and", (c, d), f), ("and", (c, d), f, False)))
-            elif yr < 0.75:
+            elif yr < 0.68:
                 ab_order = (a, b) if r.random() < 0.5 else (b, a)
                 items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
                 items.append((f"{p} is {b}.", ("fact", people[0], b, False)))
@@ -4563,11 +4573,11 @@ def t_rules_branch(w):
             base_ans = "no"
         elif mode == "no_1hop":
             nr = r.random()
-            if nr < 0.40:
+            if nr < 0.36:
                 items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
                 items.append((fmt_rule("1", (a,), goal, neg=True), ("1", (a,), goal, True)))
                 items.append((fmt_rule("and", (c, d), goal), ("and", (c, d), goal, False)))
-            elif nr < 0.75:
+            elif nr < 0.68:
                 ab_order = (a, b) if r.random() < 0.5 else (b, a)
                 items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
                 items.append((f"{p} is {b}.", ("fact", people[0], b, False)))
@@ -4625,6 +4635,17 @@ def t_rules_branch(w):
                 items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
                 items.append((fmt_rule("1", (a,), b), ("1", (a,), b, False)))
                 items.append((fmt_rule("and", ab_ord, goal), ("and", ab_ord, goal, False)))
+            if has_q:
+                items.append((fmt_rule("1", (f,), goal, neg=True), ("1", (f,), goal, True)))
+                items.append((f"{q} is {f}.", ("fact", people[1], f, False)))
+            base_ans = "yes"
+        elif mode == "yes_deep":
+            # Deep 3-to-5 hop positive unary chain (`a -> b -> c -> d [-> e] -> goal`) for ProofWriter d3..d6
+            depth_y = r.choice((3, 4, 5)) if (big and (FIT or REACH) >= 12) else 3
+            chain_nodes = [a, b, c, d, e][:depth_y] + [goal]
+            items.append((f"{p} is {chain_nodes[0]}.", ("fact", people[0], chain_nodes[0], False)))
+            for ci in range(len(chain_nodes) - 1):
+                items.append((fmt_rule("1", (chain_nodes[ci],), chain_nodes[ci + 1]), ("1", (chain_nodes[ci],), chain_nodes[ci + 1], False)))
             if has_q:
                 items.append((fmt_rule("1", (f,), goal, neg=True), ("1", (f,), goal, True)))
                 items.append((f"{q} is {f}.", ("fact", people[1], f, False)))
@@ -4740,7 +4761,7 @@ def t_rules_branch(w):
                 if len(extra_props) >= 8 and r.random() < 0.45:
                     items.append((fmt_rule("and", (z3, extra_props[7]), extra_props[6]), ("and", (z3, extra_props[7]), extra_props[6], False)))
                 dist_props.add(z3)
-        elif mode in ("yes_2lvl", "yes_chain_and", "no_neg") and (FIT or REACH) >= 10 and r.random() < 0.72:
+        elif mode in ("yes_2lvl", "yes_chain_and", "yes_deep", "no_neg") and (FIT or REACH) >= 10 and r.random() < 0.72:
             items.append((f"{p} is {z0}.", ("fact", people[0], z0, False)))
             if add_cycle:
                 _add_dist_cycle()
@@ -4958,6 +4979,8 @@ def t_rules_branch(w):
                             all_ok = False
                             if fi + 1 < len(p_facts):
                                 break
+                            spots.append(NOWHERE)
+                            steps.append("nothing")
                             spots.append(NOWHERE)
                             solved = True
                             break
@@ -7132,7 +7155,7 @@ def _load_race_mc():
         if qas:
             docs_out.append((passage, tuple(qas)))
     _RACE_MC_CACHE = tuple(docs_out)
-    _RACE_MC_SHORT = tuple(d for d in _RACE_MC_CACHE if len(d[0]) <= 1350)
+    _RACE_MC_SHORT = tuple(d for d in _RACE_MC_CACHE if len(d[0]) <= 2200)
     return _RACE_MC_CACHE
 
 
@@ -7145,8 +7168,8 @@ def _t_race_mc(w, room):
     if not short_docs or not len(w.tok):
         return None
     r = w.r
-    # Strictly in-window (<= 340 tok, well inside 2*chunk=512); never consume `w.long_budget`!
-    max_p = min(340, w.left - 64) if w.left >= 360 else min(room, 250)
+    # Strictly in-window (<= 480 tok, inside 2*chunk=512 to cover multi-paragraph mc500-length stories); never consume `w.long_budget`!
+    max_p = min(480, w.left - 48) if w.left >= 528 else min(room, 340)
 
     def _one_tok_word(text, prefer=None):
         ws = [m.group(0) for m in re.finditer(r"[A-Za-z]{3,}", text)]
@@ -7215,9 +7238,9 @@ def _t_race_mc(w, room):
 
         q_wset = {x.lower() for x in re.findall(r"[A-Za-z]{3,}", q_txt) if x.lower() not in _RACE_STOP}
         a_wset = {x.lower() for x in re.findall(r"[A-Za-z]{3,}", gold) if x.lower() not in _RACE_STOP and len(w.tok.enc(x.lower())) == 1}
-        sp_ev, ev_low = None, None
-        if a_wset:
-            sents_p = [m for m in re.finditer(r"[^.!?]+[.!?]?", passage) if len(m.group(0).strip()) >= 12]
+        sp_ev, ev_low, ev_from_a = None, None, False
+        sents_p = [m for m in re.finditer(r"[^.!?]+[.!?]?", passage) if len(m.group(0).strip()) >= 12]
+        if a_wset and sents_p:
             best_sc, best_m, best_kw = 0, None, None
             for sm in sents_p:
                 stxt = sm.group(0)
@@ -7232,10 +7255,24 @@ def _t_race_mc(w, room):
                 mev = re.search(rf"\b{re.escape(best_kw)}\b", best_m.group(0), re.IGNORECASE)
                 if mev:
                     sp_ev = _spot_word(w, prompt, best_m.start() + mev.start(), mev.group(0), strip_cap=mev.group(0)[0].isupper())
+                    ev_low, ev_from_a = best_kw, True
+        if sp_ev is None and q_wset and sents_p:
+            # Paraphrased / abstractive multi-sentence fallback: ground into the passage sentence with max Q-overlap
+            best_sc, best_m, best_kw = 0, None, None
+            for sm in sents_p:
+                stxt = sm.group(0)
+                sw = {x.lower() for x in re.findall(r"[A-Za-z]{3,}", stxt) if x.lower() not in _RACE_STOP}
+                ov_q = [x for x in (sw & q_wset) if len(w.tok.enc(x)) == 1]
+                if len(ov_q) > best_sc:
+                    best_sc, best_m, best_kw = len(ov_q), sm, max(ov_q, key=len)
+            if best_m is not None and best_kw is not None:
+                mev = re.search(rf"\b{re.escape(best_kw)}\b", best_m.group(0), re.IGNORECASE)
+                if mev:
+                    sp_ev = _spot_word(w, prompt, best_m.start() + mev.start(), mev.group(0), strip_cap=mev.group(0)[0].isupper())
                     ev_low = best_kw
 
         opt_cw, opt_low = _one_tok_word(gold)
-        kw_use = ev_low or opt_low
+        kw_use = (ev_low if ev_from_a else None) or opt_low or ev_low
 
         # First diverging token for shared-prefix options (`Because ...`, `He ...`, etc.)
         gold_toks = w.tok.enc(gold)
@@ -7244,19 +7281,19 @@ def _t_race_mc(w, room):
                            if any(ti >= len(ot) or ot[ti] != gold_toks[ti] for ot in other_toks)), 0)
         diff_pos = [0] + ([first_diff] if first_diff > 0 else [])
 
-        # Causal pointer supervision:
-        #   - In-window grounded evidence: `[q_cue, ev_kw, ev_kw] @ [sp_q_cue, sp_ev, sp_match]`
-        #   - OOW or abstractive: 70% `[q_cue, kw_use] @ [sp_q_cue, sp_match]` (query dM cleanly past options!),
-        #     30% Pass-0 direct dM (no thought supervised, prevents bogus hallucinated thoughts on real prose!)
+        # Causal pointer supervision (v26c: restores `sp_match` option-discrimination pass proven critical on mc160!):
+        #   - In-window exact lexical evidence (`ev_from_a`): `[q_cue, ev_kw, ev_kw] @ [sp_q_cue, sp_ev, sp_match]`
+        #   - In-window abstractive Q-sentence evidence: `[ev_q, kw_use] @ [sp_ev, sp_match]`
+        #   - Unmatched / OOW: 70% `[q_cue, kw_use] @ [sp_q_cue, sp_match]`, 30% Pass-0 direct
         do_oow_thought = r.random() < 0.70
         for at_p in diff_pos:
             if not _in_win_r(sp_match, at_p):
                 continue
             if sp_ev and _in_win_r(sp_ev, at_p) and ev_low:
-                if sp_q_cue and q_low and _in_win_r(sp_q_cue, at_p) and fits(3):
+                if ev_from_a and sp_q_cue and q_low and _in_win_r(sp_q_cue, at_p) and fits(3):
                     think(w, [q_low, ev_low, ev_low], at=at_p, spots=[sp_q_cue, sp_ev, sp_match])
-                elif fits(2):
-                    think(w, [ev_low, ev_low], at=at_p, spots=[sp_ev, sp_match])
+                elif kw_use and fits(2):
+                    think(w, [ev_low, kw_use], at=at_p, spots=[sp_ev, sp_match])
             elif do_oow_thought and sp_q_cue and q_low and kw_use and _in_win_r(sp_q_cue, at_p) and fits(2):
                 think(w, [q_low, kw_use], at=at_p, spots=[sp_q_cue, sp_match])
 
@@ -7297,7 +7334,7 @@ def _t_race_mc(w, room):
 def t_story_pick(w):
     """Passage-grounded multiple-choice reading comprehension (`which one: A, B, C or D?`), 100% synthetic
     from SLM's own pools (0% overlap with MCTest, D105) plus Stage-2 training-only in-window real-passage
-    RACE MC (~15-18% effective share, skipped on `long_dm` draws so synthetic OOW `story_mc` is never starved)."""
+    RACE MC (~18% effective share, skipped on `long_dm` draws so synthetic OOW `story_mc` is never starved)."""
     r = w.r
     w._used_race = False
     room = _room(w)
@@ -7307,7 +7344,7 @@ def t_story_pick(w):
     else:
         long_dm = bool(w.training and REACH > STEPS and len(w.tok) and w.at and w.left >= 380 and r.random() < 0.50)
     if (not long_dm and w.training and use_v13_long and REACH > STEPS
-            and len(w.tok) > 5000 and room >= 150 and r.random() < 0.25):
+            and len(w.tok) > 5000 and room >= 150 and r.random() < 0.32):
         race_turn = _t_race_mc(w, room)
         if race_turn is not None:
             return race_turn
@@ -9058,26 +9095,26 @@ def _build_prose_sheet(r, w, tok, max_sheet_toks):
         c1, c2 = r.sample(_PROSE_CITIES, 2)
         if 0 in preds:
             yr = str(r.randint(1840, 2005))
-            sents.append(r.choice((f"{s} was born in {yr} in {c1}.", f"Born in {c1} in {yr}, {s} grew up near the coast.")))
+            sents.append(f"Born in {c1} in {yr}, {s} grew up near the coast." if r.random() < 0.60 else f"{s} was born in {yr} in {c1}.")
             s_pos.append((r.choice((f"When was {s} born?", f"In what year was {s} born?")), yr))
             s_pos.append((r.choice((f"Where was {s} born?", f"In what city was {s} born?")), c1))
         if 1 in preds:
             job = r.choice(CHAT_JOBS)
             yrs = str(r.randint(4, 35))
-            sents.append(r.choice((f"{s} worked as a {job} for {yrs} years.", f"For {yrs} years, {s} served as a {job}.")))
+            sents.append(f"For {yrs} years, {s} served as a {job}." if r.random() < 0.60 else f"{s} worked as a {job} for {yrs} years.")
             s_pos.append((r.choice((f"What did {s} work as?", f"What was {s}'s job?")), job))
             s_pos.append((f"How many years did {s} work as a {job}?", yrs))
         if 2 in preds:
             yr2 = str(r.randint(1870, 2020))
             bk = r.choice(_PROSE_BOOKS)
-            sents.append(r.choice((f"In {yr2}, {s} published a famous book called {bk}.", f"{s} wrote the book {bk}, first published in {yr2}.")))
+            sents.append(f"In {yr2}, {s} published a famous book called {bk}." if r.random() < 0.60 else f"{s} wrote the book {bk}, first published in {yr2}.")
             s_pos.append((r.choice((f"What book did {s} publish?", f"What was the name of the book {s} wrote?")), bk))
             s_pos.append((f"When did {s} publish {bk}?", yr2))
             s_inv.append((("bk", bk), r.choice((f"Who wrote {bk}?", f"Who published {bk}?")), s))
         if 3 in preds:
             th = r.choice(THINGS)
             mt = r.choice(_PROSE_MATS)
-            sents.append(r.choice((f"{s} invented a new {th} made of {mt}.", f"A famous {mt} {th} was built by {s}.")))
+            sents.append(f"A famous {mt} {th} was built by {s}." if r.random() < 0.60 else f"{s} invented a new {th} made of {mt}.")
             s_pos.append((f"What did {s} invent?", th))
             s_pos.append((f"What was {s}'s {th} made of?", mt))
             s_inv.append((("th", th), r.choice((f"Who built the {mt} {th}?", f"Who invented the {th}?")), s))
@@ -9090,7 +9127,7 @@ def _build_prose_sheet(r, w, tok, max_sheet_toks):
             col = r.choice(COLORS)
             an = r.choice(anim_pool)
             pet = r.choice(CHAT_PETS)
-            sents.append(f"{s} kept a {col} {an} named {pet}.")
+            sents.append(f"A {col} {an} named {pet} was kept by {s}." if r.random() < 0.35 else f"{s} kept a {col} {an} named {pet}.")
             s_pos.append((f"What was {s}'s {an} named?", pet))
             s_pos.append((f"What color was {s}'s {an}?", col))
             s_inv.append((("an", an), f"What color was the {an}?", col))
@@ -9099,7 +9136,7 @@ def _build_prose_sheet(r, w, tok, max_sheet_toks):
         if 6 in preds:
             tm = r.choice(THINGS)
             aw = r.choice(_PROSE_AWARDS)
-            sents.append(f"{s} led the {tm} team and won the {aw} prize.")
+            sents.append(f"After winning the {aw} prize, {s} led the {tm} team." if r.random() < 0.35 else f"{s} led the {tm} team and won the {aw} prize.")
             s_pos.append((f"What prize did {s} win?", aw))
             s_pos.append((f"Which team did {s} lead?", tm))
             s_inv.append((("aw", aw), f"Who won the {aw} prize?", s))
@@ -9107,7 +9144,7 @@ def _build_prose_sheet(r, w, tok, max_sheet_toks):
         if 7 in preds:
             fd = r.choice(FOODS)
             hb = r.choice(CHAT_HOBBIES)
-            sents.append(f"Friends noted that {s} loved {fd} and enjoyed {hb}.")
+            sents.append(f"Known for loving {fd}, {s} also enjoyed {hb}." if r.random() < 0.35 else f"Friends noted that {s} loved {fd} and enjoyed {hb}.")
             s_pos.append((f"What hobby did {s} enjoy?", hb))
             s_pos.append((f"What food did {s} love?", fd))
         if 8 in preds:
@@ -9810,7 +9847,7 @@ def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
     has_oov = len(oov_defs) >= 40
     mode_u = r.random()
     if has_wiki and has_oov:
-        mode = ("kv" if mode_u < 0.26 else "prose" if mode_u < 0.52 else "oov_def" if mode_u < 0.70 else "wiki")
+        mode = ("kv" if mode_u < 0.20 else "prose" if mode_u < 0.52 else "oov_def" if mode_u < 0.70 else "wiki")
     elif has_wiki:
         mode = ("kv" if mode_u < 0.32 else "prose" if mode_u < 0.58 else "wiki")
     elif has_oov:
