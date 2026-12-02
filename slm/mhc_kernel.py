@@ -14,7 +14,7 @@ import triton.language as tl
 @triton.jit
 def _mhc_write_fwd_kernel(
     raw_ptr, delta_ptr, s_ptr, mo_ptr, on_ptr, out_ptr,
-    stride_raw, stride_db, stride_sb, stride_ss, stride_mos,
+    stride_raw, stride_db, stride_sb, stride_ss, stride_ob, stride_os, stride_mos,
     S: tl.constexpr, BLOCK_S: tl.constexpr, D: tl.constexpr, BLOCK_D: tl.constexpr,
     K_TOP: tl.constexpr, HAS_ON: tl.constexpr,
 ):
@@ -33,7 +33,7 @@ def _mhc_write_fwd_kernel(
             mask_d = di < D
             mask_sd = mask_s[:, None] & mask_d[None, :]
             sc = tl.load(s_ptr + row * stride_sb + si[:, None] * stride_ss + di[None, :], mask=mask_sd, other=0.0)
-            tl.store(out_ptr + row * stride_sb + si[:, None] * stride_ss + di[None, :], sc, mask=mask_sd)
+            tl.store(out_ptr + row * stride_ob + si[:, None] * stride_os + di[None, :], sc, mask=mask_sd)
     else:
         raw_w = tl.load(raw_ptr + row * stride_raw + si, mask=mask_s, other=-1e30).to(tl.float32)
         sig = tl.sigmoid(raw_w)
@@ -71,7 +71,7 @@ def _mhc_write_fwd_kernel(
             del_v = tl.load(delta_ptr + row * stride_db + di, mask=mask_d, other=0.0).to(tl.float32)
             mo = tl.load(mo_ptr + si[:, None] * stride_mos + di[None, :], mask=mask_sd, other=0.0).to(tl.float32)
             out_v = (1.0 - g_w[:, None]) * mixed + g_w[:, None] * (del_v[None, :] * mo)
-            tl.store(out_ptr + row * stride_sb + si[:, None] * stride_ss + di[None, :],
+            tl.store(out_ptr + row * stride_ob + si[:, None] * stride_os + di[None, :],
                      out_v.to(out_ptr.dtype.element_ty), mask=mask_sd)
 
 
@@ -79,7 +79,7 @@ def _mhc_write_fwd_kernel(
 def _mhc_write_bwd_kernel(
     go_ptr, raw_ptr, delta_ptr, s_ptr, mo_ptr, on_ptr,
     draw_ptr, ddelta_ptr, ds_ptr, dmo_part_ptr,
-    stride_go_b, stride_go_s, stride_raw, stride_db, stride_sb, stride_ss, stride_mos,
+    stride_go_b, stride_go_s, stride_raw, stride_db, stride_sb, stride_ss, stride_dsb, stride_dss, stride_mos,
     stride_dmp_g, stride_dmp_s,
     S: tl.constexpr, BLOCK_S: tl.constexpr, D: tl.constexpr, BLOCK_D: tl.constexpr,
     K_TOP: tl.constexpr, HAS_ON: tl.constexpr, PART_MASK: tl.constexpr,
@@ -101,7 +101,7 @@ def _mhc_write_bwd_kernel(
             mask_d = di < D
             mask_sd = mask_s[:, None] & mask_d[None, :]
             gc = tl.load(go_ptr + row * stride_go_b + si[:, None] * stride_go_s + di[None, :], mask=mask_sd, other=0.0)
-            tl.store(ds_ptr + row * stride_sb + si[:, None] * stride_ss + di[None, :], gc.to(ds_ptr.dtype.element_ty), mask=mask_sd)
+            tl.store(ds_ptr + row * stride_dsb + si[:, None] * stride_dss + di[None, :], gc.to(ds_ptr.dtype.element_ty), mask=mask_sd)
             tl.store(ddelta_ptr + row * stride_db + di, z_d, mask=mask_d)
         z_s = tl.zeros((BLOCK_S,), dtype=draw_ptr.dtype.element_ty)
         tl.store(draw_ptr + row * stride_raw + si, z_s, mask=mask_s)
@@ -186,7 +186,7 @@ def _mhc_write_bwd_kernel(
                 ml = tl.sum(tl.where(sj[None, :] == l, M4, 0.0), axis=1)
                 mixed += ml[:, None] * sl[None, :]
                 dsl = tl.sum(ml[:, None] * d_mixed, axis=0)
-                tl.store(ds_ptr + row * stride_sb + l * stride_ss + di, dsl.to(ds_ptr.dtype.element_ty), mask=mask_d)
+                tl.store(ds_ptr + row * stride_dsb + l * stride_dss + di, dsl.to(ds_ptr.dtype.element_ty), mask=mask_d)
                 dml = tl.sum(d_mixed * sl[None, :], axis=1)
                 dM += tl.where(sj[None, :] == l, dml[:, None], 0.0)
             d_gw += tl.sum(go * (del_v[None, :] * mo - mixed), axis=1)
@@ -229,14 +229,14 @@ def _mhc_write_fwd_op(raw: torch.Tensor, delta: torch.Tensor, s: torch.Tensor, m
         return out
     raw_c = raw if raw.stride(-1) == 1 else raw.contiguous()
     del_c = delta if delta.stride(-1) == 1 else delta.contiguous()
-    s_c = s if (s.stride(-1) == 1 and s.stride(1) == D) else s.contiguous()
+    s_c = s if s.stride(-1) == 1 else s.contiguous()
     mo_c = mhc_out if mhc_out.stride(-1) == 1 else mhc_out.contiguous()
     on_c = on.contiguous() if has_on else on
     block_s = triton.next_power_of_2(max(S, 2))
     block_d = min(64, triton.next_power_of_2(max(D, 16)))
     _mhc_write_fwd_kernel[(N,)](
         raw_c, del_c, s_c, mo_c, on_c, out,
-        raw_c.stride(0), del_c.stride(0), s_c.stride(0), s_c.stride(1), mo_c.stride(0),
+        raw_c.stride(0), del_c.stride(0), s_c.stride(0), s_c.stride(1), out.stride(0), out.stride(1), mo_c.stride(0),
         S=S, BLOCK_S=block_s, D=D, BLOCK_D=block_d, K_TOP=k_top, HAS_ON=has_on,
         num_warps=4,
     )
@@ -264,7 +264,7 @@ def _mhc_write_bwd_op(
     go_c = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
     raw_c = raw if raw.stride(-1) == 1 else raw.contiguous()
     del_c = delta if delta.stride(-1) == 1 else delta.contiguous()
-    s_c = s if (s.stride(-1) == 1 and s.stride(1) == D) else s.contiguous()
+    s_c = s if s.stride(-1) == 1 else s.contiguous()
     mo_c = mhc_out if mhc_out.stride(-1) == 1 else mhc_out.contiguous()
     on_c = on.contiguous() if has_on else on
     block_s = triton.next_power_of_2(max(S, 2))
@@ -273,7 +273,7 @@ def _mhc_write_bwd_op(
         go_c, raw_c, del_c, s_c, mo_c, on_c,
         d_raw, d_delta, d_s, dmo_part,
         go_c.stride(0), go_c.stride(1), raw_c.stride(0), del_c.stride(0),
-        s_c.stride(0), s_c.stride(1), mo_c.stride(0),
+        s_c.stride(0), s_c.stride(1), d_s.stride(0), d_s.stride(1), mo_c.stride(0),
         dmo_part.stride(0), dmo_part.stride(1),
         S=S, BLOCK_S=block_s, D=D, BLOCK_D=block_d, K_TOP=k_top, HAS_ON=has_on, PART_MASK=n_parts - 1,
         num_warps=4,

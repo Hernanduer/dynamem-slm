@@ -246,6 +246,10 @@ def orthogonal(stacks, coefficients, steps, eps):
     return outs
 
 
+DEFAULT_COMPILE_MUON = True
+FAST_STEP_PREP = True
+
+
 class Muon(torch.optim.Muon):
     """(--muon-fused) torch.optim.Muon with the same step in a few launches (20 November, a review's part 2, item 5: torch's step
     loops over the matrices, about 22 launches each). Every matrix's momentum and nesterov in one call each, the decoupled
@@ -259,6 +263,7 @@ class Muon(torch.optim.Muon):
     def __init__(self, params, compiled=False, **kw):
         super().__init__(params, **kw)
         self.orth = torch.compile(orthogonal, fullgraph=True, dynamic=False) if compiled else orthogonal
+        self._step_cache = {}
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -270,23 +275,30 @@ class Muon(torch.optim.Muon):
             for p in ps:
                 if "momentum_buffer" not in self.state[p]:
                     self.state[p]["momentum_buffer"] = torch.zeros_like(p.grad, memory_format=torch.preserve_format)
-            grads, bufs = [p.grad for p in ps], [self.state[p]["momentum_buffer"] for p in ps]
+            bufs = [self.state[p]["momentum_buffer"] for p in ps]
+            key = (tuple(id(p) for p in ps), tuple(id(b) for b in bufs), group["adjust_lr_fn"])
+            cached = self._step_cache.get(key)
+            if cached is None:
+                tall = [p.size(0) > p.size(1) for p in ps]
+                sizes = [(p.size(1), p.size(0)) if t else tuple(p.shape) for p, t in zip(ps, tall)]  # as Newton-Schulz takes them
+                batch = ps[0].new_zeros((len(ps), max(a for a, _ in sizes), max(b for _, b in sizes)), dtype=torch.bfloat16)
+                into = [batch[i, :a, :b] for i, (a, b) in enumerate(sizes)]
+                rgrp = {}
+                for i, p in enumerate(ps):
+                    rgrp.setdefault(_adjust_lr(1.0, group["adjust_lr_fn"], p.shape), []).append(i)
+                cached = (tall, sizes, batch, into, list(rgrp.items()))
+                self._step_cache[key] = cached
+            tall, sizes, batch, into, rgrp = cached
+            grads = [p.grad for p in ps]
             lr, m = _to_scalar(group["lr"]), group["momentum"]
             torch._foreach_lerp_(bufs, grads, 1 - m)
             ups = torch._foreach_lerp(grads, bufs, m) if group["nesterov"] else bufs
             torch._foreach_mul_(ps, 1 - lr * group["weight_decay"])
-            tall = [p.size(0) > p.size(1) for p in ps]
-            sizes = [(p.size(1), p.size(0)) if t else tuple(p.shape) for p, t in zip(ps, tall)]  # as Newton-Schulz takes them
-            batch = ps[0].new_zeros((len(ps), max(a for a, _ in sizes), max(b for _, b in sizes)), dtype=torch.bfloat16)
-            into = [batch[i, :a, :b] for i, (a, b) in enumerate(sizes)]
-            torch._foreach_copy_(into, [u.mT if t else u for u, t in zip(ups, tall)])  # (cast to bfloat16 here, as torch's casts)
+            torch._foreach_copy_(into, [u.mT if t else u for u, t in zip(ups, tall)])  # (padding stays exact 0 across steps)
             out = self.orth([batch], group["ns_coefficients"], group["ns_steps"], group["eps"])[0].to(ps[0].dtype)
-            rates = {}  # each matrix's adjusted rate -> the matrices of it
-            for i, p in enumerate(ps):
-                rates.setdefault(_adjust_lr(lr, group["adjust_lr_fn"], p.shape), []).append(i)
             mine = [out[i, :a, :b].mT if t else out[i, :a, :b] for i, ((a, b), t) in enumerate(zip(sizes, tall))]  # each its own, unpadded
-            for rate, ix in rates.items():
-                torch._foreach_add_([ps[i] for i in ix], [mine[i] for i in ix], alpha=-rate)
+            for mult, ix in rgrp:
+                torch._foreach_add_([ps[i] for i in ix], [mine[i] for i in ix], alpha=-(lr * mult))
 
 
 def fits(opt, saved):
@@ -679,7 +691,8 @@ def main(argv=None, carried=None):
     ap.add_argument("--muon-fused", action=argparse.BooleanOptionalAction, default=True,
                     help="Muon's step with torch.optim.Muon's math in a few launches (train.Muon: the matrices of one shape as one batch; "
                          "20 November). --no-muon-fused: torch.optim.Muon's own step")
-    ap.add_argument("--compile-muon", action="store_true", help="with --muon-fused, on a GPU: its Newton-Schulz compiled too (a switch, to be timed on the card)")
+    ap.add_argument("--compile-muon", action=argparse.BooleanOptionalAction, default=DEFAULT_COMPILE_MUON,
+                    help="with --muon-fused, on a GPU: its Newton-Schulz compiled too (default True; --no-compile-muon to disable)")
     ap.add_argument("--compile-workers", type=int, default=None,
                     help="processes that compile the kernels at a start (default: 1 locally, 8 with --colab). 1 is the home machine's limit "
                          "(each is a process of its own; one for every core ran 15 GB of memory out). Where memory is free, 8 take about a "
@@ -1190,7 +1203,8 @@ def main(argv=None, carried=None):
         tasks.SPLIT = "held"
         unseen = as_tensor(fixed_convs(65536 // max(a.lens), max(a.lens), cfg.chunk, "unseen", tok), max(a.lens), cfg.chunk)
         tasks.SPLIT = "train"  # before any loader starts: the training stream never asks those pairs
-    overlay_only = torch.tensor(OVERLAY_ONLY, device=dev)
+    is_overlay_only = torch.zeros(len(KINDS), dtype=torch.bool, device=dev)
+    is_overlay_only[OVERLAY_ONLY] = True
     story_tid = KINDS.index("story")
     assert not a.stories or Path(a.stories).exists(), f"no stories at {a.stories}: give --stories PATH, or --stories '' to train on the tasks alone"
     stories = Corpus(a.stories) if a.stories else None
@@ -1345,8 +1359,11 @@ def main(argv=None, carried=None):
                 idx = plan.remap(idx)  # (the thoughts and sheets only where the draw had them: elsewhere they are all -1s and PAD, which it keeps as they are)
                 thoughts, sheets = (plan.remap(t) if had else t for t, had in ((thoughts, got["thinks"]), (sheets, len(held))))
                 tally[int(story)] += torch.stack([t.float() for t in (words.new_ones(()), plan.real.sum(), plan.eligible.sum(), words, (idx >= VOCAB + len(tok)).sum())])
-            hard = torch.where(torch.isin(tid, overlay_only), a.far_weight, 1.0)
-            hard, ctx_w = oow_loss_weights(conv, hard, a.ctx_weight, cfg.chunk, a.oow_weight, a.oow_ctx_norm, story_tid)
+            if rest:  # pure open-text batch: no OVERLAY_ONLY tokens and `is_task` is all False (exact no-op for `oow_loss_weights`)
+                hard, ctx_w = 1.0, a.ctx_weight
+            else:
+                hard = torch.where(is_overlay_only[tid.long()], a.far_weight, 1.0)
+                hard, ctx_w = oow_loss_weights(conv, hard, a.ctx_weight, cfg.chunk, a.oow_weight, a.oow_ctx_norm, story_tid)
             weight = (mask * hard + ctx_w * (1 - mask)) * (idx != PAD)
             if not rest and quiet:  # cap interleaved real-chat reply weight inside task batches so synthetic/OOW share stays intact
                 weight = torch.where(tid == story_tid, weight * 0.30, weight)

@@ -311,7 +311,7 @@ def mhc_read_step(raw_in: torch.Tensor, s: torch.Tensor, mhc_in: torch.Tensor) -
     out = torch.empty((N, D), dtype=s.dtype, device=s.device)
     if N > 0:
         rc = raw_in.contiguous()
-        sc = s if (s.stride(-1) == 1 and s.stride(1) == D) else s.contiguous()
+        sc = s if s.stride(-1) == 1 else s.contiguous()
         mic = mhc_in.contiguous()
         block_d = triton.next_power_of_2(max(D, 16))
         _mhc_read_step_kernel[(N,)](

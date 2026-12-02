@@ -70,7 +70,7 @@ def targets(c, idx, think, thoughts, points, p_seq, p_think, p_chain, calm, once
     assert opened or given.shape[1] == D - 1, "chains of thought longer than the model has passes for: it needs a `cap`"
     if opened and given.shape[1] >= D:  # chains longer than the passes every token runs: their tokens run every pass of their chain
         far = ((given[:, D - 1, 0] >= 0).nonzero() if far is None else far).to(dev)
-        explore[far[:, 0], far[:, 1]] = True
+        explore.index_put_((far[:, 0], far[:, 1]), torch.ones((), dtype=torch.bool, device=dev))
     else:
         far = None
     far = far if far is not None and len(far) else None
