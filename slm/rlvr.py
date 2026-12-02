@@ -185,6 +185,7 @@ class PickTF:
         self.drawn_recs = []  # per pass: (r, b_m, t_m, hgo_m, has_m, words_m, point_m, first_m, last_m, lp_m)
         self.max_r = 0
         self.stats = Counter()
+        self._pts = None  # v23: lazy (B, top, 2, L) int32 visited-span history when c.point_vis
 
     def _bern(self, logit, T, greedy):
         if T <= 0.0:
@@ -346,8 +347,12 @@ class PickTF:
             if c.point and pointing_go.any():
                 rows_p = idx_go[pointing_go]
                 bp, tp, hp = b[rows_p], t[rows_p], h_rows[rows_p]
+                vis_p = None
+                if c.point_vis and self._pts is not None and r > 0:
+                    base_p = (tp // c.chunk - 1).clamp(min=0) * c.chunk
+                    vis_p = model.vis_from_points(self._pts, bp, torch.full_like(bp, r), tp, base_p)
                 s0_all, s1_pos, hq_p, base, valid_p, null_all = model.aims_split(
-                    hp, keys, bp, tp, with_null=c.nowhere, kn_full=kn_full
+                    hp, keys, bp, tp, with_null=c.nowhere, kn_full=kn_full, vis=vis_p
                 )
                 W = s0_all.shape[-1]
                 wi = torch.arange(W, device=dev)
@@ -408,6 +413,13 @@ class PickTF:
                     torch.where(first[fg] >= 0, first[fg], -1),
                     torch.where(first[fg] >= 0, last[fg], -1),
                 ))
+            if c.point and c.point_vis:
+                fp = go & real_m & (first >= 0)
+                if fp.any():
+                    if self._pts is None:
+                        self._pts = torch.full((self.B, top, 2, self.L), -1, dtype=torch.int32, device=dev)
+                    self._pts[b[fp], r, 0, t[fp]] = first[fp].to(torch.int32)
+                    self._pts[b[fp], r, 1, t[fp]] = last[fp].to(torch.int32)
 
         # Record sparse drawn events (strictly on `mine_m`)
         if mine_m.any():
@@ -597,10 +609,15 @@ def decision_logp(model, r, b, t, hs, stops, tr, table, keys, temp, stop_temp, s
         m = (says & has[:, 0] & (point == 1)).nonzero()[:, 0]
         if len(m):
             f = first[m]
+            vis_m = None
+            if c.point_vis:
+                bm, rm, tm = b[m], r[m], t[m]
+                base_m = (tm // c.chunk - 1).clamp(min=0) * c.chunk
+                vis_m = model.vis_from_points(tr.points, bm, rm, tm, base_m)
             if c.nowhere:
-                score, base, null_all = model.aims(hs[m], keys, b[m], t[m], with_null=True, first_at=f, kn_full=kn_full)
+                score, base, null_all = model.aims(hs[m], keys, b[m], t[m], with_null=True, first_at=f, kn_full=kn_full, vis=vis_m)
             else:
-                score, base = model.aims(hs[m], keys, b[m], t[m], with_null=False, first_at=f, kn_full=kn_full)
+                score, base = model.aims(hs[m], keys, b[m], t[m], with_null=False, first_at=f, kn_full=kn_full, vis=vis_m)
             W = score.shape[-1]
             s0 = wide(score[:, 0])
             if c.nowhere:

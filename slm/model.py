@@ -218,6 +218,8 @@ class Config:
     # v11 start-conditioned end pointer addressing (eliminates runaway 40-150 tok cross-sentence end-pointer jumps while keeping var_if intact).
     point_span: bool = False    # query-conditioned 8-band log+linear span-length bias on `w - first` in `score[:, 1]` (+8*d+8 weights, exact 0.0 at init)
     point_span_mono: bool = False  # v13: non-oscillating multi-scale decaying basis for `aim_span` (+0 extra weights; eliminates Fourier rebound at d=64..128)
+    point_vis: bool = False     # v23: 2-channel signed query-conditioned visited-span pointer bias [v_prev, v_hist] (+4*d+4 weights, exact 0.0 at init)
+    point_vis_cap: float = 3.0  # v23: tanh soft clamp on `_aim_vis_bias` (3.0 = legacy E206-E208 default; 1.0 = calibrated tie-breaker cap)
     lex_ent: int = 0            # v14: pre-loop signed-CountSketch lexical entity overlay size K (0 = off; 1024 -> +37,444 base weights, exact 0.0 at init)
     retro_bind: int = 0         # v17 (D230): causal retrospective pointer-gathered dM binder head dim (0 = off; 64 -> +55,617 base weights)
     retro_heads: int = 1        # v18 (D235): number of independent retrospective pointer heads (1 = v17 default; 2 x 64 -> +55,617 over v17)
@@ -430,6 +432,10 @@ class SLM(nn.Module):
                 self.aim_span = nn.Linear(c.d, 8, bias=True)
                 nn.init.zeros_(self.aim_span.weight)
                 nn.init.zeros_(self.aim_span.bias)
+            if c.point_vis:  # v23: 2-channel signed query-conditioned visited-span pointer bias [v_prev, v_hist] (exact 0.0 at init)
+                self.aim_vis = nn.Linear(c.d, 4, bias=True)
+                nn.init.zeros_(self.aim_vis.weight)
+                nn.init.zeros_(self.aim_vis.bias)
             if c.point_pos or c.point_span:
                 d_idx = torch.arange(2 * c.chunk, dtype=torch.float32)
                 d_lin = d_idx / float(2 * c.chunk)
@@ -467,11 +473,12 @@ class SLM(nn.Module):
         else:
             assert not c.point_mid, "point_mid requires point > 0"
             assert not c.point_ctx, "point_ctx requires point > 0"
+            assert not c.point_vis, "point_vis requires point > 0"
             assert not c.point_pos and not c.point_rope and not c.point_pos_cap and not c.point_span, "point_pos/point_span/point_pos_cap/point_rope require point > 0"
         assert c.expand or not c.near, "the read inside a chunk is written for expanded keys"
         depth = c.n_pre + c.coda + c.n_loop * c.max_loops
         for name, p in self.named_parameters():
-            if p.ndim == 2 and name not in ("mem.M", "passes", "vocab", "fed", "aimed", "aimed_ctx", "aim_pos.weight", "aim_span.weight"):
+            if p.ndim == 2 and name not in ("mem.M", "passes", "vocab", "fed", "aimed", "aimed_ctx", "aim_pos.weight", "aim_span.weight", "aim_vis.weight"):
                 nn.init.normal_(p, std=0.02 / math.sqrt(2 * depth) if name.endswith(("proj.weight", "out.weight")) else 0.02)
         nn.init.zeros_(self.halt.weight)
         if c.small_emb:  # as the words' vectors start: the projection then gives both the size a full-width vector starts with
@@ -1469,7 +1476,7 @@ class SLM(nn.Module):
             got = got + (vl * self.aimed_ctx[0] + vr * self.aimed_ctx[1]).to(got.dtype)
         return got
 
-    def _fed_rows(self, h, b, t, on, given, aim, place, feeds, own=None, keys=None, place_cs=None):
+    def _fed_rows(self, h, b, t, on, given, aim, place, feeds, own=None, keys=None, place_cs=None, pts_all=None, pass_r=0):
         """`reread` and `repoint` with the data's thoughts and places, for the rows (b, t) (K,) that have one: what the next
         pass reads back there, (K, d), to be added to those rows. given (K, slots) and aim (K, 2) or None: the data's, -1 for
         none; on (B, T): the tokens that go on. Elsewhere the two add nothing (19 November, build/es1: a review's T5; they were
@@ -1484,11 +1491,11 @@ class SLM(nn.Module):
         if own is not None:
             j = own.nonzero()[:, 0]
             if len(j):
-                got = self._own_rows(h[b[j], t[j]], b[j], t[j], o[j], given[j], None if aim is None else aim[j], place, keys, feeds)
+                got = self._own_rows(h[b[j], t[j]], b[j], t[j], o[j], given[j], None if aim is None else aim[j], place, keys, feeds, pts_all=pts_all, pass_r=pass_r)
                 back = back.index_copy(0, j, got)
         return back
 
-    def _own_rows(self, hk, b, t, o, given, aim, place, keys, feeds):
+    def _own_rows(self, hk, b, t, o, given, aim, place, keys, feeds, pts_all=None, pass_r=0):
         """U2(b) (`Config.self_feed`): straight-through self-feeding of the model's own argmax thought and pointer place
         where the data supplies one (dropped passes have given < 0 / aim < 0 and read back zero).
         Only rows with an active slot/pointer are projected to avoid materializing (K, V) logits on empty slots."""
@@ -1505,10 +1512,14 @@ class SLM(nn.Module):
             m = ((aim[:, 0] >= 0) & o).nonzero()[:, 0]
             if len(m):
                 hm, bm, tm = hk[m], b[m], t[m]
+                vis_m = None
+                if c.point_vis and pts_all is not None and pass_r > 0:
+                    base_m = (tm // c.chunk - 1).clamp(min=0) * c.chunk
+                    vis_m = self.vis_from_points(pts_all, bm, torch.full_like(bm, pass_r), tm, base_m)
                 if c.nowhere:
-                    score, base, null_all = self.aims(hm, keys, bm, tm, with_null=True)
+                    score, base, null_all = self.aims(hm, keys, bm, tm, with_null=True, vis=vis_m)
                 else:
-                    score, base = self.aims(hm, keys, bm, tm)
+                    score, base = self.aims(hm, keys, bm, tm, vis=vis_m)
                 w = torch.arange(score.shape[-1], device=hk.device)
                 win = place[bm[:, None], (base[:, None] + w).clamp(max=place.shape[1] - 1)]
                 s0, first = wide(score[:, 0]), score[:, 0].argmax(-1)
@@ -1536,11 +1547,11 @@ class SLM(nn.Module):
                 back = back.index_add(0, m, got.to(hk.dtype))
         return back
 
-    def fed_into(self, x, h, b, t, on, given, aim, place, feeds, own=None, keys=None, place_cs=None):
+    def fed_into(self, x, h, b, t, on, given, aim, place, feeds, own=None, keys=None, place_cs=None, pts_all=None, pass_r=0):
         """x (B, T, d) with `_fed_rows` added at the rows (b, t): in one function, so that training compiles it as one graph
         (`compile_conv`: `quick_fed`, open sizes; until 20 November about 24 launches a pass and three times that in the
         backward: build/es1/es2)."""
-        return x.index_put((b, t), self._fed_rows(h, b, t, on, given, aim, place, feeds, own, keys, place_cs), accumulate=True)
+        return x.index_put((b, t), self._fed_rows(h, b, t, on, given, aim, place, feeds, own, keys, place_cs, pts_all=pts_all, pass_r=pass_r), accumulate=True)
 
     quick_fed = None  # set by `compile_conv()`: `fed_into`, compiled
 
@@ -1634,8 +1645,51 @@ class SLM(nn.Module):
             sb = sb * ks.to(sb.dtype)
         return s1 + sb
 
-    def _aim_post(self, score, hq, ask_n, t, base, first_at=None, kp=None, ks=None, with_null=False):
-        """Fused post-dot-product pointer head (`aim_pos` + `aim_span` + causal mask + optional `nowhere`).
+    @torch.no_grad()
+    def _vis_from_spans(self, spans, r, base):
+        """v23: build (K, 2, 2C) float32 `[v_prev, v_hist]` from prior spans (K, R_use, 2) for queries at pass `r`
+        (`int` or `(K,)`) and window start `base` `(K,)`. Real spans (`p0 >= 0`) mark `[p0, max(p0, p1)]`; `-1`/`-2` add 0."""
+        W = 2 * self.c.chunk
+        K, R_use, _ = spans.shape
+        dev = spans.device
+        if K == 0 or R_use == 0:
+            return torch.zeros((K, 2, W), dtype=torch.float32, device=dev)
+        p0 = spans[:, :, 0]
+        p1 = torch.maximum(p0, spans[:, :, 1])
+        k_idx = torch.arange(R_use, device=dev)[None, :]
+        r_col = r[:, None] if isinstance(r, torch.Tensor) else r
+        valid_span = p0 >= 0
+        ok_hist = (k_idx < r_col) & valid_span
+        ok_prev = (k_idx == r_col - 1) & valid_span
+        at = base[:, None, None] + torch.arange(W, device=dev)[None, None, :]  # (K, 1, W)
+        in_span = (at >= p0[:, :, None]) & (at <= p1[:, :, None])             # (K, R_use, W)
+        v_prev = (in_span & ok_prev[:, :, None]).any(1).float()               # (K, W) in {0, 1}
+        v_cnt = (in_span & ok_hist[:, :, None]).sum(1).float()                # (K, W) in {0, 1, 2, ...}
+        v_hist = (0.5 * v_cnt).clamp_(max=1.0)                                # (K, W) in [0, 1]
+        return torch.stack((v_prev, v_hist), 1)                               # (K, 2, W)
+
+    @torch.no_grad()
+    def vis_from_points(self, pts, b, r, t, base):
+        """v23: 2-channel visited-span features (K, 2, 2C) = `[v_prev, v_hist]` from prior passes `0..r-1` of `pts` (B, R_pts, 2, T)."""
+        W = 2 * self.c.chunk
+        K, dev = len(b), b.device
+        if K == 0 or pts is None or pts.shape[1] == 0:
+            return torch.zeros((K, 2, W), dtype=torch.float32, device=dev)
+        spans = pts[b, :, :, t]  # (K, R_pts, 2)
+        return self._vis_from_spans(spans, r, base)
+
+    def _aim_vis_bias(self, hq, vis, dtype):
+        """v23: 2-channel signed query-conditioned visited-span bias (K, 2, 2C), smoothly bounded in (-cap, +cap)."""
+        cap = float(self.c.point_vis_cap)
+        if cap <= 0.0:
+            return torch.zeros((hq.shape[0], 2, vis.shape[-1]), dtype=dtype, device=hq.device)
+        vw = self.aim_vis(hq).unflatten(-1, (2, 2))  # (K, 2 [start/end], 2 [v_prev/v_hist])
+        acc = torch.float32 if vw.dtype in (torch.float16, torch.bfloat16) else vw.dtype
+        vb = torch.einsum("kac,kcw->kaw", vw.to(acc), vis.to(acc))
+        return (cap * torch.tanh(vb / cap)).to(dtype)
+
+    def _aim_post(self, score, hq, ask_n, t, base, first_at=None, kp=None, ks=None, with_null=False, vis=None):
+        """Fused post-dot-product pointer head (`aim_pos` + `aim_vis` + `aim_span` + causal mask + optional `nowhere`).
         Compiled as `quick_aim_post` during training to fuse ~25 eager fp32 reductions over `(K, 2C)`."""
         C = self.c.chunk
         w = torch.arange(2 * C, device=t.device)
@@ -1661,6 +1715,8 @@ class SLM(nn.Module):
             if kp is not None:
                 pb = pb * kp.to(pb.dtype)
             score = score + pb
+        if self.c.point_vis and vis is not None:
+            score = score + self._aim_vis_bias(hq, vis, score.dtype)
         if self.c.point_span:
             s0, s1 = score[:, 0], score[:, 1]
             if first_at is not None:
@@ -1730,8 +1786,8 @@ class SLM(nn.Module):
             score = torch.einsum("kap,kwp->kaw", ask_n, mine.to(ask_n.dtype)) / math.sqrt(P)
         return score, hq, ask_n, base
 
-    def aims_split(self, h, keys, b, t, with_null=False, kn_full=None):
-        """Single-call split pointer scores for sampling (`PickTF`): computes dot products + `point_pos` ONCE
+    def aims_split(self, h, keys, b, t, with_null=False, kn_full=None, vis=None):
+        """Single-call split pointer scores for sampling (`PickTF`): computes dot products + `point_pos` + `point_vis` ONCE
         and returns `(s0_masked, s1_pos, hq, base, valid, null_all)` so start-conditioned `point_span` end scores
         can be evaluated via `aims_span_end` without re-running dot products."""
         score, hq, ask_n, base = self._aim_dots(h, keys, b, t, kn_full=kn_full)
@@ -1757,6 +1813,8 @@ class SLM(nn.Module):
             else:
                 pb = pb.to(score.dtype)
             score = score + pb
+        if self.c.point_vis and vis is not None:
+            score = score + self._aim_vis_bias(hq, vis, score.dtype)
         s0_masked = score[:, 0].masked_fill(~valid, float("-inf"))
         null_all = self._null_from_ask(ask_n) if with_null else None
         return s0_masked, score[:, 1], hq, base, valid, null_all
@@ -1766,7 +1824,7 @@ class SLM(nn.Module):
         s1 = self._aim_span_bias(s1_pos, hq, base, valid, first_w) if self.c.point_span else s1_pos
         return s1.masked_fill(~valid, float("-inf"))
 
-    def aims(self, h, keys, b, t, with_null=False, first_at=None, kn_full=None):
+    def aims(self, h, keys, b, t, with_null=False, first_at=None, kn_full=None, vis=None):
         """How strongly rows (b, t), whose states are h (K, d), point at each position of their
         attention windows: the chunk before and their own up to themselves. keys: `spot` of every
         position, (B, T, point). -> scores (K, 2, 2 * chunk) for the first and for the last token
@@ -1774,7 +1832,8 @@ class SLM(nn.Module):
         with_null: also return `nulls` computed from the exact same query `ask` (shares dropout mask).
         first_at: optional gold start positions (K,) in absolute coordinates (-2/-1 for nowhere);
           at inference (None), start-conditioned `point_span` uses `score[:, 0].argmax(-1)`.
-        kn_full: optional precomputed `_spots_kn_full(keys)` shared across passes."""
+        kn_full: optional precomputed `_spots_kn_full(keys)` shared across passes.
+        vis: optional (K, 2, 2C) `[v_prev, v_hist]` visited-span features for `Config.point_vis`."""
         K = len(b)
         score, hq, ask_n, base = self._aim_dots(h, keys, b, t, kn_full=kn_full)
 
@@ -1786,10 +1845,10 @@ class SLM(nn.Module):
                 ks = (torch.rand(K, 1, device=h.device) >= self._point_pos_drop)
         use_post_c = self.training and self.quick_aim_post is not None and torch.is_grad_enabled() and K > 1
         if use_post_c:
-            for td in (score, hq, ask_n, t, base, first_at, kp, ks):
+            for td in (score, hq, ask_n, t, base, first_at, kp, ks, vis):
                 if td is not None:
                     torch._dynamo.maybe_mark_dynamic(td, 0)
-        out_p = (self.quick_aim_post if use_post_c else self._aim_post)(score, hq, ask_n, t, base, first_at, kp, ks, with_null)
+        out_p = (self.quick_aim_post if use_post_c else self._aim_post)(score, hq, ask_n, t, base, first_at, kp, ks, with_null, vis)
         if with_null:
             return out_p[0], base, out_p[1]
         return out_p, base
@@ -1824,7 +1883,7 @@ class SLM(nn.Module):
         """`qk_norm`: a place's key (its own and what the places after it add, summed) at unit size, times its gains."""
         return F.rms_norm(wide(key), key.shape[-1:], eps=1e-6) * self.spot_gain
 
-    def repoint(self, h, place, keys, on, given=None, aimed=None, here=None, place_cs=None, gate=None, kn_full=None):
+    def repoint(self, h, place, keys, on, given=None, aimed=None, here=None, place_cs=None, gate=None, kn_full=None, vis_pts=None, vis_step=None, vis_out=None):
         """What the next pass reads back from the place this pass points at: the states the prelude
         left at the first and at the last token of the stretch, scaled by `aimed` (and with `point_mid`,
         the mean over the whole stretch `[first..last]`, scaled by `aimed_mid`). -> (B, T, d),
@@ -1839,7 +1898,10 @@ class SLM(nn.Module):
         aimed: a list that collects the positions, (B, T, 2) with -1 for none.
         here: inference has one state a stream, h (B, 1, d): the newest token's, which stands at
         position `here` of `place`.
-        gate: optional precomputed `self.says(h)` shared with `reread`."""
+        gate: optional precomputed `self.says(h)` shared with `reread`.
+        vis_pts: optional list of prior `(B, 2, T)` spans from `forward()` for `Config.point_vis`.
+        vis_step: optional `(B, 2, 2C)` `[v_prev, v_hist]` tensor from `step()` for `Config.point_vis`.
+        vis_out: optional list receiving this pass's chosen `(B, 2, T)` int32 spans (`-1` where inactive/nowhere)."""
         (B, T, d), c = h.shape, self.c
         if given is None:
             g = self.says(h) if gate is None else gate
@@ -1847,18 +1909,29 @@ class SLM(nn.Module):
             given = torch.full((B, 2, T), -1, device=h.device)
             if has.any():
                 b, t = has.nonzero(as_tuple=True)
+                t_eff = t if here is None else torch.full_like(t, here)
+                vis = None
+                if c.point_vis:
+                    if vis_step is not None:
+                        vis = vis_step[b]
+                    elif vis_pts:
+                        spans = torch.stack([vp[b, :, t] for vp in vis_pts], 1)
+                        base_bt = (t_eff // c.chunk - 1).clamp(min=0) * c.chunk
+                        vis = self._vis_from_spans(spans, len(vis_pts), base_bt)
                 if c.nowhere:  # ... and only where a place beats the pointer's own "nowhere"
-                    score, base, null_all = self.aims(h[b, t], keys, b, t if here is None else torch.full_like(t, here), with_null=True, kn_full=kn_full)
+                    score, base, null_all = self.aims(h[b, t], keys, b, t_eff, with_null=True, kn_full=kn_full, vis=vis)
                     keep = score[:, 0].max(-1).values.float() > null_all[:, 0].float()
                     b, t, score, base = b[keep], t[keep], score[keep], base[keep]
                 else:
-                    score, base = self.aims(h[b, t], keys, b, t if here is None else torch.full_like(t, here), kn_full=kn_full)
+                    score, base = self.aims(h[b, t], keys, b, t_eff, kn_full=kn_full, vis=vis)
                 first, w = score[:, 0].argmax(-1), torch.arange(score.shape[-1], device=h.device)
                 last = score[:, 1].masked_fill((w < first[:, None]) | (w >= first[:, None] + max(SPAN, 2 * c.chunk)), float("-inf")).argmax(-1)
                 given[b, 0, t], given[b, 1, t] = base + first, base + last
         has = (given[:, 0] >= 0) & on
         if aimed is not None:
             aimed.append(torch.where(has[..., None], given.transpose(1, 2), -1))
+        if vis_out is not None:
+            vis_out.append(torch.where(has[:, None, :], given, -1).to(torch.int32))
         if not torch.is_grad_enabled() and not has.any():
             return h.new_zeros(h.shape)
         at = given.clamp(min=0)[..., None].expand(-1, -1, -1, d)  # (B, 2, T, d)
@@ -2017,6 +2090,7 @@ class SLM(nn.Module):
         forced_ent = None  # U1-H: open-text positions forced through passes 1..HARD_PASSES by pass-0 uncertainty + random calibration
         mid = None  # (`loop_mid_kv`) frozen loop[0..n_loop-2] outputs (B, T, d) so loop[1:] sees mid-loop space for stopped tokens
         kv_mid = None  # frozen loop[-1] KV (B, g, T, 2*hd) from pass 0 so thin_go skips stopped-token qkv/norm/RoPE in loop[-1]
+        vis_pts = [] if (c.point and c.point_vis and points is None and pick is None) else None  # v23: per-pass (B, 2, T) spans for inference point_vis
         for r in range(top):
             few = None  # the real tokens still running, (b, t), where the pass is run for them alone
             thin = None  # (`thin_fed`) the tokens still running, (b, t), where only they work out the memory's key code and read it
@@ -2265,7 +2339,7 @@ class SLM(nn.Module):
                 if r < len(fed) and len(fed[r]):
                     b, t = fed[r][:, 0].contiguous(), fed[r][:, 1].contiguous()
                     if selfed is not None:
-                        x = self.fed_into(x, h, b, t, active, thoughts[b, r, :, t], None if points is None or not c.point else points[b, r, :, t], place, feeds, selfed[b, t], keys, place_cs)
+                        x = self.fed_into(x, h, b, t, active, thoughts[b, r, :, t], None if points is None or not c.point else points[b, r, :, t], place, feeds, selfed[b, t], keys, place_cs, pts_all=points, pass_r=r)
                     elif place_cs is not None:
                         x = fed_into(x, h, b, t, active, thoughts[b, r, :, t], None if points is None or not c.point else points[b, r, :, t], place, feeds, None, None, place_cs)
                     else:
@@ -2273,7 +2347,10 @@ class SLM(nn.Module):
             elif c.feed and r < top - 1 and not (own and deep and far is None):
                 back = self.reread(h, table, active, None if thoughts is None else has(thoughts, r).transpose(1, 2), said, feeds)
                 if c.point:
-                    back = back + self.repoint(h, place, keys, active, has(points, r), aimed, place_cs=place_cs, kn_full=kn_full)
+                    own_v = [] if vis_pts is not None else None
+                    back = back + self.repoint(h, place, keys, active, has(points, r), aimed, place_cs=place_cs, kn_full=kn_full, vis_pts=vis_pts, vis_out=own_v)
+                    if vis_pts is not None:
+                        vis_pts.append(own_v[0])
                 x = x + back
         late = None
         if rows is not None and len(rows):
@@ -2289,7 +2366,8 @@ class SLM(nn.Module):
                                         **({} if ran is None else {"ran": ran}),
                                         **({} if pick is None else {"pick": pick}),
                                         **({} if kn_full is None else {"kn_full": kn_full}),
-                                        **({} if cap is None else {"cap": top}))
+                                        **({} if cap is None else {"cap": top}),
+                                        **({} if vis_pts is None else {"vis_pts": vis_pts}))
             passes = passes + more
         if deep:  # with a coda, last: every pass's states before the norm and the final states
             # Where those are all one tensor (a batch of stories in which every token stopped after its first pass: every pass's states and
@@ -2338,7 +2416,7 @@ class SLM(nn.Module):
             got = torch.einsum("kd,ksdv->ksv", z.to(sets.dtype), sets[b])
         return (got * live[..., None]).sum(1)
 
-    def _aim_rows(self, h, place, keys, b, t, on, given=None, place_cs=None, kn_full=None):
+    def _aim_rows(self, h, place, keys, b, t, on, given=None, place_cs=None, kn_full=None, vis_k=None):
         """`repoint` for single tokens: h (K, d), the states of the tokens at (b, t); given (K, 2).
         -> what the next pass reads back (K, d), and the places (K, 2), -1 for none."""
         c = self.c
@@ -2348,12 +2426,17 @@ class SLM(nn.Module):
             given = torch.full((len(b), 2), -1, device=h.device)
             if has.any():
                 i = has.nonzero()[:, 0]
+                vis = None
+                if c.point_vis and vis_k:
+                    spans = torch.stack([vk[i] for vk in vis_k], 1)
+                    base_i = (t[i] // c.chunk - 1).clamp(min=0) * c.chunk
+                    vis = self._vis_from_spans(spans, len(vis_k), base_i)
                 if c.nowhere:
-                    score, base, null_all = self.aims(h[i], keys, b[i], t[i], with_null=True, kn_full=kn_full)
+                    score, base, null_all = self.aims(h[i], keys, b[i], t[i], with_null=True, kn_full=kn_full, vis=vis)
                     keep = score[:, 0].max(-1).values.float() > null_all[:, 0].float()
                     i, score, base = i[keep], score[keep], base[keep]
                 else:
-                    score, base = self.aims(h[i], keys, b[i], t[i], kn_full=kn_full)
+                    score, base = self.aims(h[i], keys, b[i], t[i], kn_full=kn_full, vis=vis)
                 first, w = score[:, 0].argmax(-1), torch.arange(score.shape[-1], device=h.device)
                 last = score[:, 1].masked_fill((w < first[:, None]) | (w >= first[:, None] + max(SPAN, 2 * c.chunk)), float("-inf")).argmax(-1)
                 given[i, 0], given[i, 1] = base + first, base + last
@@ -3288,7 +3371,7 @@ class SLM(nn.Module):
 
     def beyond(self, x, rows, start, cis, seen, sets, load_at, cut, table, feeds, place, keys, thoughts=None, points=None, said=None, aimed=None, forced=False,
                near=None, shared=None, count=None, xa=None, free=None, own_fed=None, pushed=None, lanes=None, v0=None, mid=None, place_cs=None, phist=None,
-               ran=None, pick=None, kn_full=None, cap=None):
+               ran=None, pick=None, kn_full=None, cap=None, vis_pts=None):
         """The passes after the first `max_loops`, for the few tokens that take them.
 
         Why apart. A pass over a conversation costs the same whether one token is still
@@ -3364,6 +3447,7 @@ class SLM(nn.Module):
         # When silent rows (free:) coexist with longer chains (:free), drop the finished silent rows at r == D + silent_on
         # so passes 16..24 only pay window/memory cost for the ~10-30 chain rows instead of all K rows.
         dropped, saved_silent = False, None
+        vis_k = [vp[b, :, t] for vp in (vis_pts or ())] if (c.point and c.point_vis and points is None and pick is None) else None
 
         def _rec_append(h_c, stop_c, on_c, xk_c):
             if not forced:
@@ -3408,6 +3492,7 @@ class SLM(nn.Module):
                     phk = None if phk is None else phk[keep_idx]
                     v0k = None if v0k is None else v0k[:, :, keep_idx]
                     midk = None if midk is None else [m[keep_idx] for m in midk]
+                    vis_k = None if vis_k is None else [vk[keep_idx] for vk in vis_k]
                     wins = [w[keep_idx] for w in wins]
                     sees = sees[keep_idx]
                     own, pairs, inner = self._rows_ready(b, t, seen.shape[1], sets, near)
@@ -3425,6 +3510,7 @@ class SLM(nn.Module):
                 phk = None if phk is None else phk[:free]
                 v0k = None if v0k is None else v0k[:, :, :free]
                 midk = None if midk is None else [m[:free] for m in midk]
+                vis_k = None if vis_k is None else [vk[:free] for vk in vis_k]
                 wins, sees = [w[:free] for w in wins], sees[:free]
                 keep_w = (wi < free) & (wj < free)
                 wi, wj, ww = wi[keep_w], wj[keep_w], ww[keep_w]
@@ -3549,14 +3635,16 @@ class SLM(nn.Module):
                         m_h = h_list[0].reshape(K_cur, -1)
                         heard.append(m_h if not compacted else m_h.new_full((K_orig, m_h.shape[-1]), -1).index_copy(0, alive, m_h))
                     if c.point:
-                        got, where = self._aim_rows(h, place, keys, b, t, on, has(points, r), place_cs, kn_full=kn_full)
+                        got, where = self._aim_rows(h, place, keys, b, t, on, has(points, r), place_cs, kn_full=kn_full, vis_k=vis_k)
+                        if vis_k is not None:
+                            vis_k.append(where.to(torch.int32))
                         back = back + got
                         if aimed is not None:
                             shown.append(where if not compacted else where.new_full((K_orig, 2), -1).index_copy(0, alive, where))
                     if selfed is not None:
                         j = selfed.nonzero()[:, 0]
                         if len(j):
-                            got_s = self._own_rows(h[j], b[j], t[j], on[j], given[j], None if not c.point or points is None else has(points, r)[j], place, keys, feeds)
+                            got_s = self._own_rows(h[j], b[j], t[j], on[j], given[j], None if not c.point or points is None else has(points, r)[j], place, keys, feeds, pts_all=points, pass_r=r)
                             back = back.index_copy(0, j, got_s)
                     xk = xk + back
             if (not forced or free is not None) and not on.any():
@@ -4018,6 +4106,7 @@ class SLM(nn.Module):
         heard, shown = len(said or ()), len(aimed or ())
         bare = not overlay and not self.mem.slow  # no overlay and no trained M: every read of the memory is zero, and nothing is written
         going = None  # the streams still running, found once a pass, after its gates (`few`; until 19 November four looks at the card a pass)
+        vis_prev = vis_cnt = None  # v23: lazy (B, 2C) window-coord visited trackers (0ms on 1-pass & silent tokens)
         last_r = -1
         for r in range(top):
             if r and not len(going):
@@ -4133,6 +4222,8 @@ class SLM(nn.Module):
             elif c.feed and r < top - 1:
                 gate = self.says(h)
                 if not ((gate[..., 0] > 0) & active).any():
+                    if vis_prev is not None:
+                        vis_prev.zero_()
                     if said is not None:
                         said.append(torch.full((B, 1, c.slots), -1, device=tok.device))
                     if c.point and aimed is not None:
@@ -4141,7 +4232,25 @@ class SLM(nn.Module):
                     x = x + self.reread(h, table, active, said=said, gate=gate)
                     if c.point:  # the window is the conversation as far as this pass can see: its last position is this token
                         own = []
-                        x = x + self.repoint(h, place, keys, active, aimed=own, here=win.n, place_cs=place_cs, gate=gate)
+                        vis_step = None
+                        if c.point_vis and vis_cnt is not None:
+                            vis_step = torch.stack((vis_prev, (0.5 * vis_cnt).clamp(max=1.0)), 1)
+                        x = x + self.repoint(h, place, keys, active, aimed=own, here=win.n, place_cs=place_cs, gate=gate, vis_step=vis_step)
+                        if c.point_vis:
+                            o0 = own[0][:, 0]  # (B, 2) window coords, -1 for none
+                            pointed = o0[:, 0] >= 0
+                            if pointed.any():
+                                if vis_prev is None:
+                                    vis_prev = torch.zeros((B, 2 * C), dtype=torch.float32, device=tok.device)
+                                    vis_cnt = torch.zeros((B, 2 * C), dtype=torch.float32, device=tok.device)
+                                w_idx = torch.arange(2 * C, device=tok.device)[None, :]
+                                p0 = o0[:, 0:1]
+                                p1 = torch.maximum(p0, o0[:, 1:2])
+                                cur = (pointed[:, None] & (w_idx >= p0) & (w_idx <= p1)).float()
+                                vis_prev = cur
+                                vis_cnt = vis_cnt + cur
+                            elif vis_prev is not None:
+                                vis_prev.zero_()
                         if aimed is not None:
                             aimed.append(torch.where(own[0] >= 0, own[0] + origin, -1))
         # Everyone has stopped, or the cap has ended it. The passes a stream did not run see its frozen state, so their keys|values

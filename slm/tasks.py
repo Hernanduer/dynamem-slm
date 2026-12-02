@@ -4446,8 +4446,8 @@ def t_rules_branch(w):
         base_style = r.randrange(14)
         ask_neg = r.random() < 0.35
         mode = r.choices(
-            ("yes_direct", "yes_1hop", "yes_or", "yes_2lvl", "no_direct", "no_1hop", "no_neg", "unsaid"),
-            (12, 13, 8, 8, 12, 12, 11, 24),
+            ("yes_direct", "yes_1hop", "yes_or", "yes_2lvl", "yes_chain_and", "no_direct", "no_1hop", "no_neg", "unsaid"),
+            (11, 12, 7, 7, 7, 10, 10, 10, 26),
         )[0]
 
         def fmt_rule(kind, xs, y, neg=False, subj=None):
@@ -4612,6 +4612,23 @@ def t_rules_branch(w):
                 items.append((fmt_rule("1", (f,), goal, neg=True), ("1", (f,), goal, True)))
                 items.append((f"{q} is {f}.", ("fact", people[1], f, False)))
             base_ans = "yes"
+        elif mode == "yes_chain_and":
+            # Chained conjunction: base fact `a` -> derived `b`, then `(a and b) -> goal` (or `b -> c`, `(b and c) -> goal`)
+            if big and len(extra_props) >= 2 and r.random() < 0.45:
+                bc_ord = (b, c) if r.random() < 0.5 else (c, b)
+                items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
+                items.append((fmt_rule("1", (a,), b), ("1", (a,), b, False)))
+                items.append((fmt_rule("1", (b,), c), ("1", (b,), c, False)))
+                items.append((fmt_rule("and", bc_ord, goal), ("and", bc_ord, goal, False)))
+            else:
+                ab_ord = (a, b) if r.random() < 0.5 else (b, a)
+                items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
+                items.append((fmt_rule("1", (a,), b), ("1", (a,), b, False)))
+                items.append((fmt_rule("and", ab_ord, goal), ("and", ab_ord, goal, False)))
+            if has_q:
+                items.append((fmt_rule("1", (f,), goal, neg=True), ("1", (f,), goal, True)))
+                items.append((f"{q} is {f}.", ("fact", people[1], f, False)))
+            base_ans = "yes"
         elif mode == "no_neg":
             two_step = r.random() < 0.5
             bc_order = (b, c) if r.random() < 0.5 else (c, b)
@@ -4723,14 +4740,14 @@ def t_rules_branch(w):
                 if len(extra_props) >= 8 and r.random() < 0.45:
                     items.append((fmt_rule("and", (z3, extra_props[7]), extra_props[6]), ("and", (z3, extra_props[7]), extra_props[6], False)))
                 dist_props.add(z3)
-        elif mode in ("yes_2lvl", "no_neg") and (FIT or REACH) >= 10 and r.random() < 0.60:
+        elif mode in ("yes_2lvl", "yes_chain_and", "no_neg") and (FIT or REACH) >= 10 and r.random() < 0.72:
             items.append((f"{p} is {z0}.", ("fact", people[0], z0, False)))
             if add_cycle:
                 _add_dist_cycle()
             else:
                 items.append((fmt_rule("and", (z0, z1), z2), ("and", (z0, z1), z2, False)))
             dist_props.add(z0)
-            if big and r.random() < 0.40:
+            if big and r.random() < 0.45:
                 items.append((f"{p} is {z3}.", ("fact", people[0], z3, False)))
                 dist_props.add(z3)
         elif mode == "unsaid" and r.random() < 0.75:
@@ -4930,13 +4947,13 @@ def t_rules_branch(w):
                     for other in others:
                         spots.append(word_in(r_idx, other))
                         steps.append(other)
-                        if other in p_fact_set:
+                        if other in p_fact_set or other in seen_cur:
                             continue
                         if other in gives_unary:
                             g_idx, src = gives_unary[other]
                             spots.append(word_in(g_idx, src))
                             steps.append(f"{src} {other}")
-                            if src in p_fact_set:
+                            if src in p_fact_set or src in seen_cur:
                                 continue
                             all_ok = False
                             if fi + 1 < len(p_facts):
@@ -5421,6 +5438,8 @@ def t_world_track(w):
             sep = ", " if (comma_init and ci < len(keys) - 1) else ". "
             if cnt == 3:
                 xs = items[it_idx:it_idx + 3]
+                if r.random() < 0.50:
+                    xs = sorted(xs)
                 it_idx += 3
                 s = (f"{lbl} {init_verb} the {xs[0]}, the {xs[1]} and the {xs[2]}" if (init_verb == "contains" or r.random() < 0.20) else
                      f"{lbl} {init_verb} the {xs[0]} and the {xs[1]} and the {xs[2]}")
@@ -5747,24 +5766,33 @@ def t_world_track(w):
                         _spot_word(w, prompt, starts[e_si] + e_off, e_vw, strip_cap=True),
                     ]))
             answer = yn(yes)
-        else:  # list contents of a container — Goldilocks balance: ~28% empty (emptied + untouched) & ~72% non-empty (partial-rem, empty-filled, untouched-amid-ops)
+        else:  # list contents of a container — balanced across 0/1/2/3+ items (eliminates 3-item starvation & <eot>-after-2nd-item bias!)
             part_rem = [kk for kk in keys if rem_hist[kk] and state[kk]]
             empty_filled = [kk for kk in keys if kk in init_empty and state[kk]]
             untouched_ne = [kk for kk in keys if kk not in touched and state[kk]]
             emptied_by_op = [kk for kk in keys if not state[kk] and kk in touched]
             empty_all = [kk for kk in keys if not state[kk]]
+            multi3 = [kk for kk in keys if len(state[kk]) >= 3]
             pick_roll = r.random()
-            if not want_oow_b and empty_all and pick_roll < 0.32:
-                if n_ops >= 1 and emptied_by_op and r.random() < 0.42:
+            if not want_oow_b and empty_all and pick_roll < 0.24:
+                if n_ops >= 1 and emptied_by_op and r.random() < 0.45:
                     k = r.choice(emptied_by_op)
                 else:
                     k = r.choice(empty_all)
-            elif n_ops >= 1 and part_rem and pick_roll < 0.62:
+            elif multi3 and pick_roll < (0.58 if n_ops == 0 else 0.48):
+                # Explicitly surface 3+-item containers (preferring partial-rem 3-item when available!) so multi-item `and` chaining never truncates after item 2
+                m3_pr = [kk for kk in multi3 if rem_hist[kk]]
+                m3_t = [kk for kk in multi3 if kk in touched]
+                if m3_pr and r.random() < 0.55:
+                    k = r.choice(m3_pr)
+                else:
+                    k = r.choice(m3_t) if (m3_t and r.random() < 0.60) else r.choice(multi3)
+            elif n_ops >= 1 and part_rem and pick_roll < 0.72:
                 multi_pr = [kk for kk in part_rem if len(state[kk]) >= 2]
-                k = r.choice(multi_pr) if (multi_pr and r.random() < 0.55) else r.choice(part_rem)
-            elif n_ops >= 1 and empty_filled and pick_roll < 0.76:
+                k = r.choice(multi_pr) if (multi_pr and r.random() < 0.60) else r.choice(part_rem)
+            elif n_ops >= 1 and empty_filled and pick_roll < 0.84:
                 k = r.choice(empty_filled)
-            elif n_ops >= 1 and untouched_ne and pick_roll < 0.88:
+            elif n_ops >= 1 and untouched_ne and pick_roll < 0.92:
                 k = r.choice(untouched_ne)
             else:
                 pool_ks = [kk for kk in keys if kk in touched] if (touched and r.random() < 0.65) else keys
@@ -5789,7 +5817,7 @@ def t_world_track(w):
                 return (sp0[0], sp1[1]) if (sp0 and sp1 and sp0[0] <= sp1[1]) else sp0
 
             held_items = sorted(state[k], key=lambda x: x[0])
-            rems = rem_hist[k][-3:] if (REACH > STEPS and len(rem_hist[k]) >= 3) else rem_hist[k][-2:]
+            rems = rem_hist[k][-4:] if (REACH > STEPS and len(rem_hist[k]) >= 3) else rem_hist[k][-2:]
             if not held_items:
                 le = last_empty[k]
                 answer = "nothing"
@@ -5830,21 +5858,27 @@ def t_world_track(w):
                 active_rems = [rm for rm in rems if rm[0] != "empty"]
                 rem_pairs = [(tag_txt, _op_span(r_si, r_voff, r_vw, r_koff, r_ktxt))
                              for tag_txt, r_si, r_voff, r_vw, r_koff, r_ktxt in active_rems]
-                steps0 = [t_r for t_r, _ in rem_pairs] + item_hops[0][0]
-                spots0 = [s_r for _, s_r in rem_pairs] + item_hops[0][1]
-                if sp_q_k:
-                    chains.append((0, [k] + steps0, [sp_q_k] + spots0))
-                else:
-                    chains.append((0, list(steps0), list(spots0)))
 
                 def _intervening_rems(lo_name, hi_name=None):
                     st_r, sp_r = [], []
                     for tag_txt, sp_rm in rem_pairs:
                         rm_nm = tag_txt[4:] if tag_txt.startswith("not ") else ""
-                        if rm_nm and rm_nm > lo_name and (hi_name is None or rm_nm < hi_name):
+                        if rm_nm and (not lo_name or rm_nm > lo_name) and (hi_name is None or rm_nm < hi_name):
                             st_r.append(tag_txt)
                             sp_r.append(sp_rm)
                     return st_r, sp_r
+
+                # At at=0 (`the` vs `nothing`), audit all active removals on `k` (kills notX->nothing attractor);
+                # at at_k[0] (naming `held_items[0]`), filter monotonically to removals alphabetically before `held_items[0]`!
+                steps0 = [t_r for t_r, _ in rem_pairs] + item_hops[0][0]
+                spots0 = [s_r for _, s_r in rem_pairs] + item_hops[0][1]
+                rm0_st, rm0_sp = _intervening_rems("", held_items[0][0])
+                steps_k0 = rm0_st + item_hops[0][0]
+                spots_k0 = rm0_sp + item_hops[0][1]
+                if sp_q_k:
+                    chains.append((0, [k] + steps0, [sp_q_k] + spots0))
+                else:
+                    chains.append((0, list(steps0), list(spots0)))
 
                 search_from = 0
                 for k_i, x in enumerate(held_items):
@@ -5855,9 +5889,9 @@ def t_world_track(w):
                     if at_k:
                         if k_i == 0:
                             if sp_q_k:
-                                chains.append((at_k[0], [k] + steps0, [sp_q_k] + spots0))
+                                chains.append((at_k[0], [k] + steps_k0, [sp_q_k] + spots_k0))
                             else:
-                                chains.append((at_k[0], list(steps0), list(spots0)))
+                                chains.append((at_k[0], list(steps_k0), list(spots_k0)))
                         else:
                             rm_st, rm_sp = _intervening_rems(held_items[k_i - 1][0], it_name)
                             st_i, sp_i = item_hops[k_i]
@@ -7374,6 +7408,9 @@ def t_story_pick(w):
             f"{ppl[1]} paused around the {places[1]} as {reasons[1][1]}.",
         ) if v_st else ())
         s4 = r.choice(s4_opts)
+        blocks = [[("s0", s0), ("s2", s2)], [("s1", s1), ("s4", s4)], [("s3", s3)]]
+        r.shuffle(blocks)
+        tagged = [x for blk in blocks for x in blk]
         if big:
             s5 = r.choice((
                 f"Before lunch, {ppl[0]} saw a {cols[3]} {animals[0]} resting by the {places[3]}.",
@@ -7390,18 +7427,17 @@ def t_story_pick(w):
                 f'{ppl[1]} turned to {ppl[0]} and said, "{quotes[0][1]}".',
                 f'{ppl[1]} called out to {ppl[0]}, "{quotes[0][1]}".',
             ))
-            sents = [s0, s1, s2, s3, s4, s5, s6, s7]
-        else:
-            sents = [s0, s1, s2, s3, s4]
+            tagged += [("s5", s5), ("s6", s6), ("s7", s7)]
+        sents = [txt for _, txt in tagged]
+        tag_to_si = {tg: idx_t for idx_t, (tg, _) in enumerate(tagged)}
 
-        core_off = 0
         if long_dm and use_v13_long:
             # v13 chunk-aware long_dm: stretches smoothly across 280-470 (cross-512w) AND 560-1120 (strictly OOW under chunk=256!)
             avoid_sp = list(ppl_raw) + list(places) + list(items) + list(cols) + list(animals)
             sents, cmap_sp, want_oow_sp, max_p_sp = _wrap_long_sents(
                 w, sents, q_toks_est=84, avoid=avoid_sp, allow_oow=True, oow_prob=0.75, scatter=False
             )
-            core_off = cmap_sp[0]
+            tag_to_si = {tg: cmap_sp[idx_t] for tg, idx_t in tag_to_si.items()}
         elif long_dm:
             # Legacy chunk=128 path (preserved when long_oow=0.0 for deterministic regression tests)
             # Place 10-14 rich continuation sentences around the core story (~180-270 tok) so evidence sits at
@@ -7446,8 +7482,8 @@ def t_story_pick(w):
                 n_pre_f = r.randint(3, min(5, len(picked)))
             else:
                 n_pre_f = r.randint(min(6, len(picked)), min(8, len(picked)))
-            core_off = n_pre_f
             sents = picked[:n_pre_f] + sents + picked[n_pre_f:]
+            tag_to_si = {tg: idx_t + n_pre_f for tg, idx_t in tag_to_si.items()}
 
         body = " ".join(sents) + " "
         starts, off = [], 0
@@ -7462,14 +7498,17 @@ def t_story_pick(w):
         q_type = r.choice(q_pool)
         ev_span_txt = None
         if q_type in ("why", "sent") and not big:
-            # Drop unused sentence in 1-chunk mode so 4 full clause/sentence options fit comfortably under 120 tok!
-            sents = [s0, s2, s3, s4]
+            # Drop unused sentence s1 in 1-chunk mode so 4 full clause/sentence options fit comfortably under 120 tok!
+            tagged_short = [(tg, txt) for tg, txt in tagged if tg != "s1"]
+            sents = [txt for _, txt in tagged_short]
+            tag_to_si = {tg: idx_t for idx_t, (tg, _) in enumerate(tagged_short)}
             body = " ".join(sents) + " "
             starts, off = [], 0
             for s in sents:
                 starts.append(off)
                 off += len(s) + 1
         synth_hops = None
+        core_tags = ("s0", "s1", "s3")
         if q_type == "who":
             who_i = r.choice((0, 1, 2))
             ci, ii = cols[who_i], items[who_i]
@@ -7483,11 +7522,19 @@ def t_story_pick(w):
             gold = ppl[who_i]
             anchor = items[who_i]
             key_w = ppl_raw[who_i]
-            ev_si = core_off + (0, 1, 3)[who_i]
+            ev_si = tag_to_si[core_tags[who_i]]
             ev_txt, ev_strip = ppl[who_i], True
         elif q_type == "where":
             who_i = r.choice((0, 1, 2))
-            if who_i == 0:
+            if r.random() < 0.55:
+                # Character-agnostic `where` phrasings shared across ALL who_i (kills sentence-0 verb shortcut!)
+                q_txt = r.choice((
+                    f"Where did {ppl[who_i]} go with the {items[who_i]}?",
+                    f"Which place did {ppl[who_i]} visit with the {items[who_i]}?",
+                    f"Where did {ppl[who_i]} carry the {items[who_i]}?",
+                    f"Which place was {ppl[who_i]} at with the {items[who_i]}?",
+                ))
+            elif who_i == 0:
                 q_txt = r.choice((
                     f"Where did {ppl[0]} walk with the {items[0]}?",
                     f"Which place did {ppl[0]} visit with the {items[0]}?",
@@ -7509,7 +7556,7 @@ def t_story_pick(w):
             gold = places[who_i]
             anchor = ppl_raw[who_i]
             key_w = gold
-            ev_si = core_off + (0, 1, 3)[who_i]
+            ev_si = tag_to_si[core_tags[who_i]]
             ev_txt, ev_strip = gold, False
         elif q_type == "what":
             who_i = r.choice((0, 1, 2))
@@ -7528,7 +7575,7 @@ def t_story_pick(w):
                 gold = items[who_i]
             anchor = ppl_raw[who_i]
             key_w = items[who_i]
-            ev_si = core_off + (0, 1, 3)[who_i]
+            ev_si = tag_to_si[core_tags[who_i]]
             ev_txt, ev_strip = items[who_i], False
         elif q_type == "color":
             who_i = r.choice((0, 1, 2))
@@ -7541,7 +7588,7 @@ def t_story_pick(w):
             gold = cols[who_i]
             anchor = items[who_i]
             key_w = gold
-            ev_si = core_off + (0, 1, 3)[who_i]
+            ev_si = tag_to_si[core_tags[who_i]]
             ev_txt, ev_strip = gold, False
         elif q_type == "sent":
             # Full-sentence 5-9 word MC options (mirrors MCTest's multi-word clause options, incl. shared 4-word prefixes)
@@ -7560,10 +7607,10 @@ def t_story_pick(w):
                 gold = opts[0]
                 anchor = ppl_raw[2]
                 key_w = ppl_raw[1]
-                ev_si = core_off + 6
+                ev_si = tag_to_si["s6"]
                 ev_txt, ev_strip = ppl[1], True
                 ev_span_txt = f"share the {items[2]} with {ppl[1]}"
-            elif r.random() < 0.50:
+            elif r.random() < 0.42:
                 q_txt = r.choice((
                     f"Where did {ppl[0]} go with the {cols[0]} {items[0]}?",
                     f"What happened when {ppl[0]} carried the {cols[0]} {items[0]}?",
@@ -7577,7 +7624,7 @@ def t_story_pick(w):
                 gold = opts[0]
                 anchor = ppl_raw[0]
                 key_w = places[0]
-                ev_si = core_off + 0
+                ev_si = tag_to_si["s0"]
                 ev_txt, ev_strip = places[0], False
                 ev_span_txt = f"the {places[0]}"
             else:
@@ -7595,7 +7642,7 @@ def t_story_pick(w):
                 gold = opts[0]
                 anchor = ppl_raw[0]
                 key_w = places[0]
-                ev_si = core_off + 0
+                ev_si = tag_to_si["s0"]
                 ev_txt, ev_strip = places[0], False
                 ev_span_txt = f"a {cols[0]} {items[0]}"
         elif q_type == "quote":
@@ -7608,7 +7655,7 @@ def t_story_pick(w):
             gold = opts[0]
             anchor = ppl_raw[1]
             key_w = quotes[0][0]
-            ev_si = core_off + 7
+            ev_si = tag_to_si["s7"]
             ev_txt, ev_strip = quotes[0][0], False
             ev_span_txt = quotes[0][1]
         elif q_type == "synth":
@@ -7627,11 +7674,11 @@ def t_story_pick(w):
                 ]
                 gold = opts[0]
                 synth_hops = (
-                    (items[0], core_off + 0, ppl[0], True),
-                    (ppl_raw[0], core_off + 5, animals[0], False),
+                    (items[0], tag_to_si["s0"], ppl[0], True),
+                    (ppl_raw[0], tag_to_si["s5"], animals[0], False),
                     animals[0],
                 )
-                ev_si, ev_txt, ev_strip = core_off + 5, animals[0], False
+                ev_si, ev_txt, ev_strip = tag_to_si["s5"], animals[0], False
                 anchor, key_w = ppl_raw[0], animals[0]
             else:
                 q_txt = r.choice((
@@ -7642,11 +7689,11 @@ def t_story_pick(w):
                 opts = [ppl[0], ppl[1], ppl[2], ppl[3]]
                 gold = ppl[1]
                 synth_hops = (
-                    (places[2], core_off + 3, ppl[2], True),
-                    (ppl_raw[2], core_off + 6, ppl[1], True),
+                    (places[2], tag_to_si["s3"], ppl[2], True),
+                    (ppl_raw[2], tag_to_si["s6"], ppl[1], True),
                     ppl_raw[1],
                 )
-                ev_si, ev_txt, ev_strip = core_off + 6, ppl[1], True
+                ev_si, ev_txt, ev_strip = tag_to_si["s6"], ppl[1], True
                 anchor, key_w = ppl_raw[2], ppl_raw[1]
         else:  # why (full `Because ...` clause answer!)
             who_i = r.choice((0, 1, 2))
@@ -7673,7 +7720,7 @@ def t_story_pick(w):
             gold = opts[who_i]
             anchor = ppl_raw[who_i]
             key_w = r_list[who_i][0]
-            ev_si = (1, 3, 2)[who_i] if not big else core_off + (2, 4, 3)[who_i]
+            ev_si = tag_to_si[("s2", "s4", "s3")[who_i]]
             ev_txt = r_list[who_i][0]
             ev_span_txt = r_list[who_i][1]
             ev_strip = False
@@ -7863,11 +7910,13 @@ def t_story_pick(w):
         def _story_chain(at_off, tgt_w, sp_opt_tgt, ev_w_ov=None):
             """Build causally-feasible, 100% `pointed == said` retrieval chain for `story_pick`:
               - In-window backward (`anchor` appears AFTER evidence, e.g. `Hoppy ... carried a yellow journal` or
-                `Because the hill was steep, Angela...`): Pass 0 anchors on query cue in story (`anchor`), Pass 1 steps
-                backward to evidence (`tgt_w`), Pass 2 points at matching option (`tgt_w`).
-              - In-window forward (`anchor` precedes evidence): Pass 0 points at evidence (`tgt_w`), Pass 1 at option (`tgt_w`).
-              - Strictly-OOW (`use_v13_long`): Pass 0 points at query cue inside the QUESTION (`sp_q_anc`, pulling the
-                clean subject past the 4 distractor options so Pass 1 queries `dM` cleanly!), Pass 1 points at option (`tgt_w`)."""
+                `Because the hill was steep, Angela...`): Pass 0 anchors on query cue in story (`sp_as`, preceded by
+                `sp_q_anc` on multi-token continuations `at_off > 0` right after shared prefixes like `"a"`), then steps
+                backward to evidence (`tgt_w`), then points at matching option (`tgt_w`).
+              - In-window forward (`anchor` precedes evidence): ALWAYS anchor Pass 0 on the query cue inside the
+                QUESTION (`sp_q_anc`, pulling the clean subject past the 4 distractor options and shared prefixes!),
+                Pass 1 jumps into the story evidence (`tgt_w`), Pass 2 points at matching option (`tgt_w`).
+              - Strictly-OOW (`use_v13_long`): Pass 0 points at `sp_q_anc`, Pass 1 points at option (`tgt_w`)."""
             sp_e = _win_spot(ev_si, ev_w_ov or ev_txt, False if ev_w_ov else ev_strip, at_off,
                              span_x=(None if ev_w_ov else ev_span_txt))
             if not sp_e or not _in_win(sp_opt_tgt, at_off):
@@ -7878,7 +7927,11 @@ def t_story_pick(w):
                 return [anchor, tgt_w], [NOWHERE, sp_opt_tgt]
             sp_as = _win_spot(ev_si, anc_txt, anc_is_cap, at_off)
             if sp_as and sp_as != NOWHERE and sp_as[0] > sp_e[1]:
+                if at_off > 0 and sp_q_anc and _in_win(sp_q_anc, at_off):
+                    return [anchor, anchor, tgt_w, tgt_w], [sp_q_anc, sp_as, sp_e, sp_opt_tgt]
                 return [anchor, tgt_w, tgt_w], [sp_as, sp_e, sp_opt_tgt]
+            if sp_q_anc and _in_win(sp_q_anc, at_off):
+                return [anchor, tgt_w, tgt_w], [sp_q_anc, sp_e, sp_opt_tgt]
             return [tgt_w, tgt_w], [sp_e, sp_opt_tgt]
 
         st0, sp0 = _story_chain(0, key_w, sp_match)

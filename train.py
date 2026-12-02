@@ -340,7 +340,7 @@ def carry_partial(opt, saved, names, saved_names=None):
     Returns number of carried tensors, or 0 if structure does not align cleanly."""
     if not isinstance(saved, list) or len(saved) != len(opt.opts):
         return 0
-    _NEW = ("step_dx.", "aimed_mid", "ares_", "aim_span.")
+    _NEW = ("step_dx.", "aimed_mid", "ares_", "aim_span.", "aim_vis.")
     carried, built = 0, []
     for oi, (o, s) in enumerate(zip(opt.opts, saved)):
         if not all(set(g) == set(o.param_groups[0]) for g in s["param_groups"]):
@@ -789,6 +789,10 @@ def main(argv=None, carried=None):
                     help="v11: query-conditioned 8-band log+linear span-length bias on `w - first` in `score[:, 1]` (+8*d+8 weights, exact 0.0 at init)")
     ap.add_argument("--point-span-mono", action=argparse.BooleanOptionalAction, default=None,
                     help="v13: non-oscillating multi-scale decaying basis for `aim_span` (+0 extra weights; eliminates Fourier rebound at d=64..128)")
+    ap.add_argument("--point-vis", action=argparse.BooleanOptionalAction, default=None,
+                    help="v23: 2-channel signed query-conditioned visited-span pointer bias [v_prev, v_hist] (+4*d+4 weights, exact 0.0 at init)")
+    ap.add_argument("--point-vis-cap", type=float, default=None, metavar="CAP",
+                    help="v23: tanh soft clamp on `_aim_vis_bias` (default 3.0 legacy; 1.0 calibrated tie-breaker cap)")
     ap.add_argument("--lex-ent", type=int, metavar="K", default=None,
                     help="v14: pre-loop signed-CountSketch lexical entity overlay size K (0 = off; 1024 = +37,444 base weights at d=192, dv=64, exact 0.0 at init)")
     ap.add_argument("--lex-ent-stage2", action=argparse.BooleanOptionalAction, default=True,
@@ -900,7 +904,7 @@ def main(argv=None, carried=None):
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
                  "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx", "aim_mlp",
-                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono", "lex_ent", "retro_bind", "retro_heads", "dv", "mem_read_heads"):
+                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono", "point_vis", "point_vis_cap", "lex_ent", "retro_bind", "retro_heads", "dv", "mem_read_heads"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
     assert cfg.chunk >= 16 and all(L % cfg.chunk == 0 for L in a.lens), f"--chunk ({cfg.chunk}) must divide every length in --lens ({a.lens})"
@@ -912,6 +916,8 @@ def main(argv=None, carried=None):
     assert not cfg.point_pos or cfg.point > 0, "--point-pos requires --point > 0"
     assert not cfg.point_span or cfg.point > 0, "--point-span requires --point > 0"
     assert not cfg.point_span_mono or cfg.point_span, "--point-span-mono requires --point-span"
+    assert not cfg.point_vis or cfg.point > 0, "--point-vis requires --point > 0"
+    assert cfg.point_vis_cap >= 0.0, "--point-vis-cap must be >= 0"
     assert cfg.point_pos_cap >= 0.0 and (not cfg.point_pos_cap or cfg.point_pos or cfg.point_span), "--point-pos-cap >= 0 and requires --point-pos or --point-span"
     assert cfg.point_rope >= 0 and cfg.point_rope % 2 == 0 and (not cfg.point_rope or cfg.point_rope < cfg.point), "--point-rope must be even and in [0, --point)"
     assert cfg.lex_ent == 0 or (cfg.lex_ent > 0 and cfg.lex_ent % 8 == 0 and ((cfg.lex_ent // 8) & ((cfg.lex_ent // 8) - 1)) == 0), \
@@ -1139,6 +1145,9 @@ def main(argv=None, carried=None):
     if cfg.point_pos or cfg.point_rope or cfg.point_span:
         pp_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("aim_pos.", "aim_span.")))
         print(f"v10/v11/v13/point: point={cfg.point} rope={cfg.point_rope} (nope={cfg.point - cfg.point_rope}) pos={cfg.point_pos} span={cfg.point_span} span_mono={cfg.point_span_mono} cap={cfg.point_pos_cap:g} pos_drop={a.point_pos_drop:g} rope_drop={a.point_rope_drop:g} (+{pp_n:,} pos/span weights)", flush=True)
+    if cfg.point_vis:
+        vis_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("aim_vis."))
+        print(f"v23/point_vis: point_vis=True cap={cfg.point_vis_cap:g} (+{vis_n:,} aim_vis weights, 2-ch signed [v_prev, v_hist])", flush=True)
     if cfg.lex_ent:
         le_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("lex_ent."))
         model._lex_active = not (a.lex_ent_stage2 and not second)

@@ -34,7 +34,7 @@ def kinds(t):
         if any(k in t.prompt for k in (" contains ", " holds ", " keeps ", " has the ", " stores ", " carries ", " is empty", " has nothing in it", " stores nothing")):
             if t.answer in ("yes", "no"):
                 return ["B:isin"]
-            if t.answer == "none" or any(c in t.answer for c in all_c):
+            if t.answer == "none" or (not (" and " in t.answer) and "which " in t.prompt.lower().rsplit(".", 1)[-1]):
                 return ["B:which"]
             return ["B:list"]
         if t.answer == "it does not say":
