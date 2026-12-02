@@ -222,6 +222,11 @@ class Config:
     retro_bind: int = 0         # v17 (D230): causal retrospective pointer-gathered dM binder head dim (0 = off; 64 -> +55,617 base weights)
     retro_heads: int = 1        # v18 (D235): number of independent retrospective pointer heads (1 = v17 default; 2 x 64 -> +55,617 over v17)
     mem_read_heads: int = 1     # v19: parallel dM read query heads (1 = default; 2 = +q_extra/+o_extra decoupled read head, zero write gate)
+    # 2026 residual-handling upgrades (off/default by default -> exact 0.0 backward compatibility):
+    pass_attn_heads: int = 1    # MHAR (arXiv:2607.27230): H per-subspace depth-attention heads in Pass-AttnRes / Loopback / InfiLoop (+0 weights)
+    infiloop: bool = False      # InfiLoop (Oct 2026): O(d) streaming decayed attention residual replacing 4-slot phist ring
+    loopback: bool = False      # Loopback (arXiv:2611.07226): delta-decoupled depth attention over norm(delta) with geometric decay + prelude bias
+    simple_hc: bool = False     # SimpleHC (arXiv:2611.05984): Sinkhorn-free mHC (identity lane persistence + sparse write/read gates, no SxS mixing)
 
     @property
     def hd(self):
@@ -491,18 +496,37 @@ class SLM(nn.Module):
             self.mhc_in = nn.Parameter(torch.zeros(S, c.d))  # starts at 0 -> exact 0.0 identity warm-start on x
             g = torch.Generator().manual_seed(0x4D4843)
             self.mhc_out = nn.Parameter((torch.randint(0, 2, (S, c.d), generator=g) * 2 - 1).float() * 0.25)
-            self.mhc_gate = nn.Linear(c.d, S + S + S * S)  # [g_in (S), g_w (S), H_res (S*S)]
-            nn.init.zeros_(self.mhc_gate.weight)
-            bias = torch.zeros(S + S + S * S)
-            bias[2 * S:] = (2.0 * torch.eye(S)).flatten()  # near-identity doubly-stochastic init with live gradient
-            self.mhc_gate.bias.data.copy_(bias)
+            if c.simple_hc:  # SimpleHC (arXiv:2611.05984): identity persistence (M=I), learned read/write gates only
+                self.mhc_gate = nn.Linear(c.d, 2 * S)  # [g_in (S), g_w (S)]
+                nn.init.zeros_(self.mhc_gate.weight)
+                nn.init.zeros_(self.mhc_gate.bias)
+            else:
+                self.mhc_gate = nn.Linear(c.d, S + S + S * S)  # [g_in (S), g_w (S), H_res (S*S)]
+                nn.init.zeros_(self.mhc_gate.weight)
+                bias = torch.zeros(S + S + S * S)
+                bias[2 * S:] = (2.0 * torch.eye(S)).flatten()  # near-identity doubly-stochastic init with live gradient
+                self.mhc_gate.bias.data.copy_(bias)
             if S <= 16:
                 idx_s = torch.arange(S)
                 self.register_buffer("_mhc_tie", idx_s[None, None, :] < idx_s[None, :, None], persistent=False)
         else:
-            assert c.lane_k == 0, "lane_k requires lanes > 1"
-        if c.pass_attn:  # v6: Pass-AttnRes low-rank depth attention over [x_pre, last 3 passes] (+2*d*R+d weights, exact 0.0 at init)
-            assert c.pass_attn > 0, "pass_attn must be >= 0"
+            assert c.lane_k == 0 and not c.simple_hc, "lane_k and simple_hc require lanes > 1"
+        assert c.pass_attn_heads >= 1 and c.d % c.pass_attn_heads == 0, "pass_attn_heads must be >= 1 and divide d"
+        assert not (c.infiloop and c.loopback), "infiloop and loopback are mutually exclusive"
+        assert not (c.infiloop and c.pass_attn), "infiloop replaces pass_attn (set pass_attn=0 with infiloop=True)"
+        assert not c.loopback or c.pass_attn > 0, "loopback requires pass_attn > 0"
+        if c.infiloop:  # InfiLoop (Oct 2026): exact O(d) streaming decayed attention residual across arbitrary loop depths
+            nh = c.pass_attn_heads
+            self.infiloop_s = nn.Linear(c.d, nh)
+            nn.init.normal_(self.infiloop_s.weight, std=0.02)
+            nn.init.zeros_(self.infiloop_s.bias)
+            self.infiloop_r = nn.Linear(c.d, nh)
+            nn.init.zeros_(self.infiloop_r.weight)
+            nn.init.zeros_(self.infiloop_r.bias)
+            self.infiloop_decay = nn.Parameter(torch.full((nh,), -1.5))  # -softplus(-1.5) ~= -0.20 per-pass log-decay
+            self.ares_out = nn.Parameter(torch.zeros(c.d))  # exact 0.0 identity warm-start
+        if c.pass_attn:  # v6/MHAR/Loopback: low-rank depth attention over [x_pre, last 3 passes/deltas]
+            assert c.pass_attn > 0 and c.pass_attn % c.pass_attn_heads == 0, "pass_attn must be positive and divisible by pass_attn_heads"
             self.ares_q = nn.Linear(c.d, c.pass_attn, bias=False)
             self.ares_k = nn.Linear(c.d, c.pass_attn, bias=False)
             nn.init.normal_(self.ares_q.weight, std=0.02)
@@ -512,6 +536,14 @@ class SLM(nn.Module):
             idx_h = torch.arange(H)
             r_h = torch.arange(H)[:, None]
             self.register_buffer("_phist_masks", (idx_h[None, :] == 0) | (idx_h[None, :] >= H - r_h), persistent=False)
+            if c.loopback:  # Loopback (arXiv:2611.07226): separated prelude strength + geometric recency decay over deltas
+                nh = c.pass_attn_heads
+                self.lb_pre = nn.Parameter(torch.zeros(nh))
+                self.lb_decay = nn.Parameter(torch.full((nh,), -1.5))
+                ages = torch.tensor([0.0] + [float(H - 1 - i) for i in range(1, H)], dtype=torch.float32)
+                pre_m = torch.tensor([1.0] + [0.0] * (H - 1), dtype=torch.float32)
+                self.register_buffer("_lb_ages", ages, persistent=False)
+                self.register_buffer("_lb_pre_mask", pre_m, persistent=False)
         if c.aim_mlp:  # v8: nonlinear ReLU^2 residual MLP before pointer query `aim` (+2*d*R weights, exact 0.0 at init)
             assert c.point > 0 and c.aim_mlp > 0, "aim_mlp requires point > 0 and aim_mlp > 0"
             self.aim_up = nn.Linear(c.d, c.aim_mlp, bias=False)
@@ -615,13 +647,13 @@ class SLM(nn.Module):
         self._table = {}  # the weights are about to move, or just have
         return super().train(mode)
 
-    def _open(self, idx, cis=None, keep_v=False):
+    def _open(self, idx, cis=None, keep_v=False, x_emb=None, compiled=True):
         """Embed idx (B, T) and run the prelude. -> x, rotary phases (and pre[0] values v0 when keep_v=True)."""
         (B, T), C, dev = idx.shape, self.c.chunk, idx.device
         assert T % C == 0, "length must be a multiple of the chunk size"
         cis = rope(0, T, self.c.hd, dev) if cis is None else cis
-        x = F.embedding(idx, self.table(read=True))
-        out = self.quick_pre(x, cis) if self.quick_pre is not None and torch.is_grad_enabled() else self._prelude(x, cis)
+        x = F.embedding(idx, self.table(read=True)) if x_emb is None else x_emb
+        out = self.quick_pre(x, cis) if (compiled and self.quick_pre is not None and torch.is_grad_enabled()) else self._prelude(x, cis)
         if self.c.v_res and len(self.pre):
             x, v0 = out
         else:
@@ -822,7 +854,7 @@ class SLM(nn.Module):
         kvs = self._coda_finals(fin, cis)
         return torch.stack([self.norm(self._coda_mixed(x, kvs, cis)) for x in xs])
 
-    def write_set(self, idx, sweeps=1, spent=None):
+    def write_set(self, idx, sweeps=1, spent=None, x_emb=None, allow_compile=True):
         """The overlay a blank model writes after reading idx (B, n * chunk): a memory set, (B, keys, dv).
 
         The text is written chunk after chunk into the one overlay, exactly as a conversation is.
@@ -831,9 +863,9 @@ class SLM(nn.Module):
         left wrong, so a set holds more (see probe.py); it costs no further pass of the model.
         `spent`, a list, collects the summed write gates, for the loss.
         """
-        x, cis, v0 = self._open(idx, keep_v=True)
+        x, cis, v0 = self._open(idx, keep_v=True, x_emb=x_emb, compiled=allow_compile)
         begin = x + self.anchor * x if self.c.anchor else x
-        compiled = torch.is_grad_enabled() and self.quick is not None  # training on the card: the pass and the writes as compiled for
+        compiled = allow_compile and torch.is_grad_enabled() and self.quick is not None  # training on the card: the pass and the writes as compiled for
         if compiled:                                                    # the conversations (build/es1/es2, 20 November): the same numbers to rounding
             once = self.quick if self.quick_sets is None else self.quick_sets  # (`graphs`: the sets' shapes change, no graph recorded)
             y, h, q, z = once(begin, self.passes[0], torch.ones_like(idx, dtype=torch.bool)[..., None], cis, **({} if v0 is None else {"v0": v0}))[:4]  # (`think`: every token runs)
@@ -863,15 +895,22 @@ class SLM(nn.Module):
                 dim=2,
             )
         dM = q.new_zeros(len(idx), self.c.expand or self.c.dk, self.c.dv)
-        if compiled and self.quick_write is not None and self.c.expand:  # `consolidate` as `plan` and the compiled `write` (`forward`'s pass 0)
-            plan, zero = self.mem.plan(kq, kz, v, g, quick=self.quick_plan), dM
-            wfn0 = self.quick_write_first if self.quick_write_first is not None else self.mem.write_first
+        if self.c.expand and (compiled and self.quick_write is not None or not allow_compile):
+            plan, zero = self.mem.plan(kq, kz, v, g, quick=self.quick_plan if compiled else None), dM
+            wfn0 = (self.quick_write_first if self.quick_write_first is not None else self.mem.write_first) if compiled else self.mem.write_first
+            wfn = (self.quick_write if self.quick_write is not None else self.mem.write) if compiled else self.mem.write
             for s in list(range(kq.shape[1])) * sweeps:
-                dM = (wfn0 if dM is zero else self.quick_write)(dM, *plan[s])  # (the first chunk into zeros: `write_first`)
+                dM = (wfn0 if dM is zero else wfn)(dM, *plan[s])  # (the first chunk into zeros: `write_first`)
             return dM
         for s in list(range(kq.shape[1])) * sweeps:
             dM = self.mem.consolidate(dM, kq[:, s], self.mem.each(kz, lambda t: t[:, s]), v[:, s], g[:, s])
         return dM
+
+    def _write_set_pair(self, idx, x_emb, sweeps):
+        """Checkpoint-friendly `write_set`: embeds outside checkpoint (swap-safe), runs eager inside checkpoint (0 Dynamo recompiles)."""
+        local_spent = []
+        dM = self.write_set(idx, sweeps, local_spent, x_emb=x_emb, allow_compile=False)
+        return dM, (sum(local_spent) if local_spent else dM.new_zeros(()))
 
     def write_sets(self, sheets, sweeps=1, spent=None, used=None):
         """Memory sets for sheets (B, S, n * chunk), padded to a common length; an all-padding
@@ -885,17 +924,22 @@ class SLM(nn.Module):
         out = self.mem.q.weight.new_zeros(len(flat), self.c.expand or self.c.dk, self.c.dv)
         groups = [(n, rows[k:k + max(1, 32768 // (n * C))]) for n in sorted(set(used) - {0}) for rows in ([i for i, u in enumerate(used) if u == n],)
                   for k in range(0, len(rows), max(1, 32768 // (n * C)))]  # bounded work per call
+        ckpt_sheets = self.c.n_loop >= 3 and torch.is_grad_enabled() and not torch.compiler.is_compiling()
         if groups:  # every group's rows in one copy to the card (until 19 November a pinned copy a group)
             ats = torch.tensor([i for _, rows in groups for i in rows])
             ats = (ats.pin_memory() if flat.is_cuda else ats).to(flat.device, non_blocking=True).split([len(rows) for _, rows in groups])
             for (n, _), at in zip(groups, ats):
                 sub = flat[at, :n * C]
-                if len(at) == 1 and self.quick is not None and torch.is_grad_enabled():
-                    # Avoid a 7s mid-run static B=1 specialization of `quick_pre`/`quick` on rare single-sheet length groups:
-                    # pad with 1 all-PAD row (zero write gate, zero `spent` contribution) and slice `[:1]`.
-                    out[at] = self.write_set(torch.cat((sub, sub.new_full((1, sub.shape[1]), PAD)), 0), sweeps, spent)[:1]
+                pad1 = len(at) == 1 and self.quick is not None and torch.is_grad_enabled()
+                inp = torch.cat((sub, sub.new_full((1, sub.shape[1]), PAD)), 0) if pad1 else sub
+                if ckpt_sheets:
+                    x_emb = F.embedding(inp, self.table(read=True))
+                    got, sp = _grad_ckpt(self._write_set_pair, inp, x_emb, sweeps, use_reentrant=False)
+                    if spent is not None:
+                        spent.append(sp)
                 else:
-                    out[at] = self.write_set(sub, sweeps, spent)
+                    got = self.write_set(inp, sweeps, spent)
+                out[at] = got[:1] if pad1 else got
         return out.unflatten(0, sheets.shape[:2])
 
     def onward(self, h, stop, cut, given=None, r=None):
@@ -971,10 +1015,16 @@ class SLM(nn.Module):
         return (g_w[:, :, None] * wide(delta)[:, None, :] * wide(self.mhc_out)).to(h_new.dtype)
 
     def _mhc_write_2d(self, h_new, delta, s, use_bmm=True, on=None):
-        """N325 (mHC/xHC): flat 2D norm-bounded doubly-stochastic update of private lanes s (N, S, d) from delta (N, d).
-        s_next = (1 - g_w) * (M @ s) + g_w * (mhc_out * delta). Uses fused Triton `slm::mhc_write` on CUDA (1 launch
-        fwd + 1 bwd instead of ~10 fwd + ~18 bwd), and exact PyTorch fallback on CPU / fp64."""
+        """N325 (mHC/xHC/SimpleHC): flat 2D norm-bounded update of private lanes s (N, S, d) from delta (N, d).
+        Under `simple_hc`: s_next = (1 - g_w) * s + g_w * (mhc_out * delta) (identity persistence, zero Sinkhorn).
+        Under mHC: s_next = (1 - g_w) * (M @ s) + g_w * (mhc_out * delta) with Sinkhorn doubly-stochastic M."""
         S = self.c.lanes - 1
+        if self.c.simple_hc:
+            raw_w = F.linear(h_new, self.mhc_gate.weight[S:2 * S], self.mhc_gate.bias[S:2 * S])
+            g_w = self._mhc_gw(wide(raw_w))
+            written = wide(delta)[:, None, :] * wide(self.mhc_out)
+            out = ((1.0 - g_w)[:, :, None] * wide(s) + g_w[:, :, None] * written).to(s.dtype)
+            return out if on is None else torch.where(on[:, None, None], out, s)
         raw = F.linear(h_new, self.mhc_gate.weight[S:], self.mhc_gate.bias[S:])
         # Use fused Triton `slm::mhc_write` for eager no_grad decode (15.5x faster than eager PyTorch).
         # Inside `torch.compile` training, Inductor fuses the native PyTorch path directly (custom_op breaks fusion).
@@ -1054,7 +1104,10 @@ class SLM(nn.Module):
     _phist_1d = None
 
     def _phist_mask(self, r, device):
-        """(H,) contiguous 1D bool mask (storage_offset == 0 ALWAYS so Dynamo duck-sizing never recompiles across r=1..3)."""
+        """(H,) contiguous 1D bool mask (storage_offset == 0 ALWAYS so Dynamo duck-sizing never recompiles across r=1..3).
+        Returns None for InfiLoop (single streaming summary slot, always valid)."""
+        if self.c.infiloop:
+            return None
         idx = min(r, self.PASS_HIST - 1)
         cache = self._phist_1d
         if cache is None or cache[0].device != device:
@@ -1066,60 +1119,106 @@ class SLM(nn.Module):
         """Pack pre-normed state `h_norm` (..., d) with its cached key `ares_k(h_norm)` (..., R) -> (..., d + R)."""
         return torch.cat((h_norm, self.ares_k(h_norm).to(h_norm.dtype)), dim=-1)
 
-    def _phist_init(self, x_pre, h0):
-        """Build initial right-aligned cached ring (..., H, d + R) from `x_pre` (slot 0) and already-normed pass-0 `h0` (slot H - 1)."""
+    def _infiloop_merge(self, prev_h, prev_l, h_new):
+        """InfiLoop exact O(d) online-softmax merge of previous decayed summary `(prev_h, prev_l)` with new state `h_new`.
+        Mathematically exact to full-history softmax with learned per-head content score + exponential temporal decay."""
+        nh, d = self.c.pass_attn_heads, h_new.shape[-1]
+        dh = d // nh
+        gamma = -F.softplus(wide(self.infiloop_decay))
+        s_new = wide(self.infiloop_s(h_new))
+        l_dec = wide(prev_l) + gamma
+        l_new = torch.logaddexp(l_dec, s_new)
+        w_new = torch.sigmoid(s_new - l_dec)
+        h_mix = (
+            (1.0 - w_new)[..., None] * wide(prev_h).unflatten(-1, (nh, dh))
+            + w_new[..., None] * wide(h_new).unflatten(-1, (nh, dh))
+        ).flatten(-2)
+        return torch.cat((h_mix.to(h_new.dtype), l_new.to(h_new.dtype)), dim=-1)[..., None, :]
+
+    def _phist_init(self, x_pre, h0, delta0=None):
+        """Build initial pass-history tensor from `x_pre` and pass-0 output `h0` (or `delta0` under `loopback`)."""
+        if self.c.infiloop:
+            h_pre = self.norm(x_pre)
+            l_pre = wide(self.infiloop_s(h_pre))
+            return self._infiloop_merge(h_pre, l_pre, h0)
         H = self.PASS_HIST
         e_pre = self._phist_entry(self.norm(x_pre))
-        e0 = self._phist_entry(h0)
+        e0 = self._phist_entry(self.norm(delta0) if self.c.loopback else h0)
         buf = e0.new_zeros(*h0.shape[:-1], H, e0.shape[-1])
         buf[..., 0, :] = e_pre
         buf[..., H - 1, :] = e0
         return buf
 
-    def _phist_push(self, ph, h_new, on=None):
-        """Branchless right-aligned push of already-normed `h_new` into cached ring `ph` (..., H, d + R): 1 `ares_k` matmul, 0 RMSNorms."""
-        entry = self._phist_entry(h_new)
+    def _phist_push(self, ph, h_new, on=None, delta=None):
+        """Branchless push of pass output `h_new` (or `delta` under `loopback`) into `ph` (ring or InfiLoop summary)."""
+        if self.c.infiloop:
+            d = h_new.shape[-1]
+            nxt = self._infiloop_merge(ph[..., 0, :d], ph[..., 0, d:], h_new)
+            return nxt if on is None else torch.where(on[..., None], nxt, ph)
+        entry = self._phist_entry(self.norm(delta) if self.c.loopback else h_new)
         nxt = torch.cat((ph[..., :1, :], ph[..., 2:, :], entry[..., None, :]), dim=-2)
         return nxt if on is None else torch.where(on[..., None], nxt, ph)
 
     def _ares_read_2d(self, hn, ph, hm=None):
-        """Fast cached flat 2D Pass-AttnRes read: hn (N, d), ph (N, H, d + R), hm (H,) bool or None (all-True for r>=3) -> (N, d).
-        Zero RMSNorms & zero key recomputation over cached history; exact 0.0 when ares_out == 0."""
-        d, R = hn.shape[-1], self.c.pass_attn
+        """Fast cached flat 2D depth-residual read: Pass-AttnRes / MHAR (`pass_attn_heads > 1`) / Loopback / InfiLoop.
+        hn (N, d), ph (N, H, D_slot), hm (H,) bool or None -> (N, d). Exact 0.0 when `ares_out == 0`."""
+        d, nh = hn.shape[-1], self.c.pass_attn_heads
+        if self.c.infiloop:
+            dh = d // nh
+            bar_h = ph[:, 0, :d]
+            g_r = 2.0 * torch.sigmoid(wide(self.infiloop_r(hn)))
+            ctx = (g_r[:, :, None].to(bar_h.dtype) * bar_h.view(-1, nh, dh)).reshape(-1, d)
+            return (ctx * self.ares_out.to(bar_h.dtype)).to(hn.dtype)
+        R = self.c.pass_attn
         q = self.ares_q(hn)
-        if not torch.is_grad_enabled() and on_triton(ph) and d <= 512 and R <= 64 and not torch.compiler.is_compiling():
-            sk = _step_kernels()
-            if sk is not None:
-                return sk.ares_read_step(q, ph, self.ares_out, hm, d, R).to(hn.dtype)
-        k = ph[..., d:]
-        logits = (wide(k) * wide(q)[:, None, :]).sum(-1) / math.sqrt(R)
+        if nh == 1 and not self.c.loopback:
+            if not torch.is_grad_enabled() and on_triton(ph) and d <= 512 and R <= 64 and not torch.compiler.is_compiling():
+                sk = _step_kernels()
+                if sk is not None:
+                    return sk.ares_read_step(q, ph, self.ares_out, hm, d, R).to(hn.dtype)
+            k = ph[..., d:]
+            logits = (wide(k) * wide(q)[:, None, :]).sum(-1) / math.sqrt(R)
+            if hm is not None:
+                logits = logits.masked_fill(~hm[None, :], -1e9)
+            attn = torch.softmax(logits, dim=-1).to(ph.dtype)
+            ctx = (attn[:, :, None] * ph[..., :d]).sum(-2)
+            return (ctx * self.ares_out.to(ph.dtype)).to(hn.dtype)
+        dh, rh = d // nh, R // nh
+        qh = q.view(-1, nh, rh)
+        kh = ph[..., d:].view(-1, ph.shape[1], nh, rh)
+        vh = ph[..., :d].view(-1, ph.shape[1], nh, dh)
+        logits = (wide(kh) * wide(qh)[:, None, :, :]).sum(-1) / math.sqrt(rh)
+        if self.c.loopback:
+            gamma = -F.softplus(wide(self.lb_decay))
+            bias = self._lb_ages[:, None].to(logits.dtype) * gamma[None, :] + self._lb_pre_mask[:, None].to(logits.dtype) * wide(self.lb_pre)[None, :]
+            logits = logits + bias[None, :, :]
         if hm is not None:
-            logits = logits.masked_fill(~hm[None, :], -1e9)
-        attn = torch.softmax(logits, dim=-1).to(ph.dtype)
-        ctx = (attn[:, :, None] * ph[..., :d]).sum(-2)
+            logits = logits.masked_fill(~hm[None, :, None], -1e9)
+        attn = torch.softmax(logits, dim=1).to(ph.dtype)
+        ctx = (attn[:, :, :, None] * vh).sum(1).reshape(-1, d)
         return (ctx * self.ares_out.to(ph.dtype)).to(hn.dtype)
 
     def _ares_read(self, hn, ph, hm):
-        """Pass-AttnRes read over arbitrary leading dims (..., d), (..., H, d + R), (H,) -> (..., d)."""
+        """Pass-AttnRes / MHAR / Loopback / InfiLoop read over arbitrary leading dims -> (..., d)."""
         fn = self.quick_ares_read if self.training and self.quick_ares_read is not None else self._ares_read_2d
         return fn(hn.reshape(-1, hn.shape[-1]), ph.reshape(-1, ph.shape[-2], ph.shape[-1]), hm).view_as(hn)
 
     def _phist_dense(self, phist, B, T):
-        """Materialize compact Pass-AttnRes history into dense (B, T, H, d + R) only when a full-batch pass runs at r >= 1."""
+        """Materialize compact depth-residual history into dense (B, T, H, D_slot) only when a full-batch pass runs at r >= 1."""
         kind = phist[0]
         if kind == "dense":
             return phist[1]
         if kind == "p0":
-            return self._phist_init(phist[1], phist[2])
+            return self._phist_init(phist[1], phist[2], (phist[3] - phist[4]) if self.c.loopback else None)
         _, b0, t0, pk, _ = phist
         return pk.new_zeros(B, T, pk.shape[1], pk.shape[2]).index_put((b0, t0), pk)
 
     def _phist_pick(self, phist, b, t, B, T):
-        """Extract compact (K, H, d + R) Pass-AttnRes history for running rows (b, t) without allocating dense (B, T, H, d + R)."""
+        """Extract compact (K, H, D_slot) depth-residual history for running rows (b, t) without allocating dense (B, T, H, D_slot)."""
         kind = phist[0]
         if kind == "p0":
-            _, x_pre, h0 = phist
-            pk = self._phist_init(x_pre[b, t], h0[b, t])
+            _, x_pre, h0, xn0, bg0 = phist
+            pk = self._phist_init(x_pre[b, t], h0[b, t], (xn0[b, t] - bg0[b, t]) if self.c.loopback else None)
             return pk, ("thin", b, t, pk, None), None
         if kind == "thin":
             _, b0, t0, pk_all, pos_map = phist
@@ -1947,7 +2046,7 @@ class SLM(nn.Module):
                         break  # (until 19 November scoring looked at padding too, which could keep a pass running)
                     if r < D and len(b) <= max(64, B * T * self.alone):
                         few = (b, t)
-                    elif r < D and deep and forced_ent is not None and self.thin_fed and c.expand and (c.n_loop < 3 or len(b) * 2 <= B * T):
+                    elif r < D and deep and forced_ent is not None and self.thin_fed and c.expand and (c.n_loop < 3 or len(b) * 10 <= B * T * 3):
                         thin, thin_sets = (b, t), sets.pairs(b, t) if isinstance(sets, Loaded) else None
                         spots = (b * n + torch.div(t, C, rounding_mode="floor"), t % C)
                         if self.thin_once and c.explore_ent > 0 and r < self.HARD_PASSES:
@@ -1961,7 +2060,7 @@ class SLM(nn.Module):
                     b, t = active.nonzero(as_tuple=True)  # (padding is fed: it stopped with the prompt)
                     if len(b) and len(b) <= max(64, B * T * self.alone_fed):  # (none running, which p_think's draw makes rare: the pass over everything, as before)
                         few = (b, t)
-                    elif len(b) and self.thin_fed and c.expand and (c.n_loop < 3 or len(b) * 2 <= B * T):
+                    elif len(b) and self.thin_fed and c.expand and (c.n_loop < 3 or len(b) * 10 <= B * T * 3):
                         thin, thin_sets = (b, t), sets.pairs(b, t) if isinstance(sets, Loaded) else None  # (a look at the card, with the one above)
                         spots = (b * n + torch.div(t, C, rounding_mode="floor"), t % C)  # their overlays and places in their chunks (`_thin_go`)
                         going = (thin, thin_sets, spots) if self.thin_once else None
@@ -2000,9 +2099,8 @@ class SLM(nn.Module):
                     dp = self._phist_dense(phist, B, T)
                     phist = ("dense", dp)
                     begin = begin + torch.where(on, self._ares_read(hn_in, dp, hm), 0)
-                if deep and c.n_loop >= 3 and torch.is_grad_enabled() and not torch.compiler.is_compiling():
-                    t_ckpt = self.quick_think_ckpt if self.quick_think_ckpt is not None else self._think_ckpt
-                    out_t = t_ckpt(begin, lift, on, cis, v0=v0, mid=mid)
+                if r > 0 and deep and c.n_loop >= 3 and torch.is_grad_enabled() and not torch.compiler.is_compiling():
+                    out_t = self._think_ckpt(begin, lift, on, cis, v0=v0, mid=mid)
                 else:
                     vkw = {} if v0 is None else {"v0": v0}
                     if mid is not None:
@@ -2116,12 +2214,12 @@ class SLM(nn.Module):
                     else:
                         dl = self._lanes_dense(lanes, B, T)
                         lanes = ("dense", torch.where(on[..., None], self._mhc_write(h, x_new - begin, dl), dl))
-                if c.pass_attn:
+                if c.pass_attn or c.infiloop:
                     if r == 0:
-                        phist = ("p0", x_pre, h)  # lazy pass-0 ring: materialized only for running tokens at r >= 1
+                        phist = ("p0", x_pre, h, x_new, begin)  # lazy pass-0 ring/summary: materialized only for running tokens at r >= 1
                     else:
                         dp = self._phist_dense(phist, B, T)
-                        phist = ("dense", self._phist_push(dp, h, on))
+                        phist = ("dense", self._phist_push(dp, h, on, delta=(x_new - begin) if c.loopback else None))
                 stop = torch.where(on[..., 0], stop_new, stop) if (r and c.halt_delta) else stop_new
             if deep:
                 records.append((h, stop, active))
@@ -2674,7 +2772,7 @@ class SLM(nn.Module):
         if lk is not None:
             lk = self._mhc_write_2d(hk, new - bk, lk, on=onk[:, 0])
         if ph is not None:
-            ph = self._phist_push(ph, hk, onk)
+            ph = self._phist_push(ph, hk, onk, delta=(new - bk) if self.c.loopback else None)
         if lk is not None and ph is not None:
             return (*out, lk, ph)
         if lk is not None:
@@ -2756,18 +2854,24 @@ class SLM(nn.Module):
 
     def blocks_rows(self, x, lift, cis, b, t, on=None, v0=None, mid=None, kv_mid=None):
         """`blocks` for the running tokens (b, t) (K,): `loop[0]` runs `attn_thin_tail`; when `kv_mid` is supplied,
-        `loop[-1]` reuses pass-0's frozen KV (`attn_thin_frozen_kv`) to skip n1/qkv/qk_norm/RoPE/v_res on stopped tokens."""
+        `loop[1:]` reuse pass-0's frozen KV (`attn_thin_frozen_kv`) to skip n1/qkv/qk_norm/RoPE/v_res on stopped tokens."""
         y = x + lift
         keep = None if on is None else on[b, t]
         new = y[b, t] if not len(self.loop) else None  # (no blocks in the loop: the states as they come, as `blocks` leaves them)
         new_mid = [] if mid is not None else None
-        new_kv_mid = None
+        new_kv_mid = [] if kv_mid is not None else None
         for i, blk in enumerate(self.loop):
-            if i == len(self.loop) - 1 and kv_mid is not None:
-                pre_last = new
-                att_k, new_kv_mid = blk.attn_thin_frozen_kv(pre_last, kv_mid, cis, self.c.chunk, b, t, keep=keep, v0=v0)
+            if i > 0 and kv_mid is not None:
+                pre_i = new
+                att_k, kvi = blk.attn_thin_frozen_kv(pre_i, kv_mid[i - 1], cis, self.c.chunk, b, t, keep=keep, v0=v0)
                 new = blk.mlp(att_k)
-                new = new if keep is None else torch.where(keep, new, pre_last)
+                new_kv_mid.append(kvi)
+                if i < len(self.loop) - 1:
+                    new = new if keep is None else torch.where(keep, new, mid[i][b, t])
+                    if new_mid is not None:
+                        new_mid.append(mid[i].index_put((b, t), new))
+                else:
+                    new = new if keep is None else torch.where(keep, new, pre_i)
             else:
                 new = blk.mlp(blk.attn_thin_tail(y, cis, self.c.chunk, b, t, v0=v0))
                 if i < len(self.loop) - 1:
@@ -2884,7 +2988,7 @@ class SLM(nn.Module):
         if sk is not None:
             sk = self._mhc_write_2d(hk, new - xk_in, sk, use_bmm=False, on=on)
         if phk is not None:
-            phk = self._phist_push(phk, hk, on[:, None])
+            phk = self._phist_push(phk, hk, on[:, None], delta=(new - xk_in) if self.c.loopback else None)
         went = xn = None
         if given is not None:
             went = (on & (given[:, 0] != -1)) if go_next is None else (on & go_next)
@@ -3106,7 +3210,7 @@ class SLM(nn.Module):
         if lanes is not None:
             lanes = self._lanes_put(lanes, self._mhc_write(hk, new - xk_in, lk), b, t, idx_k)
         if phist is not None:
-            phist = self._phist_put(phist, self._phist_push(phk, hk), b, t, p_idx)
+            phist = self._phist_put(phist, self._phist_push(phk, hk, delta=(new - xk_in) if self.c.loopback else None), b, t, p_idx)
         return x.index_put((b, t), new), h.index_put((b, t), hk), stop.index_put((b, t), self._halt(hk, new, xk_prev)), lanes, mid, phist
 
     split = False  # training (train.py --split-rows): a pass after the first is run for the rows that explore whole and, apart, for the other rows' running tokens
@@ -3173,7 +3277,7 @@ class SLM(nn.Module):
             if ld is not None:
                 lanes = ("dense", dl.index_copy(0, dense, torch.where(on[..., None], self._mhc_write(hd, x_new_d - begin_d, ld), ld)))
             if pd is not None:
-                phist = ("dense", dp.index_copy(0, dense, self._phist_push(pd, hd, on)))
+                phist = ("dense", dp.index_copy(0, dense, self._phist_push(pd, hd, on, delta=(x_new_d - begin_d) if self.c.loopback else None)))
             sd = self._halt(hd, xd, xd_prev)
             if r and c.halt_delta:
                 sd = torch.where(on[..., 0], sd, stop.index_select(0, dense))
@@ -3388,7 +3492,7 @@ class SLM(nn.Module):
                     if sk is not None:
                         sk = torch.where(on[:, None, None], self._mhc_write(h, xk_new - xk_in, sk), sk)
                     if phk is not None:
-                        phk = self._phist_push(phk, h, on[:, None])
+                        phk = self._phist_push(phk, h, on[:, None], delta=(xk_new - xk_in) if c.loopback else None)
                 _rec_append(h, stop, on, xk)
                 more = more + on.sum()
                 if count is not None:
@@ -3405,7 +3509,7 @@ class SLM(nn.Module):
             if sk is not None:
                 sk = torch.where(on[:, None, None], self._mhc_write(h, xk_new - xk_in, sk), sk)
             if phk is not None:
-                phk = self._phist_push(phk, h, on[:, None])
+                phk = self._phist_push(phk, h, on[:, None], delta=(xk_new - xk_in) if c.loopback else None)
             stop = self._halt(h, xk, xk_prev)
             if dropped:  # pad stopped silent rows back to K so stacked `late` keeps shape (S, K, ...)
                 pad_k = K - free
@@ -3519,7 +3623,7 @@ class SLM(nn.Module):
         if sk is not None:
             sk = torch.where(on[:, None, None], self._mhc_write_2d(h, xk_new - xk_in, sk), sk)
         if phk is not None:
-            phk = self._phist_push(phk, h, on[:, None])
+            phk = self._phist_push(phk, h, on[:, None], delta=(xk_new - xk_in) if self.c.loopback else None)
             return xk, h, stop, went, xn, sk, phk
         return xk, h, stop, went, xn, sk
 
@@ -3531,10 +3635,11 @@ class SLM(nn.Module):
         y = x + lift
         want_mid = self.c.loop_mid_kv and len(self.loop) > 1
         new_mid = [] if want_mid else None
-        kv_last = None
+        kv_mids = [] if want_mid else None
         for i, blk in enumerate(self.loop):
-            if want_mid and i == len(self.loop) - 1:
-                out, kv_last = blk(y, cis, self.c.chunk, keep=True, v0=v0)
+            if want_mid and i > 0:
+                out, kvi = blk(y, cis, self.c.chunk, keep=True, v0=v0)
+                kv_mids.append(kvi)
             else:
                 out = blk(y, cis, self.c.chunk, v0=v0)
             if want_mid and i < len(self.loop) - 1:
@@ -3543,7 +3648,7 @@ class SLM(nn.Module):
             else:
                 y = torch.where(on, out, y)
         mq = self.mem.query_heads(y) if self.mem.read_h > 1 else self.mem.query(y)
-        return (y, *mq) + ((new_mid, kv_last) if want_mid else ())
+        return (y, *mq) + ((new_mid, kv_mids) if want_mid else ())
 
     def _think_ckpt(self, bx, lift, on, cis, v0=None, mid=None):
         """Compiled-safe activation-checkpointed `think` for dense `n_loop >= 3` passes."""
@@ -3606,8 +3711,6 @@ class SLM(nn.Module):
             self.conv = torch.compile(self.forward, fullgraph=True)
         else:  # dynamic: True compiles one graph with open sizes from the start (avoids static write_sets B=22->2->24 recompiles)
             self.quick = torch.compile(self.think, fullgraph=True, dynamic=dyn, **({"mode": "reduce-overhead"} if graphs else {}))
-            if self.c.n_loop >= 3:
-                self.quick_think_ckpt = torch.compile(self._think_ckpt, fullgraph=True, dynamic=dyn)
             self.quick_sets = torch.compile(self.think, fullgraph=True, dynamic=dyn) if graphs else None  # (`graphs`: the same, without graphs)
             self.quick_thin = torch.compile(self.thin_pass, dynamic=True)  # (compiled at its first call: `thin_fed`; open sizes, for the running tokens)
             self.quick_thin_read = torch.compile(self._thin_read, fullgraph=True, dynamic=True)  # ... the read after it, with a read inside a chunk between (`_thin_go`)
@@ -3624,12 +3727,12 @@ class SLM(nn.Module):
             self.quick_fed = torch.compile(self.fed_into, dynamic=True)  # what each pass reads back at the data's rows (build/es1/es2)
             if self.c.point:
                 self.quick_aim_post = torch.compile(self._aim_post, fullgraph=True)
-            if self.c.lanes > 1 or self.c.pass_attn:  # N325 mHC / v6 Pass-AttnRes: flat 2D + fused thin-pass dynamic graphs
+            if self.c.lanes > 1 or self.c.pass_attn or self.c.infiloop:  # N325 mHC / Pass-AttnRes / MHAR / Loopback / InfiLoop
                 if self.c.lanes > 1:
                     self.quick_mhc_read = torch.compile(self._mhc_read_2d, fullgraph=True, dynamic=True)
                     self.quick_mhc_first = torch.compile(self._mhc_first_2d, fullgraph=True, dynamic=True)
                     self.quick_mhc_write = torch.compile(self._mhc_write_2d, fullgraph=True, dynamic=True)
-                if self.c.pass_attn:
+                if self.c.pass_attn or self.c.infiloop:
                     self.quick_ares_read = torch.compile(self._ares_read_2d, fullgraph=True, dynamic=True)
                 self.quick_thin_mhc = torch.compile(self._thin_step_mhc, fullgraph=True, dynamic=True)
                 self.quick_thin_near_mhc = torch.compile(self._thin_step_near_mhc, fullgraph=True, dynamic=True)
@@ -4015,13 +4118,13 @@ class SLM(nn.Module):
                     lanes = lanes.index_copy(0, few, self._mhc_write(h.index_select(0, few), x_new_f - begin_f, lf))
                 else:
                     lanes = self._mhc_write(h, x_new - begin, lanes, on=on[..., 0])
-            if len(going) and r < top - 1 and c.pass_attn:  # lazy pass-0 ring: 1-pass tokens pay 0ms for Pass-AttnRes
+            if len(going) and r < top - 1 and (c.pass_attn or c.infiloop):  # lazy pass-0 ring/summary: 1-pass tokens pay 0ms
                 if r == 0:
-                    phist = self._phist_init(x_pre, h)
+                    phist = self._phist_init(x_pre, h, delta0=(x_new - begin) if c.loopback else None)
                 elif few is not None:
-                    phist = phist.index_copy(0, few, self._phist_push(pf, h.index_select(0, few)))
+                    phist = phist.index_copy(0, few, self._phist_push(pf, h.index_select(0, few), delta=(x_new_f - begin_f) if c.loopback else None))
                 else:
-                    phist = self._phist_push(phist, h, on)
+                    phist = self._phist_push(phist, h, on, delta=(x_new - begin) if c.loopback else None)
             if c.feed and r < top - 1 and not len(going):  # every stream has stopped: no thought is read back and no place
                 if said is not None:
                     said.append(torch.full((B, 1, c.slots), -1, device=tok.device))

@@ -531,6 +531,9 @@ def main(argv=None, carried=None):
                     help="overlay dM & LexEnt value dimension (default 64; 128 doubles dM & LexEnt capacity, FlashAttention-2 native with --retro-bind 128)")
     ap.add_argument("--words", default=str(HERE / "slm" / "words.txt"),
                     help="word list for a new model, one word per line (default: slm/words.txt); '' = the model reads bytes only")
+    ap.add_argument("--d", type=int, default=None, help="new model: residual width d (default BASE 192)")
+    ap.add_argument("--n-head", type=int, default=None, help="new model: query heads (default BASE 6; must divide d/head if head is given)")
+    ap.add_argument("--n-loop", type=int, default=None, help="number of weight-tied loop blocks (default Config.n_loop=2; with --resume may add >= old zero-init residual layers)")
     ap.add_argument("--head", type=int, default=32, help="new model: width of an attention head (a multiple of 8 keeps 16-bit attention fast)")
     ap.add_argument("--near", action=argparse.BooleanOptionalAction, default=True,
                     help="from the second stage on a token also reads what the earlier tokens of its own chunk wrote to the memory (no weights; "
@@ -756,8 +759,16 @@ def main(argv=None, carried=None):
                     help="v5: span-mean pointer readback over [p0..p1] (+d weights, exact 0.0 identity warm-start)")
     ap.add_argument("--lane-k", type=int, metavar="K",
                     help="v6 xHC sparse-update lanes: 0 = dense update of all lanes-1 private lanes; 0 < K < lanes-1 = top-K sparse write (dense read)")
+    ap.add_argument("--simple-hc", action=argparse.BooleanOptionalAction, default=None,
+                    help="SimpleHC (arXiv:2611.05984): Sinkhorn-free mHC (identity lane persistence + sparse write/read gates, no SxS mixing)")
     ap.add_argument("--pass-attn", type=int, metavar="R",
                     help="v6 Pass-AttnRes: low-rank dim R softmax depth attention over x_pre + last 3 passes (0 = off; 32 = +12,480 weights at d=192)")
+    ap.add_argument("--pass-attn-heads", type=int, metavar="H",
+                    help="MHAR (arXiv:2607.27230): H per-subspace depth-attention heads for Pass-AttnRes / Loopback / InfiLoop (+0 weights; default 1)")
+    ap.add_argument("--infiloop", action=argparse.BooleanOptionalAction, default=None,
+                    help="InfiLoop (Oct 2026): O(d) streaming decayed attention residual replacing 4-slot Pass-AttnRes ring (set --pass-attn 0)")
+    ap.add_argument("--loopback", action=argparse.BooleanOptionalAction, default=None,
+                    help="Loopback (arXiv:2611.07226): delta-decoupled Pass-AttnRes over norm(delta) with learned geometric decay + prelude bias")
     ap.add_argument("--chunk", type=int, metavar="C",
                     help="chunk size C (exact attention + pointer window = C..2C tokens; 0 extra weights; default 128)")
     ap.add_argument("--point-ctx", action=argparse.BooleanOptionalAction, default=None,
@@ -865,6 +876,17 @@ def main(argv=None, carried=None):
            Config(**BASE, small_emb=bool(len(tok)), expand=expand, words=len(tok), in_proj=bool(len(tok)), head=a.head, kv_heads=a.kv_heads,
                   mlp=384 if a.mlp is None else a.mlp,
                   dw=dw, id_dim=id_dim, id_scale=id_scale, **think))
+    if a.d is not None:
+        assert not old or a.d == old.c.d, f"--d ({a.d}) cannot change on --resume (old {old.c.d})"
+        cfg.d = a.d
+    if a.n_head is not None:
+        assert not old or a.n_head == old.c.n_head, f"--n-head ({a.n_head}) cannot change on --resume (old {old.c.n_head})"
+        cfg.n_head = a.n_head
+    if a.n_loop is not None:
+        assert a.n_loop >= 0, f"--n-loop ({a.n_loop}) must be >= 0"
+        if old:
+            assert a.n_loop >= old.c.n_loop, f"--n-loop ({a.n_loop}) must be >= checkpoint's ({old.c.n_loop})"
+        cfg.n_loop = a.n_loop
     for k_mlp in ("mlp", "loop_mlp", "coda_mlp"):
         v_mlp = getattr(a, k_mlp)
         if v_mlp is not None:
@@ -873,7 +895,8 @@ def main(argv=None, carried=None):
                 assert v_mlp >= old_v, f"--{k_mlp.replace('_', '-')} ({v_mlp}) must be >= checkpoint's ({old_v})"
             setattr(cfg, k_mlp, v_mlp)
     cfg.near = reads_inside(a.near, cfg.expand, second, cfg.near)
-    for name in ("chunk", "anchor", "lanes", "lane_k", "pass_attn", "step_drop", "whole_drop", "self_feed", "silent_on", "silent_explore",
+    for name in ("chunk", "anchor", "lanes", "lane_k", "simple_hc", "pass_attn", "pass_attn_heads", "infiloop", "loopback",
+                 "step_drop", "whole_drop", "self_feed", "silent_on", "silent_explore",
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
                  "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx", "aim_mlp",
@@ -897,7 +920,14 @@ def main(argv=None, carried=None):
         cfg.pass0_full = {"stories": 1, "calm": 2}[a.pass0_full]
     assert cfg.lanes >= 1, "--lanes: at least 1"
     assert cfg.lane_k == 0 or (cfg.lanes > 1 and 0 < cfg.lane_k < cfg.lanes - 1), "--lane-k: 0 or in 1..lanes-2"
+    assert not cfg.simple_hc or cfg.lanes > 1, "--simple-hc requires --lanes > 1"
     assert cfg.pass_attn >= 0, "--pass-attn: >= 0"
+    assert cfg.pass_attn_heads >= 1 and cfg.d % cfg.pass_attn_heads == 0, "--pass-attn-heads must be >= 1 and divide --d"
+    assert not (cfg.infiloop and cfg.loopback), "--infiloop and --loopback are mutually exclusive"
+    if cfg.infiloop and cfg.pass_attn:
+        cfg.pass_attn = 0
+    assert not cfg.loopback or cfg.pass_attn > 0, "--loopback requires --pass-attn > 0"
+    assert not cfg.pass_attn or cfg.pass_attn % cfg.pass_attn_heads == 0, "--pass-attn must be divisible by --pass-attn-heads"
     assert cfg.step_gate >= 0 and cfg.rand_is >= 0 and 0 <= cfg.gate_drop <= 1, "--step-gate, --rand-is: >= 0; --gate-drop in [0, 1]"
     assert not cfg.step_gate_dx or cfg.step_gate > 0, "--step-gate-dx requires --step-gate > 0"
     assert not cfg.point_mid or cfg.point > 0, "--point-mid requires --point > 0"
@@ -1043,9 +1073,14 @@ def main(argv=None, carried=None):
                     for hi_new in range(h_old, h_new):
                         w_new[hi_new * sz_new : hi_new * sz_new + dk0] = state["mem.q.weight"]
                 merged[k] = w_new
+            elif k not in state and cfg.n_loop > old.c.n_loop and k.startswith("loop.") and k.endswith((".proj.weight", ".out.weight")):
+                # Exact 0.0 identity warm-start on added loop blocks (`loop[old.c.n_loop:]`)
+                merged[k] = torch.zeros_like(v)
             else:
                 merged[k] = v
         model.load_state_dict(merged)
+        if cfg.n_loop > old.c.n_loop:
+            print(f"added {cfg.n_loop - old.c.n_loop} loop block(s) with exact 0.0 residual warm-start (n_loop {old.c.n_loop} -> {cfg.n_loop}; {model.n_params():,} base weights)", flush=True)
         if widened:
             print(f"widened {widened} block MLPs with exact 0.0 identity warm-start ({old.c.mlp}/{old.c.loop_mlp}/{old.c.coda_mlp} -> {cfg.mlp}/{cfg.loop_mlp}/{cfg.coda_mlp}; {model.n_params():,} base weights)")
         if widened_lanes:
@@ -1067,8 +1102,8 @@ def main(argv=None, carried=None):
     if a.compile != "off" and dev == "cuda" and model.quick is None and model.conv is None:  # (a carried model is compiled already)
         model.compile_conv(workers=a.compile_workers, whole=a.compile == "whole", rows=a.compile_rows, dynamic=True if a.compile_dynamic else None, prelude=a.compile_prelude,
                            graphs=a.compile_graphs, coda=a.compile_coda)
-    if a.mlp is None and a.loop_mlp is None and a.coda_mlp is None:
-        assert model.n_params() <= 1_500_000, model.n_params()  # default architecture guard (design-192: 1,400,104; explicit --mlp/--loop-mlp/--coda-mlp may scale wider)
+    if a.mlp is None and a.loop_mlp is None and a.coda_mlp is None and a.n_loop is None and a.d is None and a.n_head is None:
+        assert model.n_params() <= 1_500_000, model.n_params()  # default architecture guard (design-192: 1,400,104; explicit --mlp/--loop-mlp/--coda-mlp/--n-loop/--d may scale wider)
     print(f"{model.n_params():,} base weights, {len(tok):,} word tokens, on {dev}")
     if cfg.anchor:
         print(f"U4b: prelude anchor active (+{cfg.d} weights)", flush=True)
@@ -1090,11 +1125,17 @@ def main(argv=None, carried=None):
         print(f"v4/delib: step_gate_dx={cfg.step_gate_dx} calm_focus={cfg.calm_focus} rand_is={cfg.rand_is:g} gate_drop={cfg.gate_drop:g} (+{d_n:,} weights)", flush=True)
     if cfg.point_mid:
         print(f"v5/reasoning: point_mid=True (+{cfg.d} weights)", flush=True)
-    if cfg.lane_k or cfg.pass_attn or cfg.point_ctx or cfg.aim_mlp:
-        a_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("ares_"))
+    if cfg.lane_k or cfg.pass_attn or cfg.infiloop or cfg.simple_hc or cfg.point_ctx or cfg.aim_mlp:
+        a_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("ares_", "infiloop_", "lb_")))
         c_n = sum(p.numel() for n, p in model.named_parameters() if n == "aimed_ctx")
         m_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("aim_up.", "aim_down.")))
-        print(f"v6/v7/v8/arch: chunk={cfg.chunk} lanes={cfg.lanes} lane_k={cfg.lane_k} pass_attn={cfg.pass_attn} point_ctx={cfg.point_ctx} aim_mlp={cfg.aim_mlp} (+{a_n:,} ares, +{c_n:,} ctx, +{m_n:,} aim_mlp weights)", flush=True)
+        res_tags = []
+        if cfg.simple_hc: res_tags.append("SimpleHC")
+        if cfg.infiloop: res_tags.append(f"InfiLoop(H={cfg.pass_attn_heads})")
+        elif cfg.loopback: res_tags.append(f"Loopback(H={cfg.pass_attn_heads})")
+        elif cfg.pass_attn_heads > 1: res_tags.append(f"MHAR(H={cfg.pass_attn_heads})")
+        r_str = (" [" + "+".join(res_tags) + "]") if res_tags else ""
+        print(f"v6/v7/v8/arch: chunk={cfg.chunk} lanes={cfg.lanes} lane_k={cfg.lane_k} pass_attn={cfg.pass_attn} point_ctx={cfg.point_ctx} aim_mlp={cfg.aim_mlp}{r_str} (+{a_n:,} ares/res, +{c_n:,} ctx, +{m_n:,} aim_mlp weights)", flush=True)
     if cfg.point_pos or cfg.point_rope or cfg.point_span:
         pp_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("aim_pos.", "aim_span.")))
         print(f"v10/v11/v13/point: point={cfg.point} rope={cfg.point_rope} (nope={cfg.point - cfg.point_rope}) pos={cfg.point_pos} span={cfg.point_span} span_mono={cfg.point_span_mono} cap={cfg.point_pos_cap:g} pos_drop={a.point_pos_drop:g} rope_drop={a.point_rope_drop:g} (+{pp_n:,} pos/span weights)", flush=True)
