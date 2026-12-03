@@ -32,6 +32,7 @@ that did not stop (the batches are drawn by their steps, `slm.data.Batches`; opt
 import argparse
 import json
 import math
+import random
 import re
 import time
 from contextlib import nullcontext
@@ -46,7 +47,7 @@ from torch.optim.optimizer import _to_scalar
 from evaluate import ALL_LOOPS, ONE_LOOP, grouped, teacher_forced, teacher_forced_many, text_loss
 from slm.data import Scan, as_tensor, fixed_convs, fixed_stories, loader
 from slm.model import HEAD, SLM, Config, Overlay, grow, load, save
-from slm.stories import Corpus, WikiSheets
+from slm.stories import Corpus, WikiSheets, pairs as story_pairs
 from slm.swap import draw, standing
 import slm.memory as memory
 import slm.tasks as tasks
@@ -1267,21 +1268,41 @@ def main(argv=None, carried=None):
     if stories:
         valid_path = a.stories_eval or (re.sub(r"-train\.json$", "-valid.txt", a.stories) if a.stories.endswith("-train.json") else a.stories.replace("train", "valid"))
         held_stories, story_chars = fixed_stories(Corpus(valid_path), 256, 512, cfg.chunk, tok)
+        print(f"stories validation: {valid_path} ({Path(valid_path).resolve().name}, 256 rows @ 512, {story_chars:,} chars)", flush=True)
     # Each source's held-out text, as training lays its texts out (21 November, D167: --stories-eval is TinyStories' alone, so
     # training never saw how it does on dialogues, instructions or lessons). The --stories-eval file is scored above, whole.
     held_sets, spec = [], a.held if a.held is not None else re.sub(r"-train\.(txt|json)$", "-held.json", a.stories) if a.stories else ""
     assert a.held is None or not spec or Path(spec).exists(), f"no held-out sets at {spec}"
     if spec and spec != a.stories and Path(spec).exists():
         whole = Path(valid_path).resolve() if stories else None
+        max_h_len = max(max(a.lens), 1024)
+        promoted = []
         for name, d in json.loads(Path(spec).read_text()).items():
             f = (Path(spec).parent / d["file"]).resolve()
             if f != whole:
-                d_h, c_h = fixed_stories(Corpus(str(f), d["how"]), a.held_rows, 512, cfg.chunk, tok)
-                if c_h == 0:
-                    d_h, c_h = fixed_stories(Corpus(str(f), d["how"]), a.held_rows, 1024, cfg.chunk, tok)
+                hc = Corpus(str(f), d["how"])
+                h_len = 512
+                if d["how"] in ("qa", "ask", "talk", "code") and max_h_len >= 1024:
+                    sample_lens = []
+                    for si in range(min(len(hc), 32)):
+                        ps_s = story_pairs(random.Random(si), hc[si], d["how"], tok)
+                        if ps_s:
+                            u0, a0 = ps_s[0]
+                            sample_lens.append(1 + len(tok.enc(u0)) + 2 + len(tok.enc(a0)) + 1)
+                    if sample_lens and sum(1 for sl in sample_lens if sl <= 512) < 0.8 * len(sample_lens):
+                        h_len = 1024
+                d_h, c_h = fixed_stories(hc, a.held_rows, h_len, cfg.chunk, tok)
+                ans_rows = int((d_h[0][:, 1] > 0).any(dim=1).sum().item())
+                if (c_h == 0 or ans_rows < int(0.8 * a.held_rows)) and h_len < max_h_len:
+                    h_len = max_h_len
+                    d_h, c_h = fixed_stories(hc, a.held_rows, h_len, cfg.chunk, tok)
+                    ans_rows = int((d_h[0][:, 1] > 0).any(dim=1).sum().item())
                 if c_h > 0:
                     held_sets.append((name, d_h, c_h))
-        print(f"held-out text of {len(held_sets)} sources, {a.held_rows} rows each: {spec}", flush=True)
+                    if h_len > 512 or ans_rows < a.held_rows:
+                        promoted.append(f"{name}@{h_len}({ans_rows}/{a.held_rows}r)")
+        extra_h = f" | long/partial: {', '.join(promoted)}" if promoted else ""
+        print(f"held-out text of {len(held_sets)} sources, {a.held_rows} rows each: {spec}{extra_h}", flush=True)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     t0, seen, lap = time.time(), 0, (time.time(), 0)

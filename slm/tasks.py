@@ -2281,7 +2281,7 @@ def passage(w, apart=None):
     `valued`); in `t_exists` and `t_cond` the pass that matches has what it matches read back
     from the pass before. Which of the two layouts is better is NOT measured."""
     r = w.r
-    is_long = _want_long(w, 0.22 if apart == "who" else 0.20 if apart == "color" else 0.16 if apart else 0.18)
+    is_long = _want_long(w, 0.35 if apart == "who" else 0.32 if apart == "color" else 0.16 if apart else 0.20)
     if (is_long and apart is None and r.random() < 0.22) or (w.long_oow > 0.0 and w.training and not is_long and apart is None and len(w.tok) and r.random() < 0.06):
         # Single-turn multi-fact KV-in-prose bridge: both long (cross-512 / strictly-OOW) AND short in-chunk (fixes v14 in_chunk gap!)
         k_n = r.randint(3, 4) if is_long else r.randint(2, 3)
@@ -2500,7 +2500,7 @@ def passage(w, apart=None):
     if is_long:
         avoid_pas = list(people) + list(things) + list(animals) + list(colors) + list(foods)
         said_w, cmap_p, want_oow_pas, max_p_pas = _wrap_long_sents(
-            w, said, q_toks_est=22, avoid=avoid_pas, allow_oow=True, oow_prob=0.72, scatter=True
+            w, said, q_toks_est=22, avoid=avoid_pas, allow_oow=True, oow_prob=0.80, scatter=True
         )
         cand_pr = " ".join(said_w) + " " + q
         if len(w.tok.enc(cand_pr)) <= max_p_pas:
@@ -2513,7 +2513,7 @@ def passage(w, apart=None):
                 # (teaches retro_bind inverse object->owner "Who has the X?" + adj->noun "What color is the X?" OOW!).
                 cands_fu = [x for x in wh if x[1] != q and x[2] != "it does not say"]
                 r.shuffle(cands_fu)
-                max_fu = 3 if w.left >= 760 else 2
+                max_fu = 3 if w.left >= 700 else 2
                 picked_fu, used_q = [], {q}
                 for pref in ("who ", "what color ", "where "):
                     hit = next((x for x in cands_fu if x[1].startswith(pref) and x[1] not in used_q), None)
@@ -7203,9 +7203,13 @@ def _t_race_mc(w, room):
         if ": " not in prompt[q_start:]:
             continue
         opt_search = prompt.index(": ", q_start) + 2
-        if gold not in prompt[opt_search:]:
+        gold_m = mention(w, 1 + opts.index(gold))
+        if gold_m is not None:
+            opt_at = q_start + gold_m
+        elif gold in prompt[opt_search:]:
+            opt_at = prompt.index(gold, opt_search)
+        else:
             continue
-        opt_at = prompt.index(gold, opt_search)
         g_words = gold.split()
         sp_opt_first = _spot_word(w, prompt, opt_at, g_words[0], strip_cap=False)
         last_w = g_words[-1].rstrip(".,!?") or g_words[-1]
@@ -7305,11 +7309,19 @@ def _t_race_mc(w, room):
                 fq, fopts_t, fgold = qas[qj]
                 fopts = list(fopts_t)
                 r.shuffle(fopts)
-                fpr = f"{fq} which one: {fopts[0]}, {fopts[1]}, {fopts[2]} or {fopts[3]}?"
+                f_pref = f"{fq} which one: "
+                f_seps = ("", ", ", ", ", " or ")
+                f_parts, f_offs, f_cur = [], [], len(f_pref)
+                for _oj, _ot in enumerate(fopts):
+                    f_cur += len(f_seps[_oj])
+                    f_offs.append(f_cur)
+                    f_parts.append(f_seps[_oj] + _ot)
+                    f_cur += len(_ot)
+                fpr = f_pref + "".join(f_parts) + "?"
                 if r.random() < 0.45:
                     w.long_followups.append((fpr, fgold, None, None))
                 else:
-                    f_opt_at = fpr.index(fgold, fpr.index(": ") + 2)
+                    f_opt_at = f_offs[fopts.index(fgold)]
                     fg_ws = fgold.split()
                     fsp0 = _spot_word(w, fpr, f_opt_at, fg_ws[0], strip_cap=False)
                     flw = fg_ws[-1].rstrip(".,!?") or fg_ws[-1]
@@ -7823,8 +7835,16 @@ def t_story_pick(w):
                         w.long_followups.append((fq_str, f_gold, None, None))
                     else:
                         r.shuffle(f_opts)
-                        f_pr = f"{fq_str} which one: {f_opts[0]}, {f_opts[1]}, {f_opts[2]} or {f_opts[3]}?"
-                        f_opt_at = f_pr.index(f_gold, f_pr.index(": ") + 2)
+                        f_pref = f"{fq_str} which one: "
+                        f_seps = ("", ", ", ", ", " or ")
+                        f_parts, f_offs, f_cur = [], [], len(f_pref)
+                        for _oj, _ot in enumerate(f_opts):
+                            f_cur += len(f_seps[_oj])
+                            f_offs.append(f_cur)
+                            f_parts.append(f_seps[_oj] + _ot)
+                            f_cur += len(_ot)
+                        f_pr = f_pref + "".join(f_parts) + "?"
+                        f_opt_at = f_offs[f_opts.index(f_gold)]
                         if fq_t == "what":
                             f_sp0 = _spot_word(w, f_pr, f_opt_at, "a", strip_cap=False)
                             f_sp1 = _spot_word(w, f_pr, f_opt_at + f_gold.rindex(items[alt_i]), items[alt_i], strip_cap=False)
@@ -7884,7 +7904,8 @@ def t_story_pick(w):
         q_head = prompt[q_start:opt_search]
         m_qa = re.search(rf"\b{re.escape(anc_txt)}\b", q_head)
         sp_q_anc = m_qa and _spot_word(w, prompt, q_start + m_qa.start(), anc_txt, strip_cap=anc_is_cap)
-        opt_at = prompt.index(gold, opt_search)
+        gold_m = mention(w, 1 + opts.index(gold))
+        opt_at = (q_start + gold_m) if gold_m is not None else prompt.index(gold, opt_search)
         sp_opt_first = _spot_word(w, prompt, opt_at, gold.split()[0], strip_cap=False)
         ev_tok_in_opt = ev_txt if ev_txt in gold else gold.split()[-1].rstrip(".")
         sp_opt_key = _spot_word(w, prompt, opt_at + gold.rindex(ev_tok_in_opt), ev_tok_in_opt, strip_cap=ev_strip)
@@ -8977,9 +8998,16 @@ def _sheet_pools(w, tok):
     if len(tok):
         ents = tuple(x for x in raw_ents if x in tok and len(tok.enc(x)) == 1 and x != "unknown")
         names = tuple(x for x in raw_names if x.isalpha() and len(x) >= 3 and x in tok and len(tok.enc(x)) == 1)
-        extra_attrs = [x for x in list(_EXTRA_ATTR_NOUNS) + list(tok.plain[250:900])
-                       if x.isalpha() and len(x) >= 3 and x not in _SHEET_ATTR_BAN and len(tok.enc(x)) == 1]
-        attrs = tuple(dict.fromkeys([x for x in ATTRS if len(tok.enc(x)) == 1] + extra_attrs))
+        # Explicit table-order-independent clean attribute/noun pool (avoids tok.plain[250:900] offset drift)
+        cand_attrs = (
+            list(ATTRS) + list(_EXTRA_ATTR_NOUNS) + list(THINGS) + list(FOODS) + list(ANIMALS)
+            + list(T4_ST_ITEMS) + list(T4_ST_PLACES) + list(T4_ROOMS)
+            + list(CHAT_JOBS) + list(CHAT_HOBBIES) + list(CHAT_SUBJS)
+        )
+        attrs = tuple(dict.fromkeys(
+            x for x in cand_attrs
+            if x.isalpha() and len(x) >= 3 and x not in _SHEET_ATTR_BAN and x in tok and len(tok.enc(x)) == 1
+        ))
         anims = tuple(x for x in ANIMALS if x in tok and len(tok.enc(x)) == 1) or tuple(ANIMALS)
     else:
         ents = tuple(x for x in raw_ents if x != "unknown")
@@ -9087,8 +9115,8 @@ def _build_prose_sheet(r, w, tok, max_sheet_toks):
     key_counts = {}
     used_toks = 0
     for si, s in enumerate(subjs):
-        preds = r.sample(range(9), r.randint(4, 6))
-        missing = [p for p in range(9) if p not in preds]
+        preds = r.sample(range(10), r.randint(4, 6))
+        missing = [p for p in range(10) if p not in preds]
         sents = []
         s_pos = []
         s_inv = []
@@ -9153,6 +9181,15 @@ def _build_prose_sheet(r, w, tok, max_sheet_toks):
             sents.append(f"{s} was trained by {mnt} and taught {cnt} students.")
             s_pos.append((f"Who trained {s}?", mnt))
             s_pos.append((f"How many students did {s} teach?", cnt))
+        if 9 in preds:
+            col9 = r.choice(COLORS)
+            th9 = r.choice(THINGS)
+            art9 = "an" if col9[0] in "aeiou" else "a"
+            v9 = r.choice(("has", "owns", "holds", "keeps"))
+            sents.append(f"A {col9} {th9} belonged to {s}." if r.random() < 0.30 else f"{s} {v9} {art9} {col9} {th9}.")
+            s_pos.append((f"What color was {s}'s {th9}?", col9))
+            s_inv.append((("th9_who", th9), r.choice((f"Who has the {th9}?", f"Who owns the {th9}?")), s))
+            s_inv.append((("th9_col", th9), f"What color is the {th9}?", col9))
         para = " ".join(sents)
         pt = len(tok.enc(para)) + 2
         if used_toks + pt > max_sheet_toks:
@@ -9198,6 +9235,8 @@ def _build_prose_sheet(r, w, tok, max_sheet_toks):
                 neg_qas.append((f"What hobby did {s} enjoy?", "it does not say"))
             elif mp == 8:
                 neg_qas.append((f"Who trained {s}?", "it does not say"))
+            elif mp == 9:
+                neg_qas.append((f"What item did {s} own?", "it does not say"))
     r.shuffle(pos_qas)
     r.shuffle(neg_qas)
     head = subjs[0].lower() if (r.random() < 0.55 and (not len(tok) or len(tok.enc(subjs[0].lower())) == 1)) else r.choice(_WIKI_HEADS)

@@ -29,8 +29,11 @@ if str(ROOT / "build/wt-main") not in sys.path and not Path("slm").is_dir():
 
 from slm.model import load
 from slm.stories import Corpus, WikiSheets, marked
-from slm.tasks import ATTRS, COLORS, NAMES, PEOPLE, THINGS, World, pack_sheets
-from slm.tok import ASST, BOS, END, EOT, LOAD, PAD, RES, USER
+from slm.tasks import (
+    ANIMALS, ATTRS, CHAT_HOBBIES, CHAT_JOBS, CHAT_SUBJS, COLORS, FOODS, NAMES, PEOPLE,
+    T4_ROOMS, T4_ST_ITEMS, T4_ST_PLACES, THINGS, World, _EXTRA_ATTR_NOUNS, pack_sheets,
+)
+from slm.tok import ASST, BOS, END, EOT, LOAD, PAD, RES, USER, Vocab
 
 
 def _norm_txt(s):
@@ -71,8 +74,13 @@ def build_kv_cases(tok, n_facts, n_sheets=8, n_ask=10, n_miss=2, seed=42):
             "they", "them", "their", "there", "here", "then", "than", "into", "over", "about", "after", "before",
             "because", "while", "since", "very", "just", "also", "more", "most", "some", "any", "all", "each", "its",
             "his", "her", "our", "your", "she", "him", "you", "one", "two", "out", "off", "too", "yet", "now", "has", "had"}
-    attrs_pool = list(dict.fromkeys([w for w in (list(ATTRS) + list(tok.plain[250:700]))
-                                     if len(tok.enc(w)) == 1 and w.isalpha() and len(w) >= 3 and w not in _ban]))
+    cand_attrs = (
+        list(ATTRS) + list(_EXTRA_ATTR_NOUNS) + list(THINGS) + list(FOODS) + list(ANIMALS)
+        + list(T4_ST_ITEMS) + list(T4_ST_PLACES) + list(T4_ROOMS)
+        + list(CHAT_JOBS) + list(CHAT_HOBBIES) + list(CHAT_SUBJS)
+    )
+    attrs_pool = list(dict.fromkeys([w for w in cand_attrs
+                                     if w in tok and len(tok.enc(w)) == 1 and w.isalpha() and len(w) >= 3 and w not in _ban]))
     for si in range(n_sheets):
         w = World(random.Random(f"sp-kv-{n_facts}-{si}"), 0, tok)
         head = rng.choice(("facts", "notes", "records", "sheet", "roster"))
@@ -142,9 +150,9 @@ def build_wiki_cases(tok, n_sections=24, max_qs=6, seed=77):
     return cands[:n_sections]
 
 
-def build_oov_def_cases(tok, n_sheets=12, n_words=16, n_ask=6, n_miss=2, seed=231):
-    """Build cleared-context sheets of HELD-OUT byte-spelled OOV words paired with 100% in-vocab definitions (D231)."""
-    held = list(WikiSheets.load_oov_defs(tok, "held"))
+def build_oov_def_cases(tok, n_sheets=12, n_words=16, n_ask=6, n_miss=2, seed=231, ref_tok=None):
+    """Build cleared-context sheets of HELD-OUT byte-spelled OOV words paired with in-vocab definitions (D231)."""
+    held = list(WikiSheets.load_common_oov_defs(tok, ref_tok, "held") if ref_tok is not None else WikiSheets.load_oov_defs(tok, "held"))
     if len(held) < n_words + n_miss:
         return []
     rng = random.Random(seed)
@@ -166,11 +174,11 @@ def build_oov_def_cases(tok, n_sheets=12, n_words=16, n_ask=6, n_miss=2, seed=23
     return cases
 
 
-def build_oov_prefix_cases(tok, n_sheets=16, max_words=14, max_ask=5, seed=232):
+def build_oov_prefix_cases(tok, n_sheets=16, max_words=14, max_ask=5, seed=232, ref_tok=None):
     """Build HELD-OUT zero-hint 2-letter prefix OOV dictionary cases (`def_{c0}_{c1}`, D232):
     Turn 0 mentions NO sheet name; every case tests BOTH autonomous `<load>def_{c0}_{c1}<end>` routing AND
     verbatim definition recall + same-prefix absent-word abstention ('it does not say')."""
-    held = list(WikiSheets.load_oov_defs(tok, "held"))
+    held = list(WikiSheets.load_common_oov_defs(tok, ref_tok, "held") if ref_tok is not None else WikiSheets.load_oov_defs(tok, "held"))
     by_p = {}
     for item in held:
         w = item[0]
@@ -299,6 +307,7 @@ def main():
     ap.add_argument("--dev", default="cpu")
     ap.add_argument("--kv-sheets", type=int, default=8)
     ap.add_argument("--wiki-sections", type=int, default=24)
+    ap.add_argument("--common-words", help="optional reference word list to also score a fixed cross-vocab held OOV cohort")
     ap.add_argument("--json", help="optional JSON output path")
     a = ap.parse_args()
 
@@ -352,6 +361,16 @@ def main():
         print(f"    1-sweep: exact={p1['pos_exact']:5.1f}% tok={p1['pos_tok']:5.1f}% nll={p1['pos_nll']:.3f} | unans={p1['neg_exact']}% (nll={p1['neg_nll']})")
         print(f"    4-sweep: exact={p4['pos_exact']:5.1f}% tok={p4['pos_tok']:5.1f}% nll={p4['pos_nll']:.3f} | unans={p4['neg_exact']}% (nll={p4['neg_nll']})")
         print(f"    off    : exact={poff['pos_exact']:5.1f}% tok={poff['pos_tok']:5.1f}% nll={poff['pos_nll']:.3f} (dM_nll_gain: 1s={p1['pos_nll']-poff['pos_nll']:+.3f}, 4s={p4['pos_nll']-poff['pos_nll']:+.3f})")
+
+    if a.common_words and Path(a.common_words).exists():
+        ref_tok = Vocab(Path(a.common_words).read_text(encoding="utf-8").split())
+        ccases = build_oov_def_cases(m.tok, ref_tok=ref_tok)
+        if ccases:
+            c1 = eval_sheet_cases(m, a.dev, ccases, sweeps=1, overlay=True, kind="wiki")
+            c4 = eval_sheet_cases(m, a.dev, ccases, sweeps=4, overlay=True, kind="wiki")
+            res["oov_def_common"] = {"ref": str(a.common_words), "s1": c1, "s4": c4}
+            print(f"\n--- [Fixed Common OOV Cohort vs {Path(a.common_words).name}] ---")
+            print(f"  oov_def_common ({c1['pos_n']} pos / {c1['neg_n']} neg): 1s={c1['pos_exact']:5.1f}% (nll={c1['pos_nll']:.3f}) | 4s={c4['pos_exact']:5.1f}% (nll={c4['pos_nll']:.3f})")
     print(f"\nDone in {time.time() - t0:.1f}s.")
     if a.json:
         Path(a.json).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")

@@ -111,6 +111,9 @@ def draw(idx, said, thoughts, sheets, load_at, words, k, lo, hi, gen, dw, asked_
     it). fixed: (words,) bool, the columns never swapped (a list's endings, `slm.tok.ENDINGS`: "-s" is no word to stand in
     for), or None. All on the batch's device, with no wait for it."""
     (B, T), W, dev = idx.shape, words, idx.device
+    # Every listed plain word (including single-letter a..z entries locked for math/code vars, t_rel_compose 2-slot
+    # name keys, and D231 def_x_y prefixes) is eligible under the standard shown-before-asked rule; only `fixed`
+    # entries (e.g., ENDINGS `-s..-ly`) are exempt.
     col = lambda t: torch.where((t >= VOCAB) & (t < VOCAB + W), t - VOCAB, W)  # a word's column, W for anything else
     c, pos = col(idx), torch.arange(T, device=dev).expand(B, T)
     shown = firsts(B, W, torch.where(said, W, c), pos, dev)  # where the row first shows the word, in its tokens

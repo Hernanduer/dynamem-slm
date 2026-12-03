@@ -34,6 +34,7 @@ from slm.harness import MemFS, Session
 from slm.model import load
 from slm.stories import WikiSheets
 from slm.tasks import PEOPLE, THINGS, World, _oov_format_lines, _oov_task_index, cap, pack_sheets
+from slm.tok import Vocab
 
 
 def _norm(s):
@@ -65,9 +66,9 @@ def _tok_f1(pred, gold):
     return 2 * pr * rc / (pr + rc)
 
 
-def build_held_oov_sets(tok, max_prefixes=16, seed=2312):
+def build_held_oov_sets(tok, max_prefixes=16, seed=2312, ref_tok=None):
     """Build disjoint held-out 2-letter prefix dictionary sheets `def_{c0}_{c1}` (each with >=3 clean held OOV words)."""
-    held = WikiSheets.load_oov_defs(tok, "held")
+    held = WikiSheets.load_common_oov_defs(tok, ref_tok, "held") if ref_tok is not None else WikiSheets.load_oov_defs(tok, "held")
     by_p, prefs, _, _ = _oov_task_index(tok, held)
     rng = random.Random(seed)
     prefs_shuf = list(prefs)
@@ -89,10 +90,10 @@ def build_held_oov_sets(tok, max_prefixes=16, seed=2312):
 
 
 @torch.no_grad()
-def run_probe(model, dev, sweeps=4, n_cases=16, seed=2312, verbose=True):
+def run_probe(model, dev, sweeps=4, n_cases=16, seed=2312, verbose=True, ref_tok=None):
     tok, C = model.tok, model.c.chunk
     rng = random.Random(seed)
-    sheets_meta = build_held_oov_sets(tok, max_prefixes=max(n_cases, 16), seed=seed)
+    sheets_meta = build_held_oov_sets(tok, max_prefixes=max(n_cases, 16), seed=seed, ref_tok=ref_tok)
     sets = {}
     for sm in sheets_meta:
         sh = torch.tensor(pack_sheets([sm["txt"]], C, tok), dtype=torch.long, device=dev)
@@ -255,12 +256,15 @@ def main():
     ap.add_argument("--dev", default="cpu")
     ap.add_argument("--sweeps", type=int, default=4)
     ap.add_argument("--n", type=int, default=16)
+    ap.add_argument("--common-words", help="optional reference word list to score the fixed cross-vocab held OOV intersection")
     ap.add_argument("--json", help="optional JSON output path")
     a = ap.parse_args()
     t0 = time.time()
     m = load(a.ckpt, a.dev).eval()
-    print(f"=== HELD-OUT OOV-IN-TASK REASONING PROBE (D231 Phase 2): {a.ckpt} ({m.n_params():,} base, sweeps={a.sweeps}, dev={a.dev}) ===")
-    res = run_probe(m, a.dev, sweeps=a.sweeps, n_cases=a.n)
+    ref_tok = Vocab(Path(a.common_words).read_text(encoding="utf-8").split()) if (a.common_words and Path(a.common_words).exists()) else None
+    tag = f" [common vs {Path(a.common_words).name}]" if ref_tok is not None else ""
+    print(f"=== HELD-OUT OOV-IN-TASK REASONING PROBE (D231 Phase 2): {a.ckpt} ({m.n_params():,} base, sweeps={a.sweeps}, dev={a.dev}){tag} ===")
+    res = run_probe(m, a.dev, sweeps=a.sweeps, n_cases=a.n, ref_tok=ref_tok)
     print(f"\nDone in {time.time() - t0:.1f}s.")
     if a.json:
         Path(a.json).write_text(json.dumps({"ckpt": str(a.ckpt), "params": m.n_params(), "sweeps": a.sweeps, "results": res}, indent=2) + "\n")

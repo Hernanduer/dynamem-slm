@@ -172,8 +172,9 @@ class Corpus:
     """Random access to the stories of one file, or a zero-copy JSON composite manifest of multiple files/ranges.
     The index of story offsets is built on first use and kept next to each `.txt` file."""
 
-    def __init__(self, path, how=None):
+    def __init__(self, path, how=None, preserve_indent=False):
         self.path, self._map, self.how = path, None, how  # how: every text given so (`given`), else by its part
+        self.preserve_indent = bool(preserve_indent or how == "code")
         self._parts = self._ends = self._draw = self._files = None
         self._chat_idx = self._chat_draw = None
         if str(path).endswith(".json"):
@@ -185,9 +186,11 @@ class Corpus:
             any_chat_tag = any(p.get("chat") for p in spec["parts"])
             for k_i, p in enumerate(spec["parts"]):
                 fp = p["file"] if os.path.isabs(p["file"]) else os.path.normpath(os.path.join(base, p["file"]))
-                if fp not in files:
-                    files[fp] = Corpus(fp)
-                c = files[fp]
+                keep_ind = bool(p.get("preserve_indent") or p.get("how") == "code")
+                fkey = (fp, True) if keep_ind else fp
+                if fkey not in files:
+                    files[fkey] = Corpus(fp, preserve_indent=keep_ind)
+                c = files[fkey]
                 lo = int(p.get("start", 0))
                 hi = int(p.get("end", len(c) - 1))
                 assert 0 <= lo < hi <= len(c), (fp, lo, hi, len(c))
@@ -196,8 +199,11 @@ class Corpus:
                 w_p = float(p["share"]) / float(p["tok_per_text"])
                 acc += w_p
                 draw.append(acc)
-                parts.append({"name": p.get("name", ""), "file": fp, "start": lo, "len": hi - lo, "how": p["how"], "chat": bool(p.get("chat"))})
-                if p.get("chat") if any_chat_tag else (p["how"] in ("qa", "ask", "talk")):
+                parts.append({
+                    "name": p.get("name", ""), "file": fp, "fkey": fkey, "start": lo, "len": hi - lo,
+                    "how": p["how"], "chat": bool(p.get("chat")), "preserve_indent": keep_ind,
+                })
+                if p.get("chat") if any_chat_tag else (p["how"] in ("qa", "ask", "talk", "code")):
                     c_acc += w_p
                     chat_idx.append(k_i)
                     chat_draw.append(c_acc)
@@ -226,11 +232,18 @@ class Corpus:
             k = bisect.bisect_right(self._ends, i)
             base = self._ends[k - 1] if k else 0
             p = self._parts[k]
-            return self._files[p["file"]][p["start"] + (i - base)]
+            return self._files[p["fkey"]][p["start"] + (i - base)]
         if self._map is None:
             with open(self.path, "rb") as f:
                 self._map = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         text = self._map[self.cuts[i]:self.cuts[i + 1]].decode("utf-8", "replace").replace(END.decode(), "")
+        if self.preserve_indent:
+            lines = [line.translate(TIDY).rstrip() for line in text.replace("\r\n", "\n").split("\n")]
+            while lines and not lines[0]:
+                lines.pop(0)
+            while lines and not lines[-1]:
+                lines.pop()
+            return "\n".join(lines)
         return "\n".join(filter(None, (" ".join(line.split()) for line in text.translate(TIDY).split("\n"))))
 
 
@@ -302,22 +315,48 @@ def chat_turns(r, corpus, max_toks, tok, max_turns=3):
 
 
 def story_conv(r, corpus, max_len, tok):
-    """Open text as turns, filling max_len tokens; the last one is cut off where the room ends. A story (a page, a lesson,
-    a text of lines) is one turn; a dialogue is a turn for every two of its lines and an instruction a turn of its own
-    (`pairs`)."""
+    """Open text as turns, filling max_len tokens. Prose (`story`, `page`, `lesson`, `lines`) keeps prefix
+    truncation where room ends; scored QA/chat/code (`qa`, `ask`, `talk`, `code`) packs complete turns so
+    prompts and gold replies are not silently clipped mid-turn once at least one turn fits."""
     turns, n = [], 1
-    while n < max_len - 8:
+    misses, fallback = 0, None
+    while n < max_len - 8 and misses < 16:
         text = ""
         while not text:
             i = pick(r, corpus)
             text = corpus[i]
-        for prompt, text in pairs(r, text, given(corpus, i), tok):
+        how = given(corpus, i)
+        is_qa = how in ("qa", "ask", "talk", "code")
+        added = False
+        for prompt, ans in pairs(r, text, how, tok):
             if n >= max_len - 8:
                 break
-            head, tail = [USER] + tok.enc(prompt) + [ASST], tok.enc(text) + [EOT]
-            toks = (head + tail)[:max_len - n]
-            turns.append(Turn(STORY, prompt, text, toks, ([0] * len(head) + [1] * len(tail))[:len(toks)], {}, {}, []))
+            head, tail = [USER] + tok.enc(prompt) + [ASST], tok.enc(ans) + [EOT]
+            full = head + tail
+            room = max_len - n
+            if is_qa and len(full) > room:
+                if turns:
+                    break
+                if fallback is None:
+                    fallback = (prompt, ans, head, tail)
+                # If even the first turn exceeds `max_len - 1`, try another draw first;
+                # only accept a clipped QA turn if no shorter turn exists in the corpus.
+                if len(head) >= room or misses < 6:
+                    break
+            toks = full[:room]
+            turns.append(Turn(STORY, prompt, ans, toks, ([0] * len(head) + [1] * len(tail))[:len(toks)], {}, {}, []))
             n += len(toks)
+            added = True
+        if added:
+            misses = 0
+        else:
+            misses += 1
+            if turns and misses >= 4:
+                break
+    if not turns and fallback is not None:
+        prompt, ans, head, tail = fallback
+        toks = (head + tail)[:max_len - 1]
+        turns.append(Turn(STORY, prompt, ans, toks, ([0] * len(head) + [1] * len(tail))[:len(toks)], {}, {}, []))
     return Conv(turns, {}, {}, tok)
 
 
@@ -348,9 +387,17 @@ class WikiSheets:
         self.oov_defs = tuple(oov_defs)        # Clean byte-spelled OOV words w/ 100% in-vocab defs: (word, pos, defn)
 
     @classmethod
-    def load_oov_defs(cls, tok, split="train", path=None):
-        """Load clean non-inflection OOV words (spelled letter-by-letter by `tok`) with 100% in-vocab definitions
-        from SimpleWiktionary (`data/dict/simplewiktionary/defs.tsv`), deterministically split 85% train / 15% held."""
+    def load_oov_defs(cls, tok, split="train", path=None, allow_self=True):
+        """Load clean non-inflection OOV words (strictly byte-spelled by `tok`, no stem+ending split) with
+        in-vocabulary definitions from SimpleWiktionary (`data/dict/simplewiktionary/defs.tsv`), deterministically
+        split 85% train / 15% held.
+
+        Contract:
+          - Every non-headword alphabetic run in the definition must encode with ZERO raw letter bytes under
+            `tok.enc()` (accepting valid stem+ending inflections while rejecting all other OOV words).
+          - When `allow_self=True` (default, since ~95% of SimpleWiktionary definitions begin `"A <word> is..."`),
+            self-mentions of the headword `w` itself inside its definition are explicitly allowed; set
+            `allow_self=False` to require 0 raw letter bytes across the entire definition including self-mentions."""
         if not len(tok):
             return ()
         cands = ([Path(path)] if path else [
@@ -361,6 +408,20 @@ class WikiSheets:
         if src is None:
             return ()
         vset = set(tok.words)
+        ok_cache = {}
+
+        def _def_word_ok(wd):
+            hit = ok_cache.get(wd)
+            if hit is not None:
+                return hit
+            if wd in _OOV_SHORT_OK:
+                ok_cache[wd] = True
+                return True
+            ids = tok.enc(wd)
+            ok = bool(ids) and all(t >= VOCAB for t in ids)
+            ok_cache[wd] = ok
+            return ok
+
         seen = set()
         out = []
         for line in src.read_text(errors="ignore").splitlines():
@@ -379,16 +440,26 @@ class WikiSheets:
             d1 = re.split(r"(?<=[.!?])\s+", d)[0].strip().strip('" ')
             if not (18 <= len(d1) <= 105) or not d1.endswith("."):
                 continue
-            words_d = [t.strip(".,;:()?!\"'-").lower() for t in d1.split() if any(c.isalpha() for c in t)]
+            words_d = re.findall(r"[A-Za-z]+", d1)
             if len(words_d) < 4:
                 continue
-            if not all(wd == w or wd in vset or wd in _OOV_SHORT_OK for wd in words_d):
+            if not allow_self and any(wd.lower() == w for wd in words_d):
+                continue
+            if not all((allow_self and wd.lower() == w) or _def_word_ok(wd.lower()) for wd in words_d):
                 continue
             seen.add(w)
             h = int.from_bytes(hashlib.blake2b(b"slm-oovdef-v1:" + w.encode(), digest_size=4).digest(), "big") % 100
             if (split == "train" and h < 85) or (split == "held" and h >= 85) or split == "all":
                 out.append((w, pos, d1))
         return tuple(out)
+
+    @classmethod
+    def load_common_oov_defs(cls, tok, ref_tok, split="held", path=None, allow_self=True):
+        """Return the fixed intersection of held/train OOV definitions valid under BOTH `tok` and `ref_tok`
+        so cross-vocabulary comparisons can score an identical cohort alongside vocab-specific coverage."""
+        a = cls.load_oov_defs(tok, split=split, path=path, allow_self=allow_self)
+        b_words = {w for w, _, _ in cls.load_oov_defs(ref_tok, split=split, path=path, allow_self=allow_self)}
+        return tuple(x for x in a if x[0] in b_words)
 
     def __len__(self):
         return len(self.items)
@@ -474,7 +545,7 @@ class WikiSheets:
             extra_items = []
             for p in parts:
                 nm = p.get("name", "").lower()
-                c = corpus._files[p["file"]]
+                c = corpus._files[p.get("fkey", p["file"])]
                 lo, hi = p["start"], p["start"] + p["len"]
                 if "squad" in nm:
                     wiki_items.extend(cls._build_from_range(c, lo, hi, tok, max_chars=1500, ordered=False))
