@@ -1276,7 +1276,11 @@ def main(argv=None, carried=None):
         for name, d in json.loads(Path(spec).read_text()).items():
             f = (Path(spec).parent / d["file"]).resolve()
             if f != whole:
-                held_sets.append((name, *fixed_stories(Corpus(str(f), d["how"]), a.held_rows, 512, cfg.chunk, tok)))
+                d_h, c_h = fixed_stories(Corpus(str(f), d["how"]), a.held_rows, 512, cfg.chunk, tok)
+                if c_h == 0:
+                    d_h, c_h = fixed_stories(Corpus(str(f), d["how"]), a.held_rows, 1024, cfg.chunk, tok)
+                if c_h > 0:
+                    held_sets.append((name, d_h, c_h))
         print(f"held-out text of {len(held_sets)} sources, {a.held_rows} rows each: {spec}", flush=True)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
