@@ -441,8 +441,9 @@ def test_existing_cots_compatibility_and_dual_mode_signed_bias():
         opt.step()
     with torch.no_grad():
         vb = m2._aim_vis_bias(hq_both, vis, torch.float32)
-        assert vb[0, 0, 5].item() > 1.5, f"revisit boost too weak: {vb[0, 0, 5].item()}"
-        assert vb[1, 0, 5].item() < -2.0, f"avoid penalty too weak: {vb[1, 0, 5].item()}"
+        assert m2.c.point_vis_cap == 1.0
+        assert 0.9 < vb[0, 0, 5].item() <= 1.0, f"revisit boost out of calibrated cap=1.0 range: {vb[0, 0, 5].item()}"
+        assert -1.0 <= vb[1, 0, 5].item() < -0.9, f"avoid penalty out of calibrated cap=1.0 range: {vb[1, 0, 5].item()}"
         assert vb[0, 0, 10].item() == 0.0 and vb[1, 0, 10].item() == 0.0
 
 

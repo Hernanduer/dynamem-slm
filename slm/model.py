@@ -219,7 +219,7 @@ class Config:
     point_span: bool = False    # query-conditioned 8-band log+linear span-length bias on `w - first` in `score[:, 1]` (+8*d+8 weights, exact 0.0 at init)
     point_span_mono: bool = False  # v13: non-oscillating multi-scale decaying basis for `aim_span` (+0 extra weights; eliminates Fourier rebound at d=64..128)
     point_vis: bool = False     # v23: 2-channel signed query-conditioned visited-span pointer bias [v_prev, v_hist] (+4*d+4 weights, exact 0.0 at init)
-    point_vis_cap: float = 3.0  # v23: tanh soft clamp on `_aim_vis_bias` (3.0 = legacy E206-E208 default; 1.0 = calibrated tie-breaker cap)
+    point_vis_cap: float = 1.0  # v23/v25: tanh soft clamp on `_aim_vis_bias` (1.0 = calibrated tie-breaker cap; 3.0 = legacy E206-E208)
     lex_ent: int = 0            # v14: pre-loop signed-CountSketch lexical entity overlay size K (0 = off; 1024 -> +37,444 base weights, exact 0.0 at init)
     retro_bind: int = 0         # v17 (D230): causal retrospective pointer-gathered dM binder head dim (0 = off; 64 -> +55,617 base weights)
     retro_heads: int = 1        # v18 (D235): number of independent retrospective pointer heads (1 = v17 default; 2 x 64 -> +55,617 over v17)

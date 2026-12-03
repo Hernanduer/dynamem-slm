@@ -487,9 +487,9 @@ def main(argv=None, carried=None):
     ap.add_argument("--colab", action="store_true",
                     help="Colab GPU runtime preset (D218): defaults --batch-tokens 49152, --lr 2e-3, --swap 128 (with split table), "
                          "--workers 8, --compile-workers 8, --gpu-gb 48; explicit CLI flags still override")
-    ap.add_argument("--steps", type=int, default=26000,
-                    help="the steps the schedule is laid out for: the first stage, the second, and the rate's fall at the end of it "
-                         "(D164: 14,000 + 8,000 + 4,000). --stop-at ends a run before it; --start-step carries one on")
+    ap.add_argument("--steps", type=int, default=40000,
+                    help="the steps the schedule is laid out for: the first stage (capped at 14,000 by default), the second, and the rate's "
+                         "fall at the end of it (D248: 14,000 + 19,846 + 6,154 = 40,000). --stop-at ends a run before it; --start-step carries one on")
     ap.add_argument("--batch-tokens", type=int, default=None, help="tokens per batch (default: 24576 locally, 49152 with --colab)")
     ap.add_argument("--lens", type=int, nargs="+", default=[512, 1024, 2048, 4096],
                     help="conversation lengths in tokens, one drawn per batch; multiples of the chunk size")
@@ -618,11 +618,10 @@ def main(argv=None, carried=None):
                     help="the most steps a chain of thought has in the data of the second stage (slm.tasks.REACH); what bounds a chain "
                          "then is the room of a question (about 20 steps). 0 = one stage: chains of up to 7 steps. Default: 24 where the "
                          "model has a cap above its 8 passes, else 0")
-    ap.add_argument("--reach-from", type=float, default=7 / 13,
-                    help="the share of --steps after which the second stage begins (default 7/13: step 14,000 of 26,000, D164). Until "
-                         "then the data is the first stage's, on which the loop is learned, and p_seq's curriculum runs (`curriculum`). "
-                         "A run started from a checkpoint without --start-step is a fine-tune of a model that has the loop: it is the "
-                         "second stage from its first step")
+    ap.add_argument("--reach-from", type=float, default=None,
+                    help="the share of --steps after which the second stage begins (default: min(14000, round(7/13 * --steps)) so long 32k-40k "
+                         "runs keep Stage 1 at 14k and spend extra budget in Stage 2, D248; explicit --reach-from overrides without cap). "
+                         "A run started from a checkpoint without --start-step is a fine-tune: it is in the second stage from step 1")
     ap.add_argument("--second-at", type=int, help="the step after which the second stage begins, in place of --reach-from's share")
     ap.add_argument("--fall", type=int, help="the steps at the end of --steps over which the rate falls in a line to --floor of --lr. "
                                              "Default: 2/13 of --steps (4,000 of 26,000, D164); a fine-tune's, the last 20%% of its "
@@ -720,7 +719,7 @@ def main(argv=None, carried=None):
                     help="U2(c): with --silent-on, force this share of explored produced task tokens through all N silent passes")
     # U1-H (N334): observable pass-0 entropy exploration + calm-only PonderNet on open text (off unless given).
     ap.add_argument("--ponder-calm", type=float, metavar="BETA",
-                    help="U1-H: PonderNet price (nats/pass) on calm/open-text tokens (task halt untouched); 0: off")
+                    help="U1-H: PonderNet price (nats/pass) on calm/open-text tokens (task halt untouched); default 0.005 when --explore-ent > 0 on a new model, else 0 (off)")
     ap.add_argument("--explore-ent", type=float, metavar="SHARE",
                     help="U1-H: on open-text batches, force the top SHARE highest pass-0 entropy H(p0) tokens through passes 1..2")
     ap.add_argument("--explore-rand", type=float, metavar="SHARE",
@@ -792,7 +791,7 @@ def main(argv=None, carried=None):
     ap.add_argument("--point-vis", action=argparse.BooleanOptionalAction, default=None,
                     help="v23: 2-channel signed query-conditioned visited-span pointer bias [v_prev, v_hist] (+4*d+4 weights, exact 0.0 at init)")
     ap.add_argument("--point-vis-cap", type=float, default=None, metavar="CAP",
-                    help="v23: tanh soft clamp on `_aim_vis_bias` (default 3.0 legacy; 1.0 calibrated tie-breaker cap)")
+                    help="v23/v25: tanh soft clamp on `_aim_vis_bias` (default 1.0 calibrated tie-breaker cap)")
     ap.add_argument("--lex-ent", type=int, metavar="K", default=None,
                     help="v14: pre-loop signed-CountSketch lexical entity overlay size K (0 = off; 1024 = +37,444 base weights at d=192, dv=64, exact 0.0 at init)")
     ap.add_argument("--lex-ent-stage2", action=argparse.BooleanOptionalAction, default=True,
@@ -824,7 +823,7 @@ def main(argv=None, carried=None):
     ap.add_argument("--mem-read-heads", type=int, default=None, metavar="H",
                     help="v19: parallel dM read query heads (default 1; 2 = +q_extra/+o_extra decoupled read head, zero write gate)")
     ap.add_argument("--multi-sweep", action="store_true",
-                    help="v19: train sheet `compact_sets` across sweeps in {1 (85%), 2 (10%), 4 (5%)} (reuses `plan`, +0 weights)")
+                    help="v19/v26: train sheet `compact_sets` across sweeps in {1 (75%), 2 (12.5%), 4 (12.5%)} (reuses `plan`, +0 weights)")
     ap.add_argument("--swa-cooldown", action="store_true",
                     help="Stage-3 SWA (N370): accumulate CPU weight average over the second half of cooldown (steps - fall//2 .. steps) into OUT/swa/")
     ap.add_argument("--swa-from", type=int, default=0, metavar="STEP",
@@ -867,8 +866,13 @@ def main(argv=None, carried=None):
     assert not a.reach or STEPS < a.reach < cap, "--reach is the longest chain of the second stage: more than 7 steps, and the cap has to be above it (--cap)"
     expand = 4096 if a.expand is None else a.expand
     # The second stage: longer chains, the read inside a chunk. A fine-tune is in it from the start, and so is a run carried on past
-    # where it begins. The learning rate falls over the last `fall` steps (`wsd`).
-    second_at = round(a.reach_from * a.steps) if a.second_at is None else a.second_at
+    # where it begins. Default Stage-1 length caps at 14,000 steps (D248) so 32k-40k runs spend extra budget in Stage 2.
+    if a.second_at is not None:
+        second_at = a.second_at
+    elif a.reach_from is not None:
+        second_at = round(a.reach_from * a.steps)
+    else:
+        second_at = min(14000, round((7 / 13) * a.steps))
     tune, second, fall = stages(a.resume, a.start_step, a.steps, second_at, a.fall)
     assert 0 <= fall <= a.steps and 0 < a.floor <= 1, "--fall: at most --steps; --floor: in (0, 1]"
     if a.warmup is None:
@@ -907,6 +911,8 @@ def main(argv=None, carried=None):
                  "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono", "point_vis", "point_vis_cap", "lex_ent", "retro_bind", "retro_heads", "dv", "mem_read_heads"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
+    if not old and a.ponder_calm is None and cfg.explore_ent > 0:
+        cfg.ponder_calm = 0.005
     assert cfg.chunk >= 16 and all(L % cfg.chunk == 0 for L in a.lens), f"--chunk ({cfg.chunk}) must divide every length in --lens ({a.lens})"
     assert cfg.retro_bind == 0 or (cfg.retro_bind > 0 and cfg.retro_bind % 8 == 0 and cfg.retro_bind <= 128), \
         f"--retro-bind ({cfg.retro_bind}) must be 0 or a multiple of 8 in [8, 128]"
