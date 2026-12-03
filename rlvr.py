@@ -170,6 +170,7 @@ def main(argv=None):
                     help="optional token-accuracy partial credit on wrong turns (0 = pure binary verifiable EM)")
     ap.add_argument("--clip-eps", type=float, default=0.2, help="PPO/GRPO ratio clip epsilon")
     ap.add_argument("--kl", type=float, default=0.05, help="Schulman k3 KL penalty weight against frozen initial checkpoint")
+    ap.add_argument("--kl-clip", type=float, default=2.0, help="C1-linearize positive Schulman k3 KL tail above this log-ratio (0 = unclamped up to 10)")
     ap.add_argument("--answer", type=float, default=0.05, help="coda answer CE weight on exact-match rollouts (0 = off)")
     ap.add_argument("--answer-pos-only", action="store_true", help="only apply --answer CE on positive-advantage right rollouts")
     ap.add_argument("--lr", type=float, default=2e-5, help="AdamW learning rate")
@@ -239,7 +240,7 @@ def main(argv=None):
         f"RLVR (GRPO): resume={a.resume} ({model.n_params():,} base) -> {out} on {dev}{freeze_msg}\n"
         f"  tasks={','.join(names)} | K={a.K} convs={a.convs} (micro={a.micro}) len={a.len} reach={a.reach} cap={cap or model.c.top} epochs={a.epochs} compile={a.compile and dev == 'cuda'}\n"
         f"  temp={a.temp} stop_temp={stop_temp} says_temp={says_temp} top_k={a.top_k} alpha={a.alpha} most={a.most} gated={a.gated} scale={a.scale}\n"
-        f"  clip={a.clip_eps} kl={a.kl} answer={a.answer} lr={a.lr:.1e} steps={a.steps} swa_from={swa_from}/{swa_every}"
+        f"  clip={a.clip_eps} kl={a.kl} (kl_clip={a.kl_clip}) answer={a.answer} lr={a.lr:.1e} steps={a.steps} swa_from={swa_from}/{swa_every}"
         + (f" | sft_every={a.sft_every} w={a.sft_weight}" if a.sft_every > 0 else ""),
         flush=True,
     )
@@ -311,7 +312,7 @@ def main(argv=None):
                     with cast():
                         loss, info = grpo_loss(
                             model, sub, temp=a.temp, stop_temp=stop_temp, says_temp=says_temp, thr=a.thr, top_k=a.top_k,
-                            clip_eps=a.clip_eps, kl_beta=a.kl / n_micro, answer_weight=a.answer / n_micro,
+                            clip_eps=a.clip_eps, kl_beta=a.kl / n_micro, kl_clip=a.kl_clip, answer_weight=a.answer / n_micro,
                             answer_pos_only=a.answer_pos_only, on_policy=(ep == 0), cap=cap,
                         )
                     if ep0_parts is not None:

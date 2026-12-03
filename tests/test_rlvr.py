@@ -363,3 +363,45 @@ def test_beyond_compaction_sft_loss_and_grads_exact_fp64():
     assert set(g_cmp.keys()) == set(g_ref.keys())
     max_gdiff = max(float((g_cmp[n] - g_ref[n]).abs().max()) for n in g_ref)
     assert max_gdiff < 1e-11, f"SFT grad max diff under compaction: {max_gdiff}"
+
+
+def test_grpo_kl_tail_clamp():
+    """C1-linearized Schulman k3 KL tail must match exact k3 inside [-10, kl_clip] and tame +10 outlier spikes."""
+    m = _make_model(seed=131, double=True, low_halt=True)
+    conv, sheets, load_at = make_questions(
+        2, seed="rltest", tok=BYTES, max_len=96, chunk=32, names=("add", "chain"), reach=6, long_oow=0.0
+    )
+    m.eval()
+    tr, _ = rollout_tf(m, conv, sheets, load_at, K=2, temp=0.8, stop_temp=0.8, seed=91)
+    dm = tr.mine & (tr.old_per != 0.0)
+    pts = dm.nonzero()
+    assert len(pts) >= 4
+    tr.adv = torch.zeros_like(tr.adv)
+
+    # 1. Small shift (diff = +0.5 <= kl_clip=2.0): exact match to unclamped Schulman k3
+    tr.ref_per = tr.old_per.clone()
+    tr.ref_per[dm] = tr.old_per[dm] + 0.5
+    _, info_cl = grpo_loss(m, tr, temp=0.8, stop_temp=0.8, kl_beta=0.1, kl_clip=2.0)
+    _, info_raw = grpo_loss(m, tr, temp=0.8, stop_temp=0.8, kl_beta=0.1, kl_clip=0.0)
+    assert abs(info_cl["kl"] - info_raw["kl"]) < 1e-7
+    assert info_cl["kl_clip_frac"] == 0.0
+
+    # 2. Single +10.0 outlier position: raw k3 explodes (exp(10) ~= 22,015 / N), clamped stays bounded & smooth
+    tr.ref_per = tr.old_per.clone()
+    b0, t0 = int(pts[0, 0]), int(pts[0, 1])
+    tr.ref_per[b0, t0] = tr.old_per[b0, t0] + 10.0
+
+    m.train()
+    m.zero_grad(set_to_none=True)
+    loss_cl, info_cl = grpo_loss(m, tr, temp=0.8, stop_temp=0.8, kl_beta=0.1, kl_clip=2.0)
+    loss_cl.backward()
+    g_cl = sum(float(p.grad.abs().sum()) for p in m.parameters() if p.grad is not None)
+
+    m.zero_grad(set_to_none=True)
+    _, info_raw = grpo_loss(m, tr, temp=0.8, stop_temp=0.8, kl_beta=0.1, kl_clip=0.0)
+
+    n_dm = int(dm.sum().item())
+    assert info_raw["kl"] > 20000.0 / n_dm
+    assert info_cl["kl"] < 60.0 / n_dm, f"clamped outlier kl still too large: {info_cl['kl']}"
+    assert info_cl["kl_clip_frac"] > 0.0
+    assert g_cl > 0.0 and torch.isfinite(loss_cl)

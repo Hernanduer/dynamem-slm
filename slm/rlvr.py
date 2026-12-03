@@ -22,6 +22,7 @@ Provides:
 """
 from collections import Counter
 from dataclasses import dataclass
+import math
 import random
 import time
 
@@ -895,14 +896,19 @@ def rollout_tf(model, conv, sheets=None, load_at=None, K=4, temp=0.7, stop_temp=
 
 
 def grpo_loss(model, tr, temp, stop_temp=None, says_temp=None, thr=0.5, top_k=0,
-              clip_eps=0.2, kl_beta=0.0, answer_weight=0.0, answer_pos_only=False, on_policy=False, cap=None):
+              clip_eps=0.2, kl_beta=0.0, kl_clip=2.0, answer_weight=0.0, answer_pos_only=False, on_policy=False, cap=None):
     """Compute GRPO/PPO clipped surrogate + optional Schulman k3 KL penalty + optional coda answer CE.
 
     When `on_policy=True` (epoch 0 / single-epoch GRPO), uses `per.detach()` as `old_per` so BF16
     Triton-vs-PyTorch rollout/replay rounding never causes spurious ratio clipping, while keeping
     exact unbiased policy gradient `-A * d(per)/d(theta)`.
 
-    Returns `(total_loss, info_dict)` where `info_dict` contains `pg`, `kl`, `ans`, `clip_frac`, `missed`, `per`.
+    When `kl_clip > 0`, the positive Schulman k3 tail (`diff = ref - cur > kl_clip`) is C1-linearized
+    with continuous slope `exp(kl_clip) - 1`, preserving exact k3 on `[-10, kl_clip]` while preventing
+    rare high-ratio tail draws from exploding `kl` and gradients by `exp(10) ~= 22,000x`.
+
+    Returns `(total_loss, info_dict)` where `info_dict` contains `pg`, `kl`, `kl_clip_frac`, `ans`,
+    `clip_frac`, `missed`, `per`.
     """
     per, missed, ce, _ = replay(
         model, tr, temp, stop_temp=stop_temp, says_temp=says_temp, thr=thr, top_k=top_k,
@@ -925,12 +931,21 @@ def grpo_loss(model, tr, temp, stop_temp=None, says_temp=None, thr=0.5, top_k=0,
         clip_frac = 0.0
 
     kl = per.new_zeros(())
+    kl_clip_frac = 0.0
     if kl_beta > 0.0 and tr.ref_per is not None:
-        # Unbiased non-negative Schulman k3 KL estimator on drawn positions: exp(ref - cur) - (ref - cur) - 1
+        # Unbiased non-negative Schulman k3 KL estimator on drawn positions: exp(ref - cur) - (ref - cur) - 1.
+        # C1-linearize above `kl_clip` so single rare tail draws keep bounded slope instead of exp(10) blowups.
         dm = tr.mine & (tr.old_per != 0.0)
         if dm.any():
             diff = (tr.ref_per[dm].to(per.dtype) - per[dm]).clamp(-10.0, 10.0)
-            kl = (torch.exp(diff) - diff - 1.0).mean()
+            if kl_clip is not None and kl_clip > 0.0:
+                c_kl = float(kl_clip)
+                d_lo = diff.clamp(max=c_kl)
+                k3 = (torch.exp(d_lo) - d_lo - 1.0) + (math.exp(c_kl) - 1.0) * (diff - d_lo)
+                kl_clip_frac = float((diff > c_kl).float().mean().item())
+            else:
+                k3 = torch.exp(diff) - diff - 1.0
+            kl = k3.mean()
 
     total = pg + kl_beta * kl
     ans_val = 0.0
@@ -941,6 +956,7 @@ def grpo_loss(model, tr, temp, stop_temp=None, says_temp=None, thr=0.5, top_k=0,
     return total, {
         "pg": float(pg.detach().item()),
         "kl": float(kl.detach().item()),
+        "kl_clip_frac": kl_clip_frac,
         "ans": ans_val,
         "clip_frac": clip_frac,
         "missed": missed,
