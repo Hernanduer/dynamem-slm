@@ -105,3 +105,50 @@ def topk_bf16(scores: torch.Tensor, k: int):
     s2 = scores.reshape(-1, scores.shape[-1]).contiguous()
     v, i = _topk_bf16_op(s2, k)
     return v.view(*lead, k), i.view(*lead, k)
+
+
+@torch.library.custom_op("slm::top_tiled_bf16", mutates_args=())
+def _top_tiled_bf16_op(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Row-tiled `(q2 @ Rt).topk(k)` reusing one `(block, K)` L2-resident bf16 score buffer (`block=4096` -> 32 MiB at K=4096).
+    Eliminates the full `(N, K)` HBM spike (384 MiB at N=49,152, K=4096) with bit-exact outputs, zero copy into output slices,
+    single-launch fast path when `N <= block`, and `fullgraph=True` `torch.compile` safety with no symbolic-size graph guards."""
+    N = q2.shape[0]
+    K = Rt.shape[1]
+    top_v = torch.empty((N, k), dtype=q2.dtype, device=q2.device)
+    top_i = torch.empty((N, k), dtype=torch.int64, device=q2.device)
+    if N == 0:
+        return top_v, top_i
+    k_pad = 32 if k <= 32 else 64
+    kw = {"num_warps": 8} if K >= 8192 else ({"num_warps": 4, "maxnreg": 128} if K == 4096 else {"num_warps": 4})
+    if N <= block:
+        sc = torch.mm(q2, Rt)
+        _topk_2hist_kernel[(N,)](sc, top_v, top_i, sc.stride(0), K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, **kw)
+        return top_v, top_i
+    buf = torch.empty((block, K), dtype=q2.dtype, device=q2.device)
+    stride_n = buf.stride(0)
+    for s in range(0, N, block):
+        e = min(s + block, N)
+        m = e - s
+        torch.mm(q2[s:e], Rt, out=buf[:m])
+        _topk_2hist_kernel[(m,)](buf, top_v[s:e], top_i[s:e], stride_n, K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, **kw)
+    return top_v, top_i
+
+
+@_top_tiled_bf16_op.register_fake
+def _(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -> tuple[torch.Tensor, torch.Tensor]:
+    N = q2.shape[0]
+    return q2.new_empty((N, k)), q2.new_empty((N, k), dtype=torch.int64)
+
+
+def can_triton_top_tiled(q: torch.Tensor, R: torch.Tensor, k: int) -> bool:
+    K = R.shape[0]
+    return (q.is_cuda and q.dtype == torch.bfloat16 and 0 < k <= 64 and K in (1024, 2048, 4096, 8192))
+
+
+def top_tiled_bf16(q: torch.Tensor, R: torch.Tensor, k: int, block: int = 4096):
+    """Exact row-tiled `(q @ R.T).topk(k)` for bf16 CUDA queries; returns `(values, indices)` matching `topk_bf16(q @ R.T, k)`."""
+    lead = q.shape[:-1]
+    q2 = q.reshape(-1, q.shape[-1]).contiguous()
+    Rt = (R if R.dtype == q2.dtype else R.to(q2.dtype)).t()
+    v, i = _top_tiled_bf16_op(q2, Rt, k, block)
+    return v.view(*lead, k), i.view(*lead, k)

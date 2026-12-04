@@ -2120,7 +2120,7 @@ class SLM(nn.Module):
                         break  # (until 19 November scoring looked at padding too, which could keep a pass running)
                     if r < D and len(b) <= max(64, B * T * self.alone):
                         few = (b, t)
-                    elif r < D and deep and forced_ent is not None and self.thin_fed and c.expand and (c.n_loop < 3 or len(b) * 10 <= B * T * 3):
+                    elif r < D and deep and forced_ent is not None and self.thin_fed and c.expand and (c.n_loop < 3 or len(b) * 2 <= B * T):
                         thin, thin_sets = (b, t), sets.pairs(b, t) if isinstance(sets, Loaded) else None
                         spots = (b * n + torch.div(t, C, rounding_mode="floor"), t % C)
                         if self.thin_once and c.explore_ent > 0 and r < self.HARD_PASSES:
@@ -2134,7 +2134,7 @@ class SLM(nn.Module):
                     b, t = active.nonzero(as_tuple=True)  # (padding is fed: it stopped with the prompt)
                     if len(b) and len(b) <= max(64, B * T * self.alone_fed):  # (none running, which p_think's draw makes rare: the pass over everything, as before)
                         few = (b, t)
-                    elif len(b) and self.thin_fed and c.expand and (c.n_loop < 3 or len(b) * 10 <= B * T * 3):
+                    elif len(b) and self.thin_fed and c.expand and (c.n_loop < 3 or len(b) * 2 <= B * T):
                         thin, thin_sets = (b, t), sets.pairs(b, t) if isinstance(sets, Loaded) else None  # (a look at the card, with the one above)
                         spots = (b * n + torch.div(t, C, rounding_mode="floor"), t % C)  # their overlays and places in their chunks (`_thin_go`)
                         going = (thin, thin_sets, spots) if self.thin_once else None
@@ -2173,8 +2173,9 @@ class SLM(nn.Module):
                     dp = self._phist_dense(phist, B, T)
                     phist = ("dense", dp)
                     begin = begin + torch.where(on, self._ares_read(hn_in, dp, hm), 0)
-                if r > 0 and deep and c.n_loop >= 3 and torch.is_grad_enabled() and not torch.compiler.is_compiling():
-                    out_t = self._think_ckpt(begin, lift, on, cis, v0=v0, mid=mid)
+                if deep and c.n_loop >= 3 and torch.is_grad_enabled() and not torch.compiler.is_compiling():
+                    t_ckpt = self.quick_think_ckpt if self.quick_think_ckpt is not None else self._think_ckpt
+                    out_t = t_ckpt(begin, lift, on, cis, v0=v0, mid=mid)
                 else:
                     vkw = {} if v0 is None else {"v0": v0}
                     if mid is not None:
@@ -3799,6 +3800,8 @@ class SLM(nn.Module):
             self.conv = torch.compile(self.forward, fullgraph=True)
         else:  # dynamic: True compiles one graph with open sizes from the start (avoids static write_sets B=22->2->24 recompiles)
             self.quick = torch.compile(self.think, fullgraph=True, dynamic=dyn, **({"mode": "reduce-overhead"} if graphs else {}))
+            if self.c.n_loop >= 3:
+                self.quick_think_ckpt = torch.compile(self._think_ckpt, fullgraph=True, dynamic=dyn)
             self.quick_sets = torch.compile(self.think, fullgraph=True, dynamic=dyn) if graphs else None  # (`graphs`: the same, without graphs)
             self.quick_thin = torch.compile(self.thin_pass, dynamic=True)  # (compiled at its first call: `thin_fed`; open sizes, for the running tokens)
             self.quick_thin_read = torch.compile(self._thin_read, fullgraph=True, dynamic=True)  # ... the read after it, with a read inside a chunk between (`_thin_go`)

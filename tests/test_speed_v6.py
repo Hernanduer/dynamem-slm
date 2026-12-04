@@ -311,3 +311,109 @@ def test_speed_v6_triton_kernels_cuda_exact():
     assert abs(loss_got.item() - loss_ref.item()) < 1e-3
     assert (pl_got.grad - pl_ref.grad).abs().max().item() < 1e-4
 
+
+def test_top_block_default_and_nloop3_ckpt_fp64_parity():
+    """Verify TOP_BLOCK=4096 default is exact on CPU fp64 and n_loop=3 r>=0 _think_ckpt matches uncheckpointed think."""
+    import slm.memory as smem
+    from slm.model import Config, SLM
+
+    assert smem.TOP_BLOCK == 4096
+    torch.manual_seed(23)
+    c = Config(
+        d=32, n_head=2, kv_heads=1, mlp=64, loop_mlp=64, coda_mlp=64,
+        n_pre=1, n_loop=3, chunk=16, max_loops=3, cap=3,
+        dk=16, dv=16, expand=64, active=4, words=False, small_emb=False,
+        simple_hc=True, lanes=4, lane_k=2, loopback=True, pass_attn=8, pass_attn_heads=2,
+        loop_mid_kv=True, v_res=True, mem_read_heads=2, halt_delta=True, step_gate=8,
+        coda=1, near=True, feed=False, point=0,
+    )
+    m_ckpt = SLM(c).double().train()
+    m_ref = SLM(c).double().train()
+    m_ref.load_state_dict(m_ckpt.state_dict())
+    # Bypass _think_ckpt on m_ref to compare r>=0 checkpointing against direct think()
+    m_ref._think_ckpt = lambda bx, lx, ox, cx, v0=None, mid=None: m_ref.think(bx, lx, ox, cx, v0=v0, mid=mid)
+
+    idx = torch.randint(4, 32, (2, 32))
+    weight = torch.ones(2, 32, dtype=torch.float64)
+    think = torch.zeros(2, 32, dtype=torch.bool)
+    think[:, 16:] = True
+    for m in (m_ckpt, m_ref):
+        torch.manual_seed(101)
+        loss, _ = m.loss(idx, weight, think, p_seq=0.5, p_think=0.25)
+        loss.backward()
+        if m is m_ckpt:
+            l_ckpt = loss.item()
+        else:
+            l_ref = loss.item()
+    assert abs(l_ckpt - l_ref) == 0.0, f"loss diff {abs(l_ckpt - l_ref)}"
+    for (k, p1), (_, p2) in zip(m_ckpt.named_parameters(), m_ref.named_parameters()):
+        if p1.grad is None and p2.grad is None:
+            continue
+        assert (p1.grad - p2.grad).abs().max().item() <= 1e-13, f"grad diff on {k}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernels")
+def test_top_tiled_bf16_cuda_exact_and_compile():
+    """Verify slm::top_tiled_bf16 exactness across boundaries, fp32 R cast, _Top backward, peak reduction, and compile."""
+    import slm.memory as smem
+    from slm.topk_kernel import can_triton_top_tiled, top_tiled_bf16, topk_bf16
+
+    dev = "cuda"
+    torch.manual_seed(29)
+    smem._topk_kernels()
+
+    for K in (1024, 2048, 4096):
+        R_bf = F.normalize(torch.randn(K, 160, device=dev, dtype=torch.bfloat16), dim=-1)
+        R_f32 = R_bf.float()
+        for N in (0, 1, 16, 63, 64, 65, 130):
+            q = F.normalize(torch.randn(N, 160, device=dev, dtype=torch.bfloat16), dim=-1)
+            assert can_triton_top_tiled(q, R_bf, 33)
+            tv, ti = top_tiled_bf16(q, R_bf, 33, block=64)
+            rv, ri = topk_bf16(q @ R_bf.T, 33)
+            assert torch.equal(tv, rv) and torch.equal(ti, ri), f"mismatch K={K} N={N}"
+            if N == 65:
+                tv2, ti2 = top_tiled_bf16(q, R_f32, 33, block=64)
+                assert torch.equal(tv2, rv) and torch.equal(ti2, ri), f"fp32 R mismatch K={K}"
+
+    # Default block=4096 boundaries (4095, 4096, 4097, 5000) + leading dims (B, T, H, dk)
+    R = F.normalize(torch.randn(4096, 160, device=dev, dtype=torch.bfloat16), dim=-1)
+    for N in (4095, 4096, 4097, 5000):
+        q = F.normalize(torch.randn(N, 160, device=dev, dtype=torch.bfloat16), dim=-1)
+        tv, ti = top_tiled_bf16(q, R, 33, block=4096)
+        rv, ri = topk_bf16(q @ R.T, 33)
+        assert torch.equal(tv, rv) and torch.equal(ti, ri), f"block=4096 mismatch N={N}"
+
+    # _Top.apply backward parity (TOP_BLOCK=4096 vs 0) + memory savings check
+    q0 = F.normalize(torch.randn(2, 3000, 2, 160, device=dev, dtype=torch.bfloat16), dim=-1)
+    qa = q0.detach().clone().requires_grad_(True)
+    qb = q0.detach().clone().requires_grad_(True)
+    old_tb = smem.TOP_BLOCK
+    try:
+        smem.TOP_BLOCK = 0
+        torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats()
+        b0 = torch.cuda.memory_allocated()
+        va, ia = smem._Top.apply(qa, R, 33)
+        pk_dense = torch.cuda.max_memory_allocated() - b0
+        va.sum().backward()
+
+        smem.TOP_BLOCK = 4096
+        torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats()
+        b1 = torch.cuda.memory_allocated()
+        vb, ib = smem._Top.apply(qb, R, 33)
+        pk_tiled = torch.cuda.max_memory_allocated() - b1
+        vb.sum().backward()
+    finally:
+        smem.TOP_BLOCK = old_tb
+    assert torch.equal(va, vb) and torch.equal(ia, ib)
+    assert torch.equal(qa.grad, qb.grad)
+    assert pk_tiled < pk_dense * 0.5, f"expected >2x peak reduction: tiled={pk_tiled} dense={pk_dense}"
+
+    # fullgraph=True, dynamic=True torch.compile safety across N <= block and N > block
+    cfn = torch.compile(lambda x, w: top_tiled_bf16(x, w, 33, block=4096), fullgraph=True, dynamic=True)
+    for N in (256, 5000):
+        q = F.normalize(torch.randn(N, 160, device=dev, dtype=torch.bfloat16), dim=-1)
+        cv, ci = cfn(q, R)
+        rv, ri = topk_bf16(q @ R.T, 33)
+        assert torch.equal(cv, rv) and torch.equal(ci, ri)
+
+

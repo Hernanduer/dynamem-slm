@@ -84,6 +84,9 @@ def exact(f):
     return run
 
 
+TOP_BLOCK = 4096  # row-tile `_Top.forward` into an L2-resident (TOP_BLOCK, K) bf16 buffer (32 MiB @ K=4096; 0 = dense)
+
+
 class _Top(torch.autograd.Function):
     """(q @ R.T).topk(k), with a backward that reads only the k chosen rows of R. The plain one
     scatters the gradient into a (.., keys) tensor that is nearly all zeros and multiplies it by
@@ -91,12 +94,16 @@ class _Top(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, R, k):
-        scores = q @ R.T
-        tk = _TOPK_KERNELS if (scores.is_cuda and TRITON) else None
-        if tk and tk.can_triton_topk(scores, k):
-            top, idx = tk.topk_bf16(scores, k)
+        tk = _TOPK_KERNELS if (q.is_cuda and TRITON) else None
+        tb = TOP_BLOCK
+        if tb > 0 and tk and tk.can_triton_top_tiled(q, R, k):
+            top, idx = tk.top_tiled_bf16(q, R, k, tb)
         else:
-            top, idx = scores.topk(k, dim=-1)
+            scores = q @ R.T
+            if tk and tk.can_triton_topk(scores, k):
+                top, idx = tk.topk_bf16(scores, k)
+            else:
+                top, idx = scores.topk(k, dim=-1)
         ctx.save_for_backward(idx, R)
         ctx.dtype = q.dtype
         ctx.mark_non_differentiable(idx)
