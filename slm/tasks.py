@@ -5434,11 +5434,25 @@ def t_world_track(w):
             n_c = r.randint(5, 6) if big else r.choice((3, 4, 4))
             keys = r.sample(COLORS[:8], n_c)
             c_label = {k: f"the {k} {cname}" for k in keys}
-        pool = w.open("thing", THINGS)
+        if len(w.tok) and r.random() < 0.22:
+            # Broad single-token open-vocab pool forces verbatim spelling-tag copying (stops adult semantic synonym drift e.g. creature->animal)
+            _wt_ban = STOP | {cname, "empty", "none", "from", "into", "inside", "with", "that", "this", "what", "which", "contains", "holds", "keeps", "stores", "carries", "move", "moves", "remove", "removes", "take", "takes", "place", "places", "drop", "drops", "pack", "packs", "tuck", "tucks", "shift", "shifts", "carry", "transfer", "transfers", "bring", "brings", "pull", "pulls", "lift", "lifts", "grab", "grabs", "empties", "clears"}
+            raw_w = w.open("word", THINGS)
+            cand_w = r.sample(raw_w, min(len(raw_w), 96))
+            pool = [x for x in cand_w if len(x) >= 4 and x.isalpha() and x.islower() and x not in _wt_ban and len(w.tok.enc(x)) == 1]
+            if len(pool) < n_c + 4:
+                pool = w.open("thing", THINGS)
+        else:
+            pool = w.open("thing", THINGS)
         n_items = min(len(pool), n_c * 2 + 12)
         if n_items < n_c + 4:
             continue
         items = r.sample(pool, n_items)
+        # Keep sampled item names prefix-free so `s.index(f"the {x}")` never matches a prefix of another item
+        if any(a != b and b.startswith(a) for a in items for b in items):
+            items = [x for i, x in enumerate(items) if not any(j != i and items[j].startswith(x) for j in range(len(items)))]
+            if len(items) < n_c + 4:
+                continue
         actors = [cap(x) for x in r.sample(w.open("name", PEOPLE), 2)]
         decl_ops = r.random() < 0.45
         state = {k: [] for k in keys}
@@ -5840,18 +5854,29 @@ def t_world_track(w):
                 return (sp0[0], sp1[1]) if (sp0 and sp1 and sp0[0] <= sp1[1]) else sp0
 
             held_items = sorted(state[k], key=lambda x: x[0])
-            rems = rem_hist[k][-4:] if (REACH > STEPS and len(rem_hist[k]) >= 3) else rem_hist[k][-2:]
+            rems = rem_hist[k][-5:] if (REACH > STEPS and len(rem_hist[k]) >= 3) else rem_hist[k][-2:]
             if not held_items:
                 le = last_empty[k]
                 answer = "nothing"
                 if len(le) == 5:
-                    si, w_off, w_txt, k_off_e, k_txt_e = le
-                    sp_e = _op_span(si, w_off, w_txt, k_off_e, k_txt_e)
-                    tag0 = rems[-1][0] if (rems and rems[-1][0].startswith("not ")) else "empty"
-                    if sp_q_k:
-                        chains.append((0, [k, tag0, "nothing"], [sp_q_k, sp_e, NOWHERE]))
+                    active_rems_e = [rm for rm in rems if rm[0].startswith("not ")]
+                    if active_rems_e:
+                        # Audit ALL active removals symmetrically with non-empty `held_items` before concluding 'nothing'
+                        # (fixes truncated single-removal `[k, rems[-1], 'nothing']` bug on multi-remove emptied containers).
+                        st_e = [tg for tg, *_ in active_rems_e]
+                        sp_e_l = [_op_span(r_si, r_voff, r_vw, r_koff, r_ktxt)
+                                  for _, r_si, r_voff, r_vw, r_koff, r_ktxt in active_rems_e]
+                        if sp_q_k:
+                            chains.append((0, [k] + st_e + ["nothing"], [sp_q_k] + sp_e_l + [NOWHERE]))
+                        else:
+                            chains.append((0, st_e + ["nothing"], sp_e_l + [NOWHERE]))
                     else:
-                        chains.append((0, [tag0, "nothing"], [sp_e, NOWHERE]))
+                        si, w_off, w_txt, k_off_e, k_txt_e = le
+                        sp_e = _op_span(si, w_off, w_txt, k_off_e, k_txt_e)
+                        if sp_q_k:
+                            chains.append((0, [k, "empty", "nothing"], [sp_q_k, sp_e, NOWHERE]))
+                        else:
+                            chains.append((0, ["empty", "nothing"], [sp_e, NOWHERE]))
                 else:
                     si, w_off, w_txt = le
                     sp_em = _spot_word(w, prompt, starts[si] + w_off, w_txt, strip_cap=True)

@@ -128,3 +128,31 @@ def test_prose_sheet_and_passage_oow_retro_bind_bridge():
         if any(q.startswith("What color is the ") for q, _ in pos_q):
             saw_svo_col += 1
     assert saw_svo_who >= 5 and saw_svo_col >= 5
+
+
+def test_world_track_mode_b_multi_remove_empty_audit():
+    """D250 (E232): non-wipe multi-remove `emptied_by_op` audits ALL active `not <item>` removals before 'nothing'."""
+    tok = _tok()
+    old_reach, old_think = T.REACH, T.think
+    T.REACH = 36
+    multi_rem = wipe = 0
+    def _hook(w, steps, at=0, spots=None):
+        nonlocal multi_rem, wipe
+        if at == 0 and steps and steps[-1] == "nothing":
+            assert spots is not None and len(spots) == len(steps)
+            n_not = sum(1 for x in steps if isinstance(x, str) and x.startswith("not "))
+            if n_not >= 2:
+                multi_rem += 1
+            elif "empty" in steps:
+                wipe += 1
+        return old_think(w, steps, at=at, spots=spots)
+    T.think = _hook
+    try:
+        for i in range(900):
+            w = T.World(random.Random(i + 5000), 2, tok)
+            w.left = 1024; w.at = (0, 256); w.varied_body = 0.5
+            p, pol = T.t_world_track(w)
+            assert p and pol(None)
+    finally:
+        T.REACH, T.think = old_reach, old_think
+    assert multi_rem >= 10 and wipe >= 5, f"multi_rem={multi_rem} wipe={wipe}"
