@@ -3690,12 +3690,12 @@ def test_a_batch_of_stories_that_stops_early_gives_the_passes_that_ran_for_the_s
     def padded(*a, **kw):  # the passes as before: max_loops of them, those after the R that ran copies of the last with nothing run
         h, stop, ran, *more = out = forward(*a, **kw)
         R = len(h)
-        seen.append((R, (len(more[-1][0]), more[-1][0].stride(0)) if coda else None))
-        grow = lambda t: torch.cat((t, t[-1:].expand(D - R, *t.shape[1:])))  # noqa: E731
+        seen.append((R, (len(more[-1][0]), more[-1][0].stride(0) if isinstance(more[-1][0], torch.Tensor) else None) if coda else None))
+        grow = lambda t: (t + (t[-1],) * (D - R)) if isinstance(t, tuple) else torch.cat((t, t[-1:].expand(D - R, *t.shape[1:])))  # noqa: E731
         out = [grow(h), grow(stop), torch.cat((ran, torch.zeros_like(ran[:1]).expand(D - R, -1, -1)))] + more
         if coda:
             xs, fin = more[-1]
-            out[-1] = (fin.expand(D, *fin.shape) if xs.stride(0) == 0 else grow(xs), fin)
+            out[-1] = (fin.expand(D, *fin.shape) if (isinstance(xs, torch.Tensor) and xs.stride(0) == 0) else grow(xs), fin)
         return out
     for f in (forward, padded):
         m.forward = f

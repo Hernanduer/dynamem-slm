@@ -737,7 +737,12 @@ class SLM(nn.Module):
         cut = stop_cut(thr, stop.device)
         fire = ran & (stop > cut)
         first = fire.to(torch.uint8).argmax(0)  # (B, T): the first pass at which it fired (argmax gives the first of equals)
-        held = xs.gather(0, first[None, ..., None].expand(1, *fin.shape))[0]
+        if isinstance(xs, (tuple, list)):
+            held = xs[0].to(fin.dtype)
+            for ri in range(1, len(xs)):
+                held = torch.where((first == ri)[..., None], xs[ri].to(fin.dtype), held)
+        else:
+            held = xs.gather(0, first[None, ..., None].expand(1, *fin.shape))[0]
         fired = fire.any(0)
         held = torch.where(fired[..., None], held.to(fin.dtype), fin)
         at = torch.where(fired, first, ran.sum(0) - 1) if where else None  # (the passes a token runs are the first ones)
@@ -2034,7 +2039,7 @@ class SLM(nn.Module):
 
     def forward(self, idx, overlay=True, thr=0.5, explore=None, deep=False, sets=None, load_at=None, spent=None, thoughts=None, said=None,
                 cis=None, points=None, aimed=None, rest=False, far=None, head=True, fed=None, keyed=True, count=None, once=None, selfed=None, pushed=None, ent_hard=None,
-                ran=None, pick=None, cap=None):
+                ran=None, pick=None, cap=None, unstack=False):
         """Teacher-forced pass over whole conversations. idx: (B, T), T a multiple of the chunk size.
 
         thr      a token halts once the gate's stop probability exceeds this; a float or (B, T).
@@ -2434,10 +2439,17 @@ class SLM(nn.Module):
             # (20 November, a review's part 2, item 2); one pass alone is a view too, and that of the states a stride of 0 as well
             # (a slice of a stride-0 expand keeps it), as the objective looks for it (a third review's item B)
             stack = lambda part: torch.stack(part) if len(part) > 1 else part[0][None]
+            hs_r, stops_r, rans_r = zip(*records)
+            h_out = tuple(hs_r) if (unstack and len(hs_r) > 1) else stack(hs_r)
+            if xs is not None:
+                xs_out = (x.expand(max(len(xs), 2), *x.shape)[:len(xs)] if all(s is x for s in xs)
+                          else (tuple(xs) if (unstack and len(xs) > 1) else stack(xs)))
+            else:
+                xs_out = None
             if c.halt_delta and not c.coda:
-                self._xs_halt = x.expand(max(len(xs), 2), *x.shape)[:len(xs)] if all(s is x for s in xs) else stack(xs)
-            return ([stack(part) for part in zip(*records)] + [table] + [keys] * bool(c.point) + [late] * (far is not None)
-                    + ([(None, x) if xs is None else (x.expand(max(len(xs), 2), *x.shape)[:len(xs)] if all(s is x for s in xs) else stack(xs), x)] if c.coda else []))
+                self._xs_halt = xs_out
+            return ([h_out, stack(stops_r), stack(rans_r), table] + [keys] * bool(c.point) + [late] * (far is not None)
+                    + ([(xs_out, x)] if c.coda else []))
         for kept in (said, aimed):  # passes skipped because every token had stopped said nothing
             if kept:
                 kept += [kept[-1].new_full(kept[-1].shape, -1)] * (D - 1 - len(kept))
@@ -4086,7 +4098,7 @@ class SLM(nn.Module):
         run = Passes.read((self.conv if self.conv and far is None else self)(idx, explore=explore, deep=True, sets=sets, load_at=load_at, spent=mine, thoughts=heard,
                                                          cis=cis, points=aimh, **({"rest": True} if rest and not self.conv else {}),
                                                          **({} if far is None else {"far": far}),
-                                                         **({} if self.conv else {"head": not (c.words and c.small_emb), "fed": fed, "keyed": keyed, "once": once}),
+                                                         **({} if self.conv else {"head": not (c.words and c.small_emb), "fed": fed, "keyed": keyed, "once": once, "unstack": True}),
                                                          **({} if selfed is None else {"selfed": selfed}), **({} if pushed is None else {"pushed": pushed}),
                                                          **({} if ent_hard is None else {"ent_hard": ent_hard})), c, far)
         idle = []  # weights that only parts not run here use: they get a gradient of zero, as when those parts ran on nothing (AdamW's)

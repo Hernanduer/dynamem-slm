@@ -77,6 +77,25 @@ def targets(c, idx, think, thoughts, points, p_seq, p_think, p_chain, calm, once
     return explore, at, given, aim, far
 
 
+def _gather_pass_seq(seq, r_idx, b_idx, t_idx):
+    """Gather `seq[r_idx, b_idx, t_idx]` from stacked `(R, B, T, d)` tensor or unstacked tuple of `(B, T, d)` (`V-3`)."""
+    if isinstance(seq, torch.Tensor):
+        return seq[r_idx, b_idx, t_idx]
+    if len(r_idx) == 0:
+        return seq[0].new_zeros(0, seq[0].shape[-1])
+    out = seq[0][b_idx, t_idx]
+    for ri in range(1, len(seq)):
+        out = torch.where((r_idx == ri)[:, None], seq[ri][b_idx, t_idx], out)
+    return out
+
+
+def _gather_all_passes(seq, ob, ot):
+    """Gather `seq[:, ob, ot]` -> `(R, K, d)` from stacked tensor or unstacked tuple (`V-3`)."""
+    if isinstance(seq, torch.Tensor):
+        return seq[:, ob, ot]
+    return torch.stack([s[ob, ot] for s in seq], 0)
+
+
 def said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, lstep):
     """What the rows the loss looks at say through the coda (`Config.coda`): each pass a token runs, as the token would say it
     had it stopped there, the tokens before it shown where each one's gate stops (`SLM._coda_held`).
@@ -97,7 +116,7 @@ def said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, lstep):
     that day's changes, finding 5)."""
     (R, B, T), (xs, fin) = step.shape[:3], coda
     quick = torch.is_grad_enabled()  # (training: the coda's functions compiled, where `compile_conv(coda=True)` compiled them)
-    if xs.stride(0) == 0:  # every pass's states are the final ones, one tensor (`forward`: no token ran a pass after the first)
+    if isinstance(xs, torch.Tensor) and xs.stride(0) == 0:  # every pass's states are the final ones, one tensor (`forward`: no token ran a pass after the first)
         held, at = fin, None
     else:
         held, at = model._coda_held(xs, fin, stop, ran, late=None if late is None else (late[0], late[1], late[3], late[4], late[5]), where=True)
@@ -120,7 +139,7 @@ def said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, lstep):
     def own(i):  # what the rows i say through the coda run by themselves
         if not len(i):
             return hs.new_zeros(0, hs.shape[1])
-        u = xs[r.index_select(0, i).clamp(max=R - 1), ib.index_select(0, i), it.index_select(0, i)]
+        u = _gather_pass_seq(xs, r.index_select(0, i).clamp(max=R - 1), ib.index_select(0, i), it.index_select(0, i))
         if late is not None:  # (a row of a pass after the first R: its state there)
             u = torch.where((i < len(rows))[:, None], u, lx.flatten(0, 1).index_select(0, (i - len(rows)).clamp(0, S * K - 1)).to(u.dtype))
         return model.norm(model._coda_rows(u, kvs, cis, ib.index_select(0, i), it.index_select(0, i), quick)).to(hs.dtype)
@@ -232,13 +251,32 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
     found = torch.cat([used.flatten()] + later).nonzero()[:, 0]  # the one wait: entry k * N + i is slot k of row i
     rows, slot = found % N, found // N
     flat = lambda t: t.flatten().index_select(0, rows)
-    hs, ts, cs, ys = h.flatten(0, 2).index_select(0, rows), flat(tgt), flat(coef), flat(y.expand(R, B, T))  # (with a coda: `said`, below)
+    ts, cs, ys = flat(tgt), flat(coef), flat(y.expand(R, B, T))
     n0 = len(found)  # the first slot's rows, `used` in its order: all of `found` but a later slot's, which stand last (`says` reads their states)
-    if c.slots > 1 and not bare:  # a later slot's rows stand last, slot by slot (`found`): those alone are reshuffled, by a gather (a review's C5)
-        cut = torch.searchsorted(found, torch.arange(1, c.slots, device=dev) * N).tolist()
-        n0 = cut[0]
-        part = list(hs.tensor_split(cut))
-        hs = torch.cat([part[0]] + [p.index_select(1, model.order[k]) * model.flip[k] for k, p in enumerate(part[1:], 1)])
+    if isinstance(h, (tuple, list)):
+        BT = B * T
+        n_sl = 1 if bare else c.slots
+        edges = torch.searchsorted(found, torch.arange(1, n_sl * R, device=dev) * BT).tolist()
+        if n_sl > 1:
+            n0 = edges[R - 1]
+        pts = [0] + edges + [len(found)]
+        chunks_h = []
+        for sr in range(n_sl * R):
+            a, b_ = pts[sr], pts[sr + 1]
+            if a < b_:
+                sl, ri = sr // R, sr % R
+                p = h[ri].flatten(0, 1).index_select(0, rows[a:b_] - ri * BT)
+                if sl > 0:
+                    p = p.index_select(1, model.order[sl]) * model.flip[sl]
+                chunks_h.append(p)
+        hs = torch.cat(chunks_h, 0) if chunks_h else h[0].new_zeros(0, h[0].shape[-1])
+    else:
+        hs = h.flatten(0, 2).index_select(0, rows)  # (with a coda: `said`, below)
+        if c.slots > 1 and not bare:  # a later slot's rows stand last, slot by slot (`found`): those alone are reshuffled, by a gather (a review's C5)
+            cut = torch.searchsorted(found, torch.arange(1, c.slots, device=dev) * N).tolist()
+            n0 = cut[0]
+            part = list(hs.tensor_split(cut))
+            hs = torch.cat([part[0]] + [p.index_select(1, model.order[k]) * model.flip[k] for k, p in enumerate(part[1:], 1)])
     used0 = rows[:n0], hs[:n0]  # (`says`: hs is replaced below, never written into, and its first slot's part stays the loop's states of those rows)
     for k in range(1, c.slots):
         ts = torch.where(slot == k, step[..., k].flatten().index_select(0, rows), ts)
@@ -278,7 +316,7 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
     ce = ce.new_zeros(c.slots * N).index_copy_(0, found, ce[:len(found)])[:N].view(R, B, T)  # for the halt targets: the first slot's rows
     if c.point and points is not None and keyed:  # few rows: the passes that point, each scored on the two ends of its stretch
         b, r, t = (point_rows if point_rows is not None else (aim[:, :, 0] != -1).nonzero()).unbind(1)
-        hp, cp = h[r.clamp(max=R - 1), b, t], coef[r.clamp(max=R - 1), b, t]
+        hp, cp = _gather_pass_seq(h, r.clamp(max=R - 1), b, t), coef[r.clamp(max=R - 1), b, t]
         if late is not None:  # ... those of the later passes among them
             k = torch.full((B, T), -1, device=dev).index_put((lb, lt), torch.arange(K, device=dev))[b, t].clamp(min=0)
             hp = torch.where((r >= R)[:, None], lh[(r - R).clamp(0, S - 1), k], hp)
@@ -334,10 +372,10 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
             each, m = each * (1 + regret * w * (gain - delta).clamp(0, 4)), m * w
         num, den = (each * m).sum(), m.sum()
     def _quiet_halt(ob, ot):
-        hk = h[:, ob, ot].detach()
+        hk = _gather_all_passes(h, ob, ot).detach()
         if c.halt_delta:
             xs_src = coda[0] if coda is not None else model._xs_halt
-            x_cur = xs_src[:, ob, ot].detach()
+            x_cur = _gather_all_passes(xs_src, ob, ot).detach()
             x_prev = torch.cat((model._x_pre[ob, ot].detach()[None], x_cur[:-1]), 0)
             hfn = model.quick_halt_only if model.training and model.quick_halt_only is not None else model._halt
             return wide(hfn(hk, x_cur, x_prev))
@@ -395,13 +433,15 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
                 own = own & ~once
             went = ((left > 0) & own).to(stop.dtype)  # it went on after pass r, by its own gate
             net = (ce - ce.gather(0, last.clamp(min=0)[None]))[:len(stop)].detach() - calm_cost * left  # what going on bought, less the passes' cost
+            h_s = h[:len(stop)] if isinstance(h, torch.Tensor) else torch.stack(h[:len(stop)], 0)
             if c.halt_delta:
                 xs_src = coda[0] if coda is not None else model._xs_halt
-                x_cur = xs_src[:len(stop)].detach()
-                x_prev = torch.cat((model._x_pre.detach()[None], xs_src[:-1].detach()), 0)[:len(stop)]
-                quiet = wide(model._halt(h[:len(stop)].detach(), x_cur, x_prev))
+                xs_s = xs_src if isinstance(xs_src, torch.Tensor) else torch.stack(xs_src, 0)
+                x_cur = xs_s[:len(stop)].detach()
+                x_prev = torch.cat((model._x_pre.detach()[None], xs_s[:-1].detach()), 0)[:len(stop)]
+                quiet = wide(model._halt(h_s.detach(), x_cur, x_prev))
             else:
-                quiet = wide(model.halt(h[:len(stop)].detach()).squeeze(-1))  # the gate's logit there, with no gradient into the layers
+                quiet = wide(model.halt(h_s.detach()).squeeze(-1))  # the gate's logit there, with no gradient into the layers
             each = F.binary_cross_entropy_with_logits(quiet, (net <= delta).to(stop.dtype), reduction="none")
             took = own.to(stop.dtype)  # a pass the token stopped after says nothing and counts 0
             if regret:

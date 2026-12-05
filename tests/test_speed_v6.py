@@ -652,6 +652,64 @@ def test_s2_compiled_write_sets_cuda_no_graph_break():
         assert all(torch.isfinite(p.grad).all() for p in m.parameters() if p.grad is not None)
 
 
+def test_v3_unstacked_pass_handoff_fp64_parity():
+    """V-3: unstacked tuple handoff of h and xs in SLM._loss matches stacked handoff to 0 in fp64; deep=True stays stacked."""
+    from slm.model import Config, SLM
+
+    base_kw = dict(d=24, n_head=2, head=12, kv_heads=1, mlp=48, n_pre=1, n_loop=1, max_loops=3,
+                   chunk=8, dk=12, dv=12, expand=32, active=4, words=32, dw=12, small_emb=True,
+                   feed=True, slots=2, halt_delta=True)
+    cases = [
+        (Config(**base_kw, cap=6, coda=1, coda_n_head=2, coda_kv_heads=1, coda_mlp=48, point=12, nowhere=True, point_span=True), False, 0.0, True),
+        (Config(**base_kw, coda=1, coda_n_head=2, coda_kv_heads=1, coda_mlp=48, ponder_calm=0.005), True, 0.0, False),
+        (Config(**base_kw, coda=0, ponder_calm=0.005), True, 0.0, False),
+        (Config(**base_kw, coda=1, coda_n_head=2, coda_kv_heads=1, coda_mlp=48), False, 0.01, False),
+    ]
+    for cfg, rest, calm_cost, with_far in cases:
+        torch.manual_seed(31)
+        m = SLM(cfg).double().train()
+        idx = torch.randint(4, 200, (2, 16))
+        w = torch.ones(2, 16, dtype=torch.float64)
+        think = torch.ones(2, 16, dtype=torch.bool)
+        th = torch.full((2, (cfg.cap - 1 if with_far else cfg.max_loops - 1), cfg.slots, 16), -1, dtype=torch.long)
+        pt = torch.full((2, th.shape[1], 2, 16), -1, dtype=torch.long) if cfg.point else None
+        far = None
+        if not rest:
+            th[0, 0, 0, 3:6] = 10
+            th[0, 0, 1, 4] = 12
+            th[0, 1, 0, 5] = 15
+            if with_far:
+                th[1, 0:4, 0, 9] = 20
+                far = torch.tensor([[1, 9]], dtype=torch.long)
+            if pt is not None:
+                pt[0, 0, 0, 3] = 1; pt[0, 0, 1, 3] = 2
+                pt[0, 1, 0, 5] = -2; pt[0, 1, 1, 5] = -2
+        calm = torch.ones(2, 16, dtype=torch.bool) if (rest or calm_cost > 0) else torch.zeros(2, 16, dtype=torch.bool)
+        orig_fwd = m.forward
+
+        def run(unstk):
+            m.forward = lambda *a, **kw: orig_fwd(*a, **{**kw, "unstack": unstk})
+            try:
+                torch.manual_seed(99)
+                m.zero_grad(set_to_none=True)
+                l, _ = m.loss(idx, w, think, p_seq=0.5, p_think=0.5, thoughts=None if rest else th,
+                              points=pt, calm=calm, rest=rest, far=far, calm_cost=calm_cost, block=64)
+                l.backward()
+                return l.item(), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
+            finally:
+                m.forward = orig_fwd
+
+        la, ga = run(False)
+        lb, gb = run(True)
+        assert abs(la - lb) < 1e-13
+        assert max((ga[k] - gb[k]).abs().max().item() for k in ga) < 1e-13
+        out_ext = m(idx, deep=True)
+        assert isinstance(out_ext[0], torch.Tensor)
+        if cfg.coda:
+            assert isinstance(out_ext[-1][0], torch.Tensor)
+
+
+
 
 
 
