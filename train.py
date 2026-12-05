@@ -825,6 +825,14 @@ def main(argv=None, carried=None):
                     help="v19: parallel dM read query heads (default 1; 2 = +q_extra/+o_extra decoupled read head, zero write gate)")
     ap.add_argument("--multi-sweep", action="store_true",
                     help="v19/v26: train sheet `compact_sets` across sweeps in {1 (75%), 2 (12.5%), 4 (12.5%)} (reuses `plan`, +0 weights)")
+    ap.add_argument("--set-decay", type=float, default=None, metavar="D",
+                    help="fraction decayed from dM right before adding each loaded memory set via <load>: dM <- (1 - D)*dM + set (+0 weights; default 0.0)")
+    ap.add_argument("--mem-decay", type=float, default=None, metavar="D",
+                    help="per-chunk decay fraction applied to dM right before consolidating a conversation chunk (static write_set untouched; +0 weights; default 0.0)")
+    ap.add_argument("--lex-decay", type=float, default=None, metavar="D",
+                    help="per-chunk decay fraction applied to LexEntOverlay.dM right before folding chunk s-2 (+0 weights; default 0.0)")
+    ap.add_argument("--story-max", type=int, default=4096, metavar="L",
+                    help="max sequence length cap for open-text story batches (default 4096; previously hard-capped at 1024)")
     ap.add_argument("--swa-cooldown", action="store_true",
                     help="Stage-3 SWA (N370): accumulate CPU weight average over the second half of cooldown (steps - fall//2 .. steps) into OUT/swa/")
     ap.add_argument("--swa-from", type=int, default=0, metavar="STEP",
@@ -909,7 +917,8 @@ def main(argv=None, carried=None):
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
                  "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx", "aim_mlp",
-                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono", "point_vis", "point_vis_cap", "lex_ent", "retro_bind", "retro_heads", "dv", "mem_read_heads"):
+                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono", "point_vis", "point_vis_cap", "lex_ent", "retro_bind", "retro_heads", "dv", "mem_read_heads",
+                 "set_decay", "mem_decay", "lex_decay"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
     if not old and a.ponder_calm is None and cfg.explore_ent > 0:
@@ -919,6 +928,10 @@ def main(argv=None, carried=None):
         f"--retro-bind ({cfg.retro_bind}) must be 0 or a multiple of 8 in [8, 128]"
     assert cfg.retro_heads >= 1, f"--retro-heads ({cfg.retro_heads}) must be >= 1"
     assert cfg.mem_read_heads >= 1, f"--mem-read-heads ({cfg.mem_read_heads}) must be >= 1"
+    for _dn in ("set_decay", "mem_decay", "lex_decay"):
+        _dv = float(getattr(cfg, _dn))
+        assert 0.0 <= _dv < 1.0, f"--{_dn.replace('_', '-')} ({_dv}) must be in [0.0, 1.0)"
+    assert a.story_max >= cfg.chunk, f"--story-max ({a.story_max}) must be >= --chunk ({cfg.chunk})"
     assert cfg.aim_mlp >= 0 and (not cfg.aim_mlp or cfg.point > 0), "--aim-mlp requires --point > 0 and R >= 0"
     assert not cfg.point_pos or cfg.point > 0, "--point-pos requires --point > 0"
     assert not cfg.point_span or cfg.point > 0, "--point-span requires --point > 0"
@@ -1166,6 +1179,8 @@ def main(argv=None, carried=None):
     if cfg.mem_read_heads > 1:
         mr_n = sum(p.numel() for n, p in model.named_parameters() if n in ("mem.q_extra.weight", "mem.o_extra.weight"))
         print(f"v19 mem_read_heads: heads={cfg.mem_read_heads} dk={cfg.dk} dv={cfg.dv} (+{mr_n:,} base weights, parallel decoupled dM read, zero write gate)", flush=True)
+    if cfg.set_decay or cfg.mem_decay or cfg.lex_decay or a.story_max != 1024:
+        print(f"long-ctx/decay: expand={cfg.expand} lex_ent={cfg.lex_ent} set_decay={cfg.set_decay:g} mem_decay={cfg.mem_decay:g} lex_decay={cfg.lex_decay:g} story_max={a.story_max} (+0 base weights)", flush=True)
     if a.multi_sweep:
         print("v19/v26 multi_sweep: compact_sets training across sweeps in {1 (75%), 2 (12.5%), 4 (12.5%)} (+0 weights)", flush=True)
     assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.task_zloss and (a.task_zloss_s1 is None or a.task_zloss_s1 >= 0.0) and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0 and 0.0 <= a.point_pos_drop < 1.0 and 0.0 <= a.point_rope_drop < 1.0, "--task-ls, --point-ls, --aim-drop, --point-pos-drop, --point-rope-drop must be in [0, 1) and --task-zloss/--task-zloss-s1 >= 0"
@@ -1338,7 +1353,7 @@ def main(argv=None, carried=None):
             print(f"sheet recall (--p-sheet {a.p_sheet:g}): 100% dense kv_sheet (no wiki_sheets found)", flush=True)
     # The batches of the steps from --start-step + 1 on, each drawn by the seed and its step (`Batches`, 21 November)
     batches = loader(a.seed, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost, scan, start=a.start_step,
-                     mix_chat=a.mix_chat, wiki_sheets=wiki_sheets, p_sheet=a.p_sheet, p_oov_task=p_oov_task)
+                     mix_chat=a.mix_chat, wiki_sheets=wiki_sheets, p_sheet=a.p_sheet, p_oov_task=p_oov_task, story_max=a.story_max)
     data = batches.dataset  # (what the workers read: shared memory, or set here before they start)
     mix, errors = data.mix.clone(), None  # the mix the run was given, and each task's error rate so far
     if a.flex and a.reach and cfg.cap > cfg.max_loops and has_first:

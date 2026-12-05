@@ -316,9 +316,12 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
     steps = 0
 
     def live():  # the sets waiting (one the model just asked for, or one `on_idle` queued) are live from the next token on
+        g_s = 1.0 - float(getattr(model.c, "set_decay", 0.0))
         for i, s in enumerate(streams):
             while s.pending:
-                state["dM"][i] += s.pending.pop().to(dev) * overlay
+                if overlay and g_s != 1.0:
+                    state["dM"][i].mul_(g_s)
+                state["dM"][i] += s.pending.pop(0).to(dev) * overlay
     while steps < max_steps:
         if on_idle:
             for i, s in enumerate(streams):

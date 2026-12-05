@@ -105,8 +105,8 @@ def _cap(s):
     return s[0].upper() + s[1:]
 
 
-def build_cases(tok, n_per=32):
-    """Build deterministic held-out probe cases across all 6 families and 4 length buckets."""
+def build_cases(tok, n_per=32, long_ctx=False):
+    """Build deterministic held-out probe cases across all 6 families and 4 (or 7 with long_ctx=True) length buckets."""
     old_split = tasks.SPLIT
     tasks.SPLIT = "held"
     try:
@@ -116,6 +116,12 @@ def build_cases(tok, n_per=32):
             ("oow_650", 540),
             ("oow_1050", 920),
         )
+        if long_ctx:
+            buckets = buckets + (
+                ("oow_2048", 1850),
+                ("oow_4096", 3850),
+                ("oow_8192", 7850),
+            )
         data = {bk: {fam: [] for fam in ("passage_fact", "story_mc", "world_state", "rules_fact", "kv_prose")} for bk, _ in buckets}
 
         for bk, pad in buckets:
@@ -439,24 +445,27 @@ def main():
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--json", help="write full metrics JSON")
     ap.add_argument("--compare", help="baseline JSON to print deltas against")
+    ap.add_argument("--long", action="store_true", help="also evaluate extended OOW buckets (oow_2048, oow_4096, oow_8192); default OOW_AVG unchanged")
     a = ap.parse_args()
 
     t0 = time.time()
     m = load(a.ckpt, a.device).eval()
-    data, multi_q = build_cases(m.tok, a.n)
+    data, multi_q = build_cases(m.tok, a.n, long_ctx=a.long)
     res = {"ckpt": str(a.ckpt), "n": a.n, "chunk": m.c.chunk, "buckets": {}, "multi_q": {}, "gates": {}}
 
-    for bk in ("in_chunk", "cross_512", "oow_650", "oow_1050"):
+    bk_order = ("in_chunk", "cross_512", "oow_650", "oow_1050") + (("oow_2048", "oow_4096", "oow_8192") if a.long else ())
+    for bk in bk_order:
         res["buckets"][bk] = {}
-        ov_list = (True, False) if bk.startswith("oow_") else (True,)
+        ov_list = (True, False) if bk in ("oow_650", "oow_1050") else (True,)
+        bs = 16 if bk in ("in_chunk", "cross_512", "oow_650", "oow_1050") else (8 if bk == "oow_2048" else (4 if bk == "oow_4096" else 2))
         for fam in ("passage_fact", "story_mc", "world_state", "rules_fact", "kv_prose"):
             res["buckets"][bk][fam] = {}
             for ov in ov_list:
                 key = "ov_on" if ov else "ov_off"
                 if fam == "story_mc":
-                    res["buckets"][bk][fam][key] = score_mc(m, a.device, data[bk][fam], overlay=ov)
+                    res["buckets"][bk][fam][key] = score_mc(m, a.device, data[bk][fam], overlay=ov, batch_size=bs)
                 else:
-                    res["buckets"][bk][fam][key] = score_exact(m, a.device, data[bk][fam], overlay=ov)
+                    res["buckets"][bk][fam][key] = score_exact(m, a.device, data[bk][fam], overlay=ov, batch_size=bs)
 
     res["multi_q"]["ov_on"] = score_multi_q(m, a.device, multi_q, overlay=True)
     res["multi_q"]["ov_off"] = score_multi_q(m, a.device, multi_q, overlay=False)
@@ -534,6 +543,16 @@ def main():
     print(f"{'multi_q(3t)':14s} | {'-':>14s} | {'-':>14s} | "
           f"avg {mq_on['avg']:5.1f}% [t1:{mq_on['t1']:.0f} t2:{mq_on['t2']:.0f} t3:{mq_on['t3']:.0f}, all3:{mq_on['all3']:.0f}%] "
           f"(off {mq_off['avg']:.1f}%, gNLL {mq_on['gnll']:.2f} vs {mq_off['gnll']:.2f})")
+    if a.long:
+        for lb in ("oow_2048", "oow_4096", "oow_8192"):
+            res["summary"][lb] = bk_score(lb, "ov_on")
+            res["summary"][f"{lb}_gnll"] = bk_gnll(lb, "ov_on")
+        print(f"\nLONG OOW: oow_2048={res['summary']['oow_2048']:.1f}%{_d('oow_2048', res['summary']['oow_2048'])} ({res['summary']['oow_2048_gnll']:.3f}) | "
+              f"oow_4096={res['summary']['oow_4096']:.1f}%{_d('oow_4096', res['summary']['oow_4096'])} ({res['summary']['oow_4096_gnll']:.3f}) | "
+              f"oow_8192={res['summary']['oow_8192']:.1f}%{_d('oow_8192', res['summary']['oow_8192'])} ({res['summary']['oow_8192_gnll']:.3f})")
+        for fam in ("passage_fact", "story_mc", "world_state", "rules_fact", "kv_prose"):
+            row = " | ".join(f"{lb}:{fmt_cell(lb):>12s}" for lb in ("oow_2048", "oow_4096", "oow_8192"))
+            print(f"  {fam:14s} | {row}")
 
     if a.json:
         Path(a.json).parent.mkdir(parents=True, exist_ok=True)

@@ -224,6 +224,9 @@ class Config:
     retro_bind: int = 0         # v17 (D230): causal retrospective pointer-gathered dM binder head dim (0 = off; 64 -> +55,617 base weights)
     retro_heads: int = 1        # v18 (D235): number of independent retrospective pointer heads (1 = v17 default; 2 x 64 -> +55,617 over v17)
     mem_read_heads: int = 1     # v19: parallel dM read query heads (1 = default; 2 = +q_extra/+o_extra decoupled read head, zero write gate)
+    set_decay: float = 0.0      # fraction decayed from dM right before adding each loaded memory set via <load>: dM <- (1 - set_decay)*dM + set (+0 weights)
+    mem_decay: float = 0.0      # per-chunk decay fraction applied to dM right before consolidating a conversation chunk (static write_set untouched; +0 weights)
+    lex_decay: float = 0.0      # per-chunk decay fraction applied to LexEntOverlay.dM right before folding chunk s-2 (+0 weights)
     # 2026 residual-handling upgrades (off/default by default -> exact 0.0 backward compatibility):
     pass_attn_heads: int = 1    # MHAR (arXiv:2607.27230): H per-subspace depth-attention heads in Pass-AttnRes / Loopback / InfiLoop (+0 weights)
     infiloop: bool = False      # InfiLoop (Oct 2026): O(d) streaming decayed attention residual replacing 4-slot phist ring
@@ -578,7 +581,7 @@ class SLM(nn.Module):
                 nn.init.zeros_(blk.agate.weight)
                 nn.init.constant_(blk.agate.bias, 4.0)
         if c.lex_ent:  # v14: pre-loop signed-CountSketch lexical entity overlay (made last so base weight init/RNG stay untouched, o_ent = 0.0)
-            self.lex_ent = LexEntOverlay(c.d, c.dv, K=c.lex_ent)
+            self.lex_ent = LexEntOverlay(c.d, c.dv, K=c.lex_ent, decay=c.lex_decay)
         self._lex_active = True  # v15: set False during Stage 1 (--lex-ent-stage2) to prevent story-only drift before LONG_OOW activates
 
     @property
@@ -2292,19 +2295,52 @@ class SLM(nn.Module):
                     # (`back_reuse`, training with the read inside a chunk: what each chunk's write reads is kept for `inside`)
                     backs = [] if (c.near and overlay and plan is not None and deep and self.back_reuse and self.mem.fast_near
                                    and (sets is None or isinstance(sets, Loaded))) else None
+                    s_decay, g_c = self.mem.set_decay, self.mem.chunk_gamma
+                    eff_loaded = [] if (isinstance(sets, Loaded) and s_decay != 0.0) else None
+                    eff_dense = sets.clone() if (sets is not None and not isinstance(sets, Loaded) and s_decay != 0.0) else None
                     for s in range(n):
                         seen.append(dM)
+                        if sets is not None:  # sets loaded during this chunk join the overlay before it is consolidated
+                            if isinstance(sets, Loaded):
+                                if s_decay != 0.0:
+                                    if s in sets.at:
+                                        dM_s, delta_s = sets.add_to_decayed(dM, s, s_decay, is_zero=(dM is zero))
+                                        eff_loaded.append(delta_s)
+                                        if not (deep and s == n - 1):
+                                            dM = dM_s
+                                elif not (deep and s == n - 1):
+                                    dM = sets.add_to(dM, s)
+                            elif s_decay != 0.0:
+                                hits = ((load_at >= 0) & (load_at // C == s)).nonzero(as_tuple=False)
+                                if len(hits):
+                                    order = torch.argsort(load_at[hits[:, 0], hits[:, 1]], stable=True)
+                                    cur = dM
+                                    for hi in order.tolist():
+                                        rb, rs = hits[hi, 0].item(), hits[hi, 1].item()
+                                        dj = sets[rb, rs].to(cur.dtype) - s_decay * cur[rb]
+                                        eff_dense = eff_dense.index_put((hits[hi, 0:1], hits[hi, 1:2]), dj.to(eff_dense.dtype).unsqueeze(0))
+                                        cur = cur.index_add(0, hits[hi, 0:1], dj.unsqueeze(0))
+                                    if not (deep and s == n - 1):
+                                        dM = cur
+                            elif not (deep and s == n - 1):
+                                dM = dM + torch.einsum("bs,bskv->bkv", (load_at // C == s).to(sets.dtype), sets)
                         if deep and s == n - 1:  # (training returns no overlay: what the last chunk adds and writes would never be read)
                             break
-                        if sets is not None:  # sets loaded during this chunk join the overlay before it is consolidated
-                            dM = sets.add_to(dM, s) if isinstance(sets, Loaded) else dM + torch.einsum("bs,bskv->bkv", (load_at // C == s).to(sets.dtype), sets)
+                        decayed = (dM is not zero) and (g_c != 1.0)
+                        if decayed:
+                            dM = dM * g_c
                         if plan and backs is not None:
                             dM, read = (write0 if dM is zero else write)(dM, *plan[s], keep=True)
-                            backs.append(read[:, :C])
+                            backs.append(read[:, :C] * (1.0 / g_c) if decayed else read[:, :C])
                         elif plan:
                             dM = (write0 if dM is zero else write)(dM, *plan[s])
                         elif overlay:
                             dM = self.mem.consolidate(dM, kq_w[:, s], self.mem.each(kz_w, lambda t: t[:, s]), v_w[:, s], g_w[:, s])
+                    if eff_loaded is not None and eff_loaded:
+                        eff_c = torch.cat(eff_loaded, 0).to(sets.compact.dtype).unflatten(0, (len(sets.compact), 1))[:, 0]
+                        sets = sets.with_compact(eff_c)
+                    elif eff_dense is not None:
+                        sets = eff_dense
                     last = seen[-1]  # (the overlay as the last chunk finds it)
                     seen = torch.stack(seen, 1)
                     if deep and self.quick is not None:
@@ -2899,12 +2935,13 @@ class SLM(nn.Module):
         same order as before. The same numbers. -> compact (L + 1, keys, dv), pk, pl (at least 2). Views, as those they stand
         for are (`compact_sets`: `write_sets`' (L, 1, keys, dv) at slot 0; `Loaded.pairs`: the columns of a nonzero): one that
         is not has a graph of its own, as `stop` would (`_thin_go`)."""
+        if len(pk) == 1:  # slice just the single referenced sheet + 1 zero sheet (avoids copying all L sheets per pass in `beyond()`)
+            compact = torch.cat((compact.index_select(0, pl), compact.new_zeros(1, *compact.shape[1:]))).unflatten(0, (2, 1))[:, 0]
+            pairs = pk.new_empty_strided((2, 2), (1, 2))
+            pairs[:, 0], pairs[:, 1] = pk[0], torch.arange(2, device=pl.device, dtype=pl.dtype)
+            return compact, *pairs.unbind(1)
         L = len(compact)
         compact = torch.cat((compact, compact.new_zeros(1, *compact.shape[1:]))).unflatten(0, (L + 1, 1))[:, 0]
-        if len(pk) == 1:  # (laid out as nonzero lays out its (P, 2): strides (1, P))
-            pairs = pk.new_empty_strided((2, 2), (1, 2))
-            pairs[:, 0], pairs[:, 1] = pk[0], torch.cat((pl, pl.new_full((1,), L)))
-            pk, pl = pairs.unbind(1)
         return compact, pk, pl
 
     def _thin_read(self, x, h, stop, yk, hk, q, z, b, t, on, own, laid, compact, pk, pl, more=(), shared=None, bk=None, lk=None, hnk=None, gd=None, ph=None, near_t=None, dense_sets=None):

@@ -3835,12 +3835,24 @@ def _oow_pad_budget(w, core_toks, allow_oow=True, oow_prob=0.68):
     inwin_max = min((c_start + 2) * chunk - pos - 36, w.left - 36)
     c_ev = (pos + core_toks + 1) // chunk
     oow_min = (c_ev + 2) * chunk - pos + 20
-    # Keep L=1024 compact (<=780 tok) so short-task turn throughput stays high; full <=1040 on L=2048/4096
-    hi_oow = min(1040 if w.left >= 1200 else 780, w.left - 84)
-    if allow_oow and hi_oow >= oow_min and r.random() < oow_prob:
+    # Throughput-preserving multi-scale OOW budget: compact <=780 on L=1024; on L>=2048 keep 65% standard
+    # (<=1040) so short-task turn density stays high, plus 25% medium (<=2400) and 10% ultra-long (<=6400).
+    hi_std = min(1040 if w.left >= 1200 else 780, w.left - 84)
+    if allow_oow and hi_std >= oow_min and r.random() < oow_prob:
+        u_len = r.random() if w.left >= 1600 else 1.0
+        if u_len < 0.10 and w.left >= 2800:
+            lo_u = max(oow_min, 2200)
+            hi_u = min(6400, w.left - 84)
+            target = r.randint(lo_u, max(lo_u, hi_u))
+            return True, max(0, target - core_toks), min(target + 100, w.left - 64)
+        if u_len < 0.35 and w.left >= 1600:
+            lo_m = max(oow_min, 1040)
+            hi_m = min(2400, w.left - 84)
+            target = r.randint(lo_m, max(lo_m, hi_m))
+            return True, max(0, target - core_toks), min(target + 100, w.left - 64)
         cap_extra = (2 * chunk) if (w.left >= 1200 and r.random() < 0.42) else chunk
-        extra = r.randint(0, min(cap_extra, max(0, hi_oow - oow_min)))
-        target = min(hi_oow, oow_min + extra)
+        extra = r.randint(0, min(cap_extra, max(0, hi_std - oow_min)))
+        target = min(hi_std, oow_min + extra)
         return True, max(0, target - core_toks), min(1140, w.left - 64)
     lo_c = chunk + 20
     hi_c = inwin_max - 12

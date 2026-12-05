@@ -336,6 +336,8 @@ class Overlay(nn.Module):
         self.active = c.active
         self.dk = c.dk
         self.dv = c.dv
+        self.chunk_gamma = 1.0 - float(getattr(c, "mem_decay", 0.0))
+        self.set_decay = float(getattr(c, "set_decay", 0.0))
         if c.expand:  # rebuilt from the seed on every load, so it is neither trained nor stored
             rows = torch.randn(c.expand, c.dk, generator=torch.Generator().manual_seed(0))
             self.register_buffer("R", F.normalize(rows, dim=-1), persistent=False)
@@ -1332,6 +1334,8 @@ class Pending:
                 cis_r = rope(st["retro_pos"], h_c.shape[1], self.mem.retro_d, h_c.device, grown=True)
                 retro, st["retro_n"] = self.mem.retro_step(h_c, v_c, r_c, cis_r, st["retro_kv"], st["retro_n"])
                 kq, kz, v, g = self.mem.join_writes((kq, kz, v, g), retro, dim=1)
+            if self.mem.chunk_gamma != 1.0:
+                st["dM"] = st["dM"] * self.mem.chunk_gamma
             st["dM"] = self.mem.consolidate(st["dM"], kq, kz, v, g)
         st["buf"], st["near"] = [], None
         if self.mem.retro_d:
@@ -1348,14 +1352,23 @@ class Loaded:
     it was empty, and it was added to the overlay with one product over all of it at every chunk and read whole at every
     pass. Training's form; scoring keeps the dense one. (code-o1, 18 November: a review's C3.)"""
 
-    def __init__(self, compact, lb, lat, C, chunks):
+    def __init__(self, compact, lb, lat, C, chunks, multi_row=None):
         """compact (L, keys, dv), lb and lat (L,): the sets, their batch rows and load positions, in the order of the chunks
-        they are loaded in; chunks: that chunk for each, a list (so that nothing here asks the card)."""
+        they are loaded in (ascending `lat` within each chunk); chunks: that chunk for each, a list (so nothing asks the card)."""
         self.compact, self.lb, self.lat, self.C = compact, lb, lat, C
         self.chunk = torch.div(lat, C, rounding_mode="floor")
         self.at = {}  # chunk -> the run of sets loaded in it
         for i, s in enumerate(chunks):
             self.at[s] = (self.at.get(s, (i,))[0], i + 1)
+        self.multi_row = multi_row  # optional frozenset of chunks where >=1 row loads >=2 sets (avoids GPU->CPU sync)
+
+    def with_compact(self, compact):
+        """Shallow view swapping `compact` with effective telescoping deltas for `set_decay > 0`."""
+        out = Loaded.__new__(Loaded)
+        out.compact, out.lb, out.lat, out.C, out.chunk, out.at, out.multi_row = (
+            compact, self.lb, self.lat, self.C, self.chunk, self.at, self.multi_row
+        )
+        return out
 
     def add_to(self, dM, s):
         """The sets loaded during chunk s join their rows' overlays."""
@@ -1363,6 +1376,29 @@ class Loaded:
             return dM
         a, b = self.at[s]
         return dM.index_add(0, self.lb[a:b], self.compact[a:b].to(dM.dtype))
+
+    def add_to_decayed(self, dM, s, decay, is_zero=False):
+        """Sequential `dM[b] = (1 - decay) * dM[b] + set_j` for chunk `s` (ascending load order).
+        Returns `(dM_after, deltas)` so `dM_before[b] + sum_{j<=t} deltas[j] == dM_after_j[b]`
+        telescopically across every additive read path without altering read kernels or compiled graphs."""
+        a, b = self.at[s]
+        c_s = self.compact[a:b].to(dM.dtype)
+        lb_s = self.lb[a:b]
+        if decay == 0.0:
+            return dM.index_add(0, lb_s, c_s), c_s
+        m = b - a
+        has_dup = (s in self.multi_row) if self.multi_row is not None else (m > 1 and len(torch.unique(lb_s)) < m)
+        if not has_dup:
+            if is_zero:
+                return dM.index_add(0, lb_s, c_s), c_s
+            delta = c_s - decay * dM.index_select(0, lb_s)
+            return dM.index_add(0, lb_s, delta), delta
+        deltas, cur = [], dM
+        for j in range(m):
+            dj = c_s[j] - decay * cur[lb_s[j]]
+            deltas.append(dj)
+            cur = cur.index_add(0, lb_s[j:j + 1], dj.unsqueeze(0))
+        return cur, torch.stack(deltas, 0)
 
     def loaded(self, mem, z, n):
         """`SLM._loaded`: what codes z (B, n, C, .) read from the sets loaded so far in their chunk -> (B, n, C, dv)."""
@@ -1388,6 +1424,7 @@ class Loaded:
         out = Loaded.__new__(Loaded)
         out.compact, out.lb, out.lat, out.C, out.at = self.compact.index_select(0, keep), pos[self.lb].index_select(0, keep), self.lat.index_select(0, keep), self.C, {}
         out.chunk = self.chunk.index_select(0, keep)
+        out.multi_row = None
         return out
 
     def pairs(self, b, t):
@@ -1424,8 +1461,14 @@ def compact_sets(model, sheets, load_at, spent, used, loads=None):
         loads = torch.cat(((load_at >= 0).nonzero(), load_at[load_at >= 0][:, None]), 1).cpu()
     if not len(loads):
         return None
-    loads = loads[torch.argsort(loads[:, 2] // C, stable=True)]  # by the chunk they are loaded in
+    loads = loads[torch.argsort(loads[:, 2], stable=True)]  # ascending position (also grouped by chunk)
     keep, chunks = (loads[:, 0] * sheets.shape[1] + loads[:, 1]).tolist(), (loads[:, 2] // C).tolist()
+    seen_rc, multi_row = set(), set()
+    for r_i, s_i in zip(loads[:, 0].tolist(), chunks):
+        if (r_i, s_i) in seen_rc:
+            multi_row.add(s_i)
+        else:
+            seen_rc.add((r_i, s_i))
     lb, ls, lat = ((loads.long().pin_memory() if sheets.is_cuda else loads.long()).to(sheets.device, non_blocking=True)).unbind(1)  # one copy (until 19 November three)
     sweeps = 1
     if getattr(model, "multi_sweep", False) and model.training:
@@ -1437,7 +1480,7 @@ def compact_sets(model, sheets, load_at, spent, used, loads=None):
         r_m = cnt % 8
         sweeps = 4 if r_m == 7 else (2 if r_m == 3 else 1)  # 75% 1s, 12.5% 2s, 12.5% 4s: calibrates 4s without softening 1s
     compact = model.write_sets(sheets[lb, ls][:, None], sweeps=sweeps, spent=spent, used=None if used is None else [used[i] for i in keep])[:, 0]
-    return Loaded(compact, lb, lat, C, chunks)
+    return Loaded(compact, lb, lat, C, chunks, multi_row=frozenset(multi_row))
 
 
 def nearby_rows_scatter(mem, z, cut):
@@ -1491,12 +1534,13 @@ class LexEntOverlay(nn.Module):
 
     A = 8
 
-    def __init__(self, d, dv, K=1024):
+    def __init__(self, d, dv, K=1024, decay=0.0):
         super().__init__()
         A = self.A
         assert K > 0 and K % A == 0 and ((K // A) & ((K // A) - 1)) == 0, \
             f"lex_ent K ({K}) must be positive, divisible by {A}, with power-of-2 block size K//{A}"
         self.K, self.dv, self.blk = K, dv, K // A
+        self.gamma = 1.0 - float(decay)
         gen = torch.Generator().manual_seed(1414)
         self.register_buffer("_h_mul1", torch.randint(1, 1 << 60, (A,), generator=gen, dtype=torch.int64) | 1, persistent=False)
         self.register_buffer("_h_mul2", torch.randint(1, 1 << 60, (A,), generator=gen, dtype=torch.int64) | 1, persistent=False)
@@ -1574,6 +1618,8 @@ class LexEntOverlay(nn.Module):
         s0 = self._scale(li0, g0, self.eta0)
         s1 = self._scale(li1, g1, self.eta1)
         rows_off = (torch.arange(B, device=dM.device) * self.K).view(B, 1, 1)
+        if self.gamma != 1.0:
+            dM = dM * self.gamma
         return self._fold_one(dM, li0 + rows_off, lv0, s0, v0, li1 + rows_off, lv1, s1, v1)
 
     def _fold_one(self, dM, rows0, lv0, s0, v0, rows1, lv1, s1, v1):
@@ -1654,10 +1700,14 @@ class LexEntOverlay(nn.Module):
                     lay(rows_r), lay(lv_r),
                 ))
                 for args in chunks:
+                    if self.gamma != 1.0:
+                        dM = dM * self.gamma
                     dM, got_s = step(dM, *args)
                     reads.append(got_s)
             if keep_last:
                 f = n - 2
+                if self.gamma != 1.0:
+                    dM = dM * self.gamma
                 dM = self._fold_one(dM, rows0[:, f], lv0[:, f], s0[:, f], v0[:, f], rows1[:, f], lv1[:, f], s1[:, f], v1[:, f])
             if not reads:
                 return x_pre, dM
