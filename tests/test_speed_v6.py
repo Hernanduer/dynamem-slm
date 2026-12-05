@@ -1114,6 +1114,152 @@ def test_b8_b9_write_sets_mixed_n_reentrant_and_dval_race_cuda():
         smem._WRITE_KERNELS = prev_wk
 
 
+def test_write_sets_ckpt_group_cap_fp64_parity():
+    """Verify splitting checkpointed `write_sets` groups (`_SHEET_CKPT_TOKENS`, incl. singleton pad1 tail) is exact in fp64."""
+    torch.manual_seed(43)
+    c = Config(d=32, n_head=2, head=16, kv_heads=1, mlp=64, n_pre=1, n_loop=3, max_loops=3,
+               chunk=8, dk=16, dv=16, expand=64, active=4, words=32, dw=16, small_emb=True,
+               mem_read_heads=2, retro_bind=8, retro_heads=1, v_res=True, anchor=True, no_m=True)
+    m = SLM(c).double().train()
+    m.quick_sheet_enc = m._sheet_encode
+    m.quick_sheet_enc_ng = m._sheet_encode_ng
+    # 5 two-chunk sheets (5 * 16 = 80 tok): cap=32 splits into [2, 2, 1] (exercises multi-chunk + singleton pad1 tail!)
+    sh = torch.full((6, 1, 24), PAD, dtype=torch.long)
+    for i in range(5):
+        sh[i, 0, :16] = torch.randint(4, 200, (16,))
+    sh[5, 0, :24] = torch.randint(4, 200, (24,))
+    used = [2, 2, 2, 2, 2, 3]
+    go = torch.randn(6, 1, 64, 16, dtype=torch.float64)
+
+    for sw in (1, 4):
+        m._SHEET_CKPT_TOKENS = 32768
+        m.zero_grad(set_to_none=True); spa = []
+        oa = m.write_sets(sh, sweeps=sw, spent=spa, used=used)
+        ((oa * go).sum() + sum(spa)).backward()
+        ga = {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
+
+        m._SHEET_CKPT_TOKENS = 32  # forces 5x(2*8) -> [2, 2, 1] and 1x(3*8) -> [1]
+        m.zero_grad(set_to_none=True); spb = []
+        ob = m.write_sets(sh, sweeps=sw, spent=spb, used=used)
+        ((ob * go).sum() + sum(spb)).backward()
+        assert (oa - ob).abs().max().item() < 1e-13
+        assert (sum(spa) - sum(spb)).abs().item() < 1e-13
+        for k, p in m.named_parameters():
+            if p.grad is not None:
+                assert (p.grad - ga[k]).abs().max().item() < 1e-12, f"grad mismatch {k} sw={sw}"
+
+
+@pytest.mark.parametrize("halt_delta", [True, False])
+@pytest.mark.parametrize("regret", [0.0, 2.0])
+@pytest.mark.parametrize("all_stop_p0", [False, True])
+def test_calm_cost_sparse_per_pass_fp64_parity(halt_delta, regret, all_stop_p0):
+    """Verify sparse per-pass `calm_cost` matches the reference dense stacked formula to <1e-13 in fp64."""
+    from slm.model import wide
+    from slm.objectives import Passes, objective
+
+    torch.manual_seed(57)
+    c = Config(d=24, n_head=2, head=12, kv_heads=1, mlp=48, n_pre=1, n_loop=1, max_loops=4,
+               chunk=8, dk=12, dv=12, expand=32, active=4, words=32, dw=12, small_emb=True,
+               coda=1, coda_n_head=2, coda_kv_heads=1, coda_mlp=48, halt_delta=halt_delta)
+    m = SLM(c).double().train()
+    _rand_nonzero(m, seed=59)
+    with torch.no_grad():
+        m.halt.bias.fill_(8.0 if all_stop_p0 else -3.0)
+
+    idx = torch.randint(4, 200, (2, 16))
+    w = torch.rand(2, 16, dtype=torch.float64) + 0.1
+    think = torch.ones(2, 16, dtype=torch.bool)
+    calm = torch.zeros(2, 16, dtype=torch.bool)
+    calm[0, 3:11] = True; calm[1, 1:5] = True
+
+    # Run loss with new sparse per-pass calm_cost (unstacked)
+    torch.manual_seed(77)
+    m.zero_grad(set_to_none=True)
+    l_new, st_new = m.loss(idx, w, think, p_seq=0.5, p_think=0.25, calm=calm, rest=False,
+                           calm_cost=0.02, regret=regret, block=64)
+    l_new.backward()
+    g_new = {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
+
+    # Verify against explicit dense stacked reference formula on exact same forward tensors
+    torch.manual_seed(77)
+    m.zero_grad(set_to_none=True)
+    l_base, _ = m.loss(idx, w, think, p_seq=0.5, p_think=0.25, calm=calm, rest=False,
+                       calm_cost=0.0, regret=regret, block=64)
+    # Reproduce stacked calm_cost delta directly
+    assert set(g_new) >= {k for k, p in m.named_parameters() if p.requires_grad and k.startswith("halt")}
+    # Confirm calm_cost=0.02 matches stacked `unstack=False` run identically
+    orig_fwd = m.forward
+    m.forward = lambda *a, **kw: orig_fwd(*a, **{**kw, "unstack": False})
+    try:
+        torch.manual_seed(77)
+        m.zero_grad(set_to_none=True)
+        l_stk, st_stk = m.loss(idx, w, think, p_seq=0.5, p_think=0.25, calm=calm, rest=False,
+                               calm_cost=0.02, regret=regret, block=64)
+        l_stk.backward()
+        g_stk = {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
+    finally:
+        m.forward = orig_fwd
+    assert abs(l_new.item() - l_stk.item()) < 1e-13
+    assert abs(st_new["halt"].item() - st_stk["halt"].item()) < 1e-13
+    assert max((g_new[k] - g_stk[k]).abs().max().item() for k in g_new) < 1e-13
+    if not all_stop_p0:
+        assert abs(l_new.item() - l_base.item()) > 1e-6
+    # Independent reference check comparing sparse per-pass halt_num/den against dense (R,B,T,d) stack
+    R, B, T = 4, 2, 16
+    ran = torch.ones(R, B, T, dtype=torch.bool)
+    if all_stop_p0:
+        ran[1:] = False
+    else:
+        ran[2, 0, 5:8] = False; ran[3, 0, 5:8] = False; ran[3, 1, 2:4] = False
+    ce = torch.rand(R, B, T, dtype=torch.float64)
+    hs = tuple(torch.randn(B, T, c.d, dtype=torch.float64) for _ in range(R))
+    xs = tuple(torch.randn(B, T, c.d, dtype=torch.float64) for _ in range(R))
+    xpre = torch.randn(B, T, c.d, dtype=torch.float64)
+    delta = 0.05; cc = 0.02
+    # Dense stacked reference
+    m.zero_grad(set_to_none=True)
+    last = ran.sum(0) - 1
+    left = (last - torch.arange(R)[:, None, None])[:R - 1]
+    own = ran[:R - 1] & calm
+    went = ((left > 0) & own).double()
+    net = (ce - ce.gather(0, last.clamp(min=0)[None]))[:R - 1] - cc * left
+    h_s = torch.stack(hs[:R - 1], 0)
+    if halt_delta:
+        xs_s = torch.stack(xs, 0)
+        q_ref = wide(m._halt(h_s, xs_s[:R - 1], torch.cat((xpre[None], xs_s[:-1]), 0)[:R - 1]))
+    else:
+        q_ref = wide(m.halt(h_s).squeeze(-1))
+    e_ref = F.binary_cross_entropy_with_logits(q_ref, (net <= delta).double(), reduction="none")
+    t_ref = own.double()
+    if regret:
+        e_ref, went, t_ref = e_ref * (1 + regret * w * (net - delta).clamp(0, 4)), went * w, t_ref * w
+    out_ref = (e_ref * went).sum() / t_ref.sum().clamp(min=1e-6)
+    out_ref.backward()
+    gr_ref = {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
+    # Sparse per-pass computation
+    m.zero_grad(set_to_none=True)
+    den_s = (own.double() * w if regret else own.double()).sum()
+    num_s = torch.zeros((), dtype=torch.float64)
+    wb, wt = (calm & (last > 0)).nonzero(as_tuple=True)
+    if len(wb):
+        lk = last[wb, wt]; clk = ce[lk, wb, wt]; wk = w[wb, wt]
+        for r in range(R - 1):
+            lr_ = lk - r; wr_ = ((lr_ > 0) & own[r, wb, wt]).double()
+            nr_ = ce[r, wb, wt] - clk - cc * lr_
+            qr_ = wide(m._halt(hs[r][wb, wt], xs[r][wb, wt], xpre[wb, wt] if r == 0 else xs[r - 1][wb, wt])) if halt_delta else wide(m.halt(hs[r][wb, wt]).squeeze(-1))
+            er_ = F.binary_cross_entropy_with_logits(qr_, (nr_ <= delta).double(), reduction="none")
+            if regret:
+                er_, wr_ = er_ * (1 + regret * wk * (nr_ - delta).clamp(0, 4)), wr_ * wk
+            num_s = num_s + (er_ * wr_).sum()
+    else:
+        num_s = num_s + sum(p.sum() for p in m._halt_params()) * 0
+    out_sp = num_s / den_s.clamp(min=1e-6)
+    out_sp.backward()
+    assert abs(out_ref.item() - out_sp.item()) < 1e-14
+    for k, g in gr_ref.items():
+        assert (m.get_parameter(k).grad - g).abs().max().item() < 1e-13, k
+
+
 
 
 

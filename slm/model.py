@@ -983,6 +983,8 @@ class SLM(nn.Module):
         dM = self.write_set(idx, sweeps, local_spent, x_emb=x_emb, allow_compile=False)
         return dM, (sum(local_spent) if local_spent else dM.new_zeros(()))
 
+    _SHEET_CKPT_TOKENS = 8192  # per-group token cap during checkpointed write_sets training (prevents +2.8 GiB spikes on dense oov_task batches)
+
     def write_sets(self, sheets, sweeps=1, spent=None, used=None):
         """Memory sets for sheets (B, S, n * chunk), padded to a common length; an all-padding
         sheet gives an empty set. -> (B, S, keys, dv). Sheets are grouped by how many chunks they
@@ -993,9 +995,10 @@ class SLM(nn.Module):
         if used is None:
             used = (((flat != PAD).sum(1) + C - 1) // C).tolist()
         out = self.mem.q.weight.new_zeros(len(flat), self.c.expand or self.c.dk, self.c.dv)
-        groups = [(n, rows[k:k + max(1, 32768 // (n * C))]) for n in sorted(set(used) - {0}) for rows in ([i for i, u in enumerate(used) if u == n],)
-                  for k in range(0, len(rows), max(1, 32768 // (n * C)))]  # bounded work per call
         ckpt_sheets = self.c.n_loop >= 3 and torch.is_grad_enabled() and not torch.compiler.is_compiling()
+        cap_tok = self._SHEET_CKPT_TOKENS if ckpt_sheets else 32768
+        groups = [(n, rows[k:k + max(1, cap_tok // (n * C))]) for n in sorted(set(used) - {0}) for rows in ([i for i, u in enumerate(used) if u == n],)
+                  for k in range(0, len(rows), max(1, cap_tok // (n * C)))]  # bounded work per call
         if groups:  # every group's rows in one copy to the card (until 19 November a pinned copy a group)
             ats = torch.tensor([i for _, rows in groups for i in rows])
             ats = (ats.pin_memory() if flat.is_cuda else ats).to(flat.device, non_blocking=True).split([len(rows) for _, rows in groups])

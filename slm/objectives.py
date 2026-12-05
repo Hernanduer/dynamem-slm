@@ -427,26 +427,34 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
     else:
         if calm_cost and calm is not None:  # `calm_cost`: the positions that obey the gate teach it from the passes it let them run
             last = ran.sum(0) - 1  # (B, T): the last pass a token ran (the passes a token runs are the first ones)
-            left = (last - torch.arange(R, device=dev)[:, None, None])[:len(stop)]  # the passes it ran after pass r
-            own = ran[:len(stop)] & (calm & real & (w > 0) & ~steps.any(0))  # every pass after which the gate decided for such a position
+            base_own = calm & real & (w > 0) & ~steps.any(0)
             if once is not None:  # (not at a fed position: nothing is decided there, it stops after pass 0)
-                own = own & ~once
-            went = ((left > 0) & own).to(stop.dtype)  # it went on after pass r, by its own gate
-            net = (ce - ce.gather(0, last.clamp(min=0)[None]))[:len(stop)].detach() - calm_cost * left  # what going on bought, less the passes' cost
-            h_s = h[:len(stop)] if isinstance(h, torch.Tensor) else torch.stack(h[:len(stop)], 0)
-            if c.halt_delta:
-                xs_src = coda[0] if coda is not None else model._xs_halt
-                xs_s = xs_src if isinstance(xs_src, torch.Tensor) else torch.stack(xs_src, 0)
-                x_cur = xs_s[:len(stop)].detach()
-                x_prev = torch.cat((model._x_pre.detach()[None], xs_s[:-1].detach()), 0)[:len(stop)]
-                quiet = wide(model._halt(h_s.detach(), x_cur, x_prev))
-            else:
-                quiet = wide(model.halt(h_s.detach()).squeeze(-1))  # the gate's logit there, with no gradient into the layers
-            each = F.binary_cross_entropy_with_logits(quiet, (net <= delta).to(stop.dtype), reduction="none")
+                base_own = base_own & ~once
+            own = ran[:len(stop)] & base_own  # every pass after which the gate decided for such a position
             took = own.to(stop.dtype)  # a pass the token stopped after says nothing and counts 0
-            if regret:
-                each, went, took = each * (1 + regret * w * (net - delta).clamp(0, 4)), went * w, took * w
-            num, den = num + (each * went).sum(), den + took.sum()
+            den = den + (took * w if regret else took).sum()
+            # Evaluate `_halt` sparsely on `last > 0` tokens and per pass (no full `(R, B, T, d)` stack / fp32 temp spike).
+            wb, wt = (base_own & (last > 0)).nonzero(as_tuple=True)
+            if len(wb) and len(stop):
+                last_k = last[wb, wt]
+                ce_last_k = ce[last_k, wb, wt].detach()
+                wk = w[wb, wt] if regret else None
+                xs_src = (coda[0] if coda is not None else model._xs_halt) if c.halt_delta else None
+                for r in range(len(stop)):
+                    left_r = last_k - r
+                    went_r = ((left_r > 0) & own[r, wb, wt]).to(stop.dtype)
+                    net_r = ce[r, wb, wt].detach() - ce_last_k - calm_cost * left_r
+                    if c.halt_delta:
+                        x_prev_r = model._x_pre[wb, wt].detach() if r == 0 else xs_src[r - 1][wb, wt].detach()
+                        quiet_r = wide(model._halt(h[r][wb, wt].detach(), xs_src[r][wb, wt].detach(), x_prev_r))
+                    else:
+                        quiet_r = wide(model.halt(h[r][wb, wt].detach()).squeeze(-1))  # the gate's logit there, with no gradient into the layers
+                    each_r = F.binary_cross_entropy_with_logits(quiet_r, (net_r <= delta).to(stop.dtype), reduction="none")
+                    if regret:
+                        each_r, went_r = each_r * (1 + regret * wk * (net_r - delta).clamp(0, 4)), went_r * wk
+                    num = num + (each_r * went_r).sum()
+            else:
+                num = num + sum(p.sum() for p in model._halt_params()) * 0
         if late is not None:
             gain, m = _late_gain(), lran.to(stop.dtype)
             each = F.binary_cross_entropy_with_logits(wide(lstop), (gain <= delta).to(stop.dtype), reduction="none")
