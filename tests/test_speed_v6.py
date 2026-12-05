@@ -276,7 +276,7 @@ def test_speed_v6_triton_kernels_cuda_exact():
     rv, _ = sc.topk(33, dim=-1)
     assert torch.equal(tv[:, -1], rv[:, -1])
     assert torch.equal(tv.sort(dim=-1, descending=True).values, rv)
-    assert torch.equal(sc.gather(1, ti), tv)
+    assert torch.equal(sc.gather(1, ti.long()), tv)
 
     # 2. p2_from_logits (normal, same-lane tie, cross-lane tie, small V)
     for V in (16660, 200):
@@ -948,6 +948,74 @@ def test_s11_write_delta_triton_cuda_parity_and_compile():
         assert "write_delta_fwd" in codes[0] and "write_delta_inplace_ng" in codes[1]
     finally:
         smem._WRITE_KERNELS = prev_wk
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_v6_int32_overlay_indices_cuda_parity():
+    """V-6: Triton topk emits int32; Overlay keyed/plan/recall/picked/near_add/near_run/scatter paths handle int32 identically to int64."""
+    from slm.memory import Overlay, nearby_rows_scatter, nearby_rows_scatter_heads
+    from slm.model import Config
+    from slm.topk_kernel import top_tiled_bf16, topk_bf16
+
+    dev = "cuda"
+    torch.manual_seed(41)
+    q = F.normalize(torch.randn(16, 32, device=dev, dtype=torch.bfloat16), dim=-1)
+    R = F.normalize(torch.randn(1024, 32, device=dev, dtype=torch.bfloat16), dim=-1)
+    _, ti1 = topk_bf16(q @ R.T, 9)
+    _, ti2 = top_tiled_bf16(q, R, 9, block=8)
+    assert ti1.dtype == torch.int32 and ti2.dtype == torch.int32 and torch.equal(ti1, ti2)
+
+    ov = Overlay(Config(d=32, dk=32, dv=16, expand=1024, active=8, mem_read_heads=2, no_m=True)).to(dev)
+    ov.fast_near = True
+    ov.fast_crowd = True
+    B, n, C, A, K, dv, H = 2, 2, 16, 8, 1024, 16, 2
+    idx64 = torch.randint(0, K, (B, n, C, A), device=dev, dtype=torch.int64)
+    # Deduplicate keys per token so scatter matches cleanly
+    idx64 = torch.argsort(torch.rand(B, n, C, K, device=dev), dim=-1)[..., :A]
+    idx32 = idx64.int()
+    val = F.normalize(torch.rand(B, n, C, A, device=dev), dim=-1)
+    g = torch.rand(B, n, C, 1, device=dev)
+    v = torch.randn(B, n, C, dv, device=dev)
+    dM = torch.randn(B, K, dv, device=dev)
+
+    # _plan_core + write_first
+    r64, s64 = ov._plan_core(idx64, val, g)
+    r32, s32 = ov._plan_core(idx32, val, g)
+    assert r32.dtype == torch.int32 and torch.equal(r32.long(), r64) and torch.allclose(s32, s64, atol=1e-6)
+    wf64 = ov.write_first(torch.zeros_like(dM), r64[:, 0], val[:, 0], None, v[:, 0], s64[:, 0])
+    wf32 = ov.write_first(torch.zeros_like(dM), r32[:, 0], val[:, 0], None, v[:, 0], s32[:, 0])
+    assert torch.allclose(wf32, wf64, atol=1e-6)
+
+    # dense, recall, recall_heads, picked, picked_heads
+    assert torch.equal(ov.dense((idx32[:, 0], val[:, 0])), ov.dense((idx64[:, 0], val[:, 0])))
+    assert torch.allclose(ov.recall((idx32[:, 0], val[:, 0]), dM), ov.recall((idx64[:, 0], val[:, 0]), dM), atol=1e-6)
+    own = torch.tensor([0, 1, 0, 1], device=dev)
+    qi64 = idx64[0, 0, :4]; qi32 = qi64.int(); qv = val[0, 0, :4]
+    assert torch.allclose(ov.picked((qi32, qv), dM, own), ov.picked((qi64, qv), dM, own), atol=1e-6)
+    qih64 = idx64[0, 0, :4, None].expand(4, H, A).contiguous(); qih32 = qih64.int()
+    qvh = val[0, 0, :4, None].expand(4, H, A).contiguous()
+    assert torch.allclose(ov.picked_heads((qih32, qvh), dM, own), ov.picked_heads((qih64, qvh), dM, own), atol=1e-6)
+
+    # keyed + overlap
+    k32 = ov.keyed((idx32.flatten(0, 1), val.flatten(0, 1)))
+    assert k32[0].dtype == torch.int32 and k32[1].dtype == torch.int32 and k32[2].dtype == torch.int32
+    at = torch.tensor([3, 7, 11, 15], device=dev)
+    assert torch.allclose(ov.overlap(qi32, qv, own, k32, at), ov.overlap(qi64, qv, own, k32, at), atol=1e-6)
+
+    # step/prefill near_add / near_now / nearby_now* / near_run / nearby_run* / nearby_rows_scatter*
+    kept = ov.near_add(None, (idx32[:, 0, :1], val[:, 0, :1]), g[:, 0, :1], v[:, 0, :1], C)
+    kept = ov.near_add(kept, (idx32[:, 0, 1:2], val[:, 0, 1:2]), g[:, 0, 1:2], v[:, 0, 1:2], C)
+    wr, wg, we = ov.near_now(kept)
+    out_n = ov.nearby_now((idx32[:, 0, 2:3], val[:, 0, 2:3]), wr, wg, we)
+    out_nh = ov.nearby_now_heads((idx32[:, 0, 2:3, None].expand(B, 1, H, A), val[:, 0, 2:3, None].expand(B, 1, H, A)), wr, wg, we)
+    assert torch.isfinite(out_n).all() and torch.isfinite(out_nh).all()
+    kept_r, (n0, bef) = ov.near_run(None, (idx32[:, 0, :4], val[:, 0, :4]), g[:, 0, :4], v[:, 0, :4], C)
+    assert torch.isfinite(ov.nearby_run((idx32[:, 0, :4], val[:, 0, :4]), kept_r, n0, bef)).all()
+    assert torch.isfinite(ov.nearby_run_heads((idx32[:, 0, :4, None].expand(B, 4, H, A), val[:, 0, :4, None].expand(B, 4, H, A)), kept_r, n0, bef)).all()
+    cut = (torch.rand(4, C, device=dev), v[0, 0][None].expand(4, C, dv), idx32[0, 0][None].expand(4, C, A), val[0, 0][None].expand(4, C, A))
+    assert torch.isfinite(nearby_rows_scatter(ov, (qi32, qv), cut)).all()
+    assert torch.isfinite(nearby_rows_scatter_heads(ov, (qih32, qvh), cut)).all()
+
 
 
 

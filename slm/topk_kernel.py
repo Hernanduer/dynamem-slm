@@ -1,5 +1,5 @@
 """Single-CTA 2-pass histogram exact top-k kernel for `Overlay.code` (`slm/memory.py`) at K in {1024, 2048, 4096} (bf16).
-Registered as `torch.library.custom_op("slm::topk_bf16")` so `torch.compile(fullgraph=True)` traces it with zero graph breaks.
+Registered as `torch.library.custom_op("slm::topk_bf16_i32")` (and `top_tiled_bf16_i32`) so `torch.compile(fullgraph=True)` traces it with zero graph breaks and no stale int64 FXGraphCache collisions.
 
 Algorithm: loads the entire row (<= 4096 bf16 = 8 KB) into registers ONCE, maps bf16 to monotonic uint16,
 finds the exact k-th largest value via two 256-bin `tl.histogram` passes (hi8 + lo8), and compacts the exact
@@ -62,7 +62,7 @@ def _topk_2hist_kernel(
     is_last = is_eq & (eq_rank == need_eq)
     slot = tl.where(is_last, K_OUT - 1, gt_rank + tl.minimum(eq_rank, need_eq - 1) - 1)
     offs2 = tl.arange(0, M)[:, None] * G + tl.arange(0, G)[None, :]
-    tl.store(top_i_ptr + row * K_OUT + slot, offs2.to(tl.int64), mask=take, cache_modifier=".cg")
+    tl.store(top_i_ptr + row * K_OUT + slot, offs2.to(tl.int32), mask=take, cache_modifier=".cg")
     # CTA-scoped memory fence + barrier guarantees `.cg` global stores in L2 are visible to `.cg` loads in the same CTA
     _ = tl.inline_asm_elementwise("membar.cta; mov.u32 $0, 0;", "=r", [], dtype=tl.int32, is_pure=False, pack=1)
     tl.debug_barrier()
@@ -73,11 +73,11 @@ def _topk_2hist_kernel(
     tl.store(top_v_ptr + row * K_OUT + r, val, mask=km)
 
 
-@torch.library.custom_op("slm::topk_bf16", mutates_args=())
+@torch.library.custom_op("slm::topk_bf16_i32", mutates_args=())
 def _topk_bf16_op(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     N, K = scores.shape
     top_v = torch.empty((N, k), dtype=scores.dtype, device=scores.device)
-    top_i = torch.empty((N, k), dtype=torch.int64, device=scores.device)
+    top_i = torch.empty((N, k), dtype=torch.int32, device=scores.device)
     if N == 0:
         return top_v, top_i
     k_pad = 32 if k <= 32 else 64
@@ -89,7 +89,7 @@ def _topk_bf16_op(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Ten
 @_topk_bf16_op.register_fake
 def _(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     N = scores.shape[0]
-    return scores.new_empty((N, k)), scores.new_empty((N, k), dtype=torch.int64)
+    return scores.new_empty((N, k)), scores.new_empty((N, k), dtype=torch.int32)
 
 
 def can_triton_topk(scores: torch.Tensor, k: int) -> bool:
@@ -107,7 +107,7 @@ def topk_bf16(scores: torch.Tensor, k: int):
     return v.view(*lead, k), i.view(*lead, k)
 
 
-@torch.library.custom_op("slm::top_tiled_bf16", mutates_args=())
+@torch.library.custom_op("slm::top_tiled_bf16_i32", mutates_args=())
 def _top_tiled_bf16_op(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Row-tiled `(q2 @ Rt).topk(k)` reusing one `(block, K)` L2-resident bf16 score buffer (`block=4096` -> 32 MiB at K=4096).
     Eliminates the full `(N, K)` HBM spike (384 MiB at N=49,152, K=4096) with bit-exact outputs, zero copy into output slices,
@@ -115,7 +115,7 @@ def _top_tiled_bf16_op(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -
     N = q2.shape[0]
     K = Rt.shape[1]
     top_v = torch.empty((N, k), dtype=q2.dtype, device=q2.device)
-    top_i = torch.empty((N, k), dtype=torch.int64, device=q2.device)
+    top_i = torch.empty((N, k), dtype=torch.int32, device=q2.device)
     if N == 0:
         return top_v, top_i
     k_pad = 32 if k <= 32 else 64
@@ -137,7 +137,7 @@ def _top_tiled_bf16_op(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -
 @_top_tiled_bf16_op.register_fake
 def _(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -> tuple[torch.Tensor, torch.Tensor]:
     N = q2.shape[0]
-    return q2.new_empty((N, k)), q2.new_empty((N, k), dtype=torch.int64)
+    return q2.new_empty((N, k)), q2.new_empty((N, k), dtype=torch.int32)
 
 
 def can_triton_top_tiled(q: torch.Tensor, R: torch.Tensor, k: int) -> bool:

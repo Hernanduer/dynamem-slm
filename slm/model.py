@@ -2641,7 +2641,8 @@ class SLM(nn.Module):
             if pk is not None:
                 (idx, val), (keys, dv) = z, compact.shape[-2:]
                 H = idx.shape[1]
-                ge = F.embedding_bag((idx[pk] + pl[:, None, None] * keys).flatten(0, 1), compact.reshape(-1, dv),
+                idt = torch.int32 if (idx.dtype == torch.int32 and len(compact) * keys < (1 << 30)) else torch.int64
+                ge = F.embedding_bag((idx[pk].to(idt) + pl.to(idt)[:, None, None] * keys).flatten(0, 1), compact.reshape(-1, dv),
                                      per_sample_weights=val[pk].flatten(0, 1).to(compact.dtype), mode="sum").view(len(pk), H, dv)
                 parts.append(ge.new_zeros(len(xk), H, dv).index_add(0, pk, ge))
             if cut is not None:
@@ -2653,7 +2654,8 @@ class SLM(nn.Module):
             parts = [self.mem.picked(z, laid, own)]
             if pk is not None:
                 (idx, val), (keys, dv) = z, compact.shape[-2:]
-                got = F.embedding_bag(idx[pk] + pl[:, None] * keys, compact.reshape(-1, dv), per_sample_weights=val[pk].to(compact.dtype), mode="sum")
+                idt = torch.int32 if (idx.dtype == torch.int32 and len(compact) * keys < (1 << 30)) else torch.int64
+                got = F.embedding_bag(idx[pk].to(idt) + pl.to(idt)[:, None] * keys, compact.reshape(-1, dv), per_sample_weights=val[pk].to(compact.dtype), mode="sum")
                 parts.append(got.new_zeros(len(xk), dv).index_add(0, pk, got))
             if cut is not None:
                 parts.append(nearby_rows_scatter(self.mem, z, cut))
@@ -2898,7 +2900,8 @@ class SLM(nn.Module):
             if pk is not None:
                 (idx, val), (keys, dv) = z, compact.shape[-2:]
                 H = idx.shape[1]
-                ge = F.embedding_bag((idx[pk] + pl[:, None, None] * keys).flatten(0, 1), compact.reshape(-1, dv),
+                idt = torch.int32 if (idx.dtype == torch.int32 and len(compact) * keys < (1 << 30)) else torch.int64
+                ge = F.embedding_bag((idx[pk].to(idt) + pl.to(idt)[:, None, None] * keys).flatten(0, 1), compact.reshape(-1, dv),
                                      per_sample_weights=val[pk].flatten(0, 1).to(compact.dtype), mode="sum").view(len(pk), H, dv)
                 parts.append(ge.new_zeros(len(b), H, dv).index_add(0, pk, ge))
             got, counts = self.mem.out_heads(q, parts + list(more)), None
@@ -2906,7 +2909,8 @@ class SLM(nn.Module):
             parts = [self.mem.picked(z, laid, own, shared)]
             if pk is not None:  # (none: no row reads a set in its chunk, where every token's read of them is a 0)
                 (idx, val), (keys, dv) = z, compact.shape[-2:]
-                got = F.embedding_bag(idx[pk] + pl[:, None] * keys, compact.reshape(-1, dv), per_sample_weights=val[pk].to(compact.dtype), mode="sum")
+                idt = torch.int32 if (idx.dtype == torch.int32 and len(compact) * keys < (1 << 30)) else torch.int64
+                got = F.embedding_bag(idx[pk].to(idt) + pl.to(idt)[:, None] * keys, compact.reshape(-1, dv), per_sample_weights=val[pk].to(compact.dtype), mode="sum")
                 parts.append(got.new_zeros(len(b), dv).index_add(0, pk, got))
             got, counts = self.mem.out(q, parts + list(more)), None
         if self.c.mem_gate:  # (E2) the read counts where the token's gate opens
@@ -3118,7 +3122,8 @@ class SLM(nn.Module):
             if pk is not None:
                 (idx, val), (keys, dv) = z, compact.shape[-2:]
                 H = idx.shape[1]
-                ge = F.embedding_bag((idx[pk] + pl[:, None, None] * keys).flatten(0, 1), compact.reshape(-1, dv),
+                idt = torch.int32 if (idx.dtype == torch.int32 and len(compact) * keys < (1 << 30)) else torch.int64
+                ge = F.embedding_bag((idx[pk].to(idt) + pl.to(idt)[:, None, None] * keys).flatten(0, 1), compact.reshape(-1, dv),
                                      per_sample_weights=val[pk].flatten(0, 1).to(compact.dtype), mode="sum").view(len(pk), H, dv)
                 parts.append(ge.new_zeros(len(xk), H, dv).index_add(0, pk, ge))
             if cut is not None:
@@ -3130,7 +3135,8 @@ class SLM(nn.Module):
             parts = [self.mem.picked(z, laid, own, shared)]
             if pk is not None:
                 (idx, val), (keys, dv) = z, compact.shape[-2:]
-                got = F.embedding_bag(idx[pk] + pl[:, None] * keys, compact.reshape(-1, dv), per_sample_weights=val[pk].to(compact.dtype), mode="sum")
+                idt = torch.int32 if (idx.dtype == torch.int32 and len(compact) * keys < (1 << 30)) else torch.int64
+                got = F.embedding_bag(idx[pk].to(idt) + pl.to(idt)[:, None] * keys, compact.reshape(-1, dv), per_sample_weights=val[pk].to(compact.dtype), mode="sum")
                 parts.append(got.new_zeros(len(xk), dv).index_add(0, pk, got))
             if cut is not None:
                 parts.append(nearby_rows_scatter(self.mem, z, cut))

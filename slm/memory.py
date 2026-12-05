@@ -426,8 +426,10 @@ class Overlay(nn.Module):
             return (zs.flatten(-3, -2) @ dM).view(*zs.shape[:-1], dM.shape[-1])
         idx, val = zs
         keys, dv = dM.shape[-2:]
-        first = torch.arange(dM.numel() // (keys * dv), device=idx.device).view(*dM.shape[:-2], 1, 1) * keys
-        got = self.bag((idx.flatten(-3, -2) + first).flatten(0, -2), dM.reshape(-1, dv), val.flatten(-3, -2).flatten(0, -2), shared)
+        n_ov = dM.numel() // (keys * dv)
+        idt = torch.int32 if (idx.dtype == torch.int32 and n_ov * keys < (1 << 30)) else torch.int64
+        first = torch.arange(n_ov, device=idx.device, dtype=idt).view(*dM.shape[:-2], 1, 1) * keys
+        got = self.bag((idx.to(idt).flatten(-3, -2) + first).flatten(0, -2), dM.reshape(-1, dv), val.flatten(-3, -2).flatten(0, -2), shared)
         return got.view(*val.shape[:-1], dv)
 
     def picked_heads(self, zs, dM, own, shared=None):
@@ -435,7 +437,8 @@ class Overlay(nn.Module):
         if isinstance(zs, tuple):
             (idx, val), (keys, dv) = zs, dM.shape[-2:]
             K, H, _ = idx.shape
-            rows = (idx + own[:, None, None] * keys).flatten(0, 1)
+            idt = torch.int32 if (idx.dtype == torch.int32 and dM.shape[0] * keys < (1 << 30)) else torch.int64
+            rows = (idx.to(idt) + own.to(idt)[:, None, None] * keys).flatten(0, 1)
             return self.bag(rows, dM.reshape(-1, dv), val.flatten(0, 1), shared).view(K, H, dv)
         return zs @ dM[own]
 
@@ -463,7 +466,7 @@ class Overlay(nn.Module):
         if not isinstance(z, tuple):
             return z
         idx, val = z
-        return val.new_zeros(*val.shape[:-1], len(self.R)).scatter(-1, idx, val)
+        return val.new_zeros(*val.shape[:-1], len(self.R)).scatter(-1, idx.long(), val)
 
     def recall(self, z, dM, shared=None):
         """dM z. z: codes (..., C, .); dM: (..., keys, dv), one overlay per leading index -> (..., C, dv).
@@ -476,8 +479,10 @@ class Overlay(nn.Module):
             return z @ dM
         idx, val = z
         keys, dv = dM.shape[-2:]
-        first = torch.arange(dM.numel() // (keys * dv), device=idx.device).view(*dM.shape[:-2], 1, 1) * keys
-        got = self.bag((idx + first).flatten(0, -2), dM.reshape(-1, dv), val.flatten(0, -2), shared)
+        n_ov = dM.numel() // (keys * dv)
+        idt = torch.int32 if (idx.dtype == torch.int32 and n_ov * keys < (1 << 30)) else torch.int64
+        first = torch.arange(n_ov, device=idx.device, dtype=idt).view(*dM.shape[:-2], 1, 1) * keys
+        got = self.bag((idx.to(idt) + first).flatten(0, -2), dM.reshape(-1, dv), val.flatten(0, -2), shared)
         return got.view(*val.shape[:-1], dv)
 
     one_back = False  # set by training (train.py --one-back): every read of a step's overlays has one backward (`_Shared`)
@@ -513,7 +518,8 @@ class Overlay(nn.Module):
         """`pick`'s read of the overlays, before `o`: (K, dv). shared: as `recall` takes it."""
         if isinstance(z, tuple):  # the overlays laid end to end as one table (`recall`)
             (idx, val), (keys, dv) = z, dM.shape[-2:]
-            return self.bag(idx + own[:, None] * keys, dM.reshape(-1, dv), val, shared)
+            idt = torch.int32 if (idx.dtype == torch.int32 and dM.shape[0] * keys < (1 << 30)) else torch.int64
+            return self.bag(idx.to(idt) + own.to(idt)[:, None] * keys, dM.reshape(-1, dv), val, shared)
         return (z[:, None] @ dM[own])[:, 0]
 
     @exact
@@ -543,10 +549,10 @@ class Overlay(nn.Module):
         score of an earlier checkpoint moves by a rounding."""
         N, C, A = idx.shape
         if self.fast_crowd:
-            flat, w = idx.flatten(1), wide(val)
+            flat, w = idx.flatten(1).long(), wide(val)
             bins = w.new_zeros(N, len(self.R)).scatter_add(1, flat, (w * wide(g)).flatten(1))
             return (bins.gather(1, flat).view(N, C, A) * w).sum(-1, keepdim=True).clamp(min=1.0)
-        codes = val.new_zeros(N, len(self.R), C).scatter(1, idx.transpose(1, 2), val.transpose(1, 2))  # one column per token
+        codes = val.new_zeros(N, len(self.R), C).scatter(1, idx.long().transpose(1, 2), val.transpose(1, 2))  # one column per token
         # recall gives z z^T. In 32 bits or more, as the short form: g is in 32 (`record`), and in a model cast to 16 bits without
         # autocast the product of the two failed (20 November, evening: a review of the second review's changes, finding 1)
         return (wide(self.recall((idx, val), codes)).abs() @ wide(g)).clamp(min=1.0)
@@ -562,11 +568,13 @@ class Overlay(nn.Module):
         entries' values in that order; C and active."""
         idx, val = z
         N, C, A = idx.shape
-        key = (idx + torch.arange(N, device=idx.device).view(N, 1, 1) * len(self.R)) * C + torch.arange(C, device=idx.device).view(1, C, 1)
+        K = len(self.R)
+        kdt = torch.int32 if (N * K * C < (1 << 31) and N * C * A < (1 << 31)) else torch.int64
+        key = (idx.to(kdt) + torch.arange(N, device=idx.device, dtype=kdt).view(N, 1, 1) * K) * C + torch.arange(C, device=idx.device, dtype=kdt).view(1, C, 1)
         key, order = key.flatten().sort()  # a token's keys are all different, so no two entries are the same number
         bucket = torch.div(key, C, rounding_mode="floor")
-        counts = bucket.new_zeros(N * len(self.R)).scatter_add_(0, bucket, bucket.new_ones(bucket.shape))
-        return key, counts.cumsum(0) - counts, counts, wide(val).flatten().index_select(0, order), C, A
+        counts = bucket.new_zeros(N * K).scatter_add_(0, bucket.long(), bucket.new_ones(bucket.shape))
+        return key, counts.cumsum(0, dtype=kdt) - counts, counts, wide(val).flatten().index_select(0, order), C, A
 
     def overlap(self, idx, val, own, keyed, at=None):
         """z_t . k_s of tokens t with the writes s of their chunk, found key by key.
@@ -587,12 +595,13 @@ class Overlay(nn.Module):
         summed by Triton kernels (slm/overlap_kernel.py, `on_triton`; 21 November), which the host
         does not wait for, elsewhere by `_Pairs`: the same numbers to rounding."""
         listed, first, counts, written, C, A = keyed
-        key = (idx + own[:, None] * len(self.R)).flatten()
+        kdt = listed.dtype
+        key = (idx.to(kdt) + own.to(kdt)[:, None] * len(self.R)).flatten()
         start = first.index_select(0, key)
         if at is None:
             n = counts.index_select(0, key)  # the writes that share each of the tokens' keys
         else:                                # ... those of them that stand before the token: a key's writes are listed by place
-            n = torch.searchsorted(listed, key * C + at.repeat_interleave(A)) - start
+            n = torch.searchsorted(listed, key * C + at.to(kdt).repeat_interleave(A)) - start
         val = wide(val).flatten()
         if on_triton(val):
             return kernels().overlap(val, written, start, n, listed, C, A).view(len(idx), C)
@@ -659,7 +668,7 @@ class Overlay(nn.Module):
             own = torch.arange(N, device=idx.device).repeat_interleave(C)
             both = self.overlap(idx.flatten(0, 1), val.flatten(0, 1), own, table).view(N, C, C)
         else:
-            table = val.new_zeros(N, len(self.R), C).scatter(1, idx.transpose(1, 2), val.transpose(1, 2))  # one column per write
+            table = val.new_zeros(N, len(self.R), C).scatter(1, idx.long().transpose(1, 2), val.transpose(1, 2))  # one column per write
             both = wide(self.recall(z, table))
         upto = (both.abs() * g.transpose(1, 2)).cumsum(-1)  # [s, j]: the gated writes up to j that share s's key
         crowd = F.pad(upto[..., :-1], (1, 0)).clamp(min=1.0)                       # [s, t]: ... before token t
@@ -697,7 +706,7 @@ class Overlay(nn.Module):
         _, kz, _, g = zip(*buf)
         idx, val = map(join, zip(*kz))
         g = wide(join(g))
-        table = val.new_zeros(len(val), len(self.R), val.shape[1]).scatter(1, idx.transpose(1, 2), val.transpose(1, 2))
+        table = val.new_zeros(len(val), len(self.R), val.shape[1]).scatter(1, idx.long().transpose(1, 2), val.transpose(1, 2))
         crowd = (wide(self.recall((idx, val), table)).abs() @ g).clamp(min=1.0)
         return table, (2 * torch.sigmoid(wide(self.eta)) * g / crowd).transpose(1, 2), wide(join(errs))
 
@@ -717,7 +726,7 @@ class Overlay(nn.Module):
                     wide(val).new_zeros(B, len(self.R)), 0]
         n = kept[5]
         kept[0][:, n], kept[1][:, n], kept[2][:, n], kept[3][:, n] = idx[:, 0], val[:, 0], wide(g[:, 0]), wide(err[:, 0])
-        kept[4].scatter_add_(1, idx[:, 0], wide(val[:, 0]) * wide(g[:, 0]))
+        kept[4].scatter_add_(1, idx[:, 0].long(), wide(val[:, 0]) * wide(g[:, 0]))
         kept[5] = n + 1
         return kept
 
@@ -729,7 +738,7 @@ class Overlay(nn.Module):
         are not negative, so a sum of overlaps is the overlap with the sum: `crowding`'s short form)."""
         idx, val, g, err, bins, n = kept
         idx, val = idx[:, :n], val[:, :n]
-        crowd = (bins.gather(1, idx.flatten(1)).view_as(val) * wide(val)).sum(-1, keepdim=True).clamp(min=1.0)
+        crowd = (bins.gather(1, idx.flatten(1).long()).view_as(val) * wide(val)).sum(-1, keepdim=True).clamp(min=1.0)
         return (idx, val), (2 * torch.sigmoid(wide(self.eta)) * g[:, :n] / crowd).transpose(1, 2), err[:, :n]
 
     @exact
@@ -738,8 +747,8 @@ class Overlay(nn.Module):
         -> (B, 1, dv). The code is written out over the key units once (16 KB a stream) and each write takes its
         own units of it."""
         (qi, qv), (idx, val) = z, writes
-        dense = wide(qv).new_zeros(len(qi), len(self.R)).scatter_(1, qi[:, 0], wide(qv[:, 0]))
-        both = (dense.gather(1, idx.flatten(1)).view_as(val) * wide(val)).sum(-1)
+        dense = wide(qv).new_zeros(len(qi), len(self.R)).scatter_(1, qi[:, 0].long(), wide(qv[:, 0]))
+        both = (dense.gather(1, idx.flatten(1).long()).view_as(val) * wide(val)).sum(-1)
         return (both[:, None] * weigh) @ err
 
     @exact
@@ -748,8 +757,8 @@ class Overlay(nn.Module):
         (qi, qv), (idx, val) = zs, writes
         B, _, H, _ = qi.shape
         n_w, A = idx.shape[1], idx.shape[2]
-        dense = wide(qv).new_zeros(B, H, len(self.R)).scatter_(2, qi[:, 0], wide(qv[:, 0]))
-        flat_w = idx.flatten(1)[:, None].expand(B, H, n_w * A)
+        dense = wide(qv).new_zeros(B, H, len(self.R)).scatter_(2, qi[:, 0].long(), wide(qv[:, 0]))
+        flat_w = idx.flatten(1).long()[:, None].expand(B, H, n_w * A)
         both = (dense.gather(2, flat_w).view(B, H, n_w, A) * wide(val)[:, None]).sum(-1)
         return ((both * weigh) @ err).unsqueeze(1)
 
@@ -764,7 +773,7 @@ class Overlay(nn.Module):
                     wide(val).new_zeros(B, len(self.R)), 0]
         n, before = kept[5], kept[4].clone()
         kept[0][:, n:n + L], kept[1][:, n:n + L], kept[2][:, n:n + L], kept[3][:, n:n + L] = idx, val, wide(g), wide(err)
-        kept[4].scatter_add_(1, idx.flatten(1), (wide(val) * wide(g)).flatten(1))  # (a token's keys are all different: `near_add`'s adds, in its order)
+        kept[4].scatter_add_(1, idx.flatten(1).long(), (wide(val) * wide(g)).flatten(1))  # (a token's keys are all different: `near_add`'s adds, in its order)
         kept[5] = n + L
         return kept, (n, before)
 
@@ -778,20 +787,20 @@ class Overlay(nn.Module):
         (qi, qv), (idx, val, g, err, _, P) = z, kept
         B, L, A = qi.shape
         keys, mine = len(self.R), slice(n0, P - 1)
-        widx, wval, wg, werr = idx[:, :P], wide(val[:, :P]), g[:, :P], err[:, :P]
+        widx, wval, wg, werr = idx[:, :P].long(), wide(val[:, :P]), g[:, :P], err[:, :P]
         seen = torch.arange(P, device=qi.device) < n0 + torch.arange(L, device=qi.device)[:, None]  # (L, P): the writes before each token
         scale, out = 2 * torch.sigmoid(wide(self.eta)), wval.new_zeros(B, L, err.shape[-1])
         each = max(1, most // (L * max(keys, P * A)))
         for s in range(0, B, each):
             e = slice(s, s + each)
             b = len(widx[e])
-            adds = wval.new_zeros(b, L - 1, keys).scatter_add_(2, idx[e, mine], wval[e, mine] * wg[e, mine])  # the run's writes, a token's a row
+            adds = wval.new_zeros(b, L - 1, keys).scatter_add_(2, idx[e, mine].long(), wval[e, mine] * wg[e, mine])  # the run's writes, a token's a row
             # (added, as `near_add` adds them: a code's keys are all different (`Overlay.code`'s topk), so this is the scatter's numbers)
             bins = torch.cat((before[e, None], adds), 1).cumsum(1)  # (b, L, keys): the sum a key unit each token of the run found
             at = widx[e].flatten(1)[:, None].expand(b, L, P * A)
             crowd = (bins.gather(2, at).view(b, L, P, A) * wval[e, None]).sum(-1).clamp(min=1.0)
             weigh = (scale * wg[e].transpose(1, 2) / crowd).masked_fill(~seen, 0)
-            dense = wval.new_zeros(b, L, keys).scatter_(2, qi[e], wide(qv[e]))
+            dense = wval.new_zeros(b, L, keys).scatter_(2, qi[e].long(), wide(qv[e]))
             both = (dense.gather(2, at).view(b, L, P, A) * wval[e, None]).sum(-1)
             out[e] = (both * weigh) @ werr[e]
         return out
@@ -804,20 +813,20 @@ class Overlay(nn.Module):
         B, L, H, _ = qi.shape
         A = idx.shape[-1]
         keys, mine = len(self.R), slice(n0, P - 1)
-        widx, wval, wg, werr = idx[:, :P], wide(val[:, :P]), g[:, :P], err[:, :P]
+        widx, wval, wg, werr = idx[:, :P].long(), wide(val[:, :P]), g[:, :P], err[:, :P]
         seen = torch.arange(P, device=qi.device) < n0 + torch.arange(L, device=qi.device)[:, None]
         scale, out = 2 * torch.sigmoid(wide(self.eta)), wval.new_zeros(B, L, H, err.shape[-1])
         each = max(1, most // (L * max(keys, P * A)))
         for s in range(0, B, each):
             e = slice(s, s + each)
             b = len(widx[e])
-            adds = wval.new_zeros(b, L - 1, keys).scatter_add_(2, idx[e, mine], wval[e, mine] * wg[e, mine])
+            adds = wval.new_zeros(b, L - 1, keys).scatter_add_(2, idx[e, mine].long(), wval[e, mine] * wg[e, mine])
             bins = torch.cat((before[e, None], adds), 1).cumsum(1)
             at = widx[e].flatten(1)[:, None].expand(b, L, P * A)
             crowd = (bins.gather(2, at).view(b, L, P, A) * wval[e, None]).sum(-1).clamp(min=1.0)
             weigh = (scale * wg[e].transpose(1, 2) / crowd).masked_fill(~seen, 0)  # (b, L, P)
             for hi in range(H):
-                dense = wval.new_zeros(b, L, keys).scatter_(2, qi[e, :, hi], wide(qv[e, :, hi]))
+                dense = wval.new_zeros(b, L, keys).scatter_(2, qi[e, :, hi].long(), wide(qv[e, :, hi]))
                 both = (dense.gather(2, at).view(b, L, P, A) * wval[e, None]).sum(-1)
                 out[e, :, hi] = (both * weigh) @ werr[e]
         return out
@@ -1006,7 +1015,8 @@ class Overlay(nn.Module):
         (B, K, dv), C = dM.shape, idx.shape[1]
         crowd = self.crowding(idx, val, g)
         step = 2 * torch.sigmoid(self.eta) * g / crowd * err
-        rows = idx + torch.arange(B, device=idx.device).view(B, 1, 1) * K
+        rdt = torch.int32 if (idx.dtype == torch.int32 and B * K < (1 << 30)) else torch.int64
+        rows = idx.to(rdt) + torch.arange(B, device=idx.device, dtype=rdt).view(B, 1, 1) * K
         add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
         return dM.reshape(B * K, dv).index_add(0, rows.flatten(), add).view(B, K, dv)
 
@@ -1017,7 +1027,8 @@ class Overlay(nn.Module):
         one = lambda t: t.flatten(0, 1)  # every chunk a batch entry of its own
         crowd = self.crowding(one(idx), one(val), one(g))
         scale = (2 * torch.sigmoid(self.eta) * one(g) / crowd).unflatten(0, (B, n))
-        rows = idx + torch.arange(B, device=idx.device).view(B, 1, 1, 1) * K  # in the overlays laid end to end
+        rdt = torch.int32 if (idx.dtype == torch.int32 and B * K < (1 << 30)) else torch.int64
+        rows = idx.to(rdt) + torch.arange(B, device=idx.device, dtype=rdt).view(B, 1, 1, 1) * K  # in the overlays laid end to end
         return rows, scale
 
     @exact
@@ -1084,7 +1095,7 @@ class Overlay(nn.Module):
         back = dM.new_zeros(1)  # (what the keys would read, broadcast: the types promote as with the read)
         step = scale * (v - (back if slow is None else slow + back))
         add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(1, 2).to(dM.dtype)        # (B, C * active, dv)
-        keys = (rows - torch.arange(B, device=rows.device).view(B, 1, 1) * K).flatten(1)  # each row's own keys, (B, C * active)
+        keys = (rows.long() - torch.arange(B, device=rows.device).view(B, 1, 1) * K).flatten(1)  # each row's own keys, (B, C * active)
         new = dM.scatter_add(1, keys[..., None].expand(-1, -1, dv), add)
         return (new, dM.new_zeros(B, rows.shape[1], dv)) if keep else new
 
@@ -1440,8 +1451,8 @@ def nearby_rows_scatter(mem, z, cut):
     K, C, A = widx.shape
     with torch.autocast("cuda", enabled=False):
         v = wide(val)
-        dense = v.new_zeros(K, len(mem.R)).scatter(1, idx, v)  # a token's keys are all different: nothing is added
-        both = (dense.gather(1, widx.flatten(1)).view(K, C, A) * wide(wval).to(v.dtype)).sum(-1)
+        dense = v.new_zeros(K, len(mem.R)).scatter(1, idx.long(), v)  # a token's keys are all different: nothing is added
+        both = (dense.gather(1, widx.flatten(1).long()).view(K, C, A) * wide(wval).to(v.dtype)).sum(-1)
         return ((both * weigh)[:, None] @ err)[:, 0]
 
 
@@ -1452,8 +1463,8 @@ def nearby_rows_scatter_heads(mem, zs, cut):
     _, C, A = widx.shape
     with torch.autocast("cuda", enabled=False):
         v = wide(val)
-        dense = v.new_zeros(K, H, len(mem.R)).scatter(2, idx, v)
-        flat_w = widx.flatten(1)[:, None].expand(K, H, C * A)
+        dense = v.new_zeros(K, H, len(mem.R)).scatter(2, idx.long(), v)
+        flat_w = widx.flatten(1).long()[:, None].expand(K, H, C * A)
         both = (dense.gather(2, flat_w).view(K, H, C, A) * wide(wval).to(v.dtype)[:, None]).sum(-1)
         return (both * weigh[:, None]) @ err
 
