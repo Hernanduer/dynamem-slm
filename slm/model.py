@@ -54,7 +54,7 @@ from .layers import QK_TOP, Block, relu2, rope  # (moved: all still importable f
 from .head import HEAD, SOFT, _Head, _ce, _soft  # (the same objects: `compile_conv` and train.py set their entries)
 from .memory import Pending
 from .memory import kernels, on_triton
-from .memory import BLOCK, LexEntOverlay, Loaded, Overlay, _Pairs, _Shared, _Top, compact_sets, exact, nearby_rows_scatter, nearby_rows_scatter_heads  # (moved: all still importable from here)
+from .memory import BLOCK, LexEntOverlay, Loaded, Overlay, _Lay, _Pairs, _Shared, _Top, compact_sets, exact, nearby_rows_scatter, nearby_rows_scatter_heads  # (moved: all still importable from here)
 from .objectives import POINT_CE, Passes, _point_ce_smooth, objective, targets
 from .tok import ASST, BOS, BYTES, END, EOT, ERR, PAD, RES, USER, VOCAB, Vocab
 from .cache import Window
@@ -913,8 +913,61 @@ class SLM(nn.Module):
             dM = self.mem.consolidate(dM, kq[:, s], self.mem.each(kz, lambda t: t[:, s]), v[:, s], g[:, s])
         return dM
 
+    def _sheet_encode(self, x_emb, valid, cis, cis_r=None):
+        """Fused 1-head sheet encoder + optional retro_bind + `_plan_core` for compiled checkpointed `write_sets` (`S-2`)."""
+        C = self.c.chunk
+        out = self._prelude(x_emb, cis)
+        x, v0 = out if (self.c.v_res and len(self.pre)) else (out, None)
+        begin = x + self.anchor * x if self.c.anchor else x
+        y = begin + self.passes[0]
+        for blk in self.loop:
+            y = blk(y, cis, C, v0=v0)
+        h, q, z = self.mem.query(y)  # 1 head only (skips unused extra read heads' _Top)
+        fold = lambda t: t.unflatten(1, (-1, C))
+        kq, kz = fold(_shift(q)), self.mem.each(z, lambda t: fold(_shift(t)))
+        v_flat, g_flat = self.mem.record(h, valid)
+        v, g = fold(v_flat), fold(g_flat)
+        sp = g.sum()
+        if self.mem.retro_d:
+            kq_r, kz_r, v_r, g_r = self.mem.retro_record(h, v_flat, valid, cis_r, C)
+            sp = sp + g_r.sum()
+            fold_r = lambda t: t.unflatten(1, (-1, C * self.mem.retro_h))
+            kq, kz, v, g = self.mem.join_writes(
+                (kq, kz, v, g),
+                (fold_r(kq_r), self.mem.each(kz_r, fold_r), fold_r(v_r), fold_r(g_r)),
+                dim=2,
+            )
+        idx_z, val_z = kz
+        rows, scale = self.mem._plan_core(idx_z, val_z, g)
+        slow = (kq @ self.mem.M.T) if self.mem.slow else None
+        return rows, val_z, v, scale, sp, slow
+
+    def _sheet_encode_ng(self, x_emb, valid, cis, cis_r=None):
+        """Dedicated no_grad entry point for `_sheet_encode` (avoids grad-mode collision inside `use_reentrant=False` ckpt)."""
+        return self._sheet_encode(x_emb, valid, cis, cis_r)
+
     def _write_set_pair(self, idx, x_emb, sweeps):
-        """Checkpoint-friendly `write_set`: embeds outside checkpoint (swap-safe), runs eager inside checkpoint (0 Dynamo recompiles)."""
+        """Checkpoint-friendly `write_set`: embeds outside checkpoint (swap-safe), uses compiled 1-head encoder + gathered writes when available."""
+        if self.c.expand and self.quick_sheet_enc is not None:
+            grad_on = torch.is_grad_enabled()
+            T, dev = idx.shape[1], idx.device
+            cis = rope(0, T, self.c.hd, dev)
+            cis_r = rope(0, T, self.mem.retro_d, dev) if self.mem.retro_d else None
+            enc = self.quick_sheet_enc if grad_on else self.quick_sheet_enc_ng
+            rows, val_z, v, scale, sp, slow = enc(x_emb, idx != PAD, cis, cis_r)
+            n = rows.shape[1]
+            lay = _Lay.apply
+            plan = list(zip(*map(lay, (rows, val_z)), lay(slow) if slow is not None else (None,) * n, *map(lay, (v, scale))))
+            dM = val_z.new_zeros(len(idx), self.c.expand, self.c.dv)
+            if grad_on:
+                wfn0 = self.quick_write_first if self.quick_write_first is not None else self.mem.write_first_gathered
+                wfn = self.quick_write if self.quick_write is not None else self.mem.write_gathered
+            else:
+                wfn0 = self.quick_write_first_ng if self.quick_write_first_ng is not None else self.mem.write_first_gathered_ng
+                wfn = self.quick_write_ng if self.quick_write_ng is not None else self.mem.write_gathered_ng
+            for si, s in enumerate(list(range(n)) * sweeps):
+                dM = (wfn0 if si == 0 else wfn)(dM, *plan[s])
+            return dM, sp
         local_spent = []
         dM = self.write_set(idx, sweeps, local_spent, x_emb=x_emb, allow_compile=False)
         return dM, (sum(local_spent) if local_spent else dM.new_zeros(()))
@@ -937,7 +990,9 @@ class SLM(nn.Module):
             ats = (ats.pin_memory() if flat.is_cuda else ats).to(flat.device, non_blocking=True).split([len(rows) for _, rows in groups])
             for (n, _), at in zip(groups, ats):
                 sub = flat[at, :n * C]
-                pad1 = len(at) == 1 and self.quick is not None and torch.is_grad_enabled()
+                pad1 = len(at) == 1 and torch.is_grad_enabled() and (
+                    (self.c.expand and self.quick_sheet_enc is not None) if ckpt_sheets else (self.quick is not None)
+                )
                 inp = torch.cat((sub, sub.new_full((1, sub.shape[1]), PAD)), 0) if pad1 else sub
                 if ckpt_sheets:
                     x_emb = F.embedding(inp, self.table(read=True))
@@ -1261,6 +1316,10 @@ class SLM(nn.Module):
     quick_rows_tail = None
     quick_aim_post = None
     quick_coda_rows_eval = None
+    quick_sheet_enc = None
+    quick_sheet_enc_ng = None
+    quick_write_ng = None
+    quick_write_first_ng = None
 
     def _halt_params(self):
         ps = list(self.halt.parameters())
@@ -3811,6 +3870,11 @@ class SLM(nn.Module):
             # reached PyTorch's limit of 8 graphs in the first steps and ran as written: a review's part 1, item 1)
             self.quick_write = torch.compile(self.mem.write_gathered, dynamic=True)
             self.quick_write_first = torch.compile(self.mem.write_first_gathered, dynamic=True)
+            if self.c.n_loop >= 3 and self.c.expand:
+                self.quick_sheet_enc = torch.compile(self._sheet_encode, fullgraph=True, dynamic=True)
+                self.quick_sheet_enc_ng = torch.compile(self._sheet_encode_ng, fullgraph=True, dynamic=True)
+                self.quick_write_ng = torch.compile(self.mem.write_gathered_ng, dynamic=True)
+                self.quick_write_first_ng = torch.compile(self.mem.write_first_gathered_ng, dynamic=True)
             self.quick_plan = torch.compile(self.mem._plan_core, dynamic=True)
             self.quick_inside = torch.compile(self.mem._inside_tail, dynamic=True)
             self.quick_after = torch.compile(self._rows_after, dynamic=True)  # the end of each of `beyond`'s forced passes (build/es1/es2)

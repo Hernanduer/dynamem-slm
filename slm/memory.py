@@ -1083,6 +1083,28 @@ class Overlay(nn.Module):
         new = dM.reshape(B * K, dv).index_add(0, rows.flatten(), add).view(B, K, dv)
         return (new, dM.new_zeros(B, rows.shape[1], dv)) if keep else new
 
+    @exact
+    def write_gathered_ng(self, dM, rows, val, slow, v, scale):
+        """In-place no_grad `write_gathered` for checkpoint forward inside `SLM._write_set_pair` (zero `dM` copy)."""
+        B, K, dv = dM.shape
+        laid = dM.reshape(B * K, dv)
+        wide_ = torch.promote_types(laid.dtype, torch.float32)
+        back = (laid[rows.flatten()].view(*rows.shape, dv).to(wide_) * val.to(wide_)[..., None]).sum(-2).to(laid.dtype)
+        step = scale * (v - (back if slow is None else slow + back))
+        add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
+        laid.index_add_(0, rows.flatten(), add)
+        return dM
+
+    @exact
+    def write_first_gathered_ng(self, dM, rows, val, slow, v, scale):
+        """In-place no_grad `write_first_gathered` for checkpoint forward inside `SLM._write_set_pair` (zero `dM` copy)."""
+        B, K, dv = dM.shape
+        back = dM.new_zeros(1)
+        step = scale * (v - (back if slow is None else slow + back))
+        add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
+        dM.reshape(B * K, dv).index_add_(0, rows.flatten(), add)
+        return dM
+
     def written_back(self, backs, last, kz, seen, sets=None, shared=None):
         """`recall(kz, seen, shared)`, what the write keys of every chunk read from the overlay as their chunk finds it (`inside`'s
         `back`), from the reads the chunks' writes made already (`SLM.back_reuse`, `forward` in training). backs: what each

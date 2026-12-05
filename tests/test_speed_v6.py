@@ -584,6 +584,75 @@ def test_s3_objective_head_no_grad_uses_ce_only(monkeypatch):
     assert seen["soft"] == 0 and seen["ce"] > 0, f"expected ce-only under no_grad: {seen}"
 
 
+def test_s2_sheet_encode_and_inplace_ng_fp64_parity():
+    """S-2: 1-head _sheet_encode + gathered writes + in-place no_grad forward match eager write_sets in fp64."""
+    from slm.model import Config, SLM
+    from slm.tok import PAD
+
+    torch.manual_seed(19)
+    for no_m, retro_bind in [(True, 8), (False, 0)]:
+        c = Config(d=32, n_head=2, head=16, kv_heads=1, mlp=64, n_pre=1, n_loop=3, max_loops=4,
+                   chunk=8, dk=16, dv=16, expand=64, active=4, words=32, dw=16, small_emb=True,
+                   mem_read_heads=2, retro_bind=retro_bind, retro_heads=1, v_res=True, anchor=True, no_m=no_m)
+        m = SLM(c).double().train()
+        if not no_m:
+            with torch.no_grad():
+                m.mem.M.normal_(0, 0.1)
+        sh = torch.full((4, 1, 24), PAD, dtype=torch.long)
+        sh[0, 0, :8] = torch.randint(4, 200, (8,))    # singleton n=1
+        sh[1, 0, :16] = torch.randint(4, 200, (16,))  # pair n=2
+        sh[2, 0, :16] = torch.randint(4, 200, (16,))
+        sh[3, 0, :24] = torch.randint(4, 200, (24,))  # singleton n=3
+        used = [1, 2, 2, 3]
+        for sw in (1, 4):
+            m.quick_sheet_enc = m.quick_sheet_enc_ng = None
+            m.zero_grad(set_to_none=True); spa = []
+            oa = m.write_sets(sh, sweeps=sw, spent=spa, used=used)
+            (oa.square().sum() + sum(spa)).backward()
+            ga = {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
+
+            m.quick_sheet_enc = m._sheet_encode
+            m.quick_sheet_enc_ng = m._sheet_encode_ng
+            m.zero_grad(set_to_none=True); spb = []
+            ob = m.write_sets(sh, sweeps=sw, spent=spb, used=used)
+            (ob.square().sum() + sum(spb)).backward()
+            assert (oa - ob).abs().max().item() < 1e-12
+            assert (sum(spa) - sum(spb)).abs().item() < 1e-12
+            for k, p in m.named_parameters():
+                if p.grad is not None:
+                    assert (p.grad - ga[k]).abs().max().item() < 1e-12, f"grad mismatch {k} no_m={no_m} sw={sw}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for compiled write_sets check")
+def test_s2_compiled_write_sets_cuda_no_graph_break():
+    """S-2: compiled write_sets (_sheet_encode + write_gathered_ng) runs fullgraph on CUDA across n=1,2,3 and 1/2 sweeps."""
+    from slm.model import Config, SLM
+    from slm.tok import PAD
+
+    torch.manual_seed(23)
+    dev = "cuda"
+    c = Config(d=64, n_head=2, head=32, kv_heads=1, mlp=128, n_pre=1, n_loop=3, max_loops=4,
+               chunk=16, dk=32, dv=32, expand=128, active=4, words=64, dw=32, small_emb=True,
+               mem_read_heads=2, retro_bind=16, retro_heads=1, v_res=True, anchor=True, no_m=True)
+    m = SLM(c).to(dev).train()
+    m.mem.half = True
+    m.compile_conv(workers=1, rows=False, coda=False)
+    sh = torch.full((4, 1, 48), PAD, dtype=torch.long, device=dev)
+    sh[0, 0, :16] = torch.randint(4, 200, (16,), device=dev)
+    sh[1, 0, :32] = torch.randint(4, 200, (32,), device=dev)
+    sh[2, 0, :32] = torch.randint(4, 200, (32,), device=dev)
+    sh[3, 0, :48] = torch.randint(4, 200, (48,), device=dev)
+    used = [1, 2, 2, 3]
+    for sw in (1, 2):
+        m.zero_grad(set_to_none=True); sp = []
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            o = m.write_sets(sh, sweeps=sw, spent=sp, used=used)
+            (o.float().square().mean() + sum(sp).float() * 1e-3).backward()
+        assert torch.isfinite(o).all()
+        assert all(torch.isfinite(p.grad).all() for p in m.parameters() if p.grad is not None)
+
+
+
 
 
 
