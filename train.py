@@ -685,8 +685,8 @@ def main(argv=None, carried=None):
                          "token is calm, nor one where no token can be): fewer random numbers, so the draws after them move (a review's E2-2; the "
                          "same distribution, other draws)")
     ap.add_argument("--compile-dynamic", action="store_true", help="compile the pass with open sizes from the start: one graph for every batch length")
-    ap.add_argument("--compile-graphs", action="store_true", help="replay training's pass over every token as CUDA graphs (torch.compile "
-                    "mode reduce-overhead): the same kernels, fewer launches (SLM.compile_conv)")
+    ap.add_argument("--compile-graphs", action="store_true", help="replay training's uncheckpointed dense pass (`quick`, n_loop < 3) as CUDA graphs "
+                    "(torch.compile mode reduce-overhead; n_loop >= 3 uses `quick_think_ckpt` without graph capture)")
     ap.add_argument("--compile-prelude", action=argparse.BooleanOptionalAction, default=True,
                     help="compile the blocks before the loop too, for training (the same numbers, timed 20 November)")
     ap.add_argument("--compile-coda", action=argparse.BooleanOptionalAction, default=True,
@@ -1402,6 +1402,10 @@ def main(argv=None, carried=None):
         if a.start_step:
             if exact is None:
                 set_rng_state(saved["rng"], dev)
+                if "sweep_ctr" in saved:
+                    model._sweep_ctr = int(saved["sweep_ctr"])
+                elif a.multi_sweep:
+                    print("  note: checkpoint optim.pt has no sweep_ctr (multi-sweep phase starts at 0)", flush=True)
             print(f"carried on from step {a.start_step}: " + (
                   f"the batches and random draws of the run that did not stop (task mix recomputed: {why_mix})" if exact is None and why_mix is not None
                   else "the batches, mix and random draws of the run that did not stop" if exact is None
@@ -1543,7 +1547,8 @@ def main(argv=None, carried=None):
                 save(model, out, step=step, tune=tune)  # (tune: a fine-tune, for --start-step)
                 # what --start-step needs to carry on exactly: the optimizer, the random generators, the mix, the error rates, the warm-up
                 opt_ckpt = {"step": step, "opt": opt.state_dict(), "opt_names": opt_names, "rng": rng_state(dev), "mix": data.mix.clone(),
-                            "base_mix": mix.clone(), "errors": errors, "warm": warm, "adapt_by": a.adapt_by}
+                            "base_mix": mix.clone(), "errors": errors, "warm": warm, "adapt_by": a.adapt_by,
+                            "sweep_ctr": int(getattr(model, "_sweep_ctr", 0))}
                 if swa_n:
                     save_swa(model, swa_sum, swa_n, out / "swa", step=step, tune=tune)
                     opt_ckpt["swa"] = {"sum": swa_sum, "n": swa_n, "from": swa_from, "every": a.swa_every}

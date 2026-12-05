@@ -220,7 +220,6 @@ def test_speed_v6_no_dynamo_recompile_limit_hit():
     m.quick_pass0_halt = wrap(m._pass0_halt, fullgraph=True, dynamic=True)
     m.quick_halt_only = wrap(m._halt, fullgraph=True, dynamic=True)
     m.quick_rows_full = wrap(m._rows_step_full, dynamic=True)
-    m.quick_kv0 = wrap(m._win_kv0, fullgraph=True, dynamic=True)
     m.quick_after = wrap(m._rows_after, dynamic=True)
 
     torch.manual_seed(0)
@@ -415,5 +414,110 @@ def test_top_tiled_bf16_cuda_exact_and_compile():
         cv, ci = cfn(q, R)
         rv, ri = topk_bf16(q @ R.T, 33)
         assert torch.equal(cv, rv) and torch.equal(ci, ri)
+
+    # B-1 regression: fp32 q & fp32 R under bf16 autocast (as F.normalize(F.linear(...)) produces in training!)
+    R_f32 = F.normalize(torch.randn(4096, 160, device=dev, dtype=torch.float32), dim=-1)
+    q_f32_base = F.normalize(torch.randn(2, 3000, 2, 160, device=dev, dtype=torch.float32), dim=-1)
+    assert not can_triton_top_tiled(q_f32_base, R_f32, 33)
+    with torch.autocast("cuda", dtype=torch.float16):
+        assert not can_triton_top_tiled(q_f32_base, R_f32, 33)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        assert can_triton_top_tiled(q_f32_base, R_f32, 33)
+        assert not can_triton_top_tiled(q_f32_base.double(), R_f32.double(), 33)
+        qa = q_f32_base.detach().clone().requires_grad_(True)
+        qb = q_f32_base.detach().clone().requires_grad_(True)
+        try:
+            smem.TOP_BLOCK = 0
+            torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats()
+            b0 = torch.cuda.memory_allocated()
+            va, ia = smem._Top.apply(qa, R_f32, 33)
+            pk_dense = torch.cuda.max_memory_allocated() - b0
+            va.sum().backward()
+
+            smem.TOP_BLOCK = 4096
+            torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats()
+            b1 = torch.cuda.memory_allocated()
+            vb, ib = smem._Top.apply(qb, R_f32, 33)
+            pk_tiled = torch.cuda.max_memory_allocated() - b1
+            vb.sum().backward()
+        finally:
+            smem.TOP_BLOCK = old_tb
+        assert va.dtype == torch.bfloat16 and vb.dtype == torch.bfloat16
+        assert torch.equal(va, vb) and torch.equal(ia, ib)
+        assert qa.grad.dtype == torch.float32 and qb.grad.dtype == torch.float32
+        assert torch.equal(qa.grad, qb.grad)
+        assert pk_tiled < pk_dense * 0.5, f"autocast peak drop failed: tiled={pk_tiled} dense={pk_dense}"
+
+        # Compiled _Top.apply under bf16 autocast with fp32 q, R across tile boundary
+        ctop = torch.compile(lambda x, w: smem._Top.apply(x, w, 33), fullgraph=True, dynamic=True)
+        for N in (256, 4096, 4097):
+            qx = F.normalize(torch.randn(N, 160, device=dev, dtype=torch.float32), dim=-1)
+            cv, ci = ctop(qx, R_f32)
+            rv, ri = topk_bf16(qx @ R_f32.T, 33)
+            assert torch.equal(cv, rv) and torch.equal(ci, ri)
+
+
+def test_shared_overlay_retained_graph_second_backward_and_exact_code_ids():
+    """B-3: _Shared preserves bucket across retain_graph=True second backward; B-6: @exact wrappers get unique code objects."""
+    import gc
+    import slm.memory as smem
+
+    # B-6: distinct __code__ per @exact-wrapped Overlay method (avoids shared Dynamo cache_size_limit=8 bucket)
+    methods = [
+        smem.Overlay.write_gathered,
+        smem.Overlay.write_first_gathered,
+        smem.Overlay._plan_core,
+        smem.Overlay._inside_tail,
+        smem.Overlay.retro_record,
+    ]
+    code_ids = [m.__code__ for m in methods]
+    assert len({id(c) for c in code_ids}) == len(methods)
+
+    # B-3: two backwards on a retained graph both populate table.grad identically
+    torch.manual_seed(7)
+    table = torch.randn(64, 8, requires_grad=True)
+    rows = torch.randint(0, 64, (12, 4))
+    val = torch.rand(12, 4, requires_grad=True)
+    tok = smem._Shared.apply(table)
+    out = smem.Overlay.bag(rows, table, val, shared=tok)
+    loss = out.square().sum()
+    loss.backward(retain_graph=True)
+    g1 = table.grad.clone()
+    assert g1.abs().sum().item() > 0
+    table.grad = None
+    val.grad = None
+    loss.backward()
+    assert table.grad is not None and torch.allclose(table.grad, g1, atol=1e-6, rtol=1e-6)
+    del loss, out, tok
+    gc.collect()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton span kernel")
+def test_span_shared_retained_graph_second_backward():
+    """B-3b: _SpanShared preserves bucket across retain_graph=True second backward for both tri and pent reads."""
+    import gc
+    from slm.span_kernel import shared, span_pent_read_shared, span_read_shared
+
+    torch.manual_seed(11)
+    dev = "cuda"
+    place = torch.randn(2, 32, 16, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    b = torch.tensor([0, 1, 0], device=dev)
+    p0 = torch.tensor([2, 5, 10], device=dev)
+    p1 = torch.tensor([4, 9, 10], device=dev)
+    t = torch.tensor([12, 15, 14], device=dev)
+    tok = shared(place)
+    v0, v1, vm = span_read_shared(place, b, p0, p1, tok)
+    u0, u1, um, ul, ur = span_pent_read_shared(place, b, p0, p1, t, 16, tok)
+    loss = (v0.float().sum() + v1.float().sum() + vm.float().sum()
+            + u0.float().sum() + u1.float().sum() + um.float().sum() + ul.float().sum() + ur.float().sum())
+    loss.backward(retain_graph=True)
+    g1 = place.grad.clone()
+    assert g1.abs().sum().item() > 0
+    place.grad = None
+    loss.backward()
+    assert place.grad is not None and torch.equal(place.grad, g1)
+    del loss, v0, v1, vm, u0, u1, um, ul, ur, tok
+    gc.collect()
+
 
 

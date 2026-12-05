@@ -74,13 +74,15 @@ def on_triton(t):
 
 def exact(f):
     """Run a memory method in full precision even when the caller is in 16-bit autocast, unless
-    the overlay has been told that half precision will do (`half`)."""
+    the overlay has been told that half precision will do (`half`). Each wrapper gets a distinct
+    code object so TorchDynamo does not pool separate compiled methods into one recompile limit."""
     @functools.wraps(f)
     def run(self, *args, **kw):
         if self.half:
             return f(self, *args, **kw)
         with torch.autocast("cuda", enabled=False):
             return f(self, *args, **kw)
+    run.__code__ = run.__code__.replace(co_name=f"exact_{f.__name__}")
     return run
 
 
@@ -215,12 +217,14 @@ class _Shared(torch.autograd.Function):
     @torch.autograd.function.once_differentiable
     def backward(ctx, _, __):
         (flat,) = ctx.saved_tensors
-        bucket = _SHARED_BUCKETS.pop(ctx.bid, [])
+        bucket = _SHARED_BUCKETS.get(ctx.bid)
         if not bucket:
             return None
-        rows = torch.cat([p[0] for p in bucket])
-        val = torch.cat([p[1].to(flat.dtype) for p in bucket])
-        grad = torch.cat([p[2].to(flat.dtype) for p in bucket])
+        items = list(bucket)
+        bucket.clear()
+        rows = torch.cat([p[0] for p in items])
+        val = torch.cat([p[1].to(flat.dtype) for p in items])
+        grad = torch.cat([p[2].to(flat.dtype) for p in items])
         with torch.enable_grad():
             table = flat.detach().requires_grad_()
             got = F.embedding_bag(rows, table, per_sample_weights=val, mode="sum")

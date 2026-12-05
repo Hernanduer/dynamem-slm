@@ -358,13 +358,15 @@ class _SpanShared(torch.autograd.Function):
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, _, __):
-        bucket = _SPAN_BUCKETS.pop(ctx.bid, [])
+        bucket = _SPAN_BUCKETS.get(ctx.bid)
         if not bucket:
             return None
+        items = list(bucket)
+        bucket.clear()
         B, L, d = ctx.shape
         dpl = torch.zeros((B, L, d), dtype=torch.float32, device=ctx.device)
         block_d = triton.next_power_of_2(max(d, 16))
-        tri = [x for x in bucket if len(x) == 6]
+        tri = [x for x in items if len(x) == 6]
         if tri:
             b = torch.cat([x[0] for x in tri]).contiguous()
             p0 = torch.cat([x[1] for x in tri]).contiguous()
@@ -378,7 +380,7 @@ class _SpanShared(torch.autograd.Function):
                     g0, g1, gm, b, p0, p1, dpl,
                     dpl.stride(0), dpl.stride(1), d=d, BLOCK_D=block_d,
                 )
-        pent = [x for x in bucket if len(x) == 10]
+        pent = [x for x in items if len(x) == 10]
         if pent:
             C = pent[0][4]
             b = torch.cat([x[0] for x in pent]).contiguous()

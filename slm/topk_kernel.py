@@ -142,13 +142,20 @@ def _(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -> tuple[torch.Ten
 
 def can_triton_top_tiled(q: torch.Tensor, R: torch.Tensor, k: int) -> bool:
     K = R.shape[0]
-    return (q.is_cuda and q.dtype == torch.bfloat16 and 0 < k <= 64 and K in (1024, 2048, 4096, 8192))
+    if not (q.is_cuda and 0 < k <= 64 and K in (1024, 2048, 4096, 8192)):
+        return False
+    if torch.is_autocast_enabled("cuda"):
+        return (torch.get_autocast_dtype("cuda") == torch.bfloat16
+                and q.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and R.dtype in (torch.bfloat16, torch.float16, torch.float32))
+    return q.dtype == torch.bfloat16 and R.dtype == torch.bfloat16
 
 
 def top_tiled_bf16(q: torch.Tensor, R: torch.Tensor, k: int, block: int = 4096):
-    """Exact row-tiled `(q @ R.T).topk(k)` for bf16 CUDA queries; returns `(values, indices)` matching `topk_bf16(q @ R.T, k)`."""
+    """Exact row-tiled `(q @ R.T).topk(k)` for bf16 effective matmul dtype; returns `(bf16 values, int64 indices)`."""
     lead = q.shape[:-1]
-    q2 = q.reshape(-1, q.shape[-1]).contiguous()
-    Rt = (R if R.dtype == q2.dtype else R.to(q2.dtype)).t()
+    q2 = q.reshape(-1, q.shape[-1])
+    q2 = (q2 if q2.dtype == torch.bfloat16 else q2.to(torch.bfloat16)).contiguous()
+    Rt = (R if R.dtype == torch.bfloat16 else R.to(torch.bfloat16)).t()
     v, i = _top_tiled_bf16_op(q2, Rt, k, block)
     return v.view(*lead, k), i.view(*lead, k)

@@ -1257,7 +1257,6 @@ class SLM(nn.Module):
     quick_ent = None
     quick_pass0_halt = None
     quick_halt_only = None
-    quick_kv0 = None
     quick_rows_full = None
     quick_rows_tail = None
     quick_aim_post = None
@@ -3211,8 +3210,8 @@ class SLM(nn.Module):
                    cut, xa, lanes, v0, mid, records, xs, count, shared=None, phist=None):
         """Multi-pass fused rows loop for story passes `r = start_r .. D - 1` when `few` (K <= ~768, typically 25-45)
         tokens remain active: computes `_windows_prep` (spots, v0_s, x_s, frozen `loop[1:]` windows from `mid`) and
-        `_rows_ready` ONCE instead of per pass, compiles `loop[0]` KV via `quick_kv0`, and runs each pass in ONE
-        compiled graph (`quick_rows_full`) with zero eager post-processing and bit-exact stopped-token semantics."""
+        `_rows_ready` ONCE instead of per pass, and runs each pass (including `loop[0]` KV) in ONE
+        compiled graph (`quick_rows_tail` / `quick_rows_full`) with zero eager post-processing and bit-exact stopped-token semantics."""
         (b, t), (B, T), n = few, x.shape[:2], seen.shape[1]
         K = len(b)
         x_s, cis_s, v0_s, back, wins_rest, sees, wi, wj, ww = self._windows_prep(x, xa, cis, b, t, v0, mid)
@@ -3845,7 +3844,6 @@ class SLM(nn.Module):
             self.quick_rows = torch.compile(self._rows_step, dynamic=True)
             self.quick_rows_full = torch.compile(self._rows_step_full, dynamic=True)
             self.quick_rows_tail = torch.compile(self._rows_step_tail, dynamic=True)
-            self.quick_kv0 = torch.compile(self._win_kv0, fullgraph=True, dynamic=True)
         if coda and self.c.coda and not whole:  # the blocks after the loop, in training (`slm.objectives`): over the held states with their keys|values
             self.quick_coda_kv = torch.compile(self._coda_kv, fullgraph=True, dynamic=dyn)
             self.quick_coda_rows = torch.compile(self._coda_rows_run, fullgraph=True)  # (`_coda_rows` marks the sizes that vary)

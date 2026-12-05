@@ -179,7 +179,6 @@ def test_speed_v4_no_dynamo_recompile_limit_hit():
     m.quick_pass0_halt = wrap(m._pass0_halt, fullgraph=True, dynamic=True)
     m.quick_halt_only = wrap(m._halt, fullgraph=True, dynamic=True)
     m.quick_rows_full = wrap(m._rows_step_full, dynamic=True)
-    m.quick_kv0 = wrap(m._win_kv0, fullgraph=True, dynamic=True)
     m.quick_after = wrap(m._rows_after, dynamic=True)
 
     torch.manual_seed(0)
