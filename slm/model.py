@@ -2744,7 +2744,7 @@ class SLM(nn.Module):
                     else:
                         more.append(self._loaded_rows(z, sets, load_at, b, t))
                 if near is not None:
-                    more.append((self.mem.nearby_at_heads if self.mem.read_h > 1 else self.mem.nearby_at)(z, *near[:3], own, at))
+                    more.append((self.mem.nearby_at_heads if self.mem.read_h > 1 else self.mem.nearby_at)(z, *near[:3], own, at, sorted_unique=True))
                 out_r = self._thin_read(x, h, stop, yk, hk, q, z, b, t, on, own, laid, compact, pk, pl, more, shared, bk=bk, lk=lk, hnk=hnk, gd=gdk, ph=phk)
                 x, h, stop, counts = out_r[:4]
                 po = 4
@@ -2789,7 +2789,7 @@ class SLM(nn.Module):
                     else:
                         more.append(self._loaded_rows(z, sets, load_at, b, t))
                 if near is not None:
-                    more.append((self.mem.nearby_at_heads if self.mem.read_h > 1 else self.mem.nearby_at)(z, *near[:3], own, at))
+                    more.append((self.mem.nearby_at_heads if self.mem.read_h > 1 else self.mem.nearby_at)(z, *near[:3], own, at, sorted_unique=True))
                 if quick and self.quick_thin_read is not None:
                     x, h, stop, counts = self.quick_thin_read(x, h, stop, yk, hk, q, z, b, t, on, own, laid, compact, pk, pl, more, shared=shared, gd=gdk)
                 else:
@@ -2890,7 +2890,7 @@ class SLM(nn.Module):
         begin, bk, hnk = self._thin_begin_mhc(x, on, b, t, xa, lk, ph, hm)
         out_p = self.thin_pass(begin, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid)
         yk, hk, q, z = out_p[:4]
-        nb = (self.mem.nearby_at_heads if self.mem.read_h > 1 else self.mem.nearby_at)(z, table, weigh, err, own, at)
+        nb = (self.mem.nearby_at_heads if self.mem.read_h > 1 else self.mem.nearby_at)(z, table, weigh, err, own, at, sorted_unique=True)
         out_r = self._thin_read(x, h, stop, yk, hk, q, z, b, t, on, own, laid, compact, pk, pl, [nb], shared=shared, bk=bk, lk=lk, hnk=hnk, gd=gd, ph=ph)
         return (*out_r, *out_p[4:]) if mid is not None else out_r
 
@@ -2910,7 +2910,7 @@ class SLM(nn.Module):
         """`_thin_step` with the read inside a chunk (`Config.near`, the second stage)."""
         out_p = self.thin_pass(x if begin is None else begin, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid)
         yk, hk, q, z = out_p[:4]
-        nb = (self.mem.nearby_at_heads if self.mem.read_h > 1 else self.mem.nearby_at)(z, table, weigh, err, own, at)
+        nb = (self.mem.nearby_at_heads if self.mem.read_h > 1 else self.mem.nearby_at)(z, table, weigh, err, own, at, sorted_unique=True)
         out_r = self._thin_read(x, h, stop, yk, hk, q, z, b, t, on, own, laid, compact, pk, pl, [nb], shared=shared, gd=gd)
         return (*out_r, *out_p[4:]) if mid is not None else out_r
 

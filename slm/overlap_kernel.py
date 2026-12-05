@@ -133,3 +133,272 @@ def overlap(val, written, start, n, listed, C, A):
     for val and written). start and n are kept as 32-bit numbers (8 bytes a key of a token; a list holds fewer than 2**31
     entries)."""
     return _overlap(val.contiguous(), written.contiguous(), start.int(), n.int(), listed.contiguous(), C, A)
+
+
+# ---- S-1: Chunk-tiled packed `((full * weigh[:, None]) @ err[:, None])[own, :, at]` (zero (N, H, C, C) alloc) ----
+
+@triton.jit
+def _near_apply_fwd_kernel(
+    both_ptr, weigh_ptr, err_ptr, at_ptr, bounds_ptr, out_ptr,
+    stride_bk, stride_bh, stride_wn, stride_wt, stride_en, stride_es, stride_ok, stride_oh,
+    C: tl.constexpr, DV: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_S: tl.constexpr, BLOCK_D: tl.constexpr,
+    USE_BF16: tl.constexpr, CAUSAL: tl.constexpr,
+):
+    c = tl.program_id(0)
+    tm = tl.program_id(1)
+    h = tl.program_id(2)
+    cs = tl.load(bounds_ptr + c)
+    ce = tl.load(bounds_ptr + c + 1)
+    m0 = cs + tm * BLOCK_M
+    if m0 >= ce:
+        return
+    mi = m0 + tl.arange(0, BLOCK_M)
+    mm = mi < ce
+    ti = tl.load(at_ptr + mi, mask=mm, other=0)
+    di = tl.arange(0, BLOCK_D)
+    dm = di < DV
+    s_lim = tl.max(ti, axis=0) if CAUSAL else C
+    acc = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float32)
+    b_base = both_ptr + mi[:, None] * stride_bk + h * stride_bh
+    w_base = weigh_ptr + c * stride_wn + ti[:, None] * stride_wt
+    e_base = err_ptr + c * stride_en
+    for s0 in range(0, s_lim, BLOCK_S):
+        si = s0 + tl.arange(0, BLOCK_S)
+        sm = si < s_lim
+        ms = mm[:, None] & sm[None, :]
+        bv = tl.load(b_base + si[None, :], mask=ms, other=0.0)
+        wv = tl.load(w_base + si[None, :], mask=ms, other=0.0)
+        prod = bv * wv
+        ev = tl.load(e_base + si[:, None] * stride_es + di[None, :], mask=sm[:, None] & dm[None, :], other=0.0)
+        if USE_BF16:
+            acc = tl.dot(prod.to(tl.bfloat16), ev.to(tl.bfloat16), acc)
+        else:
+            acc = tl.dot(prod, ev, acc, input_precision="ieee")
+    tl.store(
+        out_ptr + mi[:, None] * stride_ok + h * stride_oh + di[None, :],
+        acc.to(out_ptr.dtype.element_ty),
+        mask=mm[:, None] & dm[None, :],
+    )
+
+
+@triton.jit
+def _near_apply_bwd_bw_kernel(
+    go_ptr, both_ptr, weigh_ptr, err_ptr, at_ptr, bounds_ptr, dboth_ptr, dweigh_ptr,
+    stride_gok, stride_goh, stride_bk, stride_bh, stride_wn, stride_wt, stride_en, stride_es,
+    H: tl.constexpr, C: tl.constexpr, DV: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_S: tl.constexpr, BLOCK_D: tl.constexpr,
+    USE_BF16: tl.constexpr, CAUSAL: tl.constexpr, NEED_BOTH: tl.constexpr, NEED_WEIGH: tl.constexpr,
+):
+    c = tl.program_id(0)
+    tm = tl.program_id(1)
+    cs = tl.load(bounds_ptr + c)
+    ce = tl.load(bounds_ptr + c + 1)
+    m0 = cs + tm * BLOCK_M
+    if m0 >= ce:
+        return
+    mi = m0 + tl.arange(0, BLOCK_M)
+    mm = mi < ce
+    ti = tl.load(at_ptr + mi, mask=mm, other=0)
+    di = tl.arange(0, BLOCK_D)
+    dm = di < DV
+    s_lim = tl.max(ti, axis=0) if CAUSAL else C
+    w_base = weigh_ptr + c * stride_wn + ti[:, None] * stride_wt
+    dw_base = dweigh_ptr + c * stride_wn + ti[:, None] * stride_wt
+    e_base = err_ptr + c * stride_en
+    for s0 in range(0, s_lim, BLOCK_S):
+        si = s0 + tl.arange(0, BLOCK_S)
+        sm = si < s_lim
+        ms = mm[:, None] & sm[None, :]
+        ev = tl.load(e_base + si[:, None] * stride_es + di[None, :], mask=sm[:, None] & dm[None, :], other=0.0)
+        wv = tl.load(w_base + si[None, :], mask=ms, other=0.0) if NEED_BOTH else tl.zeros((BLOCK_M, BLOCK_S), dtype=tl.float32)
+        dw_acc = tl.zeros((BLOCK_M, BLOCK_S), dtype=tl.float32)
+        for h in tl.static_range(H):
+            go = tl.load(go_ptr + mi[:, None] * stride_gok + h * stride_goh + di[None, :],
+                         mask=mm[:, None] & dm[None, :], other=0.0)
+            if USE_BF16:
+                dp = tl.dot(go.to(tl.bfloat16), tl.trans(ev.to(tl.bfloat16))).to(tl.bfloat16).to(tl.float32)
+            else:
+                dp = tl.dot(go, tl.trans(ev), input_precision="ieee")
+            if NEED_BOTH:
+                tl.store(dboth_ptr + mi[:, None] * stride_bk + h * stride_bh + si[None, :], dp * wv, mask=ms)
+            if NEED_WEIGH:
+                bv = tl.load(both_ptr + mi[:, None] * stride_bk + h * stride_bh + si[None, :], mask=ms, other=0.0)
+                dw_acc += dp * bv
+        if NEED_WEIGH:
+            tl.store(dw_base + si[None, :], dw_acc, mask=ms)
+    if NEED_BOTH and CAUSAL:
+        s_tail0 = (s_lim // BLOCK_S) * BLOCK_S
+        z = tl.zeros((BLOCK_M, BLOCK_S), dtype=tl.float32)
+        for s0 in range(s_tail0, C, BLOCK_S):
+            si = s0 + tl.arange(0, BLOCK_S)
+            sm = (si >= s_lim) & (si < C)
+            ms = mm[:, None] & sm[None, :]
+            for h in tl.static_range(H):
+                tl.store(dboth_ptr + mi[:, None] * stride_bk + h * stride_bh + si[None, :], z, mask=ms)
+
+
+@triton.jit
+def _near_apply_bwd_err_kernel(
+    go_ptr, both_ptr, weigh_ptr, at_ptr, bounds_ptr, derr_ptr,
+    stride_gok, stride_goh, stride_bk, stride_bh, stride_wn, stride_wt, stride_en, stride_es,
+    H: tl.constexpr, C: tl.constexpr, DV: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_S: tl.constexpr, BLOCK_D: tl.constexpr,
+    USE_BF16: tl.constexpr, CAUSAL: tl.constexpr,
+):
+    c = tl.program_id(0)
+    ts = tl.program_id(1)
+    s0 = ts * BLOCK_S
+    si = s0 + tl.arange(0, BLOCK_S)
+    sm = si < C
+    di = tl.arange(0, BLOCK_D)
+    dm = di < DV
+    cs = tl.load(bounds_ptr + c)
+    ce = tl.load(bounds_ptr + c + 1)
+    acc = tl.zeros((BLOCK_S, BLOCK_D), dtype=tl.float32)
+    w_c = weigh_ptr + c * stride_wn
+    for m0 in range(cs, ce, BLOCK_M):
+        mi = m0 + tl.arange(0, BLOCK_M)
+        mm = mi < ce
+        ti = tl.load(at_ptr + mi, mask=mm, other=0)
+        if (not CAUSAL) or (tl.max(ti, axis=0) > s0):
+            ms = mm[:, None] & sm[None, :]
+            wv = tl.load(w_c + ti[:, None] * stride_wt + si[None, :], mask=ms, other=0.0)
+            for h in tl.static_range(H):
+                bv = tl.load(both_ptr + mi[:, None] * stride_bk + h * stride_bh + si[None, :], mask=ms, other=0.0)
+                prod = bv * wv
+                go = tl.load(go_ptr + mi[:, None] * stride_gok + h * stride_goh + di[None, :],
+                             mask=mm[:, None] & dm[None, :], other=0.0)
+                if USE_BF16:
+                    acc = tl.dot(tl.trans(prod.to(tl.bfloat16)), go.to(tl.bfloat16), acc)
+                else:
+                    acc = tl.dot(tl.trans(prod), go, acc, input_precision="ieee")
+    tl.store(
+        derr_ptr + c * stride_en + si[:, None] * stride_es + di[None, :],
+        acc.to(tl.bfloat16).to(tl.float32) if USE_BF16 else acc,
+        mask=sm[:, None] & dm[None, :],
+    )
+
+
+def can_triton_near_apply(both: torch.Tensor, weigh: torch.Tensor, err: torch.Tensor) -> bool:
+    if not (both.is_cuda and both.dtype == torch.float32 and weigh.dtype == torch.float32 and err.dtype == torch.float32):
+        return False
+    C, DV = weigh.shape[1], err.shape[2]
+    H = both.shape[1]
+    if not (1 <= H <= 8 and 16 <= C <= 1024 and 16 <= DV <= 256):
+        return False
+    if torch.is_autocast_enabled("cuda"):
+        return torch.get_autocast_dtype("cuda") == torch.bfloat16
+    return True
+
+
+def _near_tile_cfg(C: int, DV: int):
+    block_m = 32 if C >= 32 else 16
+    block_s = 32 if C >= 32 else 16
+    block_d = max(16, triton.next_power_of_2(DV))
+    warps = 4 if block_d <= 128 else 8
+    return block_m, block_s, block_d, warps
+
+
+@torch.library.custom_op("slm::near_apply_fwd", mutates_args=())
+def _near_apply_fwd_op(
+    both: torch.Tensor, weigh: torch.Tensor, err: torch.Tensor, at: torch.Tensor, bounds: torch.Tensor,
+    use_bf16: bool, causal: bool,
+) -> torch.Tensor:
+    K, H, C = both.shape
+    N = weigh.shape[0]
+    DV = err.shape[2]
+    out_dt = torch.bfloat16 if use_bf16 else torch.float32
+    out = torch.empty((K, H, DV), dtype=out_dt, device=both.device)
+    if K == 0 or N == 0:
+        return out
+    bm, bs, bd, warps = _near_tile_cfg(C, DV)
+    max_tm = triton.cdiv(C, bm)
+    _near_apply_fwd_kernel[(N, max_tm, H)](
+        both, weigh, err, at, bounds, out,
+        both.stride(0), both.stride(1), weigh.stride(0), weigh.stride(1),
+        err.stride(0), err.stride(1), out.stride(0), out.stride(1),
+        C=C, DV=DV, BLOCK_M=bm, BLOCK_S=bs, BLOCK_D=bd,
+        USE_BF16=use_bf16, CAUSAL=causal, num_warps=warps,
+    )
+    return out
+
+
+@_near_apply_fwd_op.register_fake
+def _(both, weigh, err, at, bounds, use_bf16, causal):
+    out_dt = torch.bfloat16 if use_bf16 else torch.float32
+    return both.new_empty((both.shape[0], both.shape[1], err.shape[2]), dtype=out_dt)
+
+
+@torch.library.custom_op("slm::near_apply_bwd", mutates_args=())
+def _near_apply_bwd_op(
+    grad_out: torch.Tensor, both: torch.Tensor, weigh: torch.Tensor, err: torch.Tensor,
+    at: torch.Tensor, bounds: torch.Tensor,
+    use_bf16: bool, causal: bool, need_both: bool, need_weigh: bool, need_err: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    K, H, C = both.shape
+    N = weigh.shape[0]
+    DV = err.shape[2]
+    dboth = torch.empty_like(both) if need_both else both.new_empty(1)
+    dweigh = torch.zeros_like(weigh) if need_weigh else weigh.new_empty(1)
+    derr = (torch.empty_like(err) if K > 0 else torch.zeros_like(err)) if need_err else err.new_empty(1)
+    if K == 0 or N == 0:
+        return dboth, dweigh, derr
+    go = grad_out.contiguous()
+    bm, bs, bd, warps = _near_tile_cfg(C, DV)
+    if need_both or need_weigh:
+        max_tm = triton.cdiv(C, bm)
+        _near_apply_bwd_bw_kernel[(N, max_tm)](
+            go, both, weigh, err, at, bounds, dboth, dweigh,
+            go.stride(0), go.stride(1), both.stride(0), both.stride(1),
+            weigh.stride(0), weigh.stride(1), err.stride(0), err.stride(1),
+            H=H, C=C, DV=DV, BLOCK_M=bm, BLOCK_S=bs, BLOCK_D=bd,
+            USE_BF16=use_bf16, CAUSAL=causal, NEED_BOTH=need_both, NEED_WEIGH=need_weigh,
+            num_warps=warps,
+        )
+    if need_err:
+        _near_apply_bwd_err_kernel[(N, triton.cdiv(C, bs))](
+            go, both, weigh, at, bounds, derr,
+            go.stride(0), go.stride(1), both.stride(0), both.stride(1),
+            weigh.stride(0), weigh.stride(1), err.stride(0), err.stride(1),
+            H=H, C=C, DV=DV, BLOCK_M=bm, BLOCK_S=bs, BLOCK_D=bd,
+            USE_BF16=use_bf16, CAUSAL=causal, num_warps=warps,
+        )
+    return dboth, dweigh, derr
+
+
+@_near_apply_bwd_op.register_fake
+def _(grad_out, both, weigh, err, at, bounds, use_bf16, causal, need_both, need_weigh, need_err):
+    db = both.new_empty(both.shape) if need_both else both.new_empty(1)
+    dw = weigh.new_empty(weigh.shape) if need_weigh else weigh.new_empty(1)
+    de = err.new_empty(err.shape) if need_err else err.new_empty(1)
+    return db, dw, de
+
+
+def _near_apply_setup(ctx, inputs, output):
+    both, weigh, err, at, bounds, use_bf16, causal = inputs
+    ctx.save_for_backward(both, weigh, err, at, bounds)
+    ctx.use_bf16 = use_bf16
+    ctx.causal = causal
+
+
+def _near_apply_bwd(ctx, grad_out):
+    both, weigh, err, at, bounds = ctx.saved_tensors
+    nb, nw, ne = ctx.needs_input_grad[:3]
+    db, dw, de = _near_apply_bwd_op(grad_out, both, weigh, err, at, bounds, ctx.use_bf16, ctx.causal, nb, nw, ne)
+    return db if nb else None, dw if nw else None, de if ne else None, None, None, None, None
+
+
+_near_apply_fwd_op.register_autograd(_near_apply_bwd, setup_context=_near_apply_setup)
+
+
+def near_apply_packed(both: torch.Tensor, weigh: torch.Tensor, err: torch.Tensor, own: torch.Tensor, at: torch.Tensor, causal: bool = True) -> torch.Tensor:
+    """Packed chunk-tiled `((full * weigh[:, None]) @ err[:, None])[own, :, at]` for sorted unique `(own, at)`.
+
+    both: (K, H, C) fp32, weigh: (N, C, C) fp32, err: (N, C, dv) fp32, own/at: (K,) -> (K, H, dv) (bf16 under bf16 autocast else fp32).
+    """
+    N = weigh.shape[0]
+    own_i = own.to(torch.int32).contiguous()
+    at_i = at.to(torch.int32).contiguous()
+    bounds = torch.searchsorted(own_i, torch.arange(N + 1, dtype=torch.int32, device=both.device), side="left").to(torch.int32)
+    use_bf16 = torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+    return _near_apply_fwd_op(both.contiguous(), weigh.contiguous(), err.contiguous(), at_i, bounds, use_bf16, causal)

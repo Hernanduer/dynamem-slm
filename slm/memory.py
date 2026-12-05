@@ -840,29 +840,36 @@ class Overlay(nn.Module):
         return ((ov.transpose(1, 2) * weigh[:, None]) @ err[:, None]).transpose(1, 2)
 
     @exact
-    def nearby_at(self, z, table, weigh, err, own, at):
+    def nearby_at(self, z, table, weigh, err, own, at, sorted_unique=False):
         """`nearby` for some tokens alone (`SLM._thin_read`): codes (K, active) of the tokens at place `at` (K,) of the chunks
-        `own` (K,), no two at one place -> (K, dv). Their overlaps with their chunks' writes (K, C) are laid into the (N, C, C)
-        of every chunk, zero at the other tokens, and the product with the writes' errors is `nearby`'s: the same numbers for
-        these tokens. `nearby_rows` takes each token's own copy of its chunk's errors (err[own], (K, C, dv): 129 MB a pass at
-        a second-stage task batch), which made it slower than `nearby` over every token (20 November: a review, part 2, item 2)."""
+        `own` (K,), no two at one place -> (K, dv). On CUDA with Triton and sorted unique `(own, at)`, uses chunk-tiled
+        `slm::near_apply_fwd` with zero `(N, C, C)` expansion; otherwise scatters into `(N, C, C)`."""
         idx, val = z
         if isinstance(table, tuple):  # `fast_near`: the writes by key
             both = self.overlap(idx, val, own, table, at)
         else:
             both = wide(self.picked(z, table, own))  # `recall`'s lookup of those tokens' rows in the table of the writes
+        if sorted_unique and on_triton(both):
+            b3 = both.unsqueeze(1)
+            ok = kernels()
+            if ok.can_triton_near_apply(b3, weigh, err):
+                return ok.near_apply_packed(b3, weigh, err, own, at, causal=True)[:, 0]
         full = both.new_zeros(weigh.shape).index_put((own, at), both)
         return ((full * weigh) @ err)[own, at]
 
     @exact
-    def nearby_at_heads(self, zs, table, weigh, err, own, at):
-        """Fused multi-head `nearby_at`: zs (K, H, active) -> (K, H, dv) in 1 `overlap` + 1 batched matmul."""
+    def nearby_at_heads(self, zs, table, weigh, err, own, at, sorted_unique=False):
+        """Fused multi-head `nearby_at`: zs (K, H, active) -> (K, H, dv) in 1 `overlap` + chunk-tiled packed matmul (no dense `(N, H, C, C)`)."""
         idx, val = zs
         K, H, _ = idx.shape
         if isinstance(table, tuple):
             both = self.overlap(idx.flatten(0, 1), val.flatten(0, 1), own.repeat_interleave(H), table, at.repeat_interleave(H)).view(K, H, -1)
         else:
             both = wide(self.picked_heads(zs, table, own))  # (K, H, C)
+        if sorted_unique and on_triton(both):
+            ok = kernels()
+            if ok.can_triton_near_apply(both, weigh, err):
+                return ok.near_apply_packed(both, weigh, err, own, at, causal=True)
         N, C, _ = weigh.shape
         full = both.new_zeros(N, H, C, C).index_put((own[:, None], torch.arange(H, device=own.device)[None, :], at[:, None]), both)
         return ((full * weigh[:, None]) @ err[:, None])[own, :, at]

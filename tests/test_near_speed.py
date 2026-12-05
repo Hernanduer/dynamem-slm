@@ -459,3 +459,95 @@ def test_a_thin_pass_with_the_read_inside_a_chunk_is_one_graph_on_the_card():
         assert x1 == pytest.approx(x, abs=1e-12) and s1.keys() == s.keys() and g1.keys() == g.keys()
         assert all(s1[k] == pytest.approx(v, abs=1e-12) for k, v in s.items())
         assert all(torch.allclose(g1[k], v, atol=1e-11 * max(1.0, v.abs().max().item())) for k, v in g.items())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton near_apply kernel")
+def test_near_apply_packed_cuda_exact_and_memory():
+    """S-1: packed chunk-tiled `slm::near_apply_fwd/bwd` parity (fp32 & bf16 autocast), edge cases, compile, and >3x memory drop."""
+    import slm.overlap_kernel as ok
+
+    dev = "cuda"
+    torch.manual_seed(17)
+
+    def ref(both, weigh, err, own, at):
+        K, H, C = both.shape
+        N = weigh.shape[0]
+        full = both.new_zeros(N, H, C, C).index_put(
+            (own[:, None], torch.arange(H, device=dev)[None, :], at[:, None]), both
+        )
+        return ((full * weigh[:, None]) @ err[:, None])[own, :, at]
+
+    for H, C, DV, N in [(1, 256, 128, 6), (2, 256, 128, 6), (2, 256, 96, 5), (2, 32, 32, 4)]:
+        # Empty chunk 1, at=[0]-only chunk 2, dense skewed chunk 0, non-multiple-of-32 positions
+        pairs = [(0, t) for t in range(0, min(C, 180), 1 if C <= 32 else 2)] + [(2, 0)]
+        pairs += [(3, 1), (3, min(C - 1, 17)), (3, min(C - 1, 31)), (3, min(C - 1, 45))]
+        for ci in range(4, N):
+            pairs += [(ci, int(t)) for t in torch.randperm(C)[:max(1, C // 5)].sort().values]
+        pairs = sorted(set(pairs))
+        own = torch.tensor([p[0] for p in pairs], device=dev, dtype=torch.long)
+        at = torch.tensor([p[1] for p in pairs], device=dev, dtype=torch.long)
+        K = len(own)
+        b0 = torch.rand(K, H, C, device=dev) * 0.5 * (torch.arange(C, device=dev)[None, None, :] < at[:, None, None])
+        w0 = (torch.rand(N, C, C, device=dev) * 0.2).tril(-1)
+        e0 = torch.randn(N, C, DV, device=dev) * 0.3
+        go = torch.randn(K, H, DV, device=dev) * 0.3
+
+        ba, wa, ea = [t.clone().requires_grad_(True) for t in (b0, w0, e0)]
+        bb, wb, eb = [t.clone().requires_grad_(True) for t in (b0, w0, e0)]
+        oa = ref(ba, wa, ea, own, at); oa.backward(go)
+        ob = ok.near_apply_packed(bb, wb, eb, own, at, causal=True); ob.backward(go)
+        assert max((oa - ob).abs().max().item(), (ba.grad - bb.grad).abs().max().item(),
+                   (wa.grad - wb.grad).abs().max().item(), (ea.grad - eb.grad).abs().max().item()) < 1e-5
+
+        ba, wa, ea = [t.clone().requires_grad_(True) for t in (b0, w0, e0)]
+        bb, wb, eb = [t.clone().requires_grad_(True) for t in (b0, w0, e0)]
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            oa = ref(ba, wa, ea, own, at)
+            ob = ok.near_apply_packed(bb, wb, eb, own, at, causal=True)
+        oa.backward(go.bfloat16()); ob.backward(go.bfloat16())
+        assert oa.dtype == ob.dtype == torch.bfloat16
+        assert (oa - ob).float().abs().max().item() < 1e-2
+        assert (ba.grad - bb.grad).abs().max().item() < 1e-2
+        assert (wa.grad - wb.grad).abs().max().item() < 1e-2
+        assert (ea.grad - eb.grad).abs().max().item() < 2e-2
+
+    # Reject fp16 autocast and fp64
+    with torch.autocast("cuda", dtype=torch.float16):
+        assert not ok.can_triton_near_apply(b0, w0, e0)
+    assert not ok.can_triton_near_apply(b0.double(), w0.double(), e0.double())
+
+    # K=0 edge case
+    zb = torch.empty(0, 2, 256, device=dev, requires_grad=True)
+    zw = torch.zeros(4, 256, 256, device=dev, requires_grad=True)
+    ze = torch.zeros(4, 256, 128, device=dev, requires_grad=True)
+    zi = torch.empty(0, device=dev, dtype=torch.long)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        zo = ok.near_apply_packed(zb, zw, ze, zi, zi)
+    zo.float().sum().backward()
+    assert zo.shape == (0, 2, 128) and ze.grad.abs().sum().item() == 0
+
+    # fullgraph=True, dynamic=True compile + >3x peak memory drop on 7 passes (N=32, K=1280)
+    cfn = torch.compile(lambda b, w, e, o, a: ok.near_apply_packed(b, w, e, o, a, True), fullgraph=True, dynamic=True)
+    mask = torch.zeros(32, 256, device=dev, dtype=torch.bool)
+    mask.view(-1)[torch.randperm(32 * 256)[:1280]] = True
+    own, at = mask.nonzero(as_tuple=True)
+    bs = [torch.rand(1280, 2, 256, device=dev) * 0.5 for _ in range(7)]
+    w_m = (torch.rand(32, 256, 256, device=dev) * 0.2).tril(-1)
+    e_m = torch.randn(32, 256, 128, device=dev) * 0.3
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        cfn(bs[0].detach().requires_grad_(True), w_m.detach().requires_grad_(True), e_m.detach().requires_grad_(True), own, at).float().sum().backward()
+    peaks = {}
+    for pk in (False, True):
+        torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats()
+        m0 = torch.cuda.memory_allocated()
+        w_t, e_t = w_m.detach().requires_grad_(True), e_m.detach().requires_grad_(True)
+        tot = 0.0
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            for x in bs:
+                xt = x.detach().requires_grad_(True)
+                o = cfn(xt, w_t, e_t, own, at) if pk else ref(xt, w_t, e_t, own, at)
+                tot = tot + o.float().sum()
+        tot.backward()
+        peaks[pk] = torch.cuda.max_memory_allocated() - m0
+    assert peaks[True] * 3 < peaks[False], f"expected >3x peak drop: packed={peaks[True]} dense={peaks[False]}"
+
