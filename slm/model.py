@@ -49,7 +49,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _grad_ckpt
 
-from .layers import RMSNorm, wide
+from .layers import RMSNorm, _thin_sdpa_kernels, wide
 from .layers import QK_TOP, Block, relu2, rope  # (moved: all still importable from here)
 from .head import HEAD, SOFT, _Head, _ce, _soft  # (the same objects: `compile_conv` and train.py set their entries)
 from .memory import Pending
@@ -3006,18 +3006,24 @@ class SLM(nn.Module):
 
     thin_mlp = False  # with `thin_fed`: the MLPs too run for the running tokens alone (`blocks_rows`; train.py --thin-mlp); the same numbers
 
-    def blocks_rows(self, x, lift, cis, b, t, on=None, v0=None, mid=None, kv_mid=None):
+    def blocks_rows(self, x, lift, cis, b, t, on=None, v0=None, mid=None, kv_mid=None, sorted_unique=False):
         """`blocks` for the running tokens (b, t) (K,): `loop[0]` runs `attn_thin_tail`; when `kv_mid` is supplied,
         `loop[1:]` reuse pass-0's frozen KV (`attn_thin_frozen_kv`) to skip n1/qkv/qk_norm/RoPE/v_res on stopped tokens."""
         y = x + lift
         keep = None if on is None else on[b, t]
+        thin_idx = None
+        if sorted_unique and len(self.loop) and x.is_cuda:
+            ts = _thin_sdpa_kernels()
+            blk0 = self.loop[0]
+            if ts is not None and ts.can_triton_thin_sdpa_cfg(x, blk0.qkv.weight.dtype, self.c.chunk, blk0.h, blk0.g, blk0.hd):
+                thin_idx = ts.prepare_thin_sdpa_index(b, t, x.shape[0], x.shape[1], self.c.chunk)
         new = y[b, t] if not len(self.loop) else None  # (no blocks in the loop: the states as they come, as `blocks` leaves them)
         new_mid = [] if mid is not None else None
         new_kv_mid = [] if kv_mid is not None else None
         for i, blk in enumerate(self.loop):
             if i > 0 and kv_mid is not None:
                 pre_i = new
-                att_k, kvi = blk.attn_thin_frozen_kv(pre_i, kv_mid[i - 1], cis, self.c.chunk, b, t, keep=keep, v0=v0)
+                att_k, kvi = blk.attn_thin_frozen_kv(pre_i, kv_mid[i - 1], cis, self.c.chunk, b, t, keep=keep, v0=v0, thin_idx=thin_idx)
                 new = blk.mlp(att_k)
                 new_kv_mid.append(kvi)
                 if i < len(self.loop) - 1:
@@ -3027,7 +3033,7 @@ class SLM(nn.Module):
                 else:
                     new = new if keep is None else torch.where(keep, new, pre_i)
             else:
-                new = blk.mlp(blk.attn_thin_tail(y, cis, self.c.chunk, b, t, v0=v0))
+                new = blk.mlp(blk.attn_thin_tail(y, cis, self.c.chunk, b, t, v0=v0, thin_idx=thin_idx))
                 if i < len(self.loop) - 1:
                     if mid is not None:
                         new = new if keep is None else torch.where(keep, new, mid[i][b, t])
@@ -3046,7 +3052,7 @@ class SLM(nn.Module):
         """A pass after the first with `thin_fed`: its blocks (`blocks_rows` with `thin_mlp`, else `blocks`) and the memory's
         query of the running tokens (`_thin_query`) in one function, compiled as one graph (`compile_conv`: `quick_thin`)."""
         use_kvm = self.thin_mlp and kv_mid is not None and mid is not None
-        out_b = self.blocks_rows(x, lift, cis, b, t, on, v0=v0, mid=mid, kv_mid=kv_mid if use_kvm else None) if self.thin_mlp else self.blocks(x, lift, on, cis, v0=v0, mid=mid)
+        out_b = self.blocks_rows(x, lift, cis, b, t, on, v0=v0, mid=mid, kv_mid=kv_mid if use_kvm else None, sorted_unique=True) if self.thin_mlp else self.blocks(x, lift, on, cis, v0=v0, mid=mid)
         if mid is not None:
             if use_kvm:
                 yk, new_mid, new_kv_mid = out_b
@@ -3861,6 +3867,7 @@ class SLM(nn.Module):
         _span_kernels()
         _mhc_kernels()
         _aim_kernels()
+        _thin_sdpa_kernels()
         SOFT["fn"] = torch.compile(_soft, dynamic=True)  # one graph for any number of rows
         SOFT["ce"] = torch.compile(_ce, dynamic=True)  # (the losses alone, where no gradient is wanted)
         POINT_CE["fn"] = torch.compile(_point_ce_smooth, fullgraph=True)

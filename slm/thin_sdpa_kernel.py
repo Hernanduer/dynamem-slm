@@ -1,0 +1,544 @@
+"""S-9: Chunk-grouped packed gather-Q 2-chunk causal GQA SDPA Triton custom op.
+
+Replaces dense zero-padded `(B, h, T, hd)` Q scatter, `(B*(n-1), g, 2C, 2*hd)` KV window
+concatenation, and full-batch FlashAttention in `Block.attn_thin_tail` / `Block.attn_thin_frozen_kv`
+for thin passes (`r >= 1`), attending directly over contiguous `(B, g, T, 2*hd)` KV storage.
+
+Requires `(b, t)` sorted in non-decreasing global chunk order `own = b * (T // C) + (t // C)`,
+as produced by `nonzero(as_tuple=True)`. `at = t % C` sorted ascending tightens causal skips.
+Backward is completely `atomic_add`-free and deterministic.
+"""
+
+import math
+import torch
+import triton
+import triton.language as tl
+
+_LOG2E = 1.4426950408889634
+
+
+@triton.jit
+def _thin_sdpa_fwd_kernel(
+    q_ptr, kv_ptr, at_ptr, bounds_ptr, out_ptr, lse_ptr,
+    n_chunks,
+    stride_qk, stride_qh,
+    stride_kvb, stride_kvg, stride_kvt,
+    stride_ok, stride_oh,
+    stride_lk, stride_lh,
+    sm_scale_log2,
+    C: tl.constexpr, HD: tl.constexpr, G_MUL: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr,
+    USE_BF16: tl.constexpr,
+):
+    h = tl.program_id(0)
+    tm = tl.program_id(1)
+    c = tl.program_id(2)
+
+    cs = tl.load(bounds_ptr + c)
+    ce = tl.load(bounds_ptr + c + 1)
+    m0 = cs + tm * BLOCK_M
+    if m0 >= ce:
+        return
+
+    gh = h // G_MUL
+    bi = c // n_chunks
+    ci = c - bi * n_chunks
+    c_base = ci * C
+    k_start = (ci - 1) * C if ci > 0 else 0
+
+    mi = m0 + tl.arange(0, BLOCK_M)
+    mm = mi < ce
+    ti = tl.load(at_ptr + mi, mask=mm, other=0)
+    t_pos = c_base + ti
+    max_t = c_base + tl.max(ti, axis=0)
+    min_t = c_base + tl.min(tl.where(mm, ti, C), axis=0)
+    k_end = max_t + 1
+
+    di = tl.arange(0, BLOCK_D)
+    dm = di < HD
+
+    q = tl.load(
+        q_ptr + mi[:, None] * stride_qk + h * stride_qh + di[None, :],
+        mask=mm[:, None] & dm[None, :],
+        other=0.0,
+    )
+    kv_base = kv_ptr + bi * stride_kvb + gh * stride_kvg
+
+    m_i = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
+    l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float32)
+
+    # Full unmasked prefix: all positions strictly <= min_t (valid for every row in tile).
+    n_full_end = ((min_t + 1 - k_start) // BLOCK_N) * BLOCK_N + k_start
+    for p0 in range(k_start, n_full_end, BLOCK_N):
+        pi = p0 + tl.arange(0, BLOCK_N)
+        k = tl.load(kv_base + pi[:, None] * stride_kvt + di[None, :], mask=dm[None, :], other=0.0)
+        if USE_BF16:
+            qk = tl.dot(q, tl.trans(k))
+        else:
+            qk = tl.dot(q, tl.trans(k), input_precision="ieee")
+        qk = qk * sm_scale_log2
+        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+        p = tl.math.exp2(qk - m_ij[:, None])
+        alpha = tl.math.exp2(m_i - m_ij)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha[:, None]
+        v = tl.load(kv_base + pi[:, None] * stride_kvt + (HD + di)[None, :], mask=dm[None, :], other=0.0)
+        if USE_BF16:
+            acc = tl.dot(p.to(tl.bfloat16), v, acc)
+        else:
+            acc = tl.dot(p, v, acc, input_precision="ieee")
+        m_i = m_ij
+
+    # Causal boundary tail: [n_full_end, k_end).
+    for p0 in range(n_full_end, k_end, BLOCK_N):
+        pi = p0 + tl.arange(0, BLOCK_N)
+        pm = pi < k_end
+        k = tl.load(
+            kv_base + pi[:, None] * stride_kvt + di[None, :],
+            mask=pm[:, None] & dm[None, :],
+            other=0.0,
+        )
+        if USE_BF16:
+            qk = tl.dot(q, tl.trans(k))
+        else:
+            qk = tl.dot(q, tl.trans(k), input_precision="ieee")
+        qk = qk * sm_scale_log2
+        qk = tl.where(pm[None, :] & (pi[None, :] <= t_pos[:, None]), qk, float("-inf"))
+        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+        p = tl.math.exp2(qk - m_ij[:, None])
+        alpha = tl.math.exp2(m_i - m_ij)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha[:, None]
+        v = tl.load(
+            kv_base + pi[:, None] * stride_kvt + (HD + di)[None, :],
+            mask=pm[:, None] & dm[None, :],
+            other=0.0,
+        )
+        if USE_BF16:
+            acc = tl.dot(p.to(tl.bfloat16), v, acc)
+        else:
+            acc = tl.dot(p, v, acc, input_precision="ieee")
+        m_i = m_ij
+
+    out = acc * (1.0 / l_i)[:, None]
+    lse = m_i + tl.math.log2(l_i)
+    tl.store(
+        out_ptr + mi[:, None] * stride_ok + h * stride_oh + di[None, :],
+        out.to(out_ptr.dtype.element_ty),
+        mask=mm[:, None] & dm[None, :],
+    )
+    tl.store(lse_ptr + mi * stride_lk + h * stride_lh, lse, mask=mm)
+
+
+@triton.jit
+def _thin_sdpa_bwd_dq_kernel(
+    q_ptr, kv_ptr, o_ptr, do_ptr, lse_ptr, at_ptr, bounds_ptr, dq_ptr, delta_ptr,
+    n_chunks,
+    stride_qk, stride_qh,
+    stride_kvb, stride_kvg, stride_kvt,
+    stride_ok, stride_oh,
+    stride_dok, stride_doh,
+    stride_lk, stride_lh,
+    stride_dqk, stride_dqh,
+    sm_scale, sm_scale_log2,
+    C: tl.constexpr, HD: tl.constexpr, G_MUL: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr,
+    USE_BF16: tl.constexpr, WRITE_DELTA: tl.constexpr,
+):
+    h = tl.program_id(0)
+    tm = tl.program_id(1)
+    c = tl.program_id(2)
+
+    cs = tl.load(bounds_ptr + c)
+    ce = tl.load(bounds_ptr + c + 1)
+    m0 = cs + tm * BLOCK_M
+    if m0 >= ce:
+        return
+
+    gh = h // G_MUL
+    bi = c // n_chunks
+    ci = c - bi * n_chunks
+    c_base = ci * C
+    k_start = (ci - 1) * C if ci > 0 else 0
+
+    mi = m0 + tl.arange(0, BLOCK_M)
+    mm = mi < ce
+    ti = tl.load(at_ptr + mi, mask=mm, other=0)
+    t_pos = c_base + ti
+    max_t = c_base + tl.max(ti, axis=0)
+    min_t = c_base + tl.min(tl.where(mm, ti, C), axis=0)
+    k_end = max_t + 1
+
+    di = tl.arange(0, BLOCK_D)
+    dm = di < HD
+
+    q = tl.load(q_ptr + mi[:, None] * stride_qk + h * stride_qh + di[None, :], mask=mm[:, None] & dm[None, :], other=0.0)
+    do = tl.load(do_ptr + mi[:, None] * stride_dok + h * stride_doh + di[None, :], mask=mm[:, None] & dm[None, :], other=0.0)
+    o = tl.load(o_ptr + mi[:, None] * stride_ok + h * stride_oh + di[None, :], mask=mm[:, None] & dm[None, :], other=0.0)
+    lse = tl.load(lse_ptr + mi * stride_lk + h * stride_lh, mask=mm, other=0.0)
+
+    delta = tl.sum(do.to(tl.float32) * o.to(tl.float32), axis=1)
+    if WRITE_DELTA:
+        tl.store(delta_ptr + mi * stride_lk + h * stride_lh, delta, mask=mm)
+
+    kv_base = kv_ptr + bi * stride_kvb + gh * stride_kvg
+    dq = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float32)
+
+    n_full_end = ((min_t + 1 - k_start) // BLOCK_N) * BLOCK_N + k_start
+    for p0 in range(k_start, n_full_end, BLOCK_N):
+        pi = p0 + tl.arange(0, BLOCK_N)
+        k = tl.load(kv_base + pi[:, None] * stride_kvt + di[None, :], mask=dm[None, :], other=0.0)
+        v = tl.load(kv_base + pi[:, None] * stride_kvt + (HD + di)[None, :], mask=dm[None, :], other=0.0)
+        if USE_BF16:
+            qk = tl.dot(q, tl.trans(k)) * sm_scale_log2
+            dp = tl.dot(do, tl.trans(v))
+        else:
+            qk = tl.dot(q, tl.trans(k), input_precision="ieee") * sm_scale_log2
+            dp = tl.dot(do, tl.trans(v), input_precision="ieee")
+        p = tl.math.exp2(qk - lse[:, None])
+        ds = p * (dp - delta[:, None])
+        if USE_BF16:
+            dq = tl.dot(ds.to(tl.bfloat16), k, dq)
+        else:
+            dq = tl.dot(ds, k, dq, input_precision="ieee")
+
+    for p0 in range(n_full_end, k_end, BLOCK_N):
+        pi = p0 + tl.arange(0, BLOCK_N)
+        pm = pi < k_end
+        k = tl.load(kv_base + pi[:, None] * stride_kvt + di[None, :], mask=pm[:, None] & dm[None, :], other=0.0)
+        v = tl.load(kv_base + pi[:, None] * stride_kvt + (HD + di)[None, :], mask=pm[:, None] & dm[None, :], other=0.0)
+        if USE_BF16:
+            qk = tl.dot(q, tl.trans(k)) * sm_scale_log2
+            dp = tl.dot(do, tl.trans(v))
+        else:
+            qk = tl.dot(q, tl.trans(k), input_precision="ieee") * sm_scale_log2
+            dp = tl.dot(do, tl.trans(v), input_precision="ieee")
+        qk = tl.where(pm[None, :] & (pi[None, :] <= t_pos[:, None]), qk, float("-inf"))
+        p = tl.math.exp2(qk - lse[:, None])
+        ds = p * (dp - delta[:, None])
+        if USE_BF16:
+            dq = tl.dot(ds.to(tl.bfloat16), k, dq)
+        else:
+            dq = tl.dot(ds, k, dq, input_precision="ieee")
+
+    dq = dq * sm_scale
+    tl.store(
+        dq_ptr + mi[:, None] * stride_dqk + h * stride_dqh + di[None, :],
+        dq.to(dq_ptr.dtype.element_ty),
+        mask=mm[:, None] & dm[None, :],
+    )
+
+
+@triton.jit
+def _thin_sdpa_bwd_dkv_kernel(
+    q_ptr, kv_ptr, do_ptr, lse_ptr, delta_ptr, at_ptr, bounds_ptr, dkv_ptr,
+    n_chunks,
+    stride_qk, stride_qh,
+    stride_kvb, stride_kvg, stride_kvt,
+    stride_dok, stride_doh,
+    stride_lk, stride_lh,
+    stride_dkvb, stride_dkvg, stride_dkvt,
+    sm_scale, sm_scale_log2,
+    C: tl.constexpr, HD: tl.constexpr, G_MUL: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr,
+    USE_BF16: tl.constexpr,
+):
+    gh = tl.program_id(0)
+    tn = tl.program_id(1)
+    c = tl.program_id(2)
+
+    bi = c // n_chunks
+    ci = c - bi * n_chunks
+    s0 = tn * BLOCK_N
+    si = s0 + tl.arange(0, BLOCK_N)
+    sm = si < C
+    pos = ci * C + si
+
+    di = tl.arange(0, BLOCK_D)
+    dm = di < HD
+
+    cs0 = tl.load(bounds_ptr + c)
+    ce0 = tl.load(bounds_ptr + c + 1)
+    has_next = ci + 1 < n_chunks
+    ce1 = tl.load(bounds_ptr + c + 2, mask=has_next, other=ce0)
+
+    dkv_base = dkv_ptr + bi * stride_dkvb + gh * stride_dkvg
+    if cs0 == ce1:
+        z = tl.zeros((BLOCK_N, BLOCK_D), dtype=dkv_ptr.dtype.element_ty)
+        tl.store(dkv_base + pos[:, None] * stride_dkvt + di[None, :], z, mask=sm[:, None] & dm[None, :])
+        tl.store(dkv_base + pos[:, None] * stride_dkvt + (HD + di)[None, :], z, mask=sm[:, None] & dm[None, :])
+        return
+
+    kv_base = kv_ptr + bi * stride_kvb + gh * stride_kvg
+    k = tl.load(kv_base + pos[:, None] * stride_kvt + di[None, :], mask=sm[:, None] & dm[None, :], other=0.0)
+    v = tl.load(kv_base + pos[:, None] * stride_kvt + (HD + di)[None, :], mask=sm[:, None] & dm[None, :], other=0.0)
+    kt = tl.trans(k)
+    vt = tl.trans(v)
+
+    dk = tl.zeros((BLOCK_N, BLOCK_D), dtype=tl.float32)
+    dv = tl.zeros((BLOCK_N, BLOCK_D), dtype=tl.float32)
+    h0 = gh * G_MUL
+
+    # 1) Same-chunk queries (causal: si <= ti).
+    for m0 in range(cs0, ce0, BLOCK_M):
+        mi = m0 + tl.arange(0, BLOCK_M)
+        mm = mi < ce0
+        ti = tl.load(at_ptr + mi, mask=mm, other=-1)
+        if tl.max(ti, axis=0) >= s0:
+            valid = mm[:, None] & sm[None, :] & (si[None, :] <= ti[:, None])
+            for gm in tl.static_range(G_MUL):
+                h = h0 + gm
+                q = tl.load(q_ptr + mi[:, None] * stride_qk + h * stride_qh + di[None, :], mask=mm[:, None] & dm[None, :], other=0.0)
+                do = tl.load(do_ptr + mi[:, None] * stride_dok + h * stride_doh + di[None, :], mask=mm[:, None] & dm[None, :], other=0.0)
+                lse = tl.load(lse_ptr + mi * stride_lk + h * stride_lh, mask=mm, other=0.0)
+                delta = tl.load(delta_ptr + mi * stride_lk + h * stride_lh, mask=mm, other=0.0)
+                if USE_BF16:
+                    qk = tl.dot(q, kt) * sm_scale_log2
+                    dp = tl.dot(do, vt)
+                else:
+                    qk = tl.dot(q, kt, input_precision="ieee") * sm_scale_log2
+                    dp = tl.dot(do, vt, input_precision="ieee")
+                qk = tl.where(valid, qk, float("-inf"))
+                p = tl.math.exp2(qk - lse[:, None])
+                ds = p * (dp - delta[:, None])
+                if USE_BF16:
+                    dv = tl.dot(tl.trans(p.to(tl.bfloat16)), do, dv)
+                    dk = tl.dot(tl.trans(ds.to(tl.bfloat16)), q, dk)
+                else:
+                    dv = tl.dot(tl.trans(p), do, dv, input_precision="ieee")
+                    dk = tl.dot(tl.trans(ds), q, dk, input_precision="ieee")
+
+    # 2) Next-chunk queries (unmasked: every query in chunk c+1 attends to all of chunk c).
+    for m0 in range(ce0, ce1, BLOCK_M):
+        mi = m0 + tl.arange(0, BLOCK_M)
+        mm = mi < ce1
+        valid = mm[:, None] & sm[None, :]
+        for gm in tl.static_range(G_MUL):
+            h = h0 + gm
+            q = tl.load(q_ptr + mi[:, None] * stride_qk + h * stride_qh + di[None, :], mask=mm[:, None] & dm[None, :], other=0.0)
+            do = tl.load(do_ptr + mi[:, None] * stride_dok + h * stride_doh + di[None, :], mask=mm[:, None] & dm[None, :], other=0.0)
+            lse = tl.load(lse_ptr + mi * stride_lk + h * stride_lh, mask=mm, other=0.0)
+            delta = tl.load(delta_ptr + mi * stride_lk + h * stride_lh, mask=mm, other=0.0)
+            if USE_BF16:
+                qk = tl.dot(q, kt) * sm_scale_log2
+                dp = tl.dot(do, vt)
+            else:
+                qk = tl.dot(q, kt, input_precision="ieee") * sm_scale_log2
+                dp = tl.dot(do, vt, input_precision="ieee")
+            qk = tl.where(valid, qk, float("-inf"))
+            p = tl.math.exp2(qk - lse[:, None])
+            ds = p * (dp - delta[:, None])
+            if USE_BF16:
+                dv = tl.dot(tl.trans(p.to(tl.bfloat16)), do, dv)
+                dk = tl.dot(tl.trans(ds.to(tl.bfloat16)), q, dk)
+            else:
+                dv = tl.dot(tl.trans(p), do, dv, input_precision="ieee")
+                dk = tl.dot(tl.trans(ds), q, dk, input_precision="ieee")
+
+    dk = dk * sm_scale
+    tl.store(
+        dkv_base + pos[:, None] * stride_dkvt + di[None, :],
+        dk.to(dkv_ptr.dtype.element_ty),
+        mask=sm[:, None] & dm[None, :],
+    )
+    tl.store(
+        dkv_base + pos[:, None] * stride_dkvt + (HD + di)[None, :],
+        dv.to(dkv_ptr.dtype.element_ty),
+        mask=sm[:, None] & dm[None, :],
+    )
+
+
+def can_triton_thin_sdpa_cfg(x: torch.Tensor, w_dtype: torch.dtype, C: int, h: int, g: int, hd: int) -> bool:
+    if not x.is_cuda:
+        return False
+    if not (16 <= C <= 1024 and 16 <= hd <= 128 and hd % 8 == 0 and g > 0 and h % g == 0 and 1 <= h // g <= 16):
+        return False
+    eff = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else w_dtype
+    return eff in (torch.bfloat16, torch.float32)
+
+
+def can_triton_thin_sdpa(q: torch.Tensor, kv: torch.Tensor, C: int) -> bool:
+    if not (q.is_cuda and kv.is_cuda and q.dtype == kv.dtype and q.dtype in (torch.bfloat16, torch.float32)):
+        return False
+    _, h, hd = q.shape
+    _, g, T, d2 = kv.shape
+    return (
+        d2 == 2 * hd
+        and T % C == 0
+        and 16 <= C <= 1024
+        and 16 <= hd <= 128
+        and hd % 8 == 0
+        and g > 0
+        and h % g == 0
+        and 1 <= h // g <= 16
+    )
+
+
+def prepare_thin_sdpa_index(b: torch.Tensor, t: torch.Tensor, B: int, T: int, C: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute `(at_i32, bounds_i32)` once per thin pass for sorted non-decreasing chunk ownership."""
+    n = T // C
+    N = B * n
+    ti = t.to(torch.int32)
+    own_i = b.to(torch.int32) * n + torch.div(ti, C, rounding_mode="floor")
+    at_i = (ti % C).contiguous()
+    bounds = torch.searchsorted(
+        own_i.contiguous(),
+        torch.arange(N + 1, dtype=torch.int32, device=b.device),
+        side="left",
+    ).to(torch.int32)
+    return at_i, bounds
+
+
+def _tile_cfg(C: int, hd: int, use_bf16: bool):
+    block_d = max(16, triton.next_power_of_2(hd))
+    if use_bf16 and block_d <= 32 and C >= 64:
+        return 32, 64, block_d, 2, 2
+    if use_bf16 and block_d <= 64 and C >= 64:
+        return 32, 64, block_d, 4, 2
+    if block_d <= 64 and C >= 32:
+        return 32, 32, block_d, 4, 2
+    return 16, 32 if C >= 32 else 16, block_d, 4, 2
+
+
+@torch.library.custom_op("slm::thin_sdpa_fwd", mutates_args=())
+def _thin_sdpa_fwd_op(
+    q: torch.Tensor, kv: torch.Tensor, at: torch.Tensor, bounds: torch.Tensor, C: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    K, h, hd = q.shape
+    B, g, T, _ = kv.shape
+    n = T // C
+    N = B * n
+    out = torch.empty((K, h, hd), dtype=q.dtype, device=q.device)
+    lse = torch.empty((K, h), dtype=torch.float32, device=q.device)
+    if K == 0 or N == 0:
+        return out, lse
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+    if kv.stride(-1) != 1:
+        kv = kv.contiguous()
+    use_bf16 = q.dtype == torch.bfloat16
+    bm, bn, bd, warps, stages = _tile_cfg(C, hd, use_bf16)
+    sm_scale_log2 = (1.0 / math.sqrt(hd)) * _LOG2E
+    _thin_sdpa_fwd_kernel[(h, triton.cdiv(C, bm), N)](
+        q, kv, at, bounds, out, lse,
+        n,
+        q.stride(0), q.stride(1),
+        kv.stride(0), kv.stride(1), kv.stride(2),
+        out.stride(0), out.stride(1),
+        lse.stride(0), lse.stride(1),
+        sm_scale_log2,
+        C=C, HD=hd, G_MUL=h // g,
+        BLOCK_M=bm, BLOCK_N=bn, BLOCK_D=bd,
+        USE_BF16=use_bf16, num_warps=warps, num_stages=stages,
+    )
+    return out, lse
+
+
+@_thin_sdpa_fwd_op.register_fake
+def _(q, kv, at, bounds, C):
+    K, h, hd = q.shape
+    return q.new_empty((K, h, hd)), q.new_empty((K, h), dtype=torch.float32)
+
+
+@torch.library.custom_op("slm::thin_sdpa_bwd", mutates_args=())
+def _thin_sdpa_bwd_op(
+    grad_out: torch.Tensor, q: torch.Tensor, kv: torch.Tensor, out: torch.Tensor, lse: torch.Tensor,
+    at: torch.Tensor, bounds: torch.Tensor, C: int, need_q: bool, need_kv: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    K, h, hd = q.shape
+    B, g, T, _ = kv.shape
+    n = T // C
+    N = B * n
+    dq = torch.empty((K, h, hd), dtype=q.dtype, device=q.device) if need_q else q.new_empty(1)
+    if need_kv:
+        dkv = torch.empty_like(kv) if (K > 0 and N > 0) else torch.zeros_like(kv)
+    else:
+        dkv = kv.new_empty(1)
+    if K == 0 or N == 0 or not (need_q or need_kv):
+        return dq, dkv
+    go = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+    if kv.stride(-1) != 1:
+        kv = kv.contiguous()
+    if dkv.stride(-1) != 1 and need_kv:
+        dkv = torch.empty((B, g, T, 2 * hd), dtype=kv.dtype, device=kv.device)
+    use_bf16 = q.dtype == torch.bfloat16
+    bm, bn, bd, warps, stages = _tile_cfg(C, hd, use_bf16)
+    sm_scale = 1.0 / math.sqrt(hd)
+    sm_scale_log2 = sm_scale * _LOG2E
+    if need_q:
+        delta = torch.empty((K, h), dtype=torch.float32, device=q.device) if need_kv else lse.new_empty(1)
+        _thin_sdpa_bwd_dq_kernel[(h, triton.cdiv(C, bm), N)](
+            q, kv, out, go, lse, at, bounds, dq, delta,
+            n,
+            q.stride(0), q.stride(1),
+            kv.stride(0), kv.stride(1), kv.stride(2),
+            out.stride(0), out.stride(1),
+            go.stride(0), go.stride(1),
+            lse.stride(0), lse.stride(1),
+            dq.stride(0), dq.stride(1),
+            sm_scale, sm_scale_log2,
+            C=C, HD=hd, G_MUL=h // g,
+            BLOCK_M=bm, BLOCK_N=bn, BLOCK_D=bd,
+            USE_BF16=use_bf16, WRITE_DELTA=need_kv, num_warps=warps, num_stages=stages,
+        )
+    else:
+        delta = (go.to(torch.float32) * out.to(torch.float32)).sum(dim=-1).contiguous()
+    if need_kv:
+        bm_k = 32 if (C >= 32 and bd <= 64) else 16
+        bn_k = 64 if (use_bf16 and C >= 64 and bd <= 64) else (32 if C >= 32 else 16)
+        _thin_sdpa_bwd_dkv_kernel[(g, triton.cdiv(C, bn_k), N)](
+            q, kv, go, lse, delta, at, bounds, dkv,
+            n,
+            q.stride(0), q.stride(1),
+            kv.stride(0), kv.stride(1), kv.stride(2),
+            go.stride(0), go.stride(1),
+            lse.stride(0), lse.stride(1),
+            dkv.stride(0), dkv.stride(1), dkv.stride(2),
+            sm_scale, sm_scale_log2,
+            C=C, HD=hd, G_MUL=h // g,
+            BLOCK_M=bm_k, BLOCK_N=bn_k, BLOCK_D=bd,
+            USE_BF16=use_bf16, num_warps=warps, num_stages=stages,
+        )
+    return dq, dkv
+
+
+@_thin_sdpa_bwd_op.register_fake
+def _(grad_out, q, kv, out, lse, at, bounds, C, need_q, need_kv):
+    dq = q.new_empty(q.shape) if need_q else q.new_empty(1)
+    if need_kv:
+        dkv = torch.empty_like(kv) if kv.stride(-1) == 1 else kv.new_empty(kv.shape)
+    else:
+        dkv = kv.new_empty(1)
+    return dq, dkv
+
+
+def _thin_sdpa_setup(ctx, inputs, output):
+    q, kv, at, bounds, C = inputs
+    out, lse = output
+    ctx.save_for_backward(q, kv, out, lse, at, bounds)
+    ctx.C = C
+
+
+def _thin_sdpa_bwd(ctx, grad_out, grad_lse):
+    q, kv, out, lse, at, bounds = ctx.saved_tensors
+    nq, nkv = ctx.needs_input_grad[:2]
+    dq, dkv = _thin_sdpa_bwd_op(grad_out, q, kv, out, lse, at, bounds, ctx.C, nq, nkv)
+    return dq if nq else None, dkv if nkv else None, None, None, None
+
+
+_thin_sdpa_fwd_op.register_autograd(_thin_sdpa_bwd, setup_context=_thin_sdpa_setup)
+
+
+def thin_sdpa_packed(
+    q: torch.Tensor, kv: torch.Tensor, C: int, at: torch.Tensor, bounds: torch.Tensor,
+) -> torch.Tensor:
+    """Packed 2-chunk block-causal GQA SDPA: `q (K, h, hd)`, `kv (B, g, T, 2*hd)` -> `(K, h, hd)`."""
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+    if kv.stride(-1) != 1:
+        kv = kv.contiguous()
+    out, _ = _thin_sdpa_fwd_op(q, kv, at, bounds, C)
+    return out

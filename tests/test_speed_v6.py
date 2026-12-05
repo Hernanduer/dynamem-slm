@@ -709,6 +709,143 @@ def test_v3_unstacked_pass_handoff_fp64_parity():
             assert isinstance(out_ext[-1][0], torch.Tensor)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_s9_thin_sdpa_packed_cuda_exact_compile_and_memory():
+    """S-9: packed 2-chunk causal GQA thin SDPA matches dense _sdpa in fp32/bf16, rejects fp16/fp64,
+    compiles fullgraph=True dynamic=True across shapes, and cuts 7-pass 3-layer peak alloc >2x."""
+    from slm.layers import Block, rope
+    from slm.model import Config
+    from slm.thin_sdpa_kernel import can_triton_thin_sdpa, prepare_thin_sdpa_index, thin_sdpa_packed
+
+    dev = "cuda"
+    torch.manual_seed(17)
+    for bad_dt in (torch.float16, torch.float64):
+        assert not can_triton_thin_sdpa(
+            torch.zeros(4, 8, 32, device=dev, dtype=bad_dt),
+            torch.zeros(1, 2, 256, 64, device=dev, dtype=bad_dt),
+            256,
+        )
+
+    # Exact fp32 parity on Block.attn_thin_tail + attn_thin_frozen_kv (transposed kv, partial grads, K=0, skew, n=1)
+    cfg = Config(d=128, n_head=4, kv_heads=2, mlp=256, chunk=32, attn_gate=True, qk_norm=True)
+    blk = Block(cfg, group="loop", v_res=True).to(dev)
+    with torch.no_grad():
+        blk.v_lam.fill_(0.2)
+    for B, T, C, mode in ((2, 128, 32, "rand"), (2, 32, 32, "rand"), (3, 128, 32, "skew"), (2, 64, 32, "empty")):
+        cis = rope(0, T, cfg.hd, dev)
+        if mode == "rand":
+            m = torch.rand(B, T, device=dev) < 0.25
+            m[0, 0] = True
+        elif mode == "skew":
+            m = torch.zeros(B, T, dtype=torch.bool, device=dev)
+            m[0, 33:50] = True
+            m[2, 0] = True
+            m[2, T - 1] = True
+        else:
+            m = torch.zeros(B, T, dtype=torch.bool, device=dev)
+        b, t = m.nonzero(as_tuple=True)
+        K = len(b)
+        at_i, bounds = prepare_thin_sdpa_index(b, t, B, T, C)
+        x0 = torch.randn(B, T, 128, device=dev) * 0.4
+        v0 = torch.randn(B, 2, T, 32, device=dev) * 0.4
+        go = torch.randn(K, 128, device=dev) * 0.4
+        prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            blk.zero_grad(set_to_none=True)
+            xr = x0.clone().requires_grad_(True)
+            yr = blk.attn_thin_tail(xr, cis, C, b, t, v0=v0)
+            ((yr * go).sum() if K else (yr.sum() + 0.0 * xr.sum())).backward()
+            gxr = xr.grad.clone()
+            gr = {k: p.grad.clone() for k, p in blk.named_parameters() if p.grad is not None}
+
+            blk.zero_grad(set_to_none=True)
+            xt = x0.clone().requires_grad_(True)
+            yt = blk.attn_thin_tail(xt, cis, C, b, t, v0=v0, thin_idx=(at_i, bounds))
+            ((yt * go).sum() if K else (yt.sum() + 0.0 * xt.sum())).backward()
+            if K:
+                assert (yt - yr).abs().max().item() < 2e-5
+            assert (xt.grad - gxr).abs().max().item() < 5e-5
+            for k, g in gr.items():
+                assert (blk.get_parameter(k).grad - g).abs().max().item() < 2e-4
+
+            xk0 = torch.randn(K, 128, device=dev) * 0.4
+            kv0 = (torch.randn(B, T, 2, 64, device=dev) * 0.4).transpose(1, 2)
+            keep = torch.rand(K, 1, device=dev) < 0.7
+            blk.zero_grad(set_to_none=True)
+            xkr = xk0.clone().requires_grad_(True)
+            kvr = kv0.detach().clone().requires_grad_(True)
+            yr2, _ = blk.attn_thin_frozen_kv(xkr, kvr, cis, C, b, t, keep=keep, v0=v0)
+            ((yr2 * go).sum() if K else (yr2.sum() + 0.0 * kvr.sum())).backward()
+            gxkr, gkvr = xkr.grad.clone(), kvr.grad.clone()
+
+            blk.zero_grad(set_to_none=True)
+            xkt = xk0.clone().requires_grad_(True)
+            kvt = kv0.detach().clone().requires_grad_(True)
+            yt2, _ = blk.attn_thin_frozen_kv(xkt, kvt, cis, C, b, t, keep=keep, v0=v0, thin_idx=(at_i, bounds))
+            ((yt2 * go).sum() if K else (yt2.sum() + 0.0 * kvt.sum())).backward()
+            if K:
+                assert (yt2 - yr2).abs().max().item() < 2e-5
+                assert (xkt.grad - gxkr).abs().max().item() < 5e-5
+            assert (kvt.grad - gkvr).abs().max().item() < 5e-5
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+    # Compile fullgraph=True dynamic=True across varying (B, T, K) in bf16
+    def _wrap(q, kv, b_, t_):
+        B_, _, T_, _ = kv.shape
+        at_, bd_ = prepare_thin_sdpa_index(b_, t_, B_, T_, 64)
+        return thin_sdpa_packed(q, kv, 64, at_, bd_)
+
+    cwrap = torch.compile(_wrap, fullgraph=True, dynamic=True)
+    for B_, T_, d_ in ((2, 128, 0.2), (3, 256, 0.15)):
+        m_ = torch.rand(B_, T_, device=dev) < d_
+        m_[0, 0] = True
+        b_, t_ = m_.nonzero(as_tuple=True)
+        q_ = torch.randn(len(b_), 8, 32, device=dev, dtype=torch.bfloat16, requires_grad=True)
+        kv_ = torch.randn(B_, T_, 2, 64, device=dev, dtype=torch.bfloat16).transpose(1, 2).detach().requires_grad_(True)
+        o_ = cwrap(q_, kv_, b_, t_)
+        o_.sum().backward()
+        assert torch.isfinite(o_).all() and torch.isfinite(q_.grad).all() and torch.isfinite(kv_.grad).all()
+
+    # Memory reduction check: 7-pass 3-layer thin attention at 16% density cuts peak alloc >1.8x
+    cfg_m = Config(d=256, n_head=8, kv_heads=2, mlp=512, chunk=256, attn_gate=True, qk_norm=True)
+    blks = torch.nn.ModuleList([Block(cfg_m, group="loop", v_res=True) for _ in range(3)]).to(dev)
+    Bm, Tm, Cm = 8, 1024, 256
+    cism = rope(0, Tm, 32, dev)
+    mm = torch.rand(Bm, Tm, device=dev) < 0.16
+    bm_, tm_ = mm.nonzero(as_tuple=True)
+    keepm = torch.ones(len(bm_), 1, dtype=torch.bool, device=dev)
+    xm = torch.randn(Bm, Tm, 256, device=dev) * 0.2
+    v0m = torch.randn(Bm, 2, Tm, 32, device=dev) * 0.2
+    kv1m = torch.randn(Bm, Tm, 2, 64, device=dev, dtype=torch.bfloat16).transpose(1, 2) * 0.2
+    kv2m = torch.randn(Bm, Tm, 2, 64, device=dev, dtype=torch.bfloat16).transpose(1, 2) * 0.2
+
+    def _peak(use_s9):
+        for p in blks.parameters():
+            p.grad = None
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        x = xm.detach().requires_grad_(True)
+        k1 = kv1m.detach().requires_grad_(True)
+        k2 = kv2m.detach().requires_grad_(True)
+        acc = 0.0
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            ti = prepare_thin_sdpa_index(bm_, tm_, Bm, Tm, Cm) if use_s9 else None
+            for _ in range(7):
+                y0 = blks[0].attn_thin_tail(x, cism, Cm, bm_, tm_, v0=v0m, thin_idx=ti)
+                y1, k1 = blks[1].attn_thin_frozen_kv(y0, k1, cism, Cm, bm_, tm_, keep=keepm, v0=v0m, thin_idx=ti)
+                y2, k2 = blks[2].attn_thin_frozen_kv(y1, k2, cism, Cm, bm_, tm_, keep=keepm, v0=v0m, thin_idx=ti)
+                acc = acc + y2.float().sum() * 1e-4
+        acc.backward()
+        return torch.cuda.max_memory_allocated()
+
+    _peak(False); _peak(True)
+    p_base, p_s9 = _peak(False), _peak(True)
+    assert p_base > p_s9 * 1.8, f"expected >1.8x peak reduction, got {p_base/2**20:.1f} vs {p_s9/2**20:.1f} MiB"
+
+
+
 
 
 

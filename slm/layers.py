@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from torch.nn.attention.bias import causal_lower_right
 
 _STEP_KERNELS = None
+_THIN_SDPA_KERNELS = None
 
 
 def _step_kernels():
@@ -21,6 +22,17 @@ def _step_kernels():
             step_kernel = False
         _STEP_KERNELS = step_kernel
     return _STEP_KERNELS or None
+
+
+def _thin_sdpa_kernels():
+    global _THIN_SDPA_KERNELS
+    if _THIN_SDPA_KERNELS is None:
+        try:
+            from . import thin_sdpa_kernel
+        except ImportError:
+            thin_sdpa_kernel = False
+        _THIN_SDPA_KERNELS = thin_sdpa_kernel
+    return _THIN_SDPA_KERNELS or None
 
 
 class RMSNorm(nn.Module):
@@ -228,11 +240,41 @@ class Block(nn.Module):
             att = torch.cat((att, rest.unflatten(0, (B, n - 1)).transpose(1, 2)), 2)
         return att.flatten(2, 3)
 
-    def attn_thin_tail(self, x, cis, C, b, t, v0=None):
-        """Exact attention + residual for running rows (b, t) (K,) with a single fused qkv GEMM and zero Q scatter:
-        runs qkv/qk_norm/RoPE/_sdpa densely, slices att at (b, t), then applies `agate` and `proj` ONLY on K rows."""
+    def attn_thin_tail(self, x, cis, C, b, t, v0=None, thin_idx=None):
+        """Exact attention + residual for running rows (b, t) (K,).
+        When `thin_idx = (at_i32, bounds_i32)` is given on CUDA (bf16/fp32), projects Q only on the K running
+        rows and calls packed chunk-grouped 2-chunk causal GQA SDPA (`slm::thin_sdpa_fwd`) directly on
+        `(B, g, T, 2*hd)` KV with zero Q scatter or 2C KV concatenation."""
         (B, T, _), h, g, hd = x.shape, self.h, self.g, self.hd
         xn = self.n1(x)
+        ts = _thin_sdpa_kernels() if thin_idx is not None else None
+        if ts is not None and ts.can_triton_thin_sdpa_cfg(x, self.qkv.weight.dtype, C, h, g, hd):
+            xn_k = xn[b, t]
+            q_raw = F.linear(xn_k, self.qkv.weight[:h * hd]).view(-1, h, hd)
+            kv_raw = F.linear(xn, self.qkv.weight[h * hd:]).view(B, T, 1, 2 * g, hd)
+            qf = wide(q_raw)
+            if self.qk:
+                qf = F.rms_norm(qf, (hd,), eps=1e-6) * self.gq
+            qa, qb = qf.unflatten(-1, (-1, 2)).unbind(-1)
+            ct = cis[t, 0, 0]
+            qcos, qsin = ct[:, None, :, 0], ct[:, None, :, 1]
+            qk_q = torch.stack((qa * qcos - qb * qsin, qa * qsin + qb * qcos), -1).flatten(-2).to(q_raw.dtype)
+            kf = wide(kv_raw[..., :g, :])
+            if self.qk:
+                kf = F.rms_norm(kf, (hd,), eps=1e-6) * self.gk
+            ka, kb = kf.unflatten(-1, (-1, 2)).unbind(-1)
+            cos, sin = cis.unbind(-1)
+            k = torch.stack((ka * cos - kb * sin, ka * sin + kb * cos), -1).flatten(-2).to(kv_raw.dtype)[:, :, 0].transpose(1, 2)
+            v = self._val(kv_raw[:, :, 0, g:].transpose(1, 2), v0)
+            kv_full = torch.cat((k, v), -1)
+            if ts.can_triton_thin_sdpa(qk_q, kv_full, C):
+                att_k = ts.thin_sdpa_packed(qk_q, kv_full, C, thin_idx[0], thin_idx[1])
+            else:
+                q_full = qk_q.new_zeros(B, T, h, hd).index_put((b, t), qk_q).transpose(1, 2)
+                att_k = self._sdpa(q_full, kv_full, C).transpose(1, 2)[b, t]
+            if self.agate is not None:
+                att_k = att_k * torch.sigmoid(self.agate(xn_k))[..., None]
+            return x[b, t] + self.proj(att_k.flatten(1))
         qkv = self.qkv(xn).view(B, T, 1, h + 2 * g, hd)
         qk = wide(qkv[..., :h + g, :])
         if self.qk:
@@ -247,10 +289,10 @@ class Block(nn.Module):
             att_k = att_k * torch.sigmoid(self.agate(xn[b, t]))[..., None]
         return x[b, t] + self.proj(att_k.flatten(1))
 
-    def attn_thin_frozen_kv(self, xk, kv_base, cis, C, b, t, keep=None, v0=None):
-        """Exact `attn_thin_tail` for `loop[-1]` when stopped tokens' input (`mid[0]`) is frozen across passes:
-        reuses `kv_base` (B, g, T, 2*hd) computed on pass 0, runs n1/qkv/qk_norm/RoPE/v_res ONLY on the K running
-        tokens `(b, t)`, scatters K queries + K kv into full tensors for FlashAttention-2, and returns `(out_k, kv_full)`."""
+    def attn_thin_frozen_kv(self, xk, kv_base, cis, C, b, t, keep=None, v0=None, thin_idx=None):
+        """Exact `attn_thin_tail` for `loop[1:]` when stopped tokens' input (`mid[i-1]`) is frozen across passes:
+        reuses `kv_base` (B, g, T, 2*hd), runs n1/qkv/qk_norm/RoPE/v_res ONLY on the K running tokens `(b, t)`,
+        uses packed `slm::thin_sdpa_fwd` when `thin_idx` is supplied on CUDA (bf16/fp32), and returns `(out_k, kv_full)`."""
         (B, _, T, _), h, g, hd = kv_base.shape, self.h, self.g, self.hd
         xn_k = self.n1(xk)
         qkv = self.qkv(xn_k).view(-1, h + 2 * g, hd)
@@ -271,8 +313,12 @@ class Block(nn.Module):
         if keep is not None:
             kv_k = torch.where(keep[:, None], kv_k, kv_bt[b, t])
         kv_full = kv_bt.index_put((b, t), kv_k).transpose(1, 2)
-        q_full = qk_q.new_zeros(B, T, h, hd).index_put((b, t), qk_q).transpose(1, 2)
-        att_k = self._sdpa(q_full, kv_full, C).transpose(1, 2)[b, t]
+        ts = _thin_sdpa_kernels() if thin_idx is not None else None
+        if ts is not None and ts.can_triton_thin_sdpa(qk_q, kv_full, C):
+            att_k = ts.thin_sdpa_packed(qk_q, kv_full, C, thin_idx[0], thin_idx[1])
+        else:
+            q_full = qk_q.new_zeros(B, T, h, hd).index_put((b, t), qk_q).transpose(1, 2)
+            att_k = self._sdpa(q_full, kv_full, C).transpose(1, 2)[b, t]
         if self.agate is not None:
             att_k = att_k * torch.sigmoid(self.agate(xn_k))[..., None]
         return xk + self.proj(att_k.flatten(1)), kv_full
