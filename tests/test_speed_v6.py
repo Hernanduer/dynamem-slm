@@ -545,5 +545,45 @@ def test_soft_inplace_no_warp_race_regression():
         assert (tot_t - (ce_ref * c1).sum()).abs().item() < 1e-4
 
 
+def test_s3_objective_head_no_grad_uses_ce_only(monkeypatch):
+    """S-3: objective() must detach _Head factors on no_grad / halt-target calls so _Head takes the CE-only branch."""
+    import slm.head as shead
+    from slm.model import Config, SLM
+
+    torch.manual_seed(3)
+    c = Config(d=32, n_head=2, head=16, kv_heads=1, mlp=64, n_pre=1, n_loop=1, max_loops=3,
+               chunk=8, dk=16, dv=16, expand=64, active=4, words=32, dw=16, small_emb=True,
+               coda=1, coda_n_head=2, coda_kv_heads=1, coda_mlp=64, feed=True, slots=1)
+    m = SLM(c).train()
+    idx = torch.randint(4, 200, (2, 16))
+    w = torch.ones(2, 16)
+    think = torch.ones(2, 16, dtype=torch.bool)
+    thoughts = torch.full((2, 2, 1, 16), -1, dtype=torch.long)
+    thoughts[0, 0, 0, 3:6] = 10  # triggers coda halt-target `fix` branch
+
+    seen = {"ce": 0, "soft": 0}
+    orig_ce, orig_soft = shead._ce, shead._soft
+    def wrap_ce(*a, **kw):
+        seen["ce"] += 1
+        return orig_ce(*a, **kw)
+    def wrap_soft(*a, **kw):
+        seen["soft"] += 1
+        return orig_soft(*a, **kw)
+    monkeypatch.setattr(shead, "_ce", wrap_ce)
+    monkeypatch.setattr(shead, "_soft", wrap_soft)
+
+    # Training call: primary loss uses _soft, halt-target `fix` call uses _ce
+    loss, _ = m.loss(idx, w, think, p_seq=1.0, p_think=1.0, thoughts=thoughts, block=64)
+    assert seen["soft"] > 0 and seen["ce"] > 0, f"expected both soft and ce in train: {seen}"
+    loss.backward()
+
+    # Pure no_grad call: zero _soft calls, only _ce
+    seen["ce"] = seen["soft"] = 0
+    with torch.no_grad():
+        m.loss(idx, w, think, p_seq=1.0, p_think=1.0, thoughts=thoughts, block=64)
+    assert seen["soft"] == 0 and seen["ce"] > 0, f"expected ce-only under no_grad: {seen}"
+
+
+
 
 

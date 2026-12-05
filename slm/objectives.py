@@ -264,11 +264,16 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
     if coda is not None:  # a pass that says the token is scored through the coda (a later slot and a pass that says a step of a chain: the loop's own)
         hs, fix, got = said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, None if late is None else lstep)
     two = (model._vectors(), model.word.weight) if c.words and c.small_emb else (run.table, None)  # the table as its two factors, where it has them
-    tok, ce = _Head.apply(hs, *two, ys, ts, cs, HEAD["block"] if block is None else block, task_ls, task_zloss)
+    if torch.is_grad_enabled():
+        tok, ce = _Head.apply(hs, *two, ys, ts, cs, HEAD["block"] if block is None else block, task_ls, task_zloss)
+    else:
+        two_ng = (two[0].detach(), None if two[1] is None else two[1].detach())
+        tok, ce = _Head.apply(hs.detach(), *two_ng, ys, ts, cs, HEAD["block"] if block is None else block, task_ls, task_zloss)
     if fix is not None and len(fix):  # the halt's targets at the passes of a chain: what the token would be through the coda, had it stopped there
         with torch.no_grad():  # (the loss above scores those passes' own states on their steps)
             yy = ys.index_select(0, fix)
-            ce = ce.index_copy(0, fix, _Head.apply(got, *two, yy, yy, cs.new_zeros(len(fix)), HEAD["block"] if block is None else block, 0.0, 0.0)[1])
+            two_ng = (two[0].detach(), None if two[1] is None else two[1].detach())
+            ce = ce.index_copy(0, fix, _Head.apply(got.detach(), *two_ng, yy, yy, cs.new_zeros(len(fix)), HEAD["block"] if block is None else block, 0.0, 0.0)[1])
     lce = ce[len(found):len(found) + S * K].view(S, K) if late is not None else None
     ce = ce.new_zeros(c.slots * N).index_copy_(0, found, ce[:len(found)])[:N].view(R, B, T)  # for the halt targets: the first slot's rows
     if c.point and points is not None and keyed:  # few rows: the passes that point, each scored on the two ends of its stretch

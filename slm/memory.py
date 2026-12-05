@@ -1522,8 +1522,8 @@ class LexEntOverlay(nn.Module):
         st1 = s1 * (v1 - 0.5 * got1)
         add0 = (lv0.unsqueeze(-1) * st0.unsqueeze(2)).reshape(-1, self.dv)
         add1 = (lv1.unsqueeze(-1) * st1.unsqueeze(2)).reshape(-1, self.dv)
-        flat = flat.scatter_add(0, rows0.reshape(-1, 1).expand(-1, self.dv), add0)
-        flat = flat.scatter_add(0, rows1.reshape(-1, 1).expand(-1, self.dv), add1)
+        flat = flat.index_add(0, rows0.reshape(-1), add0)
+        flat = flat.index_add(0, rows1.reshape(-1), add1)
         return flat.view(B, self.K, self.dv)
 
     def _fold_and_read(self, dM, rows0, lv0, s0, v0, rows1, lv1, s1, v1, rows_r, lv_r):

@@ -2270,7 +2270,7 @@ class SLM(nn.Module):
                         parts.append(self.mem.nearby(self.mem.each(z, one), *near[:3]).unflatten(0, (B, n)))
                     got = self.mem.out(fold(q), parts)
                 if r and c.mem_gate:  # (E2) a pass after the first: the read counts where the token's gate opens
-                    got = got * self._read_gate(y, on).unflatten(1, (n, C))
+                    got = got * self._read_gate(y, on, h=h).unflatten(1, (n, C))
                 x_new = y + got.flatten(1, 2)
                 if r and c.step_gate:
                     dx = x_new - x

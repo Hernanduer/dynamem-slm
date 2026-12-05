@@ -1473,6 +1473,7 @@ def main(argv=None, carried=None):
             if a.compile_graphs and dev == "cuda":  # a new step for the CUDA graphs: the last step's outputs may be written over
                 torch.compiler.cudagraph_mark_step_begin()
             no_says = (F.pad(tid[:, 1:], (0, 1), value=0) == story_tid) if (not a.story_says and not rest and quiet) else None
+            opt.zero_grad(set_to_none=True)
             with standing(model, plan.rows(model.vocab, model.id_scale if cfg.id_dim else None)) if a.swap else nullcontext(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
                 loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
                                          write_cost=a.write_cost, thoughts=(None if ((rest or (got.get("sheet") and not got.get("thinks"))) and not a.story_says) else thoughts), p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
@@ -1482,7 +1483,6 @@ def main(argv=None, carried=None):
                                          point_pos_drop=a.point_pos_drop, point_rope_drop=a.point_rope_drop, no_says=no_says,
                                          **({"step_drop": model.c.step_drop, "whole_drop": model.c.whole_drop, "self_feed": model.c.self_feed}
                                             if second and (model.c.step_drop or model.c.whole_drop or model.c.self_feed) else {}))
-            opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
