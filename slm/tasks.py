@@ -4076,20 +4076,25 @@ def t_rules_branch(w):
     if roll < 0.40:
         while True:
             big = room >= 150 and r.random() < 0.65
-            ents = r.sample(T4_ANIMALS, 6 if big else 4)
+            ents = r.sample(T4_ANIMALS, 7 if big else 5)
+            verbs = r.sample(T4_VERBS, 8 if big else 6)
+            adjs = r.sample(T4_ADJS, 8 if big else 6)
+            _used_a = set(adjs)
+            _anim_mods = [m for m in (
+                "gray", "brown", "white", "black", "wild", "young", "swift", "dark",
+                "red", "gold", "silver", "pale", "little", "shy", "bold", "quiet", "tiny", "clever",
+            ) if m not in _used_a]
             mods = {}
             for e in ents:
-                if r.random() < 0.20:
-                    mods[e] = r.choice(("gray", "brown", "white", "black"))
+                if _anim_mods and r.random() < 0.32:
+                    mods[e] = r.choice(_anim_mods)
             elbl = lambda e, cap_s=False: (f"{'The' if cap_s else 'the'} {mods[e]} {e}" if e in mods else f"{'The' if cap_s else 'the'} {e}")
-            verbs = r.sample(T4_VERBS, 6 if big else 5)
-            adjs = r.sample(T4_ADJS, 6 if big else 5)
             e0, e1, e2, e3 = ents[:4]
             (v0s, v0b), (v1s, v1b), (v2s, v2b), (v3s, v3b), (v4s, v4b) = verbs[:5]
             a0, a1, a2, a3, a4 = adjs[:5]
             outcome = r.choice(("yes", "no", "unsaid"))
-            ask_neg = r.random() < 0.40
-            # Build 0-2 hop mixed verb+adj rule graph around e0 (including conjunctive verb+adj rules!)
+            ask_neg = r.random() < 0.36
+            # Build 0-3 hop mixed verb+adj rule graph around e0 (including conjunctive verb+adj rules!)
             sents_meta = []  # (sentence, tag, key_word, pred_char_off)
             ask_prop = None  # when set to an adjective, ask prop/prop-neg instead of verb/verb-neg!
 
@@ -4098,9 +4103,10 @@ def t_rules_branch(w):
                 pred = f"does not {vs_vb[1]} {elbl(obj)}" if neg else f"{vs_vb[0]} {elbl(obj)}"
                 sents_meta.append((f"{head}{pred}.", tag, obj, len(head)))
 
-            def add_afact(ent, adj, tag):
+            def add_afact(ent, adj, tag, neg=False):
                 head = f"{elbl(ent, True)} "
-                sents_meta.append((f"{head}is {adj}.", tag, adj, len(head)))
+                pred = f"is not {adj}" if neg else f"is {adj}"
+                sents_meta.append((f"{head}{pred}.", tag, adj, len(head)))
 
             def add_vrule_and(a_cond, v_cond, concl_kind, concl_arg, tag, neg=False):
                 """2-premise conjunctive verb+adj rule (`If something is A and it V O, ...`)."""
@@ -4113,13 +4119,15 @@ def t_rules_branch(w):
                         return f"{cvb if plural else cvs} {elbl(co)}"
                     return f"{'are' if plural else 'is'} {'not ' if neg else ''}{concl_arg}"
                 kw = concl_arg[1] if concl_kind == "v" else concl_arg
-                rf = r.randrange(4)
+                rf = r.randrange(5)
                 if rf == 0:
                     head, pl = f"When something is {a_cond} and it {avs} {elbl(ao)}, it ", False
                 elif rf == 1:
                     head, pl = f"If someone {avs} {elbl(ao)} and is {a_cond}, they ", True
                 elif rf == 2:
                     head, pl = f"Whenever an animal is {a_cond} and {avs} {elbl(ao)}, it ", False
+                elif rf == 3:
+                    head, pl = f"If an animal is {a_cond} and {avs} {elbl(ao)} then it ", False
                 else:
                     head, pl = f"Any {a_cond} creature that {avs} {elbl(ao)} ", False
                 sents_meta.append((f"{head}{_pred(pl)}.", tag, kw, len(head)))
@@ -4136,7 +4144,7 @@ def t_rules_branch(w):
                 kw = concl_arg[1] if concl_kind == "v" else concl_arg
                 if cond_kind == "v":
                     (avs, _), ao = cond_arg
-                    rf = r.randrange(6)
+                    rf = r.randrange(7)
                     if rf == 0:
                         head, pl = f"When someone {avs} {elbl(ao)}, they ", True
                     elif rf == 1:
@@ -4147,11 +4155,13 @@ def t_rules_branch(w):
                         head, pl = f"Anyone who {avs} {elbl(ao)} ", False
                     elif rf == 4:
                         head, pl = f"Every creature that {avs} {elbl(ao)} ", False
+                    elif rf == 5:
+                        head, pl = f"If a creature {avs} {elbl(ao)} then it ", False
                     else:
                         head, pl = f"Any animal that {avs} {elbl(ao)} ", False
                 else:
                     aa = cond_arg
-                    rf = r.randrange(6)
+                    rf = r.randrange(7)
                     if rf == 0:
                         head, pl = f"When something is {aa}, it ", False
                     elif rf == 1:
@@ -4162,20 +4172,30 @@ def t_rules_branch(w):
                         head, pl = f"All {aa} creatures ", True
                     elif rf == 4:
                         head, pl = f"Every {aa} animal ", False
+                    elif rf == 5:
+                        head, pl = f"If an animal is {aa} then it ", False
                     else:
                         head, pl = f"{cap(aa)} things ", True
                 sents_meta.append((f"{head}{_pred(pl)}.", tag, kw, len(head)))
 
             if outcome == "yes":
                 dr = r.random()
-                if dr < 0.18:
-                    # Direct fact (d0)
+                if dr < 0.14:
+                    # Direct verb fact (d0)
                     add_vfact(e0, (v1s, v1b), e2, "fact")
                     add_vrule("v", ((v0s, v0b), e1), "v", ((v2s, v2b), e3), "dist")
                     add_vfact(e3, (v0s, v0b), e1, "dist")
                     chain_tags = [("fact", f"{v1b} {e2}")]
                     q_v, q_o = (v1s, v1b), e2
-                elif dr < 0.38:
+                elif dr < 0.27:
+                    # PW-v3: Direct adjective fact (d0) amid dense verb facts/rules!
+                    add_afact(e0, a0, "fact")
+                    add_vrule("v", ((v0s, v0b), e1), "v", ((v2s, v2b), e3), "dist")
+                    add_vfact(e3, (v0s, v0b), e1, "dist")
+                    add_afact(e1, a1, "dist")
+                    chain_tags = [("fact", a0)]
+                    ask_prop = a0
+                elif dr < 0.40:
                     # 1-hop (d1): e0 is a0 -> e0 v1 e2
                     add_afact(e0, a0, "f0")
                     add_vrule("a", a0, "v", ((v1s, v1b), e2), "r1")
@@ -4183,16 +4203,29 @@ def t_rules_branch(w):
                     add_vrule("v", ((v0s, v0b), e1), "v", ((v2s, v2b), e3), "dist")
                     chain_tags = [("f0", a0), ("r1", f"{v1b} {e2}")]
                     q_v, q_o = (v1s, v1b), e2
-                elif dr < 0.56:
-                    # Conjunctive 2-premise verb+adj rule: e0 is a0 & e0 v0 e1 -> e0 v1 e2
+                elif dr < 0.51:
+                    # PW-v3: 1-hop verb -> adj (d1): e0 v0 e1 -> e0 is a0
+                    add_vfact(e0, (v0s, v0b), e1, "f0")
+                    add_vrule("v", ((v0s, v0b), e1), "a", a0, "r1")
+                    add_afact(e3, a1, "dist")
+                    add_vrule("a", a1, "v", ((v2s, v2b), e3), "dist")
+                    chain_tags = [("f0", f"{v0b} {e1}"), ("r1", a0)]
+                    ask_prop = a0
+                elif dr < 0.65:
+                    # Conjunctive 2-premise verb+adj rule: e0 is a0 & e0 v0 e1 -> e0 v1 e2 (or e0 is a2)
                     add_afact(e0, a0, "f0")
                     add_vfact(e0, (v0s, v0b), e1, "f1")
-                    add_vrule_and(a0, ((v0s, v0b), e1), "v", ((v1s, v1b), e2), "r1")
+                    if r.random() < 0.40:
+                        add_vrule_and(a0, ((v0s, v0b), e1), "a", a2, "r1")
+                        chain_tags = [("f0", a0), ("f1", f"{v0b} {e1}"), ("r1", a2)]
+                        ask_prop = a2
+                    else:
+                        add_vrule_and(a0, ((v0s, v0b), e1), "v", ((v1s, v1b), e2), "r1")
+                        chain_tags = [("f0", a0), ("f1", f"{v0b} {e1}"), ("r1", f"{v1b} {e2}")]
+                        q_v, q_o = (v1s, v1b), e2
                     add_vfact(e3, (v0s, v0b), e1, "dist")
                     add_vrule("a", a1, "v", ((v2s, v2b), e3), "dist")
-                    chain_tags = [("f0", a0), ("f1", f"{v0b} {e1}"), ("r1", f"{v1b} {e2}")]
-                    q_v, q_o = (v1s, v1b), e2
-                elif dr < 0.72:
+                elif dr < 0.77:
                     # 2-hop: e0 v0 e1 -> e0 is a0 -> e0 v1 e2
                     add_vfact(e0, (v0s, v0b), e1, "f0")
                     add_vrule("v", ((v0s, v0b), e1), "a", a0, "r1")
@@ -4201,7 +4234,7 @@ def t_rules_branch(w):
                     add_vrule("a", a1, "v", ((v2s, v2b), e1), "dist")
                     chain_tags = [("f0", f"{v0b} {e1}"), ("r1", a0), ("r2", f"{v1b} {e2}")]
                     q_v, q_o = (v1s, v1b), e2
-                elif dr < 0.80:
+                elif dr < 0.85:
                     # 2-hop verb -> verb -> adj: e0 v0 e1 -> e0 v1 e2 -> e0 is a0
                     add_vfact(e0, (v0s, v0b), e1, "f0")
                     add_vrule("v", ((v0s, v0b), e1), "v", ((v1s, v1b), e2), "r1")
@@ -4210,7 +4243,7 @@ def t_rules_branch(w):
                     add_vrule("a", a1, "v", ((v2s, v2b), e1), "dist")
                     chain_tags = [("f0", f"{v0b} {e1}"), ("r1", f"{v1b} {e2}"), ("r2", a0)]
                     ask_prop = a0
-                elif dr < 0.90:
+                elif dr < 0.92:
                     # 2-hop adj -> adj -> verb: e0 is a0 -> e0 is a1 -> e0 v1 e2
                     add_afact(e0, a0, "f0")
                     add_vrule("a", a0, "a", a1, "r1")
@@ -4232,13 +4265,20 @@ def t_rules_branch(w):
                 base_ans = "yes"
             elif outcome == "no":
                 dr = r.random()
-                if dr < 0.18:
+                if dr < 0.14:
                     add_vfact(e0, (v1s, v1b), e2, "fact_neg", neg=True)
                     add_vfact(e3, (v1s, v1b), e2, "dist")
                     add_vrule("v", ((v0s, v0b), e1), "a", a0, "dist")
                     chain_tags = [("fact_neg", f"not {v1b}")]
                     q_v, q_o = (v1s, v1b), e2
-                elif dr < 0.38:
+                elif dr < 0.25:
+                    # PW-v3: Direct negated adjective (d0) amid dense verb facts/rules
+                    add_afact(e0, a0, "fact_neg", neg=True)
+                    add_afact(e3, a0, "dist")
+                    add_vrule("v", ((v0s, v0b), e1), "v", ((v2s, v2b), e3), "dist")
+                    chain_tags = [("fact_neg", f"not {a0}")]
+                    ask_prop = a0
+                elif dr < 0.40:
                     # 1-hop negated (d1): e0 is a0 -> e0 does not v1 e2
                     add_afact(e0, a0, "f0")
                     add_vrule("a", a0, "v", ((v1s, v1b), e2), "r1_neg", neg=True)
@@ -4246,22 +4286,35 @@ def t_rules_branch(w):
                     add_vrule("v", ((v0s, v0b), e1), "a", a1, "dist")
                     chain_tags = [("f0", a0), ("r1_neg", f"not {v1b}")]
                     q_v, q_o = (v1s, v1b), e2
-                elif dr < 0.56:
-                    # Conjunctive 2-premise negated verb+adj rule: e0 is a0 & e0 v0 e1 -> e0 does not v1 e2
+                elif dr < 0.50:
+                    # PW-v3: 1-hop verb -> not adj (d1): e0 v0 e1 -> e0 is not a0
+                    add_vfact(e0, (v0s, v0b), e1, "f0")
+                    add_vrule("v", ((v0s, v0b), e1), "a", a0, "r1_neg", neg=True)
+                    add_afact(e1, a0, "dist")
+                    chain_tags = [("f0", f"{v0b} {e1}"), ("r1_neg", f"not {a0}")]
+                    ask_prop = a0
+                elif dr < 0.65:
+                    # Conjunctive 2-premise negated verb+adj rule
                     add_afact(e0, a0, "f0")
                     add_vfact(e0, (v0s, v0b), e1, "f1")
-                    add_vrule_and(a0, ((v0s, v0b), e1), "v", ((v1s, v1b), e2), "r1_neg", neg=True)
-                    add_vfact(e3, (v1s, v1b), e2, "dist")
-                    chain_tags = [("f0", a0), ("f1", f"{v0b} {e1}"), ("r1_neg", f"not {v1b}")]
-                    q_v, q_o = (v1s, v1b), e2
-                elif dr < 0.78:
+                    if r.random() < 0.35:
+                        add_vrule_and(a0, ((v0s, v0b), e1), "a", a2, "r1_neg", neg=True)
+                        add_afact(e3, a2, "dist")
+                        chain_tags = [("f0", a0), ("f1", f"{v0b} {e1}"), ("r1_neg", f"not {a2}")]
+                        ask_prop = a2
+                    else:
+                        add_vrule_and(a0, ((v0s, v0b), e1), "v", ((v1s, v1b), e2), "r1_neg", neg=True)
+                        add_vfact(e3, (v1s, v1b), e2, "dist")
+                        chain_tags = [("f0", a0), ("f1", f"{v0b} {e1}"), ("r1_neg", f"not {v1b}")]
+                        q_v, q_o = (v1s, v1b), e2
+                elif dr < 0.80:
                     add_vfact(e0, (v0s, v0b), e1, "f0")
                     add_vrule("v", ((v0s, v0b), e1), "a", a0, "r1")
                     add_vrule("a", a0, "v", ((v1s, v1b), e2), "r2_neg", neg=True)
                     add_vfact(e3, (v1s, v1b), e2, "dist")
                     chain_tags = [("f0", f"{v0b} {e1}"), ("r1", a0), ("r2_neg", f"not {v1b}")]
                     q_v, q_o = (v1s, v1b), e2
-                else:
+                elif dr < 0.90:
                     # 2-hop verb -> verb -> not adj: e0 v0 e1 -> e0 v1 e2 -> e0 is not a0
                     add_vfact(e0, (v0s, v0b), e1, "f0")
                     add_vrule("v", ((v0s, v0b), e1), "v", ((v1s, v1b), e2), "r1")
@@ -4269,56 +4322,158 @@ def t_rules_branch(w):
                     add_afact(e3, a0, "dist")
                     chain_tags = [("f0", f"{v0b} {e1}"), ("r1", f"{v1b} {e2}"), ("r2_neg", f"not {a0}")]
                     ask_prop = a0
+                else:
+                    # 3-hop negated relational chain: e0 v0 e1 -> e0 v1 e2 -> e0 is a0 -> e0 is not a1
+                    add_vfact(e0, (v0s, v0b), e1, "f0")
+                    add_vrule("v", ((v0s, v0b), e1), "v", ((v1s, v1b), e2), "r1")
+                    add_vrule("v", ((v1s, v1b), e2), "a", a0, "r2")
+                    add_vrule("a", a0, "a", a1, "r3_neg", neg=True)
+                    add_afact(e3, a1, "dist")
+                    chain_tags = [("f0", f"{v0b} {e1}"), ("r1", f"{v1b} {e2}"), ("r2", a0), ("r3_neg", f"not {a1}")]
+                    ask_prop = a1
                 base_ans = "no"
             else:
-                # Hard-negative binary-verb `unsaid`: unrelated, reversed subj/obj, same verb diff obj, same obj diff verb
+                # Hard-negative binary-verb + mixed-adjective `unsaid` (PW-v3: 38% ask_prop traps for E244 #46/#53!):
+                # linked-object adj trap, rule-premise adj trap, unsatisfied conjunctive verb+adj, reversed subj/obj,
+                # same verb diff obj, same obj diff verb, and balanced anti-@Q wrong-entity negated facts.
                 uv = r.random()
-                if uv < 0.25:
+                zero_e0_ok = False
+                if uv < 0.14:
                     add_vfact(e0, (v0s, v0b), e1, "f0")
                     add_vrule("v", ((v0s, v0b), e1), "a", a0, "r1")
                     add_vrule("v", ((v2s, v2b), e3), "v", ((v1s, v1b), e2), "dist")
                     add_afact(e3, a1, "dist")
                     chain_tags = [("f0", f"{v0b} {e1}"), ("r1", a0)]
-                elif uv < 0.50:
+                    q_v, q_o = (v1s, v1b), e2
+                elif uv < 0.27:
                     # Reversed direction: e2 v1 e0 (NOT e0 v1 e2!), while e0 has e0 v0 e1
                     add_vfact(e0, (v0s, v0b), e1, "f0")
                     add_vfact(e2, (v1s, v1b), e0, "dist")
                     add_vrule("v", ((v2s, v2b), e3), "v", ((v1s, v1b), e2), "dist")
                     add_afact(e3, a1, "dist")
                     chain_tags = [("f0", f"{v0b} {e1}")]
-                elif uv < 0.75:
+                    q_v, q_o = (v1s, v1b), e2
+                elif uv < 0.40:
                     # Same verb, different object: e0 v1 e3 (NOT e0 v1 e2!)
                     add_vfact(e0, (v1s, v1b), e3, "f0")
                     add_vfact(e3, (v0s, v0b), e2, "dist")
                     add_vrule("v", ((v2s, v2b), e1), "v", ((v1s, v1b), e2), "dist")
                     add_afact(e1, a0, "dist")
                     chain_tags = [("f0", f"{v1b} {e3}")]
-                else:
+                    q_v, q_o = (v1s, v1b), e2
+                elif uv < 0.51:
                     # Same object, different verb: e0 v0 e2 (NOT e0 v1 e2!)
                     add_vfact(e0, (v0s, v0b), e2, "f0")
                     add_vfact(e3, (v1s, v1b), e2, "dist")
                     add_vrule("v", ((v2s, v2b), e1), "v", ((v1s, v1b), e2), "dist")
                     add_afact(e1, a0, "dist")
                     chain_tags = [("f0", f"{v0b} {e2}")]
-                q_v, q_o = (v1s, v1b), e2
+                    q_v, q_o = (v1s, v1b), e2
+                elif uv < 0.62:
+                    # Anti-@Q-hallucination: wrong entity has negated verb fact (balanced ask_neg=0.50!)
+                    ask_neg = r.random() < 0.50
+                    add_vfact(e3, (v1s, v1b), e2, "dist", neg=True)
+                    add_vfact(e2, (v0s, v0b), e0, "dist")
+                    add_vrule("v", ((v2s, v2b), e1), "v", ((v1s, v1b), e2), "dist", neg=True)
+                    if r.random() < 0.40:
+                        chain_tags = []
+                        zero_e0_ok = True
+                    else:
+                        add_vfact(e0, (v0s, v0b), e1, "f0")
+                        chain_tags = [("f0", f"{v0b} {e1}")]
+                    q_v, q_o = (v1s, v1b), e2
+                elif uv < 0.76:
+                    # PW-v3 linked-object adjective trap: e0 v0 e1 AND e1 is [not] a1 -> ask e0 is [not] a1? (unsaid!)
+                    ask_neg = r.random() < 0.38
+                    add_vfact(e0, (v0s, v0b), e1, "f0")
+                    add_afact(e1, a1, "dist", neg=(r.random() < 0.35))
+                    add_vrule("v", ((v0s, v0b), e1), "a", a0, "r1")
+                    add_vrule("v", ((v2s, v2b), e3), "a", a1, "dist")
+                    chain_tags = [("f0", f"{v0b} {e1}"), ("r1", a0)]
+                    ask_prop = a1
+                    q_v, q_o = (v1s, v1b), e2
+                elif uv < 0.88:
+                    # PW-v3 rule-premise adjective trap: `a1` appears ONLY inside rule premises (+ optional e3), NEVER on e0!
+                    ask_neg = r.random() < 0.38
+                    add_vfact(e0, (v0s, v0b), e1, "f0")
+                    add_vrule_and(a1, ((v0s, v0b), e1), "v", ((v1s, v1b), e2), "dist")
+                    add_vrule("a", a1, "v", ((v2s, v2b), e3), "dist")
+                    if r.random() < 0.45:
+                        add_afact(e3, a1, "dist", neg=(r.random() < 0.40))
+                    chain_tags = [("f0", f"{v0b} {e1}")]
+                    ask_prop = a1
+                    q_v, q_o = (v1s, v1b), e2
+                else:
+                    # PW-v3 unsatisfied conjunctive verb+adj rule: e0 has ONLY `a0` (not `v0 e1`), while e3 has `v0 e1`!
+                    ask_neg = r.random() < 0.38
+                    add_afact(e0, a0, "f0")
+                    add_vfact(e3, (v0s, v0b), e1, "dist")
+                    if r.random() < 0.65:
+                        add_vrule_and(a0, ((v0s, v0b), e1), "a", a1, "dist")
+                        ask_prop = a1
+                    else:
+                        add_vrule_and(a0, ((v0s, v0b), e1), "v", ((v1s, v1b), e2), "dist")
+                    chain_tags = [("f0", a0)]
+                    q_v, q_o = (v1s, v1b), e2
                 base_ans = "it does not say"
 
-            # Dense multi-fact animal theories: add 1-3 disjoint distractor facts ON e0 itself + outgoing rules
-            # from the derived target conclusion so the pointer stays sentence-local and stops at q_end_sp!
-            if r.random() < (0.75 if big else 0.45):
-                add_afact(e0, a4, "dist")
-                if big and len(ents) >= 5:
-                    add_vfact(e0, (v4s, v4b), ents[4], "dist")
-                    if len(verbs) >= 6 and r.random() < 0.55:
-                        add_vfact(e0, verbs[5], e3, "dist")
+            # PW-A: Dense multi-fact animal theories WITH supervised monotonic scanning across disjoint
+            # distractor facts on e0 (incl. negated distractors, 1-hop dead-end rules, and 2-node verb+adj cycles!).
+            e0_dist_chains = []
+            d_a0 = adjs[5]
+            d_v0 = verbs[5]
+            d_e0 = ents[4]
+            skip_e0_dist = (outcome == "unsaid" and locals().get("zero_e0_ok", False) and r.random() < 0.65)
+            if not skip_e0_dist and r.random() < (0.82 if big else 0.55):
+                dr_d1 = r.random()
+                if dr_d1 < 0.30:
+                    add_afact(e0, d_a0, "da0", neg=True)
+                    e0_dist_chains.append([("da0", f"not {d_a0}")])
+                elif big and dr_d1 < 0.55:
+                    # 2-node verb+adj distractor cycle on e0 (`d_a0 -> d_v0 d_e0 -> d_a0`): teaches cycle break!
+                    add_afact(e0, d_a0, "da0")
+                    add_vrule("a", d_a0, "v", (d_v0, d_e0), "dr0")
+                    add_vrule("v", (d_v0, d_e0), "a", d_a0, "dist")
+                    e0_dist_chains.append([("da0", d_a0), ("dr0", f"{d_v0[1]} {d_e0}")])
+                elif dr_d1 < 0.80:
+                    # 1-hop dead-end rule (positive or negated conclusion != goal!)
+                    add_afact(e0, d_a0, "da0")
+                    if big and r.random() < 0.45:
+                        add_vrule("a", d_a0, "a", adjs[6], "dr0", neg=True)
+                        e0_dist_chains.append([("da0", d_a0), ("dr0", f"not {adjs[6]}")])
+                    else:
+                        add_vrule("a", d_a0, "v", (d_v0, d_e0), "dr0")
+                        e0_dist_chains.append([("da0", d_a0), ("dr0", f"{d_v0[1]} {d_e0}")])
+                else:
+                    add_afact(e0, d_a0, "da0")
+                    e0_dist_chains.append([("da0", d_a0)])
+            if not skip_e0_dist and big and r.random() < 0.72:
+                d_v1 = verbs[6]
+                d_e1 = ents[5]
+                dr_d2 = r.random()
+                if dr_d2 < 0.32:
+                    add_vfact(e0, d_v1, d_e1, "dv1", neg=True)
+                    e0_dist_chains.append([("dv1", f"not {d_v1[1]}")])
+                elif dr_d2 < 0.65:
+                    add_vfact(e0, d_v1, d_e1, "dv1")
+                    d_neg = r.random() < 0.35
+                    add_vrule("v", (d_v1, d_e1), "a", adjs[7], "dr1", neg=d_neg)
+                    e0_dist_chains.append([("dv1", f"{d_v1[1]} {d_e1}"), ("dr1", f"not {adjs[7]}" if d_neg else adjs[7])])
+                else:
+                    add_vfact(e0, d_v1, d_e1, "dv1")
+                    e0_dist_chains.append([("dv1", f"{d_v1[1]} {d_e1}")])
+            if not skip_e0_dist and big and r.random() < 0.50:
+                d_v2 = verbs[7]
+                add_vfact(e0, d_v2, ents[6], "dv2")
+                e0_dist_chains.append([("dv2", f"{d_v2[1]} {ents[6]}")])
             if outcome != "unsaid" and r.random() < 0.70:
-                # Outgoing rule FROM the derived target conclusion (`a4`/`v4` strictly unused elsewhere -> 100% sound)
+                # Outgoing rule FROM the derived target conclusion (`a4`/`v4` strictly unused on e0 -> 100% sound)
                 if ask_prop is not None:
                     add_vrule("a", ask_prop, "v", ((v4s, v4b), e3), "dist")
                 else:
                     add_vrule("v", (q_v, q_o), "a", a4, "dist")
-                    if big and len(adjs) >= 6 and r.random() < 0.50:
-                        add_vrule("a", a4, "a", adjs[5], "dist")
+                    if big and r.random() < 0.45:
+                        add_vrule("a", a4, "v", ((v4s, v4b), ents[4]), "dist")
 
             if big and len(ents) >= 5:
                 e4 = ents[4]
@@ -4341,7 +4496,7 @@ def t_rules_branch(w):
                 oow_facts_v = r.random() < 0.55
                 if oow_facts_v:
                     # Put base facts early (strictly OOW) + prose filler + in-window rules & query
-                    f_meta = [x for x in sents_meta if x[1] in ("fact", "fact_neg", "f0", "f1") or (x[1] == "dist" and not x[0].startswith(("When ", "If ", "Whenever ", "Anyone ", "Every ", "Any ", "All ")) and " things " not in x[0])]
+                    f_meta = [x for x in sents_meta if x[1] in ("fact", "fact_neg", "f0", "f1", "da0", "dv1", "dv2") or (x[1] == "dist" and not x[0].startswith(("When ", "If ", "Whenever ", "Anyone ", "Every ", "Any ", "All ")) and " things " not in x[0])]
                     r_meta = [x for x in sents_meta if x not in f_meta]
                     r_toks = len(w.tok.enc(" ".join(x[0] for x in r_meta) + " ")) if r_meta else 0
                     wrap_f, cmap_v, want_oow_v, room_v = _wrap_long_sents(
@@ -4397,8 +4552,7 @@ def t_rules_branch(w):
                     if sp_not:
                         q_end_sp = (sp_not[0], q_end_sp[1])
 
-            steps, spots = [e0], []
-            for tag, step_txt in chain_tags:
+            def _emit_vtag(tag, step_txt):
                 si, kw, p_off = by_tag[tag]
                 s = sents[si]
                 # Tighten predicate spans: strip leading auxiliary ("is ", "are ", "does ", "do ") so positive
@@ -4418,11 +4572,36 @@ def t_rules_branch(w):
                 sp_pred = _spot_word(w, prompt, starts[si] + p_off + trim, pred_txt[trim:])
                 spots.append(sp_pred or _spot_word(w, prompt, starts[si] + len(s) - 1 - len(kw), kw))
                 steps.append(step_txt)
+
+            steps, spots = [e0], []
             if base_ans == "it does not say":
+                # Exhaustive monotonic left-to-right scan across ALL facts of e0 before emitting `nothing @ NW`!
+                all_br = [dc for dc in e0_dist_chains if dc and dc[0][0] in by_tag]
+                if chain_tags and chain_tags[0][0] in by_tag:
+                    all_br.append(chain_tags)
+                all_br.sort(key=lambda br: by_tag[br[0][0]][0])
+                if want_oow_v and chain_tags:
+                    # Keep winning chain first when base facts are OOW so Pass-0 dM recall stays clean
+                    all_br = [chain_tags]
+                for br in all_br:
+                    for tag, step_txt in br:
+                        _emit_vtag(tag, step_txt)
                 spots.append(NOWHERE)
                 steps.append("nothing")
                 spots.append(NOWHERE)
             else:
+                # PW-v3: 85% monotonic left-to-right scan past preceding distractor branches on e0 (15% shortcut, down from 35%
+                # to eliminate E244's cooldown false-positive teleports onto wrong-entity / rule-premise copies of `goal`;
+                # always winning-first when base facts are strictly OOW to preserve Pass-0 direct dM recall!)
+                if not want_oow_v and e0_dist_chains and r.random() < 0.85:
+                    win_si = by_tag[chain_tags[0][0]][0]
+                    pre_br = [dc for dc in e0_dist_chains if dc and dc[0][0] in by_tag and by_tag[dc[0][0]][0] < win_si]
+                    pre_br.sort(key=lambda br: by_tag[br[0][0]][0])
+                    for br in pre_br:
+                        for tag, step_txt in br:
+                            _emit_vtag(tag, step_txt)
+                for tag, step_txt in chain_tags:
+                    _emit_vtag(tag, step_txt)
                 # Monotonic polarity invariant: answer=="yes" confirms against Q (`q_end_sp`), answer=="no" contradicts (`NOWHERE`)!
                 spots.append(q_end_sp if answer == "yes" else NOWHERE)
             if len(steps) == len(spots) and all(spots) and fits(len(steps)):
@@ -4442,11 +4621,11 @@ def t_rules_branch(w):
     # branches on subject `p` (preventing multi-pass `'nothing'` self-sabotage), and 35% negated questions!
     while True:
         big = room >= 150 and r.random() < 0.65
-        n_ppl = 3 if big else 2
+        n_ppl = 4 if (big and r.random() < 0.28) else (3 if big else 2)
         people = r.sample(w.open("name", PEOPLE), n_ppl)
         p, q = cap(people[0]), cap(people[1])
         has_q = r.random() < 0.8
-        n_props = 24 if big else 14
+        n_props = 30 if big else 16
         props = r.sample(T4_ADJS, n_props)
         a, b, c, d, e, f, goal = props[:7]
         z0, z1, z2, z3 = props[7:11]
@@ -4457,7 +4636,7 @@ def t_rules_branch(w):
         ask_neg = r.random() < 0.35
         mode = r.choices(
             ("yes_direct", "yes_1hop", "yes_or", "yes_2lvl", "yes_chain_and", "yes_deep", "no_direct", "no_1hop", "no_neg", "unsaid"),
-            (10, 10, 6, 6, 7, 8, 9, 9, 9, 26),
+            (10, 10, 6, 8, 8, 8, 9, 9, 8, 24),
         )[0]
 
         def fmt_rule(kind, xs, y, neg=False, subj=None):
@@ -4612,24 +4791,44 @@ def t_rules_branch(w):
                 items.append((f"{q} is {b}.", ("fact", people[1], b, False)))
             base_ans = "yes"
         elif mode == "yes_2lvl":
-            bd_order = (b, d) if r.random() < 0.5 else (d, b)
-            items.append((fmt_rule("1", (a,), b), ("1", (a,), b, False)))
-            items.append((fmt_rule("1", (c,), d), ("1", (c,), d, False)))
-            items.append((fmt_rule("and", bd_order, goal), ("and", bd_order, goal, False)))
-            items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
-            items.append((f"{p} is {c}.", ("fact", people[0], c, False)))
+            if big and len(extra_props) >= 14 and r.random() < 0.55:
+                # Deep 3-5 hop conjunctive tree: a -> b -> g1, c -> d, (g1 and d) -> g3 -> goal (fixes OWA-d4/d5!)
+                g1, g3 = extra_props[12], extra_props[13]
+                items.append((fmt_rule("1", (a,), b), ("1", (a,), b, False)))
+                items.append((fmt_rule("1", (b,), g1), ("1", (b,), g1, False)))
+                items.append((fmt_rule("1", (c,), d), ("1", (c,), d, False)))
+                gd_order = (g1, d) if r.random() < 0.5 else (d, g1)
+                if r.random() < 0.55:
+                    items.append((fmt_rule("and", gd_order, g3), ("and", gd_order, g3, False)))
+                    items.append((fmt_rule("1", (g3,), goal), ("1", (g3,), goal, False)))
+                else:
+                    items.append((fmt_rule("and", gd_order, goal), ("and", gd_order, goal, False)))
+                items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
+                items.append((f"{p} is {c}.", ("fact", people[0], c, False)))
+            else:
+                bd_order = (b, d) if r.random() < 0.5 else (d, b)
+                items.append((fmt_rule("1", (a,), b), ("1", (a,), b, False)))
+                items.append((fmt_rule("1", (c,), d), ("1", (c,), d, False)))
+                items.append((fmt_rule("and", bd_order, goal), ("and", bd_order, goal, False)))
+                items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
+                items.append((f"{p} is {c}.", ("fact", people[0], c, False)))
             if has_q:
                 items.append((fmt_rule("1", (f,), goal, neg=True), ("1", (f,), goal, True)))
                 items.append((f"{q} is {f}.", ("fact", people[1], f, False)))
             base_ans = "yes"
         elif mode == "yes_chain_and":
-            # Chained conjunction: base fact `a` -> derived `b`, then `(a and b) -> goal` (or `b -> c`, `(b and c) -> goal`)
-            if big and len(extra_props) >= 2 and r.random() < 0.45:
+            # Chained conjunction: base fact `a` -> derived `b`, then `(a and b) -> goal` (or deep `a->b->c, (b and c)->g1->goal`)
+            if big and len(extra_props) >= 13 and r.random() < 0.55:
                 bc_ord = (b, c) if r.random() < 0.5 else (c, b)
                 items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
                 items.append((fmt_rule("1", (a,), b), ("1", (a,), b, False)))
                 items.append((fmt_rule("1", (b,), c), ("1", (b,), c, False)))
-                items.append((fmt_rule("and", bc_ord, goal), ("and", bc_ord, goal, False)))
+                if r.random() < 0.50:
+                    g1 = extra_props[12]
+                    items.append((fmt_rule("and", bc_ord, g1), ("and", bc_ord, g1, False)))
+                    items.append((fmt_rule("1", (g1,), goal), ("1", (g1,), goal, False)))
+                else:
+                    items.append((fmt_rule("and", bc_ord, goal), ("and", bc_ord, goal, False)))
             else:
                 ab_ord = (a, b) if r.random() < 0.5 else (b, a)
                 items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
@@ -4651,11 +4850,31 @@ def t_rules_branch(w):
                 items.append((f"{q} is {f}.", ("fact", people[1], f, False)))
             base_ans = "yes"
         elif mode == "no_neg":
-            two_step = r.random() < 0.5
+            nr_m = r.random()
             bc_order = (b, c) if r.random() < 0.5 else (c, b)
-            if two_step:
+            if big and nr_m < 0.32:
+                # 2-level conjunctive negated proof: a->b, c->d, (b and d) -> not goal (or -> e -> not goal)
+                bd_order = (b, d) if r.random() < 0.5 else (d, b)
+                items.append((fmt_rule("1", (a,), b), ("1", (a,), b, False)))
+                items.append((fmt_rule("1", (c,), d), ("1", (c,), d, False)))
+                if r.random() < 0.50:
+                    items.append((fmt_rule("and", bd_order, e), ("and", bd_order, e, False)))
+                    items.append((fmt_rule("1", (e,), goal, neg=True), ("1", (e,), goal, True)))
+                else:
+                    items.append((fmt_rule("and", bd_order, goal, neg=True), ("and", bd_order, goal, True)))
+                items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
+                items.append((f"{p} is {c}.", ("fact", people[0], c, False)))
+                if has_q:
+                    items.append((f"{q} is {f}.", ("fact", people[1], f, False)))
+                    items.append((fmt_rule("1", (f,), goal), ("1", (f,), goal, False)))
+            elif nr_m < 0.68:
                 items.append((fmt_rule("1", (a,), f), ("1", (a,), f, False)))
-                if big and len(extra_props) >= 2:
+                if big and len(extra_props) >= 13 and r.random() < 0.45:
+                    g1, g2 = extra_props[0], extra_props[12]
+                    items.append((fmt_rule("1", (f,), g1), ("1", (f,), g1, False)))
+                    items.append((fmt_rule("1", (g1,), g2), ("1", (g1,), g2, False)))
+                    items.append((fmt_rule("1", (g2,), e), ("1", (g2,), e, False)))
+                elif big and len(extra_props) >= 2:
                     g1 = extra_props[0]
                     items.append((fmt_rule("1", (f,), g1), ("1", (f,), g1, False)))
                     items.append((fmt_rule("1", (g1,), e), ("1", (g1,), e, False)))
@@ -4678,7 +4897,8 @@ def t_rules_branch(w):
             base_ans = "no"
         else:  # unsaid
             ur = r.random()
-            if ur < 0.40:
+            zero_p_ok = False
+            if ur < 0.32:
                 bc_order = (b, c) if r.random() < 0.5 else (c, b)
                 items.append((fmt_rule("1", (a,), b), ("1", (a,), b, False)))
                 items.append((fmt_rule("and", bc_order, goal), ("and", bc_order, goal, False)))
@@ -4687,7 +4907,7 @@ def t_rules_branch(w):
                 if has_q:
                     items.append((f"{q} is {c}.", ("fact", people[1], c, False)))
                     items.append((f"{q} is {d}.", ("fact", people[1], d, False)))
-            elif ur < 0.65:
+            elif ur < 0.54:
                 # Unsatisfied 3-premise rule: p has a & b, lacks c!
                 abc_order = tuple(r.sample((a, b, c), 3))
                 items.append((fmt_rule("and3", abc_order, goal), ("and3", abc_order, goal, False)))
@@ -4696,7 +4916,7 @@ def t_rules_branch(w):
                 items.append((f"{p} is {b}.", ("fact", people[0], b, False)))
                 if has_q:
                     items.append((f"{q} is {c}.", ("fact", people[1], c, False)))
-            else:
+            elif ur < 0.78:
                 cd_order = (c, d) if r.random() < 0.5 else (d, c)
                 items.append((fmt_rule("1", (a,), b), ("1", (a,), b, False)))
                 items.append((fmt_rule("1", (b,), e), ("1", (b,), e, False)))
@@ -4704,6 +4924,20 @@ def t_rules_branch(w):
                 items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
                 if has_q:
                     items.append((f"{q} is {r.choice((c, d))}.", ("fact", people[1], c, False)))
+            else:
+                # Anti-@Q-hallucination hard negative: wrong entity `q` has `not goal` (or `goal`), balanced Q polarity!
+                ask_neg = r.random() < 0.50
+                q_neg_g = r.random() < 0.55
+                items.append((f"{q} is {'not ' if q_neg_g else ''}{goal}.", ("fact", people[1], goal, q_neg_g)))
+                items.append((fmt_rule("1", (c,), goal, neg=q_neg_g), ("1", (c,), goal, q_neg_g)))
+                items.append((f"{q} is {c}.", ("fact", people[1], c, False)))
+                if r.random() < 0.35:
+                    zero_p_ok = True
+                else:
+                    items.append((f"{p} is {a}.", ("fact", people[0], a, False)))
+                    items.append((fmt_rule("1", (a,), b, neg=(r.random() < 0.35)), ("1", (a,), b, False)))
+                    if "not " in items[-1][0]:
+                        items[-1] = (items[-1][0], ("1", (a,), b, True))
             base_ans = "it does not say"
 
         dist_props = set()
@@ -4733,64 +4967,90 @@ def t_rules_branch(w):
                 items.append((fmt_rule("1", (z1,), cyc3), ("1", (z1,), cyc3, False)))
                 items.append((fmt_rule("1", (cyc3,), z0), ("1", (cyc3,), z0, False)))
 
+        # PW-B / PW-v3: Multi-rule branching on `a` OR intermediate derived node `b`: attach a competing unsatisfied `and`
+        # rule so `cur` must retry `cand[1]` after `nothing u_miss` (also using `goal` itself as `u_miss` when `goal` is
+        # only an `and`-rule head — sound and prevents early abort when a distractor rule mentions `goal` as a premise!).
+        if mode in ("yes_1hop", "no_1hop", "yes_2lvl", "yes_chain_and", "yes_deep", "no_neg") and len(extra_props) >= 12 and r.random() < 0.52:
+            u_miss, u_dead = extra_props[10], extra_props[11]
+            br_node = b if (mode in ("yes_2lvl", "yes_chain_and", "yes_deep", "no_neg") and r.random() < 0.55) else a
+            goal_unary = any(m[0] == "1" and m[2] == goal and not m[3] for _, m in items)
+            if mode in ("yes_2lvl", "yes_chain_and") and not goal_unary and r.random() < 0.40:
+                u_miss = goal
+            ao = (br_node, u_miss) if r.random() < 0.5 else (u_miss, br_node)
+            items.append((fmt_rule("and", ao, u_dead), ("and", ao, u_dead, False)))
+
         add_cycle = (big and r.random() < 0.45) or (not big and r.random() < 0.20)
-        if mode in ("yes_direct", "no_direct") and r.random() < 0.85:
-            # Active, dead-end, and explicit 2/3/4-cycle distractor facts on subject `p`: trains anti-cycle & ordered backtracking!
+        skip_p_dist = (mode == "unsaid" and locals().get("zero_p_ok", False))
+        if skip_p_dist:
+            pass
+        elif mode in ("yes_direct", "no_direct") and r.random() < 0.85:
+            # Active, dead-end, negated, and explicit 2/3/4-cycle distractor facts on subject `p`!
             items.append((f"{p} is {z0}.", ("fact", people[0], z0, False)))
             if add_cycle:
                 _add_dist_cycle()
-            elif r.random() < 0.50:
-                items.append((fmt_rule("1", (z0,), z2), ("1", (z0,), z2, False)))
+            elif r.random() < 0.55:
+                d_neg = r.random() < 0.35
+                items.append((fmt_rule("1", (z0,), z2, neg=d_neg), ("1", (z0,), z2, d_neg)))
             else:
                 items.append((fmt_rule("and", (z0, z1), z2), ("and", (z0, z1), z2, False)))
             dist_props.add(z0)
             if big or r.random() < 0.60:
-                items.append((f"{p} is {z3}.", ("fact", people[0], z3, False)))
-                if big and len(extra_props) >= 8 and r.random() < 0.50:
+                z3_neg = r.random() < 0.35
+                items.append((f"{p} is {'not ' if z3_neg else ''}{z3}.", ("fact", people[0], z3, z3_neg)))
+                if not z3_neg and big and len(extra_props) >= 8 and r.random() < 0.50:
                     items.append((fmt_rule("and", (z3, extra_props[7]), extra_props[6]), ("and", (z3, extra_props[7]), extra_props[6], False)))
                 dist_props.add(z3)
-        elif mode in ("yes_1hop", "no_1hop") and r.random() < 0.72:
+        elif mode in ("yes_1hop", "no_1hop") and r.random() < 0.75:
             items.append((f"{p} is {z0}.", ("fact", people[0], z0, False)))
             if add_cycle:
                 _add_dist_cycle()
+            elif r.random() < 0.30:
+                items.append((fmt_rule("1", (z0,), z2, neg=True), ("1", (z0,), z2, True)))
             else:
                 items.append((fmt_rule("and", (z0, z1), z2), ("and", (z0, z1), z2, False)))
             dist_props.add(z0)
             if big:
-                items.append((f"{p} is {z3}.", ("fact", people[0], z3, False)))
-                if len(extra_props) >= 8 and r.random() < 0.45:
+                z3_neg = r.random() < 0.35
+                items.append((f"{p} is {'not ' if z3_neg else ''}{z3}.", ("fact", people[0], z3, z3_neg)))
+                if not z3_neg and len(extra_props) >= 8 and r.random() < 0.45:
                     items.append((fmt_rule("and", (z3, extra_props[7]), extra_props[6]), ("and", (z3, extra_props[7]), extra_props[6], False)))
                 dist_props.add(z3)
-        elif mode in ("yes_2lvl", "yes_chain_and", "yes_deep", "no_neg") and (FIT or REACH) >= 10 and r.random() < 0.72:
+        elif mode in ("yes_2lvl", "yes_chain_and", "yes_deep", "no_neg") and (FIT or REACH) >= 10 and r.random() < 0.75:
             items.append((f"{p} is {z0}.", ("fact", people[0], z0, False)))
             if add_cycle:
                 _add_dist_cycle()
+            elif r.random() < 0.30:
+                items.append((fmt_rule("1", (z0,), z2, neg=True), ("1", (z0,), z2, True)))
             else:
                 items.append((fmt_rule("and", (z0, z1), z2), ("and", (z0, z1), z2, False)))
             dist_props.add(z0)
-            if big and r.random() < 0.45:
-                items.append((f"{p} is {z3}.", ("fact", people[0], z3, False)))
+            if big and r.random() < 0.50:
+                z3_neg = r.random() < 0.35
+                items.append((f"{p} is {'not ' if z3_neg else ''}{z3}.", ("fact", people[0], z3, z3_neg)))
                 dist_props.add(z3)
-        elif mode == "unsaid" and r.random() < 0.75:
-            # Multi-fact dead-end & 2/3/4-cyclic branches on `p` in unprovable theories: teaches clean `'nothing'` halt without cycling!
+        elif mode == "unsaid" and r.random() < (0.80 if big else 0.45):
+            # Multi-fact dead-end, negated, & 2/3/4-cyclic branches on `p` in unprovable theories: clean `'nothing'` halt!
             items.append((f"{p} is {z0}.", ("fact", people[0], z0, False)))
             if add_cycle:
                 _add_dist_cycle()
             else:
-                items.append((fmt_rule("1", (z0,), z2), ("1", (z0,), z2, False)))
+                d_neg = r.random() < 0.30
+                items.append((fmt_rule("1", (z0,), z2, neg=d_neg), ("1", (z0,), z2, d_neg)))
             dist_props.add(z0)
-            if big and r.random() < 0.55:
-                items.append((f"{p} is {z3}.", ("fact", people[0], z3, False)))
-                if len(extra_props) >= 8:
+            if big and r.random() < 0.58:
+                z3_neg = r.random() < 0.35
+                items.append((f"{p} is {'not ' if z3_neg else ''}{z3}.", ("fact", people[0], z3, z3_neg)))
+                if not z3_neg and len(extra_props) >= 8:
                     items.append((fmt_rule("and", (z3, extra_props[7]), extra_props[6]), ("and", (z3, extra_props[7]), extra_props[6], False)))
                 dist_props.add(z3)
-        if big and len(extra_props) >= 10 and r.random() < 0.60:
-            # 3rd-4th disjoint base fact on subject `p` (matching ProofWriter's 3-5 facts/entity without rescanning!)
+        if not skip_p_dist and big and len(extra_props) >= 10 and r.random() < 0.62:
+            # 3rd-4th disjoint base fact on subject `p` (matching dense 3-5 facts/entity without rescanning!)
             z4, z5 = extra_props[8], extra_props[9]
             items.append((f"{p} is {z4}.", ("fact", people[0], z4, False)))
             dist_props.add(z4)
             if r.random() < 0.45:
-                items.append((f"{p} is {z5}.", ("fact", people[0], z5, False)))
+                z5_neg = r.random() < 0.25
+                items.append((f"{p} is {'not ' if z5_neg else ''}{z5}.", ("fact", people[0], z5, z5_neg)))
                 dist_props.add(z5)
 
         if big and len(extra_props) >= 8:
@@ -4805,6 +5065,11 @@ def t_rules_branch(w):
             items.append((fmt_rule("1", (x3,), f, neg=True, subj=p3), ("1", (x3,), f, True)))
             items.append((fmt_rule("1", (x4,), x5, subj=q), ("1", (x4,), x5, False)))
             items.append((fmt_rule("and", (x5, x6), x7, subj=q), ("and", (x5, x6), x7, False)))
+            if len(people) >= 4 and len(extra_props) >= 16:
+                p4 = cap(people[3])
+                items.append((f"{p4} is {extra_props[14]}.", ("fact", people[3], extra_props[14], False)))
+                items.append((f"{p4} is {extra_props[15]}.", ("fact", people[3], extra_props[15], False)))
+                items.append((fmt_rule("1", (extra_props[14],), x1, subj=p4), ("1", (extra_props[14],), x1, False)))
 
         r.shuffle(items)
         is_long_r = _want_long(w, 0.50)
@@ -4891,11 +5156,11 @@ def t_rules_branch(w):
 
         p_facts = [(idx, meta[2], meta[3]) for idx, (_, meta) in enumerate(items) if meta[0] == "fact" and meta[1] == people[0]]
         if mode in ("yes_direct", "no_direct"):
-            # 55%: goal-directed direct-fact shortcut (keeps d0 sharp); 45%: strictly monotonic left-to-right scan across p's facts!
-            if r.random() < 0.55:
+            # PW-v3: 22% direct-fact shortcut (down from 48% to curb E244 cooldown F->T teleports); 78% monotonic scan!
+            if want_oow_r or r.random() < 0.22:
                 p_facts.sort(key=lambda x: 0 if x[1] == goal else 1)
-        elif mode != "unsaid" and dist_props and r.random() < 0.50:
-            # 50%: winning-fact shortcut; 50%: strictly monotonic left-to-right scan past dead-end & cyclic branches -> zero rescan loops!
+        elif mode != "unsaid" and dist_props and (want_oow_r or r.random() < 0.18):
+            # PW-v3: 18% winning-fact shortcut; 82% strictly monotonic left-to-right scan past dead-end/negated/cyclic branches!
             p_facts.sort(key=lambda x: 1 if x[1] in dist_props else 0)
         p_fact_set = {prop for _, prop, is_neg in p_facts if not is_neg}
         rules_by_prem = {}
@@ -4921,26 +5186,42 @@ def t_rules_branch(w):
                 if sp_not:
                     goal_q_spot = (sp_not[0], goal_q_spot[1])
         seen_cur = set()
+        tried_rules = set()
+        if not p_facts:
+            # 0-fact subject (`unsaid` anti-@Q hallucination): p @ NW -> nothing @ NW -> 'it does not say'
+            spots.append(NOWHERE)
+            steps.append("nothing")
+            spots.append(NOWHERE)
+            solved = True
         for fi, (f_idx, f_prop, f_neg) in enumerate(p_facts):
             spots.append(end_word(f_idx, f_prop))
             if f_neg:
                 steps.append(f"not {f_prop}")
-                spots.append(goal_q_spot if (ask_neg and f_prop == goal) else NOWHERE)
-                if f_prop != goal:
-                    steps.append("nothing")
-                    spots.append(NOWHERE)
+                if f_prop == goal:
+                    spots.append(goal_q_spot if ask_neg else NOWHERE)
+                    solved = True
+                    break
+                # Bugfix: negated distractor fact (`f_prop != goal`) must CONTINUE to p_facts[fi+1], NOT abort!
+                if fi + 1 < len(p_facts):
+                    continue
+                spots.append(NOWHERE)
+                steps.append("nothing")
+                spots.append(NOWHERE)
                 solved = True
                 break
             cur = f_prop
             seen_cur.add(cur)
+            emit_cur = True
             while True:
-                steps.append(cur)
+                if emit_cur:
+                    steps.append(cur)
+                emit_cur = True
                 if cur == goal:
                     # Monotonic polarity invariant: positive goal confirms positive Q (`goal_q_spot`), contradicts negated Q (`NOWHERE`)!
                     spots.append(NOWHERE if ask_neg else goal_q_spot)
                     solved = True
                     break
-                cand = [x for x in rules_by_prem.get(cur, []) if x[3] not in seen_cur]
+                cand = [x for x in rules_by_prem.get(cur, []) if x[3] not in seen_cur and x[0] not in tried_rules]
                 if not cand:
                     if fi + 1 < len(p_facts):
                         break
@@ -4950,14 +5231,24 @@ def t_rules_branch(w):
                     solved = True
                     break
                 r_idx, rk, prems, y, neg = cand[0]
+                tried_rules.add(r_idx)
                 if rk in ("1", "or"):
                     spots.append(end_word(r_idx, y))
                     if neg:
                         steps.append(f"not {y}")
-                        spots.append(goal_q_spot if (ask_neg and y == goal) else NOWHERE)
-                        if y != goal:
-                            steps.append("nothing")
-                            spots.append(NOWHERE)
+                        if y == goal:
+                            spots.append(goal_q_spot if ask_neg else NOWHERE)
+                            solved = True
+                            break
+                        # Bugfix: negated distractor conclusion (`y != goal`) continues to next rule on `cur` or `p_facts[fi+1]`!
+                        if any(x[3] not in seen_cur and x[0] not in tried_rules for x in rules_by_prem.get(cur, [])):
+                            emit_cur = False
+                            continue
+                        if fi + 1 < len(p_facts):
+                            break
+                        spots.append(NOWHERE)
+                        steps.append("nothing")
+                        spots.append(NOWHERE)
                         solved = True
                         break
                     cur = y
@@ -4976,31 +5267,48 @@ def t_rules_branch(w):
                             steps.append(f"{src} {other}")
                             if src in p_fact_set or src in seen_cur:
                                 continue
+                            # 2-hop backward premise unfolding (`other <- src <- src2`) for deep d3..d5 conjunctive trees!
+                            if src in gives_unary:
+                                g2_idx, src2 = gives_unary[src]
+                                if src2 != other and src2 != src:
+                                    spots.append(word_in(g2_idx, src2))
+                                    steps.append(f"{src2} {src}")
+                                    if src2 in p_fact_set or src2 in seen_cur:
+                                        continue
                             all_ok = False
-                            if fi + 1 < len(p_facts):
-                                break
-                            spots.append(NOWHERE)
-                            steps.append("nothing")
-                            spots.append(NOWHERE)
-                            solved = True
                             break
                         spots.append(NOWHERE)
                         steps.append(f"nothing {other}")
                         all_ok = False
-                        if fi + 1 < len(p_facts):
-                            break
-                        spots.append(NOWHERE)
-                        solved = True
                         break
                     if not all_ok:
+                        # Retry next untried rule triggered by `cur` before abandoning `f_prop`!
+                        if any(x[3] not in seen_cur and x[0] not in tried_rules for x in rules_by_prem.get(cur, [])):
+                            emit_cur = False
+                            continue
+                        if fi + 1 < len(p_facts):
+                            break
+                        # Consistent terminal `nothing @ NW` across ALL exhausted-search unsaid paths!
+                        spots.append(NOWHERE)
+                        steps.append("nothing")
+                        spots.append(NOWHERE)
+                        solved = True
                         break
                     spots.append(end_word(r_idx, y))
                     if neg:
                         steps.append(f"not {y}")
-                        spots.append(goal_q_spot if (ask_neg and y == goal) else NOWHERE)
-                        if y != goal:
-                            steps.append("nothing")
-                            spots.append(NOWHERE)
+                        if y == goal:
+                            spots.append(goal_q_spot if ask_neg else NOWHERE)
+                            solved = True
+                            break
+                        if any(x[3] not in seen_cur and x[0] not in tried_rules for x in rules_by_prem.get(cur, [])):
+                            emit_cur = False
+                            continue
+                        if fi + 1 < len(p_facts):
+                            break
+                        spots.append(NOWHERE)
+                        steps.append("nothing")
+                        spots.append(NOWHERE)
                         solved = True
                         break
                     cur = y
@@ -6015,7 +6323,7 @@ def t_grid_steps(w):
     r = w.r
     room = _room(w)
     while True:
-        card = r.random() < 0.18
+        card = r.random() < 0.16
         dmap = T4_DIRS_CARD if card else T4_DIRS_REL
         if len(w.tok):
             max_h = min(15, (REACH - 2) // 2) if REACH > STEPS else 2
@@ -6053,12 +6361,13 @@ def t_grid_steps(w):
         if hops <= 2 and ((ent_mode == "cshape" and r.random() < 0.40) or r.random() < 0.05):
             n_dist = 0
         elif hops >= 3 and room >= 150:
-            n_dist = r.randint(2, 6)
+            n_dist = r.randint(3, 7) if hops <= 6 else r.randint(2, 6)
         else:
             n_dist = (2 if (room >= 150 and hops <= 7) else 1) if hops >= 4 else (4 if (room >= 150 and hops <= 3) else (3 if hops <= 2 else 2))
         if len(pool_e) < hops + 1:
             continue
         n_dist = min(n_dist, len(pool_e) - (hops + 1))
+        mix_card = (not card) and (hops + n_dist >= 2) and (r.random() < 0.28)
         raw_ents = r.sample(pool_e, hops + 1 + n_dist)
         if ent_mode == "letter":
             wrap_roll = r.random()
@@ -6100,7 +6409,9 @@ def t_grid_steps(w):
         if not ok:
             continue
 
-        def fmt_edge(a_raw, b_raw, dx, dy):
+        rel_edge_seen = [False]
+
+        def fmt_edge(a_raw, b_raw, dx, dy, allow_mix_card=True):
             """Returns `(sentence, a_char_off, b_char_off, dir_specs)`.
             `dir_specs` is either:
               - 1-step `[(d_off, d_word, None, None)]` for single-token dirs & adjacent 2-word diagonals (`upper right`,
@@ -6114,13 +6425,46 @@ def t_grid_steps(w):
             d = dmap[(dx, dy)]
             d_sp = d.replace("-", " ")
             st = r.random()
-            v_leads = ("sits", "lies", "rests", "stands", "is set", "stays", "waits", "is kept", "is found", "appears")
+            v_leads = ("sits", "lies", "rests", "stands", "is set", "stays", "waits", "is kept", "is found", "appears",
+                       "is seated")
+            # SG-4: Mixed compass-word edges inside relative prompts (answer stays relative: north=above, etc.);
+            # always leave >=1 relative edge in the prompt so pure-compass prompts remain unambiguously cardinal!
+            if mix_card and allow_mix_card and r.random() < 0.38:
+                v_lead = r.choice(v_leads)
+                adv = r.choice(("", "just ", "straight "))
+                if dx != 0 and dy != 0:
+                    cv = "north" if dy > 0 else "south"
+                    ch = "east" if dx > 0 else "west"
+                    if r.random() < 0.65:
+                        # 2-word space-separated compass (`north east`) -> exact 2-step axis decomposition!
+                        s = r.choice((
+                            f"{a_s} {v_lead} {adv}{cv} {ch} from {b_s}.",
+                            f"{a_s} {v_lead} to the {cv} {ch} from {b_s}.",
+                        ))
+                        c_off = s.index(f"{cv} {ch}", len(a_s))
+                        return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, [
+                            (c_off, cv, (0, dy), None),
+                            (c_off + len(cv) + 1, ch, (dx, 0), None),
+                        ]
+                    cw = f"{cv}{ch}"
+                    s = r.choice((
+                        f"{a_s} {v_lead} {adv}{cw} from {b_s}.",
+                        f"{a_s} {v_lead} in the {cw} corner from {b_s}.",
+                    ))
+                    return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, [(s.index(cw, len(a_s)), cw, None, None)]
+                cw = T4_DIRS_CARD[(dx, dy)]
+                s = r.choice((
+                    f"{a_s} {v_lead} {adv}{cw} from {b_s}.",
+                    f"{a_s} {v_lead} toward the {cw} from {b_s}.",
+                ))
+                return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, [(s.index(cw, len(a_s)), cw, None, None)]
+            rel_edge_seen[0] = True
             # Clock-face idiom (20% when relative, including center-first and between-hour diagonal marks)
             if not card and st < 0.20:
                 hr = r.choice(T4_CLOCK_DIR[(dx, dy)])
                 a_low = obj_lbl(a_raw)
                 a_low_in = len(a_low) - len(a_raw)
-                cf = r.randrange(10 if (dx != 0 and dy != 0) else 9)
+                cf = r.randrange(12 if (dx != 0 and dy != 0) else 10)
                 if cf == 0:
                     s = f"{a_s} sits at the {hr}:00 spot from {b_s}."
                     return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, [(s.index(f"{hr}:00"), hr, None, None)]
@@ -6148,6 +6492,9 @@ def t_grid_steps(w):
                 if cf == 8:
                     s = f"With {b_s} at the clock center, {a_low} sits at {hr} o'clock."
                     return s, s.index(f", {a_low} sits") + 2 + a_low_in, 5 + b_in_s, [(s.rindex(f"at {hr} o'clock") + 3, hr, None, None)]
+                if cf == 9 and (dx == 0 or dy == 0):
+                    s = f"Take {b_s} as the clock center, and {a_low} sits at {hr}."
+                    return s, s.index(f"and {a_low} sits") + 4 + a_low_in, 5 + b_in_s, [(s.rindex(f"at {hr}.") + 3, hr, None, None)]
                 h1, h2 = r.choice({
                     (1, 1): (("1", "2"), ("2", "3")),
                     (1, -1): (("4", "5"), ("3", "5")),
@@ -6155,6 +6502,14 @@ def t_grid_steps(w):
                     (-1, 1): (("10", "11"), ("9", "11")),
                 }[(dx, dy)])
                 h_diag = h1 if h1 not in ("3", "6", "9", "12") else h2
+                if cf == 10:
+                    s = f"Take {b_s} as the clock center, and {a_low} lies between {h1} and {h2}."
+                    h_off = s.rindex(f"between {h1} and {h2}") + (8 if h_diag == h1 else 8 + len(h1) + 5)
+                    return s, s.index(f"and {a_low} lies") + 4 + a_low_in, 5 + b_in_s, [(h_off, h_diag, None, None)]
+                if cf == 11:
+                    s = f"Put {b_s} at the clock center; {a_low} sits between {h1} and {h2}."
+                    h_off = s.rindex(f"between {h1} and {h2}") + (8 if h_diag == h1 else 8 + len(h1) + 5)
+                    return s, s.index(f"; {a_low} sits") + 2 + a_low_in, 4 + b_in_s, [(h_off, h_diag, None, None)]
                 if r.random() < 0.50:
                     # Compact phrasing: `a_s`, `h_diag`, and `b_s` stay within ~5-6 tokens (zero span dead-zone!)
                     s = f"{a_s} rests between {h1} and {h2} on the clock around {b_s}."
@@ -6165,10 +6520,10 @@ def t_grid_steps(w):
                 return s, s.index(f", {a_low} rests") + 2 + a_low_in, 5 + b_in_s, [(h_off, h_diag, None, None)]
             # Compound axis-split diagonals: emit exact 2-step axis decomposition so BOTH axis words get dedicated full-weight slots!
             if not card and dx != 0 and dy != 0 and st < 0.50:
-                v_w = r.choice(("up", "above")) if dy > 0 else r.choice(("down", "below"))
+                v_w = r.choice(("up", "above", "higher")) if dy > 0 else r.choice(("down", "below", "lower"))
                 h_w = "right" if dx > 0 else "left"
                 v_lead = r.choice(v_leads)
-                df = r.randrange(13)
+                df = r.randrange(17)
                 if df == 0:
                     s = f"{a_s} sits diagonally {v_w} and {h_w} from {b_s}."
                     v_off_d = s.index(f"{v_w} and {h_w}", len(a_s))
@@ -6249,7 +6604,7 @@ def t_grid_steps(w):
                     h_off_d = s.index(f"the {h_w} side", b1_off) + 4
                     b2_off = len(s) - 1 - len(b_s) + b_in_s
                     return s, a_in_s, b2_off, [(v_off_d, v_prep, (0, dy), b1_off), (h_off_d, h_w, (dx, 0), b2_off)]
-                else:
+                elif df == 12:
                     v_prep = "above" if dy > 0 else "below"
                     v_st = r.choice(("sits", "lies", "rests", "stands", "stays"))
                     s = f"{a_s} {v_st} {v_prep} {b_s}, off toward the {h_w}."
@@ -6257,13 +6612,43 @@ def t_grid_steps(w):
                     b1_off = s.index(b_s, v_off_d) + b_in_s
                     h_off_d = s.index(f"the {h_w}.", b1_off) + 4
                     return s, a_in_s, b1_off, [(v_off_d, v_prep, (0, dy), b1_off), (h_off_d, h_w, (dx, 0), b1_off)]
+                elif df == 13:
+                    v_prep = "above" if dy > 0 else "below"
+                    s = f"{a_s} {v_lead} {v_prep} {b_s}, shifted {h_w} from {b_s}."
+                    v_off_d = s.index(f" {v_prep} ", len(a_s)) + 1
+                    b1_off = s.index(b_s, v_off_d) + b_in_s
+                    h_off_d = s.index(f"shifted {h_w} from", b1_off) + 8
+                    b2_off = len(s) - 1 - len(b_s) + b_in_s
+                    return s, a_in_s, b2_off, [(v_off_d, v_prep, (0, dy), b1_off), (h_off_d, h_w, (dx, 0), b2_off)]
+                elif df == 14:
+                    v_adj = "higher" if dy > 0 else "lower"
+                    adv_h = r.choice(("slightly ", "just ", ""))
+                    s = f"{a_s} is {v_adj} and {adv_h}toward the {h_w} from {b_s}."
+                    v_off_d = s.index(f"is {v_adj} and", len(a_s)) + 3
+                    h_off_d = s.index(f"the {h_w} from", v_off_d) + 4
+                    specs = [(v_off_d, v_adj, (0, dy), None), (h_off_d, h_w, (dx, 0), None)]
+                elif df == 15:
+                    v_prep = "above" if dy > 0 else "below"
+                    s = f"{a_s} {v_lead} diagonally {v_prep} {b_s}, slightly {h_w}."
+                    v_off_d = s.index(f" {v_prep} ", len(a_s)) + 1
+                    b1_off = s.index(b_s, v_off_d) + b_in_s
+                    h_off_d = s.index(f"slightly {h_w}.", b1_off) + 9
+                    return s, a_in_s, b1_off, [(v_off_d, v_prep, (0, dy), b1_off), (h_off_d, h_w, (dx, 0), b1_off)]
+                else:
+                    v_prep = "above" if dy > 0 else "below"
+                    tail = f"angled {h_w} by 45 degrees." if len(w.tok) > 5000 else f"turned toward the {h_w}."
+                    s = f"{a_s} {v_lead} {v_prep} {b_s}, {tail}"
+                    v_off_d = s.index(f" {v_prep} ", len(a_s)) + 1
+                    b1_off = s.index(b_s, v_off_d) + b_in_s
+                    h_off_d = s.index(h_w, b1_off)
+                    return s, a_in_s, b1_off, [(v_off_d, v_prep, (0, dy), b1_off), (h_off_d, h_w, (dx, 0), b1_off)]
                 return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, specs
             # Vertical / horizontal natural idioms (including vertical column pairs alongside horizontal row pairs!)
             if not card and (dx == 0 or dy == 0) and st < 0.42:
                 a_low = obj_lbl(a_raw)
                 a_low_in = len(a_low) - len(a_raw)
                 if dy == 1:
-                    vf = r.randrange(6)
+                    vf = r.randrange(9)
                     if vf == 0:
                         s = f"{a_s} rests on top of {b_s}."
                         return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, [(s.index("top", len(a_s)), "top", None, None)]
@@ -6279,10 +6664,21 @@ def t_grid_steps(w):
                     if vf == 4:
                         s = f"{a_s} waits on top of {b_s}."
                         return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, [(s.index("top", len(a_s)), "top", None, None)]
+                    if vf == 5:
+                        par_w = "parallel" if (len(w.tok) > 5000 and r.random() < 0.85) else "even"
+                        s = f"{a_s} and {b_s} run {par_w}, and {a_low} sits over {b_s}."
+                        return s, s.index(f"and {a_low} sits") + 4 + a_low_in, len(s) - 1 - len(b_s) + b_in_s, [(s.rindex("over"), "over", None, None)]
+                    if vf == 6:
+                        s = f"{a_s} and {b_s} sit in one column, with {a_low} on top of {b_s}."
+                        return s, s.index(f"with {a_low} on") + 5 + a_low_in, len(s) - 1 - len(b_s) + b_in_s, [(s.rindex("top"), "top", None, None)]
+                    if vf == 7:
+                        par_w = "parallel" if len(w.tok) > 5000 else "level"
+                        s = f"{a_s} and {b_s} stand {par_w}, with {a_low} over {b_s}."
+                        return s, s.index(f"with {a_low} over") + 5 + a_low_in, len(s) - 1 - len(b_s) + b_in_s, [(s.rindex("over"), "over", None, None)]
                     s = f"{a_s} and {b_s} share a column, with {a_low} above and {b_s} underneath."
                     return s, s.index(f"with {a_low} above") + 5 + a_low_in, s.rindex(f"and {b_s} underneath") + 4 + b_in_s, [(s.rindex("underneath"), "underneath", None, None)]
                 if dy == -1:
-                    vf = r.randrange(6)
+                    vf = r.randrange(9)
                     if vf == 0:
                         s = f"{a_s} rests right under {b_s}."
                         return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, [(s.index("under", len(a_s)), "under", None, None)]
@@ -6298,9 +6694,20 @@ def t_grid_steps(w):
                     if vf == 4:
                         s = f"{a_s} lies directly under {b_s}."
                         return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, [(s.index("under", len(a_s)), "under", None, None)]
+                    if vf == 5:
+                        par_w = "parallel" if (len(w.tok) > 5000 and r.random() < 0.85) else "even"
+                        s = f"{a_s} and {b_s} run {par_w}, and {a_low} sits under {b_s}."
+                        return s, s.index(f"and {a_low} sits") + 4 + a_low_in, len(s) - 1 - len(b_s) + b_in_s, [(s.rindex("under"), "under", None, None)]
+                    if vf == 6:
+                        s = f"{a_s} and {b_s} sit in one column, with {a_low} right below {b_s}."
+                        return s, s.index(f"with {a_low} right") + 5 + a_low_in, len(s) - 1 - len(b_s) + b_in_s, [(s.rindex("below"), "below", None, None)]
+                    if vf == 7:
+                        par_w = "parallel" if len(w.tok) > 5000 else "level"
+                        s = f"{a_s} and {b_s} stand {par_w}, with {a_low} under {b_s}."
+                        return s, s.index(f"with {a_low} under") + 5 + a_low_in, len(s) - 1 - len(b_s) + b_in_s, [(s.rindex("under"), "under", None, None)]
                     s = f"{a_s} and {b_s} line up vertically, with {b_s} above and {a_low} underneath."
                     return s, s.rindex(f"and {a_low} underneath") + 4 + a_low_in, s.index(f"with {b_s} above") + 5 + b_in_s, [(s.rindex("underneath"), "underneath", None, None)]
-                hf = r.randrange(4)
+                hf = r.randrange(6)
                 if hf == 0:
                     s = f"{a_s} and {b_s} share a row, with {a_low} directly {d} from {b_s}."
                     a_off = s.index(f"with {a_low} directly") + 5 + a_low_in
@@ -6316,19 +6723,37 @@ def t_grid_steps(w):
                     a_off = s.index(f"with {a_low} {d}") + 5 + a_low_in
                     b_off = len(s) - 1 - len(b_s) + b_in_s
                     return s, a_off, b_off, [(s.rindex(f" {d} from") + 1, d, None, None)]
+                if hf == 3:
+                    par_w = "parallel" if (len(w.tok) > 5000 and r.random() < 0.85) else "even"
+                    s = f"{a_s} and {b_s} run {par_w}, and {a_low} sits {d} from {b_s}."
+                    a_off = s.index(f"and {a_low} sits") + 4 + a_low_in
+                    b_off = len(s) - 1 - len(b_s) + b_in_s
+                    return s, a_off, b_off, [(s.rindex(f"sits {d} from") + 5, d, None, None)]
+                if hf == 4:
+                    par_w = "parallel" if len(w.tok) > 5000 else "level"
+                    s = f"{a_s} and {b_s} stand {par_w}, with {a_low} {d} of {b_s}."
+                    a_off = s.index(f"with {a_low} {d}") + 5 + a_low_in
+                    b_off = len(s) - 1 - len(b_s) + b_in_s
+                    return s, a_off, b_off, [(s.rindex(f" {d} of") + 1, d, None, None)]
                 s = f"{a_s} and {b_s} sit next to each other, with {a_low} {d} from {b_s}."
                 a_off = s.index(f"with {a_low} {d}") + 5 + a_low_in
                 b_off = len(s) - 1 - len(b_s) + b_in_s
                 return s, a_off, b_off, [(s.rindex(f" {d} from") + 1, d, None, None)]
-            # Prepositional / unhyphenated phrasing & pronoun back-reference (`b rests there, and a sits ... of it`)
-            if not card and st < 0.54:
+            # Prepositional / unhyphenated phrasing & pronoun back-reference (`b rests there, and a sits ...` / `b is there with a ...`)
+            if not card and st < 0.56:
                 b_cap_s = subj_lbl(b_raw)
                 b_cap_in = len(b_cap_s) - len(b_raw)
                 a_low = obj_lbl(a_raw)
                 a_low_in = len(a_low) - len(a_raw)
                 if d in ("above", "below"):
+                    if r.random() < 0.50:
+                        s = f"{b_cap_s} stands over there, with {a_low} {d} it."
+                        return s, s.index(f"with {a_low} {d}") + 5 + a_low_in, b_cap_in, [(s.rindex(f" {d} it") + 1, d, None, None)]
                     s = f"{b_cap_s} rests over there, and {a_low} sits straight {d} it."
                     return s, s.index(f"and {a_low} sits") + 4 + a_low_in, b_cap_in, [(s.rindex(f"straight {d} it") + 9, d, None, None)]
+                if r.random() < 0.45:
+                    s = f"{b_cap_s} waits over there, with {a_low} {d_sp} of it."
+                    return s, s.index(f"with {a_low} {d_sp}") + 5 + a_low_in, b_cap_in, [(s.rindex(f" {d_sp} of it") + 1, d_sp, None, None)]
                 s = f"{b_cap_s} is set down there, and {a_low} lies {d_sp} of it."
                 return s, s.index(f"and {a_low} lies") + 4 + a_low_in, b_cap_in, [(s.rindex(f" {d_sp} of it") + 1, d_sp, None, None)]
             if st < 0.70:
@@ -6371,9 +6796,23 @@ def t_grid_steps(w):
                     v = r.choice(("stands just", "sits right", "stays directly", "waits right", "rests just"))
                     s = f"{a_s} {v} {d} {b_s}."
                 return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, [(s.index(d, len(a_s)), d, None, None)]
-            if dx != 0 and dy != 0 and r.random() < 0.35:
-                s = f"{a_s} {r.choice(('sits', 'lies', 'rests', 'stays'))} at the {d_sp} corner from {b_s}."
-                return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, [(s.index(f"the {d_sp} corner", len(a_s)) + 4, d_sp, None, None)]
+            if not card and dx != 0 and dy != 0 and r.random() < 0.45:
+                v_cor = r.choice(("top", "upper")) if dy > 0 else r.choice(("bottom", "lower"))
+                h_cor = "right" if dx > 0 else "left"
+                v_w = r.choice(("sits", "lies", "rests", "stays"))
+                if r.random() < 0.35:
+                    s = f"{a_s} {v_w} at the {v_cor}-{h_cor} from {b_s}."
+                    c_off = s.index(f"the {v_cor}-{h_cor}", len(a_s)) + 4
+                    return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, [
+                        (c_off, v_cor, (0, dy), None),
+                        (c_off + len(v_cor) + 1, h_cor, (dx, 0), None),
+                    ]
+                s = f"{a_s} {v_w} on the {v_cor} {h_cor} corner beside {b_s}."
+                c_off = s.index(f"the {v_cor} {h_cor} corner", len(a_s)) + 4
+                return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, [
+                    (c_off, v_cor, (0, dy), None),
+                    (c_off + len(v_cor) + 1, h_cor, (dx, 0), None),
+                ]
             if not card and ent_mode != "letter" and r.random() < 0.35:
                 s = f"{a_s} is to the {d_sp} of {b_s}."
                 return s, a_in_s, len(s) - 1 - len(b_s) + b_in_s, [(s.index(f"the {d_sp} of", len(a_s)) + 4, d_sp, None, None)]
@@ -6398,17 +6837,54 @@ def t_grid_steps(w):
             else:
                 s, v_off, u_off, d_specs = fmt_edge(v, u, dx, dy)
             edge_items.append((s, i, u, v, inv, u_off, v_off, d_specs))
-        # Distractor placement (breaks BOTH target AND start degree-1 shortcuts!):
-        #   - On hops == 1 (BOTH chain[0] & chain[1] appear in the question), attach distractors to BOTH target
-        #     chain[1] (always first!) and start chain[0], plus a 2nd branch or 2-hop dead-end tree off chain[1].
-        #   - On hops >= 2:
-        #       * ALWAYS attach a distractor branch directly to target chain[-1] so the model MUST verify arrival
-        #         against q_a_spot instead of walking past the target!
-        #       * In Stage 2 (REACH > STEPS, hops <= 6, >=2 extras), on 45% of turns ALSO attach a degree-1 dead-end
-        #         branch to chain[0] (70%, breaking the start-vs-target degree-1 shortcut!) or an intermediate node
-        #         chain[1..hops-1] (30%), supervised with exact deterministic left-to-right DFS backtracking whenever
-        #         the dead-end edge precedes the true outgoing edge in the shuffled prompt!
-        bt_delta = None
+        # SG-1: Multi-branch, multi-node, and 2-hop DFS dead-end distractors across hops 1..9 (trains point_vis v_hist!).
+        bt_branches = {}
+        bt_seq = [0]
+
+        def _add_bt1(bi, host, leaf):
+            bx0, by0 = coords[bi]
+            bt_cands = [(dx_b, dy_b) for dx_b, dy_b in T4_DIR_STEPS if 1 <= bx0 + dx_b <= 9 and 1 <= by0 + dy_b <= 9]
+            if not bt_cands:
+                return False
+            bdx, bdy = r.choice(bt_cands)
+            tid = bt_seq[0]
+            bt_seq[0] += 1
+            bt_inv = r.random() < 0.50
+            if bt_inv:
+                s_bt, uo, vo, ds = fmt_edge(host, leaf, -bdx, -bdy)
+            else:
+                s_bt, vo, uo, ds = fmt_edge(leaf, host, bdx, bdy)
+            edge_items.append((s_bt, ("bt", tid), host, leaf, bt_inv, uo, vo, ds))
+            bt_branches.setdefault(bi, []).append(("bt1", tid, (bdx, bdy)))
+            return True
+
+        def _add_bt2(bi, host, mid, leaf):
+            bx0, by0 = coords[bi]
+            c1s = [(dx_b, dy_b) for dx_b, dy_b in T4_DIR_STEPS if 1 <= bx0 + dx_b <= 9 and 1 <= by0 + dy_b <= 9]
+            if not c1s:
+                return False
+            d1x, d1y = r.choice(c1s)
+            mx, my = bx0 + d1x, by0 + d1y
+            c2s = [(dx_b, dy_b) for dx_b, dy_b in T4_DIR_STEPS if 1 <= mx + dx_b <= 9 and 1 <= my + dy_b <= 9]
+            if not c2s:
+                return False
+            d2x, d2y = r.choice(c2s)
+            t1, t2 = bt_seq[0], bt_seq[0] + 1
+            bt_seq[0] += 2
+            inv1, inv2 = r.random() < 0.50, r.random() < 0.50
+            if inv1:
+                s1, uo1, vo1, ds1 = fmt_edge(host, mid, -d1x, -d1y)
+            else:
+                s1, vo1, uo1, ds1 = fmt_edge(mid, host, d1x, d1y)
+            if inv2:
+                s2, uo2, vo2, ds2 = fmt_edge(mid, leaf, -d2x, -d2y)
+            else:
+                s2, vo2, uo2, ds2 = fmt_edge(leaf, mid, d2x, d2y)
+            edge_items.append((s1, ("bt", t1), host, mid, inv1, uo1, vo1, ds1))
+            edge_items.append((s2, ("bt", t2), mid, leaf, inv2, uo2, vo2, ds2))
+            bt_branches.setdefault(bi, []).append(("bt2", t1, (d1x, d1y), t2, (d2x, d2y)))
+            return True
+
         if hops == 1:
             for ei, ex in enumerate(extras):
                 dx_d, dy_d = r.choice(T4_DIR_STEPS)
@@ -6417,26 +6893,14 @@ def t_grid_steps(w):
                     s = fmt_edge(ex, host, dx_d, dy_d)[0] if r.random() < 0.5 else fmt_edge(host, ex, dx_d, dy_d)[0]
                     edge_items.append((s, None, None, None, False, 0, 0, ()))
                 elif ei == 1:
-                    # Single degree-1 dead-end off start chain[0]: in Stage 2 (REACH > STEPS), tag as deterministic
-                    # DFS backtrack branch ("bt", 0) so hops==1 follows the exact same left-to-right rule as hops>=2!
-                    if REACH > STEPS:
-                        bx0, by0 = coords[0]
-                        bt_cands = [(dx_b, dy_b) for dx_b, dy_b in T4_DIR_STEPS if 1 <= bx0 + dx_b <= 9 and 1 <= by0 + dy_b <= 9]
-                        if bt_cands:
-                            bt_dx, bt_dy = r.choice(bt_cands)
-                            bt_delta = (bt_dx, bt_dy)
-                            bt_inv = r.random() < 0.50
-                            if bt_inv:
-                                s_bt, u_off_b, v_off_b, d_specs_b = fmt_edge(chain[0], ex, -bt_dx, -bt_dy)
-                            else:
-                                s_bt, v_off_b, u_off_b, d_specs_b = fmt_edge(ex, chain[0], bt_dx, bt_dy)
-                            edge_items.append((s_bt, ("bt", 0), chain[0], ex, bt_inv, u_off_b, v_off_b, d_specs_b))
-                            continue
+                    if REACH > STEPS and _add_bt1(0, chain[0], ex):
+                        continue
                     host = chain[0]
                     s = fmt_edge(ex, host, dx_d, dy_d)[0] if r.random() < 0.5 else fmt_edge(host, ex, dx_d, dy_d)[0]
                     edge_items.append((s, None, None, None, False, 0, 0, ()))
                 elif ei == 2:
-                    # 2nd branch / 2-hop continuation strictly off target chain[1] (never double-branch chain[0]!)
+                    if REACH > STEPS and r.random() < 0.30 and _add_bt1(0, chain[0], ex):
+                        continue
                     host = r.choice((chain[1], extras[0]))
                     s = fmt_edge(ex, host, dx_d, dy_d)[0] if r.random() < 0.5 else fmt_edge(host, ex, dx_d, dy_d)[0]
                     edge_items.append((s, None, None, None, False, 0, 0, ()))
@@ -6451,22 +6915,32 @@ def t_grid_steps(w):
                 s = fmt_edge(extras[0], chain[-1], dx_d, dy_d)[0] if r.random() < 0.5 else fmt_edge(chain[-1], extras[0], dx_d, dy_d)[0]
                 edge_items.append((s, None, None, None, False, 0, 0, ()))
                 rem_ex = extras[1:]
-                # Stage-2 DFS backtrack branch off chain[0] (70%) or chain[1..hops-1] (30%)
-                if rem_ex and REACH > STEPS and hops <= 6 and r.random() < 0.45:
-                    bt_i = 0 if (hops == 1 or r.random() < 0.70) else r.randrange(1, hops)
-                    bx0, by0 = coords[bt_i]
-                    bt_cands = [(dx_b, dy_b) for dx_b, dy_b in T4_DIR_STEPS if 1 <= bx0 + dx_b <= 9 and 1 <= by0 + dy_b <= 9]
-                    if bt_cands:
-                        bt_dx, bt_dy = r.choice(bt_cands)
-                        bt_delta = (bt_dx, bt_dy)
-                        bt_host, bt_leaf = chain[bt_i], rem_ex[0]
-                        bt_inv = r.random() < 0.50
-                        if bt_inv:
-                            s_bt, u_off_b, v_off_b, d_specs_b = fmt_edge(bt_host, bt_leaf, -bt_dx, -bt_dy)
-                        else:
-                            s_bt, v_off_b, u_off_b, d_specs_b = fmt_edge(bt_leaf, bt_host, bt_dx, bt_dy)
-                        edge_items.append((s_bt, ("bt", bt_i), bt_host, bt_leaf, bt_inv, u_off_b, v_off_b, d_specs_b))
-                        rem_ex = rem_ex[1:]
+                # Stage-2 DFS backtrack branches: same-node 2-branch (30%), 2-hop dead-end (15%), 2-node 1-branch each (15%), 1-branch (20%)
+                if rem_ex and REACH > STEPS:
+                    if hops <= 6:
+                        bt_roll = r.random()
+                        bt_i = 0 if r.random() < 0.65 else r.randrange(1, hops)
+                        if bt_roll < 0.22 and len(rem_ex) >= 2:
+                            if _add_bt1(bt_i, chain[bt_i], rem_ex[0]):
+                                rem_ex = rem_ex[1:]
+                                if _add_bt1(bt_i, chain[bt_i], rem_ex[0]):
+                                    rem_ex = rem_ex[1:]
+                        elif bt_roll < 0.32 and hops <= 5 and len(rem_ex) >= 2:
+                            if _add_bt2(bt_i, chain[bt_i], rem_ex[0], rem_ex[1]):
+                                rem_ex = rem_ex[2:]
+                        elif bt_roll < 0.42 and hops >= 3 and len(rem_ex) >= 2:
+                            b1, b2 = r.sample(range(hops), 2)
+                            if _add_bt1(b1, chain[b1], rem_ex[0]):
+                                rem_ex = rem_ex[1:]
+                            if rem_ex and _add_bt1(b2, chain[b2], rem_ex[0]):
+                                rem_ex = rem_ex[1:]
+                        elif bt_roll < 0.55:
+                            if _add_bt1(bt_i, chain[bt_i], rem_ex[0]):
+                                rem_ex = rem_ex[1:]
+                    elif hops <= 9 and r.random() < 0.30:
+                        bt_i = 0 if r.random() < 0.60 else r.randrange(1, hops)
+                        if _add_bt1(bt_i, chain[bt_i], rem_ex[0]):
+                            rem_ex = rem_ex[1:]
                 if rem_ex and r.random() < 0.70:
                     # 2nd branch off chain[-1] OR 2-hop dead-end continuation chain[-1] -> extras[0] -> rem_ex[0]
                     host2 = chain[-1] if r.random() < 0.50 else extras[0]
@@ -6479,6 +6953,8 @@ def t_grid_steps(w):
                     s = fmt_edge(ex_b, ex_a, dx_d, dy_d)[0]
                     edge_items.append((s, None, None, None, False, 0, 0, ()))
 
+        if mix_card and not rel_edge_seen[0]:
+            continue
         r.shuffle(edge_items)
         is_long_g = _want_long(w, 0.28)
         room_g = room
@@ -6524,7 +7000,27 @@ def t_grid_steps(w):
         else:
             if len(w.tok) and len(w.tok.enc(body + WORDED["grid"][0].format(q_a, q_b))) > room_g:
                 continue
-            prompt = ask(w, "grid", q_a, q_b, body=body, capital=0.5)
+            # SG-v4 relational question stems (all in 16k adult/endings vocabularies; kept out of WORDED so small
+            # TinyStories test fixtures stay strictly in-vocab in test_core.py).
+            _rel_qs = (
+                "how does {0} relate to {1}?", "tell me how {0} relates to {1}.",
+                "relative to {1}, where is {0}?", "what is {0}'s relation to {1}?",
+                "how is {0} set relative to {1}?", "in relation to {1}, where does {0} lie?",
+                "describe the link from {1} to {0}.", "what is the relative place of {0} to {1}?",
+            )
+            if len(w.tok) >= 8192 and "relation" in w.tok and "relative" in w.tok and r.random() < 0.40:
+                q_raw = r.choice(_rel_qs).format(q_a, q_b)
+                if len(w.tok.enc(body + q_raw)) <= room_g:
+                    prompt = ask(w, None, q_raw, body=body, capital=0.5)
+                    if len(w.tok.enc(prompt)) > room_g:
+                        prompt = body + q_raw
+                        w.q = (None, (q_a, q_b), q_raw)
+                    else:
+                        w.q = (None, (q_a, q_b), w.q[2])
+                else:
+                    prompt = ask(w, "grid", q_a, q_b, body=body, capital=0.5)
+            else:
+                prompt = ask(w, "grid", q_a, q_b, body=body, capital=0.5)
             answer = true_dir
         if is_long_g:
             w._used_long = True
@@ -6541,6 +7037,9 @@ def t_grid_steps(w):
                  for idx, item in enumerate(edge_items) if isinstance(item[1], tuple)}
 
         q_a_at = mention(w, 0)
+        if q_a_at is None and w.q and w.q[0] is None:
+            m_qa = re.search(rf"(?<![A-Za-z0-9]){re.escape(q_a)}(?![A-Za-z0-9])", w.q[2])
+            q_a_at = m_qa.start() if m_qa else None
         q_a_spot = None
         if q_a_at is not None:
             q_start = len(prompt) - len(w.q[2])
@@ -6591,13 +7090,29 @@ def t_grid_steps(w):
 
         for i in range(hops):
             si, u, v, inv, u_off, v_off, d_specs = by_edge[i]
-            if i in by_bt and bt_delta is not None:
-                si_b, ub, vb, inv_b, u_off_b, v_off_b, d_specs_b = by_bt[i]
-                if si_b < si:
-                    # Deterministic left-to-right DFS: probe dead-end leaf first, see dead end != q_a, backtrack to u!
-                    c_bt = (coords[i][0] + bt_delta[0], coords[i][1] + bt_delta[1])
-                    _emit_grid_hop(si_b, ub, vb, inv_b, u_off_b, v_off_b, d_specs_b, coords[i], c_bt)
-                    _emit_grid_hop(si_b, vb, ub, not inv_b, v_off_b, u_off_b, d_specs_b, c_bt, coords[i])
+            if i in bt_branches:
+                # Deterministic left-to-right multi-branch & 2-hop DFS: visit dead-end branches with first edge < si
+                ordered_bts = sorted(
+                    (by_bt[spec[1]][0], spec) for spec in bt_branches[i] if spec[1] in by_bt and by_bt[spec[1]][0] < si
+                )
+                for _, spec in ordered_bts:
+                    if spec[0] == "bt1":
+                        _, tid, (bdx, bdy) = spec
+                        si_b, ub, vb, inv_b, u_off_b, v_off_b, d_specs_b = by_bt[tid]
+                        c_bt = (coords[i][0] + bdx, coords[i][1] + bdy)
+                        _emit_grid_hop(si_b, ub, vb, inv_b, u_off_b, v_off_b, d_specs_b, coords[i], c_bt)
+                        _emit_grid_hop(si_b, vb, ub, not inv_b, v_off_b, u_off_b, d_specs_b, c_bt, coords[i])
+                    else:
+                        _, t1, d1, t2, d2 = spec
+                        if t1 in by_bt and t2 in by_bt:
+                            si1, u1, v1, inv1, uo1, vo1, ds1 = by_bt[t1]
+                            si2, u2, v2, inv2, uo2, vo2, ds2 = by_bt[t2]
+                            c1 = (coords[i][0] + d1[0], coords[i][1] + d1[1])
+                            c2 = (c1[0] + d2[0], c1[1] + d2[1])
+                            _emit_grid_hop(si1, u1, v1, inv1, uo1, vo1, ds1, coords[i], c1)
+                            _emit_grid_hop(si2, u2, v2, inv2, uo2, vo2, ds2, c1, c2)
+                            _emit_grid_hop(si2, v2, u2, not inv2, vo2, uo2, ds2, c2, c1)
+                            _emit_grid_hop(si1, v1, u1, not inv1, vo1, uo1, ds1, c1, coords[i])
             _emit_grid_hop(si, u, v, inv, u_off, v_off, d_specs, coords[i], coords[i + 1])
             if i == hops - 1:
                 # 100% causally feasible arrival confirmation: ALWAYS read the actual body endpoint `sp_v` first
@@ -6608,6 +7123,8 @@ def t_grid_steps(w):
         dir_thought = true_dir.replace("-", " ")
         steps.append(dir_thought)
         if ask_yn:
+            # Keep 61k-step monotonic polarity invariant (yes -> q_dir_spot, no -> NOWHERE) so bAbI qa17 stays 20/20!
+            # (E239 proved flipping no->q_dir_spot dropped qa17 20/20->13/20 while E237 already had 0 'no' collisions on SG.)
             if not yes:
                 spots.append(NOWHERE)
             else:
@@ -6622,9 +7139,10 @@ def t_grid_steps(w):
             spots.append(NOWHERE)
 
         if all(spots) and fits(len(steps)):
+            # Keep `at=2` ('-') thought supervision (E239/E241 proved dropping it applies unmasked says=0 onto spatial
+            # prompts on 61k checkpoints, driving silent_p0 1%->44%+); multi-branch DFS + phrasing fixes both t0 & t2!
             think(w, steps, spots=spots)
             if "-" in answer and len(w.tok):
-                # Multi-token diagonal (`upper-left`..`lower-right`): supervise token 2 (`left`/`right`) so X-axis never forgets after `upper-`!
                 h_part = answer.split("-", 1)[1]
                 at_h = place(w, answer, answer.index("-") + 1, h_part)
                 if at_h:
