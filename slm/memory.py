@@ -24,6 +24,7 @@ TRITON = os.environ.get("SLM_TRITON", "1") != "0"
 _KERNELS = None  # slm.overlap_kernel once imported (`kernels`), False without Triton
 _TOPK_KERNELS = None  # slm.topk_kernel once imported, False without Triton
 _LEX_KERNELS = None  # slm.lex_kernel once imported, False without Triton
+_WRITE_KERNELS = None  # slm.write_kernel once imported, False without Triton
 
 
 def kernels():
@@ -52,6 +53,19 @@ def _topk_kernels():
             topk_kernel = False
         _TOPK_KERNELS = topk_kernel
     return _TOPK_KERNELS or None
+
+
+def _write_kernels():
+    global _WRITE_KERNELS
+    if not TRITON:
+        return None
+    if _WRITE_KERNELS is None:
+        try:
+            from . import write_kernel
+        except ImportError:
+            write_kernel = False
+        _WRITE_KERNELS = write_kernel
+    return _WRITE_KERNELS or None
 
 
 def _lex_kernels():
@@ -1042,9 +1056,11 @@ class Overlay(nn.Module):
     @exact
     def write_gathered(self, dM, rows, val, slow, v, scale, keep=False):
         """`write`, its read of the overlay a gather and a sum in place of embedding_bag (products and sum in 32 bits or more,
-        as embedding_bag adds them): for the compiled chunk write of training (`SLM.compile_conv`: `quick_write`), where it is
-        a few fused kernels each way, and embedding_bag's backward was 19 launches a chunk on the card (build/es1/es2, 20
-        November). The same numbers to rounding. keep: as `write`'s (the read the same to rounding)."""
+        as embedding_bag adds them): for the compiled chunk write of training (`SLM.compile_conv`: `quick_write`). Uses fused
+        Triton `slm::write_delta_fwd` on fp32 CUDA overlays to fuse back/step/atomic_add without intermediate add buffers."""
+        wk = _write_kernels()
+        if wk is not None and wk.can_triton_write(dM, rows, val, v, scale, slow):
+            return wk.write_delta_triton(dM, rows, val, slow, v, scale, first=False, keep=keep)
         B, K, dv = dM.shape
         laid = dM.reshape(B * K, dv)
         wide_ = torch.promote_types(laid.dtype, torch.float32)
@@ -1074,8 +1090,10 @@ class Overlay(nn.Module):
 
     @exact
     def write_first_gathered(self, dM, rows, val, slow, v, scale, keep=False):
-        """Compiled training `write_first` (`SLM.quick_write_first`): fuses `scale * v * val` + row-vectorized `index_add`
-        (2.9x faster fwd+bwd, 4.9x faster bwd by recomputing `add` instead of saving a ~125 MB tensor; returns a non-view `(B, K, dv)`)."""
+        """Compiled training `write_first` (`SLM.quick_write_first`): fused Triton `slm::write_delta_fwd` on fp32 CUDA overlays."""
+        wk = _write_kernels()
+        if wk is not None and wk.can_triton_write(dM, rows, val, v, scale, slow):
+            return wk.write_delta_triton(dM, rows, val, slow, v, scale, first=True, keep=keep)
         B, K, dv = dM.shape
         back = dM.new_zeros(1)
         step = scale * (v - (back if slow is None else slow + back))
@@ -1086,6 +1104,9 @@ class Overlay(nn.Module):
     @exact
     def write_gathered_ng(self, dM, rows, val, slow, v, scale):
         """In-place no_grad `write_gathered` for checkpoint forward inside `SLM._write_set_pair` (zero `dM` copy)."""
+        wk = _write_kernels()
+        if wk is not None and not torch.is_grad_enabled() and dM.is_contiguous() and wk.can_triton_write(dM, rows, val, v, scale, slow):
+            return wk.write_delta_inplace_ng(dM, rows, val, slow, v, scale, first=False)
         B, K, dv = dM.shape
         laid = dM.reshape(B * K, dv)
         wide_ = torch.promote_types(laid.dtype, torch.float32)
@@ -1098,6 +1119,9 @@ class Overlay(nn.Module):
     @exact
     def write_first_gathered_ng(self, dM, rows, val, slow, v, scale):
         """In-place no_grad `write_first_gathered` for checkpoint forward inside `SLM._write_set_pair` (zero `dM` copy)."""
+        wk = _write_kernels()
+        if wk is not None and not torch.is_grad_enabled() and dM.is_contiguous() and wk.can_triton_write(dM, rows, val, v, scale, slow):
+            return wk.write_delta_inplace_ng(dM, rows, val, slow, v, scale, first=True)
         B, K, dv = dM.shape
         back = dM.new_zeros(1)
         step = scale * (v - (back if slow is None else slow + back))

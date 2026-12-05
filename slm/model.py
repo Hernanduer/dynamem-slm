@@ -3861,9 +3861,10 @@ class SLM(nn.Module):
         torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, 32)
         torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 32)
         kernels()  # (slm/overlap_kernel.py, the read inside a chunk's Triton kernels, imported before anything is traced)
-        from .memory import _lex_kernels, _topk_kernels
+        from .memory import _lex_kernels, _topk_kernels, _write_kernels
         _topk_kernels()
         _lex_kernels()
+        _write_kernels()
         _span_kernels()
         _mhc_kernels()
         _aim_kernels()

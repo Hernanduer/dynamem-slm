@@ -845,6 +845,112 @@ def test_s9_thin_sdpa_packed_cuda_exact_compile_and_memory():
     assert p_base > p_s9 * 1.8, f"expected >1.8x peak reduction, got {p_base/2**20:.1f} vs {p_s9/2**20:.1f} MiB"
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_s11_write_delta_triton_cuda_parity_and_compile():
+    """S-11: fused Triton write_delta_* matches gather+index_add across first/keep/slow/fp32/bf16/int32/M=0,
+    rejects fp16/fp64/bf16 dM, preserves pointer in-place for ng, and compiles fullgraph=True dynamic=True."""
+    import slm.memory as smem
+    from slm import write_kernel
+    from slm.memory import Overlay
+    from slm.model import Config
+
+    dev = "cuda"
+    torch.manual_seed(29)
+    ov = Overlay(Config(d=64, dk=32, dv=64, expand=128, active=8, no_m=True)).to(dev)
+
+    # Reject non-fp32 dM and fp16/fp64 inputs
+    r_ok = torch.zeros(1, 4, 8, device=dev, dtype=torch.int64)
+    w_ok = torch.zeros(1, 4, 8, device=dev)
+    v_ok = torch.zeros(1, 4, 64, device=dev)
+    s_ok = torch.zeros(1, 4, 1, device=dev)
+    for bad_dm in (torch.bfloat16, torch.float16, torch.float64):
+        assert not write_kernel.can_triton_write(torch.zeros(1, 128, 64, device=dev, dtype=bad_dm), r_ok, w_ok, v_ok, s_ok)
+    dm_ok = torch.zeros(1, 128, 64, device=dev)
+    for bad_in in (torch.float16, torch.float64):
+        assert not write_kernel.can_triton_write(dm_ok, r_ok, w_ok.to(bad_in), v_ok, s_ok)
+
+    prev_wk = smem._WRITE_KERNELS
+    try:
+        for first in (False, True):
+            for keep in (False, True):
+                for has_slow in (False, True):
+                    for in_dt in (torch.float32, torch.bfloat16):
+                        B, K, dv, C, A = 2, 128, 64, 16, 8
+                        dM0 = torch.zeros(B, K, dv, device=dev) if first else torch.randn(B, K, dv, device=dev) * 0.2
+                        rows = (torch.randint(0, K, (B, C, A), device=dev) + torch.arange(B, device=dev).view(B, 1, 1) * K)
+                        rows_t = rows.int() if in_dt == torch.bfloat16 else rows
+                        val0 = (torch.rand(B, C, A, device=dev) * (torch.rand(B, C, A, device=dev) > 0.2)).to(in_dt)
+                        v0 = (torch.randn(B, C, dv, device=dev) * 0.3).to(in_dt)
+                        sc0 = (torch.rand(B, C, 1, device=dev) * (torch.rand(B, C, 1, device=dev) > 0.25)).to(in_dt)
+                        sl0 = (torch.randn(B, C, dv, device=dev) * 0.3).to(in_dt) if has_slow else None
+                        gn = torch.randn(B, K, dv, device=dev) * 0.2
+                        gb = torch.randn(B, C, dv, device=dev) * 0.2
+
+                        def _run(use_tri):
+                            smem._WRITE_KERNELS = write_kernel if use_tri else False
+                            dm = dM0.clone().requires_grad_(True)
+                            va = val0.clone().requires_grad_(True)
+                            vv = v0.clone().requires_grad_(True)
+                            sc = sc0.clone().requires_grad_(True)
+                            sl = sl0.clone().requires_grad_(True) if has_slow else None
+                            fn = ov.write_first_gathered if first else ov.write_gathered
+                            o = fn(dm, rows_t if use_tri else rows, va, sl, vv, sc, keep=keep)
+                            nw, bk = o if keep else (o, None)
+                            ((nw * gn).sum() + ((bk * gb).sum() if keep else 0.0)).backward()
+                            return nw, bk, dm.grad, va.grad, vv.grad, sc.grad, (sl.grad if has_slow else None)
+
+                        nr, br, gdm_r, gva_r, gvv_r, gsc_r, gsl_r = _run(False)
+                        nt, bt, gdm_t, gva_t, gvv_t, gsc_t, gsl_t = _run(True)
+                        tf = 2e-5 if in_dt == torch.float32 else 2e-2
+                        tg = 5e-5 if in_dt == torch.float32 else 5e-2
+                        assert (nt - nr).abs().max().item() < tf
+                        if keep:
+                            assert (bt - br).abs().max().item() < tf
+                        assert (gdm_t - gdm_r).abs().max().item() < tg
+                        assert (gva_t - gva_r).abs().max().item() < tg
+                        assert (gvv_t - gvv_r).abs().max().item() < tg
+                        assert (gsc_t - gsc_r).abs().max().item() < tg
+                        if has_slow:
+                            assert (gsl_t - gsl_r).abs().max().item() < tg
+
+        # M=0 edge case
+        smem._WRITE_KERNELS = write_kernel
+        dm0 = torch.randn(2, 128, 64, device=dev, requires_grad=True)
+        n0, b0 = ov.write_gathered(
+            dm0, torch.empty(2, 0, 8, device=dev, dtype=torch.long),
+            torch.empty(2, 0, 8, device=dev), None,
+            torch.empty(2, 0, 64, device=dev), torch.empty(2, 0, 1, device=dev), keep=True,
+        )
+        assert n0.shape == (2, 128, 64) and b0.shape == (2, 0, 64)
+        n0.sum().backward()
+        assert torch.allclose(dm0.grad, torch.ones_like(dm0))
+
+        # In-place ng parity + pointer identity + fullgraph compile FX op check
+        codes = []
+        def _spy(gm, ex):
+            codes.append(str(gm.code))
+            return gm
+        c_g = torch.compile(ov.write_gathered, backend=_spy, fullgraph=True, dynamic=True)
+        c_ng = torch.compile(ov.write_gathered_ng, backend=_spy, fullgraph=True, dynamic=True)
+        dm_a = torch.randn(2, 128, 64, device=dev)
+        rows = torch.randint(0, 128, (2, 16, 8), device=dev) + torch.arange(2, device=dev).view(2, 1, 1) * 128
+        val = torch.rand(2, 16, 8, device=dev)
+        v = torch.randn(2, 16, 64, device=dev) * 0.2
+        sc = torch.rand(2, 16, 1, device=dev)
+        c_g(dm_a, rows, val, None, v, sc, keep=True)
+        with torch.no_grad():
+            dm_b = dm_a.clone()
+            out_ng = c_ng(dm_b, rows, val, None, v, sc)
+            assert out_ng.data_ptr() == dm_b.data_ptr()
+            smem._WRITE_KERNELS = False
+            ref_ng = ov.write_gathered_ng(dm_a.clone(), rows, val, None, v, sc)
+            assert (out_ng - ref_ng).abs().max().item() < 2e-5
+        assert "write_delta_fwd" in codes[0] and "write_delta_inplace_ng" in codes[1]
+    finally:
+        smem._WRITE_KERNELS = prev_wk
+
+
+
 
 
 
