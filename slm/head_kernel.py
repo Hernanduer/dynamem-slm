@@ -20,6 +20,8 @@ def _soft_inplace_kernel(
     yb = tl.load(yb_ptr + row)
     tb = tl.load(tb_ptr + row)
     cb = tl.load(cb_ptr + row).to(tl.float32)
+    ly = tl.load(row_ptr + yb).to(tl.float32)
+    lt = tl.load(row_ptr + tb).to(tl.float32)
 
     m = -float("inf")
     acc = 0.0
@@ -35,10 +37,10 @@ def _soft_inplace_kernel(
         l_sum += tl.sum(tl.where(mask, x, 0.0), axis=0)
         m = nm
     lse = m + tl.log(acc)
-    ly = tl.load(row_ptr + yb).to(tl.float32)
-    lt = tl.load(row_ptr + tb).to(tl.float32)
     tl.store(ce_ptr + row, lse - ly)
     tl.store(tot_ptr + row, (lse - (1.0 - ls) * lt - ls * (l_sum / V) + zloss * lse * lse) * cb)
+    # Wait for every warp's read of row_ptr[yb/tb] before any warp overwrites row_ptr in-place.
+    tl.debug_barrier()
 
     if FOLD and cb == 0.0:
         z = tl.zeros((BLOCK_V,), dtype=logits_ptr.dtype.element_ty)

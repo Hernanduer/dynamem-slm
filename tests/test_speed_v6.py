@@ -520,4 +520,30 @@ def test_span_shared_retained_graph_second_backward():
     gc.collect()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton head kernel")
+def test_soft_inplace_no_warp_race_regression():
+    """B-7: _soft_inplace_kernel must not overwrite row_ptr[yb/tb] before ly/lt loads finish (cb==0 and cb>0)."""
+    import slm.head as shead
+
+    torch.manual_seed(0)
+    dev = "cuda"
+    table = torch.randn(16720, 80, device=dev, requires_grad=True)
+    proj = torch.randn(256, 80, device=dev, requires_grad=True)
+    h = torch.randn(4096, 256, device=dev) * 0.02
+    y = torch.randint(0, 16720, (4096,), device=dev)
+    c0 = torch.zeros(4096, device=dev)
+    c1 = torch.full((4096,), 1.0 / 4096, device=dev)
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        _, ce_ref = shead._Head.apply(h.detach(), table.detach(), proj.detach(), y, y, c0, 2048, 0.0, 0.0)
+    for _ in range(10):
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            _, ce_z = shead._Head.apply(h, table, proj, y, y, c0, 2048, 0.0, 0.0)
+        assert torch.equal(ce_z, ce_ref), f"cb==0 race: max diff {(ce_z - ce_ref).abs().max().item()}"
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            tot_t, ce_t = shead._Head.apply(h, table, proj, y, y, c1, 2048, 0.0, 0.0)
+        assert torch.equal(ce_t, ce_ref), f"cb>0 race: max diff {(ce_t - ce_ref).abs().max().item()}"
+        assert (tot_t - (ce_ref * c1).sum()).abs().item() < 1e-4
+
+
+
 
