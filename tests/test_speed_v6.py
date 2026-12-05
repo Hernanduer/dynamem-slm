@@ -1017,6 +1017,104 @@ def test_v6_int32_overlay_indices_cuda_parity():
     assert torch.isfinite(nearby_rows_scatter_heads(ov, (qih32, qvh), cut)).all()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_b8_b9_write_sets_mixed_n_reentrant_and_dval_race_cuda():
+    """B-8/B-9 regression: (1) write_delta_bwd has no intra-CTA dval warp race across (A,dv) repeats
+    and back-only grads; (2) compiled write_sets handles mixed n=1,2,3 (incl. pad1) with no CheckpointError,
+    activates no_grad forward + grad backward, matches eager fp32 grads, and supports frozen embeddings."""
+    import slm.memory as smem
+    from slm import write_kernel as wk
+    from slm.memory import Overlay
+    from slm.model import Config, SLM
+    from slm.tok import PAD
+
+    dev = "cuda"
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    prev_wk = smem._WRITE_KERNELS
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        # B-9: repeat dval checks for BLOCK_A==A (8,32) and d=256 (32,128) + HAS_GN=False back-only grad
+        torch.manual_seed(51)
+        for A, dv in ((8, 32), (32, 128)):
+            ov = Overlay(Config(d=64, dk=32, dv=dv, expand=128, active=A, no_m=True)).to(dev)
+            B, K, C = 2, 128, 32
+            dm0 = torch.randn(B, K, dv, device=dev) * 0.2
+            rows = torch.randint(0, K, (B, C, A), device=dev) + torch.arange(B, device=dev).view(B, 1, 1) * K
+            val0 = torch.rand(B, C, A, device=dev)
+            v0 = torch.randn(B, C, dv, device=dev) * 0.3
+            sc0 = torch.rand(B, C, 1, device=dev)
+            gn = torch.randn(B, K, dv, device=dev) * 0.2
+            gb = torch.randn(B, C, dv, device=dev) * 0.2
+            smem._WRITE_KERNELS = False
+            dm_r = dm0.clone().requires_grad_(True); va_r = val0.clone().requires_grad_(True)
+            v_r = v0.clone().requires_grad_(True); s_r = sc0.clone().requires_grad_(True)
+            nr, br = ov.write_gathered(dm_r, rows, va_r, None, v_r, s_r, keep=True)
+            ((nr * gn).sum() + (br * gb).sum()).backward()
+            va_br = val0.clone().requires_grad_(True); dm_br = dm0.clone().requires_grad_(True)
+            _, bbr = ov.write_gathered(dm_br, rows, va_br, None, v0, sc0, keep=True)
+            (bbr * gb).sum().backward()
+
+            smem._WRITE_KERNELS = wk
+            for _ in range(8):
+                dm_t = dm0.clone().requires_grad_(True); va_t = val0.clone().requires_grad_(True)
+                v_t = v0.clone().requires_grad_(True); s_t = sc0.clone().requires_grad_(True)
+                nt, bt = wk.write_delta_triton(dm_t, rows, va_t, None, v_t, s_t, first=False, keep=True)
+                ((nt * gn).sum() + (bt * gb).sum()).backward()
+                assert (va_t.grad - va_r.grad).abs().max().item() < 5e-6
+                assert (dm_t.grad - dm_r.grad).abs().max().item() < 5e-6
+            va_b = val0.clone().requires_grad_(True); dm_b = dm0.clone().requires_grad_(True)
+            _, bb = wk.write_delta_triton(dm_b, rows, va_b, None, v0, sc0, first=False, keep=True)
+            (bb * gb).sum().backward()
+            assert (va_b.grad - va_br.grad).abs().max().item() < 5e-6
+            assert (dm_b.grad - dm_br.grad).abs().max().item() < 5e-6
+
+        # B-8: mixed n=1,2,3 (incl. singleton pad1) compiled write_sets w/ 1 & 2 sweeps + frozen-emb fallback
+        torch.manual_seed(11)
+        cfg = Config(d=64, n_head=4, head=16, kv_heads=2, mlp=128, n_pre=2, n_loop=3, max_loops=3,
+                     chunk=32, dk=32, dv=32, expand=128, active=8, words=64, dw=32, small_emb=True,
+                     feed=True, slots=2, anchor=True, v_res=True, attn_gate=True, pre_canon=True,
+                     retro_bind=32, retro_heads=1, mem_read_heads=2, no_m=True)
+        m = SLM(cfg).to(dev).train()
+        m.mem.half = True; m.mem.fast_crowd = True; m.mem.fast_near = True
+        sh = torch.full((7, 1, 96), PAD, device=dev, dtype=torch.long)
+        sh[0:4, 0, :28] = torch.randint(4, 200, (4, 28), device=dev)
+        sh[4:6, 0, :60] = torch.randint(4, 200, (2, 60), device=dev)
+        sh[6:7, 0, :90] = torch.randint(4, 200, (1, 90), device=dev)
+        used = [1, 1, 1, 1, 2, 2, 3]
+        go = torch.randn(7, 1, 128, 32, device=dev) * 0.2
+
+        m.zero_grad(set_to_none=True); sp_r = []
+        o_r = m.write_sets(sh, sweeps=2, spent=sp_r, used=used)
+        ((o_r * go).sum() + sum(sp_r) * 1e-3).backward()
+        g_r = {k: p.grad.detach().clone() for k, p in m.named_parameters() if p.grad is not None}
+
+        m.compile_conv(workers=1, rows=True, coda=True)
+        modes = []
+        orig = m._write_set_pair
+        def _spy(idx, x_emb, sweeps, use_compiled=True):
+            modes.append(torch.is_grad_enabled())
+            return orig(idx, x_emb, sweeps, use_compiled)
+        m._write_set_pair = _spy
+        m.zero_grad(set_to_none=True); sp_t = []
+        o_t = m.write_sets(sh, sweeps=2, spent=sp_t, used=used)
+        ((o_t * go).sum() + sum(sp_t) * 1e-3).backward()
+        assert modes == [False, False, False, True, True, True]
+        assert (o_t - o_r).abs().max().item() < 2e-6
+        assert max((p.grad - g_r[k]).abs().max().item() for k, p in m.named_parameters() if k in g_r) < 1e-4
+
+        for p in (m.emb.weight, m.vocab, m.word.weight):
+            p.requires_grad_(False)
+        m.zero_grad(set_to_none=True); sp_f = []
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            o_f = m.write_sets(sh, sweeps=1, spent=sp_f, used=used)
+            ((o_f.float() * go).sum() + sum(sp_f).float() * 1e-3).backward()
+        assert m.loop[0].qkv.weight.grad is not None and torch.isfinite(m.loop[0].qkv.weight.grad).all()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+        smem._WRITE_KERNELS = prev_wk
+
+
+
 
 
 

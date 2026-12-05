@@ -948,12 +948,16 @@ class SLM(nn.Module):
         return rows, val_z, v, scale, sp, slow
 
     def _sheet_encode_ng(self, x_emb, valid, cis, cis_r=None):
-        """Dedicated no_grad entry point for `_sheet_encode` (avoids grad-mode collision inside `use_reentrant=False` ckpt)."""
+        """Dedicated no_grad entry point for `_sheet_encode` (main-thread forward inside `use_reentrant=True` ckpt)."""
         return self._sheet_encode(x_emb, valid, cis, cis_r)
 
-    def _write_set_pair(self, idx, x_emb, sweeps):
-        """Checkpoint-friendly `write_set`: embeds outside checkpoint (swap-safe), uses compiled 1-head encoder + gathered writes when available."""
-        if self.c.expand and self.quick_sheet_enc is not None:
+    def _write_set_pair(self, idx, x_emb, sweeps, use_compiled=True):
+        """Checkpoint-friendly `write_set`: embeds outside checkpoint (swap-safe).
+        Under `use_reentrant=True` checkpointing, forward runs in `no_grad` on the main thread
+        (`quick_sheet_enc_ng` + in-place `write_*_ng`, zero `dM` copies) and backward recomputes with
+        `grad` on the autograd worker thread (`quick_sheet_enc` + `quick_write*`), avoiding Dynamo's
+        main-vs-worker `num_threads` recompile mismatch (`CheckpointError` under `use_reentrant=False`)."""
+        if use_compiled and self.c.expand and self.quick_sheet_enc is not None:
             grad_on = torch.is_grad_enabled()
             T, dev = idx.shape[1], idx.device
             cis = rope(0, T, self.c.hd, dev)
@@ -967,11 +971,13 @@ class SLM(nn.Module):
             if grad_on:
                 wfn0 = self.quick_write_first if self.quick_write_first is not None else self.mem.write_first_gathered
                 wfn = self.quick_write if self.quick_write is not None else self.mem.write_gathered
+                for si, s in enumerate(list(range(n)) * sweeps):
+                    dM = (wfn0 if si == 0 else wfn)(dM, *plan[s], keep=False)
             else:
                 wfn0 = self.quick_write_first_ng if self.quick_write_first_ng is not None else self.mem.write_first_gathered_ng
                 wfn = self.quick_write_ng if self.quick_write_ng is not None else self.mem.write_gathered_ng
-            for si, s in enumerate(list(range(n)) * sweeps):
-                dM = (wfn0 if si == 0 else wfn)(dM, *plan[s])
+                for si, s in enumerate(list(range(n)) * sweeps):
+                    dM = (wfn0 if si == 0 else wfn)(dM, *plan[s])
             return dM, sp
         local_spent = []
         dM = self.write_set(idx, sweeps, local_spent, x_emb=x_emb, allow_compile=False)
@@ -1001,7 +1007,14 @@ class SLM(nn.Module):
                 inp = torch.cat((sub, sub.new_full((1, sub.shape[1]), PAD)), 0) if pad1 else sub
                 if ckpt_sheets:
                     x_emb = F.embedding(inp, self.table(read=True))
-                    got, sp = _grad_ckpt(self._write_set_pair, inp, x_emb, sweeps, use_reentrant=False)
+                    # Reentrant ckpt runs forward in no_grad (activates quick_sheet_enc_ng + in-place write_*_ng)
+                    # and backward in enable_grad on the autograd worker thread without use_reentrant=False's
+                    # forward-vs-recompute saved-tensor-count check colliding with Dynamo's num_threads guard (B-8).
+                    use_re = bool(self.c.expand and self.quick_sheet_enc is not None and x_emb.requires_grad)
+                    if use_re:
+                        got, sp = _grad_ckpt(self._write_set_pair, inp, x_emb, sweeps, True, use_reentrant=True, preserve_rng_state=False)
+                    else:
+                        got, sp = _grad_ckpt(self._write_set_pair, inp, x_emb, sweeps, False, use_reentrant=False)
                     if spent is not None:
                         spent.append(sp)
                 else:

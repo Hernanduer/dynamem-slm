@@ -156,10 +156,10 @@ def _write_bwd_kernel(
             w = tl.load(val_ptr + m * stride_vm + ai, mask=am, other=0.0).to(tl.float32)
             gn = tl.load(gn_ptr + r[:, None] * DV + di[None, :], mask=am[:, None] & dm[None, :], other=0.0).to(tl.float32)
             d_step += tl.sum(gn * w[:, None], axis=0)
-            if NEED_VAL:
+            if FIRST and NEED_VAL:
                 dva = tl.sum(gn * step[None, :], axis=1)
                 tl.store(dval_ptr + m * stride_vm + ai, dva.to(dval_ptr.dtype.element_ty), mask=am)
-    elif NEED_VAL:
+    elif FIRST and NEED_VAL:
         for a0 in range(0, A, BLOCK_A):
             ai = a0 + tl.arange(0, BLOCK_A)
             am = ai < A
@@ -188,9 +188,12 @@ def _write_bwd_kernel(
             w = tl.load(val_ptr + m * stride_vm + ai, mask=am, other=0.0).to(tl.float32)
             if NEED_VAL:
                 dm_r = tl.load(dm_ptr + r[:, None] * DV + di[None, :], mask=am[:, None] & dm[None, :], other=0.0).to(tl.float32)
-                dvb = tl.sum(dm_r * d_back[None, :], axis=1)
-                prev = tl.load(dval_ptr + m * stride_vm + ai, mask=am, other=0.0).to(tl.float32)
-                tl.store(dval_ptr + m * stride_vm + ai, (prev + dvb).to(dval_ptr.dtype.element_ty), mask=am)
+                contrib = dm_r * d_back[None, :]
+                if HAS_GN:
+                    gn = tl.load(gn_ptr + r[:, None] * DV + di[None, :], mask=am[:, None] & dm[None, :], other=0.0).to(tl.float32)
+                    contrib = contrib + gn * step[None, :]
+                dv_tot = tl.sum(contrib, axis=1)
+                tl.store(dval_ptr + m * stride_vm + ai, dv_tot.to(dval_ptr.dtype.element_ty), mask=am)
             if NEED_DM:
                 nz = am & (w != 0.0)
                 tl.atomic_add(ddm_ptr + r[:, None] * DV + di[None, :], w[:, None] * d_back[None, :], mask=nz[:, None] & dm[None, :])
@@ -282,12 +285,7 @@ def _write_delta_bwd_op(
             ddm = dM.new_empty(1)
     C, A = rows.shape[1], rows.shape[2]
     M = B * C
-    if need_val:
-        dval_f32 = torch.empty(val.shape, dtype=torch.float32, device=val.device) if (not first and val.dtype != torch.float32) else None
-        dval = dval_f32 if dval_f32 is not None else torch.empty_like(val)
-    else:
-        dval_f32 = None
-        dval = val.new_empty(1)
+    dval = torch.empty_like(val) if need_val else val.new_empty(1)
     dslow = torch.empty_like(slow) if (need_slow and has_slow) else slow.new_empty(1)
     dv_out = torch.empty_like(v) if need_v else v.new_empty(1)
     dscale = torch.empty_like(scale) if need_scale else scale.new_empty(1)
@@ -318,8 +316,6 @@ def _write_delta_bwd_op(
         NEED_DM=need_dm, NEED_VAL=need_val, NEED_SLOW=(need_slow and has_slow), NEED_V=need_v, NEED_SCALE=need_scale,
         num_warps=warps,
     )
-    if dval_f32 is not None:
-        dval = dval_f32.to(val.dtype)
     return ddm, dval, dslow, dv_out, dscale
 
 
