@@ -3836,8 +3836,11 @@ def _oow_pad_budget(w, core_toks, allow_oow=True, oow_prob=0.68):
     c_ev = (pos + core_toks + 1) // chunk
     oow_min = (c_ev + 2) * chunk - pos + 20
     # Throughput-preserving multi-scale OOW budget: compact <=780 on L=1024; on L>=2048 keep 65% standard
-    # (<=1040) so short-task turn density stays high, plus 25% medium (<=2400) and 10% ultra-long (<=6400).
-    hi_std = min(1040 if w.left >= 1200 else 780, w.left - 84)
+    # (<=1040 for chunk<=256, scaled to 3*chunk+64 for chunk>=512 so oow_min=(c_ev+2)*chunk-pos+20 is feasible!)
+    # plus 25% medium (<=2400) and 10% ultra-long (<=6400). Bit-exact unchanged for chunk in {128, 256}.
+    std_big = max(1040, 3 * chunk + 64)
+    std_sm = max(780, 2 * chunk + 256)
+    hi_std = min(std_big if w.left >= std_big + 160 else std_sm, w.left - 84)
     if allow_oow and hi_std >= oow_min and r.random() < oow_prob:
         u_len = r.random() if w.left >= 1600 else 1.0
         if u_len < 0.10 and w.left >= 2800:
@@ -3845,15 +3848,15 @@ def _oow_pad_budget(w, core_toks, allow_oow=True, oow_prob=0.68):
             hi_u = min(6400, w.left - 84)
             target = r.randint(lo_u, max(lo_u, hi_u))
             return True, max(0, target - core_toks), min(target + 100, w.left - 64)
-        if u_len < 0.35 and w.left >= 1600:
-            lo_m = max(oow_min, 1040)
+        if u_len < 0.35 and w.left >= max(1600, std_big + 200):
+            lo_m = max(oow_min, std_big)
             hi_m = min(2400, w.left - 84)
             target = r.randint(lo_m, max(lo_m, hi_m))
             return True, max(0, target - core_toks), min(target + 100, w.left - 64)
-        cap_extra = (2 * chunk) if (w.left >= 1200 and r.random() < 0.42) else chunk
+        cap_extra = (2 * chunk) if (w.left >= std_big + 160 and r.random() < 0.42) else chunk
         extra = r.randint(0, min(cap_extra, max(0, hi_std - oow_min)))
         target = min(hi_std, oow_min + extra)
-        return True, max(0, target - core_toks), min(1140, w.left - 64)
+        return True, max(0, target - core_toks), min(std_big + 100, w.left - 64)
     lo_c = chunk + 20
     hi_c = inwin_max - 12
     if hi_c < lo_c or hi_c <= core_toks:
@@ -3876,7 +3879,9 @@ def _wrap_long_sents(w, core_sents, q_toks_est=24, avoid=(), allow_oow=True, oow
     # Decide OOW vs in-window headroom BEFORE adding any `pre`/`inter` filler so `allow_oow=False` can NEVER overflow `inwin_max`!
     c_ev_raw = (pos + raw_core + 1) // chunk
     oow_min_raw = (c_ev_raw + 2) * chunk - pos + 20
-    hi_oow_raw = min(1040 if w.left >= 1200 else 780, w.left - 84)
+    std_big_raw = max(1040, 3 * chunk + 64)
+    std_sm_raw = max(780, 2 * chunk + 256)
+    hi_oow_raw = min(std_big_raw if w.left >= std_big_raw + 160 else std_sm_raw, w.left - 84)
     can_oow = bool(allow_oow and hi_oow_raw >= oow_min_raw)
     if not can_oow and inwin_max < max(chunk + 16, raw_core + q_toks_est + 28):
         # Not enough in-window headroom at this chunk offset -> leave turn unwrapped so pointers stay 100% in-window!
@@ -7664,7 +7669,9 @@ def _load_race_mc():
     if _RACE_MC_CACHE is not None:
         return _RACE_MC_CACHE
     cands = (
+        Path(__file__).resolve().parent.parent / "data/mix10b-src/clean-race_reading_comprehension-train.txt",
         Path(__file__).resolve().parent.parent / "data/mix7-src/race-train.txt",
+        Path("/home/lucas/agents/slm/data/mix10b-src/clean-race_reading_comprehension-train.txt"),
         Path("/home/lucas/agents/slm/data/mix7-src/race-train.txt"),
     )
     src = next((p for p in cands if p.exists()), None)

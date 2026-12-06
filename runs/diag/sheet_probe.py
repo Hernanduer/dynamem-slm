@@ -23,7 +23,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-ROOT = Path("/home/lucas/agents/slm")
+ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "build/wt-main") not in sys.path and not Path("slm").is_dir():
     sys.path.insert(0, str(ROOT / "build/wt-main"))
 
