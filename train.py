@@ -339,7 +339,7 @@ def fits(opt, saved):
         return "it holds AdamW's state alone (a checkpoint from before the design)"
     for o, s in zip(opt.opts, saved):
         name = type(o).__name__
-        if not all(set(g) == set(o.param_groups[0]) for g in s["param_groups"]):
+        if not all(set(g) - {"lr_scale"} == set(o.param_groups[0]) - {"lr_scale"} for g in s["param_groups"]):
             return f"its {name}'s groups are not a {name}'s"
         sizes, held = [len(g["params"]) for g in o.param_groups], [len(g["params"]) for g in s["param_groups"]]
         if sizes != held:
@@ -373,7 +373,7 @@ def carry_partial(opt, saved, names, saved_names=None):
     _NEW = ("step_dx.", "aimed_mid", "ares_", "aim_span.", "aim_vis.")
     carried, built = 0, []
     for oi, (o, s) in enumerate(zip(opt.opts, saved)):
-        if not all(set(g) == set(o.param_groups[0]) for g in s["param_groups"]):
+        if not all(set(g) - {"lr_scale"} == set(o.param_groups[0]) - {"lr_scale"} for g in s["param_groups"]):
             return 0
         if len(o.param_groups) != len(s["param_groups"]):
             return 0
