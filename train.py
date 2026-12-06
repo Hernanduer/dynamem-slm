@@ -434,12 +434,16 @@ def save_swa(model, swa_sum, swa_n, folder, **extra):
         torch.save({"words": model.tok.words, "vectors": avg["vocab"]}, folder / "vocab.pt")
 
 
-def wsd(step, steps, fall, floor=0.05):
-    """The learning rate's factor after the warm-up: 1 until the last `fall` steps of `steps`, then a line down to `floor` at
-    step `steps` (the user's design: "lr stays stable through stage 1 and stage 2 and only decays in final 20% of stage 2";
-    D164, 21 November: the last 4,000 of 26,000 steps, from 2e-3 to 1e-4. Until then a share of the steps, down to 0.1)."""
+def wsd(step, steps, fall, floor=0.05, cosine=False):
+    """The learning rate's factor after the warm-up: 1 until the last `fall` steps of `steps`, then a line (or cosine
+    when `cosine=True`) down to `floor` at step `steps` (the user's design: "lr stays stable through stage 1 and stage 2
+    and only decays in final 20% of stage 2"; D164, 21 November: the last 4,000 of 26,000 steps, from 2e-3 to 1e-4)."""
     start = steps - fall
-    return 1.0 if fall <= 0 or step <= start else max(floor, floor + (1 - floor) * (steps - step) / fall)
+    if fall <= 0 or step <= start:
+        return 1.0
+    t = min(1.0, max(0.0, (step - start) / fall))
+    frac = 0.5 * (1.0 + math.cos(math.pi * t)) if cosine else (1.0 - t)
+    return max(floor, floor + (1.0 - floor) * frac)
 
 
 def curriculum(step, first, p_seq):
@@ -494,10 +498,12 @@ def main(argv=None, carried=None):
     ap.add_argument("--batch-tokens", type=int, default=None, help="tokens per batch (default: 24576 locally, 49152 with --colab)")
     ap.add_argument("--lens", type=int, nargs="+", default=[512, 1024, 2048, 4096],
                     help="conversation lengths in tokens, one drawn per batch; multiples of the chunk size")
-    ap.add_argument("--lr", type=float, default=None, help="learning rate (default: 2e-3; unscaled under --colab per D218)")
+    ap.add_argument("--lr", type=float, default=None, help="learning rate for Muon (and AdamW unless --lr-adam is set; default: 2e-3, unscaled under --colab per D218)")
+    ap.add_argument("--lr-adam", type=float, default=None, help="optional decoupled peak learning rate for AdamW param groups (default: match --lr)")
     ap.add_argument("--warmup", type=int, help="steps of the learning rate's warm-up. Default: 500; 100 for a fine-tune (--resume without "
                                                "--start-step), which starts a fresh optimizer")
     ap.add_argument("--wd", type=float, default=0.05)
+    ap.add_argument("--wd-muon", type=float, default=None, help="optional decoupled weight decay for Muon hidden matrices (default: match --wd)")
     ap.add_argument("--ctx-weight", type=float, default=0.1, help="loss weight on tokens the model only reads")
     ap.add_argument("--far-weight", type=float, default=4.0, help="loss weight on answers only the overlay can supply")
     ap.add_argument("--oow-weight", type=float, default=0.0,
@@ -628,6 +634,7 @@ def main(argv=None, carried=None):
                                              "Default: 2/13 of --steps (4,000 of 26,000, D164); a fine-tune's, the last 20%% of its "
                                              "--steps. 0: no fall")
     ap.add_argument("--floor", type=float, default=0.05, help="the rate's factor at the last step of the fall (D164: 2e-3 to 1e-4)")
+    ap.add_argument("--cosine-fall", action="store_true", help="use half-cosine instead of linear decay over the last --fall steps")
     ap.add_argument("--flex", action=argparse.BooleanOptionalAction, default=True,
                     help="with --reach: the first stage keeps a chain of thought whole up to --reach passes where it used to be cut, drawn "
                          "again or left out past 7; its problems stay small (slm.tasks.FIT; the user, 19 November: the first stage's cap is "
@@ -1213,12 +1220,17 @@ def main(argv=None, carried=None):
     rest_np = [(name, p) for name, p in model.named_parameters() if p.ndim < 2 or name == "vocab"]
     decay, rest = [p for _, p in decay_np], [p for _, p in rest_np]
     opt_names = [[[n for n, _ in decay_np], [n for n, _ in rest_np]], [[n for n, _ in hidden]]]
-    opt = torch.optim.AdamW([{"params": decay, "weight_decay": a.wd}, {"params": rest, "weight_decay": 0.0}],
-                            lr=a.lr, betas=(0.9, 0.95), fused=dev == "cuda")
+    lr_adam = a.lr if a.lr_adam is None else a.lr_adam
+    wd_muon = a.wd if a.wd_muon is None else a.wd_muon
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": a.wd, "lr_scale": lr_adam / a.lr if a.lr else 1.0},
+                             {"params": rest, "weight_decay": 0.0, "lr_scale": lr_adam / a.lr if a.lr else 1.0}],
+                            lr=lr_adam, betas=(0.9, 0.95), fused=dev == "cuda")
     assert hidden and all(p.ndim == 2 for _, p in hidden)
-    muon = dict(lr=a.lr, weight_decay=a.wd, adjust_lr_fn="match_rms_adamw")
+    muon = dict(lr=a.lr, weight_decay=wd_muon, adjust_lr_fn="match_rms_adamw")
     opt = Both(opt, Muon([p for _, p in hidden], compiled=a.compile_muon and dev == "cuda" and a.compile != "off", **muon) if a.muon_fused else
                torch.optim.Muon([p for _, p in hidden], **muon))  # (--muon-fused: torch's step in few launches)
+    if a.lr_adam is not None or a.wd_muon is not None or a.cosine_fall:
+        print(f"decoupled opt: lr_muon={a.lr:g} lr_adam={lr_adam:g} wd_muon={wd_muon:g} wd_adam={a.wd:g} cosine={a.cosine_fall}", flush=True)
     # The optimizer's running averages, where the run that saved the checkpoint left them beside it: a run carried on (--start-step)
     # takes them at its step; a second stage (--carry-optim) the first stage's as it ended, at the checkpoint's step (20 November:
     # until then it began with empty averages, no momentum and a fresh warm-up; a review of that day, part 1, item 2). Either way
@@ -1478,9 +1490,9 @@ def main(argv=None, carried=None):
                 calm = None
             # the warm-up, or the ease back in of a run carried on without its optimizer's state (above)
             ramp = min(1.0, (step - a.start_step) / ease) if ease else min(1.0, step / warm) if warm else 1.0
-            lr = a.lr * min(ramp, wsd(step, a.steps, fall, a.floor))
+            lr = a.lr * min(ramp, wsd(step, a.steps, fall, a.floor, cosine=a.cosine_fall))
             for group in opt.param_groups:
-                group["lr"] = lr
+                group["lr"] = lr * group.get("lr_scale", 1.0)
             # Curriculum, for a fresh model: every token loops for the first 40% of the first stage, so the loop learns to be
             # useful; then sequences that obey the halt gate are phased in until 70% of it (`curriculum`).
             fresh = not tune  # a run carried on keeps its curriculum; a new run on old weights (a fine-tune, carried on or not) has none
