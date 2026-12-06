@@ -3742,6 +3742,10 @@ T4_KIN_STEP = {
     ("father", "granddaughter"): "daughter", ("mother", "granddaughter"): "daughter",
     ("grandfather", "son"): "father", ("grandmother", "son"): "father",
     ("grandfather", "daughter"): "mother", ("grandmother", "daughter"): "mother",
+    ("nephew", "grandfather"): "father", ("niece", "grandfather"): "father",
+    ("nephew", "grandmother"): "mother", ("niece", "grandmother"): "mother",
+    ("husband", "father-in-law"): "father", ("wife", "father-in-law"): "father",
+    ("husband", "mother-in-law"): "mother", ("wife", "mother-in-law"): "mother",
 }
 
 
@@ -5844,16 +5848,22 @@ def t_world_track(w):
         spare = list(items[it_idx:])
         touched = set()
         if big and len(w.tok):
-            n_ops = 0 if r.random() < 0.14 else (r.randint(6, 12) if r.random() < 0.48 else r.randint(1, 5))
+            if w.training and REACH > STEPS:
+                n_ops = 0 if r.random() < 0.12 else (r.randint(7, 15) if r.random() < 0.56 else r.randint(1, 6))
+            else:
+                n_ops = 0 if r.random() < 0.14 else (r.randint(6, 12) if r.random() < 0.48 else r.randint(1, 5))
         else:
             n_ops = 0 if r.random() < 0.18 else (r.randint(1, 7) if big else r.randint(1, 5))
+        allow_wipe = (not (w.training and big and n_ops >= 5 and REACH > STEPS)) or (r.random() < 0.30)
         for _ in range(n_ops):
             non_empty = [k for k in keys if state[k]]
             choices = []
             if spare:
                 choices.extend(("put", "put"))
             if non_empty:
-                choices.extend(("move", "move", "remove", "remove", "empty"))
+                choices.extend(("move", "move", "remove", "remove"))
+                if allow_wipe:
+                    choices.append("empty")
             if not choices:
                 break
             op = r.choice(choices)
@@ -6136,9 +6146,17 @@ def t_world_track(w):
             empty_all = [kk for kk in keys if not state[kk]]
             multi3 = [kk for kk in keys if len(state[kk]) >= 3]
             pick_roll = r.random()
-            if not want_oow_b and empty_all and pick_roll < 0.24:
-                if n_ops >= 1 and emptied_by_op and r.random() < 0.45:
-                    k = r.choice(emptied_by_op)
+            em_p = 0.28 if (w.training and big and REACH > STEPS) else 0.24
+            if not want_oow_b and empty_all and pick_roll < em_p:
+                if n_ops >= 1 and emptied_by_op and r.random() < (0.65 if (w.training and big and REACH > STEPS) else 0.45):
+                    rem_m3 = [kk for kk in emptied_by_op if sum(1 for e in rem_hist[kk] if e[0].startswith("not ")) >= 3]
+                    rem_m2 = [kk for kk in emptied_by_op if sum(1 for e in rem_hist[kk] if e[0].startswith("not ")) >= 2]
+                    if w.training and big and REACH > STEPS and rem_m3 and r.random() < 0.65:
+                        k = r.choice(rem_m3)
+                    elif w.training and big and REACH > STEPS and rem_m2 and r.random() < 0.65:
+                        k = r.choice(rem_m2)
+                    else:
+                        k = r.choice(emptied_by_op)
                 else:
                     k = r.choice(empty_all)
             elif multi3 and pick_roll < (0.58 if n_ops == 0 else 0.48):
@@ -6149,9 +6167,13 @@ def t_world_track(w):
                     k = r.choice(m3_pr)
                 else:
                     k = r.choice(m3_t) if (m3_t and r.random() < 0.60) else r.choice(multi3)
-            elif n_ops >= 1 and part_rem and pick_roll < 0.72:
+            elif n_ops >= 1 and part_rem and pick_roll < 0.76:
+                heavy_pr = [kk for kk in part_rem if sum(1 for e in rem_hist[kk] if e[0].startswith("not ")) >= 2]
                 multi_pr = [kk for kk in part_rem if len(state[kk]) >= 2]
-                k = r.choice(multi_pr) if (multi_pr and r.random() < 0.60) else r.choice(part_rem)
+                if w.training and big and REACH > STEPS and heavy_pr and r.random() < 0.55:
+                    k = r.choice(heavy_pr)
+                else:
+                    k = r.choice(multi_pr) if (multi_pr and r.random() < 0.60) else r.choice(part_rem)
             elif n_ops >= 1 and empty_filled and pick_roll < 0.84:
                 k = r.choice(empty_filled)
             elif n_ops >= 1 and untouched_ne and pick_roll < 0.92:
@@ -6179,7 +6201,7 @@ def t_world_track(w):
                 return (sp0[0], sp1[1]) if (sp0 and sp1 and sp0[0] <= sp1[1]) else sp0
 
             held_items = sorted(state[k], key=lambda x: x[0])
-            rems = rem_hist[k][-5:] if (REACH > STEPS and len(rem_hist[k]) >= 3) else rem_hist[k][-2:]
+            rems = rem_hist[k][-7:] if (REACH > STEPS and len(rem_hist[k]) >= 3) else rem_hist[k][-2:]
             if not held_items:
                 le = last_empty[k]
                 answer = "nothing"
@@ -7195,10 +7217,25 @@ def t_rel_compose(w):
         two = f"{low[0]} {low[1]}"
         return two if len(w.tok.enc(two)) <= SLOTS else low[0]
 
+    _cl_keep_p = {
+        "nephew": 1.0, "niece": 1.0, "grandson": 1.0, "granddaughter": 1.0,
+        "son-in-law": 0.85, "daughter-in-law": 0.85, "father-in-law": 0.85, "mother-in-law": 0.85,
+        "husband": 0.55, "wife": 0.55,
+        "uncle": 0.36, "aunt": 0.36,
+        "father": 0.42, "mother": 0.42, "son": 0.40, "daughter": 0.42, "brother": 0.40, "sister": 0.38,
+        "grandfather": 0.22, "grandmother": 0.22,
+    }
+    _cl_tries = 0
     while True:
+        _cl_tries += 1
         max_h = min(15, (REACH - 2) // 2) if REACH > STEPS else 3
         if not len(w.tok):
             hops = 2
+        elif SPLIT != "held" and w.training and REACH >= 32 and room >= 150 and max_h >= 12:
+            hops = r.choices((2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12),
+                             (11, 12, 12, 11, 11, 10, 10, 9, 8, 3, 3))[0]
+        elif SPLIT != "held" and w.training and room >= 150 and REACH > STEPS and max_h >= 10:
+            hops = r.choices((2, 3, 4, 5, 6, 7, 8, 9, 10), (12, 13, 13, 12, 11, 10, 10, 10, 9))[0]
         elif REACH >= 32 and room >= 150 and max_h >= 12:
             hops = r.choices((2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12),
                              (20, 22, 18, 13, 9, 6, 4, 3, 2, 2, 1))[0]
@@ -7274,10 +7311,10 @@ def t_rel_compose(w):
                     e_next, r_next = r.choice(inlaw_c)
                 else:
                     pool_f = plain_c or cands
-                    non_grand = [(e, nxt) for e, nxt in pool_f if not nxt.startswith("grand")]
-                    grand_c = [(e, nxt) for e, nxt in pool_f if nxt.startswith("grand")]
+                    non_grand = [(e, nxt) for e, nxt in pool_f if nxt not in ("grandfather", "grandmother")]
+                    grand_c = [(e, nxt) for e, nxt in pool_f if nxt in ("grandfather", "grandmother")]
                     if non_grand and grand_c:
-                        e_next, r_next = r.choice(non_grand if r.random() < 0.80 else grand_c)
+                        e_next, r_next = r.choice(non_grand if r.random() < (0.85 if SPLIT != "held" and w.training else 0.80) else grand_c)
                     else:
                         e_next, r_next = r.choice(pool_f)
             else:
@@ -7369,6 +7406,8 @@ def t_rel_compose(w):
             if nf == 11:
                 return f"{sa} met {pron} {srel}, {sb}, near the {pl}.", srel
             if nf == 12:
+                if r.random() < 0.50:
+                    return f"{sb}, who is the {srel} of {sa}, {act}.", srel
                 return f"{sb}, who is {sa}'s {srel}, {act}.", srel
             if nf == 13:
                 return f"{sa} has a {srel} who is named {sb}.", srel
@@ -7403,6 +7442,8 @@ def t_rel_compose(w):
             if nf == 28:
                 return f"{sa} phoned {pron} {srel} {sb} on {dy}.", srel
             if nf == 29:
+                if r.random() < 0.45:
+                    return f"{sa}, along with {pron} {srel} {sb}, visited the {pl} on {dy}.", srel
                 return f"{sb}, {sa}'s {srel}, came by the {pl} on {dy}.", srel
             if nf == 30:
                 return f"Before {ml}, {sa} waved to {pron} {srel} {sb}.", srel
@@ -7512,34 +7553,8 @@ def t_rel_compose(w):
                 s, rw = fmt_kin(names_cap[i], names_cap[i + 1], genders[i], genders[i + 1], edges[i])
                 sent_items.append((s, [(i, names_cap[i], names_cap[i + 1], rw)]))
                 i += 1
-        for ex in extras_low:
-            host = r.choice(names_cap[1:-1] if hops >= 2 else names_cap[:1])
-            rel_d = r.choice(("friend", "neighbor", "classmate", "coworker", "teammate", "partner"))
-            pl_d = r.choice(T4_PLACES)
-            sent_items.append((r.choice((
-                f"{cap(ex)} is {host}'s {rel_d}.",
-                f"{host} met a {rel_d} named {cap(ex)} near the {pl_d}.",
-                f"{cap(ex)}, a {rel_d} of {host}, lives nearby.",
-                f"{host} walked to the {pl_d} with a {rel_d}, {cap(ex)}.",
-            )), []))
-
-        r.shuffle(sent_items)
-        is_long_rc = _want_long(w, 0.08)
-        room_rc = room
-        if is_long_rc:
-            avoid_rc = list(names_low) + list(extras_low)
-            wrap_rc, cmap_rc, _, room_rc = _wrap_long_sents(
-                w, [x[0] for x in sent_items], q_toks_est=24, avoid=avoid_rc,
-                allow_oow=False, scatter=False
-            )
-            new_sitems = [(s_f, []) for s_f in wrap_rc]
-            for old_i, s_it in enumerate(sent_items):
-                new_sitems[cmap_rc[old_i]] = s_it
-            sent_items = new_sitems
-        sents = [x[0] for x in sent_items]
-        body = " ".join(sents) + " "
-        # 45% (when gender-consistent): reverse the question direction (`Who is names[0] to names[-1]?`) and walk
-        # backwards through the graph using exact inverted edges so the model learns question-argument order!
+        # Decide forward vs reverse question direction BEFORE attaching dead-end family branches
+        # so exact causally-invertible DFS backtracks match the active traversal direction!
         rev_rels = None
         if gendered and r.random() < 0.45:
             re0 = inv_rel(edges[-1], genders[-2])
@@ -7560,6 +7575,98 @@ def t_rel_compose(w):
                 rr.append(nxt_r)
             if rev_ok:
                 rev_rels = rr
+
+        # Principled balanced acceptance over core kinship target relations (eliminates 3.8x grandparent/nibling skew)
+        cand_ans = rev_rels[-1] if rev_rels is not None else rels[-1]
+        if SPLIT != "held" and w.training and len(w.tok) and _cl_tries <= 18:
+            if r.random() > _cl_keep_p.get(cand_ans, 1.0):
+                continue
+
+        # Attach 1-2 biologically consistent, causally-invertible family-branch dead-ends (CL-v2, mirroring SG-v4 DFS!)
+        fam_bt = {}  # step_i -> list of (bt_id, host_low, dead_low, tmp_rel, prev_rel_or_none)
+        used_bt_extras = []
+        if (SPLIT != "held" and w.training and gendered and REACH > STEPS
+                and len(w.tok) and hops >= 2 and fits(2 * hops + 1 + 4) and r.random() < 0.48):
+            max_bt = 2 if (room >= 180 and fits(2 * hops + 1 + 8) and r.random() < 0.45) else 1
+            node_used_unique = [set() for _ in range(hops + 1)]
+            for ei, er in enumerate(edges):
+                if er in ("father", "mother", "husband", "wife"):
+                    node_used_unique[ei].add(er)
+                ier = inv_rel(er, genders[ei])
+                if ier in ("father", "mother", "husband", "wife"):
+                    node_used_unique[ei + 1].add(ier)
+            cand_steps = list(range(hops))
+            r.shuffle(cand_steps)
+            bt_seq = 0
+            for st_i in cand_steps:
+                if bt_seq >= max_bt:
+                    break
+                node_idx = (hops - st_i) if rev_rels is not None else st_i
+                g_h = genders[node_idx]
+                g_anc = genders[-1] if rev_rels is not None else genders[0]
+                prev_r = None if st_i == 0 else (rev_rels[st_i - 1] if rev_rels is not None else rels[st_i - 1])
+                c_edges = []
+                for de in base_edges:
+                    if (de == "husband" and g_h == "m") or (de == "wife" and g_h == "f"):
+                        continue
+                    if de in node_used_unique[node_idx]:
+                        continue
+                    if prev_r is None:
+                        c_edges.append((de, de))
+                    else:
+                        tr_x = T4_KIN_STEP.get((prev_r, de))
+                        if not tr_x or "-" in tr_x:
+                            continue
+                        ide = inv_rel(de, g_h)
+                        if prev_r in ("husband", "wife") and tr_x in ("son", "daughter") and ide == ("father" if g_h == "m" else "mother"):
+                            back_r = "husband" if g_h == "m" else "wife"
+                        else:
+                            back_r = T4_KIN_STEP.get((tr_x, ide))
+                        if back_r == prev_r:
+                            c_edges.append((de, tr_x))
+                if not c_edges:
+                    continue
+                de, tmp_r = r.choice(c_edges)
+                gd_b = T4_KIN_GENDER[de]
+                pool_b = m_pool if gd_b == "m" else f_pool
+                if not pool_b:
+                    continue
+                dead_low = pool_b.pop()
+                used_bt_extras.append(dead_low)
+                if de in ("father", "mother", "husband", "wife"):
+                    node_used_unique[node_idx].add(de)
+                s_bt, rw_bt = fmt_kin(names_cap[node_idx], cap(dead_low), g_h, gd_b, de)
+                bt_tag = ("bt", bt_seq)
+                sent_items.append((s_bt, [(bt_tag, names_cap[node_idx], cap(dead_low), rw_bt)]))
+                fam_bt.setdefault(st_i, []).append((bt_tag, names_low[node_idx], dead_low, tmp_r, prev_r))
+                bt_seq += 1
+
+        for ex in extras_low:
+            host = r.choice(names_cap[1:-1] if hops >= 2 else names_cap[:1])
+            rel_d = r.choice(("friend", "neighbor", "classmate", "coworker", "teammate", "partner"))
+            pl_d = r.choice(T4_PLACES)
+            sent_items.append((r.choice((
+                f"{cap(ex)} is {host}'s {rel_d}.",
+                f"{host} met a {rel_d} named {cap(ex)} near the {pl_d}.",
+                f"{cap(ex)}, a {rel_d} of {host}, lives nearby.",
+                f"{host} walked to the {pl_d} with a {rel_d}, {cap(ex)}.",
+            )), []))
+
+        r.shuffle(sent_items)
+        is_long_rc = _want_long(w, 0.08)
+        room_rc = room
+        if is_long_rc:
+            avoid_rc = list(names_low) + list(extras_low) + used_bt_extras
+            wrap_rc, cmap_rc, _, room_rc = _wrap_long_sents(
+                w, [x[0] for x in sent_items], q_toks_est=24, avoid=avoid_rc,
+                allow_oow=False, scatter=False
+            )
+            new_sitems = [(s_f, []) for s_f in wrap_rc]
+            for old_i, s_it in enumerate(sent_items):
+                new_sitems[cmap_rc[old_i]] = s_it
+            sent_items = new_sitems
+        sents = [x[0] for x in sent_items]
+        body = " ".join(sents) + " "
 
         q_first, q_second = (names_cap[0], names_cap[-1]) if rev_rels is not None else (names_cap[-1], names_cap[0])
         if len(w.tok) and len(w.tok.enc(body + WORDED["kin"][0].format(q_first, q_second))) > room_rc:
@@ -7604,10 +7711,33 @@ def t_rel_compose(w):
             lo, hi = (sp_r_x, pick) if sp_r_x[0] <= pick[0] else (pick, sp_r_x)
             return (lo[0], hi[1])
 
+        def _emit_kin_bts(st_i, true_si):
+            if st_i not in fam_bt:
+                return
+            ordered = sorted(
+                (by_edge[bt_tag][0], bt_tag, h_low, d_low, tmp_r, prev_r)
+                for (bt_tag, h_low, d_low, tmp_r, prev_r) in fam_bt[st_i]
+                if bt_tag in by_edge and by_edge[bt_tag][0] < true_si
+            )
+            for si_b, bt_tag, h_low, d_low, tmp_r, prev_r in ordered:
+                _, h_cap, d_cap, rw_b = by_edge[bt_tag]
+                sp_h = find_word(si_b, h_cap, strip_cap=True)
+                sp_d = find_word(si_b, d_cap, strip_cap=True)
+                sp_rb = find_word(si_b, rw_b, strip_cap=False)
+                steps.append(name_key(h_low, single=False) if prev_r is None else prev_r)
+                spots.append(_kin_edge_span(sp_rb, sp_d, sp_h))
+                steps.append(f"{name_key(d_low, single=True)} {tmp_r}")
+                spots.append(sp_d)
+                steps.append(tmp_r)
+                spots.append(_kin_edge_span(sp_rb, sp_h, sp_d))
+                steps.append(name_key(h_low, single=False) if prev_r is None else f"{name_key(h_low, single=True)} {prev_r}")
+                spots.append(sp_h)
+
         if rev_rels is not None:
             for step_i in range(hops):
                 ek = hops - 1 - step_i
                 si, u_cap, v_cap, rw = by_edge[ek]
+                _emit_kin_bts(step_i, si)
                 sp_u = find_word(si, u_cap, strip_cap=True)
                 sp_v = find_word(si, v_cap, strip_cap=True)
                 sp_r = find_word(si, rw, strip_cap=False)
@@ -7626,6 +7756,7 @@ def t_rel_compose(w):
         else:
             for i in range(hops):
                 si, u_cap, v_cap, rw = by_edge[i]
+                _emit_kin_bts(i, si)
                 sp_u = find_word(si, u_cap, strip_cap=True)
                 sp_v = find_word(si, v_cap, strip_cap=True)
                 sp_r = find_word(si, rw, strip_cap=False)
@@ -7662,22 +7793,7 @@ _RACE_STOP = frozenset(
 )
 
 
-def _load_race_mc():
-    """Lazy-load clean 4-option real reading-comprehension passages from data/mix7-src/race-train.txt
-    (already in mix9-train.json, 0% 8-gram overlap with ALL D105 benchmarks including MCTest)."""
-    global _RACE_MC_CACHE, _RACE_MC_SHORT
-    if _RACE_MC_CACHE is not None:
-        return _RACE_MC_CACHE
-    cands = (
-        Path(__file__).resolve().parent.parent / "data/mix10b-src/clean-race_reading_comprehension-train.txt",
-        Path(__file__).resolve().parent.parent / "data/mix7-src/race-train.txt",
-        Path("/home/lucas/agents/slm/data/mix10b-src/clean-race_reading_comprehension-train.txt"),
-        Path("/home/lucas/agents/slm/data/mix7-src/race-train.txt"),
-    )
-    src = next((p for p in cands if p.exists()), None)
-    if src is None:
-        _RACE_MC_CACHE = ()
-        return _RACE_MC_CACHE
+def _parse_mc_file(src, max_chars=2600, drop_nota_ans=False):
     docs_out = []
     raw = src.read_text(encoding="utf-8", errors="ignore")
     for doc in raw.split("<|endoftext|>"):
@@ -7693,7 +7809,7 @@ def _load_race_mc():
         if len(lines) < 2:
             continue
         passage = " ".join(lines[:-1])
-        if not (80 <= len(passage) <= 2200):
+        if not (80 <= len(passage) <= max_chars):
             continue
         qa_raw = [(lines[-1], a0)]
         for t in turns[1:]:
@@ -7713,11 +7829,40 @@ def _load_race_mc():
                 continue
             if any(not o or "\n" in o or len(o) > 140 for o in opts):
                 continue
+            if drop_nota_ans:
+                al = ans.lower()
+                if "none of the above" in al or "not enough information" in al:
+                    continue
             qas.append((qt, tuple(opts), ans))
         if qas:
             docs_out.append((passage, tuple(qas)))
-    _RACE_MC_CACHE = tuple(docs_out)
-    _RACE_MC_SHORT = tuple(d for d in _RACE_MC_CACHE if len(d[0]) <= 2200)
+    return tuple(docs_out)
+
+
+def _load_race_mc():
+    """Lazy-load clean 4-option real reading-comprehension passages (RACE + QUAIL + CosmosQA, all already in
+    mix10c-train.json with 0 10-gram overlap against all 6 D105 benchmarks)."""
+    global _RACE_MC_CACHE, _RACE_MC_SHORT
+    if _RACE_MC_CACHE is not None:
+        return _RACE_MC_CACHE
+    roots = (Path(__file__).resolve().parent.parent, Path("/home/lucas/agents/slm"))
+    def _find(*rels):
+        for rt in roots:
+            for rel in rels:
+                p = rt / rel
+                if p.exists():
+                    return p
+        return None
+    p_race = _find("data/mix10b-src/clean-race_reading_comprehension-train.txt", "data/mix7-src/race-train.txt")
+    p_quail = _find("data/mix10b-src/quail-train.txt")
+    p_cosmo = _find("data/mix10b-src/cosmosqa-train.txt")
+    race_d = _parse_mc_file(p_race, max_chars=2600, drop_nota_ans=False) if p_race else ()
+    quail_d = _parse_mc_file(p_quail, max_chars=2600, drop_nota_ans=True) if p_quail else ()
+    cosmo_d = _parse_mc_file(p_cosmo, max_chars=2600, drop_nota_ans=True) if p_cosmo else ()
+    # Balanced source weighting: ~50% RACE, ~25% QUAIL (fiction/blogs/stories), ~25% CosmosQA (personal narratives)
+    combined = list(race_d) + list(quail_d) * 2 + list(cosmo_d[:6000])
+    _RACE_MC_CACHE = tuple(combined)
+    _RACE_MC_SHORT = tuple(d for d in _RACE_MC_CACHE if len(d[0]) <= 2600)
     return _RACE_MC_CACHE
 
 
@@ -7731,7 +7876,9 @@ def _t_race_mc(w, room):
         return None
     r = w.r
     # Strictly in-window (<= 480 tok, inside 2*chunk=512 to cover multi-paragraph mc500-length stories); never consume `w.long_budget`!
-    max_p = min(480, w.left - 48) if w.left >= 528 else min(room, 340)
+    ch_mc = w.at[1] if w.at else 256
+    hi_mc = 680 if ch_mc >= 512 else 480
+    max_p = min(hi_mc, w.left - 48) if w.left >= hi_mc + 48 else min(room, 380)
 
     def _one_tok_word(text, prefer=None):
         ws = [m.group(0) for m in re.finditer(r"[A-Za-z]{3,}", text)]
@@ -7918,7 +8065,7 @@ def t_story_pick(w):
     else:
         long_dm = bool(w.training and REACH > STEPS and len(w.tok) and w.at and w.left >= 380 and r.random() < 0.50)
     if (not long_dm and w.training and use_v13_long and REACH > STEPS
-            and len(w.tok) > 5000 and room >= 150 and r.random() < 0.32):
+            and len(w.tok) > 5000 and room >= 150 and r.random() < 0.35):
         race_turn = _t_race_mc(w, room)
         if race_turn is not None:
             return race_turn
