@@ -9,6 +9,21 @@ from .layers import wide
 from .memory import on_triton
 
 _HEAD_KERNELS = None
+_HAS_ADDMM_FP32 = None
+
+
+def _can_addmm_fp32() -> bool:
+    global _HAS_ADDMM_FP32
+    if _HAS_ADDMM_FP32 is None:
+        try:
+            a = torch.empty((16, 16), device="cuda", dtype=torch.bfloat16)
+            b = torch.empty((16, 16), device="cuda", dtype=torch.bfloat16)
+            c = torch.zeros((16, 16), device="cuda", dtype=torch.float32)
+            torch.addmm(c, a, b, out=c, out_dtype=torch.float32)
+            _HAS_ADDMM_FP32 = True
+        except Exception:
+            _HAS_ADDMM_FP32 = False
+    return _HAS_ADDMM_FP32
 
 
 def _head_kernels():
@@ -91,7 +106,7 @@ class _Head(torch.autograd.Function):
         if not any(ctx.needs_input_grad[:3]):  # no gradient wanted (no_grad): the two losses alone, the same numbers
             tri_ce = use_triton
             only = _head_kernels().ce_only if tri_ce else (SOFT["ce"] if h.is_cuda else _ce)
-            buf = tot_r = None
+            buf = tot_all = None
             for s in range(0, len(h), block):
                 e = min(s + block, len(h))
                 m = e - s
@@ -102,26 +117,30 @@ class _Head(torch.autograd.Function):
                     if tri_ce and logits.dtype == torch.float64:
                         tri_ce = False
                         only = SOFT["ce"] if h.is_cuda else _ce
-                    if tri_ce and len(h) > block:
-                        buf = logits
-                        tot_r = torch.empty(m, dtype=torch.float32, device=h.device)
+                    if tri_ce:
+                        tot_all = torch.empty(len(h), dtype=torch.float32, device=h.device)
+                        if len(h) > block:
+                            buf = logits
                 elif buf is not None:
                     logits = torch.mm(z.to(low.dtype), low.T, out=buf[:m])
                 else:
                     logits = F.linear(z, low)
                 if tri_ce:
-                    _, tot = only(logits, y[s:e, None], tgt[s:e, None], wide(coef[s:e, None]),
-                                  ce_out=ce[s:e], tot_out=None if tot_r is None else tot_r[:m])
+                    only(logits, y[s:e, None], tgt[s:e, None], wide(coef[s:e, None]),
+                         ce_out=ce[s:e], tot_out=tot_all[s:e], return_sum=False)
                 else:
                     ce[s:e], tot = only(logits, y[s:e, None], tgt[s:e, None], wide(coef[s:e, None]))
-                total += tot
+                    total += tot
+            if tot_all is not None:
+                total = tot_all.sum().to(kw["dtype"])
             ctx.mark_non_differentiable(total, ce)  # (both: nothing is saved for `backward`, which gives no gradient to the rest)
             return total, ce
         gh, gt = torch.empty_like(h), torch.zeros(table.shape, **kw)
         gp = None if proj is None else torch.zeros(proj.shape, **kw)
         tri_soft = use_triton
         soft, fold = (_head_kernels().soft_inplace if tri_soft else (SOFT["fn"] if h.is_cuda else _soft)), HEAD["fold"]
-        buf = tot_r = None
+        buf = tot_all = None
+        use_addmm = False
         for s in range(0, len(h), block):
             e = min(s + block, len(h))
             m = e - s
@@ -132,35 +151,52 @@ class _Head(torch.autograd.Function):
             if low is None:
                 logits = F.linear(z, table)
                 low, lowp = table.to(logits.dtype), None if proj is None else proj.to(logits.dtype)
+                use_addmm = (logits.is_cuda and logits.dtype == torch.bfloat16 and kw["dtype"] == torch.float32 and _can_addmm_fp32())
                 if tri_soft and (logits.dtype == torch.float64 or not logits.is_contiguous()):
                     tri_soft = False
                     soft = SOFT["fn"] if h.is_cuda else _soft
                 if logits.dtype == torch.float16:  # fp16 exponent range cannot hold folded ~1e-5 * 1e-3 gradients
                     fold = False
-                if tri_soft and len(h) > block:
-                    buf = logits
-                    tot_r = torch.empty(m, dtype=torch.float32, device=h.device)
+                if tri_soft:
+                    tot_all = torch.empty(len(h), dtype=torch.float32, device=h.device)
+                    if len(h) > block:
+                        buf = logits
             elif buf is not None:
                 logits = torch.mm(z.to(low.dtype), low.T, out=buf[:m])
             else:
                 logits = F.linear(z, low)
             if tri_soft:
-                _, tot, g = soft(logits, yb, tb, cb, fold, ce_out=ce[s:e], tot_out=None if tot_r is None else tot_r[:m], ls=ls, zloss=zloss)
+                _, _, g = soft(logits, yb, tb, cb, fold, ce_out=ce[s:e], tot_out=tot_all[s:e], ls=ls, zloss=zloss, return_sum=False)
             else:
                 ceb, tot, g = soft(logits, yb, tb, cb, fold, ls, zloss)  # g: softmax - target, d CE / d logits (with `fold`, times the rows' coefficients)
                 ce[s:e] = ceb
-            total += tot
+                total += tot
             gz = g @ low                            # d S / d z, less the rows' coefficients: those go on the small side
             if fold:
                 gh[s:e] = gz if proj is None else gz @ lowp.T
-                gt.add_(g.T @ z.to(g.dtype))
-                if proj is not None:
-                    gp.add_(hb.to(g.dtype).T @ gz)
+                zg = z if z.dtype == g.dtype else z.to(g.dtype)
+                if use_addmm:
+                    torch.addmm(gt, g.T, zg, out=gt, out_dtype=torch.float32)
+                    if proj is not None:
+                        hbg = hb if hb.dtype == g.dtype else hb.to(g.dtype)
+                        torch.addmm(gp, hbg.T, gz, out=gp, out_dtype=torch.float32)
+                else:
+                    gt.add_(g.T @ zg)
+                    if proj is not None:
+                        gp.add_(hb.to(g.dtype).T @ gz)
                 continue
             gh[s:e] = cb * (gz if proj is None else gz @ lowp.T)
-            gt.add_(g.T @ (z * cb).to(g.dtype))
-            if proj is not None:
-                gp.add_((hb * cb).to(g.dtype).T @ gz)
+            zcb = (z * cb).to(g.dtype)
+            if use_addmm:
+                torch.addmm(gt, g.T, zcb, out=gt, out_dtype=torch.float32)
+                if proj is not None:
+                    torch.addmm(gp, (hb * cb).to(g.dtype).T, gz, out=gp, out_dtype=torch.float32)
+            else:
+                gt.add_(g.T @ zcb)
+                if proj is not None:
+                    gp.add_((hb * cb).to(g.dtype).T @ gz)
+        if tot_all is not None:
+            total = tot_all.sum().to(kw["dtype"])
         ctx.save_for_backward(gh, gt.to(table.dtype), *(() if proj is None else (gp.to(proj.dtype),)))
         ctx.mark_non_differentiable(ce)
         return total, ce

@@ -422,12 +422,24 @@ class Overlay(nn.Module):
         w_out = torch.cat((self.o.weight, self.o_extra.weight), dim=1)
         return F.linear(got.flatten(-2), w_out)
 
-    def recall_heads(self, zs, dM, shared=None):
-        """Fused multi-head `recall`: zs (..., C, H, .), dM (..., keys, dv) -> (..., C, H, dv) in 1 `embedding_bag`."""
+    def recall_heads(self, zs, dM, shared=None, skip_first=False):
+        """Fused multi-head `recall`: zs (..., C, H, .), dM (..., keys, dv) -> (..., C, H, dv) in 1 `embedding_bag`.
+        When `skip_first=True` and `dM` is 4D `(B, n, keys, dv)` with exact-zero chunk 0 (`seen[:, 0]`), skips chunk 0."""
         if not isinstance(zs, tuple):
             return (zs.flatten(-3, -2) @ dM).view(*zs.shape[:-1], dM.shape[-1])
         idx, val = zs
         keys, dv = dM.shape[-2:]
+        if skip_first and dM.ndim == 4:
+            B, n = dM.shape[:2]
+            if n == 1:
+                return val.new_zeros(*val.shape[:-1], dv, dtype=dM.dtype)
+            idt = torch.int32 if (idx.dtype == torch.int32 and B * n * keys < (1 << 30)) else torch.int64
+            ov = (torch.arange(B, device=idx.device, dtype=idt)[:, None] * n
+                  + torch.arange(1, n, device=idx.device, dtype=idt)[None, :]).view(B, n - 1, 1, 1) * keys
+            rows = (idx[:, 1:].to(idt).flatten(-3, -2) + ov).flatten(0, -2)
+            v1 = val[:, 1:].flatten(-3, -2).flatten(0, -2)
+            got1 = self.bag(rows, dM.reshape(-1, dv), v1, shared).view(B, n - 1, *val.shape[2:-1], dv)
+            return torch.cat((got1.new_zeros(B, 1, *val.shape[2:-1], dv), got1), dim=1)
         n_ov = dM.numel() // (keys * dv)
         idt = torch.int32 if (idx.dtype == torch.int32 and n_ov * keys < (1 << 30)) else torch.int64
         first = torch.arange(n_ov, device=idx.device, dtype=idt).view(*dM.shape[:-2], 1, 1) * keys
@@ -1142,7 +1154,7 @@ class Overlay(nn.Module):
         dM.reshape(B * K, dv).index_add_(0, rows.flatten(), add)
         return dM
 
-    def written_back(self, backs, last, kz, seen, sets=None, shared=None):
+    def written_back(self, backs, last, kz, seen, sets=None, shared=None, zero_first=False):
         """`recall(kz, seen, shared)`, what the write keys of every chunk read from the overlay as their chunk finds it (`inside`'s
         `back`), from the reads the chunks' writes made already (`SLM.back_reuse`, `forward` in training). backs: what each
         chunk's write read (`write(keep=True)`), (B, C, dv) each, for every chunk but the last, which training does not
@@ -1161,6 +1173,8 @@ class Overlay(nn.Module):
         idx, val = kz
         B, n, C, _ = idx.shape
         keys, dv = seen.shape[-2:]
+        if zero_first and n == 1:
+            return seen.new_zeros(B, 1, C, dv)
         got = torch.stack(list(backs) + [self.recall((idx[:, -1], val[:, -1]), last)], 1)
         if sets is not None and len(sets.lb):
             lb, ch = sets.lb, sets.chunk

@@ -282,22 +282,51 @@ class Muon(torch.optim.Muon):
             if cached is None:
                 tall = [p.size(0) > p.size(1) for p in ps]
                 sizes = [(p.size(1), p.size(0)) if t else tuple(p.shape) for p, t in zip(ps, tall)]  # as Newton-Schulz takes them
-                batch = ps[0].new_zeros((len(ps), max(a for a, _ in sizes), max(b for _, b in sizes)), dtype=torch.bfloat16)
-                into = [batch[i, :a, :b] for i, (a, b) in enumerate(sizes)]
+                max_a = max(a for a, _ in sizes)
+                max_b = max(b for _, b in sizes)
+                actual_el = sum(a * b for a, b in sizes)
+                # Bucket wide heterogeneous sets (e.g. mlp150 256x2016 + 256x1536 + 128x256: 18.6M -> 7.0M padded)
+                # while keeping compact uniform/small groups in a single batch.
+                if max_b >= 512 and len(ps) * max_a * max_b > 2 * actual_el:
+                    grps = {}
+                    for i, (a, b) in enumerate(sizes):
+                        bk = (0, 0) if a <= 128 else ((1, 0) if b <= 512 else (2, b))
+                        grps.setdefault(bk, []).append(i)
+                    buckets = [grps[k] for k in sorted(grps)]
+                else:
+                    buckets = [list(range(len(ps)))]
+                batches, into_pairs, out_meta = [], [], []
+                for ix in buckets:
+                    ba = max(sizes[i][0] for i in ix)
+                    bb = max(sizes[i][1] for i in ix)
+                    bt = ps[0].new_zeros((len(ix), ba, bb), dtype=torch.bfloat16)
+                    batches.append(bt)
+                    for j, i in enumerate(ix):
+                        a, b = sizes[i]
+                        into_pairs.append((i, bt[j, :a, :b]))
+                    out_meta.append((ix, [(sizes[i][0], sizes[i][1], tall[i]) for i in ix]))
+                into_pairs.sort(key=lambda x: x[0])
+                into = [v for _, v in into_pairs]
                 rgrp = {}
                 for i, p in enumerate(ps):
                     rgrp.setdefault(_adjust_lr(1.0, group["adjust_lr_fn"], p.shape), []).append(i)
-                cached = (tall, sizes, batch, into, list(rgrp.items()))
+                cached = (tall, batches, into, out_meta, list(rgrp.items()))
                 self._step_cache[key] = cached
-            tall, sizes, batch, into, rgrp = cached
+            tall, batches, into, out_meta, rgrp = cached
             grads = [p.grad for p in ps]
             lr, m = _to_scalar(group["lr"]), group["momentum"]
             torch._foreach_lerp_(bufs, grads, 1 - m)
             ups = torch._foreach_lerp(grads, bufs, m) if group["nesterov"] else bufs
             torch._foreach_mul_(ps, 1 - lr * group["weight_decay"])
             torch._foreach_copy_(into, [u.mT if t else u for u, t in zip(ups, tall)])  # (padding stays exact 0 across steps)
-            out = self.orth([batch], group["ns_coefficients"], group["ns_steps"], group["eps"])[0].to(ps[0].dtype)
-            mine = [out[i, :a, :b].mT if t else out[i, :a, :b] for i, ((a, b), t) in enumerate(zip(sizes, tall))]  # each its own, unpadded
+            outs = self.orth(batches, group["ns_coefficients"], group["ns_steps"], group["eps"])
+            mine = [None] * len(ps)
+            dt = ps[0].dtype
+            for ob, (ix, meta) in zip(outs, out_meta):
+                of = ob.to(dt)
+                for j, (i, (a, b, t)) in enumerate(zip(ix, meta)):
+                    sl = of[j, :a, :b]
+                    mine[i] = sl.mT if t else sl  # each its own, unpadded
             for mult, ix in rgrp:
                 torch._foreach_add_([ps[i] for i in ix], [mine[i] for i in ix], alpha=-(lr * mult))
 

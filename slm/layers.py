@@ -11,6 +11,8 @@ from torch.nn.attention.bias import causal_lower_right
 
 _STEP_KERNELS = None
 _THIN_SDPA_KERNELS = None
+_MLP_KERNELS = None
+CHUNK_MLP = True  # L2-tiled ReLU^2 MLP with backward h_pre recompute on wide dense CUDA bf16 passes (saves ~192 MiB/block)
 
 
 def _step_kernels():
@@ -33,6 +35,17 @@ def _thin_sdpa_kernels():
             thin_sdpa_kernel = False
         _THIN_SDPA_KERNELS = thin_sdpa_kernel
     return _THIN_SDPA_KERNELS or None
+
+
+def _mlp_kernels():
+    global _MLP_KERNELS
+    if _MLP_KERNELS is None:
+        try:
+            from . import mlp_kernel
+        except ImportError:
+            mlp_kernel = False
+        _MLP_KERNELS = mlp_kernel
+    return _MLP_KERNELS or None
 
 
 class RMSNorm(nn.Module):
@@ -323,11 +336,16 @@ class Block(nn.Module):
             att_k = att_k * torch.sigmoid(self.agate(xn_k))[..., None]
         return xk + self.proj(att_k.flatten(1)), kv_full
 
-    def finish(self, x, att, gate=None):
+    def finish(self, x, att, gate=None, chunk_mlp=False):
         if gate is not None:
             att = att * gate
         x = x + self.proj(att.transpose(1, 2).flatten(2))
-        return x + self.out(self.act(self.fc(self.n2(x))))
+        xn = self.n2(x)
+        if chunk_mlp and CHUNK_MLP and self.act is relu2:
+            mk = _mlp_kernels()
+            if mk is not None and mk.can_chunk_relu2_mlp(xn, self.fc.weight):
+                return x + mk.relu2_mlp_chunked(xn, self.fc.weight, self.out.weight)
+        return x + self.out(self.act(self.fc(xn)))
 
     def forward(self, x, cis, C, mlp=True, keep=False, v0=None):
         """Whole sequence at once: each chunk of C tokens attends to itself, causally, and to the
@@ -343,7 +361,7 @@ class Block(nn.Module):
             att = att * gate
         if not mlp:
             return x + self.proj(att.transpose(1, 2).flatten(2))
-        x = self.finish(x, att)
+        x = self.finish(x, att, chunk_mlp=True)
         return (x, made) if keep else x
 
     def mlp(self, x):

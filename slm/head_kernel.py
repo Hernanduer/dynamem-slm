@@ -98,7 +98,8 @@ def _block_cfg(V: int):
 
 
 def soft_inplace(logits: torch.Tensor, yb: torch.Tensor, tb: torch.Tensor, cb: torch.Tensor, fold: bool = False,
-                 ce_out: torch.Tensor = None, tot_out: torch.Tensor = None, ls: float = 0.0, zloss: float = 0.0):
+                 ce_out: torch.Tensor = None, tot_out: torch.Tensor = None, ls: float = 0.0, zloss: float = 0.0,
+                 return_sum: bool = True):
     """In-place fused Triton replacement for `_soft(logits, yb, tb, cb, fold, ls, zloss)`. Mutates `logits` into `g`."""
     M, V = logits.shape
     ce = torch.empty(M, dtype=torch.float32, device=logits.device) if ce_out is None else ce_out
@@ -109,11 +110,11 @@ def soft_inplace(logits: torch.Tensor, yb: torch.Tensor, tb: torch.Tensor, cb: t
             logits, yb.reshape(-1), tb.reshape(-1), cb.reshape(-1), ce, tot_r,
             logits.stride(0), float(ls), float(zloss), V=V, BLOCK_V=block_v, FOLD=fold, num_warps=warps,
         )
-    return ce, tot_r.sum(), logits
+    return ce, (tot_r.sum() if return_sum else None), logits
 
 
 def ce_only(logits: torch.Tensor, yb: torch.Tensor, tb: torch.Tensor, cb: torch.Tensor,
-            ce_out: torch.Tensor = None, tot_out: torch.Tensor = None):
+            ce_out: torch.Tensor = None, tot_out: torch.Tensor = None, return_sum: bool = True):
     """1-pass fused Triton replacement for `_ce(logits, yb, tb, cb)` (no gradient)."""
     M, V = logits.shape
     ce = torch.empty(M, dtype=torch.float32, device=logits.device) if ce_out is None else ce_out
@@ -124,4 +125,4 @@ def ce_only(logits: torch.Tensor, yb: torch.Tensor, tb: torch.Tensor, cb: torch.
             logits, yb.reshape(-1), tb.reshape(-1), cb.reshape(-1), ce, tot_r,
             logits.stride(0), V=V, BLOCK_V=block_v, num_warps=warps,
         )
-    return ce, tot_r.sum()
+    return ce, (tot_r.sum() if return_sum else None)
