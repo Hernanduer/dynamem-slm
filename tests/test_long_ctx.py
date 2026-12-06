@@ -243,3 +243,62 @@ def test_two_up_single_pair_slices_only_referenced_sheet_fp64():
     (out_ref * w).sum().backward()
     assert (c_opt.grad - c_ref.grad).abs().max().item() < 1e-15
 
+
+@pytest.mark.parametrize("is_zero", [False, True])
+@pytest.mark.parametrize("dm_grad", [False, True])
+@pytest.mark.parametrize("prepack", [False, True])
+@pytest.mark.parametrize("need_dM", [True, False])
+@pytest.mark.parametrize("pattern", [
+    [0, 1, 2, 3],                           # unique rows (1 wave)
+    [0, 1, 0, 2, 1, 3, 4],                  # max_k=2 mixed single + dup
+    [2, 0, 2, 2, 1, 0, 2, 3, 1, 2, 0, 4],   # max_k=5 heavy duplicates
+])
+def test_add_to_decayed_wave_fp64_parity(is_zero, dm_grad, prepack, need_dM, pattern):
+    """Exact fp64 forward & backward parity between wave-grouped `Loaded.add_to_decayed` and sequential loop."""
+    from slm.memory import Loaded, _dup_waves_spec, _pack_dup_waves
+
+    torch.manual_seed(123 + len(pattern) + int(is_zero) * 10 + int(dm_grad))
+    B, K, dv, decay = 6, 16, 8, 0.11
+    m = len(pattern)
+    dM_base = torch.zeros(B, K, dv, dtype=torch.float64) if is_zero else torch.randn(B, K, dv, dtype=torch.float64)
+    c_base = torch.randn(m, K, dv, dtype=torch.float64)
+    lb = torch.tensor(pattern, dtype=torch.long)
+    lat = torch.arange(m, dtype=torch.long)
+
+    # Sequential reference
+    dM_ref = dM_base.clone().requires_grad_(dm_grad)
+    c_ref = c_base.clone().requires_grad_(True)
+    cur, ref_deltas = dM_ref, []
+    for j in range(m):
+        dj = c_ref[j] - decay * cur[lb[j]]
+        ref_deltas.append(dj)
+        cur = cur.index_add(0, lb[j:j + 1], dj.unsqueeze(0))
+    ref_d = torch.stack(ref_deltas, 0)
+
+    # Wave-grouped Loaded implementation
+    dM_w = dM_base.clone().requires_grad_(dm_grad)
+    c_w = c_base.clone().requires_grad_(True)
+    if prepack:
+        spec = _dup_waves_spec(pattern)
+        dw = {} if spec is None else _pack_dup_waves({0: spec}, torch.device("cpu"))
+    else:
+        dw = None
+    ld = Loaded(c_w, lb, lat, 256, [0] * m, dup_waves=dw)
+    out_w, del_w = ld.add_to_decayed(dM_w, 0, decay, is_zero=is_zero, need_dM=need_dM)
+
+    assert (del_w - ref_d).abs().max().item() < 1e-14
+    gd = torch.randn_like(ref_d)
+    loss_ref = (ref_d * gd).sum()
+    loss_w = (del_w * gd).sum()
+    if need_dM:
+        assert (out_w - cur).abs().max().item() < 1e-14
+        go = torch.randn_like(cur)
+        loss_ref = loss_ref + (cur * go).sum()
+        loss_w = loss_w + (out_w * go).sum()
+    loss_ref.backward()
+    loss_w.backward()
+    assert (c_w.grad - c_ref.grad).abs().max().item() < 1e-14
+    if dm_grad:
+        assert (dM_w.grad - dM_ref.grad).abs().max().item() < 1e-14
+
+

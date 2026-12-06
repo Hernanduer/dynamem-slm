@@ -1346,13 +1346,63 @@ class Pending:
                 st["retro_n"] = self.C
 
 
+def _dup_waves_spec(lb_list):
+    """CPU wave plan for rows appearing >=2 times in a chunk's ascending load list, or None if all rows are unique."""
+    by_row = {}
+    for j, r in enumerate(lb_list):
+        by_row.setdefault(r, []).append(j)
+    dup_rows = [r for r, js in by_row.items() if len(js) >= 2]
+    if not dup_rows:
+        return None
+    max_k = max(len(by_row[r]) for r in dup_rows)
+    js0 = [by_row[r][0] for r in dup_rows]
+    tail = []
+    for t in range(1, max_k):
+        js_t, us_t = [], []
+        for u, r in enumerate(dup_rows):
+            rs = by_row[r]
+            if len(rs) > t:
+                js_t.append(rs[t])
+                us_t.append(u)
+        tail.append((js_t, us_t))
+    return dup_rows, js0, tail
+
+
+def _pack_dup_waves(specs, device):
+    """Pack per-chunk CPU wave specs into one pinned H2D tensor transfer -> `{chunk: (dup_rows, js0, [(js_t, us_t), ...])}`."""
+    if not specs:
+        return {}
+    flat, sizes, meta = [], [], []
+    for s, (dup_rows, js0, tail) in specs.items():
+        flat.extend(dup_rows); sizes.append(len(dup_rows))
+        flat.extend(js0); sizes.append(len(js0))
+        for js_t, us_t in tail:
+            flat.extend(js_t); sizes.append(len(js_t))
+            flat.extend(us_t); sizes.append(len(us_t))
+        meta.append((s, len(tail)))
+    buf = torch.tensor(flat, dtype=torch.long)
+    if device.type == "cuda":
+        buf = buf.pin_memory().to(device, non_blocking=True)
+    else:
+        buf = buf.to(device)
+    parts = buf.split(sizes)
+    out, p = {}, 0
+    for s, n_tail in meta:
+        dup_rows, js0 = parts[p], parts[p + 1]
+        p += 2
+        tail = [(parts[p + 2 * i], parts[p + 2 * i + 1]) for i in range(n_tail)]
+        p += 2 * n_tail
+        out[s] = (dup_rows, js0, tail)
+    return out
+
+
 class Loaded:
     """The memory sets a batch loads, compacted: (L, keys, dv) for the L sheets that are loaded, with the batch row and the
     position of each. Laid out as (B, S, keys, dv) with S the most a row can load (16 at 4,096 tokens), three quarters of
     it was empty, and it was added to the overlay with one product over all of it at every chunk and read whole at every
     pass. Training's form; scoring keeps the dense one. (code-o1, 18 November: a review's C3.)"""
 
-    def __init__(self, compact, lb, lat, C, chunks, multi_row=None):
+    def __init__(self, compact, lb, lat, C, chunks, multi_row=None, dup_waves=None):
         """compact (L, keys, dv), lb and lat (L,): the sets, their batch rows and load positions, in the order of the chunks
         they are loaded in (ascending `lat` within each chunk); chunks: that chunk for each, a list (so nothing asks the card)."""
         self.compact, self.lb, self.lat, self.C = compact, lb, lat, C
@@ -1361,12 +1411,13 @@ class Loaded:
         for i, s in enumerate(chunks):
             self.at[s] = (self.at.get(s, (i,))[0], i + 1)
         self.multi_row = multi_row  # optional frozenset of chunks where >=1 row loads >=2 sets (avoids GPU->CPU sync)
+        self.dup_waves = dup_waves  # optional precomputed `{s: (dup_rows, js0, [(js_t, us_t), ...])}` (empty dict = verified no dups)
 
     def with_compact(self, compact):
         """Shallow view swapping `compact` with effective telescoping deltas for `set_decay > 0`."""
         out = Loaded.__new__(Loaded)
-        out.compact, out.lb, out.lat, out.C, out.chunk, out.at, out.multi_row = (
-            compact, self.lb, self.lat, self.C, self.chunk, self.at, self.multi_row
+        out.compact, out.lb, out.lat, out.C, out.chunk, out.at, out.multi_row, out.dup_waves = (
+            compact, self.lb, self.lat, self.C, self.chunk, self.at, self.multi_row, self.dup_waves
         )
         return out
 
@@ -1377,28 +1428,44 @@ class Loaded:
         a, b = self.at[s]
         return dM.index_add(0, self.lb[a:b], self.compact[a:b].to(dM.dtype))
 
-    def add_to_decayed(self, dM, s, decay, is_zero=False):
+    def add_to_decayed(self, dM, s, decay, is_zero=False, need_dM=True):
         """Sequential `dM[b] = (1 - decay) * dM[b] + set_j` for chunk `s` (ascending load order).
         Returns `(dM_after, deltas)` so `dM_before[b] + sum_{j<=t} deltas[j] == dM_after_j[b]`
-        telescopically across every additive read path without altering read kernels or compiled graphs."""
+        telescopically across every additive read path without altering read kernels or compiled graphs.
+        Processes duplicate rows in ordinal waves (`max_k - 1` steps over only the duplicate rows) plus at most
+        ONE full `dM.index_add` (avoiding `m` full-`dM` clones on dense `sheet`/`oov_task` batches)."""
         a, b = self.at[s]
         c_s = self.compact[a:b].to(dM.dtype)
         lb_s = self.lb[a:b]
         if decay == 0.0:
-            return dM.index_add(0, lb_s, c_s), c_s
-        m = b - a
-        has_dup = (s in self.multi_row) if self.multi_row is not None else (m > 1 and len(torch.unique(lb_s)) < m)
-        if not has_dup:
-            if is_zero:
-                return dM.index_add(0, lb_s, c_s), c_s
-            delta = c_s - decay * dM.index_select(0, lb_s)
-            return dM.index_add(0, lb_s, delta), delta
-        deltas, cur = [], dM
-        for j in range(m):
-            dj = c_s[j] - decay * cur[lb_s[j]]
-            deltas.append(dj)
-            cur = cur.index_add(0, lb_s[j:j + 1], dj.unsqueeze(0))
-        return cur, torch.stack(deltas, 0)
+            return (dM.index_add(0, lb_s, c_s) if need_dM else dM), c_s
+        z0 = is_zero and not dM.requires_grad
+        if self.dup_waves is not None:
+            waves = self.dup_waves.get(s)
+        elif self.multi_row is not None and s not in self.multi_row:
+            waves = None
+        else:
+            spec = _dup_waves_spec(lb_s.tolist()) if (b - a) > 1 else None
+            waves = None if spec is None else _pack_dup_waves({s: spec}, dM.device)[s]
+        if waves is None:
+            delta = c_s if z0 else (c_s - decay * dM.index_select(0, lb_s))
+            return (dM.index_add(0, lb_s, delta) if need_dM else dM), delta
+        dup_rows, js0, tail_waves = waves
+        base = c_s if z0 else (c_s - decay * dM.index_select(0, lb_s))
+        d0 = base.index_select(0, js0)
+        state = d0 if z0 else (dM.index_select(0, dup_rows) + d0)
+        rep_j, rep_d = [], []
+        last_t = len(tail_waves) - 1
+        for t, (js_t, us_t) in enumerate(tail_waves):
+            dj = c_s.index_select(0, js_t) - decay * state.index_select(0, us_t)
+            rep_j.append(js_t)
+            rep_d.append(dj)
+            if t < last_t:
+                state = state.index_add(0, us_t, dj)
+        all_rj = rep_j[0] if len(rep_j) == 1 else torch.cat(rep_j, 0)
+        all_rd = rep_d[0] if len(rep_d) == 1 else torch.cat(rep_d, 0)
+        deltas = base.index_copy(0, all_rj, all_rd)
+        return (dM.index_add(0, lb_s, deltas) if need_dM else dM), deltas
 
     def loaded(self, mem, z, n):
         """`SLM._loaded`: what codes z (B, n, C, .) read from the sets loaded so far in their chunk -> (B, n, C, dv)."""
@@ -1425,6 +1492,7 @@ class Loaded:
         out.compact, out.lb, out.lat, out.C, out.at = self.compact.index_select(0, keep), pos[self.lb].index_select(0, keep), self.lat.index_select(0, keep), self.C, {}
         out.chunk = self.chunk.index_select(0, keep)
         out.multi_row = None
+        out.dup_waves = None
         return out
 
     def pairs(self, b, t):
@@ -1463,12 +1531,18 @@ def compact_sets(model, sheets, load_at, spent, used, loads=None):
         return None
     loads = loads[torch.argsort(loads[:, 2], stable=True)]  # ascending position (also grouped by chunk)
     keep, chunks = (loads[:, 0] * sheets.shape[1] + loads[:, 1]).tolist(), (loads[:, 2] // C).tolist()
-    seen_rc, multi_row = set(), set()
-    for r_i, s_i in zip(loads[:, 0].tolist(), chunks):
-        if (r_i, s_i) in seen_rc:
-            multi_row.add(s_i)
-        else:
-            seen_rc.add((r_i, s_i))
+    rows_cpu = loads[:, 0].tolist()
+    by_chunk = {}
+    for r_i, s_i in zip(rows_cpu, chunks):
+        by_chunk.setdefault(s_i, []).append(r_i)
+    wave_specs = {}
+    for s_i, r_list in by_chunk.items():
+        if len(r_list) > 1:
+            spec = _dup_waves_spec(r_list)
+            if spec is not None:
+                wave_specs[s_i] = spec
+    multi_row = frozenset(wave_specs)
+    dup_waves = _pack_dup_waves(wave_specs, sheets.device)
     lb, ls, lat = ((loads.long().pin_memory() if sheets.is_cuda else loads.long()).to(sheets.device, non_blocking=True)).unbind(1)  # one copy (until 19 November three)
     sweeps = 1
     if getattr(model, "multi_sweep", False) and model.training:
@@ -1480,7 +1554,7 @@ def compact_sets(model, sheets, load_at, spent, used, loads=None):
         r_m = cnt % 8
         sweeps = 4 if r_m == 7 else (2 if r_m == 3 else 1)  # 75% 1s, 12.5% 2s, 12.5% 4s: calibrates 4s without softening 1s
     compact = model.write_sets(sheets[lb, ls][:, None], sweeps=sweeps, spent=spent, used=None if used is None else [used[i] for i in keep])[:, 0]
-    return Loaded(compact, lb, lat, C, chunks, multi_row=frozenset(multi_row))
+    return Loaded(compact, lb, lat, C, chunks, multi_row=multi_row, dup_waves=dup_waves)
 
 
 def nearby_rows_scatter(mem, z, cut):

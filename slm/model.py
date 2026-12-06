@@ -986,7 +986,7 @@ class SLM(nn.Module):
         dM = self.write_set(idx, sweeps, local_spent, x_emb=x_emb, allow_compile=False)
         return dM, (sum(local_spent) if local_spent else dM.new_zeros(()))
 
-    _SHEET_CKPT_TOKENS = 8192  # per-group token cap during checkpointed write_sets training (prevents +2.8 GiB spikes on dense oov_task batches)
+    _SHEET_CKPT_TOKENS = 16384  # per-group token cap during checkpointed write_sets training (balances VRAM spikes vs launch overhead)
 
     def write_sets(self, sheets, sweeps=1, spent=None, used=None):
         """Memory sets for sheets (B, S, n * chunk), padded to a common length; an all-padding
@@ -2304,9 +2304,10 @@ class SLM(nn.Module):
                             if isinstance(sets, Loaded):
                                 if s_decay != 0.0:
                                     if s in sets.at:
-                                        dM_s, delta_s = sets.add_to_decayed(dM, s, s_decay, is_zero=(dM is zero))
+                                        need_dM = not (deep and s == n - 1)
+                                        dM_s, delta_s = sets.add_to_decayed(dM, s, s_decay, is_zero=(dM is zero), need_dM=need_dM)
                                         eff_loaded.append(delta_s)
-                                        if not (deep and s == n - 1):
+                                        if need_dM:
                                             dM = dM_s
                                 elif not (deep and s == n - 1):
                                     dM = sets.add_to(dM, s)
