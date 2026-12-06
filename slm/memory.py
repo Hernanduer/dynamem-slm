@@ -1573,12 +1573,28 @@ def nearby_rows_scatter(mem, z, cut):
         return ((both * weigh)[:, None] @ err)[:, 0]
 
 
+_BEYOND_CG = None
+
+
+def _beyond_cg_mod():
+    global _BEYOND_CG
+    if _BEYOND_CG is None:
+        from . import beyond_cg as _bcg
+        _BEYOND_CG = _bcg
+    return _BEYOND_CG
+
+
 def nearby_rows_scatter_heads(mem, zs, cut):
-    """Fused multi-head `nearby_rows_scatter`: zs (K, H, active) -> (K, H, dv) in 1 scatter + 1 gather + 1 batched bmm."""
+    """Fused multi-head `nearby_rows_scatter`: zs (K, H, active) -> (K, H, dv) in 1 direct Triton sparse-dot
+    (at H=2, A in {16, 32} on CUDA, avoiding the dense `(K, H, expand)` allocation) or scatter+gather, plus 1 batched bmm."""
     (idx, val), (weigh, err, widx, wval) = zs, cut
     K, H, _ = idx.shape
     _, C, A = widx.shape
     with torch.autocast("cuda", enabled=False):
+        if idx.is_cuda and H == 2 and A in (16, 32):
+            bcg = _beyond_cg_mod()
+            if bcg.can_nearby_sdot_h2(idx, widx):
+                return bcg.nearby_sdot_h2(idx, val, widx, wval, weigh) @ err
         v = wide(val)
         dense = v.new_zeros(K, H, len(mem.R)).scatter(2, idx.long(), v)
         flat_w = widx.flatten(1).long()[:, None].expand(K, H, C * A)
