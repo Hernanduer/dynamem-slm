@@ -4123,12 +4123,20 @@ class SLM(nn.Module):
         (`torch.compiler.cudagraph_mark_step_begin`). A switch, to be timed on the card (build/es1/es3, 20 November).
         The compiler's default is a worker for every core, each a process of its own: on a
         machine with 15 GB of memory that ended with the kernel killing the run."""
+        import os
         import torch._inductor.config as inductor
         inductor.compile_threads = workers
         if hasattr(inductor, "combo_kernels"):
             inductor.combo_kernels = True
             if hasattr(inductor, "benchmark_combo_kernel"):
                 inductor.benchmark_combo_kernel = False
+        if "TORCHINDUCTOR_AUTOGRAD_CACHE_ALLOW_CUSTOM_AUTOGRAD" not in os.environ:
+            try:
+                import torch._functorch.config as _fc
+                if hasattr(_fc, "autograd_cache_allow_custom_autograd_functions"):
+                    _fc.autograd_cache_allow_custom_autograd_functions = True
+            except ImportError:
+                pass
         torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, 32)
         torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 32)
         kernels()  # (slm/overlap_kernel.py, the read inside a chunk's Triton kernels, imported before anything is traced)
