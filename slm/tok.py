@@ -6,13 +6,14 @@ a `Vocab` has any, follow from id 272.
 """
 import re
 
-PAD, BOS, USER, ASST, EOT, READ, WRITE, APPEND, LS, SEP, END, RES, ERR, LOAD, CAP = range(256, 271)
-VOCAB = 272  # the base vocabulary: bytes and protocol tokens, one id spare
+PAD, BOS, USER, ASST, EOT, READ, WRITE, APPEND, LS, SEP, END, RES, ERR, LOAD, CAP, THINK = range(256, 272)
+VOCAB = 272  # the base vocabulary: bytes and protocol tokens
 
 SPECIAL = {
     PAD: "<pad>", BOS: "<bos>", USER: "<user>", ASST: "<asst>", EOT: "<eot>",
     READ: "<read>", WRITE: "<write>", APPEND: "<append>", LS: "<ls>",
     SEP: "<sep>", END: "<end>", RES: "<res>", ERR: "<err>", LOAD: "<load>", CAP: "<cap>",
+    THINK: "<think>",
 }
 OPS = (READ, WRITE, APPEND, LS, LOAD)
 HARNESS_ONLY = (PAD, BOS, USER, ASST, RES, ERR)  # only the harness may put these in the stream

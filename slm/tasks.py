@@ -27,7 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from .harness import MemFS, execute, load_set
-from .tok import APPEND, ASST, BOS, BYTES, CAP, END, EOT, ERR, LOAD, LS, PAD, READ, RES, SEP, USER, VOCAB, WRITE, Vocab, inflect
+from .tok import APPEND, ASST, BOS, BYTES, CAP, END, EOT, ERR, LOAD, LS, PAD, READ, RES, SEP, THINK, USER, VOCAB, WRITE, Vocab, inflect
 
 WORDS = ("cat dog sun moon tree rock fish bird red blue green gold salt milk rain snow wind fire lake hill "
          "road ship door lamp book cup map box pen ink egg rice tea jam nut fig oak elm ant bee owl fox hen "
@@ -629,6 +629,21 @@ class Rec:
         self.result = ("", 0)  # the text of the last result, and the token of the turn at which it starts
         self.body = None       # the text the last call wrote (its second argument): its first token in `toks`, and how many
         self.trace, self.spots = {}, {}  # a chain of thought for the answer that follows the calls (`think`)
+        self._abs_chains = []            # [(turn_pos, steps, spots)] finalized against answer start in `build_turn`
+
+    def emit_think(self, text):
+        """Emit an explicit `<think>text<end>` block into the turn's token stream (model-generated, mask=1).
+        Returns `(start_in_turn, body_toks)` where `start_in_turn` is the turn offset of `body_toks[0]`."""
+        body = self.w.tok.enc(text)
+        start_in_turn = self.base + len(self.toks) + 1
+        self.toks += [THINK] + body + [END]
+        self.mask += [1] * (len(body) + 2)
+        return start_in_turn, body
+
+    def think_at_turn(self, turn_pos, steps, spots=None):
+        """Attach a latent chain predicting the token at absolute turn offset `turn_pos` (converted to
+        `at = turn_pos - start` in `build_turn` once all calls and `<think>` blocks are emitted)."""
+        self._abs_chains.append((turn_pos, steps, spots))
 
     def spot(self, at, step):
         """Where `step` stands in the last result, for its mention that starts at character `at`
@@ -3939,31 +3954,46 @@ def _wrap_long_sents(w, core_sents, q_toks_est=24, avoid=(), allow_oow=True, oow
     return sents, core_map, want_oow, (max(ROOM, inwin_max) if not want_oow else max_prompt)
 
 
-def _make_oow_followup_turn(tid, prompt, answer, steps, tok, fs_files, spots=None, extra_chains=None):
-    """Build a short grounded follow-up Turn querying another early OOW fact or multi-turn chat follow-up."""
+def _make_oow_followup_turn(tid, prompt, answer, steps, tok, fs_files, spots=None, extra_chains=None, think_text=None):
+    """Build a short grounded follow-up Turn querying another early OOW fact, multi-turn chat follow-up,
+    or optional `<think>think_text<end>` reasoning turn."""
     head = [USER] + tok.enc(prompt) + [ASST]
+    th_body = tok.enc(think_text) if think_text else []
+    th_toks = ([THINK] + th_body + [END]) if think_text else []
     tail = tok.enc(answer) + [EOT]
+    start = len(head) + len(th_toks)
+    total = start + len(tail)
     trace, sp_map = {}, {}
-    base = len(head)
+
     def _add(mode, at_k, st_list, sp_list):
-        if not st_list or at_k < 0 or at_k >= len(tail):
+        if mode == "think":
+            at_rel = (len(head) + 1 + at_k) - start
+            off = len(head) + 1
+        elif mode == "think_open":
+            at_rel = len(head) - start  # predicts THINK right at <asst>
+            off = 1
+        else:
+            at_rel = at_k
+            off = start if mode == "ans" else 1
+        if not st_list or not (0 <= start + at_rel < total):
             return
         enc_steps = tuple(tuple(tok.enc(str(s))) for s in st_list)
         if not (all(1 <= len(x) <= SLOTS for x in enc_steps) and fits(len(enc_steps))):
             return
-        trace[at_k] = enc_steps
+        trace[at_rel] = enc_steps
         if sp_list is not None and len(sp_list) == len(enc_steps):
-            off = base if mode == "ans" else 1
-            sp_map[at_k] = tuple((i + off, j + off) if i >= 0 else (i, j) for i, j in sp_list)
+            sp_map[at_rel] = tuple((i + off, j + off) if i >= 0 else (i, j) for i, j in sp_list)
         else:
-            sp_map[at_k] = (NOWHERE,) * len(enc_steps)
+            sp_map[at_rel] = (NOWHERE,) * len(enc_steps)
+
     if steps:
-        _add("prompt", 0, steps, spots)
+        _add("think_open" if think_text else "prompt", 0, steps, spots)
     if extra_chains:
         for mode, at_k, st_list, sp_list in extra_chains:
             _add(mode, at_k, st_list, sp_list)
-    return Turn(tid, prompt, answer, head + tail, [0] * len(head) + [1] * len(tail),
-                dict(fs_files), dict(fs_files), [], trace, sp_map, len(head), prompt)
+    toks = head + th_toks + tail
+    mask = [0] * len(head) + [1] * (len(th_toks) + len(tail))
+    return Turn(tid, prompt, answer, toks, mask, dict(fs_files), dict(fs_files), [], trace, sp_map, start, prompt)
 
 
 def _room(w):
@@ -9378,6 +9408,628 @@ def t_chat_mem(w):
     return prompt, say(ans)
 
 
+_ONES_W = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+           "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen")
+_TENS_W = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+
+
+def _num_to_words(r, n):
+    """Spell integer 0..99 in English words (space or hyphen on compounds)."""
+    if n < 20:
+        return _ONES_W[n]
+    t, u = divmod(n, 10)
+    if u == 0:
+        return _TENS_W[t]
+    sep = "-" if r.random() < 0.35 else " "
+    return f"{_TENS_W[t]}{sep}{_ONES_W[u]}"
+
+
+def _draw_word_num(r, lo=1, hi=69):
+    """Draw integer with balanced coverage of teens (10..20) where word->digit confusion lives."""
+    u = r.random()
+    if lo <= 10 and hi >= 20 and u < 0.50:
+        return r.randint(10, 20)
+    if lo <= 9 and u < 0.75:
+        return r.randint(lo, min(9, hi))
+    return r.randint(lo, hi)
+
+
+def t_think(w):
+    """Hybrid Thinking v2 curriculum (D272): teaches the initial `<asst>` latent loop to decide whether to enter
+    explicit `<think>...<end>` thought space or reply directly (fast path), while keeping the latent pointer
+    and columnar arithmetic loop active inside `<think>` and training clean multi-turn topic resets."""
+    r = w.r
+
+    def _fits_slot(s):
+        return (not len(w.tok)) or (1 <= len(w.tok.enc(s)) <= SLOTS)
+
+    def _cue_in_prompt(prompt, candidates):
+        """Find the first candidate cue word present in `prompt` -> `(cue_low, (i, j))` in prompt token coords, or None."""
+        low = prompt.lower()
+        for cand in candidates:
+            pos = low.rfind(cand.lower())
+            if pos < 0:
+                continue
+            raw = prompt[pos:pos + len(cand)]
+            sp = _spot_word(w, prompt, pos, raw, strip_cap=(len(raw) > 1 and raw[0].isupper()))
+            cue = cand.lower().split()[0].strip(".,?!-")
+            if sp and cue and _fits_slot(cue):
+                return cue, sp
+        return None
+
+    def _make_written_extra(plan_text, arith_steps):
+        """Convert `[(char_at, a, b, op), ...]` inside `plan_text` into `extra_chains` for `_make_oow_followup_turn`."""
+        ex = []
+        for ch_at, xa, xb, xop in arith_steps:
+            _, chains = written(w, plan_text, ch_at, xa, xb, xop)
+            for chain, k_t, where in chains:
+                if where and all(where):
+                    ex.append(("think", k_t, chain, where))
+        return ex
+
+    def _attach_think_policy(prompt, plan_text, ans_text, cues, arith_steps=(), ans_anchor=None):
+        """Build a policy that attaches `<asst>` latent routing -> `<think>plan<end>` (+ optional in-think columnar
+        math `[(char_at, a, b, op), ...]`) -> optional answer confirmation -> `ans_text`."""
+        cue_hit = _cue_in_prompt(prompt, cues) if len(w.tok) else None
+
+        def policy(env):
+            t_start, _ = env.emit_think(plan_text)
+            if cue_hit:
+                cue_w, (ci, cj) = cue_hit
+                env.think_at_turn(t_start - 1, [cue_w], [(1 + ci, 1 + cj)])
+            for ch_at, xa, xb, xop in arith_steps:
+                _, chains = written(w, plan_text, ch_at, xa, xb, xop)
+                for chain, k_t, where in chains:
+                    if where and all(where):
+                        env.think_at_turn(t_start + k_t, chain, [(t_start + i, t_start + j) for i, j in where])
+            if ans_anchor and len(w.tok) and _fits_slot(ans_anchor):
+                pos_th = plan_text.rfind(ans_anchor)
+                if pos_th >= 0:
+                    sp_th = _spot_word(w, plan_text, pos_th, ans_anchor, strip_cap=(len(ans_anchor) > 1 and ans_anchor[0].isupper()))
+                    pos_a = ans_text.find(ans_anchor)
+                    if sp_th and pos_a >= 0:
+                        pl_a = place(w, ans_text, pos_a, ans_anchor)
+                        if pl_a:
+                            at_a = pl_a[0]
+                            a_ids = w.tok.enc(ans_text)
+                            if at_a < len(a_ids) and a_ids[at_a] == CAP and at_a + 1 < len(a_ids):
+                                at_a += 1
+                            env.think([ans_anchor.lower()], at=at_a, spots=[(t_start + sp_th[0], t_start + sp_th[1])])
+            return ans_text
+
+        return policy
+
+    def _make_alpha_item():
+        """Generate one alphabet neighbor question + `<think>` plan + answer + cue."""
+        kind = r.choices(("after", "before", "between"), weights=(5, 3, 2))[0]
+        if kind == "after":
+            idx = r.randint(1, 24)
+            p_ch, cur, nxt = LETTERS[idx - 1], LETTERS[idx], LETTERS[idx + 1]
+            p = _humanize_prompt(r, r.choice((
+                f"can you tell me what letter comes after {cur}?",
+                f"what letter comes after {cur}?",
+                f"which letter is right after {cur}?",
+            )))
+            th = f"Alphabet around {cur}: {p_ch}, {cur}, {nxt}. After {cur} is {nxt}."
+            ans = r.choice((f"{nxt}.", f"The letter after {cur} is {nxt}."))
+            cues = ["after", "letter", cur]
+        elif kind == "before":
+            idx = r.randint(1, 24)
+            prv, cur, nxt = LETTERS[idx - 1], LETTERS[idx], LETTERS[idx + 1]
+            p = _humanize_prompt(r, r.choice((
+                f"what letter comes before {cur}?",
+                f"which letter is right before {cur}?",
+            )))
+            th = f"Alphabet around {cur}: {prv}, {cur}, {nxt}. Before {cur} is {prv}."
+            ans = r.choice((f"{prv}.", f"The letter before {cur} is {prv}."))
+            cues = ["before", "letter", cur]
+        else:
+            idx = r.randint(1, 24)
+            prv, mid, nxt = LETTERS[idx - 1], LETTERS[idx], LETTERS[idx + 1]
+            p = _humanize_prompt(r, f"what letter is between {prv} and {nxt}?")
+            th = f"Alphabet: {prv}, {mid}, {nxt}. Between {prv} and {nxt} is {mid}."
+            ans = r.choice((f"{mid}.", f"The letter between {prv} and {nxt} is {mid}."))
+            cues = ["between", "letter"]
+        return p, th, ans, cues
+
+    def _make_clean_pivot_followup():
+        """Build an unrelated follow-up turn (6-tuple or 4-tuple) that cleanly breaks prior refusal/context lock-in."""
+        pk = r.random()
+        if pk < 0.40:
+            p, th, ans, cues = _make_alpha_item()
+            cue_hit = _cue_in_prompt(p, cues) if len(w.tok) else None
+            st, sp = ([cue_hit[0]], [cue_hit[1]]) if cue_hit else ([], None)
+            return (p, ans, st, sp, [], th)
+        if pk < 0.72:
+            a, b = _draw_word_num(r, 2, 30), _draw_word_num(r, 2, 25)
+            sa, sb = _num_to_words(r, a), _num_to_words(r, b)
+            op_sym = r.choice(("+", "plus"))
+            p = _humanize_prompt(r, r.choice((f"what is {sa} {op_sym} {sb}?", f"okay, what about {sa} {op_sym} {sb}?")))
+            eq = f"{a} + {b} = {a + b}"
+            th = f"{sa} is {a}, {sb} is {b}. {eq}."
+            ans = f"{a + b}."
+            cue_hit = _cue_in_prompt(p, [sa.split("-")[0].split()[0], sb.split("-")[0].split()[0]]) if len(w.tok) else None
+            st, sp = ([cue_hit[0]], [cue_hit[1]]) if cue_hit else ([], None)
+            return (p, ans, st, sp, _make_written_extra(th, [(th.rindex(eq), a, b, "+")]), th)
+        a, b = r.randint(2, 19), r.randint(2, 19)
+        if r.random() < 0.50:
+            return (_humanize_prompt(r, f"what is {a} + {b}?"), str(a + b), [], None)
+        if a == b:
+            b += 1
+        return (_humanize_prompt(r, f"is {a} bigger than {b}?"), "yes" if a > b else "no", [], None)
+
+    u = r.random()
+
+    # Mode A (26%): Word-number (word OR symbol ops!), `= ?`, 3-operand word math, & multi-turn anti-carryover math
+    if u < 0.26:
+        sub = r.random()
+        if sub < 0.56:
+            op_kind = r.choices(("+", "-", "*"), weights=(5, 3, 2))[0]
+            if op_kind == "*":
+                a, b = r.randint(2, 12), r.randint(2, 12)
+                op_w = r.choice(("times", "multiplied by", "*"))
+                res = a * b
+            elif op_kind == "-":
+                a = _draw_word_num(r, 6, 65)
+                b = _draw_word_num(r, 1, a - 1)
+                op_w = r.choice(("minus", "take away", "-"))
+                res = a - b
+            else:
+                a = _draw_word_num(r, 1, 60)
+                b = _draw_word_num(r, 1, 45)
+                op_w = r.choice(("plus", "and", "+", "+"))  # 50% symbol `+` with word numbers ("twelve + eleven?")!
+                res = a + b
+            use_wa = r.random() < 0.90
+            use_wb = (not use_wa) or (r.random() < 0.85)
+            sa = _num_to_words(r, a) if use_wa else str(a)
+            sb = _num_to_words(r, b) if use_wb else str(b)
+            p_forms = (
+                f"{sa} {op_w} {sb} ?",
+                f"{sa} {op_w} {sb}?",
+                f"what about {sa} {op_w} {sb}?",
+                f"what is {sa} {op_w} {sb}?",
+                f"how much is {sa} {op_w} {sb}?",
+                f"{sa} {op_w} {sb} = ?",
+                f"add {sa} and {sb}" if op_kind == "+" else f"what's {sa} {op_w} {sb}?",
+            )
+            prompt = _humanize_prompt(r, r.choice(p_forms))
+            conv_parts = []
+            if use_wa:
+                conv_parts.append(f"{sa} is {a}")
+            if use_wb:
+                conv_parts.append(f"{sb} is {b}")
+            eq = f"{a} {op_kind} {b} = {res}"
+            plan = ", ".join(conv_parts) + f". {eq}."
+            ans = r.choice((str(res), f"{res}.", f"The answer is {res}."))
+            cues = [sa.split("-")[0].split()[0], sb.split("-")[0].split()[0], op_w.split()[0]]
+            # 35% precede with an unrelated fast-path digit sum so Turn 1's answer cannot bleed into Turn 2's <think>!
+            if w.left >= 220 and r.random() < 0.35:
+                x0, y0 = r.randint(1, 15), r.randint(1, 15)
+                p0 = _humanize_prompt(r, r.choice((f"can you tell me what {x0} + {y0} is?", f"what is {x0} + {y0}?", f"{x0} + {y0}")))
+                cue_hit = _cue_in_prompt(prompt, cues) if len(w.tok) else None
+                fu_st, fu_sp = ([cue_hit[0]], [cue_hit[1]]) if cue_hit else ([], None)
+                fu_ex = _make_written_extra(plan, [(plan.rindex(eq), a, b, op_kind)])
+                w.long_followups.append((prompt, ans, fu_st, fu_sp, fu_ex, plan))
+                return p0, say(str(x0 + y0))
+            return prompt, _attach_think_policy(prompt, plan, ans, cues, arith_steps=[(plan.rindex(eq), a, b, op_kind)], ans_anchor=str(res))
+
+        if sub < 0.74:
+            op_kind = r.choices(("+", "-", "*"), weights=(5, 3, 2))[0]
+            if op_kind == "*":
+                a, b = r.randint(2, 12), r.randint(2, 12)
+                res = a * b
+            elif op_kind == "-":
+                a = r.randint(3, 80)
+                b = r.randint(1, a)
+                res = a - b
+            else:
+                a, b = r.choice((r.randint(1, 9), r.randint(10, 60))), r.choice((r.randint(1, 9), r.randint(10, 60)))
+                res = a + b
+            prompt = _humanize_prompt(r, r.choice((
+                f"{a} {op_kind} {b} = ?",
+                f"{a} {op_kind} {b} =?",
+                f"what is {a} {op_kind} {b} = ?",
+                f"compute {a} {op_kind} {b}?",
+            )))
+            eq = f"{a} {op_kind} {b} = {res}"
+            plan = f"{eq}."
+            ans = r.choice((str(res), f"{res}."))
+            return prompt, _attach_think_policy(prompt, plan, ans, ["=", str(a), "compute"], arith_steps=[(0, a, b, op_kind)], ans_anchor=str(res))
+
+        # Two-step / 3-operand math (both word-numbers like "seven plus eight plus nine?" and digits!)
+        a, b = _draw_word_num(r, 2, 25), _draw_word_num(r, 2, 20)
+        mid = a + b
+        sub2 = r.random() < 0.40
+        c = _draw_word_num(r, 1, min(mid - 1, 20)) if sub2 else _draw_word_num(r, 2, 20)
+        op2 = "-" if sub2 else "+"
+        res = mid - c if sub2 else mid + c
+        if r.random() < 0.65:
+            wa, wb, wc = _num_to_words(r, a), _num_to_words(r, b), _num_to_words(r, c)
+            eq1, eq2 = f"{a} + {b} = {mid}", f"{mid} {op2} {c} = {res}"
+            if sub2:
+                prompt = _humanize_prompt(r, r.choice((
+                    f"start with {wa}, add {wb}, then take away {wc}.",
+                    f"what is {wa} plus {wb} minus {wc}?",
+                    f"{wa} + {wb} - {wc} = ?",
+                )))
+            else:
+                prompt = _humanize_prompt(r, r.choice((
+                    f"what's {wa} plus {wb} plus {wc}?",
+                    f"{wa} plus {wb} plus {wc}?",
+                    f"{wa} + {wb} + {wc} = ?",
+                    f"start with {wa}, add {wb}, then add {wc}.",
+                )))
+            plan = f"{wa} is {a}, {wb} is {b}, {wc} is {c}. {eq1}, {eq2}."
+            cues = [wa.split("-")[0].split()[0], "start", "plus"]
+        else:
+            prompt = _humanize_prompt(r, r.choice((
+                f"{a} + {b} {op2} {c} = ?",
+                f"what is {a} + {b} {op2} {c}?",
+                f"compute {a} + {b} {op2} {c}",
+            )))
+            eq1, eq2 = f"{a} + {b} = {mid}", f"{mid} {op2} {c} = {res}"
+            plan = f"First {eq1}, then {eq2}."
+            cues = [str(a), "=", "compute"]
+        ans = r.choice((str(res), f"{res}.", f"That comes to {res}."))
+        return prompt, _attach_think_policy(
+            prompt, plan, ans, cues,
+            arith_steps=[(plan.index(eq1), a, b, "+"), (plan.rindex(eq2), mid, c, op2)],
+            ans_anchor=str(res),
+        )
+
+    # Mode B (20%): Multi-turn conversation history meta-recall & literal earlier-message order recall
+    if u < 0.46 and w.left >= 240:
+        bk = r.random()
+        if bk < 0.36:
+            # B1: Math history recall
+            n_prev = r.choice((2, 3))
+            sums = [(r.randint(1, 35), r.randint(1, 25)) for _ in range(n_prev)]
+            sums = [(x, y, x + y) for x, y in sums]
+            p0 = _humanize_prompt(r, r.choice((f"{sums[0][0]} + {sums[0][1]}", f"can you tell me what {sums[0][0]} + {sums[0][1]} is?")))
+            a0 = str(sums[0][2])
+            for x, y, s in sums[1:]:
+                p_i = _humanize_prompt(r, r.choice((f"{x} + {y}", f"{x} + {y} ?", f"how about {x} + {y}?")))
+                w.long_followups.append((p_i, str(s), [], None))
+            if r.random() < 0.40:
+                w.long_followups.append((_humanize_prompt(r, r.choice(("nice, thanks", "cool", "got it"))),
+                                         r.choice(("You're welcome!", "Sure thing!")), [], None))
+            if r.random() < 0.35:
+                q = _humanize_prompt(r, r.choice((
+                    "what was the first sum I asked you?",
+                    "what was the first math question I asked?",
+                    "which numbers did I ask you to add first?",
+                )))
+                x0, y0, s0 = sums[0]
+                th = f"Looking back at our first turn: {x0} + {y0} = {s0}."
+                fa = r.choice((
+                    f"The first one you asked was {x0} + {y0}, which equals {s0}.",
+                    f"You first asked me to add {x0} and {y0} ({s0}).",
+                ))
+                cue_hit = _cue_in_prompt(q, ["first", "sum", "math", "numbers"])
+            else:
+                q = _humanize_prompt(r, r.choice((
+                    "do you remember the numbers I asked you to add earlier?",
+                    "what sums did I ask you earlier?",
+                    "can you list the numbers I asked you to add before?",
+                )))
+                exprs = [f"{x} + {y}" for x, y, _ in sums]
+                th = "Earlier sums in our chat: " + ", ".join(f"{x} + {y} = {s}" for x, y, s in sums) + "."
+                listed = ", ".join(exprs[:-1]) + f", and {exprs[-1]}" if len(exprs) > 2 else f"{exprs[0]} and {exprs[1]}"
+                fa = r.choice((f"Yes, earlier you asked me to add {listed}.", f"Earlier you asked for {listed}."))
+                cue_hit = _cue_in_prompt(q, ["earlier", "before", "numbers", "sums"])
+            fu_st, fu_sp = ([cue_hit[0]], [cue_hit[1]]) if cue_hit else ([], None)
+            w.long_followups.append((q, fa, fu_st, fu_sp, [], th))
+            return p0, say(a0)
+
+        if bk < 0.66:
+            # B2: Fact inventory recall
+            ks = r.sample(["favorite color", "city", "job", "hobby", "pet", "food"], r.choice((2, 3)))
+            kvs = [(k, _chat_val_for(w, k)) for k in ks]
+            p0 = _humanize_prompt(r, f"my {kvs[0][0]} is {kvs[0][1]}")
+            a0 = f"Got it, I'll remember your {kvs[0][0]} is {kvs[0][1]}."
+            for k, v in kvs[1:]:
+                w.long_followups.append((_humanize_prompt(r, f"also my {k} is {v}"), f"Okay, noted: your {k} is {v}.", [], None))
+            q = _humanize_prompt(r, r.choice((
+                "what did I tell you earlier?",
+                "what facts have I shared with you so far?",
+                "can you summarize what I mentioned earlier?",
+            )))
+            th = "Earlier user shared: " + ", ".join(f"{k} is {v}" for k, v in kvs) + "."
+            items_s = [f"your {k} is {v}" for k, v in kvs]
+            joined = ", ".join(items_s[:-1]) + f", and {items_s[-1]}" if len(items_s) > 2 else f"{items_s[0]} and {items_s[1]}"
+            fa = f"Earlier you told me {joined}."
+            cue_hit = _cue_in_prompt(q, ["earlier", "shared", "mentioned", "summarize"])
+            fu_st, fu_sp = ([cue_hit[0]], [cue_hit[1]]) if cue_hit else ([], None)
+            w.long_followups.append((q, fa, fu_st, fu_sp, [], th))
+            return p0, say(a0)
+
+        # B3: Literal earlier-message / turn-order recall ("what was the first message I sent you?")
+        x1, y1 = r.randint(2, 20), r.randint(2, 20)
+        x2, y2 = r.randint(2, 20), r.randint(2, 20)
+        c1, pet1 = r.choice(COLORS), r.choice(CHAT_PETS)
+        pool_msgs = [
+            (f"can you tell me what {x1} + {y1} is?", str(x1 + y1)),
+            (f"what is {x2} + {y2}?", str(x2 + y2)),
+            (f"my favorite color is {c1}", f"Got it, I'll remember your favorite color is {c1}."),
+            (f"my dog is named {pet1}", f"Okay, noted: your dog is named {pet1}."),
+            ("hey how is it going?", "Doing well, thanks! How can I help?"),
+        ]
+        picked = r.sample(pool_msgs, r.choice((2, 3)))
+        p0, a0 = _humanize_prompt(r, picked[0][0]), picked[0][1]
+        sent = [p0]
+        for pm, am in picked[1:]:
+            pm_h = _humanize_prompt(r, pm)
+            sent.append(pm_h)
+            w.long_followups.append((pm_h, am, [], None))
+        ask_second = len(sent) >= 2 and r.random() < 0.30
+        if ask_second:
+            q = _humanize_prompt(r, r.choice(("what was my second message?", "what was the second thing I sent you?")))
+            th = f'Looking back at turn 2, the user sent: "{sent[1]}".'
+            fa = f'Your second message was: "{sent[1]}".'
+            cue_hit = _cue_in_prompt(q, ["second", "message", "sent"])
+        else:
+            q = _humanize_prompt(r, r.choice((
+                "what was the first message I sent you?",
+                "what was the very first thing I asked you?",
+                "can you repeat the first message I sent?",
+            )))
+            th = f'Looking back at turn 1, the user sent: "{sent[0]}".'
+            fa = f'Your first message was: "{sent[0]}".'
+            cue_hit = _cue_in_prompt(q, ["first", "message", "asked", "sent"])
+        fu_st, fu_sp = ([cue_hit[0]], [cue_hit[1]]) if cue_hit else ([], None)
+        w.long_followups.append((q, fa, fu_st, fu_sp, [], th))
+        return p0, say(a0)
+
+    # Mode C (10%, trimmed & varied!): Capability grounding + 60% post-refusal clean topic-switch follow-up
+    if u < 0.56:
+        if r.random() < 0.78:
+            cap_cases = (
+                (
+                    ("can you access the internet?", "are you able to access the internet?", "do you have internet access?", "can you browse the web?"),
+                    ["internet", "web", "browse"],
+                    ("I run offline with no internet connection.", "Offline model: no web or internet access."),
+                    (
+                        "No, I can't access the internet because I run offline.",
+                        "No, I don't have internet access—I only run locally.",
+                    ),
+                ),
+                (
+                    ("what is the weather right now?", "can you check today's news?", "what is the stock price today?"),
+                    ["weather", "news", "stock", "today"],
+                    ("That needs live real-time data, which I cannot fetch offline.", "No live data feed available offline."),
+                    (
+                        "I can't check live information like that since I run offline.",
+                        "I don't have live internet data, so I can't check that.",
+                    ),
+                ),
+                (
+                    ("what time is it right now?", "what is today's date?", "can you check the current time?"),
+                    ["time", "date", "current"],
+                    ("No clock or live time access in this environment.", "I cannot read a system clock here."),
+                    (
+                        "I don't have access to a live clock, so I can't tell the current time or date.",
+                        "I can't check the current time—I don't have a system clock.",
+                    ),
+                ),
+                (
+                    ("can you send an email for me?", "can you call my phone right now?", "can you text my friend?", "can you open a website?"),
+                    ["email", "phone", "text", "website", "call"],
+                    ("I cannot reach external apps, phones, or networks.", "No external messaging, phone, or network actions available."),
+                    (
+                        "No, I can't send messages, make calls, or connect to outside apps.",
+                        "I can't do that—I don't have network or external app access.",
+                    ),
+                ),
+            )
+            ps, cues, ths, ans_list = r.choice(cap_cases)
+            prompt = _humanize_prompt(r, r.choice(ps))
+            if w.left >= 180 and r.random() < 0.60:
+                # Explicitly train clean topic switch right after an offline refusal!
+                w.long_followups.append(_make_clean_pivot_followup())
+            return prompt, _attach_think_policy(prompt, r.choice(ths), r.choice(ans_list), cues)
+
+        pos_cases = (
+            (
+                ("what can you do?", "what tools do you have?", "how can you help me?"),
+                ["tools", "help", "can"],
+                "Summarize real local capabilities: math, logic, chat memory, local sandbox files, and loaded memory sets.",
+                "I run locally and can help with math, logic, answering questions, remembering our chat, working with sandbox files, and loading memory sets.",
+            ),
+            (
+                ("can you read local files?", "can you save notes to a file?"),
+                ["files", "notes", "read"],
+                "Yes, I have local sandbox file tools (read, write, append, ls).",
+                "Yes, I can read, write, append, and list files inside my sandbox folder.",
+            ),
+        )
+        ps, cues, th, ans = r.choice(pos_cases)
+        prompt = _humanize_prompt(r, r.choice(ps))
+        return prompt, _attach_think_policy(prompt, th, ans, cues)
+
+    # Mode D (18%): Missing <load> recovery, self-correction on critique, & abrupt topic reset!
+    if u < 0.74:
+        dk = r.random()
+        if dk < 0.30:
+            missing_pool = [x for x in list(WORDS) + list(THINGS) if x not in w.library and _fits_slot(x)]
+            target = r.choice(missing_pool or list(WORDS))
+            attr = r.choice(ATTRS)
+            prompt = _humanize_prompt(r, r.choice((
+                f"check your memory set for {target} {attr}.",
+                f"load {target} and tell me its {attr}.",
+                f"look up {target} {attr} in your sets.",
+            )))
+            plan = f"Memory set for {target} does not exist; say so clearly instead of guessing."
+            ans = r.choice((
+                f"I don't have a memory set for {target}, so I can't look up its {attr}.",
+                f"There is no memory set named {target} available.",
+            ))
+            cue_hit = _cue_in_prompt(prompt, [target, "memory", "load"]) if len(w.tok) else None
+
+            def err_think_policy(env):
+                ok = env.load(target)
+                if ok:
+                    return "unknown"
+                t_start, _ = env.emit_think(plan)
+                if cue_hit:
+                    cue_w, (ci, cj) = cue_hit
+                    env.think_at_turn(t_start - 1, [cue_w], [(1 + ci, 1 + cj)])
+                return ans
+
+            if w.left >= 180 and r.random() < 0.45:
+                w.long_followups.append(_make_clean_pivot_followup())
+            return prompt, err_think_policy
+
+        if dk < 0.65 and w.left >= 220:
+            # D2: Conversational critique / self-correction -> clean unrelated topic switch!
+            x0, y0 = r.randint(2, 12), r.randint(2, 12)
+            p0 = _humanize_prompt(r, f"what is {x0} + {y0}?")
+            a0 = str(x0 + y0)
+            crit_cases = (
+                (
+                    "maybe you got a little too fixated on the first message?",
+                    ["fixated", "first", "message"],
+                    "User thinks I carried over an earlier answer; acknowledge honestly and stay focused on the new question.",
+                    "Good point—I shouldn't carry over an earlier answer. What would you like me to re-check?",
+                ),
+                (
+                    "it's probably just a training gap, not a big deal.",
+                    ["training", "gap", "deal"],
+                    "User is making a friendly remark; acknowledge briefly and invite the next question without apologizing about files.",
+                    "Fair enough! What else would you like to try?",
+                ),
+                (
+                    "well that was not coherent",
+                    ["coherent"],
+                    "User says my last reply was unclear; apologize briefly and ask directly what they want.",
+                    "Sorry about that—I lost track. What specific question would you like me to answer?",
+                ),
+                (
+                    "that didn't make sense, try again simply",
+                    ["sense", "simply", "again"],
+                    "User wants a clearer, simpler answer; acknowledge briefly and ask what to focus on.",
+                    "My bad, let's keep it simple. What would you like me to answer directly?",
+                ),
+            )
+            fb, cues, th, fa = r.choice(crit_cases)
+            fb = _humanize_prompt(r, fb)
+            cue_hit = _cue_in_prompt(fb, cues) if len(w.tok) else None
+            fu_st, fu_sp = ([cue_hit[0]], [cue_hit[1]]) if cue_hit else ([], None)
+            w.long_followups.append((fb, fa, fu_st, fu_sp, [], th))
+            # Turn 2: abrupt fresh topic (alphabet / word math / offline capability) with ZERO carryover!
+            w.long_followups.append(_make_clean_pivot_followup())
+            return p0, say(a0)
+
+        # D3: User dismisses files/refusal -> clean fresh topic switch!
+        p0 = _humanize_prompt(r, r.choice((
+            "I don't need any file changes, just answer my question.",
+            "forget about files, let's switch topics.",
+            "never mind that, new question.",
+        )))
+        a0 = r.choice(("Got it, go ahead—what's your question?", "Sure, ready for your next question."))
+        w.long_followups.append(_make_clean_pivot_followup())
+        if w.left >= 240 and r.random() < 0.50:
+            # Second unrelated turn (e.g. internet check) to verify zero suffix lock-in across 3 diverse turns!
+            iq = _humanize_prompt(r, r.choice(("are you able to access the internet?", "can you check the internet?")))
+            ith = "I run offline with no internet access."
+            ia = "No, I can't access the internet—I run locally."
+            ic = _cue_in_prompt(iq, ["internet"]) if len(w.tok) else None
+            ist, isp = ([ic[0]], [ic[1]]) if ic else ([], None)
+            w.long_followups.append((iq, ia, ist, isp, [], ith))
+        return p0, say(a0)
+
+    # Mode E (14%): Everyday reasoning (alphabet neighbors, distractor count, 3-way middle/2nd-oldest, fixed weekday stop)
+    if u < 0.88:
+        ek = r.random()
+        if ek < 0.30:
+            p, th, ans, cues = _make_alpha_item()
+            return p, _attach_think_policy(p, th, ans, cues)
+        if ek < 0.58:
+            c1, c2 = r.sample(COLORS, 2)
+            t1, t2 = r.sample(("apples", "balls", "books", "cups", "hats", "bags", "pens", "boxes", "kites", "rings"), 2)
+            n1, n2, n3 = r.randint(2, 18), r.randint(2, 18), r.randint(2, 15)
+            tot = n1 + n2
+            prompt = _humanize_prompt(r, r.choice((
+                f"I have {n1} {c1} {t1}, {n2} {c2} {t1}, and {n3} {t2}. How many {t1} do I have?",
+                f"A box has {n1} {c1} {t1}, {n2} {c2} {t1}, and {n3} {t2}. How many {t1}?",
+                f"There are {n1} {c1} {t1}, {n3} {t2}, and {n2} {c2} {t1} on the table. How many {t1} in total?",
+            )))
+            eq = f"{n1} + {n2} = {tot}"
+            plan = f"Count only {t1}, skip {t2}: {eq}."
+            ans = r.choice((f"{tot} {t1}.", f"{tot}.", f"You have {tot} {t1}."))
+            return prompt, _attach_think_policy(
+                prompt, plan, ans, [t1, str(n1)],
+                arith_steps=[(plan.rindex(eq), n1, n2, "+")],
+                ans_anchor=str(tot),
+            )
+        if ek < 0.80:
+            p1, p2, p3 = (cap(x) for x in r.sample(w.open("name", PEOPLE), 3))
+            hi_adj, lo_adj, rank_w, label = r.choice((
+                ("taller", "shorter", "tallest", "tallest to shortest"),
+                ("older", "younger", "oldest", "oldest to youngest"),
+                ("faster", "slower", "fastest", "fastest to slowest"),
+            ))
+            ask_2nd = r.random() < 0.45
+            if ask_2nd:
+                prompt = _humanize_prompt(r, f"{p1} is {hi_adj} than {p2}, and {p2} is {hi_adj} than {p3}. Who is second {rank_w}?")
+                plan = f"Order {label}: 1 {p1}, 2 {p2}, 3 {p3}. Second {rank_w} is {p2}."
+                ans = r.choice((f"{p2}.", f"{p2} is second {rank_w}."))
+                cues = ["second", hi_adj]
+            else:
+                prompt = _humanize_prompt(r, r.choice((
+                    f"{p1} is {hi_adj} than {p2}. {p3} is {lo_adj} than {p2}. Who is in the middle?",
+                    f"{p3} is {lo_adj} than {p2}, and {p1} is {hi_adj} than {p2}. Who is in the middle?",
+                )))
+                plan = f"Order {label}: {p1}, {p2}, {p3}. The middle person is {p2}."
+                ans = r.choice((f"{p2}.", f"{p2} is in the middle."))
+                cues = ["middle", hi_adj, lo_adj]
+            return prompt, _attach_think_policy(prompt, plan, ans, cues, ans_anchor=p2)
+
+        # Fixed weekday step-counting with explicit stop at k_days!
+        d0 = r.randrange(7)
+        k_days = r.randint(2, 5)
+        ans_day = CHAT_DAYS[(d0 + k_days) % 7]
+        steps_d = ", ".join(f"{j} {CHAT_DAYS[(d0 + j) % 7]}" for j in range(1, k_days + 1))
+        prompt = _humanize_prompt(r, r.choice((
+            f"If today is {CHAT_DAYS[d0]}, what day is {k_days} days later?",
+            f"Today is {CHAT_DAYS[d0]}. What day will it be in {k_days} days?",
+        )))
+        plan = f"Need {k_days} days after {CHAT_DAYS[d0]}: {steps_d}. Stop at {k_days}: {ans_day}."
+        ans = r.choice((f"{ans_day}.", f"It will be {ans_day}."))
+        return prompt, _attach_think_policy(prompt, plan, ans, [CHAT_DAYS[d0], "days", "later"], ans_anchor=ans_day)
+
+    # Mode F (12%): Contrastive fast-path turns (explicitly SKIP <think>, incl. non-math number-word prompts!)
+    fk = r.random()
+    if fk < 0.40:
+        fast_pairs = (
+            ("hi", "Hi! How can I help?"),
+            ("hello!", "Hello! What can I help you with?"),
+            ("hey how's it going?", "Doing well, thanks! How can I help you today?"),
+            ("thanks!", "You're welcome!"),
+            ("thank you", "You're welcome! Let me know if you need anything else."),
+            ("got it, thanks", "Glad that helped!"),
+            ("okay cool", "Sounds good—ask anytime."),
+        )
+        fp, fa = r.choice(fast_pairs)
+        return _humanize_prompt(r, fp), say(fa)
+    if fk < 0.70:
+        # Non-math number-word prompts -> MUST stay fast-path (prevents "three" from triggering word-math <think>!)
+        list_pairs = (
+            ("give me three simple snack ideas", "Apple slices, yogurt, and a handful of nuts."),
+            ("name two colors", "Blue and green."),
+            ("list three animals", "Dog, cat, and rabbit."),
+            ("give me two fruits", "Apple and banana."),
+            ("name four seasons", "Spring, summer, fall, and winter."),
+            ("give me three easy breakfast ideas", "Oatmeal, toast with eggs, and fruit with yogurt."),
+        )
+        lp, la = r.choice(list_pairs)
+        return _humanize_prompt(r, lp), say(la)
+    if r.random() < 0.50:
+        a, b = r.randint(1, 9), r.randint(1, 9)
+        return _humanize_prompt(r, r.choice((f"{a} + {b}", f"what is {a} + {b}?"))), say(str(a + b))
+    a, b = r.sample(range(1, 20), 2)
+    return _humanize_prompt(r, f"is {a} bigger than {b}?"), say("yes" if a > b else "no")
+
+
 TASKS = [  # (name, generator, sampling weight of the evaluation sets: fixed, so that scores compare from model to model)
     ("bool", t_bool, 4), ("chain", t_chain, 8), ("order", t_order, 2), ("bigger", t_bigger, 3), ("arith", t_arith, 2),
     ("add", t_add, 1), ("sub", t_sub, 1), ("mul", t_mul, 1), ("str", t_str, 4), ("sort", t_sort, 1),
@@ -9396,6 +10048,7 @@ TASKS = [  # (name, generator, sampling weight of the evaluation sets: fixed, so
     ("rules_branch", t_rules_branch, 0), ("world_track", t_world_track, 0), ("grid_steps", t_grid_steps, 0),
     ("rel_compose", t_rel_compose, 0), ("story_pick", t_story_pick, 0),
     ("chat_mem", t_chat_mem, 0),
+    ("think", t_think, 0),
 ]
 CUM = list(accumulate(t[2] for t in TASKS))
 # The weights training draws by, where they are not the ones above (`train.py`; the evaluation sets keep the weights above).
@@ -9420,7 +10073,7 @@ TRAIN = {
     "add": 2, "sub": 2, "mul": 4, "chain_multi": 8, "if": 4, "arith": 4, "order": 4,
     "word_math": 3, "mem_math": 4,
     "rules_branch": 5, "world_track": 5, "grid_steps": 5, "rel_compose": 5, "story_pick": 4,
-    "chat_mem": 5,
+    "chat_mem": 5, "think": 8,
 }
 
 
@@ -9484,9 +10137,12 @@ def build_turn(w, i, pos, chunk):
     answer = policy(env)
     w.named.update(named(prompt))
     tail, start = w.tok.enc(answer) + [EOT], len(head) + len(env.toks)
+    for turn_pos, st_c, sp_c in env._abs_chains:
+        env.think(st_c, at=turn_pos - start, spots=sp_c)
     spots = {at: tuple((i + 1, j + 1) if i >= 0 else (i, j) for i, j in sps) for at, sps in w.spots.items()}  # the prompt starts after <user>
     for at, chain in env.trace.items():  # thoughts made after the calls; a pass can only point inside its attention window
-        if at not in env.spots or start + at - min(i for i, _ in env.spots[at]) <= ROOM:
+        real_i = [i for i, _ in env.spots[at] if i >= 0] if at in env.spots else []
+        if not real_i or start + at - min(real_i) <= ROOM:
             w.trace[at] = chain
             spots.update({at: env.spots[at]} if at in env.spots else {})
     # Universal OOW pointer safety: any evidence span strictly before the 2-chunk window base (`pos + i < base`) becomes NOWHERE.
@@ -9561,7 +10217,7 @@ def _followup_turn(r, prev, tok, fs_files):
                 dict(fs_files), dict(fs_files), [], {}, {}, len(head), q)
 
 
-def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, follow=0.0, prose_cmp=0.0, varied_body=0.0, long_oow=0.0, stories=None, mix_chat=0.0):
+def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, follow=0.0, prose_cmp=0.0, varied_body=0.0, long_oow=0.0, stories=None, mix_chat=0.0, think_story=0.0):
     """Turns sharing one world, encoded in vocabulary `tok`, sized to fit max_len tokens including <bos>.
     `cum`: cumulative task sampling weights (see `boosted`).
 
@@ -9598,7 +10254,7 @@ def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, fo
     if want_mix:
         from .stories import chat_turns
         if r.random() < 0.65:
-            lead_ts = chat_turns(r, stories, min(max_len // 4, 240), tok, max_turns=2)
+            lead_ts = chat_turns(r, stories, min(max_len // 4, 240), tok, max_turns=2, think_story=think_story)
             for ct in lead_ts:
                 if n + len(ct.toks) < max_len - 96:
                     turns.append(ct)
@@ -9615,7 +10271,7 @@ def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, fo
             cum, few, dead = every, False, 0
         if mid_chat_at > 0 and syn_count == mid_chat_at:
             mid_chat_at = -1
-            mid_ts = chat_turns(r, stories, min(max_len // 5, 200, max_len - n - 96), tok, max_turns=2)
+            mid_ts = chat_turns(r, stories, min(max_len // 5, 200, max_len - n - 96), tok, max_turns=2, think_story=think_story)
             for ct in mid_ts:
                 if n + len(ct.toks) < max_len - 64:
                     turns.append(ct)
@@ -9649,7 +10305,10 @@ def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, fo
             w.long_budget = max(0, w.long_budget - 1)
         if w.long_followups:
             for fu_spec in w.long_followups:
-                if len(fu_spec) == 5:
+                if len(fu_spec) == 6:
+                    fu_p, fu_a, fu_steps, fu_spots, fu_extra, fu_think = fu_spec
+                    fu_t = _make_oow_followup_turn(turn.tid, fu_p, fu_a, fu_steps, tok, w.fs.files, spots=fu_spots, extra_chains=fu_extra, think_text=fu_think)
+                elif len(fu_spec) == 5:
                     fu_p, fu_a, fu_steps, fu_spots, fu_extra = fu_spec
                     fu_t = _make_oow_followup_turn(turn.tid, fu_p, fu_a, fu_steps, tok, w.fs.files, spots=fu_spots, extra_chains=fu_extra)
                 else:

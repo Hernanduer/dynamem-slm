@@ -70,9 +70,9 @@ def freeze_base_params(model):
 
 
 def make_ban(model, device):
-    """Output token mask matching `evaluate.py` (bans harness-only tokens & out-of-range specials)."""
+    """Output token mask matching `evaluate.py` (bans harness-only tokens & CAP without words)."""
     ban = torch.zeros(VOCAB + model.c.words, device=device)
-    bad = [t for t in range(256, VOCAB) if t in HARNESS_ONLY or (t > LOAD and not (t == CAP and model.c.words))]
+    bad = [t for t in range(256, VOCAB) if t in HARNESS_ONLY or (t == CAP and not model.c.words)]
     if bad:
         ban[bad] = float("-inf")
     return ban

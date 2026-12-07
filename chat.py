@@ -26,7 +26,7 @@ from slm.model import load
 from slm.tok import SPECIAL
 
 _SESSION_RE = re.compile(r"^session_(\d+)\.json$")
-_HELP = "commands: /ingest NAME FILE  /sets  /files  /save PATH  /load PATH  /temp X  /rep X  /topp X  /minp X  /ngram N  /reset  /quit"
+_HELP = "commands: /ingest NAME FILE  /sets  /files  /save PATH  /load PATH  /temp X  /rep X  /topp X  /minp X  /ngram N  /prior-ngram N  /reset  /quit"
 
 
 def _now():
@@ -82,13 +82,16 @@ def main():
     ap.add_argument("--top-p", type=float, default=0.9, help="nucleus sampling cutoff when temp > 0")
     ap.add_argument("--min-p", type=float, default=0.05, help="min-p sampling cutoff when temp > 0")
     ap.add_argument("--ngram", "--no-repeat-ngram", dest="ngram", type=int, default=4, help="block repeated word n-grams in an answer (0 disables)")
+    ap.add_argument("--prior-ngram", "--no-repeat-prior-ngram", dest="prior_ngram", type=int, default=6,
+                    help="block verbatim n-grams copied from prior assistant turns (0 disables)")
     a = ap.parse_args()
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     model, fs, sets = load(a.ckpt, dev), DirFS(a.dir), SetDir(a.sets)
 
     def make_sess(state=None):
         return Session(model, fs, sets, state=state, thr=a.thr, temp=a.temp,
-                       top_p=a.top_p, min_p=a.min_p, rep_penalty=a.rep, no_repeat_ngram=a.ngram)
+                       top_p=a.top_p, min_p=a.min_p, rep_penalty=a.rep, no_repeat_ngram=a.ngram,
+                       no_repeat_prior_ngram=a.prior_ngram)
 
     sess = make_sess()
     transcript = Transcript({
@@ -101,6 +104,7 @@ def main():
         "top_p": a.top_p,
         "min_p": a.min_p,
         "no_repeat_ngram": a.ngram,
+        "no_repeat_prior_ngram": a.prior_ngram,
         "dir": str(fs.root),
         "sets": str(sets.root),
     })
@@ -166,6 +170,9 @@ def main():
             elif cmd == "/ngram" and arg.isdigit():
                 sess.no_repeat_ngram = a.ngram = int(arg)
                 log_cmd(text, f"no_repeat_ngram={sess.no_repeat_ngram}")
+            elif cmd == "/prior-ngram" and arg.isdigit():
+                sess.no_repeat_prior_ngram = a.prior_ngram = int(arg)
+                log_cmd(text, f"no_repeat_prior_ngram={sess.no_repeat_prior_ngram}")
             elif cmd.startswith("/"):
                 log_cmd(text, _HELP, print_out=True)
             else:
@@ -177,6 +184,9 @@ def main():
                     print(f"  {SPECIAL[op]}{arg_text} -> {'' if ok else 'error: '}{result!r}")
                     res_val = result if isinstance(result, (str, int, float, bool, type(None))) else repr(result)
                     call_records.append({"op": SPECIAL[op], "args": arg_text, "ok": bool(ok), "result": res_val})
+                think_records = [model.tok.dec(blk).strip() for blk in getattr(sess, "think_blocks", ())]
+                for blk in think_records:
+                    print("  think: " + " ".join(blk.splitlines()))
                 thought_records = []
                 for chain in sess.thoughts:  # what the passes said before a token, a step each
                     steps = [model.tok.dec(item).strip() for item in chain]
@@ -191,6 +201,7 @@ def main():
                     "type": "turn",
                     "input": text,
                     "calls": call_records,
+                    "think": think_records,
                     "thoughts": thought_records,
                     "answer": answer,
                     "tokens": n,

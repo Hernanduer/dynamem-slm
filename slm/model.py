@@ -56,7 +56,7 @@ from .memory import Pending
 from .memory import kernels, on_triton
 from .memory import BLOCK, LexEntOverlay, Loaded, Overlay, _Lay, _Pairs, _Shared, _Top, compact_sets, exact, nearby_rows_scatter, nearby_rows_scatter_heads  # (moved: all still importable from here)
 from .objectives import POINT_CE, Passes, _point_ce_smooth, objective, targets
-from .tok import ASST, BOS, BYTES, END, EOT, ERR, PAD, RES, USER, VOCAB, Vocab
+from .tok import ASST, BOS, BYTES, END, EOT, ERR, PAD, RES, THINK, USER, VOCAB, Vocab
 from .cache import Window
 
 _SPAN_KERNELS = None
@@ -273,7 +273,7 @@ def unit_tags(n):
 
 _CUTS = {}  # (threshold, device) -> its logit, for a threshold given as a number (`stop_cut`, a token a call)
 
-_TURN, _RESULT = (ASST, USER, EOT, BOS), (RES, ERR, END)  # the tokens that open or close a turn's part, and a result's (`fed_next`)
+_TURN, _RESULT = (ASST, USER, EOT, BOS), (ASST, RES, ERR, END, THINK)  # the tokens that open or close a turn's part, a result, or <think> (`fed_next`)
 
 
 def _isin(tok, marks):
@@ -305,10 +305,10 @@ def fed_next(idx):
 
 
 def _opens(tok, res, before):
-    """A result is open after this token, or opens with the next: the last of <res>/<err>/<end> so far (`res`) opens one,
-    or this token is the <end> of a call (an <end> where none was open before it, `before`)."""
+    """A result is open after this token, or opens with the next: the last of <asst>/<res>/<err>/<end>/<think> so far (`res`)
+    opens a result (<res>/<err>), or this token is the <end> of a call (an <end> closing neither a result nor <think>)."""
     held = lambda t: (t == RES) | (t == ERR)
-    return held(res) | ((tok == END) & ~held(before))
+    return held(res) | ((tok == END) & ~held(before) & (before != THINK))
 
 
 def given_now(tok, st):

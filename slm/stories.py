@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from .tasks import KINDS, Conv, Turn
-from .tok import ASST, EOT, USER, VOCAB
+from .tok import ASST, END as END_TOK, EOT, THINK, USER, VOCAB
 
 END = b"<|endoftext|>"
 STORY = KINDS.index("story")
@@ -287,7 +287,59 @@ def pick_chat(r, corpus):
     return pick(r, corpus)
 
 
-def chat_turns(r, corpus, max_toks, tok, max_turns=3):
+def part_name(corpus, i):
+    """Name of the manifest part holding text `i`, or "" for plain single-file corpora."""
+    if getattr(corpus, "_parts", None) is not None:
+        k = bisect.bisect_right(corpus._ends, i)
+        return corpus._parts[k]["name"]
+    return ""
+
+
+def _split_rationale(pname, ans):
+    """Split a natural rationale-bearing answer from mix11 into `(think_text, final_answer)`, or None.
+    Covers GSM8K/SVAMP/MATH (`steps\\nAnswer: X`), e-SNLI (`yes/no/it does not say. expl`), QASC (`ans. fact`),
+    and SciQ (`short_ans. explanation`). Never fabricates rationales; only reorders existing text."""
+    s = ans.strip()
+    if not s:
+        return None
+    if "\nAnswer:" in s:
+        steps, _, final = s.rpartition("\nAnswer:")
+        steps, final = steps.strip(), final.strip()
+        if 12 <= len(steps) <= 420 and 1 <= len(final) <= 64:
+            return steps, final
+        return None
+    if pname == "e-SNLI" and ". " in s:
+        verdict, _, expl = s.partition(". ")
+        verdict, expl = verdict.strip(), expl.strip()
+        if verdict.lower() in ("yes", "no", "it does not say") and 12 <= len(expl) <= 260:
+            return expl, verdict + "."
+        return None
+    if pname == "QASC" and ". " in s:
+        short, _, fact = s.partition(". ")
+        short, fact = short.strip(), fact.strip()
+        if "\n" not in short and 1 <= len(short) <= 40 and 15 <= len(fact) <= 260:
+            return fact, short + "."
+        return None
+    if pname.startswith("SciQ") and ". " in s:
+        short, _, expl = s.partition(". ")
+        short, expl = short.strip(), expl.strip()
+        if "\n" not in short and 1 <= len(short) <= 36 and 20 <= len(expl) <= 300:
+            return expl, short + "."
+        return None
+    return None
+
+
+def _encode_reply(r, pname, ans, tok, think_story=0.0):
+    """Encode an assistant reply, optionally wrapping an existing rationale into `<think>...<end>`."""
+    if think_story > 0 and r.random() < think_story:
+        got = _split_rationale(pname, ans)
+        if got is not None:
+            plan, final = got
+            return [THINK] + tok.enc(plan) + [END_TOK] + tok.enc(final) + [EOT], final
+    return tok.enc(ans) + [EOT], ans
+
+
+def chat_turns(r, corpus, max_toks, tok, max_turns=3, think_story=0.0):
     """Draw 1..max_turns complete `(user, assistant)` Turn(STORY, ...) exchanges from `corpus` that fit
     strictly inside `max_toks` tokens (never truncating mid-answer), for interleaving real human chat into
     mixed chat+reasoning training conversations."""
@@ -301,20 +353,22 @@ def chat_turns(r, corpus, max_toks, tok, max_turns=3):
         ps = pairs(r, text, given(corpus, i), tok)
         if not ps:
             continue
+        pname = part_name(corpus, i)
         out, used = [], 0
         for prompt, ans in ps[:max_turns]:
-            head, tail = [USER] + tok.enc(prompt) + [ASST], tok.enc(ans) + [EOT]
+            head = [USER] + tok.enc(prompt) + [ASST]
+            tail, final_ans = _encode_reply(r, pname, ans, tok, think_story)
             toks = head + tail
             if used + len(toks) > max_toks:
                 break
-            out.append(Turn(STORY, prompt, ans, toks, [0] * len(head) + [1] * len(tail), {}, {}, []))
+            out.append(Turn(STORY, prompt, final_ans, toks, [0] * len(head) + [1] * len(tail), {}, {}, []))
             used += len(toks)
         if out:
             return out
     return []
 
 
-def story_conv(r, corpus, max_len, tok):
+def story_conv(r, corpus, max_len, tok, think_story=0.0):
     """Open text as turns, filling max_len tokens. Prose (`story`, `page`, `lesson`, `lines`) keeps prefix
     truncation where room ends; scored QA/chat/code (`qa`, `ask`, `talk`, `code`) packs complete turns so
     prompts and gold replies are not silently clipped mid-turn once at least one turn fits."""
@@ -326,25 +380,27 @@ def story_conv(r, corpus, max_len, tok):
             i = pick(r, corpus)
             text = corpus[i]
         how = given(corpus, i)
+        pname = part_name(corpus, i)
         is_qa = how in ("qa", "ask", "talk", "code")
         added = False
         for prompt, ans in pairs(r, text, how, tok):
             if n >= max_len - 8:
                 break
-            head, tail = [USER] + tok.enc(prompt) + [ASST], tok.enc(ans) + [EOT]
+            head = [USER] + tok.enc(prompt) + [ASST]
+            tail, final_ans = _encode_reply(r, pname, ans, tok, think_story)
             full = head + tail
             room = max_len - n
             if is_qa and len(full) > room:
                 if turns:
                     break
                 if fallback is None:
-                    fallback = (prompt, ans, head, tail)
+                    fallback = (prompt, final_ans, head, tail)
                 # If even the first turn exceeds `max_len - 1`, try another draw first;
                 # only accept a clipped QA turn if no shorter turn exists in the corpus.
                 if len(head) >= room or misses < 6:
                     break
             toks = full[:room]
-            turns.append(Turn(STORY, prompt, ans, toks, ([0] * len(head) + [1] * len(tail))[:len(toks)], {}, {}, []))
+            turns.append(Turn(STORY, prompt, final_ans, toks, ([0] * len(head) + [1] * len(tail))[:len(toks)], {}, {}, []))
             n += len(toks)
             added = True
         if added:

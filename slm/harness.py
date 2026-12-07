@@ -17,7 +17,7 @@ from collections import deque
 
 import torch
 
-from .tok import APPEND, ASST, BOS, BYTES, CAP, END, EOT, ERR, HARNESS_ONLY, LOAD, LS, OPS, PAD, READ, RES, SEP, USER, VOCAB
+from .tok import APPEND, ASST, BOS, BYTES, CAP, END, EOT, ERR, HARNESS_ONLY, LOAD, LS, OPS, PAD, READ, RES, SEP, THINK, USER, VOCAB
 
 NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}\Z")
 MAX_FILE = 4096    # bytes a file may hold
@@ -189,13 +189,15 @@ def ingest(model, text, sweeps=8):
 class Stream:
     """One conversation's side of the wire: queues harness tokens, parses what the model emits."""
 
-    def __init__(self, fs, sets=None, tok=BYTES, bos=True, max_gen=200, max_calls=6):
-        self.fs, self.tok, self.max_gen, self.max_calls = fs, tok, max_gen, max_calls
+    def __init__(self, fs, sets=None, tok=BYTES, bos=True, max_gen=200, max_calls=6, max_think=96):
+        self.fs, self.tok, self.max_gen, self.max_calls, self.max_think = fs, tok, max_gen, max_calls, max_think
         self.sets = {} if sets is None else sets  # name -> memory set, for <load>
         self.loaded, self.pending = set(), []     # names already loaded; sets waiting to be added
         self.forced = deque([BOS] if bos else [])
         self.turn_done, self.truncated = True, False
         self.answer, self.calls, self._call, self._n = [], [], None, 0
+        self.think_blocks, self._think = [], None
+        self.prior_answers = []  # completed prior assistant answers (for cross-turn loop guard)
 
     @property
     def idle(self):
@@ -205,6 +207,7 @@ class Stream:
         self.forced.extend([USER] + self.tok.enc(prompt) + [ASST])
         self.turn_done, self.truncated = False, False
         self.answer, self.calls, self._call, self._n = [], [], None, 0
+        self.think_blocks, self._think = [], None
 
     def next_token(self, guess):
         """The token to feed the model next: a queued harness token, else the model's own `guess`."""
@@ -213,14 +216,30 @@ class Stream:
         if self.turn_done:
             return PAD
         self._n += 1
-        if self._n > self.max_gen or (guess in OPS and len(self.calls) >= self.max_calls):
+        if self._n > self.max_gen or (self._think is None and guess in OPS and len(self.calls) >= self.max_calls):
             self.truncated, guess = True, EOT
         if guess == EOT:
+            if self._think is not None:
+                self.think_blocks.append(self._think)
+                self._think = None
+            if self.answer:
+                self.prior_answers.append(list(self.answer))
+                if len(self.prior_answers) > 8:
+                    self.prior_answers.pop(0)
             self.turn_done = True
+        elif self._think is not None:
+            if guess == END or len(self._think) >= self.max_think:
+                self.think_blocks.append(self._think)
+                self._think = None
+                guess = END
+            elif guess != THINK:
+                self._think.append(guess)
         elif self._call is None:
-            if guess in OPS:
+            if guess == THINK:
+                self._think = []
+            elif guess in OPS:
                 self._call = [guess]
-            else:
+            elif guess != END:
                 self.answer.append(guess)
         elif guess == END:
             op, args = self._call[0], self._call[1:]
@@ -242,17 +261,18 @@ def _is_word_tok(t):
     return t >= VOCAB or 65 <= t <= 90 or 97 <= t <= 122
 
 
-def _pick_token(row, stream, temp, top_p, min_p, rep_penalty, rep_window, no_repeat_ngram):
+def _pick_token(row, stream, temp, top_p, min_p, rep_penalty, rep_window, no_repeat_ngram, no_repeat_prior_ngram=0):
     """Choose the next token for one stream with optional interactive decoding guards.
-    With defaults (temp=0, rep_penalty=1.0, no_repeat_ngram=0) this is exact argmax."""
+    With defaults (temp=0, rep_penalty=1.0, no_repeat_ngram=0, no_repeat_prior_ngram=0) this is exact argmax."""
     in_call = stream._call is not None
-    gen = stream.answer
-    need_copy = (not in_call and ((rep_penalty > 1.0 and gen) or (no_repeat_ngram >= 2 and len(gen) >= no_repeat_ngram - 1)))
+    gen = stream._think if stream._think is not None else stream.answer
+    has_prior = bool(no_repeat_prior_ngram >= 3 and len(gen) >= no_repeat_prior_ngram - 1 and getattr(stream, "prior_answers", ()))
+    need_copy = (not in_call and ((rep_penalty > 1.0 and gen) or (no_repeat_ngram >= 2 and len(gen) >= no_repeat_ngram - 1) or has_prior))
     if need_copy:
         row = row.clone()
         if rep_penalty > 1.0 and gen:
-            # Penalize recently generated non-digit, non-protocol answer tokens so prose never loops
-            # while exact numbers (e.g. "111") and tool/EOT tokens remain untouched.
+            # Penalize recently generated non-digit, non-protocol tokens so prose/thoughts never loop
+            # while exact numbers (e.g. "111") and tool/EOT/END tokens remain untouched.
             seen = {t for t in gen[-rep_window:] if not (48 <= t <= 57 or 256 <= t < VOCAB)}
             if seen:
                 idx = torch.tensor(sorted(seen), device=row.device, dtype=torch.long)
@@ -265,9 +285,27 @@ def _pick_token(row, stream, temp, top_p, min_p, rep_penalty, rep_window, no_rep
             # while leaving pure digit sequences ("2222") and pure punctuation untouched.
             if any(_is_word_tok(t) for t in prefix):
                 banned = {gen[j + n - 1] for j in range(len(gen) - n + 1) if gen[j:j + n - 1] == prefix}
-                banned = {t for t in banned if t != EOT and t not in OPS}
+                banned = {t for t in banned if t not in (EOT, END, THINK) and t not in OPS}
                 if banned:
                     b_idx = torch.tensor(sorted(banned), device=row.device, dtype=torch.long)
+                    cand = row.clone()
+                    cand[b_idx] = float("-inf")
+                    if torch.isfinite(cand).any():
+                        row = cand
+        if has_prior:
+            pn = no_repeat_prior_ngram
+            pprefix = gen[-(pn - 1):]
+            # Block verbatim multi-word sentence copying from prior assistant turns (breaks induction-head lock-in
+            # across turns without ever blocking short answers, digits, protocol tokens, or quoting user prompts).
+            if any(_is_word_tok(t) for t in pprefix):
+                pbanned = set()
+                for prev in stream.prior_answers:
+                    for j in range(len(prev) - pn + 1):
+                        if prev[j:j + pn - 1] == pprefix:
+                            pbanned.add(prev[j + pn - 1])
+                pbanned = {t for t in pbanned if t not in (EOT, END, THINK) and t not in OPS and not (48 <= t <= 57)}
+                if pbanned:
+                    b_idx = torch.tensor(sorted(pbanned), device=row.device, dtype=torch.long)
                     cand = row.clone()
                     cand[b_idx] = float("-inf")
                     if torch.isfinite(cand).any():
@@ -293,7 +331,7 @@ def _pick_token(row, stream, temp, top_p, min_p, rep_penalty, rep_window, no_rep
 
 @torch.no_grad()
 def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, max_steps=100_000, thoughts=None,
-        top_p=1.0, min_p=0.0, rep_penalty=1.0, rep_window=64, no_repeat_ngram=0):
+        top_p=1.0, min_p=0.0, rep_penalty=1.0, rep_window=64, no_repeat_ngram=0, no_repeat_prior_ngram=0):
     """Step the model until every stream is idle. Streams advance in lockstep, one token per step.
 
     on_idle(i, stream) is called whenever stream i has no turn in progress; it may start the next. A stream it leaves idle
@@ -311,7 +349,7 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
     """
     dev = next(model.parameters()).device
     ban = torch.zeros(VOCAB + model.c.words, device=dev)
-    ban[[t for t in range(256, VOCAB) if t in HARNESS_ONLY or t > LOAD and not (t == CAP and model.c.words)]] = float("-inf")
+    ban[[t for t in range(256, VOCAB) if t in HARNESS_ONLY or (t == CAP and not model.c.words)]] = float("-inf")
     guess = [PAD] * len(streams)
     steps = 0
 
@@ -367,7 +405,7 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
             chain = [item for item, was in zip(chain, passes) if was[0] >= 0]
             if chain:
                 thoughts[i].append(chain)
-        use_guards = rep_penalty > 1.0 or no_repeat_ngram >= 2 or (temp > 0 and (top_p < 1.0 or min_p > 0.0))
+        use_guards = rep_penalty > 1.0 or no_repeat_ngram >= 2 or no_repeat_prior_ngram >= 3 or (temp > 0 and (top_p < 1.0 or min_p > 0.0))
         if some and not use_guards:
             for i, g in zip(takers, (logits + ban).argmax(-1).tolist()):
                 guess[i] = g
@@ -376,7 +414,7 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
             if use_guards:
                 for row_i, i in enumerate(takers if some else range(len(streams))):
                     if some or i in takers:
-                        guess[i] = _pick_token(logits[row_i], streams[i], temp, top_p, min_p, rep_penalty, rep_window, no_repeat_ngram)
+                        guess[i] = _pick_token(logits[row_i], streams[i], temp, top_p, min_p, rep_penalty, rep_window, no_repeat_ngram, no_repeat_prior_ngram)
             else:
                 guess = (torch.multinomial(torch.softmax(logits / temp, -1), 1)[:, 0] if temp else logits.argmax(-1)).tolist()
 
@@ -384,13 +422,15 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
 class Session:
     """One live conversation: the tool sandbox plus the model's memory state (KV window + overlay)."""
 
-    def __init__(self, model, fs, sets=None, state=None, thr=0.5, temp=0.0, max_gen=512,
-                 top_p=1.0, min_p=0.0, rep_penalty=1.0, rep_window=64, no_repeat_ngram=0):
+    def __init__(self, model, fs, sets=None, state=None, thr=0.5, temp=0.0, max_gen=512, max_think=96,
+                 top_p=1.0, min_p=0.0, rep_penalty=1.0, rep_window=64, no_repeat_ngram=0, no_repeat_prior_ngram=0):
         self.model, self.fs, self.thr, self.temp = model, fs, thr, temp
         self.top_p, self.min_p = top_p, min_p
         self.rep_penalty, self.rep_window, self.no_repeat_ngram = rep_penalty, rep_window, no_repeat_ngram
-        self.stream = Stream(fs, sets, model.tok, bos=state is None, max_gen=max_gen)
+        self.no_repeat_prior_ngram = no_repeat_prior_ngram
+        self.stream = Stream(fs, sets, model.tok, bos=state is None, max_gen=max_gen, max_think=max_think)
         self.state = state or model.init_state(1, next(model.parameters()).device)
+        self.think_blocks = []
 
     def send(self, prompt):
         """Returns (answer text, [(op, args, ok, result text), ...])."""
@@ -398,5 +438,7 @@ class Session:
         self.thoughts = []  # the chains of thought said during this turn (see `run`)
         run(self.model, [self.stream], self.state, thr=self.thr, temp=self.temp, thoughts=[self.thoughts],
             top_p=self.top_p, min_p=self.min_p, rep_penalty=self.rep_penalty,
-            rep_window=self.rep_window, no_repeat_ngram=self.no_repeat_ngram)
+            rep_window=self.rep_window, no_repeat_ngram=self.no_repeat_ngram,
+            no_repeat_prior_ngram=self.no_repeat_prior_ngram)
+        self.think_blocks = list(self.stream.think_blocks)
         return self.model.tok.dec(self.stream.answer), self.stream.calls

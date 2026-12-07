@@ -52,7 +52,7 @@ from slm.swap import draw, standing
 import slm.memory as memory
 import slm.tasks as tasks
 from slm.tasks import KINDS, OVERLAY_ONLY, SLOTS, STEPS, TASKS, TRAIN, unpack
-from slm.tok import PAD, VOCAB, Vocab
+from slm.tok import END, LOAD, PAD, THINK, VOCAB, Vocab
 
 
 def oow_loss_weights(conv, hard, ctx_weight, chunk, oow_weight, oow_ctx_norm, story_tid):
@@ -847,6 +847,10 @@ def main(argv=None, carried=None):
                     help="supervise `says` gate to 0 on open-text (`rest` & interleaved chat) tokens (default True; --no-story-says leaves thoughts unforced on open text)")
     ap.add_argument("--mix-chat", type=float, default=0.0, metavar="SHARE",
                     help="share of task conversations that interleave real chat turns from --stories inside the same sequence (default 0.0)")
+    ap.add_argument("--think-story", type=float, default=0.0, metavar="SHARE",
+                    help="share of rationale-bearing open-text QA turns (GSM8K/e-SNLI/QASC/SciQ) wrapped in <think>...<end> (default 0.0)")
+    ap.add_argument("--init-think", action="store_true",
+                    help="on --resume from a pre-THINK checkpoint, rescale emb.weight[THINK] to protocol norm and zero its carried Adam moments")
     ap.add_argument("--p-sheet", type=float, default=0.0, metavar="SHARE",
                     help="Stage-2 share of dedicated cleared-context fact-sheet recall batches (split 50/50 from stories and tasks; default 0.0)")
     ap.add_argument("--p-oov-task", type=float, default=-1.0, metavar="SHARE",
@@ -1147,6 +1151,15 @@ def main(argv=None, carried=None):
             print(f"widened {widened} block MLPs with exact 0.0 identity warm-start ({old.c.mlp}/{old.c.loop_mlp}/{old.c.coda_mlp} -> {cfg.mlp}/{cfg.loop_mlp}/{cfg.coda_mlp}; {model.n_params():,} base weights)")
         if widened_lanes:
             print(f"widened mHC lanes {old.c.lanes} -> {cfg.lanes} (lane_k={cfg.lane_k}, old {S_old} lanes preserved, new {S_new - S_old} lanes zero-read init; {model.n_params():,} base weights)")
+    if a.init_think:
+        with torch.no_grad():
+            proto = 0.5 * (model.emb.weight[LOAD] + model.emb.weight[END])
+            g_init = torch.Generator(device=proto.device).manual_seed(271)
+            noise = torch.randn(proto.shape, generator=g_init, device=proto.device, dtype=proto.dtype) * 0.05
+            target_norm = 0.5 * (model.emb.weight[LOAD].norm() + model.emb.weight[END].norm())
+            vec = proto + noise
+            model.emb.weight[THINK].copy_(vec * (target_norm / vec.norm().clamp(min=1e-6)))
+        print(f"hybrid-think: initialized emb.weight[THINK={THINK}] to protocol norm {model.emb.weight[THINK].norm().item():.3f}", flush=True)
     if carried is not None:  # (`--then`): the carried model, as the one just built: the same weights, the same settings
         assert old and all(torch.equal(v, carried.state_dict()[k]) for k, v in old.state_dict().items()), "--then: --resume must be the run's own last checkpoint"
         carried.load_state_dict(model.state_dict())
@@ -1283,6 +1296,13 @@ def main(argv=None, carried=None):
         elif saved is not None and saved["step"] == at and carry_partial(opt, saved["opt"], opt_names, saved.get("opt_names")):
             restored = partial = True
             print(f"partially carried existing optimizer state from {kept} (step {at}; fresh momentum for new params only)", flush=True)
+        if a.init_think and restored:
+            st_emb = opt.opts[0].state.get(model.emb.weight)
+            if st_emb:
+                for key in ("exp_avg", "exp_avg_sq"):
+                    if key in st_emb and st_emb[key].shape[0] > THINK:
+                        st_emb[key][THINK].zero_()
+                print(f"hybrid-think: zeroed carried Adam moments for emb.weight[THINK={THINK}]", flush=True)
         if not a.start_step:  # a fine-tune's start says what it carried; a run carried on, only what is amiss (the warm-up: the next line)
             print(f"the optimizer carried from {kept} (step {at}): no warm-up, the rate {a.lr:g} from the first step" if why is None else
                   f"a fresh optimizer: {kept}: {why}" if not partial else "", flush=True)
@@ -1392,9 +1412,12 @@ def main(argv=None, carried=None):
                   f"{mix_desc} ({len(wiki_sheets):,} SQuAD2 [{n_pos:,} pos/{n_neg:,} unans] + {n_ex:,} FairytaleQA/CoQA + {n_oov:,} OOV defs)", flush=True)
         else:
             print(f"sheet recall (--p-sheet {a.p_sheet:g}): 100% dense kv_sheet (no wiki_sheets found)", flush=True)
+    if a.think_story > 0:
+        print(f"hybrid-think: --think-story {a.think_story:g} active (wrapping mix11 GSM8K/e-SNLI/QASC/SciQ rationales in <think>...<end>; +0 weights)", flush=True)
     # The batches of the steps from --start-step + 1 on, each drawn by the seed and its step (`Batches`, 21 November)
     batches = loader(a.seed, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost, scan, start=a.start_step,
-                     mix_chat=a.mix_chat, wiki_sheets=wiki_sheets, p_sheet=a.p_sheet, p_oov_task=p_oov_task, story_max=a.story_max)
+                     mix_chat=a.mix_chat, wiki_sheets=wiki_sheets, p_sheet=a.p_sheet, p_oov_task=p_oov_task, story_max=a.story_max,
+                     think_story=a.think_story)
     data = batches.dataset  # (what the workers read: shared memory, or set here before they start)
     mix, errors = data.mix.clone(), None  # the mix the run was given, and each task's error rate so far
     if a.flex and a.reach and cfg.cap > cfg.max_loops and has_first:

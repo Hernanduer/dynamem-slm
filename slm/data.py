@@ -36,9 +36,10 @@ class Batches(IterableDataset):
     worker drew one stream seeded by the seed plus --start-step, so a run carried on saw other batches; --workers changed
     them; and a new mix or the second stage's reach began a few batches late, at whatever batch the workers had reached.)"""
 
-    def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0, p_oov_task=0.0, story_max=4096):
+    def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0, p_oov_task=0.0, story_max=4096, think_story=0.0):
         self.seed, self.tokens, self.lens, self.chunk, self.tok, self.scan, self.start = seed, tokens, lens, chunk, tok, scan, start
         self.story_max = int(story_max)
+        self.think_story = float(think_story)
         cum = boosted(boost) if boost else CUM
         self.mix = torch.tensor([b - a for a, b in zip([0] + cum, cum)], dtype=torch.float64).share_memory_()
         self.stories, self.p_story = stories, p_story if stories is not None else 0.0
@@ -70,7 +71,7 @@ class Batches(IterableDataset):
             u = r.random()
             if u < p_st:
                 n = min(n, self.story_max)  # allow long multi-turn/article open-text sequences without clipping at 1024
-                convs = [story_conv(r, self.stories, n, self.tok) for _ in range(self.tokens // n)]
+                convs = [story_conv(r, self.stories, n, self.tok, think_story=self.think_story) for _ in range(self.tokens // n)]
             elif u < p_st + p_sh:
                 n = min(n, 512)  # cleared-context fact-sheet recall: S <= 2, pass-0 write_sets
                 convs = [tasks.sheet_conv(r, n, self.chunk, self.tok, self.wiki_sheets) for _ in range(self.tokens // n)]
@@ -85,7 +86,7 @@ class Batches(IterableDataset):
                 convs = [conversation(r, n, self.chunk, self.tok, cum, narrow=tasks.NARROW, near=tasks.NEAR,
                                       follow=tasks.FOLLOW_RATE, prose_cmp=tasks.PROSE_CMP, varied_body=tasks.VARIED_BODY,
                                       long_oow=tasks.LONG_OOW, stories=self.stories if self.mix_chat > 0 else None,
-                                      mix_chat=self.mix_chat) for _ in range(self.tokens // n)]  # some about a few things only
+                                      mix_chat=self.mix_chat, think_story=self.think_story) for _ in range(self.tokens // n)]  # some about a few things only
             batch = as_tensor(convs, n, self.chunk, most_sheets(n))
             yield batch if self.scan is None else (*batch, {**self.scan(*batch), "step": step})  # (after the draws: none of them is changed)
 
@@ -125,11 +126,11 @@ def most_sheets(max_len):
     return max(2, max_len // 256)
 
 
-def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0, p_oov_task=0.0, story_max=4096):
+def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0, p_oov_task=0.0, story_max=4096, think_story=0.0):
     """Yields batches as `as_tensor` builds them, encoded in vocabulary `tok`, those of the steps from `start` + 1 on (`Batches`).
     `boost` replaces the sampling weight of some tasks for this stream, as in {"chain": 24}. With `scan` (a `Scan`), each
     batch comes with what it reads from it, a fourth entry, and its step."""
-    return DataLoader(Batches(seed, tokens, lens, chunk, tok, stories, p_story, boost, scan, start, mix_chat=mix_chat, wiki_sheets=wiki_sheets, p_sheet=p_sheet, p_oov_task=p_oov_task, story_max=story_max), batch_size=None, num_workers=workers,
+    return DataLoader(Batches(seed, tokens, lens, chunk, tok, stories, p_story, boost, scan, start, mix_chat=mix_chat, wiki_sheets=wiki_sheets, p_sheet=p_sheet, p_oov_task=p_oov_task, story_max=story_max, think_story=think_story), batch_size=None, num_workers=workers,
                       pin_memory=True, prefetch_factor=4, persistent_workers=True)
 
 
