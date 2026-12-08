@@ -52,7 +52,7 @@ from slm.swap import draw, standing
 import slm.memory as memory
 import slm.tasks as tasks
 from slm.tasks import KINDS, OVERLAY_ONLY, SLOTS, STEPS, TASKS, TRAIN, unpack
-from slm.tok import END, LOAD, PAD, THINK, VOCAB, Vocab
+from slm.tok import END, LOAD, PAD, SYMBOLS, THINK, VOCAB, Vocab
 
 
 def oow_loss_weights(conv, hard, ctx_weight, chunk, oow_weight, oow_ctx_norm, story_tid):
@@ -403,7 +403,7 @@ def carry_partial(opt, saved, names, saved_names=None):
                         # Allow widening MLP fc/out weights (zero-pad new neurons) or mHC lanes (fresh momentum on mhc_* only)
                         if n.startswith("mhc_") or n == "none":
                             continue
-                        if n.endswith((".fc.weight", ".out.weight")) and all(
+                        if (n == "vocab" or n.endswith((".fc.weight", ".out.weight"))) and all(
                             (not torch.is_tensor(v)) or (v.ndim == 0) or (
                                 v.ndim == p.ndim and all(a <= b for a, b in zip(v.shape, p.shape))
                             ) for v in st.values()
@@ -851,6 +851,8 @@ def main(argv=None, carried=None):
                     help="share of rationale-bearing open-text QA turns (GSM8K/e-SNLI/QASC/SciQ) wrapped in <think>...<end> (default 0.0)")
     ap.add_argument("--init-think", action="store_true",
                     help="on --resume from a pre-THINK checkpoint, rescale emb.weight[THINK] to protocol norm and zero its carried Adam moments")
+    ap.add_argument("--add-symbols", action="store_true",
+                    help="add slm.tok.SYMBOLS (e.g. '->') to the word table (via grow on --resume; +0 base weights)")
     ap.add_argument("--p-sheet", type=float, default=0.0, metavar="SHARE",
                     help="Stage-2 share of dedicated cleared-context fact-sheet recall batches (split 50/50 from stories and tasks; default 0.0)")
     ap.add_argument("--p-oov-task", type=float, default=-1.0, metavar="SHARE",
@@ -905,7 +907,16 @@ def main(argv=None, carried=None):
         assert old and len(old.tok), "--grow adds words to a trained model with word tokens: give --resume"
         had, old = len(old.tok), grow(old, Path(a.grow).read_text().split())
         print(f"{len(old.tok) - had:,} new words, {len(old.tok):,} in all")
+    if a.add_symbols and old and len(old.tok):
+        missing = [s for s in SYMBOLS if s not in old.tok]
+        if missing:
+            had, old = len(old.tok), grow(old, missing)
+            print(f"added {len(missing)} symbol token(s) {missing} to vocab table ({had:,} -> {len(old.tok):,}, +0 base weights)", flush=True)
     tok = old.tok if old else Vocab(Path(a.words).read_text().split()) if a.words else Vocab()
+    if a.add_symbols and not old and len(tok):
+        missing = [s for s in SYMBOLS if s not in tok]
+        if missing:
+            tok = Vocab(tok.words + missing)
     point = 0 if a.no_feed else a.point
     # How the data lays out a chain of thought. A pointer's keys hold what follows a place, and it has a place for "nowhere".
     cap = (old.c.cap if old else 100) if a.cap is None else a.cap
@@ -1250,10 +1261,11 @@ def main(argv=None, carried=None):
         assert cfg.id_dim or lo < 1, "--swap on a table without name tags: a fresh row at a = 1 is its word's own row; give --swap-a below 1"
         assert not (dev == "cuda" and a.compile == "whole"), "--swap has not been tried with --compile whole"
         swapper = torch.Generator(device=dev)  # seeded from the run's seed and the step, batch by batch: a run carried on draws as it would have
-        fixed = None  # a list's endings ("-s", ...) are never swapped (slm.tok.ENDINGS)
-        if tok.ending:
+        fixed = None  # a list's endings ("-s", ...) and symbols ("->") are never swapped (slm.tok.ENDINGS/SYMBOLS)
+        fixed_ids = (*tok.ending, *tok.symbol)
+        if fixed_ids:
             fixed = torch.zeros(len(tok), dtype=torch.bool, device=dev)
-            fixed[[i - VOCAB for i in tok.ending]] = True
+            fixed[[i - VOCAB for i in fixed_ids]] = True
         tally = torch.zeros(2, 5, device=dev)  # task batches, story batches: batches, real swaps, eligible words, word tokens, swapped tokens
         print(f"swap training: {a.swap} fresh rows a batch, a in [{lo}, {hi}], " + ("the words asked for first" if a.swap_asked else "--no-swap-asked"), flush=True)
 
@@ -1413,7 +1425,7 @@ def main(argv=None, carried=None):
         else:
             print(f"sheet recall (--p-sheet {a.p_sheet:g}): 100% dense kv_sheet (no wiki_sheets found)", flush=True)
     if a.think_story > 0:
-        print(f"hybrid-think: --think-story {a.think_story:g} active (wrapping mix11 GSM8K/e-SNLI/QASC/SciQ rationales in <think>...<end>; +0 weights)", flush=True)
+        print(f"hybrid-think: --think-story {a.think_story:g} active (wrapping mix11 GSM8K/e-SNLI/StrategyQA/QASC/SciQ rationales in <think>...<end>; +0 weights)", flush=True)
     # The batches of the steps from --start-step + 1 on, each drawn by the seed and its step (`Batches`, 21 November)
     batches = loader(a.seed, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost, scan, start=a.start_step,
                      mix_chat=a.mix_chat, wiki_sheets=wiki_sheets, p_sheet=a.p_sheet, p_oov_task=p_oov_task, story_max=a.story_max,

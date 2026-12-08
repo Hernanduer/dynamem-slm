@@ -24,6 +24,9 @@ LETTERS = re.compile(rb"[A-Za-z]+")
 # middle path along with a 16k table"): "dogs" is "dog" and "-s", "walked" "walk" and "-ed". A form that the list holds whole
 # stays one token; an irregular form (went, children) is a word of its own or is spelled in bytes.
 ENDINGS = ("-s", "-ed", "-ing", "-er", "-est", "-ly")
+# Multi-byte logical/math symbols that a word list may hold as bare single tokens (D278: "->").
+# Symbols never contain ASCII letters, spaces, or `SPACED` bytes, guaranteeing exact bijective roundtrip.
+SYMBOLS = ("->",)
 DOUBLE = re.compile(r"[^aeiouy]*[aeiou][^aeiouwxy]")  # one vowel and a final consonant: its consonant doubles (stop, stopped)
 
 
@@ -72,11 +75,25 @@ class Vocab:
     def __init__(self, words=()):
         self.words = list(words)
         ends = [w for w in self.words if w in ENDINGS]
-        self.plain = [w for w in self.words if w not in ENDINGS] if ends else self.words
+        syms = [w for w in self.words if w in SYMBOLS]
+        self.plain = [w for w in self.words if w not in ENDINGS and w not in SYMBOLS] if (ends or syms) else self.words
         assert all(w.isascii() and w.isalpha() and w.islower() for w in self.plain), "words must be lowercase a-z"
+        assert all(not any(b in SPACED or b == 32 for b in s.encode()) for s in syms), "symbols must not contain SPACED or space bytes"
         self.ids = {w.encode(): VOCAB + i for i, w in enumerate(self.words)}
         assert len(self.ids) == len(self.words), "duplicate words"
         self.ending = {self.ids[e.encode()]: e for e in ends}  # id -> ending (a list grown later, `slm.model.grow`, has words after them)
+        self.symbol = {self.ids[s.encode()]: s for s in syms}  # id -> bare symbol token (e.g. "->", never swapped)
+        if len(syms) == 1:
+            sb = syms[0].encode()
+            self._sym_one = (sb, self.ids[sb])
+            self._sym_re = self._sym_map = None
+        elif syms:
+            self._sym_one = None
+            ordered = sorted((s.encode() for s in syms), key=len, reverse=True)
+            self._sym_re = re.compile(b"|".join(re.escape(b) for b in ordered))
+            self._sym_map = {b: self.ids[b] for b in ordered}
+        else:
+            self._sym_one = self._sym_re = self._sym_map = None
         # What `enc` writes for a run of letters that is a listed word, in either of the two spellings it takes: lowercase,
         # or with a capital first letter (<cap> and the word). Any other run of letters is spelled in bytes.
         self.spelt = {**{w.encode(): (self.ids[w.encode()],) for w in self.plain},
@@ -98,19 +115,50 @@ class Vocab:
         """Whether a run of letters is spelled in bytes: no listed word, and no listed word with an ending."""
         return s.encode() not in self.spelt if self.ending else s not in self
 
+    def _emit_gap(self, out, chunk):
+        if self._sym_one is not None:
+            pat, sid = self._sym_one
+            if pat not in chunk:
+                out.extend(chunk)
+                return
+            pos, step = 0, len(pat)
+            while True:
+                hit = chunk.find(pat, pos)
+                if hit < 0:
+                    if pos < len(chunk):
+                        out.extend(chunk[pos:])
+                    return
+                if hit > pos:
+                    out.extend(chunk[pos:hit])
+                out.append(sid)
+                pos = hit + step
+        else:
+            pos, smap = 0, self._sym_map
+            for sm in self._sym_re.finditer(chunk):
+                a, b = sm.span()
+                if a > pos:
+                    out.extend(chunk[pos:a])
+                out.append(smap[sm.group()])
+                pos = b
+            if pos < len(chunk):
+                out.extend(chunk[pos:])
+
     def enc(self, text):
-        """Every run of letters is looked up once (`spelt`); the bytes between runs are copied as they are. (Until 19
-        November every byte that is not a letter was a match of its own, and a run was lowered and capitalised to be
-        looked up: three quarters of the time the loader's workers spent making a batch. The same ids for every text:
-        build/es1, the check of the exact speed rewrites.)"""
+        """Every run of letters is looked up once (`spelt`); the bytes between runs are copied as they are (with any
+        registered `SYMBOLS` collapsed to single tokens). (Until 19 November every byte that is not a letter was a match
+        of its own, and a run was lowered and capitalised to be looked up: three quarters of the time the loader's workers
+        spent making a batch. The same ids for every text: build/es1, the check of the exact speed rewrites.)"""
         data = text.encode("utf-8")
         if not self.ids:
             return list(data)
-        out, last, spelt = [], 0, self.spelt
+        out, last, spelt, has_sym = [], 0, self.spelt, bool(self.symbol)
         for m in LETTERS.finditer(data):
             at, end = m.span()
             if at > last:
-                out.extend(data[last:at])
+                if has_sym:
+                    self._emit_gap(out, data[last:at])
+                else:
+                    out.extend(data[last:at])
             last = end
             got = spelt.get(m.group())
             if got is not None and at:
@@ -119,7 +167,11 @@ class Vocab:
                 elif data[at - 1] in SPACED:
                     got = None  # a word token here would read with a space that is not there
             out.extend(m.group() if got is None else got)
-        out.extend(data[last:])
+        if last < len(data):
+            if has_sym:
+                self._emit_gap(out, data[last:])
+            else:
+                out.extend(data[last:])
         return out
 
     def dec(self, ids, specials=True):
@@ -132,6 +184,9 @@ class Vocab:
                     buf[at:] = form.capitalize() if capd else form
                 else:
                     buf += self.ending[i][1:].encode()
+                stem = None
+            elif i in self.symbol:
+                buf += self.symbol[i].encode()
                 stem = None
             elif i < 256:
                 buf.append(i)

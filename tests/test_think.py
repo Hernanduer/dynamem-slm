@@ -244,6 +244,10 @@ def test_stories_rationale_to_think_conversion():
     assert S._split_rationale("e-SNLI", "no. One cannot be smiling and frowning at the same time.") == (
         "One cannot be smiling and frowning at the same time.", "no."
     )
+    assert S._split_rationale(
+        "StrategyQA multi-hop yes/no",
+        "No. The Soviet Union provided free education to children of those who died in the later war.",
+    ) == ("The Soviet Union provided free education to children of those who died in the later war.", "No.")
     assert S._split_rationale("QASC", "beads. Beads of water can be formed by clouds.") == (
         "Beads of water can be formed by clouds.", "beads."
     )
@@ -251,3 +255,184 @@ def test_stories_rationale_to_think_conversion():
         "Warm air is less dense than cold air so it rises.", "Lower density."
     )
     assert S._split_rationale("UltraChat adult chat", "Sure! Here is a list.") is None
+
+
+def test_synthetic_cot_refresh_causal_and_eval_invariant():
+    """Verify training-only `<think>` CoT additions on `word_math`, `mem_math`, `chat_mem`, and `think` v3
+    maintain exact `fed_next == (next_mask == 0)` parity, strictly causal pointers, and zero `<think>` when
+    `w.training` is False (`narrow=0, near=0`) on `word_math`/`mem_math`/`chat_mem`."""
+    tok = Vocab(open("runs/diag/words/16384-endings.txt").read().split())
+    for task_nm, extra in (("word_math", {}), ("mem_math", {"mem_math": 6, "remember": 4}), ("chat_mem", {})):
+        # Eval mode (narrow=0, near=0): word_math / mem_math / chat_mem MUST emit zero <think>
+        w_map = {name: extra.get(name, 1 if name == task_nm else 0) for name, _, _ in T.TASKS}
+        cum = T.boosted(w_map)
+        eval_th = 0
+        for seed in range(12):
+            conv = T.conversation(random.Random(f"ev-{task_nm}-{seed}"), 1024, 512, tok, cum, narrow=0.0, near=0.0)
+            for turn in conv.turns:
+                if THINK in turn.toks:
+                    eval_th += 1
+        assert eval_th == 0, f"{task_nm} emitted <think> in non-training mode!"
+
+        # Training mode (narrow=0.15, near=0.5): MUST emit <think> with exact fed_next & causal pointers!
+        train_th = 0
+        load_then_th = 0
+        for seed in range(25):
+            conv = T.conversation(random.Random(f"tr-{task_nm}-{seed}"), 1024, 512, tok, cum, narrow=0.15, near=0.5, follow=0.08)
+            batch, _, _ = as_tensor([conv], 1024, 512, 2)
+            idx, mask = batch[:, 0].long(), batch[:, 1]
+            fed = fed_next(idx)
+            next_mask = torch.nn.functional.pad(mask[:, 1:], (0, 1), value=0)
+            real = idx != PAD
+            assert torch.equal(fed[real], (next_mask == 0)[real]), f"fed_next mismatch in {task_nm} seed {seed}"
+            for turn in conv.turns:
+                if THINK in turn.toks:
+                    train_th += 1
+                    assert END in turn.toks
+                    if LOAD in turn.toks and RES in turn.toks:
+                        load_then_th += 1
+                    for at, sps in turn.spots.items():
+                        pred_pos = turn.start + at - 1
+                        assert 0 <= pred_pos < len(turn.toks)
+                        for si, sj in sps:
+                            if si >= 0:
+                                assert 0 <= si <= sj <= pred_pos, (task_nm, turn.prompt, at, (si, sj), pred_pos)
+        assert train_th >= 5, f"{task_nm} emitted too few training <think> turns ({train_th})"
+        if task_nm == "mem_math":
+            assert load_then_th >= 2, f"mem_math should exercise <load>...<res><think>...<end> ({load_then_th})"
+
+    # Check exact tens balance in _draw_word_num (fixing thirty->37 under-sampling!)
+    rr = random.Random(123)
+    draws = [T._draw_word_num(rr, 1, 99) for _ in range(2000)]
+    exact_tens = sum(1 for x in draws if x in (20, 30, 40, 50, 60, 70, 80, 90))
+    assert exact_tens >= 350, f"exact tens under-sampled: {exact_tens}/2000"
+
+
+def test_symbol_token_roundtrip_grow_swap_and_carry_optim(tmp_path):
+    """D278: `SYMBOLS = ('->',)` encodes/decodes bijectively across all boundaries, grows with +0 base weights,
+    is exempt from swap training, and zero-pads cleanly in `carry_partial`."""
+    from slm.model import SLM, Config, grow, hash_id, load, save
+    from slm.swap import draw as swap_draw
+    from slm.tok import ENDINGS, SYMBOLS, VOCAB
+    from train import carry_partial
+
+    base_words = "the cat dog red blue yes no one two ten".split() + list(ENDINGS)
+    v_old = Vocab(base_words)
+    v_sym = Vocab(base_words + list(SYMBOLS))
+    arr_id = v_sym.ids[b"->"]
+
+    assert v_old.symbol == {} and v_old.enc("a->b") == [ord("a"), 45, 62, ord("b")]
+    assert v_sym.symbol == {arr_id: "->"} and v_sym.plain == v_old.plain
+    assert v_sym.enc("cat->dog") == [v_sym.ids[b"cat"], arr_id, v_sym.ids[b"dog"]]
+    assert v_sym.enc("1->7,2->14") == [ord("1"), arr_id, ord("7"), ord(","), ord("2"), arr_id, ord("1"), ord("4")]
+
+    cases = [
+        "", "->", "->->", "-->", "->a", "a->", "a->b", "a -> b", "cat->dog", "cat -> dog",
+        "cat->Dog", "Cat->Dog", "cat-> dog", "cat ->dog", "cat->. dog", "yes->12", "1->7,2->14",
+        "56/7:1->7,2->14,8->56;8*7=56? yes->8", "cats->dogs", "the cat->red,dog->blue;asks:cat->red? yes",
+        "a->-s", "->", "a - > b", "—", "hello world!",
+    ]
+    for s in cases:
+        ids = v_sym.enc(s)
+        assert v_sym.dec(ids) == s, f"roundtrip failed on {s!r}: ids={ids} -> {v_sym.dec(ids)!r}"
+        assert v_old.dec(v_old.enc(s)) == s
+
+    # grow() + save()/load() + +0 base weights
+    cfg = Config(d=64, n_head=4, head=16, mlp=128, chunk=16, words=len(v_old), dw=32, small_emb=True, id_dim=16)
+    m1 = SLM(cfg)
+    m1.tok = v_old
+    n1 = m1.n_params()
+    m2 = grow(m1, list(SYMBOLS))
+    assert m2.n_params() == n1, "Adding symbol token to vocab.pt must add +0 base weights"
+    assert len(m2.tok) == len(v_old) + len(SYMBOLS) and m2.tok.symbol == {VOCAB + len(v_old): "->"}
+    assert torch.equal(m2.vocab[:len(v_old)], m1.vocab)
+    assert torch.equal(m2.word_ids[:len(v_old)], m1.word_ids)
+    assert torch.allclose(m2.word_ids[-1], torch.tensor(hash_id("->", 16), dtype=torch.float32))
+    assert grow(m2, list(SYMBOLS)) is m2  # idempotent when already present
+
+    save(m2, tmp_path)
+    m3 = load(tmp_path / "model.pt")
+    assert m3.tok.words == m2.tok.words and m3.tok.symbol == m2.tok.symbol
+
+    # Swap training MUST NEVER swap symbol tokens when `fixed` marks endings + symbols
+    fixed = torch.zeros(len(v_sym), dtype=torch.bool)
+    fixed[[i - VOCAB for i in (*v_sym.ending, *v_sym.symbol)]] = True
+    idx = torch.tensor([[v_sym.ids[b"cat"], arr_id, v_sym.ids[b"dog"], arr_id, v_sym.ids[b"yes"]] * 4])
+    mask = torch.ones_like(idx, dtype=torch.bool)
+    for seed in range(20):
+        g = torch.Generator().manual_seed(seed)
+        plan = swap_draw(idx, mask, None, None, None, len(v_sym), 4, 1.0, 1.0, g, 16, True, 16, fixed)
+        remapped = plan.remap(idx)
+        assert (remapped[idx == arr_id] == arr_id).all(), f"symbol '->' was swapped on seed {seed}"
+
+    # carry_partial zero-pads vocab Adam moments while carrying all other tensors warm
+    opt1 = torch.optim.AdamW(list(m1.parameters()), lr=1e-3)
+    m1(torch.tensor([[v_old.ids[b"cat"], v_old.ids[b"dog"]] * 8]))[0].sum().backward()
+    opt1.step()
+    opt2 = torch.optim.AdamW(list(m2.parameters()), lr=1e-3)
+    names1 = [[[n for n, _ in m1.named_parameters()]]]
+    names2 = [[[n for n, _ in m2.named_parameters()]]]
+    class _Wrap:
+        def __init__(self, o): self.opts = [o]
+    carried = carry_partial(_Wrap(opt2), [opt1.state_dict()], names2, names1)
+    assert carried == len(opt1.state) and carried >= 20
+    st_v1 = opt1.state[m1.vocab]
+    st_v2 = opt2.state[m2.vocab]
+    assert torch.equal(st_v2["exp_avg"][:-1], st_v1["exp_avg"])
+    assert (st_v2["exp_avg"][-1] == 0).all() and (st_v2["exp_avg_sq"][-1] == 0).all()
+
+
+def test_compact_written_and_compact_cot_savings():
+    """D278: `written()` supports compact `a+b=c` alongside spaced `a + b = c`, `_compact_cot` strips only math/arrow
+    spaces without altering English prose, and compact `t_think` blocks stay well below `max_think=96`."""
+    from slm.tok import SYMBOLS
+
+    tok = Vocab(open("runs/diag/words/16384-endings.txt").read().split() + list(SYMBOLS))
+    w = T.World(random.Random(7), tok=tok)
+    for a, b, op in ((15, 7, "+"), (42, 19, "+"), (53, 18, "-"), (12, 8, "*"), (96, 8, "*")):
+        c = a + b if op == "+" else (a - b if op == "-" else a * b)
+        s_sp = f"x: {a} {op} {b} = {c}."
+        s_cp = f"x:{a}{op}{b}={c}"
+        c1, ch1 = T.written(w, s_sp, s_sp.index(str(a)), a, b, op)
+        c2, ch2 = T.written(w, s_cp, s_cp.index(str(a)), a, b, op)
+        assert c1 == c2 == str(c) and len(ch1) == len(ch2) > 0
+        # Every chain's target tokens and pointed tokens match exact strings
+        ids_cp = tok.enc(s_cp)
+        for (chain1, _, _), (chain2, k2, where2) in zip(ch1, ch2):
+            assert chain1 == chain2
+            assert 0 <= k2 < len(ids_cp)
+            assert all(0 <= i < j <= k2 for i, j in where2)
+
+    assert S._compact_cot("The wave was 7 + 3 = 10 feet and 6 * (4 + 2) = 36.") == "The wave was 7+3=10 feet and 6*(4+2)=36."
+    assert S._compact_cot("a -> b — twenty - five") == "a->b - twenty - five"
+
+    # Sample 120 compact t_think conversations and verify zero >96 blocks, zero em-dashes, zero spaced arrows
+    cum = T.boosted({name: (1 if name == "think" else 0) for name, _, _ in T.TASKS})
+    th_lens = []
+    for seed in range(120):
+        conv = T.conversation(random.Random(seed), 2048, 512, tok, cum, narrow=0.15, near=0.5, varied_body=T.VARIED_BODY)
+        for turn in conv.turns:
+            if THINK in turn.toks and END in turn.toks:
+                s = turn.toks.index(THINK) + 1
+                e = turn.toks.index(END, s)
+                body = turn.toks[s:e]
+                txt = tok.dec(body)
+                th_lens.append(len(body))
+                assert "—" not in txt, f"em-dash leaked in <think>: {txt!r}"
+                assert " -> " not in txt, f"spaced arrow leaked in <think>: {txt!r}"
+                assert len(body) <= 96, f"<think> exceeded 96 tokens ({len(body)}): {txt!r}"
+    assert th_lens and (sum(th_lens) / len(th_lens)) < 26.0, f"mean <think> len too high: {sum(th_lens)/len(th_lens):.1f}"
+
+    # Verify interactive decoding guards (rep_penalty + no_repeat_ngram) NEVER penalize/block symbol token '->'
+    from slm.harness import _pick_token
+    arr_id = tok.ids[b"->"]
+    st = Stream(MemFS(), tok=tok)
+    st._think = tok.enc("1->7,2->14,1->")
+    row = torch.zeros(VOCAB + len(tok))
+    row[arr_id] = 5.0
+    row[ord("7")] = 4.9
+    # rep_penalty=1.5 must NOT penalize arr_id down below 4.9, and no_repeat_ngram=3 must NOT treat '->' as a word
+    assert _pick_token(row, st, 0.0, 1.0, 0.0, rep_penalty=1.5, rep_window=32, no_repeat_ngram=3) == arr_id
+    row2 = torch.zeros(VOCAB + len(tok))
+    row2[ord("7")] = 5.0
+    assert _pick_token(row2, st, 0.0, 1.0, 0.0, rep_penalty=1.5, rep_window=32, no_repeat_ngram=3) == ord("7")

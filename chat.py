@@ -16,17 +16,19 @@ import datetime
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 import torch
 
 from slm.cache import Window
-from slm.harness import DirFS, Session, SetDir, ToolError, ingest
+from slm.harness import DirFS, Session, SetDir, ToolError, WikiSetStore, ingest
 from slm.model import load
 from slm.tok import SPECIAL
+from slm.wiki import DEFAULT_WIKI_DB, LocalWikiIndex
 
 _SESSION_RE = re.compile(r"^session_(\d+)\.json$")
-_HELP = "commands: /ingest NAME FILE  /sets  /files  /save PATH  /load PATH  /temp X  /rep X  /topp X  /minp X  /ngram N  /prior-ngram N  /reset  /quit"
+_HELP = "commands: /ingest NAME FILE  /sets  /files  /save PATH  /load PATH  /wiki-live on|off  /temp X  /rep X  /topp X  /minp X  /ngram N  /prior-ngram N  /reset  /quit"
 
 
 def _now():
@@ -84,9 +86,15 @@ def main():
     ap.add_argument("--ngram", "--no-repeat-ngram", dest="ngram", type=int, default=4, help="block repeated word n-grams in an answer (0 disables)")
     ap.add_argument("--prior-ngram", "--no-repeat-prior-ngram", dest="prior_ngram", type=int, default=6,
                     help="block verbatim n-grams copied from prior assistant turns (0 disables)")
+    ap.add_argument("--wiki-db", default=str(DEFAULT_WIKI_DB),
+                    help="offline SQLite Wikipedia index for grounded <load> lookups ('' disables)")
+    ap.add_argument("--wiki-live", action="store_true",
+                    help="opt-in live Wikipedia REST API fallback on local <load> miss (caches into --sets)")
     a = ap.parse_args()
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    model, fs, sets = load(a.ckpt, dev), DirFS(a.dir), SetDir(a.sets)
+    model, fs, set_dir = load(a.ckpt, dev), DirFS(a.dir), SetDir(a.sets)
+    wiki_idx = LocalWikiIndex(a.wiki_db) if (a.wiki_db and os.path.isfile(a.wiki_db)) else None
+    sets = WikiSetStore(model, set_dir, wiki_index=wiki_idx, live=a.wiki_live) if (wiki_idx is not None or a.wiki_live) else set_dir
 
     def make_sess(state=None):
         return Session(model, fs, sets, state=state, thr=a.thr, temp=a.temp,
@@ -105,6 +113,8 @@ def main():
         "min_p": a.min_p,
         "no_repeat_ngram": a.ngram,
         "no_repeat_prior_ngram": a.prior_ngram,
+        "wiki_db": str(a.wiki_db) if wiki_idx is not None else "",
+        "wiki_live": bool(a.wiki_live),
         "dir": str(fs.root),
         "sets": str(sets.root),
     })
@@ -114,7 +124,9 @@ def main():
             print(output)
         transcript.record({"type": "command", "input": text, "output": output})
 
-    print(f"{model.n_params():,} parameters. files in {fs.root}, memory sets in {sets.root}. "
+    wiki_desc = (f"offline wiki ({len(wiki_idx):,} articles)" + (" + live fallback" if a.wiki_live else "")
+                 if wiki_idx is not None else ("live wiki fallback" if a.wiki_live else "local sets only"))
+    print(f"{model.n_params():,} parameters. files in {fs.root}, memory sets in {sets.root} ({wiki_desc}). "
           f"logging to {transcript.path}. /quit to leave.")
     try:
         while True:
@@ -173,30 +185,52 @@ def main():
             elif cmd == "/prior-ngram" and arg.isdigit():
                 sess.no_repeat_prior_ngram = a.prior_ngram = int(arg)
                 log_cmd(text, f"no_repeat_prior_ngram={sess.no_repeat_prior_ngram}")
+            elif cmd == "/wiki-live" and arg.lower() in ("on", "off", "1", "0", "true", "false"):
+                want = arg.lower() in ("on", "1", "true")
+                a.wiki_live = want
+                if isinstance(sets, WikiSetStore):
+                    sets.live = want
+                elif want:
+                    sets = WikiSetStore(model, set_dir, wiki_index=wiki_idx, live=True)
+                    sess.stream.sets = sets
+                log_cmd(text, f"wiki_live={want}", print_out=True)
             elif cmd.startswith("/"):
                 log_cmd(text, _HELP, print_out=True)
             else:
                 pos, passes = sess.state["pos"], float(sess.state["passes"])
+                t_send = time.perf_counter()
                 answer, calls = sess.send(text)
+                dt = time.perf_counter() - t_send
                 call_records = []
                 for op, args, ok, result in calls:
                     arg_text = model.tok.dec(args)
-                    print(f"  {SPECIAL[op]}{arg_text} -> {'' if ok else 'error: '}{result!r}")
                     res_val = result if isinstance(result, (str, int, float, bool, type(None))) else repr(result)
                     call_records.append({"op": SPECIAL[op], "args": arg_text, "ok": bool(ok), "result": res_val})
                 think_records = [model.tok.dec(blk).strip() for blk in getattr(sess, "think_blocks", ())]
-                for blk in think_records:
-                    print("  think: " + " ".join(blk.splitlines()))
-                thought_records = []
-                for chain in sess.thoughts:  # what the passes said before a token, a step each
-                    steps = [model.tok.dec(item).strip() for item in chain]
-                    print("  thought: " + " | ".join(steps))
-                    thought_records.append(steps)
+                thought_records = [[model.tok.dec(item).strip() for item in chain] for chain in sess.thoughts]
+                events = getattr(sess, "events", None) or (
+                    [("call", c) for c in calls]
+                    + [("thought", c, "outer") for c in sess.thoughts]
+                    + [("think", b) for b in getattr(sess, "think_blocks", ())]
+                )
+                for ev in events:
+                    kind = ev[0]
+                    if kind == "call":
+                        op, args, ok, result = ev[1]
+                        print(f"  {SPECIAL[op]}{model.tok.dec(args)} -> {'' if ok else 'error: '}{result!r}")
+                    elif kind == "think":
+                        blk = model.tok.dec(ev[1]).strip()
+                        print("  think: " + " ".join(blk.splitlines()))
+                    elif kind == "thought":
+                        steps = [model.tok.dec(item).strip() for item in ev[1]]
+                        tag = "thought (in think)" if len(ev) > 2 and ev[2] == "in_think" else "thought"
+                        print(f"  {tag}: " + " | ".join(steps))
                 print(answer)
                 n = sess.state["pos"] - pos
+                tps = n / max(dt, 1e-6)
                 lpt = (float(sess.state["passes"]) - passes) / max(n, 1)
                 norm = float(sess.state["dM"].norm())
-                print(f"  [{n} tokens, {lpt:.2f} loops/token, position {sess.state['pos']}, overlay norm {norm:.2f}]")
+                print(f"  [{n} tokens, {tps:.1f} tok/s, {lpt:.2f} loops/token, position {sess.state['pos']}, overlay norm {norm:.2f}]")
                 transcript.record({
                     "type": "turn",
                     "input": text,
@@ -205,6 +239,7 @@ def main():
                     "thoughts": thought_records,
                     "answer": answer,
                     "tokens": n,
+                    "tok_per_s": round(tps, 2),
                     "loops_per_token": round(lpt, 4),
                     "pos": sess.state["pos"],
                     "overlay_norm": round(norm, 4),

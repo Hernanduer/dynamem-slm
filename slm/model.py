@@ -4819,6 +4819,8 @@ def grow(model, words, like=512, noise=0.5):
     the rare words' own spread, random vectors score high somewhere in every context: stories
     1.35 bits a character and 58% of the questions with the words it had."""
     more = [w for w in dict.fromkeys(words) if w not in model.tok]
+    if not more:
+        return model
     out = SLM(replace(model.c, words=len(model.tok) + len(more))).to(model.vocab.device)
     state, had = model.state_dict(), model.vocab.detach()
     rare = had[-like:]

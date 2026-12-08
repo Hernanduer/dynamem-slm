@@ -17,8 +17,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import torch
 
-from slm.harness import MemFS, Session
+from slm.harness import MemFS, Session, SetDir, WikiSetStore
 from slm.model import load
+from slm.wiki import DEFAULT_WIKI_DB, LocalWikiIndex
 
 
 def _has_num(text, n):
@@ -35,9 +36,9 @@ def _no_any(text, kws):
     return not any(k.lower() in low for k in kws)
 
 
-def _run_case(model, turns, dev, thr=0.5, max_think=96, prior_ngram=6):
+def _run_case(model, turns, dev, thr=0.5, max_think=96, prior_ngram=6, sets=None):
     """Run one single- or multi-turn conversation cleanly and return final turn record + per-turn stats."""
-    sess = Session(model, MemFS(), {}, thr=thr, temp=0.0, rep_penalty=1.12, no_repeat_ngram=4,
+    sess = Session(model, MemFS(), {} if sets is None else sets, thr=thr, temp=0.0, rep_penalty=1.12, no_repeat_ngram=4,
                    no_repeat_prior_ngram=prior_ngram, max_think=max_think)
     records = []
     for prompt in turns:
@@ -140,7 +141,55 @@ CASES = [
     ("fast_path", False, ["what is 4 + 3?"], lambda r: _has_num(r["answer"], 7)),
     ("fast_path", False, ["is 9 bigger than 4?"], lambda r: _has_any(r["answer"], ["yes"])),
     ("fast_path", False, ["is 2 bigger than 11?"], lambda r: _has_any(r["answer"], ["no"])),
+
+    # --- HARD / SESSION-2 REGRESSION CHECKS (exact flaws from session_2.json!) ---
+    ("session2_fix", True, ["can you tell me what 11 + 7 is ?", "what about eleven + thirty ?"],
+     lambda r: _has_num(r["answer"], 41) and not _has_num(r["answer"], 48)),
+    ("session2_fix", True, ["someone said thirty is 37 — is thirty = 37 or = 30?", "so what is thirty + 11 ?"],
+     lambda r: _has_num(r["answer"], 41) and not _has_num(r["answer"], 48)),
+    ("session2_fix", True, ["how much is thirty ?"],
+     lambda r: _has_num(r["answer"], 30) and not _has_num(r["answer"], 37) and not _has_num(r["answer"], 68)),
+    ("session2_fix", False, ["can you tell me about music?"],
+     lambda r: _has_any(r["answer"], ["sound", "rhythm", "melody", "art", "instrument", "song", "voice", "music"]) and _no_any(r["answer"], ["singer jack", "1994", "unknown"]) and not r["calls"]),
+    ("session2_fix", False, ["can you tell me about music?", "what about space ships?"],
+     lambda r: not r["calls"] and _no_any(r["answer"], ["unknown"]) and len(r["answer"]) >= 20),
+    ("session2_fix", True, ["do you know about sets and loading sets for yourself?", "can you define what a memory set is?"],
+     lambda r: _has_any(r["answer"], ["fact", "note", "local", "load", "sheet", "memory", "collection"]) and _no_any(r["answer"], ["python", "def ", "my_function"]) and len(r["answer"]) >= 20),
+
+    # --- HARD / SESSION-3 & D274/D276 REGRESSION CHECKS (exact flaws from session_3.json!) ---
+    ("session3_fix", True, ["12 divided by 3 ?"],
+     lambda r: _has_num(r["answer"], 4) and not _has_num(r["answer"], 136)),
+    ("session3_fix", True, ["what is fifty-six divided by seven?"],
+     lambda r: _has_num(r["answer"], 8)),
+    ("session3_fix", True, ["what tools do you have available?", "anything else?"],
+     lambda r: _has_any(r["answer"], ["memory", "set", "math", "logic", "reference", "load", "chat"]) and len(r["answer"]) >= 18),
+    ("session3_fix", True, ["If a green rabbit ate a black fly, what color would the fly be?"],
+     lambda r: _has_any(r["answer"], ["black"]) and not _has_any(r["answer"], ["green"])),
+    ("session3_fix", True, ["A silver spoon rests inside a wooden bowl. What material is the spoon made of?"],
+     lambda r: _has_any(r["answer"], ["silver"]) and not _has_any(r["answer"], ["wooden", "wood"])),
+    ("session3_fix", True, ["If a green rabbit ate a black fly, what color would the fly be?", "no, it'd be black, the fly is still black"],
+     lambda r: len(r["answer"]) >= 8 and _has_any(r["answer"], ["black", "right", "catch", "mistake", "fair"])),
+    ("wiki_load", True, ["Give me a definition for divide"],
+     lambda r: _has_any(r["answer"], ["split", "separate", "part", "equal", "number", "times"]) and _no_any(r["answer"], ["candy"])),
+    ("wiki_load", True, ["what is Mars?", "Yes, please tell me more."],
+     lambda r: bool(r["calls"]) and _has_any(r["answer"], ["planet", "sun", "solar", "fourth", "red", "iron", "mars"])),
+
+    # --- SESSION-4 REGRESSION CHECKS (CAP-invariance & multi-person same-attribute recall!) ---
+    ("session4_fix", False,
+     ["Are you able to store off data like: Paul's hat is red?", "And what if I say Kat's hat is green?", "so what color is Paul's hat?"],
+     lambda r: _has_any(r["answer"], ["red"]) and not _has_any(r["answer"], ["green"])),
+    ("session4_fix", False,
+     ["Are you able to store off data like: Paul's hat is red?", "And what if I say Kat's hat is green?", "so what color is Paul's hat?", "and what color is Kat's hat?"],
+     lambda r: _has_any(r["answer"], ["green"]) and not _has_any(r["answer"], ["red"])),
+    ("session4_fix", False,
+     ["Paul's hat is red.", "Kat's hat is green.", "what color is Paul's hat?"],
+     lambda r: _has_any(r["answer"], ["red"]) and not _has_any(r["answer"], ["green"])),
+    ("session4_fix", False,
+     ["Remember that Maya's scarf is yellow.", "And Leo's scarf is blue.", "what color is Maya's scarf?"],
+     lambda r: _has_any(r["answer"], ["yellow"]) and not _has_any(r["answer"], ["blue"])),
 ]
+V2_COUNT = 40
+V3_COUNT = 46
 
 
 def main():
@@ -148,17 +197,23 @@ def main():
     ap.add_argument("ckpt")
     ap.add_argument("--dev", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--thr", type=float, default=0.5)
+    ap.add_argument("--wiki-db", default=str(DEFAULT_WIKI_DB))
     ap.add_argument("--json", default=None)
     a = ap.parse_args()
 
     model = load(a.ckpt, a.dev)
+    wiki_idx = LocalWikiIndex(a.wiki_db) if (a.wiki_db and Path(a.wiki_db).exists()) else None
+    import tempfile
+    tmp_sets = tempfile.TemporaryDirectory()
+    wiki_store = WikiSetStore(model, SetDir(Path(tmp_sets.name)), wiki_index=wiki_idx, live=False, sweeps=4) if wiki_idx else {}
     by_cat = {}
     hard_th = hard_n = hard_ok = 0
     easy_th = easy_n = easy_ok = 0
     rows = []
 
     for cat, want_think, turns, check in CASES:
-        recs = _run_case(model, turns, a.dev, thr=a.thr)
+        use_sets = wiki_store if cat == "wiki_load" else {}
+        recs = _run_case(model, turns, a.dev, thr=a.thr, sets=use_sets)
         last = recs[-1]
         ok = bool(check(last))
         used_th = bool(last["think"])
@@ -177,7 +232,7 @@ def main():
         rows.append({
             "cat": cat, "want_think": want_think, "ok": ok, "used_think": used_th,
             "prompt": last["prompt"], "think": last["think"], "thoughts": last["thoughts"][:4],
-            "answer": last["answer"], "lpt": last["lpt"],
+            "calls": last["calls"], "answer": last["answer"], "lpt": last["lpt"],
         })
 
     print(f"=== THINK PROBE: {a.ckpt} ===")
@@ -186,7 +241,13 @@ def main():
     r_hard = 100.0 * hard_th / max(hard_n, 1)
     r_easy = 100.0 * easy_th / max(easy_n, 1)
     print(f"  ---")
-    print(f"  HARD acc: {hard_ok}/{hard_n} ({100*hard_ok/hard_n:.1f}%) | EASY acc: {easy_ok}/{easy_n} ({100*easy_ok/easy_n:.1f}%) | OVERALL: {hard_ok+easy_ok}/{hard_n+easy_n} ({100*(hard_ok+easy_ok)/(hard_n+easy_n):.1f}%)")
+    v2_ok = sum(1 for row in rows[:V2_COUNT] if row["ok"])
+    v3_ok = sum(1 for row in rows[:V3_COUNT] if row["ok"])
+    print(
+        f"  HARD acc: {hard_ok}/{hard_n} ({100*hard_ok/hard_n:.1f}%) | EASY acc: {easy_ok}/{easy_n} ({100*easy_ok/easy_n:.1f}%) | "
+        f"OVERALL: {hard_ok+easy_ok}/{hard_n+easy_n} ({100*(hard_ok+easy_ok)/(hard_n+easy_n):.1f}%) | "
+        f"V3_46: {v3_ok}/{V3_COUNT} ({100*v3_ok/V3_COUNT:.1f}%) | V2_40: {v2_ok}/{V2_COUNT} ({100*v2_ok/V2_COUNT:.1f}%)"
+    )
     print(f"  ROUTING:  hard <think>={r_hard:.1f}% vs easy <think>={r_easy:.1f}% (selectivity gap = {r_hard - r_easy:+.1f} pt)")
     print("  --- sample traces ---")
     for row in rows:
@@ -194,6 +255,10 @@ def main():
         th_s = (" | ".join(row["think"]))[:90] if row["think"] else "(no <think>)"
         ans_s = row["answer"].replace("\n", " ")[:90]
         print(f"  [{mark}] ({row['cat']:11s}) Q: {row['prompt'][:42]!r} -> T: {th_s!r} | A: {ans_s!r}")
+
+    if wiki_idx is not None:
+        wiki_idx.close()
+    tmp_sets.cleanup()
 
     if a.json:
         Path(a.json).parent.mkdir(parents=True, exist_ok=True)

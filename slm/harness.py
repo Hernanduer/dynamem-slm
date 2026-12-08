@@ -21,7 +21,7 @@ from .tok import APPEND, ASST, BOS, BYTES, CAP, END, EOT, ERR, HARNESS_ONLY, LOA
 
 NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}\Z")
 MAX_FILE = 4096    # bytes a file may hold
-MAX_RESULT = 200   # characters of tool output shown to the model
+MAX_RESULT = 280   # characters of tool output shown to the model (D274: accommodates grounded <load> leads)
 
 
 class ToolError(Exception):
@@ -119,26 +119,36 @@ def execute(fs, op, args, tok=BYTES):
 
 
 def load_set(sets, loaded, args, tok=BYTES):
-    """<load>NAME. -> (ok, text, name if the set was not loaded before, else None)."""
+    """<load>NAME. -> (ok, text, name if the set was not loaded before, else None).
+    Supports optional `resolve()` and `get_lead()` hooks on `sets` (`WikiSetStore` / `SetDir`, D274),
+    returning `<res>ok: <lead><end>` when a grounded lead is available and bare `<res>ok<end>` otherwise."""
     if not is_text(args, tok):
         return False, "bad args", None
-    name = tok.dec(args)
-    if name not in sets:
+    name = tok.dec(args).strip()
+    if not name:
+        return False, "bad args", None
+    resolved = sets.resolve(name) if hasattr(sets, "resolve") else (name if name in sets else None)
+    if resolved is None:
         return False, "no set", None
-    new = name not in loaded
-    loaded.add(name)
-    return True, "ok", name if new else None
+    new = resolved not in loaded
+    loaded.add(resolved)
+    lead = sets.get_lead(resolved) if hasattr(sets, "get_lead") else None
+    text = f"ok: {lead}"[:MAX_RESULT] if lead else "ok"
+    return True, text, resolved if new else None
 
 
-def pack_set(dM):
+def pack_set(dM, lead=None):
     """A memory set as it is stored: only the rows that hold anything, four bits a number.
     Rounding that hard loses nothing measurable (a set of 400 facts recalls the same), and it
-    makes a full set 128 KB instead of 1 MB."""
+    makes a full set 128 KB instead of 1 MB. Optional `lead` stores a short grounded summary (D274)."""
     dM = dM.detach().cpu().float()
     rows = dM.abs().sum(1).nonzero()[:, 0]
     scale = max(dM.abs().max().item(), 1e-12) / 7
     q = ((dM[rows] / scale).round().clamp(-7, 7) + 8).to(torch.uint8)
-    return {"shape": tuple(dM.shape), "rows": rows.to(torch.int32), "scale": scale, "nibbles": q[:, 0::2] << 4 | q[:, 1::2]}
+    out = {"shape": tuple(dM.shape), "rows": rows.to(torch.int32), "scale": scale, "nibbles": q[:, 0::2] << 4 | q[:, 1::2]}
+    if lead:
+        out["lead"] = str(lead)[:MAX_RESULT]
+    return out
 
 
 def unpack_set(packed):
@@ -154,6 +164,7 @@ class SetDir:
     def __init__(self, root):
         self.root = os.path.abspath(root)
         os.makedirs(self.root, exist_ok=True)
+        self._leads = {}
 
     def _path(self, name):
         return os.path.join(self.root, name + ".pt")
@@ -162,15 +173,103 @@ class SetDir:
         return bool(NAME_RE.match(name)) and os.path.isfile(self._path(name))
 
     def __getitem__(self, name):
-        return unpack_set(torch.load(self._path(name), map_location="cpu"))
+        packed = torch.load(self._path(name), map_location="cpu")
+        if isinstance(packed, dict) and "lead" in packed:
+            self._leads[name] = packed["lead"]
+        return unpack_set(packed)
 
     def __setitem__(self, name, dM):
+        self.save(name, dM)
+
+    def save(self, name, dM, lead=None):
         if not NAME_RE.match(name):
             raise ValueError(f"bad set name: {name!r}")
-        torch.save(pack_set(dM), self._path(name))
+        torch.save(pack_set(dM, lead=lead), self._path(name))
+        if lead:
+            self._leads[name] = str(lead)[:MAX_RESULT]
+        else:
+            self._leads.pop(name, None)
+
+    def get_lead(self, name):
+        if name in self._leads:
+            return self._leads[name]
+        if name not in self:
+            return None
+        packed = torch.load(self._path(name), map_location="cpu")
+        lead = packed.get("lead") if isinstance(packed, dict) else None
+        if lead:
+            self._leads[name] = lead
+        return lead
 
     def names(self):
         return sorted(n[:-3] for n in os.listdir(self.root) if n.endswith(".pt"))
+
+
+class WikiSetStore:
+    """Grounded `<load>` store backed by `SetDir` + offline `LocalWikiIndex` + optional `--wiki-live` fallback (D274).
+    On a Wikipedia hit, ingests the full article into `dM`, caches `sets/<slug>.pt` with its short lead, and returns
+    the lead in `<res>ok: <lead><end>` while `Stream` adds the full overlay to `state['dM']`."""
+
+    def __init__(self, model, set_dir, wiki_index=None, live=False, sweeps=8):
+        self.model = model
+        self.set_dir = set_dir
+        self.wiki_index = wiki_index
+        self.live = bool(live)
+        self.sweeps = int(sweeps)
+        self._mem = {}
+        self._mem_leads = {}
+
+    @property
+    def root(self):
+        return getattr(self.set_dir, "root", "")
+
+    def names(self):
+        return self.set_dir.names() if hasattr(self.set_dir, "names") else sorted(self._mem)
+
+    def __setitem__(self, name, dM):
+        self.set_dir[name] = dM
+
+    def __contains__(self, name):
+        return name in self._mem or name in self.set_dir
+
+    def __getitem__(self, name):
+        if name in self._mem:
+            return self._mem[name]
+        return self.set_dir[name]
+
+    def get_lead(self, name):
+        if name in self._mem_leads:
+            return self._mem_leads[name]
+        return self.set_dir.get_lead(name) if hasattr(self.set_dir, "get_lead") else None
+
+    def resolve(self, name):
+        """Resolve `name` in order: 1) cached `SetDir`, 2) offline `LocalWikiIndex`, 3) live Wikipedia if `self.live`."""
+        from .wiki import fetch_live_wikipedia, slugify
+        if name in self._mem or name in self.set_dir:
+            return name
+        sl = slugify(name)
+        if sl and (sl in self._mem or sl in self.set_dir):
+            return sl
+        hit = self.wiki_index.lookup(name) if self.wiki_index is not None else None
+        if hit is None and self.live:
+            hit = fetch_live_wikipedia(name)
+        if hit is None:
+            return None
+        key = hit["slug"] or sl or name
+        if not NAME_RE.match(key):
+            key = slugify(key)
+        if not key or not NAME_RE.match(key):
+            return None
+        if key not in self.set_dir and key not in self._mem:
+            dM = ingest(self.model, hit["body"], sweeps=self.sweeps)
+            lead = hit.get("res_lead") or hit.get("lead") or ""
+            if hasattr(self.set_dir, "save"):
+                self.set_dir.save(key, dM, lead=lead)
+            else:
+                self._mem[key] = dM
+                if lead:
+                    self._mem_leads[key] = lead[:MAX_RESULT]
+        return key
 
 
 @torch.no_grad()
@@ -197,6 +296,7 @@ class Stream:
         self.turn_done, self.truncated = True, False
         self.answer, self.calls, self._call, self._n = [], [], None, 0
         self.think_blocks, self._think = [], None
+        self.events = []  # chronological turn trace: ("thought", chain, phase) | ("think", toks) | ("call", call_tuple)
         self.prior_answers = []  # completed prior assistant answers (for cross-turn loop guard)
 
     @property
@@ -208,6 +308,7 @@ class Stream:
         self.turn_done, self.truncated = False, False
         self.answer, self.calls, self._call, self._n = [], [], None, 0
         self.think_blocks, self._think = [], None
+        self.events = []
 
     def next_token(self, guess):
         """The token to feed the model next: a queued harness token, else the model's own `guess`."""
@@ -237,6 +338,7 @@ class Stream:
         elif self._call is None:
             if guess == THINK:
                 self._think = []
+                self.events.append(("think", self._think))
             elif guess in OPS:
                 self._call = [guess]
             elif guess != END:
@@ -249,7 +351,9 @@ class Stream:
                     self.pending.append(self.sets[new])
             else:
                 ok, text = execute(self.fs, op, args, self.tok)
-            self.calls.append((op, args, ok, text))
+            call_rec = (op, args, ok, text)
+            self.calls.append(call_rec)
+            self.events.append(("call", call_rec))
             self.forced.extend([RES if ok else ERR] + self.tok.enc(text) + [END])
             self._call = None
         else:
@@ -257,8 +361,8 @@ class Stream:
         return guess
 
 
-def _is_word_tok(t):
-    return t >= VOCAB or 65 <= t <= 90 or 97 <= t <= 122
+def _is_word_tok(t, sym_ids=()):
+    return (t >= VOCAB and t not in sym_ids) or 65 <= t <= 90 or 97 <= t <= 122
 
 
 def _pick_token(row, stream, temp, top_p, min_p, rep_penalty, rep_window, no_repeat_ngram, no_repeat_prior_ngram=0):
@@ -266,14 +370,16 @@ def _pick_token(row, stream, temp, top_p, min_p, rep_penalty, rep_window, no_rep
     With defaults (temp=0, rep_penalty=1.0, no_repeat_ngram=0, no_repeat_prior_ngram=0) this is exact argmax."""
     in_call = stream._call is not None
     gen = stream._think if stream._think is not None else stream.answer
+    tok = getattr(stream, "tok", None)
+    sym_ids = getattr(tok, "symbol", ()) if tok is not None else ()
     has_prior = bool(no_repeat_prior_ngram >= 3 and len(gen) >= no_repeat_prior_ngram - 1 and getattr(stream, "prior_answers", ()))
     need_copy = (not in_call and ((rep_penalty > 1.0 and gen) or (no_repeat_ngram >= 2 and len(gen) >= no_repeat_ngram - 1) or has_prior))
     if need_copy:
         row = row.clone()
         if rep_penalty > 1.0 and gen:
-            # Penalize recently generated non-digit, non-protocol tokens so prose/thoughts never loop
-            # while exact numbers (e.g. "111") and tool/EOT/END tokens remain untouched.
-            seen = {t for t in gen[-rep_window:] if not (48 <= t <= 57 or 256 <= t < VOCAB)}
+            # Penalize recently generated non-digit, non-protocol, non-symbol tokens so prose/thoughts never loop
+            # while exact numbers (e.g. "111"), symbol operators (e.g. "->"), and tool/EOT/END tokens remain untouched.
+            seen = {t for t in gen[-rep_window:] if not (48 <= t <= 57 or 256 <= t < VOCAB or t in sym_ids)}
             if seen:
                 idx = torch.tensor(sorted(seen), device=row.device, dtype=torch.long)
                 vals = row[idx]
@@ -282,8 +388,8 @@ def _pick_token(row, stream, temp, top_p, min_p, rep_penalty, rep_window, no_rep
             n = no_repeat_ngram
             prefix = gen[-(n - 1):]
             # Block any word/letter n-gram (including short letter+punctuation loops like " D: D: D:"),
-            # while leaving pure digit sequences ("2222") and pure punctuation untouched.
-            if any(_is_word_tok(t) for t in prefix):
+            # while leaving pure digit/symbol sequences ("2222", "1->7,2->14") and pure punctuation untouched.
+            if any(_is_word_tok(t, sym_ids) for t in prefix):
                 banned = {gen[j + n - 1] for j in range(len(gen) - n + 1) if gen[j:j + n - 1] == prefix}
                 banned = {t for t in banned if t not in (EOT, END, THINK) and t not in OPS}
                 if banned:
@@ -296,14 +402,14 @@ def _pick_token(row, stream, temp, top_p, min_p, rep_penalty, rep_window, no_rep
             pn = no_repeat_prior_ngram
             pprefix = gen[-(pn - 1):]
             # Block verbatim multi-word sentence copying from prior assistant turns (breaks induction-head lock-in
-            # across turns without ever blocking short answers, digits, protocol tokens, or quoting user prompts).
-            if any(_is_word_tok(t) for t in pprefix):
+            # across turns without ever blocking short answers, digits, protocol/symbol tokens, or quoting user prompts).
+            if any(_is_word_tok(t, sym_ids) for t in pprefix):
                 pbanned = set()
                 for prev in stream.prior_answers:
                     for j in range(len(prev) - pn + 1):
                         if prev[j:j + pn - 1] == pprefix:
                             pbanned.add(prev[j + pn - 1])
-                pbanned = {t for t in pbanned if t not in (EOT, END, THINK) and t not in OPS and not (48 <= t <= 57)}
+                pbanned = {t for t in pbanned if t not in (EOT, END, THINK) and t not in OPS and not (48 <= t <= 57) and t not in sym_ids}
                 if pbanned:
                     b_idx = torch.tensor(sorted(pbanned), device=row.device, dtype=torch.long)
                     cand = row.clone()
@@ -405,6 +511,7 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
             chain = [item for item, was in zip(chain, passes) if was[0] >= 0]
             if chain:
                 thoughts[i].append(chain)
+                streams[i].events.append(("thought", chain, "in_think" if streams[i]._think is not None else "outer"))
         use_guards = rep_penalty > 1.0 or no_repeat_ngram >= 2 or no_repeat_prior_ngram >= 3 or (temp > 0 and (top_p < 1.0 or min_p > 0.0))
         if some and not use_guards:
             for i, g in zip(takers, (logits + ban).argmax(-1).tolist()):
@@ -441,4 +548,5 @@ class Session:
             rep_window=self.rep_window, no_repeat_ngram=self.no_repeat_ngram,
             no_repeat_prior_ngram=self.no_repeat_prior_ngram)
         self.think_blocks = list(self.stream.think_blocks)
+        self.events = list(self.stream.events)
         return self.model.tok.dec(self.stream.answer), self.stream.calls

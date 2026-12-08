@@ -298,20 +298,27 @@ def part_name(corpus, i):
 def _split_rationale(pname, ans):
     """Split a natural rationale-bearing answer from mix11 into `(think_text, final_answer)`, or None.
     Covers GSM8K/SVAMP/MATH (`steps\\nAnswer: X`), e-SNLI (`yes/no/it does not say. expl`), QASC (`ans. fact`),
-    and SciQ (`short_ans. explanation`). Never fabricates rationales; only reorders existing text."""
+    SciQ (`short_ans. explanation`), and StrategyQA (`Yes/No. explanation`). Never fabricates rationales;
+    only reorders existing text."""
     s = ans.strip()
     if not s:
         return None
     if "\nAnswer:" in s:
         steps, _, final = s.rpartition("\nAnswer:")
         steps, final = steps.strip(), final.strip()
-        if 12 <= len(steps) <= 420 and 1 <= len(final) <= 64:
+        if 12 <= len(steps) <= 600 and 1 <= len(final) <= 64:
             return steps, final
         return None
     if pname == "e-SNLI" and ". " in s:
         verdict, _, expl = s.partition(". ")
         verdict, expl = verdict.strip(), expl.strip()
         if verdict.lower() in ("yes", "no", "it does not say") and 12 <= len(expl) <= 260:
+            return expl, verdict + "."
+        return None
+    if pname.startswith("StrategyQA") and ". " in s:
+        verdict, _, expl = s.partition(". ")
+        verdict, expl = verdict.strip(), expl.strip()
+        if verdict.lower() in ("yes", "no") and 12 <= len(expl) <= 320:
             return expl, verdict + "."
         return None
     if pname == "QASC" and ". " in s:
@@ -329,13 +336,24 @@ def _split_rationale(pname, ans):
     return None
 
 
+_COT_MATH_SP = re.compile(r"(?<=[\d)\]])\s*([+\-*/=<>]|!=|<=|>=|==)\s*(?=[\d(\[-])")
+_COT_ARROW_SP = re.compile(r"\s*->\s*")
+
+
+def _compact_cot(plan):
+    """D278: strip redundant spaces around math/logic operators inside `<think>` rationales without altering prose."""
+    s = _COT_ARROW_SP.sub("->", plan)
+    s = _COT_MATH_SP.sub(r"\1", s)
+    return s.replace("—", "-")
+
+
 def _encode_reply(r, pname, ans, tok, think_story=0.0):
     """Encode an assistant reply, optionally wrapping an existing rationale into `<think>...<end>`."""
     if think_story > 0 and r.random() < think_story:
         got = _split_rationale(pname, ans)
         if got is not None:
             plan, final = got
-            return [THINK] + tok.enc(plan) + [END_TOK] + tok.enc(final) + [EOT], final
+            return [THINK] + tok.enc(_compact_cot(plan)) + [END_TOK] + tok.enc(final) + [EOT], final
     return tok.enc(ans) + [EOT], ans
 
 
