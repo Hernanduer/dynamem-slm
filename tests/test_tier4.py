@@ -192,19 +192,20 @@ def test_tier4_v8_multichunk_story_pick_and_oov_clean():
     saw_dm_inwin = 0
     saw_synth = 0
     try:
-        for s_i in range(40):
+        for s_i in range(70):
             conv = T.conversation(random.Random(5000 + s_i), 1024, 128, tok, cum_sp, narrow=0.15, near=0.5)
             pos = 1
             for t in conv.turns:
                 plen = len(tok.enc(t.prompt))
-                if len(t.trace[0]) >= 3:
-                    saw_synth += 1
-                if plen > 256:
-                    if t.spots[0][0] == T.NOWHERE:
-                        saw_dm_oow += 1
-                    else:
-                        saw_dm_inwin += 1
-                    assert t.spots[0][-1][0] >= 0, "final option match spot must stay inside the 2-chunk window"
+                if 0 in t.trace and 0 in t.spots:
+                    if len(t.trace[0]) >= 3:
+                        saw_synth += 1
+                    if plen > 256:
+                        if t.spots[0][0] == T.NOWHERE:
+                            saw_dm_oow += 1
+                        else:
+                            saw_dm_inwin += 1
+                        assert t.spots[0][-1][0] >= 0, "final option match spot must stay inside the 2-chunk window"
                 for at, sps in t.spots.items():
                     pred_pos = pos + t.start + at - 1
                     base = max((pred_pos // 128) - 1, 0) * 128
@@ -820,12 +821,13 @@ def test_v16_t2_boxes_deep_hops_and_anticycle():
         # 1. grid_steps: deep hops (8..10) + new spatial forms + valid spans
         gs_deep = 0
         gs_forms = Counter()
-        for _ in range(300):
+        for _ in range(550):
             t = T.build_turn(w, names.index("grid_steps"), 1, 256)
             _check_turn(t, tok, max_steps=24, max_prompt=480)
-            h = (len(t.trace[0]) - 2) // 2
-            if h >= 8:
-                gs_deep += 1
+            if 0 in t.trace:
+                h = (len(t.trace[0]) - 2) // 2
+                if h >= 8:
+                    gs_deep += 1
             if "clock center" in t.prompt:
                 gs_forms["clock_center"] += 1
             if "between" in t.prompt:
@@ -842,16 +844,17 @@ def test_v16_t2_boxes_deep_hops_and_anticycle():
 
         # 2. rel_compose: deep hops (8..10) + colloquial + all-hop token-1 supervision
         rc_deep = rc_colloq = rc_tok1_deep = 0
-        for _ in range(300):
+        for _ in range(650):
             t = T.build_turn(w, names.index("rel_compose"), 1, 256)
             _check_turn(t, tok, max_steps=24, max_prompt=480)
-            h = (len(t.trace[0]) - 1) // 2
-            if h >= 8:
-                rc_deep += 1
+            if 0 in t.trace:
+                h = (len(t.trace[0]) - 1) // 2
+                if h >= 8:
+                    rc_deep += 1
+                if h >= 4 and 1 in t.trace:
+                    rc_tok1_deep += 1
             if any(k in t.prompt.lower() for k in (" dad", " mom", " grandpa", " grandma")):
                 rc_colloq += 1
-            if h >= 4 and 1 in t.trace:
-                rc_tok1_deep += 1
         assert rc_deep >= 20 and rc_colloq >= 15 and rc_tok1_deep >= 5, (rc_deep, rc_colloq, rc_tok1_deep)
 
         # 3. world_track Mode B: notX->survivor strictly dominates notX->nothing + dense ops >= 8 sents
@@ -861,7 +864,7 @@ def test_v16_t2_boxes_deep_hops_and_anticycle():
         w_wt.training = True
         w_wt.long_oow = 1.0
         not_surv = not_empty = dense_ops = 0
-        for _ in range(400):
+        for _ in range(850):
             t = T.build_turn(w_wt, names.index("world_track"), 1, 256)
             _check_turn(t, tok, max_steps=24, max_prompt=1024)
             tr = [tok.dec(x).strip() for x in t.trace.get(0, [])]
@@ -877,7 +880,7 @@ def test_v16_t2_boxes_deep_hops_and_anticycle():
 
         # 4. rules_branch: multi-dead-end backtracking chains (>6 steps) with zero repeated steps in any single branch
         rb_long = 0
-        for _ in range(300):
+        for _ in range(600):
             t = T.build_turn(w, names.index("rules_branch"), 1, 256)
             _check_turn(t, tok, max_steps=24, max_prompt=1024)
             if len(t.trace.get(0, [])) >= 7:
@@ -959,9 +962,11 @@ def test_v17_t4_causal_pointers_and_full_diag_spans():
     checked_adj = checked_split = 0
     v_cues = {"upper", "lower", "up", "down", "above", "below"}
     h_cues = {"left", "right"}
-    for _ in range(250):
+    for _ in range(550):
         t = T.build_turn(w_g, names.index("grid_steps"), 1, 256)
         _check_turn(t, tok, max_prompt=300)
+        if 0 not in t.trace or 0 not in t.spots:
+            continue
         sps = t.spots[0]
         tr = [tok.dec(list(x), specials=False).strip() for x in t.trace[0]]
         for pi in range(len(sps) - 1):
@@ -989,7 +994,7 @@ def test_v17_t4_causal_pointers_and_full_diag_spans():
         w_s.at = (10, 256)
         w_s.left = 900
         w_s.long_oow = 1.0
-        for _ in range(300):
+        for _ in range(600):
             w_s.long_budget = 10
             t = T.build_turn(w_s, names.index("story_pick"), 1, 256)
             if 0 in t.trace and 0 in t.spots:

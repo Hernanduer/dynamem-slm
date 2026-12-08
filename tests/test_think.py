@@ -436,3 +436,115 @@ def test_compact_written_and_compact_cot_savings():
     row2 = torch.zeros(VOCAB + len(tok))
     row2[ord("7")] = 5.0
     assert _pick_token(row2, st, 0.0, 1.0, 0.0, rep_penalty=1.5, rep_window=32, no_repeat_ngram=3) == ord("7")
+
+
+def test_tier4_thought_space_causal_budget_and_eval_invariance():
+    """E255: All 5 Tier-4 reasoning families (`rules_branch`, `world_track`, `grid_steps`, `rel_compose`,
+    `story_pick`) emit compact `<think>...</end>` scratchpads (`<= 88` tokens, exact `fed_next` parity,
+    strictly causal pointers) when `w.training=True` and ZERO `<think>` turns when `w.training=False`."""
+    from slm.tok import SYMBOLS
+
+    tok = Vocab(open("runs/diag/words/16384-endings.txt").read().split() + list(SYMBOLS))
+    old_reach, old_varied = T.REACH, T.VARIED
+    try:
+        T.REACH = 36
+        T.VARIED = True
+        for task_nm in ("rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick"):
+            cum = T.boosted({name: (1 if name == task_nm else 0) for name, _, _ in T.TASKS})
+            # 1. Eval invariance: ZERO <think> when narrow=0, near=0
+            for seed in range(10):
+                conv = T.conversation(random.Random(f"t4ev-{task_nm}-{seed}"), 1024, 512, tok, cum, narrow=0.0, near=0.0)
+                for turn in conv.turns:
+                    assert THINK not in turn.toks, f"{task_nm} emitted <think> in eval mode!"
+
+            # 2. Training mode: healthy hybrid <think> share, <=112 tok budget, exact fed_next, causality,
+            #    strong in-<think> pointer grounding (E256), and zero accidental SPACED byte-spelling!
+            vocab_set = set(tok.words)
+            alpha_ids = set(range(ord("a"), ord("z") + 1)) | set(range(ord("A"), ord("Z") + 1))
+            n_th = n_tot = n_in_ptrs = 0
+            for seed in range(16):
+                conv = T.conversation(random.Random(f"t4tr-{task_nm}-{seed}"), 2048, 512, tok, cum,
+                                      narrow=0.15, near=0.5, varied_body=T.VARIED_BODY, long_oow=0.25)
+                batch, _, _ = as_tensor([conv], 2048, 512, 2)
+                idx, mask = batch[:, 0].long(), batch[:, 1]
+                fed = fed_next(idx)
+                next_mask = torch.nn.functional.pad(mask[:, 1:], (0, 1), value=0)
+                real = idx != PAD
+                assert torch.equal(fed[real], (next_mask == 0)[real]), f"fed_next mismatch in {task_nm}"
+                for turn in conv.turns:
+                    n_tot += 1
+                    if THINK in turn.toks:
+                        n_th += 1
+                        s = turn.toks.index(THINK) + 1
+                        e = turn.toks.index(END, s)
+                        assert e - s <= 112, f"{task_nm} <think> len {e - s} > 112: {tok.dec(turn.toks[s:e])!r}"
+                        # Verify zero accidental SPACED byte-spelling of in-vocab words inside <think>
+                        # (skip ALL-CAPS acronyms like 'TV' and verbatim raw-passage RACE `text:` substrings)
+                        from slm.tok import SPACED
+                        body_ids = turn.toks[s:e]
+                        bi = 0
+                        while bi < len(body_ids):
+                            if body_ids[bi] in alpha_ids:
+                                bj = bi
+                                while bj < len(body_ids) and body_ids[bj] in alpha_ids:
+                                    bj += 1
+                                run_s = bytes(body_ids[bi:bj]).decode("ascii")
+                                prev_spaced = bi > 0 and body_ids[bi - 1] in SPACED
+                                if (
+                                    prev_spaced
+                                    and len(run_s) >= 2
+                                    and (run_s.islower() or run_s.istitle())
+                                    and (run_s in vocab_set or run_s.lower() in vocab_set)
+                                    and task_nm != "story_pick"
+                                ):
+                                    raise AssertionError(
+                                        f"{task_nm} SPACED byte-spelled in-vocab word {run_s!r} in {tok.dec(body_ids)!r}"
+                                    )
+                                bi = bj
+                            else:
+                                bi += 1
+                        for at, sps in turn.spots.items():
+                            abs_pos = turn.start + at
+                            pred_pos = abs_pos - 1
+                            assert 0 <= pred_pos < len(turn.toks)
+                            if s <= abs_pos < e:
+                                n_in_ptrs += 1
+                            for si, sj in sps:
+                                if si >= 0:
+                                    assert 0 <= si <= sj <= pred_pos, (task_nm, at, (si, sj), pred_pos)
+            assert n_tot >= 15 and n_th >= 4 and n_th < n_tot, f"{task_nm} bad hybrid share: {n_th}/{n_tot}"
+            assert n_in_ptrs >= 2 * n_th, f"{task_nm} weak in-<think> pointer grounding: {n_in_ptrs}/{n_th}"
+    finally:
+        T.REACH, T.VARIED = old_reach, old_varied
+
+
+def test_max_think_default_256_and_long_prompt_pointers_survive():
+    """D279 + E256: interactive `Stream` defaults to `max_think=256, max_gen=384`, and `build_turn`
+    preserves in-<think> pointers across prompts longer than legacy `ROOM=120` when `chunk=512`."""
+    from slm.tok import SYMBOLS
+
+    s = Stream(MemFS())
+    assert s.max_think == 256 and s.max_gen == 384
+
+    tok = Vocab(open("runs/diag/words/16384-mix10b.txt").read().split() + list(SYMBOLS))
+    old_reach, old_varied = T.REACH, T.VARIED
+    try:
+        T.REACH = 36
+        T.VARIED = True
+        idx_rb = [row[0] for row in T.TASKS].index("rules_branch")
+        long_grounded = 0
+        for seed in range(60):
+            w = T.World(random.Random(f"longptr-{seed}"), entries=4, tok=tok)
+            w.left = 2048
+            w.training = True
+            t = T.build_turn(w, idx_rb, 0, 512)
+            if t is None or THINK not in t.toks:
+                continue
+            i0 = t.toks.index(THINK)
+            i1 = t.toks.index(END, i0)
+            if i0 > 130 and any(i0 < t.start + at < i1 for at in t.spots):
+                long_grounded += 1
+        assert long_grounded >= 5, f"long-prompt (>130t) pointers still dropped! got {long_grounded}"
+    finally:
+        T.REACH, T.VARIED = old_reach, old_varied
+
