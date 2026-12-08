@@ -5002,7 +5002,7 @@ def test_colab_runtime_preset_and_overrides(tmp_path, capsys, monkeypatch):
     # 1. Local default vs --colab preset resolution
     ns_local = argparse.Namespace(colab=False, batch_tokens=None, lr=None, workers=None, compile_workers=None, gpu_gb=None)
     assert train.resolve_runtime(ns_local) == train.SWAP == 64
-    assert (ns_local.batch_tokens, ns_local.lr, ns_local.workers, ns_local.compile_workers, ns_local.gpu_gb) == (24576, 2e-3, 4, 1, 11.0)
+    assert (ns_local.batch_tokens, ns_local.lr, ns_local.workers, ns_local.compile_workers, ns_local.gpu_gb) == (24576, 2e-3, 2, 1, 11.0)
     assert train.word_table(default_swap=train.SWAP)[3] == 64
 
     ns_colab = argparse.Namespace(colab=True, batch_tokens=None, lr=None, workers=None, compile_workers=None, gpu_gb=None)
@@ -5033,3 +5033,52 @@ def test_colab_runtime_preset_and_overrides(tmp_path, capsys, monkeypatch):
     assert "colab preset (D218): batch_tokens=512 lr=0.002 swap=0 workers=1 compile_workers=8 gpu_gb=48" in out_txt
     assert "task_zloss=0.0001 task_zloss_s1=5e-05" in out_txt
     assert (out / "model.pt").exists()
+
+
+def test_grad_accum_exact_resume_and_stage2_alignment(tmp_path, monkeypatch):
+    """`--grad-accum A`: accumulates A micro-batches per optimizer step, scales Batches start/stage2/eval_every/mix_at
+    by A, and resumes bit-exact across `--start-step` on CPU."""
+    import slm.tasks as T
+    import train
+
+    monkeypatch.setattr(T, "REACH", T.REACH)
+    monkeypatch.setattr(T, "FIT", T.FIT)
+    monkeypatch.setattr(train, "fixed_convs", lambda n, max_len, chunk, seed="eval", tok=Vocab(), real=train.fixed_convs: real(2, max_len, chunk, seed, tok))
+    monkeypatch.setattr(train.torch.cuda, "is_available", lambda: False)
+
+    old_threads = torch.get_num_threads()
+    torch.set_num_threads(1)  # bit-exact CPU matmul reduction order across multi-thread pytest
+    try:
+        base_args = [
+            "--steps", "4", "--second-at", "2", "--eval-every", "2", "--batch-tokens", "256",
+            "--grad-accum", "2", "--lens", "256", "--workers", "1", "--words", "", "--stories", "",
+            "--d", "64", "--n-head", "2", "--head", "32", "--mlp", "128", "--chunk", "128",
+            "--no-compile", "--seed", "17",
+        ]
+        out_full = tmp_path / "ga_full"
+        train.main(["--out", str(out_full)] + base_args)
+        ck_opt = torch.load(out_full / "optim.pt", map_location="cpu")
+        assert ck_opt["step"] == 4 and ck_opt["grad_accum"] == 2
+
+        out_split = tmp_path / "ga_split"
+        train.main(["--out", str(out_split), "--stop-at", "2"] + base_args)
+        train.main(["--out", str(out_split), "--resume", str(out_split / "model.pt"), "--start-step", "2"] + base_args)
+
+        w_full = torch.load(out_full / "model.pt", map_location="cpu")["model"]
+        w_split = torch.load(out_split / "model.pt", map_location="cpu")["model"]
+        for k in w_full:
+            assert torch.equal(w_full[k], w_split[k]), f"grad_accum resume mismatch in {k}"
+    finally:
+        torch.set_num_threads(old_threads)
+
+
+def test_alone_cap_scales_with_chunk_and_preserves_forced_rows():
+    """Chunk-normalized `_alone_cap` bounds `_rows_blocks` KV windows at chunk=512 (`<= 192` at 24k)
+    while leaving chunk=128 and forced `share >= 1.0` paths unchanged."""
+    assert SLM._alone_cap(0.0, 24576, 512) == 0
+    assert SLM._alone_cap(1.0, 24576, 512) == 24576
+    assert SLM._alone_cap(1 / 32, 24576, 128) == 768
+    assert SLM._alone_cap(1 / 32, 24576, 512) == 192
+    assert SLM._alone_cap(1 / 32, 16384, 512) == 128
+    assert SLM._alone_cap(1 / 32, 4096, 512) == 64
+    assert SLM._SHEET_UNCKPT_TOKENS == 24576

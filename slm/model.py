@@ -2271,7 +2271,7 @@ class SLM(nn.Module):
                     dense = whole.nonzero()[:, 0]
                     kept = sets.only(dense, B) if isinstance(sets, Loaded) else None
                 b, t = (active & ~whole[:, None]).nonzero(as_tuple=True)  # the running tokens of the other rows (padding too: a pass over everything runs it)
-                if len(dense) < B and len(b) <= max(64, B * T * self.alone):
+                if len(dense) < B and len(b) <= self._alone_cap(self.alone, B * T, C):
                     parted, few = True, (b, t) if len(b) else None
             if r and (rest or not deep or ran is not None):  # where the pass looks at the card anyway (scoring, a batch of stories, RLVR replay)
                 if r <= self.HARD_PASSES and going is not None:
@@ -2287,7 +2287,7 @@ class SLM(nn.Module):
                             if xs is not None:
                                 xs += [x] * (D - r)
                         break  # (until 19 November scoring looked at padding too, which could keep a pass running)
-                    if r < D and len(b) <= max(64, B * T * self.alone):
+                    if r < D and len(b) <= self._alone_cap(self.alone, B * T, C):
                         few = (b, t)
                     elif r < D and deep and forced_ent is not None and self.thin_fed and c.expand and (c.n_loop < 3 or len(b) * 2 <= B * T):
                         thin, thin_sets = (b, t), sets.pairs(b, t) if isinstance(sets, Loaded) else None
@@ -2301,7 +2301,7 @@ class SLM(nn.Module):
                     thin, thin_sets, spots = going
                 else:
                     b, t = active.nonzero(as_tuple=True)  # (padding is fed: it stopped with the prompt)
-                    if len(b) and len(b) <= max(64, B * T * self.alone_fed):  # (none running, which p_think's draw makes rare: the pass over everything, as before)
+                    if len(b) and len(b) <= self._alone_cap(self.alone_fed, B * T, C):  # (none running, which p_think's draw makes rare: the pass over everything, as before)
                         few = (b, t)
                     elif len(b) and self.thin_fed and c.expand and (c.n_loop < 3 or len(b) * 2 <= B * T):
                         thin, thin_sets = (b, t), sets.pairs(b, t) if isinstance(sets, Loaded) else None  # (a look at the card, with the one above)
@@ -2309,7 +2309,7 @@ class SLM(nn.Module):
                         going = (thin, thin_sets, spots) if self.thin_once else None
             if r >= D:
                 rows = (far if quiet is None else quiet if far is None else torch.cat((far, quiet))) if deep else (active & real).nonzero()
-                if deep or len(rows) <= max(64, B * T // 32):
+                if deep or len(rows) <= self._alone_cap(1 / 32, B * T, C):
                     break
                 rows = None  # a gate that has not learned to stop: so many go on that a pass over everything costs less
             on = active[..., None]
@@ -2322,6 +2322,7 @@ class SLM(nn.Module):
                 kv_mid = None
             elif few is not None:  # the pass for the running tokens alone (`_rows_pass`, or fused `_rows_tail` for story r..D-1)
                 if (rest and deep and far is None and ran is None and not c.silent_on and r < D
+                        and (forced_ent is None or r >= self.HARD_PASSES)
                         and (sets is None or isinstance(sets, Loaded)) and isinstance(seen, torch.Tensor)):
                     use_kvm_rt = self._reuse_kv_mid and kv_mid is not None
                     if not use_kvm_rt:
@@ -2920,6 +2921,17 @@ class SLM(nn.Module):
 
     alone = 1 / 32  # a pass after the first is run for its running tokens alone where they are at most this share of the batch (0: never)
     alone_fed = 1 / 32  # the same in a training batch of tasks with `Config.fed_once` (train.py --alone-fed; 0: never there)
+
+    @staticmethod
+    def _alone_cap(share, bt, chunk):
+        """Row-count threshold for `_rows_pass` / `_rows_tail` (constant KV window memory across chunk sizes:
+        unchanged at chunk=128, scaled by 128/chunk at chunk=512 so 2*chunk=1024 windows never bloat VRAM;
+        `share >= 1` stays unbounded for tests that force the rows path)."""
+        if share <= 0:
+            return 0
+        if share >= 1:
+            return bt
+        return max(64, int(bt * share * min(1.0, 128.0 / chunk)))
     # Above it (code-e1b, 20 November): with `fed_once` a fifth of a task batch runs the passes after the first, and run alone
     # each running token kept its own copy of its window's keys|values (`_windows`: 256 positions a token, 4.5 GB over the
     # passes on the card at a fifth). There the pass runs its blocks over everything, as the dense pass does, and only the
