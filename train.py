@@ -553,7 +553,7 @@ def main(argv=None, carried=None):
                     help="share of the positions with a chain of thought that run every pass whatever the gate says, on top of the above")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=None, help="data loader workers (default: 2 locally, 8 with --colab)")
-    ap.add_argument("--eval-every", type=int, default=1000)
+    ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--resume", help="checkpoint to continue from (weights, and its vocabulary if it has one)")
     ap.add_argument("--start-step", type=int, default=0,
                     help="with --resume: the checkpoint's step, to carry on that run (its learning-rate schedule and curriculum, or a fine-tune's: "
