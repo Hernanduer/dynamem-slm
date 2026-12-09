@@ -44,7 +44,21 @@ class Window:
         this call a stream, in slots n..n+L-1 of one chunk (`SLM.prefill`'s run: `run`, `kept`, `rest`, `slide`); else one."""
         self.st, self.kv, self.deep = st, st["kv"], st.setdefault("deep", {})
         self.B, self.C, self.D, self.top, self.first, self.loops, self.L = B, C, D, top, first, loops, L
-        self.n = st["pos"] % C + C * (st["pos"] >= C)  # the slot of this token: after the n the window holds
+        pos = st["pos"]
+        self.rag = isinstance(pos, torch.Tensor)
+        if self.rag:
+            pos_cpu = st["_pos_cpu"]
+            self.n = pos % C + C * (pos >= C)  # (B,) per-stream slot in [0, 2C)
+            self.max_n = max(p % C + C * (p >= C) for p in pos_cpu)
+            self.W = self.max_n + 1
+            self.b_all = torch.arange(B, device=device)
+            self.attn_mask = (torch.arange(self.W, device=device)[None, :] <= self.n[:, None])[:, None, None, :]
+        else:
+            self.n = pos % C + C * (pos >= C)  # the slot of this token: after the n the window holds
+            self.max_n = self.n
+            self.W = self.n + L
+            self.b_all = None
+            self.attn_mask = None
         self.filed = torch.zeros(B, dtype=torch.long, device=device)  # how many of a stream's passes have their keys|values in the window
 
     def _made(self, b, new):
@@ -58,6 +72,45 @@ class Window:
         """For `Block.step`: block b's window on pass r, with this token filed in it. active (B, 1): the streams that run the
         pass (read on a pass after the first D); some: the streams `new` is of, when not all of them (`few`)."""
         kv, deep, B, C, D, first, n = self.kv, self.deep, self.B, self.C, self.D, self.first, self.n
+        if self.rag:
+            W, b_all = self.W, self.b_all
+
+            def add_rag(new):
+                self._made(b, new)
+                if r < D:
+                    if some is None:
+                        kv[b][:, r].transpose(1, 2)[b_all, n] = new[:, :, 0].to(kv[b].dtype)
+                        return kv[b][:, r, :, :W].to(new.dtype)
+                    n_s = n.index_select(0, some)
+                    kv[b][:, r].transpose(1, 2)[some, n_s] = new[:, :, 0].to(kv[b].dtype)
+                    return kv[b][:, r, :, :W].index_select(0, some).to(new.dtype)
+                if some is None:
+                    win = kv[b][:, D, :, :W].clone().to(new.dtype)
+                    for rows, slots, mine in deep.get(r, ()):
+                        hit = slots < n[rows]
+                        if hit.any():
+                            win.transpose(1, 2)[rows[hit], slots[hit]] = mine[b - first][hit].to(new.dtype)
+                    win.transpose(1, 2)[b_all, n] = new[:, :, 0]
+                    if b == first:
+                        r_act = active[:, 0].nonzero()[:, 0]
+                        deep.setdefault(r, []).append((r_act, n[r_act].clone(), []))
+                    deep[r][-1][2].append(new[deep[r][-1][0], :, 0])
+                    return win
+                win = kv[b][:, D, :, :W].index_select(0, some).to(new.dtype)
+                entries = deep.get(r)
+                if entries:
+                    where = some.new_full((B,), -1).index_copy_(0, some, torch.arange(len(some), device=some.device))
+                    for rows, slots, mine in entries:
+                        w_r = where[rows]
+                        hit = (w_r >= 0) & (slots < n[rows])
+                        if hit.any():
+                            win.transpose(1, 2)[w_r[hit], slots[hit]] = mine[b - first][hit].to(new.dtype)
+                win.transpose(1, 2)[torch.arange(len(some), device=some.device), n.index_select(0, some)] = new[:, :, 0]
+                if b == first:
+                    deep.setdefault(r, []).append((some, n.index_select(0, some), []))
+                deep[r][-1][2].append(new[:, :, 0])
+                return win
+            return add_rag
 
         def add(new):
             self._made(b, new)
@@ -74,10 +127,15 @@ class Window:
                         win[rows, :, slot] = mine[b - first].to(new.dtype)
             else:  # the same for these streams alone: a stream of an earlier token stands at `where` among them, or not at all
                 win = kv[b][:, D, :, :n + 1].index_select(0, some).to(new.dtype)
-                where = some.new_full((B,), -1).index_copy_(0, some, torch.arange(len(some), device=some.device))
-                for rows, slot, mine in deep.get(r, ()):
-                    if slot < n and (where[rows] >= 0).any():
-                        win[where[rows][where[rows] >= 0], :, slot] = mine[b - first][where[rows] >= 0].to(new.dtype)
+                entries = deep.get(r)
+                if entries:
+                    where = some.new_full((B,), -1).index_copy_(0, some, torch.arange(len(some), device=some.device))
+                    for rows, slot, mine in entries:
+                        if slot < n:
+                            w_r = where[rows]
+                            hit = w_r >= 0
+                            if hit.any():
+                                win[w_r[hit], :, slot] = mine[b - first][hit].to(new.dtype)
             win[:, :, n] = new[:, :, 0]                         # ... and this one
             if b == first:
                 deep.setdefault(r, []).append((active[:, 0].nonzero()[:, 0] if some is None else some, n, []))  # (`some` are those streams)
@@ -106,6 +164,9 @@ class Window:
         st, n, L = self.st, self.n, self.L
         if st.get(name) is None:
             st[name] = new.new_zeros(self.B, 2 * self.C, new.shape[-1])
+        if self.rag:
+            st[name][self.b_all, n] = new[:, 0]
+            return st[name][:, :self.W]
         st[name][:, n:n + L] = new
         return st[name][:, :n + L]
 
@@ -122,7 +183,10 @@ class Window:
 
     def fill(self, b, row, left, new):
         """Loop block b's keys|values for the passes `unfiled` gave, (len(row), g, 1, 2 * hd), filed in this token's slot."""
-        self.kv[b][:, :, :, self.n][row, left] = new[:, :, 0].to(self.kv[b].dtype)
+        if self.rag:
+            self.kv[b].permute(0, 1, 3, 2, 4)[row, left, self.n[row]] = new[:, :, 0].to(self.kv[b].dtype)
+        else:
+            self.kv[b][:, :, :, self.n][row, left] = new[:, :, 0].to(self.kv[b].dtype)
 
     def slide(self):
         """At a chunk's end: when both halves are full, the chunk just read is the chunk before from here on."""
@@ -134,4 +198,29 @@ class Window:
             for r in list(deep):  # ... and the tokens that ran later passes go with it, or out of the window
                 deep[r] = [(rows, slot - C, mine) for rows, slot, mine in deep[r] if slot >= C]
                 if not deep[r]:
+                    del deep[r]
+
+    def slide_rows(self, rows_t):
+        """Per-stream `slide` for ragged batched decoding: slides only the streams in `rows_t` whose second half filled."""
+        C, deep = self.C, self.deep
+        for w in (*self.kv, self.st.get("place"), self.st.get("spot")):
+            if w is not None:
+                w[rows_t, ..., :C, :] = w[rows_t, ..., C:, :]
+        if deep:
+            slid = torch.zeros(self.B, dtype=torch.bool, device=rows_t.device)
+            slid[rows_t] = True
+            for r in list(deep):
+                kept = []
+                for rows, slots, mine in deep[r]:
+                    m_s = slid[rows]
+                    if m_s.any():
+                        ns = torch.where(m_s, slots - C, slots)
+                        ok = ns >= 0
+                        if ok.any():
+                            kept.append((rows[ok], ns[ok], [m[ok] for m in mine]))
+                    else:
+                        kept.append((rows, slots, mine))
+                if kept:
+                    deep[r] = kept
+                else:
                     del deep[r]

@@ -14,15 +14,16 @@ import triton.language as tl
 @triton.jit
 def _qkv_rope_v_step_kernel(
     qkv_ptr, cis_ptr, gq_ptr, gk_ptr, v0_ptr, vlam_ptr, q_out_ptr, kv_out_ptr,
-    stride_qkv_b, stride_v0_b, stride_v0_g,
+    stride_qkv_b, stride_cis_b, stride_v0_b, stride_v0_g,
     H: tl.constexpr, G: tl.constexpr, HD: tl.constexpr, HALF_HD: tl.constexpr,
     HAS_QK: tl.constexpr, HAS_VRES: tl.constexpr,
 ):
     bi = tl.program_id(0)
     hi = tl.program_id(1)
     pair = tl.arange(0, HALF_HD)
-    cos = tl.load(cis_ptr + pair * 2).to(tl.float32)
-    sin = tl.load(cis_ptr + pair * 2 + 1).to(tl.float32)
+    cis_b = cis_ptr + bi * stride_cis_b
+    cos = tl.load(cis_b + pair * 2).to(tl.float32)
+    sin = tl.load(cis_b + pair * 2 + 1).to(tl.float32)
 
     if hi < H:
         base = qkv_ptr + bi * stride_qkv_b + hi * HD
@@ -71,15 +72,16 @@ def _qkv_rope_v_step_kernel(
 @triton.jit
 def _kv_rope_v_step_kernel(
     kv_in_ptr, cis_ptr, gk_ptr, v0_ptr, vlam_ptr, kv_out_ptr,
-    stride_kv_b, stride_v0_b, stride_v0_g,
+    stride_kv_b, stride_cis_b, stride_v0_b, stride_v0_g,
     G: tl.constexpr, HD: tl.constexpr, HALF_HD: tl.constexpr,
     HAS_QK: tl.constexpr, HAS_VRES: tl.constexpr,
 ):
     bi = tl.program_id(0)
     gi = tl.program_id(1)
     pair = tl.arange(0, HALF_HD)
-    cos = tl.load(cis_ptr + pair * 2).to(tl.float32)
-    sin = tl.load(cis_ptr + pair * 2 + 1).to(tl.float32)
+    cis_b = cis_ptr + bi * stride_cis_b
+    cos = tl.load(cis_b + pair * 2).to(tl.float32)
+    sin = tl.load(cis_b + pair * 2 + 1).to(tl.float32)
 
     kbase = kv_in_ptr + bi * stride_kv_b + gi * HD
     k0 = tl.load(kbase + pair * 2).to(tl.float32)
@@ -140,7 +142,12 @@ def qkv_rope_v_step(qkv: torch.Tensor, cis: torch.Tensor, gq, gk, v0, v_lam, h: 
     """Fused `qk_norm + RoPE + v_res` for `n == 1` step: qkv (B, 1, (h+2g)*hd) -> q (B, h, 1, hd), kv (B, g, 1, 2*hd)."""
     B = qkv.shape[0]
     qkv2 = qkv.reshape(B, (h + 2 * g) * hd).contiguous()
-    cis_f = cis.reshape(-1).contiguous()
+    if cis.numel() == hd:
+        cis_f = cis.reshape(hd).contiguous()
+        stride_cis_b = 0
+    else:
+        cis_f = cis.reshape(B, hd).contiguous()
+        stride_cis_b = hd
     q_out = torch.empty((B, h, 1, hd), dtype=qkv.dtype, device=qkv.device)
     kv_out = torch.empty((B, g, 1, 2 * hd), dtype=qkv.dtype, device=qkv.device)
     has_qk = gq is not None
@@ -151,7 +158,7 @@ def qkv_rope_v_step(qkv: torch.Tensor, cis: torch.Tensor, gq, gk, v0, v_lam, h: 
     _qkv_rope_v_step_kernel[(B, h + g)](
         qkv2, cis_f, gq if has_qk else dummy, gk if has_qk else dummy,
         v0_t, v_lam if has_vres else dummy, q_out, kv_out,
-        qkv2.stride(0), v0_sb, v0_sg,
+        qkv2.stride(0), stride_cis_b, v0_sb, v0_sg,
         H=h, G=g, HD=hd, HALF_HD=hd // 2, HAS_QK=has_qk, HAS_VRES=has_vres,
         num_warps=1,
     )
@@ -162,7 +169,12 @@ def kv_rope_v_step(kv_in: torch.Tensor, cis: torch.Tensor, gk, v0, v_lam, g: int
     """Fused `qk_norm + RoPE + v_res` for `Block.kv` at `n == 1`: kv_in (B, 1, 2g*hd) -> kv (B, g, 1, 2*hd)."""
     B = kv_in.shape[0]
     kv2 = kv_in.reshape(B, 2 * g * hd).contiguous()
-    cis_f = cis.reshape(-1).contiguous()
+    if cis.numel() == hd:
+        cis_f = cis.reshape(hd).contiguous()
+        stride_cis_b = 0
+    else:
+        cis_f = cis.reshape(B, hd).contiguous()
+        stride_cis_b = hd
     kv_out = torch.empty((B, g, 1, 2 * hd), dtype=kv_in.dtype, device=kv_in.device)
     has_qk = gk is not None
     has_vres = v0 is not None and v_lam is not None
@@ -172,7 +184,7 @@ def kv_rope_v_step(kv_in: torch.Tensor, cis: torch.Tensor, gk, v0, v_lam, g: int
     _kv_rope_v_step_kernel[(B, g)](
         kv2, cis_f, gk if has_qk else dummy,
         v0_t, v_lam if has_vres else dummy, kv_out,
-        kv2.stride(0), v0_sb, v0_sg,
+        kv2.stride(0), stride_cis_b, v0_sb, v0_sg,
         G=g, HD=hd, HALF_HD=hd // 2, HAS_QK=has_qk, HAS_VRES=has_vres,
         num_warps=1,
     )

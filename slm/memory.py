@@ -405,12 +405,35 @@ class Overlay(nn.Module):
         return self.o_extra(torch.cat(vals, dim=-1))
 
     @exact
+    def _w_q_all(self):
+        if not (self.training or torch.is_grad_enabled() or torch.compiler.is_compiling()):
+            qw, qew = self.q.weight, self.q_extra.weight
+            sig = (qw.data_ptr(), qw._version, qew.data_ptr(), qew._version)
+            c = getattr(self, "_w_q_cache", None)
+            if c is not None and c[0] == sig:
+                return c[1]
+            w_all = torch.cat((qw, qew), dim=0)
+            self._w_q_cache = (sig, w_all)
+            return w_all
+        return torch.cat((self.q.weight, self.q_extra.weight), dim=0)
+
+    def _w_o_all(self):
+        if not (self.training or torch.is_grad_enabled() or torch.compiler.is_compiling()):
+            ow, oew = self.o.weight, self.o_extra.weight
+            sig = (ow.data_ptr(), ow._version, oew.data_ptr(), oew._version)
+            c = getattr(self, "_w_o_cache", None)
+            if c is not None and c[0] == sig:
+                return c[1]
+            w_out = torch.cat((ow, oew), dim=1)
+            self._w_o_cache = (sig, w_out)
+            return w_out
+        return torch.cat((self.o.weight, self.o_extra.weight), dim=1)
+
     def query_heads(self, x):
         """Fused multi-head query (`mem_read_heads > 1`): 1 GEMM + 1 normalize + 1 `_Top` for ALL H heads at once.
         -> (h, qs (..., H, dk), zs (idx/val each (..., H, active) or tensor (..., H, dk)))."""
         h = self.norm(x.to(self.q.weight.dtype))
-        w_all = torch.cat((self.q.weight, self.q_extra.weight), dim=0)
-        qs = F.normalize(F.linear(h, w_all).unflatten(-1, (self.read_h, self.dk)), dim=-1)
+        qs = F.normalize(F.linear(h, self._w_q_all()).unflatten(-1, (self.read_h, self.dk)), dim=-1)
         return h, qs, self.code(qs)
 
     @exact
@@ -419,8 +442,7 @@ class Overlay(nn.Module):
         got = sum(parts[1:], parts[0])
         if self.slow:
             got = qs @ self.M.T + got
-        w_out = torch.cat((self.o.weight, self.o_extra.weight), dim=1)
-        return F.linear(got.flatten(-2), w_out)
+        return F.linear(got.flatten(-2), self._w_o_all())
 
     def recall_heads(self, zs, dM, shared=None, skip_first=False):
         """Fused multi-head `recall`: zs (..., C, H, .), dM (..., keys, dv) -> (..., C, H, dv) in 1 `embedding_bag`.
@@ -1202,6 +1224,18 @@ class Pending:
         self.mem, self.st, self.C, self.overlay = mem, st, C, overlay
         self.inside = near and overlay  # this token reads what the chunk's tokens before it would write (`Overlay.inside`) ...
         self.near = None                # ... as `Overlay.near_now` gives it, from pass 0 (`file`) on
+        dM = st["dM"]
+        self.dm_zero = (dM is st.get("_dM_zero_ref") and dM._version == 0)
+        pos = st["pos"]
+        self.rag = isinstance(pos, torch.Tensor)
+        if self.rag:
+            pos_cpu = st["_pos_cpu"]
+            self.c_b = pos % C
+            self.max_c = max(p % C for p in pos_cpu)
+            self.b_all = torch.arange(dM.shape[0], device=dM.device)
+        else:
+            self.c_b = self.b_all = None
+            self.max_c = 0
 
     @staticmethod
     def fresh(c, B, device, dtype):
@@ -1209,8 +1243,10 @@ class Pending:
         at the first token that reads inside its chunk."""
         kw = {"device": device, "dtype": dtype}
         code = (torch.zeros(B, 1, c.active, dtype=torch.long, device=device), torch.zeros(B, 1, c.active, **kw)) if c.expand else torch.zeros(B, 1, c.dk, **kw)
+        dM = torch.zeros(B, c.expand or c.dk, c.dv, **kw)
         out = {
-            "dM": torch.zeros(B, c.expand or c.dk, c.dv, **kw),  # the overlay
+            "dM": dM,  # the overlay
+            "_dM_zero_ref": dM,  # exact object+version check (invalidates on ANY in-place write, rebind, or chunk end!)
             "key": (torch.zeros(B, 1, c.dk, **kw), code),  # previous token's query and key code, in the form `Overlay.code` gives
             "buf": [],                                  # this chunk's pending writes: keys, values, gates, per token
         }
@@ -1228,9 +1264,64 @@ class Pending:
         mem, st = self.mem, self.st
         v_f, g_f = mem.record(h, real)
         new = (*st["key"], v_f, g_f)
+        if self.rag:
+            b_all, c_b, C = self.b_all, self.c_b, self.C
+            kq_p, kz_p = new[0], new[1]
+            if self.inside:
+                kept = st.get("near")
+                if kept is not None and self.max_c > 0:
+                    mc = self.max_c
+                    idx_k, val_k, g_k, err_k, bins_k = kept[0][:, :mc], kept[1][:, :mc], kept[2][:, :mc], kept[3][:, :mc], kept[4]
+                    crowd = (bins_k.gather(1, idx_k.flatten(1).long()).view_as(val_k) * wide(val_k)).sum(-1, keepdim=True).clamp(min=1.0)
+                    self.near = ((idx_k, val_k), (2 * torch.sigmoid(wide(mem.eta)) * g_k / crowd).transpose(1, 2), err_k)
+                err = (v_f if (self.dm_zero and not mem.slow) else mem.miss(kq_p, kz_p, v_f, st["dM"]))
+                idx_n, val_n = kz_p
+                if kept is None:
+                    B, _, A = idx_n.shape
+                    kept = [idx_n.new_zeros(B, C, A), val_n.new_zeros(B, C, A), wide(g_f).new_zeros(B, C, 1),
+                            wide(err).new_zeros(B, C, err.shape[-1]), wide(val_n).new_zeros(B, len(mem.R)), None]
+                    st["near"] = kept
+                kept[0][b_all, c_b] = idx_n[:, 0]
+                kept[1][b_all, c_b] = val_n[:, 0]
+                kept[2][b_all, c_b] = wide(g_f[:, 0])
+                kept[3][b_all, c_b] = wide(err[:, 0])
+                kept[4].scatter_add_(1, idx_n[:, 0].long(), wide(val_n[:, 0]) * wide(g_f[:, 0]))
+            if self.overlay:
+                br = st.get("buf_rag")
+                if br is None:
+                    B = kq_p.shape[0]
+                    if isinstance(kz_p, tuple):
+                        br = (kq_p.new_zeros(B, C, kq_p.shape[-1]), kz_p[0].new_zeros(B, C, kz_p[0].shape[-1]),
+                              kz_p[1].new_zeros(B, C, kz_p[1].shape[-1]), v_f.new_zeros(B, C, v_f.shape[-1]),
+                              g_f.new_zeros(B, C, g_f.shape[-1]))
+                    else:
+                        br = (kq_p.new_zeros(B, C, kq_p.shape[-1]), None, kz_p.new_zeros(B, C, kz_p.shape[-1]),
+                              v_f.new_zeros(B, C, v_f.shape[-1]), g_f.new_zeros(B, C, g_f.shape[-1]))
+                    st["buf_rag"] = br
+                br[0][b_all, c_b] = kq_p[:, 0]
+                if br[1] is not None:
+                    br[1][b_all, c_b] = kz_p[0][:, 0]
+                    br[2][b_all, c_b] = kz_p[1][:, 0]
+                else:
+                    br[2][b_all, c_b] = kz_p[:, 0]
+                br[3][b_all, c_b] = v_f[:, 0]
+                br[4][b_all, c_b] = g_f[:, 0]
+                if mem.retro_d:
+                    rb = st.get("retro_buf_rag")
+                    if rb is None:
+                        B = h.shape[0]
+                        rb = (h.new_zeros(B, C, h.shape[-1]), v_f.new_zeros(B, C, v_f.shape[-1]),
+                              real.new_zeros(B, C))
+                        st["retro_buf_rag"] = rb
+                    rb[0][b_all, c_b] = h[:, 0]
+                    rb[1][b_all, c_b] = v_f[:, 0]
+                    rb[2][b_all, c_b] = real[:, 0]
+            st["key"] = (q, code)
+            return
         if self.inside:  # what the chunk's tokens so far would write, for this token to read (`Overlay.inside`)
             self.near = mem.near_now(st["near"]) if st.get("near") else None
-            st["near"] = mem.near_add(st.get("near"), new[1], new[3], mem.miss(new[0], new[1], new[2], st["dM"]), self.C)
+            err = (new[2] if (self.dm_zero and not mem.slow) else mem.miss(new[0], new[1], new[2], st["dM"]))
+            st["near"] = mem.near_add(st.get("near"), new[1], new[3], err, self.C)
         st["buf"].append(new)
         if mem.retro_d and self.overlay:
             if not st["retro_buf"]:
@@ -1241,20 +1332,33 @@ class Pending:
     def read(self, q, code, h=None):
         """A pass's read, every stream: the overlay, and with `inside` the chunk's earlier writes -> (B, 1, d)."""
         if self.mem.read_h > 1 and (code[0].ndim == 4 if isinstance(code, tuple) else code.ndim == 4):
+            if self.dm_zero:
+                if self.near is None and not self.mem.slow:
+                    return q.new_zeros(q.shape[0], q.shape[1], self.mem.o.out_features, dtype=self.mem.o.weight.dtype)
+                parts = [self.mem.nearby_now_heads(code, *self.near)] if self.near is not None else [q.new_zeros(*q.shape[:-1], self.st["dM"].shape[-1], dtype=self.st["dM"].dtype)]
+                return self.mem.out_heads(q, parts)
             parts = [self.mem.recall_heads(code, self.st["dM"])]
             if self.near is not None:
                 parts.append(self.mem.nearby_now_heads(code, *self.near))
             return self.mem.out_heads(q, parts)
         if self.near is None:
-            got = self.mem.read(q, code, self.st["dM"])
+            if self.dm_zero and not self.mem.slow:
+                got = q.new_zeros(q.shape[0], q.shape[1], self.mem.o.out_features, dtype=self.mem.o.weight.dtype)
+            else:
+                got = self.mem.read(q, code, self.st["dM"])
         else:
-            got = self.mem.out(q, [self.mem.recall(code, self.st["dM"]), self.mem.nearby_now(code, *self.near)])
+            if self.dm_zero:
+                got = self.mem.out(q, [self.mem.nearby_now(code, *self.near)])
+            else:
+                got = self.mem.out(q, [self.mem.recall(code, self.st["dM"]), self.mem.nearby_now(code, *self.near)])
         if self.mem.read_h > 1:
             q_ex, p_ex = [], []
             for qe, ze in self.mem.query_extra(h):
-                pe = [self.mem.recall(ze, self.st["dM"])]
+                pe = [] if self.dm_zero else [self.mem.recall(ze, self.st["dM"])]
                 if self.near is not None:
                     pe.append(self.mem.nearby_now(ze, *self.near))
+                if not pe:
+                    pe.append(qe.new_zeros(*qe.shape[:-1], self.st["dM"].shape[-1], dtype=self.st["dM"].dtype))
                 q_ex.append(qe)
                 p_ex.append(pe)
             got = got + self.mem.out_extra(q_ex, p_ex)
@@ -1264,28 +1368,41 @@ class Pending:
         """`read` for the streams `rows` alone (a pass that the others did not run): q, code theirs -> (len(rows), 1, d)."""
         mem = self.mem
         if mem.read_h > 1 and (code[0].ndim == 4 if isinstance(code, tuple) else code.ndim == 4):
+            if self.dm_zero:
+                if self.near is None and not mem.slow:
+                    return q.new_zeros(q.shape[0], q.shape[1], mem.o.out_features, dtype=mem.o.weight.dtype)
+                if self.near is not None:
+                    writes, weigh, err = self.near
+                    parts = [mem.nearby_now_heads(code, mem.each(writes, lambda part: part.index_select(0, rows)), weigh.index_select(0, rows), err.index_select(0, rows))]
+                else:
+                    parts = [q.new_zeros(*q.shape[:-1], self.st["dM"].shape[-1], dtype=self.st["dM"].dtype)]
+                return mem.out_heads(q, parts)
             parts = [mem.picked_heads(mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]]
             if self.near is not None:
                 writes, weigh, err = self.near
                 parts.append(mem.nearby_now_heads(code, mem.each(writes, lambda part: part.index_select(0, rows)), weigh.index_select(0, rows), err.index_select(0, rows)))
             return mem.out_heads(q, parts)
         if self.near is None:
-            got = mem.pick(q[:, 0], mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]
+            if self.dm_zero and not mem.slow:
+                got = q.new_zeros(q.shape[0], q.shape[1], mem.o.out_features, dtype=mem.o.weight.dtype)
+            else:
+                got = mem.pick(q[:, 0], mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]
         else:
             writes, weigh, err = self.near
             w_r = mem.each(writes, lambda part: part.index_select(0, rows))
             wg_r, er_r = weigh.index_select(0, rows), err.index_select(0, rows)
-            parts = [
-                mem.picked(mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None],
+            parts = ([] if self.dm_zero else [mem.picked(mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]]) + [
                 mem.nearby_now(code, w_r, wg_r, er_r),
             ]
             got = mem.out(q, parts)
         if mem.read_h > 1:
             q_ex, p_ex = [], []
             for qe, ze in mem.query_extra(h):
-                pe = [mem.picked(mem.each(ze, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]]
+                pe = [] if self.dm_zero else [mem.picked(mem.each(ze, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]]
                 if self.near is not None:
                     pe.append(mem.nearby_now(ze, w_r, wg_r, er_r))
+                if not pe:
+                    pe.append(qe.new_zeros(*qe.shape[:-1], self.st["dM"].shape[-1], dtype=self.st["dM"].dtype))
                 q_ex.append(qe)
                 p_ex.append(pe)
             got = got + mem.out_extra(q_ex, p_ex)
@@ -1301,7 +1418,8 @@ class Pending:
         v_f, g_f = mem.record(h, real)
         new = (shift(kq, q), tuple(map(shift, kz, code)) if isinstance(code, tuple) else shift(kz, code), v_f, g_f)
         if self.inside:  # the run's writes for its own tokens and the chunk's after it to read (`Overlay.near_run`)
-            st["near"], self.near = mem.near_run(st.get("near"), new[1], new[3], mem.miss(new[0], new[1], new[2], st["dM"]), self.C)
+            err = (new[2] if (self.dm_zero and not mem.slow) else mem.miss(new[0], new[1], new[2], st["dM"]))
+            st["near"], self.near = mem.near_run(st.get("near"), new[1], new[3], err, self.C)
         st["buf"].append(new)
         if mem.retro_d and self.overlay:
             if not st["retro_buf"]:
@@ -1313,20 +1431,33 @@ class Pending:
         """`read` for `file_run`'s run: the overlay, and with `inside` each token's chunk's writes before it -> (B, L, d)."""
         has_near = self.near is not None and self.st["near"][5] > 1  # (a chunk's first token alone reads nothing of it)
         if self.mem.read_h > 1 and (code[0].ndim == 4 if isinstance(code, tuple) else code.ndim == 4):
+            if self.dm_zero:
+                if not has_near and not self.mem.slow:
+                    return q.new_zeros(q.shape[0], q.shape[1], self.mem.o.out_features, dtype=self.mem.o.weight.dtype)
+                parts = [self.mem.nearby_run_heads(code, self.st["near"], *self.near)] if has_near else [q.new_zeros(*q.shape[:-1], self.st["dM"].shape[-1], dtype=self.st["dM"].dtype)]
+                return self.mem.out_heads(q, parts)
             parts = [self.mem.recall_heads(code, self.st["dM"])]
             if has_near:
                 parts.append(self.mem.nearby_run_heads(code, self.st["near"], *self.near))
             return self.mem.out_heads(q, parts)
         if has_near:
-            got = self.mem.out(q, [self.mem.recall(code, self.st["dM"]), self.mem.nearby_run(code, self.st["near"], *self.near)])
+            if self.dm_zero:
+                got = self.mem.out(q, [self.mem.nearby_run(code, self.st["near"], *self.near)])
+            else:
+                got = self.mem.out(q, [self.mem.recall(code, self.st["dM"]), self.mem.nearby_run(code, self.st["near"], *self.near)])
         else:
-            got = self.mem.read(q, code, self.st["dM"])
+            if self.dm_zero and not self.mem.slow:
+                got = q.new_zeros(q.shape[0], q.shape[1], self.mem.o.out_features, dtype=self.mem.o.weight.dtype)
+            else:
+                got = self.mem.read(q, code, self.st["dM"])
         if self.mem.read_h > 1:
             q_ex, p_ex = [], []
             for qe, ze in self.mem.query_extra(h):
-                pe = [self.mem.recall(ze, self.st["dM"])]
+                pe = [] if self.dm_zero else [self.mem.recall(ze, self.st["dM"])]
                 if has_near:
                     pe.append(self.mem.nearby_run(ze, self.st["near"], *self.near))
+                if not pe:
+                    pe.append(qe.new_zeros(*qe.shape[:-1], self.st["dM"].shape[-1], dtype=self.st["dM"].dtype))
                 q_ex.append(qe)
                 p_ex.append(pe)
             got = got + self.mem.out_extra(q_ex, p_ex)
@@ -1351,6 +1482,7 @@ class Pending:
             if self.mem.chunk_gamma != 1.0:
                 st["dM"] = st["dM"] * self.mem.chunk_gamma
             st["dM"] = self.mem.consolidate(st["dM"], kq, kz, v, g)
+            st.pop("_dM_zero_ref", None)
         st["buf"], st["near"] = [], None
         if self.mem.retro_d:
             st["retro_buf"] = []
@@ -1358,6 +1490,69 @@ class Pending:
             if st["retro_n"] == 2 * self.C:
                 st["retro_kv"][:, :, :self.C] = st["retro_kv"][:, :, self.C:]
                 st["retro_n"] = self.C
+
+    def end_rows(self, done_c, done_t):
+        """Per-stream chunk-end consolidation for ragged batched decoding: folds only streams `done_c` whose chunk ended."""
+        st, C = self.st, self.C
+        if self.overlay:
+            br = st["buf_rag"]
+            kq = br[0].index_select(0, done_t)
+            kz = (br[1].index_select(0, done_t), br[2].index_select(0, done_t)) if br[1] is not None else br[2].index_select(0, done_t)
+            v = br[3].index_select(0, done_t)
+            g = br[4].index_select(0, done_t)
+            if self.mem.retro_d:
+                rb = st["retro_buf_rag"]
+                pos_cpu = st["_pos_cpu"]
+                rn_cpu = st["_retro_n_cpu"]
+                groups = {}
+                for loc, i in enumerate(done_c):
+                    groups.setdefault((pos_cpu[i] - C, rn_cpu[i]), []).append((loc, i))
+                kq_r_all = v_r_all = g_r_all = None
+                kzi_r_all = kzv_r_all = None
+                for (rpos, rn), pairs in groups.items():
+                    locs = [p[0] for p in pairs]
+                    rows_g = [p[1] for p in pairs]
+                    rg_t = torch.tensor(rows_g, dtype=torch.long, device=done_t.device)
+                    h_c, v_c, r_c = rb[0].index_select(0, rg_t), rb[1].index_select(0, rg_t), rb[2].index_select(0, rg_t)
+                    cis_r = rope(rpos, C, self.mem.retro_d, h_c.device, grown=True)
+                    kv_g = st["retro_kv"].index_select(0, rg_t)
+                    (rq, rz, rv, rg), rn_new = self.mem.retro_step(h_c, v_c, r_c, cis_r, kv_g, rn)
+                    if rn_new == 2 * C:
+                        kv_g[:, :, :C] = kv_g[:, :, C:]
+                        rn_new = C
+                    st["retro_kv"].index_copy_(0, rg_t, kv_g)
+                    for i in rows_g:
+                        rn_cpu[i] = rn_new
+                    if kq_r_all is None:
+                        K_d = len(done_c)
+                        kq_r_all = rq.new_empty(K_d, *rq.shape[1:])
+                        v_r_all = rv.new_empty(K_d, *rv.shape[1:])
+                        g_r_all = rg.new_empty(K_d, *rg.shape[1:])
+                        if isinstance(rz, tuple):
+                            kzi_r_all = rz[0].new_empty(K_d, *rz[0].shape[1:])
+                            kzv_r_all = rz[1].new_empty(K_d, *rz[1].shape[1:])
+                        else:
+                            kzv_r_all = rz.new_empty(K_d, *rz.shape[1:])
+                    loc_t = torch.tensor(locs, dtype=torch.long, device=done_t.device)
+                    kq_r_all.index_copy_(0, loc_t, rq)
+                    v_r_all.index_copy_(0, loc_t, rv)
+                    g_r_all.index_copy_(0, loc_t, rg)
+                    if kzi_r_all is not None:
+                        kzi_r_all.index_copy_(0, loc_t, rz[0])
+                        kzv_r_all.index_copy_(0, loc_t, rz[1])
+                    else:
+                        kzv_r_all.index_copy_(0, loc_t, rz)
+                rz_all = (kzi_r_all, kzv_r_all) if kzi_r_all is not None else kzv_r_all
+                kq, kz, v, g = self.mem.join_writes((kq, kz, v, g), (kq_r_all, rz_all, v_r_all, g_r_all), dim=1)
+            dM_sub = st["dM"].index_select(0, done_t)
+            if self.mem.chunk_gamma != 1.0:
+                dM_sub = dM_sub * self.mem.chunk_gamma
+            st["dM"].index_copy_(0, done_t, self.mem.consolidate(dM_sub, kq, kz, v, g))
+            st.pop("_dM_zero_ref", None)
+        if st.get("near") is not None:
+            near = st["near"]
+            for j in range(5):
+                near[j][done_t] = 0
 
 
 def _dup_waves_spec(lb_list):
@@ -1835,9 +2030,20 @@ class LexEntOverlay(nn.Module):
         """Streaming `step` (tok: (B,), x_pre: (B, 1, d)) or `prefill` (tok: (B, L), x_pre: (B, L, d)).
         Zero GPU launches on chunks 0..1 (`not st['lex_has']`); fused 1-launch Triton read on CUDA fp32 inference."""
         id0 = tok.unsqueeze(1) if tok.ndim == 1 else tok
-        st["lex_buf"].append((id0, x_pre))
-        if not st["lex_has"]:
-            return x_pre
+        rag = isinstance(st.get("pos"), torch.Tensor)
+        if rag:
+            lb = st["lex_buf_rag"]
+            C_loc = lb[0].shape[1]
+            c_b = st["pos"] % C_loc
+            b_all = torch.arange(id0.shape[0], device=id0.device)
+            lb[0][b_all, c_b] = id0[:, 0]
+            lb[1][b_all, c_b] = x_pre[:, 0]
+            if not st.get("_lex_has_any", False):
+                return x_pre
+        else:
+            st["lex_buf"].append((id0, x_pre))
+            if not st["lex_has"]:
+                return x_pre
         dM = st["lex_dM"]
         acc = dM.dtype
         lk = _lex_kernels() if (dM.is_cuda and acc == torch.float32 and not torch.is_grad_enabled()) else None
@@ -1852,7 +2058,38 @@ class LexEntOverlay(nn.Module):
                         * lv0.unsqueeze(-1)).sum(dim=2)
                 out = got0 * self._is_key(id0)[..., None].to(acc)
             delta = self.o_ent(out.to(self.o_ent.weight.dtype))
+            if rag:
+                delta = delta * st["lex_has"][:, None, None].to(delta.dtype)
             return x_pre + delta.to(x_pre.dtype)
+
+    def end_rows(self, st, done_t):
+        """Per-stream chunk-end consolidation for ragged batched decoding."""
+        lb = st["lex_buf_rag"]
+        id0 = lb[0].index_select(0, done_t)
+        x_chunk = lb[1].index_select(0, done_t)
+        id1 = torch.cat((st["lex_prev"].index_select(0, done_t).unsqueeze(1), id0[:, :-1]), dim=1)
+        st["lex_prev"].index_copy_(0, done_t, id0[:, -1])
+        pend_has, p_id0, p_id1, p_x = st["lex_pend_rag"]
+        sub_loc = pend_has.index_select(0, done_t).nonzero()[:, 0]
+        if len(sub_loc):
+            sub = done_t.index_select(0, sub_loc)
+            acc = st["lex_dM"].dtype
+            with torch.autocast("cuda", enabled=False):
+                v0, g0_raw, v1, g1_raw = self._project_writes(p_x.index_select(0, sub), acc)
+                st["lex_dM"].index_copy_(
+                    0, sub,
+                    self._consolidate_chunk(
+                        st["lex_dM"].index_select(0, sub),
+                        p_id0.index_select(0, sub), p_id1.index_select(0, sub),
+                        v0, g0_raw, v1, g1_raw,
+                    ),
+                )
+            st["lex_has"].index_fill_(0, sub, True)
+            st["_lex_has_any"] = True
+        pend_has.index_fill_(0, done_t, True)
+        p_id0.index_copy_(0, done_t, id0)
+        p_id1.index_copy_(0, done_t, id1)
+        p_x.index_copy_(0, done_t, x_chunk)
 
     def end(self, st):
         """Chunk-end consolidation for streaming `step` / `prefill`: computes `id1` once per chunk, folds previous chunk

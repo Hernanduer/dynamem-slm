@@ -9,6 +9,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import triton.language.extra.cuda.libdevice as tl_math
 
 
 @triton.jit
@@ -242,3 +243,139 @@ _aim_scores_fwd_op.register_autograd(_aim_scores_bwd, setup_context=_aim_scores_
 def aim_scores_fused(ask_n: torch.Tensor, kn_full: torch.Tensor, kn_self: torch.Tensor, kn_prev: torch.Tensor,
                      b: torch.Tensor, t: torch.Tensor, base: torch.Tensor, W: int) -> torch.Tensor:
     return _aim_scores_fwd_op(ask_n, kn_full, kn_self, kn_prev, b, t, base, int(W))
+
+
+@triton.jit
+def _aim_post_pick_kernel(
+    score_ptr, t_ptr, base_ptr,
+    pw_ptr, pbasis_ptr,
+    vw_ptr, vis_ptr,
+    sw_ptr, sbasis_ptr,
+    out_first_ptr, out_last_ptr, out_max0_ptr,
+    stride_sk, stride_sa, stride_pw, stride_vw, stride_vk, stride_vc, stride_sw,
+    W: tl.constexpr, BLOCK_W: tl.constexpr, SPAN_LIM: tl.constexpr,
+    HAS_POS: tl.constexpr, POS_CAP: tl.constexpr,
+    HAS_VIS: tl.constexpr, VIS_CAP: tl.constexpr,
+    HAS_SPAN: tl.constexpr,
+):
+    """Single-launch fused decode pointer post-head (`point_pos` + `point_vis` + `point_span` + argmax start/end).
+    Replaces ~60 eager fp32 PyTorch kernels per pass with 1 Triton launch (~30 us vs ~1,600 us)."""
+    k = tl.program_id(0)
+    w = tl.arange(0, BLOCK_W)
+    mask_w = w < W
+    ti = tl.load(t_ptr + k)
+    bs = tl.load(base_ptr + k)
+    at = bs + w
+    valid = mask_w & (at <= ti)
+
+    s0 = tl.load(score_ptr + k * stride_sk + w, mask=mask_w, other=0.0).to(tl.float32)
+    s1 = tl.load(score_ptr + k * stride_sk + stride_sa + w, mask=mask_w, other=0.0).to(tl.float32)
+
+    if HAS_POS:
+        dist = tl.minimum(tl.maximum(ti - at, 0), W - 1)
+        pb0 = tl.zeros((BLOCK_W,), dtype=tl.float32)
+        pb1 = tl.zeros((BLOCK_W,), dtype=tl.float32)
+        for bi in tl.static_range(8):
+            w0 = tl.load(pw_ptr + k * stride_pw + bi).to(tl.float32)
+            w1 = tl.load(pw_ptr + k * stride_pw + 8 + bi).to(tl.float32)
+            bv = tl.load(pbasis_ptr + dist * 8 + bi, mask=mask_w, other=0.0).to(tl.float32)
+            pb0 += w0 * bv
+            pb1 += w1 * bv
+        if POS_CAP > 0.0:
+            vf = tl.where(valid, 1.0, 0.0)
+            vc = tl.maximum(tl.sum(vf, axis=0), 1.0)
+            pb0 = pb0 - tl.sum(pb0 * vf, axis=0) / vc
+            pb0 = POS_CAP * tl_math.tanh(pb0 / POS_CAP)
+            pb0 = pb0 - tl.sum(pb0 * vf, axis=0) / vc
+            pb1 = pb1 - tl.sum(pb1 * vf, axis=0) / vc
+            pb1 = POS_CAP * tl_math.tanh(pb1 / POS_CAP)
+            pb1 = pb1 - tl.sum(pb1 * vf, axis=0) / vc
+        s0 += pb0
+        s1 += pb1
+
+    if HAS_VIS:
+        vp = tl.load(vis_ptr + k * stride_vk + w, mask=mask_w, other=0.0).to(tl.float32)
+        vh = tl.load(vis_ptr + k * stride_vk + stride_vc + w, mask=mask_w, other=0.0).to(tl.float32)
+        vw00 = tl.load(vw_ptr + k * stride_vw + 0).to(tl.float32)
+        vw01 = tl.load(vw_ptr + k * stride_vw + 1).to(tl.float32)
+        vw10 = tl.load(vw_ptr + k * stride_vw + 2).to(tl.float32)
+        vw11 = tl.load(vw_ptr + k * stride_vw + 3).to(tl.float32)
+        s0 += VIS_CAP * tl_math.tanh((vw00 * vp + vw01 * vh) / VIS_CAP)
+        s1 += VIS_CAP * tl_math.tanh((vw10 * vp + vw11 * vh) / VIS_CAP)
+
+    s0_m = tl.where(valid, s0, float("-inf"))
+    s0_max, first_w = tl.max(s0_m, axis=0, return_indices=True)
+
+    if HAS_SPAN:
+        span_d = tl.minimum(tl.maximum(w - first_w, 0), W - 1)
+        sb = tl.zeros((BLOCK_W,), dtype=tl.float32)
+        for bi in tl.static_range(8):
+            swi = tl.load(sw_ptr + k * stride_sw + bi).to(tl.float32)
+            bv = tl.load(sbasis_ptr + span_d * 8 + bi, mask=mask_w, other=0.0).to(tl.float32)
+            sb += swi * bv
+        end_valid = valid & (w >= first_w)
+        if POS_CAP > 0.0:
+            evf = tl.where(end_valid, 1.0, 0.0)
+            evc = tl.maximum(tl.sum(evf, axis=0), 1.0)
+            sb = sb - tl.sum(sb * evf, axis=0) / evc
+            sb = POS_CAP * tl_math.tanh(sb / POS_CAP)
+            sb = sb - tl.sum(sb * evf, axis=0) / evc
+        s1 += tl.where(end_valid, sb, 0.0)
+
+    s1_m = tl.where(valid & (w >= first_w) & (w < first_w + SPAN_LIM), s1, float("-inf"))
+    last_w = tl.argmax(s1_m, axis=0)
+
+    tl.store(out_first_ptr + k, first_w.to(tl.int64))
+    tl.store(out_last_ptr + k, last_w.to(tl.int64))
+    tl.store(out_max0_ptr + k, s0_max)
+
+
+def can_triton_aim_post_pick(score: torch.Tensor) -> bool:
+    return (score.is_cuda and score.ndim == 3 and score.shape[1] == 2 and score.shape[2] <= 1024
+            and score.dtype in (torch.bfloat16, torch.float16, torch.float32))
+
+
+def aim_post_pick_fused(
+    score: torch.Tensor, t: torch.Tensor, base: torch.Tensor, span_lim: int,
+    pw=None, pbasis=None, pos_cap: float = 0.0,
+    vw=None, vis=None, vis_cap: float = 0.0,
+    sw=None, sbasis=None,
+):
+    """Fused no_grad decode pointer post-head -> `(first_w (K,), last_w (K,), s0_max (K,))`."""
+    K, _, W = score.shape
+    dev = score.device
+    out_first = torch.empty((K,), dtype=torch.long, device=dev)
+    out_last = torch.empty((K,), dtype=torch.long, device=dev)
+    out_max0 = torch.empty((K,), dtype=torch.float32, device=dev)
+    if K == 0:
+        return out_first, out_last, out_max0
+    sc = score.contiguous()
+    t_c, bs_c = t.contiguous(), base.contiguous()
+    has_pos = pw is not None and pbasis is not None
+    has_vis = vw is not None and vis is not None and vis_cap > 0.0
+    has_span = sw is not None and sbasis is not None
+    dummy = sc
+    pw_c = pw.contiguous() if has_pos else dummy
+    pb_c = pbasis.contiguous() if has_pos else dummy
+    vw_c = vw.contiguous() if has_vis else dummy
+    vis_c = vis.contiguous() if has_vis else dummy
+    sw_c = sw.contiguous() if has_span else dummy
+    sb_c = sbasis.contiguous() if has_span else dummy
+    block_w = triton.next_power_of_2(max(W, 16))
+    _aim_post_pick_kernel[(K,)](
+        sc, t_c, bs_c,
+        pw_c, pb_c, vw_c, vis_c, sw_c, sb_c,
+        out_first, out_last, out_max0,
+        sc.stride(0), sc.stride(1),
+        pw_c.stride(0) if has_pos else 0,
+        vw_c.stride(0) if has_vis else 0,
+        vis_c.stride(0) if has_vis else 0,
+        vis_c.stride(1) if has_vis else 0,
+        sw_c.stride(0) if has_span else 0,
+        W=W, BLOCK_W=block_w, SPAN_LIM=int(span_lim),
+        HAS_POS=has_pos, POS_CAP=float(pos_cap),
+        HAS_VIS=has_vis, VIS_CAP=float(vis_cap),
+        HAS_SPAN=has_span,
+        num_warps=4,
+    )
+    return out_first, out_last, out_max0

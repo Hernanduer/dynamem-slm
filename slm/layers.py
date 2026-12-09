@@ -368,7 +368,7 @@ class Block(nn.Module):
         """The MLP of `finish`, with its residual: x is the state after the attention's projection was added."""
         return x + self.out(self.act(self.fc(self.n2(x))))
 
-    def step(self, x, cis, add, v0=None, keep_v=False, canon_buf=None):
+    def step(self, x, cis, add, v0=None, keep_v=False, canon_buf=None, attn_mask=None):
         """One new token per stream. add: given the token's keys|values (B, g, 1, 2 * hd), files
         them in the window and returns those of every token it attends to, itself last.
         A run of n tokens a stream (`SLM.prefill`) the same way: their keys|values (B, g, n, 2 * hd) filed, and each token
@@ -387,6 +387,6 @@ class Block(nn.Module):
         q, new, gate = self.qkv_gate(x, cis, v0)
         k, v = add(new).chunk(2, -1)
         n = q.shape[2]
-        mask = causal_lower_right(n, k.shape[2]) if n > 1 else None
+        mask = causal_lower_right(n, k.shape[2]) if n > 1 else attn_mask
         out = self.finish(x, F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=self.g != self.h), gate)
         return (out, new[..., self.hd:]) if keep_v else out

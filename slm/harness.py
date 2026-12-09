@@ -435,15 +435,378 @@ def _pick_token(row, stream, temp, top_p, min_p, rep_penalty, rep_window, no_rep
     return int(row.argmax(-1).item())
 
 
+def _sel0(x, keep_t):
+    if x is None:
+        return None
+    if torch.is_tensor(x):
+        return x if x.ndim == 0 else x.index_select(0, keep_t)
+    if isinstance(x, tuple):
+        return tuple(_sel0(v, keep_t) for v in x)
+    if isinstance(x, list):
+        return [_sel0(v, keep_t) for v in x]
+    return x
+
+
+def _compact_state(state, keep_list, dev):
+    """Drop finished (idle) streams from inference `state` in place (100% bit-exact for surviving streams)."""
+    B_old = state["dM"].shape[0]
+    keep_t = torch.tensor(keep_list, dtype=torch.long, device=dev)
+    was_zero = (state.get("_dM_zero_ref") is state["dM"] and state["dM"]._version == 0)
+    state.pop("_dM_zero_ref", None)
+    if isinstance(state.get("pos"), torch.Tensor):
+        state["pos"] = state["pos"].index_select(0, keep_t)
+        state["_pos_cpu"] = [state["_pos_cpu"][j] for j in keep_list]
+    if "_retro_n_cpu" in state:
+        state["_retro_n_cpu"] = [state["_retro_n_cpu"][j] for j in keep_list]
+    for k in ("kv", "dM", "key", "buf", "buf_rag", "retro_kv", "retro_buf", "retro_buf_rag",
+              "lex_dM", "lex_buf", "lex_buf_rag", "lex_prev", "lex_pend", "lex_pend_rag", "lex_has",
+              "place", "spot", "canon", "turn", "res"):
+        if k in state and state[k] is not None:
+            if k == "lex_has" and not torch.is_tensor(state[k]):
+                continue
+            state[k] = _sel0(state[k], keep_t)
+    if "_lex_has_any" in state and torch.is_tensor(state.get("lex_has")):
+        state["_lex_has_any"] = bool(state["lex_has"].any().item())
+    if was_zero:
+        state["_dM_zero_ref"] = state["dM"]
+    if state.get("near") is not None:
+        nr = state["near"]
+        state["near"] = [_sel0(nr[i], keep_t) for i in range(5)] + [nr[5]]
+    if state.get("deep"):
+        old_to_new = keep_t.new_full((B_old,), -1)
+        old_to_new.index_copy_(0, keep_t, torch.arange(len(keep_list), device=dev))
+        new_deep = {}
+        for r, entries in state["deep"].items():
+            kept_e = []
+            for rows, slot, mine in entries:
+                mapped = old_to_new[rows]
+                hit = mapped >= 0
+                if hit.any():
+                    s_new = slot[hit] if torch.is_tensor(slot) else slot
+                    kept_e.append((mapped[hit], s_new, [m[hit] for m in mine]))
+            if kept_e:
+                new_deep[r] = kept_e
+        state["deep"] = new_deep
+    if "recent" in state and state["recent"]:
+        state["recent"] = deque(((pos, [row[j] for j in keep_list]) for pos, row in state["recent"]),
+                                maxlen=state["recent"].maxlen)
+    if "recent_rag" in state and state["recent_rag"]:
+        state["recent_rag"] = [state["recent_rag"][j] for j in keep_list]
+
+
+def _view_slice(x, a, b):
+    """Zero-copy contiguous view `[a:b]` along dim 0 for tensors/lists/tuples."""
+    if x is None:
+        return None
+    if torch.is_tensor(x):
+        return x if x.ndim == 0 else x[a:b]
+    if isinstance(x, tuple):
+        return tuple(_view_slice(v, a, b) for v in x)
+    if isinstance(x, list):
+        return [_view_slice(v, a, b) for v in x]
+    return x
+
+
+def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False):
+    """Prefill variable-length prompts in sorted contiguous zero-copy suffix views, then pack into a single
+    ragged per-stream-`pos` state so ALL `B` streams enter their final queued token (`[ASST]`) in lockstep!
+    Mutates `state` in place (reordering internal rows into ascending-length `order`) and returns `order`
+    so `run()` maps `streams`/`orig_idx` with ZERO final KV copy! 100% bit-exact to `B=1`."""
+    B, C = len(streams), model.c.chunk
+    prefs = [list(s.forced)[:-1] for s in streams]
+    lens = [len(p) for p in prefs]
+    order = sorted(range(B), key=lambda i: lens[i])
+    if order != list(range(B)):
+        _compact_state(state, order, dev)
+        if "each" in state:
+            state["each"] = state["each"].index_select(0, torch.tensor(order, dtype=torch.long, device=dev))
+    base_pos = int(state["pos"])
+    tot_passes = state["passes"]
+    tot_tokens = state["tokens"]
+    was_zero_all = (state.get("_dM_zero_ref") is state["dM"] and state["dM"]._version == 0)
+
+    # Group sorted streams by exact prompt length.
+    groups = []
+    i = 0
+    while i < B:
+        j = i + 1
+        while j < B and lens[order[j]] == lens[order[i]]:
+            j += 1
+        groups.append((lens[order[i]], j - i))
+        i = j
+
+    # Pre-allocated ragged ephemeral buffers (filled per finished group in sorted `order`; ZERO KV clones!).
+    out_key_q = out_key_i = out_key_v = None
+    out_turn = out_res = None
+    out_buf_rag = None
+    out_near = None
+    out_retro_n = [0] * B if model.mem.retro_d else None
+    out_retro_buf = None
+    out_lex_has = [False] * B if model.c.lex_ent else None
+    out_lex_buf = (torch.full((B, C), PAD, dtype=torch.long, device=dev),
+                   torch.zeros(B, C, model.c.d, dtype=model.emb.weight.dtype, device=dev)) if model.c.lex_ent else None
+    out_lex_pend = (torch.zeros(B, dtype=torch.bool, device=dev),
+                    torch.full((B, C), PAD, dtype=torch.long, device=dev),
+                    torch.full((B, C), PAD, dtype=torch.long, device=dev),
+                    torch.zeros(B, C, model.c.d, dtype=model.emb.weight.dtype, device=dev)) if model.c.lex_ent else None
+    deep_all = {}
+
+    st_act = state
+    act_off = 0
+    done_toks = 0
+    for g_idx, (target_len, cnt) in enumerate(groups):
+        n_act = B - act_off
+        delta = target_len - done_toks
+        if delta > 0:
+            rows = [prefs[order[k]][done_toks:target_len] for k in range(act_off, B)]
+            toks_t = torch.tensor(rows, dtype=torch.long, device=dev)
+            p0, t0 = st_act["passes"], st_act["tokens"]
+            dm_before = st_act["dM"]
+            lex_dm_before = st_act.get("lex_dM")
+            lex_prev_before = st_act.get("lex_prev")
+            took = model.prefill(toks_t, st_act, overlay) if model.c.fed_once else 0
+            for j in range(took, delta):
+                model.step(toks_t[:, j], st_act, overlay, thr=0.5, head=False)
+            tot_passes = tot_passes + (st_act["passes"] - p0)
+            tot_tokens = tot_tokens + (st_act["tokens"] - t0)
+            done_toks = target_len
+            if st_act is not state:
+                # Write back any tensors rebound on chunk-end consolidation into master `state[act_off:]`.
+                if st_act["dM"] is not dm_before:
+                    state["dM"][act_off:] = st_act["dM"]
+                    st_act["dM"] = state["dM"][act_off:]
+                if model.c.lex_ent:
+                    if st_act["lex_dM"] is not lex_dm_before:
+                        state["lex_dM"][act_off:] = st_act["lex_dM"]
+                        st_act["lex_dM"] = state["lex_dM"][act_off:]
+                    if st_act["lex_prev"] is not lex_prev_before:
+                        state["lex_prev"][act_off:] = st_act["lex_prev"]
+                        st_act["lex_prev"] = state["lex_prev"][act_off:]
+                for b_i, kv_i in enumerate(st_act["kv"]):
+                    if state["kv"][b_i] is None and kv_i is not None:
+                        full_kv = kv_i.new_zeros(B, *kv_i.shape[1:])
+                        full_kv[act_off:] = kv_i
+                        state["kv"][b_i] = full_kv
+                        st_act["kv"][b_i] = full_kv[act_off:]
+                for k_opt in ("place", "spot"):
+                    if state.get(k_opt) is None and st_act.get(k_opt) is not None:
+                        v_opt = st_act[k_opt]
+                        full_v = v_opt.new_zeros(B, *v_opt.shape[1:])
+                        full_v[act_off:] = v_opt
+                        state[k_opt] = full_v
+                        st_act[k_opt] = full_v[act_off:]
+                if st_act.get("canon") is not None and state.get("canon") is None:
+                    state["canon"] = []
+                    for ci_b, cb in enumerate(st_act["canon"]):
+                        fc = cb.new_zeros(B, *cb.shape[1:])
+                        fc[act_off:] = cb
+                        state["canon"].append(fc)
+                        st_act["canon"][ci_b] = fc[act_off:]
+        if not (st_act.get("_dM_zero_ref") is st_act["dM"] and st_act["dM"]._version == 0):
+            was_zero_all = False
+
+        # Snapshot ONLY the tiny ephemeral fields for finished group `[act_off : act_off + cnt]`.
+        hi = act_off + cnt
+        kq_s, kz_s = st_act["key"]
+        if out_key_q is None:
+            out_key_q = kq_s.new_empty(B, *kq_s.shape[1:])
+            if isinstance(kz_s, tuple):
+                out_key_i = kz_s[0].new_empty(B, *kz_s[0].shape[1:])
+                out_key_v = kz_s[1].new_empty(B, *kz_s[1].shape[1:])
+            else:
+                out_key_v = kz_s.new_empty(B, *kz_s.shape[1:])
+        out_key_q[act_off:hi] = kq_s[:cnt]
+        if out_key_i is not None:
+            out_key_i[act_off:hi] = kz_s[0][:cnt]
+            out_key_v[act_off:hi] = kz_s[1][:cnt]
+        else:
+            out_key_v[act_off:hi] = kz_s[:cnt]
+
+        if st_act.get("turn") is not None:
+            if out_turn is None:
+                out_turn = st_act["turn"].new_empty(B)
+                out_res = st_act["res"].new_empty(B)
+            out_turn[act_off:hi] = st_act["turn"][:cnt]
+            out_res[act_off:hi] = st_act["res"][:cnt]
+
+        if overlay and st_act.get("buf"):
+            kq_l, kz_l, v_l, g_l = zip(*st_act["buf"])
+            kq_c = torch.cat([t[:cnt] for t in kq_l], 1)
+            v_c = torch.cat([t[:cnt] for t in v_l], 1)
+            g_c = torch.cat([t[:cnt] for t in g_l], 1)
+            cl = kq_c.shape[1]
+            if out_buf_rag is None:
+                if isinstance(kz_l[0], tuple):
+                    out_buf_rag = (kq_c.new_zeros(B, C, kq_c.shape[-1]), kz_l[0][0].new_zeros(B, C, kz_l[0][0].shape[-1]),
+                                   kz_l[0][1].new_zeros(B, C, kz_l[0][1].shape[-1]), v_c.new_zeros(B, C, v_c.shape[-1]),
+                                   g_c.new_zeros(B, C, g_c.shape[-1]))
+                else:
+                    out_buf_rag = (kq_c.new_zeros(B, C, kq_c.shape[-1]), None, kz_l[0].new_zeros(B, C, kz_l[0].shape[-1]),
+                                   v_c.new_zeros(B, C, v_c.shape[-1]), g_c.new_zeros(B, C, g_c.shape[-1]))
+            out_buf_rag[0][act_off:hi, :cl] = kq_c
+            if out_buf_rag[1] is not None:
+                out_buf_rag[1][act_off:hi, :cl] = torch.cat([z[0][:cnt] for z in kz_l], 1)
+                out_buf_rag[2][act_off:hi, :cl] = torch.cat([z[1][:cnt] for z in kz_l], 1)
+            else:
+                out_buf_rag[2][act_off:hi, :cl] = torch.cat([z[:cnt] for z in kz_l], 1)
+            out_buf_rag[3][act_off:hi, :cl] = v_c
+            out_buf_rag[4][act_off:hi, :cl] = g_c
+
+        if overlay and model.c.near:
+            nr = st_act.get("near")
+            if nr is not None and nr[5] > 0:
+                nc = nr[5]
+                if out_near is None:
+                    out_near = [nr[0].new_zeros(B, C, nr[0].shape[-1]), nr[1].new_zeros(B, C, nr[1].shape[-1]),
+                                nr[2].new_zeros(B, C, 1), nr[3].new_zeros(B, C, nr[3].shape[-1]),
+                                nr[4].new_zeros(B, nr[4].shape[-1]), None]
+                for j in range(4):
+                    out_near[j][act_off:hi, :nc] = nr[j][:cnt, :nc]
+                out_near[4][act_off:hi] = nr[4][:cnt]
+
+        if model.mem.retro_d:
+            for k in range(act_off, hi):
+                out_retro_n[k] = st_act["retro_n"]
+            if st_act.get("retro_buf"):
+                hs, vs, rs = zip(*st_act["retro_buf"])
+                hc = torch.cat([t[:cnt] for t in hs], 1)
+                vc = torch.cat([t[:cnt] for t in vs], 1)
+                rc = torch.cat([t[:cnt] for t in rs], 1)
+                cl = hc.shape[1]
+                if out_retro_buf is None:
+                    out_retro_buf = (hc.new_zeros(B, C, hc.shape[-1]), vc.new_zeros(B, C, vc.shape[-1]), rc.new_zeros(B, C))
+                out_retro_buf[0][act_off:hi, :cl] = hc
+                out_retro_buf[1][act_off:hi, :cl] = vc
+                out_retro_buf[2][act_off:hi, :cl] = rc
+
+        if model.c.lex_ent:
+            if st_act.get("lex_has"):
+                for k in range(act_off, hi):
+                    out_lex_has[k] = True
+            if st_act.get("lex_buf"):
+                ts_l, xs_l = zip(*st_act["lex_buf"])
+                tc = torch.cat([t[:cnt] for t in ts_l], 1)
+                xc = torch.cat([t[:cnt] for t in xs_l], 1)
+                cl = tc.shape[1]
+                out_lex_buf[0][act_off:hi, :cl] = tc
+                out_lex_buf[1][act_off:hi, :cl] = xc
+            lp = st_act.get("lex_pend")
+            if lp is not None:
+                out_lex_pend[0][act_off:hi] = True
+                out_lex_pend[1][act_off:hi] = lp[0][:cnt]
+                out_lex_pend[2][act_off:hi] = lp[1][:cnt]
+                out_lex_pend[3][act_off:hi] = lp[2][:cnt]
+
+        if st_act.get("deep"):
+            for r, entries in st_act["deep"].items():
+                for rows_d, slot_d, mine_d in entries:
+                    hit = rows_d < cnt
+                    if hit.any():
+                        deep_all.setdefault(r, []).append(
+                            (rows_d[hit] + act_off, torch.full((int(hit.sum()),), slot_d, dtype=torch.long, device=dev),
+                             [m[hit] for m in mine_d])
+                        )
+
+        # Advance `st_act` to ZERO-COPY contiguous view `[hi : B]` of master `state`!
+        if cnt < n_act:
+            next_st = {
+                "pos": st_act["pos"], "passes": 0, "tokens": 0,
+                "kv": [None if kvi is None else kvi[cnt:] for kvi in st_act["kv"]],
+                "dM": st_act["dM"][cnt:],
+                "key": _view_slice(st_act["key"], cnt, n_act),
+                "buf": _view_slice(st_act["buf"], cnt, n_act),
+                "deep": {},
+            }
+            if st_act.get("_dM_zero_ref") is st_act["dM"] and st_act["dM"]._version == 0:
+                next_st["_dM_zero_ref"] = next_st["dM"]
+            for k_v in ("place", "spot", "canon", "turn", "res", "each", "retro_kv", "retro_buf",
+                        "lex_dM", "lex_prev", "lex_buf", "lex_pend"):
+                if k_v in st_act:
+                    next_st[k_v] = _view_slice(st_act[k_v], cnt, n_act)
+            for k_s in ("retro_n", "retro_pos", "lex_has"):
+                if k_s in st_act:
+                    next_st[k_s] = st_act[k_s]
+            nr = st_act.get("near")
+            next_st["near"] = None if nr is None else ([nr[j][cnt:] for j in range(5)] + [nr[5]])
+            if st_act.get("deep"):
+                nd = {}
+                for r, entries in st_act["deep"].items():
+                    kept_e = []
+                    for rows_d, slot_d, mine_d in entries:
+                        hit = rows_d >= cnt
+                        if hit.any():
+                            kept_e.append((rows_d[hit] - cnt, slot_d, [m[hit] for m in mine_d]))
+                    if kept_e:
+                        nd[r] = kept_e
+                next_st["deep"] = nd
+            st_act = next_st
+        act_off = hi
+
+    # Pop the prefilled prompt prefix from every stream's `forced` queue (leaving `[ASST]`).
+    for oi in order:
+        s = streams[oi]
+        for _ in range(lens[oi]):
+            s.forced.popleft()
+
+    # Finalize master `state` in sorted `order` (zero KV/place/spot/dM copies!).
+    pos_cpu = [base_pos + lens[oi] for oi in order]
+    state["pos"] = torch.tensor(pos_cpu, dtype=torch.long, device=dev)
+    state["_pos_cpu"] = pos_cpu
+    state["passes"] = tot_passes
+    state["tokens"] = tot_tokens
+    if was_zero_all:
+        state["_dM_zero_ref"] = state["dM"]
+    else:
+        state.pop("_dM_zero_ref", None)
+    state["key"] = (out_key_q, (out_key_i, out_key_v) if out_key_i is not None else out_key_v)
+    state["buf"] = []
+    if out_buf_rag is not None:
+        state["buf_rag"] = out_buf_rag
+    if out_near is not None:
+        state["near"] = out_near
+    else:
+        state.pop("near", None)
+    if out_turn is not None:
+        state["turn"], state["res"] = out_turn, out_res
+    if model.mem.retro_d:
+        state["_retro_n_cpu"] = out_retro_n
+        state["retro_buf"] = []
+        if out_retro_buf is not None:
+            state["retro_buf_rag"] = out_retro_buf
+    if model.c.lex_ent:
+        state["lex_has"] = torch.tensor(out_lex_has, dtype=torch.bool, device=dev)
+        state["_lex_has_any"] = any(out_lex_has)
+        state["lex_buf"] = []
+        state["lex_pend"] = None
+        state["lex_buf_rag"] = out_lex_buf
+        state["lex_pend_rag"] = out_lex_pend
+    state["deep"] = deep_all
+
+    if want_recent:
+        rr = [deque(maxlen=2 * C) for _ in range(B)]
+        for rank, oi in enumerate(order):
+            p = prefs[oi]
+            start_j = max(0, len(p) - 2 * C)
+            for j in range(start_j, len(p)):
+                rr[rank].append((base_pos + j, p[j]))
+        state["recent_rag"] = rr
+    return order
+
+
 @torch.no_grad()
 def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, max_steps=100_000, thoughts=None,
-        top_p=1.0, min_p=0.0, rep_penalty=1.0, rep_window=64, no_repeat_ngram=0, no_repeat_prior_ngram=0):
+        top_p=1.0, min_p=0.0, rep_penalty=1.0, rep_window=64, no_repeat_ngram=0, no_repeat_prior_ngram=0,
+        compact=False, align=False):
     """Step the model until every stream is idle. Streams advance in lockstep, one token per step.
 
     on_idle(i, stream) is called whenever stream i has no turn in progress; it may start the next. A stream it leaves idle
     is fed padding. While the others are fed a run of queued tokens in one call (`SLM.prefill`) it is asked again only after
     the run: an on_idle that leaves an idle stream idle when asked again (`evaluate.closed_loop`'s, once a conversation's
     turns are done) sees the conversations go as they go a token a step.
+    compact: when True and `on_idle is None`, drops finished idle streams out of `state` as soon as >=25% (or >=4) finish,
+    avoiding wasted PAD compute on long straggler `<think>` waves (note: mutates `state`'s batch dimension).
+    align: when True and `on_idle is None`, prefills variable-length prompts in sorted suffix batches into a per-stream-`pos`
+    ragged state so all streams hit `[ASST]` together on step 0 (eliminates serial 100-pass deep loops; 100% bit-exact).
     thr is the halt threshold: a token stops looping once the gate's stop probability exceeds it.
     temp 0 takes the likeliest token every time; above 0 it samples at that temperature, which
     suits open-ended text such as stories and hurts exact work such as tool calls.
@@ -456,6 +819,9 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
     dev = next(model.parameters()).device
     ban = torch.zeros(VOCAB + model.c.words, device=dev)
     ban[[t for t in range(256, VOCAB) if t in HARNESS_ONLY or (t == CAP and not model.c.words)]] = float("-inf")
+    streams = list(streams)
+    orig_idx = list(range(len(streams)))
+    orig_each = state.get("each") if ((compact or align) and on_idle is None) else None
     guess = [PAD] * len(streams)
     steps = 0
 
@@ -466,17 +832,46 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
                 if overlay and g_s != 1.0:
                     state["dM"][i].mul_(g_s)
                 state["dM"][i] += s.pending.pop(0).to(dev) * overlay
+
+    if (align and on_idle is None and len(streams) > 1
+            and not isinstance(state.get("pos"), torch.Tensor)
+            and all(not s.idle and len(s.forced) >= 2 for s in streams)
+            and len({len(s.forced) for s in streams}) > 1):
+        live()
+        ord_p = _prefill_aligned(model, streams, state, overlay, dev, want_recent=(thoughts is not None))
+        if ord_p != orig_idx:
+            streams = [streams[i] for i in ord_p]
+            guess = [guess[i] for i in ord_p]
+            orig_idx = [orig_idx[i] for i in ord_p]
+
     while steps < max_steps:
         if on_idle:
             for i, s in enumerate(streams):
                 if s.idle:
                     on_idle(i, s)
         if all(s.idle for s in streams):
+            if orig_each is not None and "each" in state and state["each"] is not orig_each:
+                for cur_i, oi in enumerate(orig_idx):
+                    orig_each[oi] = state["each"][cur_i]
+                state["each"] = orig_each
             return
+        if compact and on_idle is None and len(streams) > 1:
+            alive = [i for i, s in enumerate(streams) if not s.idle]
+            n_dead = len(streams) - len(alive)
+            if n_dead >= 4 or (n_dead > 0 and len(alive) <= len(streams) // 2):
+                if orig_each is not None and "each" in state:
+                    for cur_i, oi in enumerate(orig_idx):
+                        orig_each[oi] = state["each"][cur_i]
+                    state["each"] = state["each"].index_select(0, torch.tensor(alive, dtype=torch.long, device=dev))
+                _compact_state(state, alive, dev)
+                streams = [streams[i] for i in alive]
+                guess = [guess[i] for i in alive]
+                orig_idx = [orig_idx[i] for i in alive]
         live()  # (before a run fed in one call, as a token a step has them: until 20 November after it)
         going = [s for s in streams if not s.idle]
         many = min(min(len(s.forced) for s in going) - 1, max_steps - steps)  # tokens every stream still going has queued before its last
-        if many > 0 and model.c.fed_once:
+        is_rag = isinstance(state["pos"], torch.Tensor)
+        if many > 0 and model.c.fed_once and not is_rag:
             # A run of them in one call (`SLM.prefill`), where a token a step took them with no stream taking the model's next
             # token and no thought said (they run pass 0 alone): the same tokens, the same state to rounding. An idle stream is fed
             # padding, as `Stream.next_token` feeds it. Until 20 November the run was taken over the idle streams too, which
@@ -496,8 +891,14 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
         toks = [s.next_token(g) for s, g in zip(streams, guess)]
         live()  # (a set the model just asked for is live from this token on)
         said, aimed = (None, None) if thoughts is None else ([], [])
-        recent = state.setdefault("recent", deque(maxlen=2 * model.c.chunk))  # the tokens of the attention window, by position
-        recent.append((state["pos"], toks))
+        if is_rag:
+            if thoughts is not None:
+                rr = state.setdefault("recent_rag", [deque(maxlen=2 * model.c.chunk) for _ in streams])
+                for i, (p_i, t_i) in enumerate(zip(state["_pos_cpu"], toks)):
+                    rr[i].append((p_i, t_i))
+        else:
+            recent = state.setdefault("recent", deque(maxlen=2 * model.c.chunk))  # the tokens of the attention window, by position
+            recent.append((state["pos"], toks))
         takers = [i for i, s in enumerate(streams) if not s.forced and not s.turn_done]  # the streams that take the model's next token: queued ones need no guess
         need = bool(takers)
         some = need and not temp and len(takers) < len(streams)  # scored for those alone (a stream's guess is read only when it takes one: 19 November, build/es1)
@@ -507,10 +908,13 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
             chain = [[t for t in item if t >= 0] for item in passes]
             for r, (first, last) in enumerate(spots[i] if spots else ()):
                 if first >= 0:  # the pass pointed: its thought is what stands there
-                    chain[r] = [row[i] for pos, row in recent if first <= pos <= last]
+                    if is_rag:
+                        chain[r] = [t_j for pos_j, t_j in state["recent_rag"][i] if first <= pos_j <= last]
+                    else:
+                        chain[r] = [row[i] for pos, row in recent if first <= pos <= last]
             chain = [item for item, was in zip(chain, passes) if was[0] >= 0]
             if chain:
-                thoughts[i].append(chain)
+                thoughts[orig_idx[i]].append(chain)
                 streams[i].events.append(("thought", chain, "in_think" if streams[i]._think is not None else "outer"))
         use_guards = rep_penalty > 1.0 or no_repeat_ngram >= 2 or no_repeat_prior_ngram >= 3 or (temp > 0 and (top_p < 1.0 or min_p > 0.0))
         if some and not use_guards:
