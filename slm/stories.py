@@ -348,7 +348,16 @@ def _compact_cot(plan):
 
 
 def _encode_reply(r, pname, ans, tok, think_story=0.0):
-    """Encode an assistant reply, optionally wrapping an existing rationale into `<think>...<end>`."""
+    """Encode an assistant reply, optionally wrapping an existing rationale or explicit `<|think|>...<|/think|>`
+    block into `<think>...<end>` (always stripping the raw markers when `think_story` is off or not drawn)."""
+    s = ans.strip()
+    if s.startswith("<|think|>") and "<|/think|>" in s:
+        plan, _, final = s[len("<|think|>"):].partition("<|/think|>")
+        plan, final = plan.strip(), final.strip()
+        if plan and final:
+            if think_story > 0 and r.random() < think_story:
+                return [THINK] + tok.enc(_compact_cot(plan)) + [END_TOK] + tok.enc(final) + [EOT], final
+            return tok.enc(final) + [EOT], final
     if think_story > 0 and r.random() < think_story:
         got = _split_rationale(pname, ans)
         if got is not None:

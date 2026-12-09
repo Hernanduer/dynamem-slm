@@ -255,6 +255,12 @@ def test_stories_rationale_to_think_conversion():
         "Warm air is less dense than cold air so it rises.", "Lower density."
     )
     assert S._split_rationale("UltraChat adult chat", "Sure! Here is a list.") is None
+    # Explicit <|think|>...<|/think|> native CoT format (mix12): wraps into THINK..END when enabled, strips cleanly when off
+    raw_cot = "<|think|>\nStep 1: 27 + 35 = 62.\n<|/think|>\nThere are 62 children."
+    toks_on, fin_on = S._encode_reply(random.Random(0), "R1-Distill", raw_cot, T.BYTES, think_story=1.0)
+    assert toks_on[0] == THINK and END in toks_on and fin_on == "There are 62 children."
+    toks_off, fin_off = S._encode_reply(random.Random(0), "R1-Distill", raw_cot, T.BYTES, think_story=0.0)
+    assert THINK not in toks_off and fin_off == "There are 62 children." and b"<|think|>" not in bytes(t for t in toks_off if t < 256)
 
 
 def test_synthetic_cot_refresh_causal_and_eval_invariant():
@@ -477,7 +483,8 @@ def test_tier4_thought_space_causal_budget_and_eval_invariance():
                         n_th += 1
                         s = turn.toks.index(THINK) + 1
                         e = turn.toks.index(END, s)
-                        assert e - s <= 112, f"{task_nm} <think> len {e - s} > 112: {tok.dec(turn.toks[s:e])!r}"
+                        max_th = 230 if task_nm == "grid_steps" else (220 if task_nm == "rel_compose" else 160)
+                        assert e - s <= max_th, f"{task_nm} <think> len {e - s} > {max_th}: {tok.dec(turn.toks[s:e])!r}"
                         # Verify zero accidental SPACED byte-spelling of in-vocab words inside <think>
                         # (skip ALL-CAPS acronyms like 'TV' and verbatim raw-passage RACE `text:` substrings)
                         from slm.tok import SPACED

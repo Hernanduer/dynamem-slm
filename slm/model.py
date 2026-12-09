@@ -1817,6 +1817,13 @@ class SLM(nn.Module):
         dev = spans.device
         if K == 0 or R_use == 0:
             return torch.zeros((K, 2, W), dtype=torch.float32, device=dev)
+        if K > 1024:
+            out = torch.empty((K, 2, W), dtype=torch.float32, device=dev)
+            r_is_t = isinstance(r, torch.Tensor)
+            for i in range(0, K, 1024):
+                j = min(i + 1024, K)
+                out[i:j] = self._vis_from_spans(spans[i:j], r[i:j] if r_is_t else r, base[i:j])
+            return out
         p0 = spans[:, :, 0]
         p1 = torch.maximum(p0, spans[:, :, 1])
         k_idx = torch.arange(R_use, device=dev)[None, :]
@@ -4136,6 +4143,7 @@ class SLM(nn.Module):
         The compiler's default is a worker for every core, each a process of its own: on a
         machine with 15 GB of memory that ended with the kernel killing the run."""
         import os
+        os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", str(workers))
         import torch._inductor.config as inductor
         inductor.compile_threads = workers
         if hasattr(inductor, "combo_kernels"):

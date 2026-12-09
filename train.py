@@ -32,6 +32,7 @@ that did not stop (the batches are drawn by their steps, `slm.data.Batches`; opt
 import argparse
 import json
 import math
+import os
 import random
 import re
 import time
@@ -890,6 +891,8 @@ def main(argv=None, carried=None):
     ap.add_argument("--then-log", metavar="FILE", help="with --then: where the second run's output goes (appended), as a second process's would")
     a = ap.parse_args(argv)
     default_swap = resolve_runtime(a)
+    # Set Inductor compile-thread env BEFORE any torch._inductor import (avoids 16x450MB compile_worker storm on 15 GB host!)
+    os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", str(a.compile_workers))
 
     last = a.stop_at or a.steps
     assert a.start_step >= 0 and a.stop_at >= 0, "--start-step and --stop-at cannot be negative"
