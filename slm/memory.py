@@ -2062,6 +2062,32 @@ class LexEntOverlay(nn.Module):
                 delta = delta * st["lex_has"][:, None, None].to(delta.dtype)
             return x_pre + delta.to(x_pre.dtype)
 
+    def read_and_file_graph(self, tok_g, x_pre, lex_buf_rag, dM, lex_has_t, c_g, rag, lex_has_flag, sk_step):
+        """CUDA-Graph-safe `read_and_file` for `n == 1` decode: writes `lex_buf_rag` in-place via `vec_write_step`
+        (non-rag list append happens after graph replay) and runs fixed-shape read when `lex_has_flag` is True."""
+        if rag:
+            sk_step.vec_write_step(lex_buf_rag[0], tok_g, c_g)
+            sk_step.vec_write_step(lex_buf_rag[1], x_pre[:, 0], c_g)
+        if not lex_has_flag:
+            return x_pre
+        id0 = tok_g.unsqueeze(1)
+        acc = dM.dtype
+        lk = _lex_kernels() if (dM.is_cuda and acc == torch.float32) else None
+        with torch.autocast("cuda", enabled=False):
+            if lk is not None:
+                out = lk.lex_ent_read_triton(id0, dM, self._h_mul1, self._h_mul2, self._h_add, self._h_off, self.blk, VOCAB)
+            else:
+                B = id0.shape[0]
+                li0, lv0 = self._hash(id0, acc)
+                rows_off = (torch.arange(B, device=dM.device) * self.K).view(B, 1, 1)
+                got0 = (dM.reshape(B * self.K, self.dv).index_select(0, (li0 + rows_off).reshape(-1)).view(B, 1, self.A, self.dv)
+                        * lv0.unsqueeze(-1)).sum(dim=2)
+                out = got0 * self._is_key(id0)[..., None].to(acc)
+            delta = self.o_ent(out.to(self.o_ent.weight.dtype))
+            if rag:
+                delta = delta * lex_has_t[:, None, None].to(delta.dtype)
+            return x_pre + delta.to(x_pre.dtype)
+
     def end_rows(self, st, done_t):
         """Per-stream chunk-end consolidation for ragged batched decoding."""
         lb = st["lex_buf_rag"]

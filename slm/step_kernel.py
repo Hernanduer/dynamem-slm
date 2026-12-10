@@ -354,3 +354,706 @@ def ares_read_step(q: torch.Tensor, ph: torch.Tensor, ares_out: torch.Tensor, hm
             INV_SQRT_R=1.0 / math.sqrt(R), HAS_HM=has_hm, num_warps=4,
         )
     return out
+
+
+# ---------------------------------------------------------------------------
+# Round-2 Fused Decode Kernels (SDPA+Gate, SimpleHC, Loopback MHAR, Post-Attn, Deep Scatter)
+# ---------------------------------------------------------------------------
+
+@triton.jit
+def _decode_sdpa_gate_step_kernel(
+    q_ptr, kv_ptr, n_ptr, row_ptr, graw_ptr, gbias_ptr, out_ptr,
+    stride_qb, stride_qh,
+    stride_kvb, stride_kvg, stride_kvn,
+    stride_gb,
+    N_SCALAR, W,
+    H: tl.constexpr, G: tl.constexpr, HD: tl.constexpr,
+    BLOCK_N: tl.constexpr, INV_SQRT_HD: tl.constexpr,
+    HAS_NPTR: tl.constexpr, HAS_ROWPTR: tl.constexpr, HAS_GATE: tl.constexpr,
+):
+    ki = tl.program_id(0)
+    hi = tl.program_id(1)
+    gi = hi // (H // G)
+    row = tl.load(row_ptr + ki) if HAS_ROWPTR else ki
+    n_lim = tl.load(n_ptr + ki) if HAS_NPTR else N_SCALAR
+
+    di = tl.arange(0, HD)
+    q = tl.load(q_ptr + ki * stride_qb + hi * stride_qh + di).to(tl.float32)
+
+    m_i = -1e30
+    l_i = 0.0
+    acc = tl.zeros((HD,), dtype=tl.float32)
+
+    kv_base = kv_ptr + row * stride_kvb + gi * stride_kvg
+    offs_n0 = tl.arange(0, BLOCK_N)
+    for start_n in range(0, W, BLOCK_N):
+        if start_n <= n_lim:
+            offs_n = start_n + offs_n0
+            mask_n = offs_n <= n_lim
+            ptrs_k = kv_base + offs_n[:, None] * stride_kvn + di[None, :]
+            k = tl.load(ptrs_k, mask=mask_n[:, None], other=0.0).to(tl.float32)
+            qk = tl.sum(k * q[None, :], axis=1) * INV_SQRT_HD
+            qk = tl.where(mask_n, qk, -1e30)
+
+            m_ij = tl.max(qk, axis=0)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(mask_n, tl.exp(qk - m_new), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=0)
+
+            ptrs_v = kv_base + offs_n[:, None] * stride_kvn + HD + di[None, :]
+            v = tl.load(ptrs_v, mask=mask_n[:, None], other=0.0).to(tl.float32)
+            acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
+            m_i = m_new
+
+    out_h = acc / l_i
+    if HAS_GATE:
+        gr = tl.load(graw_ptr + ki * stride_gb + hi).to(tl.float32) + tl.load(gbias_ptr + hi).to(tl.float32)
+        out_h = out_h * tl.sigmoid(gr)
+    tl.store(out_ptr + ki * (H * HD) + hi * HD + di, out_h.to(out_ptr.dtype.element_ty))
+
+
+def decode_sdpa_gate_step(
+    q: torch.Tensor, kv: torch.Tensor, n_bound, gate_raw=None, gate_bias=None,
+    row_idx=None, W: int = 0,
+) -> torch.Tensor:
+    """Fused GQA single-token decode SDPA + optional sigmoid `agate` + head flatten -> `(K, 1, H*HD)`.
+    Reads `kv (B_buf, G, S_kv, 2*HD)` directly via optional `row_idx (K,)` with zero KV copy or GQA expand."""
+    import math
+    K, H, _, HD = q.shape
+    G = kv.shape[1]
+    if W <= 0:
+        W = kv.shape[2]
+    out = torch.empty((K, 1, H * HD), dtype=q.dtype, device=q.device)
+    if K == 0:
+        return out
+    qc = q.reshape(K, H, HD).contiguous()
+    has_nptr = torch.is_tensor(n_bound)
+    has_row = row_idx is not None
+    has_gate = gate_raw is not None
+    dummy_i = qc
+    n_t = n_bound.contiguous() if has_nptr else dummy_i
+    n_sc = 0 if has_nptr else int(n_bound)
+    r_t = row_idx.contiguous() if has_row else dummy_i
+    gr_t = gate_raw.reshape(K, H).contiguous() if has_gate else qc
+    gb_t = gate_bias.contiguous() if (has_gate and gate_bias is not None) else qc.new_zeros(H)
+    block_n = 64
+    _decode_sdpa_gate_step_kernel[(K, H)](
+        qc, kv, n_t, r_t, gr_t, gb_t, out,
+        qc.stride(0), qc.stride(1),
+        kv.stride(0), kv.stride(1), kv.stride(2),
+        gr_t.stride(0) if has_gate else 0,
+        n_sc, int(W), H=H, G=G, HD=HD, BLOCK_N=block_n,
+        INV_SQRT_HD=1.0 / math.sqrt(HD),
+        HAS_NPTR=has_nptr, HAS_ROWPTR=has_row, HAS_GATE=has_gate,
+        num_warps=2,
+    )
+    return out
+
+
+@triton.jit
+def _simple_hc_write_step_kernel(
+    raw_ptr, delta_ptr, s_ptr, mo_ptr, on_ptr, out_ptr,
+    stride_rb, stride_db, stride_sb, stride_ss, stride_mos, stride_ob, stride_os,
+    S: tl.constexpr, BLOCK_S: tl.constexpr, D: tl.constexpr, BLOCK_D: tl.constexpr,
+    LANE_K: tl.constexpr, FIRST: tl.constexpr, HAS_ON: tl.constexpr,
+):
+    row = tl.program_id(0)
+    si = tl.arange(0, BLOCK_S)
+    di = tl.arange(0, BLOCK_D)
+    mask_s = si < S
+    mask_d = di < D
+
+    if HAS_ON:
+        is_on = tl.load(on_ptr + row) != 0
+    else:
+        is_on = True
+
+    if FIRST or (not HAS_ON) or is_on:
+        rw = tl.load(raw_ptr + row * stride_rb + si, mask=mask_s, other=-1e30).to(tl.float32)
+        gw = tl.sigmoid(rw)
+        if LANE_K > 0 and LANE_K < S:
+            a = rw[:, None]
+            b = rw[None, :]
+            tie = si[None, :] < si[:, None]
+            higher = mask_s[None, :] & ((b > a) | ((b == a) & tie))
+            rank = tl.sum(higher.to(tl.int32), axis=1)
+            gw = tl.where(mask_s & (rank < LANE_K), gw, 0.0)
+        else:
+            gw = tl.where(mask_s, gw, 0.0)
+
+        dv = tl.load(delta_ptr + row * stride_db + di, mask=mask_d, other=0.0).to(tl.float32)
+        for l in tl.static_range(S):
+            gl = tl.sum(tl.where(si == l, gw, 0.0), axis=0)
+            mo = tl.load(mo_ptr + l * stride_mos + di, mask=mask_d, other=0.0).to(tl.float32)
+            wr = dv * mo
+            if FIRST:
+                ov = gl * wr
+            else:
+                sv = tl.load(s_ptr + row * stride_sb + l * stride_ss + di, mask=mask_d, other=0.0).to(tl.float32)
+                ov = (1.0 - gl) * sv + gl * wr
+            tl.store(out_ptr + row * stride_ob + l * stride_os + di, ov.to(out_ptr.dtype.element_ty), mask=mask_d)
+    else:
+        for l in tl.static_range(S):
+            sv = tl.load(s_ptr + row * stride_sb + l * stride_ss + di, mask=mask_d, other=0.0)
+            tl.store(out_ptr + row * stride_ob + l * stride_os + di, sv, mask=mask_d)
+
+
+def simple_hc_write_step(raw_w: torch.Tensor, delta: torch.Tensor, s, mhc_out: torch.Tensor, lane_k: int, on=None, first: bool = False) -> torch.Tensor:
+    """Fused no_grad `simple_hc` lane write (`_mhc_first_2d` / `_mhc_write_2d`): replaces ~22 launches with 1."""
+    N, S = raw_w.shape
+    D = delta.shape[-1]
+    out_dtype = delta.dtype if first else s.dtype
+    out = torch.empty((N, S, D), dtype=out_dtype, device=delta.device)
+    if N == 0:
+        return out
+    rc = raw_w.contiguous()
+    dc = delta.contiguous()
+    sc = dc if first else (s if s.stride(-1) == 1 else s.contiguous())
+    moc = mhc_out.contiguous()
+    has_on = (on is not None) and (not first)
+    on_t = on.contiguous() if has_on else rc.new_empty(1, dtype=torch.bool)
+    block_s = triton.next_power_of_2(max(S, 2))
+    block_d = triton.next_power_of_2(max(D, 16))
+    _simple_hc_write_step_kernel[(N,)](
+        rc, dc, sc, moc, on_t, out,
+        rc.stride(0), dc.stride(0),
+        0 if first else sc.stride(0), 0 if first else sc.stride(1),
+        moc.stride(0), out.stride(0), out.stride(1),
+        S=S, BLOCK_S=block_s, D=D, BLOCK_D=block_d,
+        LANE_K=lane_k, FIRST=first, HAS_ON=has_on, num_warps=4,
+    )
+    return out
+
+
+@triton.jit
+def _ares_mhar_read_step_kernel(
+    q_ptr, ph_ptr, ao_ptr, bias_ptr, hm_ptr, out_ptr,
+    stride_q, stride_pb, stride_ph, stride_bh,
+    H: tl.constexpr, BLOCK_H: tl.constexpr,
+    D: tl.constexpr, NH: tl.constexpr, DH: tl.constexpr, BLOCK_DH: tl.constexpr,
+    RH: tl.constexpr, BLOCK_RH: tl.constexpr,
+    INV_SQRT_RH: tl.constexpr, HAS_BIAS: tl.constexpr, HAS_HM: tl.constexpr,
+):
+    row = tl.program_id(0)
+    head = tl.program_id(1)
+    hi = tl.arange(0, BLOCK_H)
+    ri = tl.arange(0, BLOCK_RH)
+    di = tl.arange(0, BLOCK_DH)
+    mask_h = hi < H
+    mask_r = ri < RH
+    mask_d = di < DH
+
+    q = tl.load(q_ptr + row * stride_q + head * RH + ri, mask=mask_r, other=0.0).to(tl.float32)
+    k = tl.load(
+        ph_ptr + row * stride_pb + hi[:, None] * stride_ph + D + head * RH + ri[None, :],
+        mask=mask_h[:, None] & mask_r[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    lg = tl.sum(k * q[None, :], axis=1) * INV_SQRT_RH
+    if HAS_BIAS:
+        b = tl.load(bias_ptr + hi * stride_bh + head, mask=mask_h, other=0.0).to(tl.float32)
+        lg = lg + b
+    if HAS_HM:
+        hm = tl.load(hm_ptr + hi, mask=mask_h, other=0) != 0
+        lg = tl.where(mask_h & hm, lg, -1e9)
+    else:
+        lg = tl.where(mask_h, lg, -1e9)
+    mx = tl.max(lg, axis=0)
+    ex = tl.where(mask_h, tl.exp(lg - mx), 0.0)
+    att = (ex / tl.sum(ex, axis=0)).to(ph_ptr.dtype.element_ty).to(tl.float32)
+    ctx = tl.zeros((BLOCK_DH,), dtype=tl.float32)
+    for j in tl.static_range(H):
+        aj = tl.sum(tl.where(hi == j, att, 0.0), axis=0)
+        vj = tl.load(ph_ptr + row * stride_pb + j * stride_ph + head * DH + di, mask=mask_d, other=0.0).to(tl.float32)
+        ctx += aj * vj
+    ao = tl.load(ao_ptr + head * DH + di, mask=mask_d, other=0.0).to(ph_ptr.dtype.element_ty).to(tl.float32)
+    tl.store(out_ptr + row * D + head * DH + di, (ctx * ao).to(out_ptr.dtype.element_ty), mask=mask_d)
+
+
+def ares_mhar_read_step(q: torch.Tensor, ph: torch.Tensor, ares_out: torch.Tensor, bias, hm, D: int, R: int, nh: int) -> torch.Tensor:
+    """Fused no_grad multi-head Loopback/MHAR `_ares_read_2d`: replaces ~25 launches per pass with 1."""
+    import math
+    N, H, _ = ph.shape
+    out = torch.empty((N, D), dtype=q.dtype, device=q.device)
+    if N == 0:
+        return out
+    dh, rh = D // nh, R // nh
+    qc = q.contiguous()
+    pc = ph if ph.stride(-1) == 1 else ph.contiguous()
+    has_bias = bias is not None
+    bias_t = bias.contiguous() if has_bias else qc
+    has_hm = hm is not None
+    hm_t = hm.contiguous() if has_hm else qc.new_empty(1, dtype=torch.bool)
+    block_h = triton.next_power_of_2(max(H, 2))
+    block_dh = triton.next_power_of_2(max(dh, 16))
+    block_rh = triton.next_power_of_2(max(rh, 8))
+    _ares_mhar_read_step_kernel[(N, nh)](
+        qc, pc, ares_out.contiguous(), bias_t, hm_t, out,
+        qc.stride(0), pc.stride(0), pc.stride(1), bias_t.stride(0) if has_bias else 0,
+        H=H, BLOCK_H=block_h, D=D, NH=nh, DH=dh, BLOCK_DH=block_dh,
+        RH=rh, BLOCK_RH=block_rh, INV_SQRT_RH=1.0 / math.sqrt(rh),
+        HAS_BIAS=has_bias, HAS_HM=has_hm, num_warps=2,
+    )
+    return out
+
+
+@triton.jit
+def _add_rms_norm_step_kernel(
+    x_ptr, dx_ptr, w_ptr, xout_ptr, xnout_ptr,
+    stride_x, stride_dx, D: tl.constexpr, BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0)
+    di = tl.arange(0, BLOCK_D)
+    mask = di < D
+    xv = tl.load(x_ptr + row * stride_x + di, mask=mask, other=0.0)
+    dv = tl.load(dx_ptr + row * stride_dx + di, mask=mask, other=0.0)
+    s = xv + dv
+    tl.store(xout_ptr + row * D + di, s, mask=mask)
+    sf = s.to(tl.float32)
+    inv = tl.rsqrt(tl.sum(sf * sf, axis=0) / D + 1e-6)
+    wv = tl.load(w_ptr + di, mask=mask, other=0.0).to(tl.float32)
+    tl.store(xnout_ptr + row * D + di, (sf * inv * wv).to(xnout_ptr.dtype.element_ty), mask=mask)
+
+
+def add_rms_norm_step(x: torch.Tensor, dx: torch.Tensor, w: torch.Tensor):
+    """Fused `x_out = x + dx; xn = RMSNorm(x_out, w)` for single-token `Block.finish`."""
+    D = x.shape[-1]
+    x2 = x.reshape(-1, D).contiguous()
+    dx2 = dx.reshape(-1, D).contiguous()
+    N = x2.shape[0]
+    xout = torch.empty((N, D), dtype=x.dtype, device=x.device)
+    xnout = torch.empty((N, D), dtype=x.dtype, device=x.device)
+    if N > 0:
+        block_d = triton.next_power_of_2(max(D, 16))
+        _add_rms_norm_step_kernel[(N,)](
+            x2, dx2, w.contiguous(), xout, xnout,
+            x2.stride(0), dx2.stride(0), D=D, BLOCK_D=block_d, num_warps=4,
+        )
+    return xout.view_as(x), xnout.view_as(x)
+
+
+@triton.jit
+def _relu2_step_kernel(x_ptr, out_ptr, n_elem, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elem
+    v = tl.load(x_ptr + offs, mask=mask, other=0.0)
+    v = tl.maximum(v, 0.0)
+    tl.store(out_ptr + offs, v * v, mask=mask)
+
+
+def relu2_step(x: torch.Tensor) -> torch.Tensor:
+    """Single-launch `F.relu(x).square()` for decode MLP."""
+    xc = x.contiguous()
+    out = torch.empty_like(xc)
+    n = xc.numel()
+    if n > 0:
+        block = 1024
+        _relu2_step_kernel[((n + block - 1) // block,)](xc, out, n, BLOCK=block, num_warps=4)
+    return out
+
+
+@triton.jit
+def _deep_overlay_scatter_kernel(
+    win_ptr, rows_ptr, slots_ptr, mine_ptr, ncur_ptr, where_ptr,
+    stride_wb, stride_wg, stride_wn,
+    stride_mi, stride_mg,
+    G: tl.constexpr, TWO_HD: tl.constexpr, BLOCK_2HD: tl.constexpr,
+    HAS_WHERE: tl.constexpr, HAS_SLOTS_T: tl.constexpr, SLOT_SCALAR,
+    HAS_NCUR_T: tl.constexpr, NCUR_SCALAR,
+):
+    idx = tl.program_id(0)
+    row = tl.load(rows_ptr + idx)
+    dst_row = tl.load(where_ptr + row) if HAS_WHERE else row
+    slot = tl.load(slots_ptr + idx) if HAS_SLOTS_T else SLOT_SCALAR
+    n_lim = tl.load(ncur_ptr + row) if HAS_NCUR_T else NCUR_SCALAR
+    if (dst_row >= 0) and (slot < n_lim):
+        offs = tl.arange(0, BLOCK_2HD)
+        mask = offs < TWO_HD
+        for g in tl.static_range(G):
+            v = tl.load(mine_ptr + idx * stride_mi + g * stride_mg + offs, mask=mask, other=0.0)
+            tl.store(win_ptr + dst_row * stride_wb + g * stride_wg + slot * stride_wn + offs, v.to(win_ptr.dtype.element_ty), mask=mask)
+
+
+def deep_overlay_scatter(win: torch.Tensor, rows: torch.Tensor, slots, mine_b: torch.Tensor, n_cur, where=None):
+    """Zero-sync in-place overlay of one `st['deep'][r]` entry onto `win (K, G, W, 2*HD)` on CUDA."""
+    M = rows.shape[0]
+    if M == 0:
+        return
+    G, TWO_HD = win.shape[1], win.shape[3]
+    has_where = where is not None
+    has_slots_t = torch.is_tensor(slots)
+    has_ncur_t = torch.is_tensor(n_cur)
+    dummy = rows
+    mc = mine_b.contiguous()
+    block_2hd = triton.next_power_of_2(max(TWO_HD, 16))
+    _deep_overlay_scatter_kernel[(M,)](
+        win, rows.contiguous(), slots.contiguous() if has_slots_t else dummy,
+        mc, n_cur.contiguous() if has_ncur_t else dummy, where.contiguous() if has_where else dummy,
+        win.stride(0), win.stride(1), win.stride(2),
+        mc.stride(0), mc.stride(1),
+        G=G, TWO_HD=TWO_HD, BLOCK_2HD=block_2hd, HAS_WHERE=has_where, HAS_SLOTS_T=has_slots_t,
+        SLOT_SCALAR=0 if has_slots_t else int(slots),
+        HAS_NCUR_T=has_ncur_t, NCUR_SCALAR=0 if has_ncur_t else int(n_cur),
+        num_warps=1,
+    )
+
+
+@triton.jit
+def _sub_rms_norm_step_kernel(
+    xn_ptr, xo_ptr, dx_ptr, dxn_ptr,
+    stride_xn, stride_xo, D: tl.constexpr, BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0)
+    di = tl.arange(0, BLOCK_D)
+    mask = di < D
+    a = tl.load(xn_ptr + row * stride_xn + di, mask=mask, other=0.0)
+    b = tl.load(xo_ptr + row * stride_xo + di, mask=mask, other=0.0)
+    dx = a - b
+    tl.store(dx_ptr + row * D + di, dx, mask=mask)
+    dxf = dx.to(tl.float32)
+    inv = tl.rsqrt(tl.sum(dxf * dxf, axis=0) / D + 1e-6)
+    tl.store(dxn_ptr + row * D + di, (dxf * inv).to(dxn_ptr.dtype.element_ty), mask=mask)
+
+
+def sub_rms_norm_step(x_new: torch.Tensor, x_old: torch.Tensor):
+    """Fused `dx = x_new - x_old; dx_norm = rms_norm(dx)` for `_step_gate`."""
+    D = x_new.shape[-1]
+    a2 = x_new.reshape(-1, D).contiguous()
+    b2 = x_old.reshape(-1, D).contiguous()
+    N = a2.shape[0]
+    dx = torch.empty((N, D), dtype=x_new.dtype, device=x_new.device)
+    dxn = torch.empty((N, D), dtype=x_new.dtype, device=x_new.device)
+    if N > 0:
+        block_d = triton.next_power_of_2(max(D, 16))
+        _sub_rms_norm_step_kernel[(N,)](a2, b2, dx, dxn, a2.stride(0), b2.stride(0), D=D, BLOCK_D=block_d, num_warps=4)
+    return dx.view_as(x_new), dxn.view_as(x_new)
+
+
+@triton.jit
+def _gated_add_step_kernel(xo_ptr, dx_ptr, z_ptr, out_ptr, n_elem, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elem
+    xo = tl.load(xo_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    dx = tl.load(dx_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    z = tl.load(z_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    out = xo + tl.sigmoid(z) * dx
+    tl.store(out_ptr + offs, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def gated_add_step(x_old: torch.Tensor, dx: torch.Tensor, z_up: torch.Tensor) -> torch.Tensor:
+    """Fused `x_old + sigmoid(z_up) * dx` for `_step_gate`."""
+    xoc = x_old.contiguous()
+    dxc = dx.contiguous()
+    zc = z_up.contiguous()
+    out = torch.empty_like(xoc)
+    n = xoc.numel()
+    if n > 0:
+        block = 1024
+        _gated_add_step_kernel[((n + block - 1) // block,)](xoc, dxc, zc, out, n, BLOCK=block, num_warps=4)
+    return out
+
+
+def repoint_read_step(
+    place: torch.Tensor, place_cs, g0: torch.Tensor, g1: torch.Tensor, has: torch.Tensor,
+    here, aimed: torch.Tensor, aimed_mid=None, aimed_ctx=None,
+) -> torch.Tensor:
+    """Single-launch fused `repoint()` readback for `T == 1` inference: replaces ~28 eager launches with 1."""
+    B, W_p, D = place.shape
+    out = torch.empty((B, 1, D), dtype=place.dtype, device=place.device)
+    if B == 0:
+        return out
+    has_mid = (aimed_mid is not None) and (place_cs is not None)
+    has_ctx = aimed_ctx is not None
+    has_here_t = torch.is_tensor(here)
+    cs_t = place_cs if has_mid else place
+    dummy_i = g0
+    here_t = here.contiguous() if has_here_t else dummy_i
+    here_sc = 0 if has_here_t else int(here)
+    return _repoint_read_step_ptrs(place, cs_t, g0, g1, has, here_t, here_sc, aimed, aimed_mid, aimed_ctx, out, W_p, D, has_mid, has_ctx, has_here_t)
+
+
+@triton.jit
+def _repoint_read_ptrs_kernel(
+    place_ptr, cs_ptr, g0_ptr, g1_ptr, has_ptr, here_ptr,
+    aimed_ptr, amid_ptr, actx_ptr, out_ptr,
+    stride_pb, stride_pt, stride_csb, stride_cst,
+    stride_a0, stride_ac0,
+    W_PLACE, HERE_SCALAR,
+    D: tl.constexpr, BLOCK_D: tl.constexpr,
+    HAS_MID: tl.constexpr, HAS_CTX: tl.constexpr, HAS_HERE_T: tl.constexpr,
+):
+    bi = tl.program_id(0)
+    di = tl.arange(0, BLOCK_D)
+    mask = di < D
+    ok = tl.load(has_ptr + bi) != 0
+    if ok:
+        p0 = tl.maximum(tl.load(g0_ptr + bi), 0)
+        p1 = tl.maximum(tl.load(g1_ptr + bi), 0)
+        p1c = tl.maximum(p0, p1)
+        a0 = tl.load(aimed_ptr + 0 * stride_a0 + di, mask=mask, other=0.0).to(tl.float32)
+        a1 = tl.load(aimed_ptr + 1 * stride_a0 + di, mask=mask, other=0.0).to(tl.float32)
+        v0 = tl.load(place_ptr + bi * stride_pb + p0 * stride_pt + di, mask=mask, other=0.0).to(tl.float32)
+        v1 = tl.load(place_ptr + bi * stride_pb + p1 * stride_pt + di, mask=mask, other=0.0).to(tl.float32)
+        acc = v0 * a0 + v1 * a1
+        if HAS_MID:
+            am = tl.load(amid_ptr + di, mask=mask, other=0.0).to(tl.float32)
+            cs1 = tl.load(cs_ptr + bi * stride_csb + (p1c + 1) * stride_cst + di, mask=mask, other=0.0).to(tl.float32)
+            cs0 = tl.load(cs_ptr + bi * stride_csb + p0 * stride_cst + di, mask=mask, other=0.0).to(tl.float32)
+            mid = ((cs1 - cs0) / (p1c - p0 + 1).to(tl.float32)).to(place_ptr.dtype.element_ty).to(tl.float32)
+            acc = acc + mid * am
+        if HAS_CTX:
+            ac0 = tl.load(actx_ptr + 0 * stride_ac0 + di, mask=mask, other=0.0).to(tl.float32)
+            ac1 = tl.load(actx_ptr + 1 * stride_ac0 + di, mask=mask, other=0.0).to(tl.float32)
+            hi_t = tl.load(here_ptr + bi) if HAS_HERE_T else HERE_SCALAR
+            if p0 > 0:
+                vl = tl.load(place_ptr + bi * stride_pb + (p0 - 1) * stride_pt + di, mask=mask, other=0.0).to(tl.float32)
+                acc = acc + vl * ac0
+            if p1c < hi_t:
+                phi = tl.minimum(p1c + 1, W_PLACE - 1)
+                vr = tl.load(place_ptr + bi * stride_pb + phi * stride_pt + di, mask=mask, other=0.0).to(tl.float32)
+                acc = acc + vr * ac1
+        tl.store(out_ptr + bi * D + di, acc.to(out_ptr.dtype.element_ty), mask=mask)
+    else:
+        tl.store(out_ptr + bi * D + di, tl.zeros((BLOCK_D,), dtype=out_ptr.dtype.element_ty), mask=mask)
+
+
+def _repoint_read_step_ptrs(place, cs_t, g0, g1, has, here_t, here_sc, aimed, aimed_mid, aimed_ctx, out, W_p, D, has_mid, has_ctx, has_here_t):
+    B = place.shape[0]
+    block_d = triton.next_power_of_2(max(D, 16))
+    pc = place if place.stride(-1) == 1 else place.contiguous()
+    csc = cs_t if cs_t.stride(-1) == 1 else cs_t.contiguous()
+    ac = aimed.contiguous()
+    amc = aimed_mid.contiguous() if has_mid else ac
+    acc = aimed_ctx.contiguous() if has_ctx else ac
+    _repoint_read_ptrs_kernel[(B,)](
+        pc, csc, g0.contiguous(), g1.contiguous(), has.contiguous(), here_t,
+        ac, amc, acc, out,
+        pc.stride(0), pc.stride(1), csc.stride(0), csc.stride(1),
+        ac.stride(0), acc.stride(0),
+        int(W_p), int(here_sc), D=D, BLOCK_D=block_d,
+        HAS_MID=has_mid, HAS_CTX=has_ctx, HAS_HERE_T=has_here_t, num_warps=4,
+    )
+    return out
+
+
+@triton.jit
+def _vis_pack_step_kernel(
+    vp_ptr, vc_ptr, few_ptr, out_ptr,
+    stride_vb, stride_ob, stride_oc,
+    W: tl.constexpr, BLOCK_W: tl.constexpr, HAS_FEW: tl.constexpr,
+):
+    ki = tl.program_id(0)
+    row = tl.load(few_ptr + ki) if HAS_FEW else ki
+    wi = tl.arange(0, BLOCK_W)
+    mask = wi < W
+    p = tl.load(vp_ptr + row * stride_vb + wi, mask=mask, other=0.0)
+    c = tl.minimum(0.5 * tl.load(vc_ptr + row * stride_vb + wi, mask=mask, other=0.0), 1.0)
+    tl.store(out_ptr + ki * stride_ob + 0 * stride_oc + wi, p, mask=mask)
+    tl.store(out_ptr + ki * stride_ob + 1 * stride_oc + wi, c, mask=mask)
+
+
+def vis_pack_step(vis_prev: torch.Tensor, vis_cnt: torch.Tensor, few=None) -> torch.Tensor:
+    """Single-launch `stack((vis_prev[few], (0.5*vis_cnt[few]).clamp(max=1.0)), 1)` -> `(K, 2, W)`."""
+    B, W = vis_prev.shape
+    has_few = few is not None
+    K = len(few) if has_few else B
+    out = torch.empty((K, 2, W), dtype=vis_prev.dtype, device=vis_prev.device)
+    if K == 0:
+        return out
+    block_w = triton.next_power_of_2(max(W, 16))
+    _vis_pack_step_kernel[(K,)](
+        vis_prev, vis_cnt, few.contiguous() if has_few else vis_prev, out,
+        vis_prev.stride(0), out.stride(0), out.stride(1),
+        W=W, BLOCK_W=block_w, HAS_FEW=has_few, num_warps=4,
+    )
+    return out
+
+
+@triton.jit
+def _vis_update_step_kernel(
+    vp_ptr, vc_ptr, o0_ptr, few_ptr,
+    stride_vb, stride_o0,
+    W: tl.constexpr, BLOCK_W: tl.constexpr, HAS_FEW: tl.constexpr,
+):
+    ki = tl.program_id(0)
+    row = tl.load(few_ptr + ki) if HAS_FEW else ki
+    p0 = tl.load(o0_ptr + ki * stride_o0 + 0)
+    p1 = tl.load(o0_ptr + ki * stride_o0 + 1)
+    wi = tl.arange(0, BLOCK_W)
+    mask = wi < W
+    hit = (p0 >= 0) & (wi >= p0) & (wi <= tl.maximum(p0, p1))
+    cur = hit.to(tl.float32)
+    tl.store(vp_ptr + row * stride_vb + wi, cur, mask=mask)
+    old_c = tl.load(vc_ptr + row * stride_vb + wi, mask=mask, other=0.0)
+    tl.store(vc_ptr + row * stride_vb + wi, old_c + cur, mask=mask)
+
+
+def vis_update_step(vis_prev: torch.Tensor, vis_cnt: torch.Tensor, o0: torch.Tensor, few=None):
+    """Single-launch in-place update of `(vis_prev, vis_cnt)` from `o0 (K, 2)` with zero intermediate allocs."""
+    B, W = vis_prev.shape
+    has_few = few is not None
+    K = o0.shape[0]
+    if K == 0:
+        return
+    o0c = o0.contiguous()
+    block_w = triton.next_power_of_2(max(W, 16))
+    _vis_update_step_kernel[(K,)](
+        vis_prev, vis_cnt, o0c, few.contiguous() if has_few else o0c,
+        vis_prev.stride(0), o0c.stride(0),
+        W=W, BLOCK_W=block_w, HAS_FEW=has_few, num_warps=4,
+    )
+
+
+# ---------------------------------------------------------------------------
+# CUDA-Graph-safe In-Place Scatter Kernels (zero fancy indexing, uniform/ragged)
+# ---------------------------------------------------------------------------
+
+@triton.jit
+def _kv_write_step_kernel(
+    kv_ptr, new_ptr, n_ptr,
+    stride_kvb, stride_kvg, stride_kvn,
+    stride_nb, stride_ng,
+    G: tl.constexpr, TWO_HD: tl.constexpr, BLOCK_2HD: tl.constexpr,
+):
+    bi = tl.program_id(0)
+    gi = tl.program_id(1)
+    slot = tl.load(n_ptr + bi)
+    offs = tl.arange(0, BLOCK_2HD)
+    mask = offs < TWO_HD
+    v = tl.load(new_ptr + bi * stride_nb + gi * stride_ng + offs, mask=mask, other=0.0)
+    tl.store(kv_ptr + bi * stride_kvb + gi * stride_kvg + slot * stride_kvn + offs, v.to(kv_ptr.dtype.element_ty), mask=mask)
+
+
+def kv_write_step(kv_pass: torch.Tensor, new: torch.Tensor, n_t: torch.Tensor):
+    """Graph-safe in-place KV write: `kv_pass (B, G, S, 2*HD)[b, :, n_t[b]] = new[b, :, 0]`."""
+    B, G, _, TWO_HD = new.shape
+    if B == 0:
+        return
+    new2 = new[:, :, 0]
+    if new2.stride(-1) != 1:
+        new2 = new2.contiguous()
+    block = triton.next_power_of_2(max(TWO_HD, 16))
+    _kv_write_step_kernel[(B, G)](
+        kv_pass, new2, n_t,
+        kv_pass.stride(0), kv_pass.stride(1), kv_pass.stride(2),
+        new2.stride(0), new2.stride(1),
+        G=G, TWO_HD=TWO_HD, BLOCK_2HD=block, num_warps=1,
+    )
+
+
+@triton.jit
+def _vec_write_step_kernel(
+    buf_ptr, val_ptr, n_ptr,
+    stride_bb, stride_bn, stride_vb,
+    D: tl.constexpr, BLOCK_D: tl.constexpr,
+):
+    bi = tl.program_id(0)
+    slot = tl.load(n_ptr + bi)
+    di = tl.arange(0, BLOCK_D)
+    mask = di < D
+    v = tl.load(val_ptr + bi * stride_vb + di, mask=mask, other=0)
+    tl.store(buf_ptr + bi * stride_bb + slot * stride_bn + di, v.to(buf_ptr.dtype.element_ty), mask=mask)
+
+
+def vec_write_step(buf: torch.Tensor, val: torch.Tensor, n_t: torch.Tensor):
+    """Graph-safe in-place row-slot write: `buf (B, S, ...)[b, n_t[b]] = val[b]` (handles 2D or 3D `buf`)."""
+    B = val.shape[0]
+    if B == 0:
+        return
+    if buf.dtype == torch.bool:
+        buf = buf.view(torch.uint8)
+        val = val.to(torch.uint8)
+    if buf.ndim == 2:
+        # Scalar per (B, S) slot (e.g. lex_buf_rag[0] token IDs or retro_buf_rag[2] bools)
+        b3 = buf.unsqueeze(-1)
+        v2 = val.reshape(B, 1)
+    else:
+        b3 = buf
+        v2 = val.reshape(B, -1)
+    D = v2.shape[1]
+    if v2.stride(-1) != 1:
+        v2 = v2.contiguous()
+    block_d = triton.next_power_of_2(max(D, 16))
+    warps = 1 if block_d <= 64 else (2 if block_d <= 128 else 4)
+    _vec_write_step_kernel[(B,)](
+        b3, v2, n_t,
+        b3.stride(0), b3.stride(1), v2.stride(0),
+        D=D, BLOCK_D=block_d, num_warps=warps,
+    )
+
+
+@triton.jit
+def _kv_fill_1pass_step_kernel(
+    kv_ptr, src_ptr, n_ptr,
+    stride_kvb, stride_kvp, stride_kvg, stride_kvn,
+    stride_sb, stride_sp, stride_sg,
+    N_FILL: tl.constexpr, D_LAST: tl.constexpr, COPY_D: tl.constexpr,
+    TWO_HD: tl.constexpr, BLOCK_2HD: tl.constexpr,
+):
+    bi = tl.program_id(0)
+    gi = tl.program_id(1)
+    slot = tl.load(n_ptr + bi)
+    offs = tl.arange(0, BLOCK_2HD)
+    mask = offs < TWO_HD
+    base_dst = kv_ptr + bi * stride_kvb + gi * stride_kvg + slot * stride_kvn + offs
+    base_src = src_ptr + bi * stride_sb + gi * stride_sg + offs
+    last_v = tl.zeros((BLOCK_2HD,), dtype=kv_ptr.dtype.element_ty)
+    for pi in tl.static_range(N_FILL):
+        v = tl.load(base_src + pi * stride_sp, mask=mask, other=0.0).to(kv_ptr.dtype.element_ty)
+        tl.store(base_dst + (pi + 1) * stride_kvp, v, mask=mask)
+        if pi == N_FILL - 1:
+            last_v = v
+    if COPY_D:
+        tl.store(base_dst + D_LAST * stride_kvp, last_v, mask=mask)
+
+
+def kv_fill_1pass_step(kv_blk: torch.Tensor, kv_u: torch.Tensor, n_t: torch.Tensor, copy_d: bool = False):
+    """Graph-safe 1-pass KV fill for `loop[0]`: writes `kv_u (B, D-1, G, 1, 2*HD)` into `kv_blk[:, 1:D, :, n_t]`
+    and optionally copies pass `D-1` to pass `D` (`P > D`)."""
+    B, n_fill, G, _, TWO_HD = kv_u.shape
+    if B == 0 or n_fill == 0:
+        return
+    src = kv_u[:, :, :, 0]
+    if src.stride(-1) != 1:
+        src = src.contiguous()
+    block = triton.next_power_of_2(max(TWO_HD, 16))
+    _kv_fill_1pass_step_kernel[(B, G)](
+        kv_blk, src, n_t,
+        kv_blk.stride(0), kv_blk.stride(1), kv_blk.stride(2), kv_blk.stride(3),
+        src.stride(0), src.stride(1), src.stride(2),
+        N_FILL=n_fill, D_LAST=n_fill + 1, COPY_D=copy_d,
+        TWO_HD=TWO_HD, BLOCK_2HD=block, num_warps=1,
+    )
+
+
+@triton.jit
+def _kv_copy_pass0_step_kernel(
+    kv_ptr, n_ptr,
+    stride_kvb, stride_kvp, stride_kvg, stride_kvn,
+    P: tl.constexpr, TWO_HD: tl.constexpr, BLOCK_2HD: tl.constexpr,
+):
+    bi = tl.program_id(0)
+    gi = tl.program_id(1)
+    slot = tl.load(n_ptr + bi)
+    offs = tl.arange(0, BLOCK_2HD)
+    mask = offs < TWO_HD
+    base = kv_ptr + bi * stride_kvb + gi * stride_kvg + slot * stride_kvn + offs
+    v0 = tl.load(base, mask=mask, other=0.0)
+    for pi in tl.static_range(1, P):
+        tl.store(base + pi * stride_kvp, v0, mask=mask)
+
+
+def kv_copy_pass0_step(kv_blk: torch.Tensor, n_t: torch.Tensor):
+    """Graph-safe 1-pass KV copy for `loop[1:]` (`loop_mid_kv`): copies pass 0 into passes `1..P-1` at slot `n_t`."""
+    B, P, G, _, TWO_HD = kv_blk.shape
+    if B == 0 or P <= 1:
+        return
+    block = triton.next_power_of_2(max(TWO_HD, 16))
+    _kv_copy_pass0_step_kernel[(B, G)](
+        kv_blk, n_t,
+        kv_blk.stride(0), kv_blk.stride(1), kv_blk.stride(2), kv_blk.stride(3),
+        P=P, TWO_HD=TWO_HD, BLOCK_2HD=block, num_warps=1,
+    )

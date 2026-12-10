@@ -9,6 +9,19 @@ it). When a chunk ends with both halves full, the second half moves to the first
 on 20 November (docs/reviews/2026-11-20-cleanup-astra.md, item 3): the same operations, in the same order."""
 import torch
 
+_STEP_KERNELS = None
+
+
+def _step_kernels():
+    global _STEP_KERNELS
+    if _STEP_KERNELS is None:
+        try:
+            from . import step_kernel
+        except ImportError:
+            step_kernel = False
+        _STEP_KERNELS = step_kernel
+    return _STEP_KERNELS or None
+
 
 class Window:
     """`SLM.step`'s window for one call, one token a stream. What a token leaves for later ones is computed once and kept in
@@ -52,14 +65,103 @@ class Window:
             self.max_n = max(p % C + C * (p >= C) for p in pos_cpu)
             self.W = self.max_n + 1
             self.b_all = torch.arange(B, device=device)
-            self.attn_mask = (torch.arange(self.W, device=device)[None, :] <= self.n[:, None])[:, None, None, :]
+            self._attn_mask = None
         else:
             self.n = pos % C + C * (pos >= C)  # the slot of this token: after the n the window holds
             self.max_n = self.n
             self.W = self.n + L
             self.b_all = None
-            self.attn_mask = None
+            self._attn_mask = None
         self.filed = torch.zeros(B, dtype=torch.long, device=device)  # how many of a stream's passes have their keys|values in the window
+
+    @property
+    def attn_mask(self):
+        if not self.rag:
+            return None
+        if self._attn_mask is None:
+            self._attn_mask = (torch.arange(self.W, device=self.n.device)[None, :] <= self.n[:, None])[:, None, None, :]
+        return self._attn_mask
+
+    def held_step(self, b, r, active=None, some=None):
+        """Zero-copy, zero-sync KV writer for Triton `decode_sdpa_gate_step` (`n == 1`, CUDA `no_grad`).
+        Returns callback `new -> (kv_buf, n_bound, row_idx, W)` reading directly from `kv[b][:, r]` on `r < D`
+        and scattering `deep[r]` on GPU with zero `.any()` syncs on `r >= D`."""
+        kv, deep, B, C, D, first, n = self.kv, self.deep, self.B, self.C, self.D, self.first, self.n
+        sk = _step_kernels()
+        if self.rag:
+            W, b_all = self.W, self.b_all
+
+            def add_rag_fast(new):
+                self._made(b, new)
+                if r < D:
+                    if some is None:
+                        kv[b][:, r].transpose(1, 2)[b_all, n] = new[:, :, 0].to(kv[b].dtype)
+                        return kv[b][:, r], n, None, W
+                    n_s = n.index_select(0, some)
+                    kv[b][:, r].transpose(1, 2)[some, n_s] = new[:, :, 0].to(kv[b].dtype)
+                    return kv[b][:, r], n_s, some, W
+                if some is None:
+                    win = kv[b][:, D, :, :W].clone().to(new.dtype)
+                    entries = deep.get(r)
+                    if entries:
+                        bi = b - first
+                        for rows, slots, mine in entries:
+                            if bi < len(mine):
+                                sk.deep_overlay_scatter(win, rows, slots, mine[bi], n, None)
+                    win.transpose(1, 2)[b_all, n] = new[:, :, 0]
+                    if b == first:
+                        r_act = active[:, 0].nonzero()[:, 0]
+                        deep.setdefault(r, []).append((r_act, n[r_act].clone(), []))
+                    deep[r][-1][2].append(new[deep[r][-1][0], :, 0])
+                    return win, n, None, W
+                n_s = n.index_select(0, some)
+                win = kv[b][:, D, :, :W].index_select(0, some).to(new.dtype)
+                entries = deep.get(r)
+                if entries:
+                    bi = b - first
+                    where = some.new_full((B,), -1).index_copy_(0, some, torch.arange(len(some), device=some.device))
+                    for rows, slots, mine in entries:
+                        if bi < len(mine):
+                            sk.deep_overlay_scatter(win, rows, slots, mine[bi], n, where)
+                win.transpose(1, 2)[torch.arange(len(some), device=some.device), n_s] = new[:, :, 0]
+                if b == first:
+                    deep.setdefault(r, []).append((some, n_s, []))
+                deep[r][-1][2].append(new[:, :, 0])
+                return win, n_s, None, W
+            return add_rag_fast
+
+        def add_fast(new):
+            self._made(b, new)
+            W = n + 1
+            if r < D:
+                if some is None:
+                    kv[b][:, r, :, n] = new[:, :, 0].to(kv[b].dtype)
+                    return kv[b][:, r], n, None, W
+                kv[b][:, r, :, n].index_copy_(0, some, new[:, :, 0].to(kv[b].dtype))
+                return kv[b][:, r], n, some, W
+            if some is None:
+                win = kv[b][:, D, :, :W].clone().to(new.dtype)
+                entries = deep.get(r)
+                if entries:
+                    bi = b - first
+                    for rows, slot, mine in entries:
+                        if slot < n and bi < len(mine):
+                            sk.deep_overlay_scatter(win, rows, slot, mine[bi], n, None)
+            else:
+                win = kv[b][:, D, :, :W].index_select(0, some).to(new.dtype)
+                entries = deep.get(r)
+                if entries:
+                    bi = b - first
+                    where = some.new_full((B,), -1).index_copy_(0, some, torch.arange(len(some), device=some.device))
+                    for rows, slot, mine in entries:
+                        if slot < n and bi < len(mine):
+                            sk.deep_overlay_scatter(win, rows, slot, mine[bi], n, where)
+            win[:, :, n] = new[:, :, 0]
+            if b == first:
+                deep.setdefault(r, []).append((active[:, 0].nonzero()[:, 0] if some is None else some, n, []))
+            deep[r][-1][2].append(new[:, :, 0] if some is not None else new[deep[r][-1][0], :, 0])
+            return win, n, None, W
+        return add_fast
 
     def _made(self, b, new):
         """Block b's keys|values, made at the first token (a block before the loop or after it keeps one pass)."""
@@ -165,9 +267,9 @@ class Window:
         if st.get(name) is None:
             st[name] = new.new_zeros(self.B, 2 * self.C, new.shape[-1])
         if self.rag:
-            st[name][self.b_all, n] = new[:, 0]
+            st[name][self.b_all, n] = new[:, 0].to(st[name].dtype)
             return st[name][:, :self.W]
-        st[name][:, n:n + L] = new
+        st[name][:, n:n + L] = new.to(st[name].dtype)
         return st[name][:, :n + L]
 
     def ran(self, r, some=None):

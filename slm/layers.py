@@ -132,6 +132,7 @@ class Block(nn.Module):
         self.out = nn.Linear(mlp, c.d, bias=False)
         self.act = relu2 if c.relu2 else F.gelu  # the MLP's activation (`Config.relu2`)
         self.agate = nn.Linear(c.d, self.h, bias=True) if getattr(c, "attn_gate", False) else None
+        self._qkva_cache = None
         self.v_lam = nn.Parameter(torch.zeros(self.g)) if v_res else None
         self.canon = nn.Parameter(torch.zeros(c.d, 1, 4)) if (group == "pre" and getattr(c, "pre_canon", False)) else None
         self.qk = c.qk_norm
@@ -368,7 +369,18 @@ class Block(nn.Module):
         """The MLP of `finish`, with its residual: x is the state after the attention's projection was added."""
         return x + self.out(self.act(self.fc(self.n2(x))))
 
-    def step(self, x, cis, add, v0=None, keep_v=False, canon_buf=None, attn_mask=None):
+    def _qkva_weight(self):
+        """Cached `[qkv.weight; agate.weight]` for single-GEMM `Block.step` decode (stamped on weight versions)."""
+        qw, aw = self.qkv.weight, self.agate.weight
+        stamp = (qw._version, qw.data_ptr(), qw.dtype, aw._version, aw.data_ptr(), aw.dtype)
+        c = self._qkva_cache
+        if c is None or c[0] != stamp:
+            w = torch.cat((qw, aw), dim=0)
+            self._qkva_cache = (stamp, w)
+            return w
+        return c[1]
+
+    def step(self, x, cis, add, v0=None, keep_v=False, canon_buf=None, attn_mask=None, step_kv=None):
         """One new token per stream. add: given the token's keys|values (B, g, 1, 2 * hd), files
         them in the window and returns those of every token it attends to, itself last.
         A run of n tokens a stream (`SLM.prefill`) the same way: their keys|values (B, g, n, 2 * hd) filed, and each token
@@ -384,6 +396,39 @@ class Block(nn.Module):
             else:
                 x, next_buf = self._apply_canon(x, canon_buf)
                 canon_buf.copy_(next_buf)
+        if x.shape[1] == 1 and not torch.is_grad_enabled() and x.is_cuda:
+            sk = _step_kernels()
+            if sk is not None and sk.can_triton_step(x, self.hd):
+                xn1 = self.n1(x)
+                qkv_dim = (self.h + 2 * self.g) * self.hd
+                if self.agate is not None:
+                    both = F.linear(xn1, self._qkva_weight())
+                    qkv_in = both[..., :qkv_dim]
+                    g_raw = both[..., qkv_dim:]
+                    g_bias = self.agate.bias
+                else:
+                    qkv_in = self.qkv(xn1)
+                    g_raw = g_bias = None
+                q, new = sk.qkv_rope_v_step(
+                    qkv_in, cis, self.gq if self.qk else None, self.gk if self.qk else None,
+                    v0, self.v_lam, self.h, self.g, self.hd,
+                )
+                if step_kv is not None:
+                    kv_buf, n_bound, row_idx, W = step_kv(new)
+                    att_flat = sk.decode_sdpa_gate_step(q, kv_buf, n_bound, g_raw, g_bias, row_idx, W)
+                else:
+                    kv_win = add(new)
+                    if attn_mask is not None:
+                        # Derive per-stream `n_bound` from bool mask `(B, 1, 1, W)` if fallback caller didn't pass `step_kv`
+                        n_bound = attn_mask[:, 0, 0].sum(-1) - 1
+                    else:
+                        n_bound = kv_win.shape[2] - 1
+                    att_flat = sk.decode_sdpa_gate_step(q, kv_win, n_bound, g_raw, g_bias, None, kv_win.shape[2])
+                proj_out = self.proj(att_flat)
+                x2 = x + proj_out
+                h_act = self.act(self.fc(self.n2(x2)))
+                out = x2 + self.out(h_act)
+                return (out, new[..., self.hd:]) if keep_v else out
         q, new, gate = self.qkv_gate(x, cis, v0)
         k, v = add(new).chunk(2, -1)
         n = q.shape[2]

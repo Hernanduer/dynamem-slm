@@ -449,6 +449,7 @@ def _sel0(x, keep_t):
 
 def _compact_state(state, keep_list, dev):
     """Drop finished (idle) streams from inference `state` in place (100% bit-exact for surviving streams)."""
+    state.pop("_cg", None)
     B_old = state["dM"].shape[0]
     keep_t = torch.tensor(keep_list, dtype=torch.long, device=dev)
     was_zero = (state.get("_dM_zero_ref") is state["dM"] and state["dM"]._version == 0)
@@ -858,7 +859,12 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
         if compact and on_idle is None and len(streams) > 1:
             alive = [i for i, s in enumerate(streams) if not s.idle]
             n_dead = len(streams) - len(alive)
-            if n_dead >= 4 or (n_dead > 0 and len(alive) <= len(streams) // 2):
+            do_compact = (
+                (len(alive) <= len(streams) // 2 and len(streams) >= 8)
+                if dev.type == "cuda"
+                else (n_dead >= 4 or (n_dead > 0 and len(alive) <= len(streams) // 2))
+            )
+            if do_compact and alive:
                 if orig_each is not None and "each" in state:
                     for cur_i, oi in enumerate(orig_idx):
                         orig_each[oi] = state["each"][cur_i]

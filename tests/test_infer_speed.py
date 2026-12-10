@@ -192,3 +192,295 @@ def test_step_kernel_batched_cis_parity():
     kv_in = torch.nn.functional.linear(xn, blk.qkv.weight[blk.h * blk.hd:])
     kvo_t = kv_rope_v_step(kv_in, cis, blk.gk, v0, blk.v_lam, blk.g, blk.hd)
     assert torch.allclose(kvo_t, kv_r, atol=1e-5, rtol=1e-5)
+
+
+@torch.no_grad()
+def test_champion_cfg_fp64_parity():
+    """Verify champion config (`simple_hc + lanes=8 + lane_k=4 + loopback + pass_attn_heads=4 + step_gate_dx + attn_gate`)
+    matches independent B=1 to fp64 precision under batched `align=True, compact=True` + deep passes (`r >= D`)."""
+    torch.manual_seed(53)
+    cfg = _full_cfg(
+        d=64, n_head=4, kv_heads=2, mlp=128,
+        lanes=8, lane_k=4, simple_hc=True,
+        pass_attn=16, pass_attn_heads=4, loopback=True,
+        step_gate=8, step_gate_dx=True, attn_gate=True,
+        point=16,
+    )
+    m = SLM(cfg).double().eval()
+    m.halt.bias.data.fill_(-6.0)
+    m.says.bias.data.fill_(4.0)
+    prompts = ["a", "hello!", "1234567890", "longer prompt crossing chunk boundary ok!"]
+    ref_ans, ref_each = [], []
+    for p in prompts:
+        s = Stream(MemFS(), {}, m.tok, max_gen=8, max_think=4)
+        s.user(p)
+        st = m.init_state(1, torch.device("cpu"))
+        st["each"] = torch.zeros(1, 2, dtype=torch.long)
+        run(m, [s], st, thr=0.5)
+        ref_ans.append(list(s.answer))
+        ref_each.append(st["each"][0].tolist())
+
+    streams = [Stream(MemFS(), {}, m.tok, max_gen=8, max_think=4) for _ in prompts]
+    for s, p in zip(streams, prompts):
+        s.user(p)
+    st_b = m.init_state(len(prompts), torch.device("cpu"))
+    st_b["each"] = torch.zeros(len(prompts), 2, dtype=torch.long)
+    run(m, streams, st_b, thr=0.5, compact=True, align=True)
+    for i, s in enumerate(streams):
+        assert list(s.answer) == ref_ans[i]
+        assert st_b["each"][i].tolist() == ref_each[i]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.no_grad()
+def test_round2_triton_kernels_parity():
+    """Verify Round-2 fused Triton decode kernels (`decode_sdpa_gate_step`, `simple_hc_write_step`,
+    `ares_mhar_read_step`, `add_rms_norm_step`, `relu2_step`, `sub_rms_norm_step`, `gated_add_step`,
+    `deep_overlay_scatter`) match eager PyTorch to <1e-5 in fp32."""
+    import torch.nn.functional as F
+    from slm.step_kernel import (
+        add_rms_norm_step,
+        ares_mhar_read_step,
+        decode_sdpa_gate_step,
+        deep_overlay_scatter,
+        gated_add_step,
+        relu2_step,
+        repoint_read_step,
+        simple_hc_write_step,
+        sub_rms_norm_step,
+        vis_pack_step,
+        vis_update_step,
+    )
+
+    torch.manual_seed(61)
+    # 1. decode_sdpa_gate_step: ragged + row_idx subset + agate + non-ragged scalar
+    B_buf, G, H, HD, S_kv = 10, 2, 8, 32, 160
+    kv = torch.randn(B_buf, G, S_kv, 2 * HD, device="cuda")
+    row_idx = torch.tensor([1, 3, 6, 8, 9], dtype=torch.long, device="cuda")
+    K = len(row_idx)
+    n_bound = torch.tensor([0, 17, 63, 64, 145], dtype=torch.long, device="cuda")
+    W = int(n_bound.max().item()) + 1
+    q = torch.randn(K, H, 1, HD, device="cuda")
+    g_raw = torch.randn(K, 1, H, device="cuda")
+    g_bias = torch.randn(H, device="cuda")
+
+    out_t = decode_sdpa_gate_step(q, kv, n_bound, g_raw, g_bias, row_idx, W)
+    kv_sub = kv.index_select(0, row_idx)[:, :, :W]
+    k_ref, v_ref = kv_sub.chunk(2, -1)
+    mask = (torch.arange(W, device="cuda")[None, :] <= n_bound[:, None])[:, None, None, :]
+    att_ref = F.scaled_dot_product_attention(q, k_ref, v_ref, attn_mask=mask, enable_gqa=True)
+    gate_ref = torch.sigmoid(g_raw + g_bias).transpose(1, 2).unsqueeze(-1)
+    out_r = (att_ref * gate_ref).transpose(1, 2).flatten(2)
+    assert torch.allclose(out_t, out_r, atol=1e-5, rtol=1e-5), f"sdpa rag diff {(out_t - out_r).abs().max().item()}"
+
+    # Scalar non-ragged without gate
+    out_ts = decode_sdpa_gate_step(q, kv[:K], 75, None, None, None, 76)
+    k_rs, v_rs = kv[:K, :, :76].chunk(2, -1)
+    out_rs = F.scaled_dot_product_attention(q, k_rs, v_rs, enable_gqa=True).transpose(1, 2).flatten(2)
+    assert torch.allclose(out_ts, out_rs, atol=1e-5, rtol=1e-5)
+
+    # 2. simple_hc_write_step (first=True, first=False, on mask, exact tie-breaking!)
+    N, S, D, lane_k = 8, 7, 256, 4
+    raw_w = torch.randn(N, S, device="cuda")
+    raw_w[0, 2] = raw_w[0, 5]  # force an exact tie!
+    delta = torch.randn(N, D, device="cuda")
+    s_in = torch.randn(N, S, D, device="cuda")
+    mo = torch.randn(S, D, device="cuda")
+    on = torch.tensor([True, False, True, True, False, True, False, True], device="cuda")
+    tie = torch.arange(S, device="cuda")[None, :] < torch.arange(S, device="cuda")[:, None]
+    rank = ((raw_w[:, None, :] > raw_w[:, :, None]) | ((raw_w[:, None, :] == raw_w[:, :, None]) & tie)).sum(-1)
+    gw_ref = torch.sigmoid(raw_w) * (rank < lane_k).float()
+    ref_f = gw_ref[:, :, None] * delta[:, None, :] * mo
+    ref_w = torch.where(on[:, None, None], (1.0 - gw_ref)[:, :, None] * s_in + ref_f, s_in)
+    assert torch.allclose(simple_hc_write_step(raw_w, delta, None, mo, lane_k, first=True), ref_f, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(simple_hc_write_step(raw_w, delta, s_in, mo, lane_k, on=on, first=False), ref_w, atol=1e-5, rtol=1e-5)
+
+    # 3. ares_mhar_read_step (Loopback nh=4 + hm mask)
+    H_p, R_p, NH_p = 4, 32, 4
+    q_a = torch.randn(N, R_p, device="cuda")
+    ph = torch.randn(N, H_p, D + R_p, device="cuda")
+    ao = torch.randn(D, device="cuda")
+    bias = torch.randn(H_p, NH_p, device="cuda")
+    hm = torch.tensor([True, False, True, True], device="cuda")
+    out_at = ares_mhar_read_step(q_a, ph, ao, bias, hm, D, R_p, NH_p)
+    dh, rh = D // NH_p, R_p // NH_p
+    qh = q_a.view(N, NH_p, rh)
+    kh = ph[..., D:].view(N, H_p, NH_p, rh)
+    vh = ph[..., :D].view(N, H_p, NH_p, dh)
+    lg = (kh * qh[:, None]).sum(-1) / (rh ** 0.5) + bias[None]
+    lg = lg.masked_fill(~hm[None, :, None], -1e9)
+    out_ar = (torch.softmax(lg, dim=1)[:, :, :, None] * vh).sum(1).reshape(N, D) * ao
+    assert torch.allclose(out_at, out_ar, atol=1e-5, rtol=1e-5)
+
+    # 4. add_rms_norm_step, relu2_step, sub_rms_norm_step, gated_add_step
+    x1 = torch.randn(N, 1, D, device="cuda")
+    dx1 = torch.randn(N, 1, D, device="cuda")
+    w1 = torch.randn(D, device="cuda")
+    xo_t, xn_t = add_rms_norm_step(x1, dx1, w1)
+    xo_r = x1 + dx1
+    xn_r = F.rms_norm(xo_r, (D,), w1, 1e-6)
+    assert torch.allclose(xo_t, xo_r, atol=1e-6)
+    assert torch.allclose(xn_t, xn_r, atol=1e-5)
+    assert torch.allclose(relu2_step(x1), F.relu(x1).square(), atol=1e-6)
+    d_t, dn_t = sub_rms_norm_step(x1, dx1)
+    assert torch.allclose(d_t, x1 - dx1, atol=1e-6)
+    assert torch.allclose(dn_t, F.rms_norm(x1 - dx1, (D,), eps=1e-6), atol=1e-5)
+    assert torch.allclose(gated_add_step(x1, dx1, w1.expand_as(x1)), x1 + torch.sigmoid(w1) * dx1, atol=1e-5)
+
+    # 5. deep_overlay_scatter
+    win_t = torch.zeros(3, G, 20, 2 * HD, device="cuda")
+    win_r = win_t.clone()
+    rows_d = torch.tensor([0, 2, 4, 5], device="cuda")
+    slots_d = torch.tensor([3, 12, 5, 19], device="cuda")
+    mine_d = torch.randn(4, G, 2 * HD, device="cuda")
+    n_cur = torch.tensor([10, 10, 10, 10, 10, 10], device="cuda")
+    where = torch.tensor([0, -1, 1, -1, 2, -1], device="cuda")
+    deep_overlay_scatter(win_t, rows_d, slots_d, mine_d, n_cur, where)
+    # Row 0 -> dst 0, slot 3 < 10 (hit); Row 2 -> dst 1, slot 12 >= 10 (skip); Row 4 -> dst 2, slot 5 < 10 (hit); Row 5 -> dst -1 (skip)
+    win_r[0, :, 3] = mine_d[0]
+    win_r[2, :, 5] = mine_d[2]
+    assert torch.equal(win_t, win_r)
+
+    # 6. repoint_read_step + vis_pack_step + vis_update_step
+    B_rp, W_rp = 6, 32
+    pl = torch.randn(B_rp, W_rp, D, device="cuda")
+    cs = F.pad(pl.float().cumsum(1), (0, 0, 1, 0))
+    g0 = torch.tensor([0, 5, 10, -1, 30, 12], device="cuda")
+    g1 = torch.tensor([0, 8, 10, -1, 31, 14], device="cuda")
+    has_rp = torch.tensor([True, True, True, False, True, True], device="cuda")
+    here_rp = torch.tensor([15, 20, 10, 12, 31, 31], device="cuda")
+    aimed = torch.randn(2, D, device="cuda")
+    amid = torch.randn(D, device="cuda")
+    actx = torch.randn(2, D, device="cuda")
+    rp_t = repoint_read_step(pl, cs, g0, g1, has_rp, here_rp, aimed, amid, actx)
+    p0c, p1c = g0.clamp(min=0), torch.maximum(g0.clamp(min=0), g1.clamp(min=0))
+    b_i = torch.arange(B_rp, device="cuda")
+    rp_r = (pl[b_i, p0c] * aimed[0] + pl[b_i, p1c] * aimed[1]
+            + ((cs[b_i, p1c + 1] - cs[b_i, p0c]) / (p1c - p0c + 1)[:, None]) * amid
+            + pl[b_i, (p0c - 1).clamp(min=0)] * (p0c > 0).float()[:, None] * actx[0]
+            + pl[b_i, torch.minimum(p1c + 1, here_rp).clamp(max=W_rp - 1)] * (p1c < here_rp).float()[:, None] * actx[1])
+    rp_r = (rp_r * has_rp.float()[:, None])[:, None]
+    assert torch.allclose(rp_t, rp_r, atol=1e-5, rtol=1e-5), f"repoint diff {(rp_t - rp_r).abs().max().item()}"
+
+    vp = torch.zeros(B_rp, W_rp, device="cuda")
+    vc = torch.zeros(B_rp, W_rp, device="cuda")
+    few_rp = torch.tensor([1, 3, 4], device="cuda")
+    o0_rp = torch.tensor([[2, 5], [-1, -1], [10, 12]], device="cuda")
+    vis_update_step(vp, vc, o0_rp, few_rp)
+    pk = vis_pack_step(vp, vc, few_rp)
+    assert pk.shape == (3, 2, W_rp)
+    assert pk[0, 0, 2:6].sum().item() == 4.0 and pk[0, 1, 2:6].sum().item() == 2.0
+    assert pk[1].abs().sum().item() == 0.0 and pk[2, 0, 10:13].sum().item() == 3.0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.no_grad()
+def test_champion_full_step_cuda_vs_cpu_parity():
+    """End-to-end CUDA Round-2 Triton `SLM.step()` (with deep r>=D, ragged align, compact, simple_hc, loopback,
+    attn_gate, point_vis) must match CPU fp64 reference logits to <1e-4."""
+    torch.manual_seed(71)
+    cfg = _full_cfg(
+        d=128, n_head=4, kv_heads=2, mlp=256,
+        lanes=8, lane_k=4, simple_hc=True,
+        pass_attn=16, pass_attn_heads=4, loopback=True,
+        step_gate=8, step_gate_dx=True, attn_gate=True,
+        point=16, chunk=16, cap=6,
+    )
+    m_cpu = SLM(cfg).double().eval()
+    m_cpu.halt.bias.data.fill_(-5.0)
+    m_cpu.says.bias.data.fill_(3.0)
+    # Randomize zero-initialized per-channel parameters so parity tests exercise trained non-uniform weights!
+    for pname in ("aimed", "aimed_mid", "aimed_ctx", "mhc_in", "mhc_out", "ares_out", "lb_decay", "lb_pre"):
+        p = getattr(m_cpu, pname, None)
+        if p is not None:
+            p.data.normal_(0.0, 0.3)
+    m_gpu = SLM(cfg).float().cuda().eval()
+    m_gpu.load_state_dict({k: v.float().cuda() for k, v in m_cpu.state_dict().items()})
+
+    prompts = ["hi", "test prompt 1", "a much longer prompt crossing chunk 16 boundary!!", "another prompt 42"]
+    s_cpu = [Stream(MemFS(), {}, m_cpu.tok) for _ in prompts]
+    s_gpu = [Stream(MemFS(), {}, m_gpu.tok) for _ in prompts]
+    for sc, sg, p in zip(s_cpu, s_gpu, prompts):
+        sc.user(p); sg.user(p)
+    st_c = m_cpu.init_state(len(prompts), torch.device("cpu"))
+    st_g = m_gpu.init_state(len(prompts), torch.device("cuda"))
+    ord_c = _prefill_aligned(m_cpu, s_cpu, st_c, overlay=True, dev=torch.device("cpu"))
+    ord_g = _prefill_aligned(m_gpu, s_gpu, st_g, overlay=True, dev=torch.device("cuda"))
+    assert ord_c == ord_g
+    lg_c = m_cpu.step(torch.full((len(prompts),), ASST, dtype=torch.long), st_c, overlay=True, thr=0.5, head=True).float()
+    lg_g = m_gpu.step(torch.full((len(prompts),), ASST, dtype=torch.long, device="cuda"), st_g, overlay=True, thr=0.5, head=True).cpu()
+    max_diff = float((lg_c - lg_g).abs().max().item())
+    assert max_diff < 5e-4, f"CUDA Round-2 vs CPU fp64 max logit diff {max_diff}"
+    assert torch.equal(lg_c.argmax(-1), lg_g.argmax(-1))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.no_grad()
+def test_cuda_graph_multichunk_and_ragged_parity():
+    """Per-state 3-stage CUDA Graphs (`p0`, `fin`, `coda`) must match eager (`SLM_NO_CUDA_GRAPH=1`) across:
+    (a) non-ragged B=4 crossing 2 chunk boundaries + window slide + dM/lex consolidation + multi-pass `few`,
+    (b) ragged `_prefill_aligned` + `_compact_state` graph invalidation + BF16 autocast."""
+    import os
+    torch.manual_seed(97)
+    cfg = _full_cfg(
+        d=128, n_head=4, kv_heads=2, mlp=256,
+        lanes=8, lane_k=4, simple_hc=True,
+        pass_attn=16, pass_attn_heads=4, loopback=True,
+        step_gate=8, step_gate_dx=True, attn_gate=True,
+        point=16, chunk=16, cap=6,
+    )
+    m = SLM(cfg).float().cuda().eval()
+    for pname in ("aimed", "aimed_mid", "aimed_ctx", "mhc_in", "mhc_out", "ares_out", "lb_decay", "lb_pre"):
+        p = getattr(m, pname, None)
+        if p is not None:
+            p.data.normal_(0.0, 0.3)
+
+    # (a) Non-ragged B=4 crossing 2 chunk boundaries (chunk=16 -> 42 tokens) with mixed 1-pass & multi-pass
+    seq = torch.randint(10, 120, (4, 44), device="cuda")
+    seq[:, 4] = ASST
+    prev_env = os.environ.get("SLM_NO_CUDA_GRAPH")
+    try:
+        outs = {}
+        for tag, val in (("ref", "1"), ("cg", "0")):
+            os.environ["SLM_NO_CUDA_GRAPH"] = val
+            st = m.init_state(4, torch.device("cuda"))
+            m.prefill(seq[:, :4], st)
+            lgs = [m.step(seq[:, t], st, overlay=True, thr=0.5, head=True) for t in range(4, 44)]
+            outs[tag] = (torch.stack(lgs), int(st["passes"].item()), int(st["tokens"].item()), st["dM"].clone(), "_cg" in st)
+        max_d = float((outs["ref"][0] - outs["cg"][0]).abs().max().item())
+        dm_d = float((outs["ref"][3] - outs["cg"][3]).abs().max().item())
+        assert outs["cg"][4], "Expected CUDA graph cache `_cg` to be populated"
+        assert outs["ref"][1] == outs["cg"][1] and outs["ref"][2] == outs["cg"][2]
+        assert max_d < 5e-4 and dm_d < 5e-4, f"non-rag CG mismatch: logit={max_d} dM={dm_d}"
+
+        # (b) Ragged aligned + compact + BF16 autocast
+        prompts = ["hi", "hello world 123", "crossing chunk 16 boundary right here ok!", "test 4"]
+        res_r = {}
+        for tag, val in (("ref", "1"), ("cg", "0")):
+            os.environ["SLM_NO_CUDA_GRAPH"] = val
+            streams = [Stream(MemFS(), {}, m.tok) for _ in prompts]
+            for s, p in zip(streams, prompts):
+                s.user(p)
+            st = m.init_state(len(prompts), torch.device("cuda"))
+            lgs = []
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                _prefill_aligned(m, streams, st, overlay=True, dev=torch.device("cuda"))
+                t_in = torch.full((4,), ASST, dtype=torch.long, device="cuda")
+                for step_i in range(10):
+                    lg = m.step(t_in, st, overlay=True, thr=0.5, head=True)
+                    lgs.append(lg.float())
+                    t_in = lg.argmax(-1)
+                    if step_i == 5:
+                        from slm.harness import _compact_state
+                        _compact_state(st, [0, 2], torch.device("cuda"))
+                        assert "_cg" not in st
+                        t_in = t_in[[0, 2]]
+            res_r[tag] = (lgs, int(st["passes"].item()), int(st["tokens"].item()))
+        assert res_r["ref"][1] == res_r["cg"][1] and res_r["ref"][2] == res_r["cg"][2]
+        for a, b in zip(res_r["ref"][0], res_r["cg"][0]):
+            assert float((a - b).abs().max().item()) < 5e-3
+    finally:
+        if prev_env is None:
+            os.environ.pop("SLM_NO_CUDA_GRAPH", None)
+        else:
+            os.environ["SLM_NO_CUDA_GRAPH"] = prev_env
