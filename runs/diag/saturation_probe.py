@@ -1,0 +1,670 @@
+"""Consistent, architecture-agnostic saturation & bottleneck analyzer for SLM checkpoints.
+
+Designed to carry forward across checkpoints, training budgets, and model scales (e.g., E272, E273,
+E274, and future width/depth/memory changes) with identical metrics and `--compare` table output.
+
+Five orthogonal saturation lenses:
+  1. Weight Spectral Saturation (SVD): normalized effective rank, stable rank, top-10% energy, RMS
+     per subsystem (pre, loop, coda, mem, lex_ent, pointer, loop_ctrl, io, vocab).
+  2. Live Activation & ReLU^2 MLP Utilization (on fixed held-out open prose + reasoning prompts):
+     dead-neuron %, active firing density %, hyper-active %, and residual-stream effective rank.
+  3. Loop-Depth & Memory Utility Ablations: NLL/bpc vs loop-pass cap (1, 2, 4, 8) and overlay
+     (dM + lex_ent) ON vs OFF on 512-tok and 2048-tok held-out stories + reasoning turns.
+  4. Empirical Parameter-Starvation Pressure (read-only held-out gradient / 1st-order Taylor share):
+     `starvation_idx = taylor_share% / param_share%` (>1.5x = parameter-starved; <0.7x = headroom)
+     measured separately on open prose and hard reasoning prompts.
+  5. Training Scaling Trajectory (optional `--logs`): tokens/param ratio and bpc decay per token
+     doubling across early / mid / late training intervals.
+
+Usage:
+    PYTHONPATH=build/wt-main .venv/bin/python runs/diag/saturation_probe.py \
+        runs/local/mix14-e272-pre50k/s2c/swa/model.pt \
+        --logs runs/local/mix14-e272-pre50k/train_s12a.log runs/local/mix14-e272-pre50k/train_s2c.log \
+        --dev cuda --json runs/local/mix14-e272-pre50k/eval/saturation.json
+
+    PYTHONPATH=build/wt-main .venv/bin/python runs/diag/saturation_probe.py \
+        --compare a.json b.json [c.json ...]
+"""
+import argparse
+import itertools
+import json
+import math
+import random
+import re
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+_REPO = Path(__file__).resolve().parents[2]
+if str(_REPO) not in sys.path:
+    sys.path.insert(0, str(_REPO))
+_DATA = _REPO / "data" if (_REPO / "data").exists() else Path("/home/lucas/agents/slm/data")
+
+import torch
+import torch.nn.functional as F
+
+import slm.tasks as T
+from slm.data import as_tensor, fixed_stories
+from slm.model import load
+from slm.stories import Corpus
+from slm.tok import PAD, THINK
+
+SUBSYSTEM_ORDER = (
+    "io.in", "io.out",
+    "pre.attn", "pre.mlp",
+    "loop.attn", "loop.mlp",
+    "coda.attn", "coda.mlp",
+    "mem", "lex_ent", "pointer", "loop_ctrl", "norms", "vocab",
+)
+
+
+def classify_param(name):
+    """Map any SLM parameter name into a canonical subsystem bucket (1D RMSNorm scales isolated in `norms`)."""
+    if name == "vocab":
+        return "vocab"
+    if name == "norm.w" or name.endswith((".n1.w", ".n2.w", ".norm.w", ".in_norm.w")):
+        return "norms"
+    if name.startswith(("word_in.", "emb.")):
+        return "io.in"
+    if name.startswith(("word.", "says.")):
+        return "io.out"
+    for blk in ("pre", "loop", "coda"):
+        if name.startswith(f"{blk}."):
+            if any(k in name for k in (".fc.", ".out.")):
+                return f"{blk}.mlp"
+            return f"{blk}.attn"
+    if name.startswith("mem."):
+        return "mem"
+    if name.startswith("lex_ent."):
+        return "lex_ent"
+    if any(name.startswith(p) for p in ("aim", "spot", "after", "none")):
+        return "pointer"
+    if any(name.startswith(p) for p in ("passes", "mhc", "ares", "lb_", "halt", "step_", "anchor", "reads", "fed")):
+        return "loop_ctrl"
+    return "io.out"
+
+
+def matrix_spectral_stats(t, center=False):
+    """SVD spectral capacity stats for a 2D weight matrix (or flattened >=2D matrix)."""
+    w = t.detach().float().cpu()
+    if w.ndim > 2:
+        w = w.reshape(w.shape[0], -1)
+    if center:
+        w = w - w.mean(dim=0, keepdim=True)
+    m, n = w.shape
+    k = min(m, n)
+    if k < 2:
+        return None
+    s = torch.linalg.svdvals(w)
+    e = s * s
+    tot = float(e.sum())
+    if tot <= 1e-18:
+        return dict(k=k, erank_norm=0.0, srank_norm=0.0, top10_e=1.0, rms=0.0, near_zero=1.0)
+    p = (e / tot).clamp_min(1e-18)
+    ent = float(-(p * p.log()).sum())
+    erank = math.exp(ent)
+    srank = tot / float(e[0].clamp_min(1e-18))
+    top10_k = max(1, int(math.ceil(0.10 * k)))
+    top10_e = float(e[:top10_k].sum() / tot)
+    rms = float(w.pow(2).mean().sqrt())
+    near_zero = float((w.abs() < 0.05 * rms).float().mean()) if rms > 0 else 1.0
+    return dict(
+        k=k,
+        erank_norm=erank / k,
+        srank_norm=srank / k,
+        top10_e=top10_e,
+        rms=rms,
+        near_zero=near_zero,
+    )
+
+
+def analyze_weights(model):
+    """Lens 1: Parameter share and SVD spectral saturation per subsystem."""
+    base_total = int(model.n_params())
+    groups = defaultdict(lambda: {"params": 0, "mats": []})
+    per_matrix = {}
+    for name, p in model.named_parameters():
+        g = classify_param(name)
+        groups[g]["params"] += p.numel()
+        if p.ndim >= 2 and min(p.shape[0], p.numel() // p.shape[0]) >= 2:
+            st = matrix_spectral_stats(p, center=(name in ("vocab", "emb.weight")))
+            if st is not None:
+                st["shape"] = list(p.shape)
+                st["numel"] = p.numel()
+                groups[g]["mats"].append(st)
+                per_matrix[name] = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in st.items()}
+
+    out = {}
+    for g in SUBSYSTEM_ORDER:
+        if g not in groups:
+            continue
+        info = groups[g]
+        mats = info["mats"]
+        wsum = sum(m["numel"] for m in mats) or 1
+        if mats:
+            er = sum(m["erank_norm"] * m["numel"] for m in mats) / wsum
+            sr = sum(m["srank_norm"] * m["numel"] for m in mats) / wsum
+            t10 = sum(m["top10_e"] * m["numel"] for m in mats) / wsum
+            rms = sum(m["rms"] * m["numel"] for m in mats) / wsum
+            nz = sum(m["near_zero"] * m["numel"] for m in mats) / wsum
+        else:
+            er = sr = t10 = rms = nz = 0.0
+        out[g] = {
+            "params": info["params"],
+            "base_share_pct": round(100.0 * info["params"] / max(base_total, 1), 2) if g != "vocab" else 0.0,
+            "n_mats": len(mats),
+            "erank_pct": round(100.0 * er, 1),
+            "srank_pct": round(100.0 * sr, 1),
+            "top10_energy_pct": round(100.0 * t10, 1),
+            "rms": round(rms, 4),
+            "near_zero_pct": round(100.0 * nz, 1),
+        }
+    return {"base_params": base_total, "total_params": sum(p.numel() for p in model.parameters()), "subsystems": out, "matrices": per_matrix}
+
+
+def build_reasoning_batches(model, n_convs=24, seq_len=1024, seed=20261210):
+    """Fixed deterministic held-out synthetic reasoning conversations (answer-only, syntax-agnostic so
+    checkpoints with different <think> styles compare apples-to-apples and latent loops are exercised)."""
+    tok, chunk = model.tok, model.c.chunk
+    old_split, old_reach, old_fit = T.SPLIT, T.REACH, T.FIT
+    T.SPLIT = "held"
+    T.REACH = 36
+    T.FIT = None
+    try:
+        focus = {"rules_branch": 5, "world_track": 5, "grid_steps": 5, "rel_compose": 5, "story_pick": 4}
+        w_vec = [focus.get(name, 0) for name, *_ in T.TASKS]
+        cum = list(itertools.accumulate(w_vec))
+        rng = random.Random(seed)
+        convs = [T.conversation(rng, seq_len, chunk, tok=tok, cum=cum, narrow=0.0, near=0.0, varied_body=T.VARIED_BODY) for _ in range(n_convs)]
+        batch, _, _ = as_tensor(convs, seq_len, chunk, 1)
+        # batch: (N, 4+, L): col 0=idx, col 1=mask (answer supervised tokens)
+        return batch[:, 0].long(), batch[:, 1].bool()
+    finally:
+        T.SPLIT, T.REACH, T.FIT = old_split, old_reach, old_fit
+
+
+def activation_erank_pct(acts_2d):
+    """Normalized effective rank (%) of token representations (N, d) after mean-centering."""
+    x = acts_2d.float()
+    if x.shape[0] < x.shape[1]:
+        return 0.0
+    x = x - x.mean(dim=0, keepdim=True)
+    # Covariance eigenvalues via (d, d) Gram matrix (fast even for N=16k!)
+    cov = (x.T @ x) / max(x.shape[0] - 1, 1)
+    eig = torch.linalg.eigvalsh(cov).clamp_min(1e-18)
+    p = eig / eig.sum()
+    ent = float(-(p * p.log()).sum())
+    return 100.0 * math.exp(ent) / x.shape[1]
+
+
+@torch.no_grad()
+def analyze_activations(model, dev, prose_idx, reason_idx):
+    """Lens 2: Live MLP ReLU^2 sparsity / dead neurons & residual activation effective rank."""
+    results = {}
+    for domain, idx_all in (("prose", prose_idx), ("reasoning", reason_idx)):
+        mlp_stats = {}
+        act_samples = defaultdict(list)
+        hooks = []
+
+        def _make_fc_hook(bname):
+            def _hook(_mod, _inp, out):
+                # ReLU^2 MLP: firing condition is pre-activation > 0
+                y = out.detach()
+                flat = y.reshape(-1, y.shape[-1])
+                fired = (flat > 0)
+                st = mlp_stats.get(bname)
+                if st is None:
+                    st = {
+                        "count": 0,
+                        "fired_per_unit": torch.zeros(flat.shape[-1], dtype=torch.long, device=flat.device),
+                        "relu2_sum": 0.0,
+                        "calls": 0,
+                    }
+                    mlp_stats[bname] = st
+                st["count"] += flat.shape[0]
+                st["fired_per_unit"] += fired.sum(dim=0)
+                st["relu2_sum"] += float(F.relu(flat.float()).pow(2).mean().item())
+                st["calls"] += 1
+            return _hook
+
+        def _make_blk_hook(bname):
+            def _hook(_mod, _inp, out):
+                h = out[0] if isinstance(out, tuple) else out
+                flat = h.detach().reshape(-1, h.shape[-1])
+                if flat.shape[0] > 512:
+                    step = max(1, flat.shape[0] // 512)
+                    flat = flat[::step][:512]
+                act_samples[bname].append(flat.float().cpu())
+            return _hook
+
+        for grp in ("pre", "loop", "coda"):
+            seq = getattr(model, grp, None)
+            if seq is None:
+                continue
+            for bi, blk in enumerate(seq):
+                bname = f"{grp}.{bi}"
+                if hasattr(blk, "fc"):
+                    hooks.append(blk.fc.register_forward_hook(_make_fc_hook(bname)))
+                hooks.append(blk.register_forward_hook(_make_blk_hook(bname)))
+
+        try:
+            bs = 8
+            for i in range(0, min(idx_all.shape[0], 32), bs):
+                x = idx_all[i:i + bs].to(dev)
+                model(x, overlay=True)
+        finally:
+            for h in hooks:
+                h.remove()
+
+        dom_out = {}
+        for bname, st in mlp_stats.items():
+            rate = st["fired_per_unit"].float().cpu() / max(st["count"], 1)
+            dead_pct = float((rate < 0.005).float().mean() * 100.0)
+            active_pct = float(rate.mean() * 100.0)
+            hyper_pct = float((rate > 0.50).float().mean() * 100.0)
+            acts = torch.cat(act_samples[bname], dim=0) if act_samples[bname] else None
+            er_pct = activation_erank_pct(acts) if acts is not None else 0.0
+            dom_out[bname] = {
+                "width": int(rate.numel()),
+                "dead_pct": round(dead_pct, 2),
+                "active_pct": round(active_pct, 1),
+                "hyper_pct": round(hyper_pct, 1),
+                "act_erank_pct": round(er_pct, 1),
+                "calls": st["calls"],
+            }
+        results[domain] = dom_out
+    return results
+
+
+@torch.no_grad()
+def eval_nll_and_passes(model, dev, idx_all, mask_all=None, overlay=True, max_loops_cap=None, thr=0.5, bs=8, mask_think=False):
+    """Exact cross-entropy NLL over valid (or masked) next-token positions + true passes per scored token."""
+    orig_loops = model.c.max_loops
+    if max_loops_cap is not None:
+        model.c.max_loops = min(orig_loops, int(max_loops_cap))
+    total_nll = 0.0
+    total_toks = 0
+    spent_sum = 0.0
+    try:
+        for i in range(0, idx_all.shape[0], bs):
+            x = idx_all[i:i + bs].to(dev)
+            spent = []
+            logits, _ = model(x, overlay=overlay, thr=thr, spent=spent)
+            tgt = x[:, 1:]
+            lg = logits[:, :-1].float()
+            if mask_think:
+                lg = lg.clone()
+                lg[..., THINK] = -1e9
+            if mask_all is not None:
+                valid = mask_all[i:i + bs, 1:].to(dev) & (tgt != PAD)
+            else:
+                valid = tgt != PAD
+            if valid.any():
+                total_nll += float(F.cross_entropy(lg[valid], tgt[valid], reduction="sum").item())
+                total_toks += int(valid.sum().item())
+            if spent:
+                # `spent` counts pass-executions over non-fed (spoken) positions in SLM.forward
+                spent_sum += sum(float(v.item() if torch.is_tensor(v) else v) for v in spent)
+    finally:
+        model.c.max_loops = orig_loops
+    mean_nll = total_nll / max(total_toks, 1)
+    passes_per_scored = spent_sum / max(total_toks, 1) if spent_sum > 0 else 1.0
+    return mean_nll, total_toks, passes_per_scored
+
+
+def analyze_ablations(model, dev, prose_512_idx, prose_512_mask, chars_512, prose_2048_idx, prose_2048_mask, reason_idx, reason_mask):
+    """Lens 3: Loop-pass scaling (1, 2, 4, 8) and dM/lex_ent memory overlay utility."""
+    orig_loops = model.c.max_loops
+    caps = sorted({k for k in (1, 2, 4, orig_loops) if k <= orig_loops})
+
+    # 1. Valid-adult 512 (matches standard valid-adult benchmark exactly!)
+    nll_512_on, tok_512, pass_512 = eval_nll_and_passes(model, dev, prose_512_idx, prose_512_mask, overlay=True, thr=0.5, bs=16)
+    nll_512_off, _, _ = eval_nll_and_passes(model, dev, prose_512_idx, prose_512_mask, overlay=False, thr=0.5, bs=16)
+    bpc_512_on = (nll_512_on * tok_512) / max(chars_512, 1) / math.log(2)
+    bpc_512_off = (nll_512_off * tok_512) / max(chars_512, 1) / math.log(2)
+
+    # 2. Long-context 2048 prose (tests OOW dM + lex_ent gain across 4 chunks!)
+    nll_2048_on, _, _ = eval_nll_and_passes(model, dev, prose_2048_idx, prose_2048_mask, overlay=True, thr=0.5, bs=4)
+    nll_2048_off, _, _ = eval_nll_and_passes(model, dev, prose_2048_idx, prose_2048_mask, overlay=False, thr=0.5, bs=4)
+
+    # 3. Loop-pass cap sweep on prose_512 (subset 64 rows) and reasoning (THINK masked -> pure latent-loop gain!)
+    sub_p, sub_pm = prose_512_idx[:64], prose_512_mask[:64]
+    loop_prose = {}
+    loop_reason = {}
+    loop_reason_forced = {}
+    for k in caps:
+        np_k, _, pp_k = eval_nll_and_passes(model, dev, sub_p, sub_pm, overlay=True, max_loops_cap=k, thr=0.5, bs=16)
+        nr_k, _, pr_sc = eval_nll_and_passes(model, dev, reason_idx, reason_mask, overlay=True, max_loops_cap=k, thr=0.5, bs=8, mask_think=True)
+        # thr=1.01 prevents early halting so every assistant token takes all `k` loop passes!
+        nf_k, _, pf_sc = eval_nll_and_passes(model, dev, reason_idx, reason_mask, overlay=True, max_loops_cap=k, thr=1.01, bs=8, mask_think=True)
+        loop_prose[str(k)] = {"nll": round(np_k, 4), "mean_passes": round(pp_k, 2)}
+        loop_reason[str(k)] = {"nll": round(nr_k, 4), "mean_passes": round(pr_sc, 2)}
+        loop_reason_forced[str(k)] = {"nll": round(nf_k, 4), "mean_passes": round(pf_sc, 2)}
+
+    # Reasoning overlay ON vs OFF (THINK masked)
+    nr_off, _, _ = eval_nll_and_passes(model, dev, reason_idx, reason_mask, overlay=False, thr=0.5, bs=8, mask_think=True)
+
+    return {
+        "valid_512": {
+            "nll_on": round(nll_512_on, 4),
+            "bpc_on": round(bpc_512_on, 4),
+            "nll_off": round(nll_512_off, 4),
+            "bpc_off": round(bpc_512_off, 4),
+            "overlay_nll_gain": round(nll_512_off - nll_512_on, 4),
+            "mean_passes": round(pass_512, 2),
+        },
+        "prose_2048": {
+            "nll_on": round(nll_2048_on, 4),
+            "nll_off": round(nll_2048_off, 4),
+            "overlay_nll_gain": round(nll_2048_off - nll_2048_on, 4),
+        },
+        "reasoning_overlay_nll_gain": round(nr_off - loop_reason[str(orig_loops)]["nll"], 4),
+        "loop_cap_prose": loop_prose,
+        "loop_cap_reasoning_adaptive": loop_reason,
+        "loop_cap_reasoning_forced": loop_reason_forced,
+    }
+
+
+def analyze_gradient_pressure(model, dev, prose_idx, prose_mask, reason_idx, reason_mask, base_shares):
+    """Lens 4: Empirical held-out gradient / 1st-order Taylor parameter-starvation profile."""
+    results = {}
+    for domain, idx_all, mask_all, n_use, bs in (
+        ("prose", prose_idx, prose_mask, min(16, prose_idx.shape[0]), 2),
+        ("reasoning", reason_idx, reason_mask, min(24, reason_idx.shape[0]), 4),
+    ):
+        model.zero_grad(set_to_none=True)
+        n_batches = 0
+        # Accumulate mean loss gradient across held-out batches (read-only: never steps optimizer!)
+        for i in range(0, min(idx_all.shape[0], n_use), bs):
+            x = idx_all[i:i + bs].to(dev)
+            logits, _ = model(x, overlay=True, thr=0.5)
+            tgt = x[:, 1:]
+            lg = logits[:, :-1].float()
+            valid = (mask_all[i:i + bs, 1:].to(dev) & (tgt != PAD)) if mask_all is not None else (tgt != PAD)
+            if not valid.any():
+                continue
+            loss = F.cross_entropy(lg[valid], tgt[valid], reduction="mean")
+            loss.backward()
+            n_batches += 1
+
+        agg = defaultdict(lambda: {"g2": 0.0, "w2": 0.0, "taylor": 0.0, "n": 0})
+        for name, p in model.named_parameters():
+            if p.grad is None:
+                continue
+            g = classify_param(name)
+            gr = p.grad.detach().float() / max(n_batches, 1)
+            wt = p.detach().float()
+            agg[g]["g2"] += float(gr.pow(2).sum().item())
+            agg[g]["w2"] += float(wt.pow(2).sum().item())
+            agg[g]["taylor"] += float((gr * wt).abs().sum().item())
+            agg[g]["n"] += p.numel()
+        model.zero_grad(set_to_none=True)
+
+        base_taylor = sum(v["taylor"] for k, v in agg.items() if k not in ("vocab", "norms")) or 1e-12
+        base_n = sum(v["n"] for k, v in agg.items() if k not in ("vocab", "norms")) or 1
+        dom_out = {}
+        for g in SUBSYSTEM_ORDER:
+            if g not in agg:
+                continue
+            v = agg[g]
+            g_norm = math.sqrt(v["g2"])
+            w_norm = math.sqrt(v["w2"])
+            g_rms = g_norm / math.sqrt(max(v["n"], 1))
+            rel = g_norm / (w_norm + 1e-8)
+            t_share = 100.0 * v["taylor"] / base_taylor
+            p_share = (100.0 * v["n"] / base_n) if g == "vocab" else base_shares.get(g, 0.0)
+            starv = (t_share / p_share) if (p_share > 0 and g != "norms") else 0.0
+            dom_out[g] = {
+                "grad_rms": round(g_rms, 6),
+                "rel_pressure": round(rel, 4),
+                "taylor_share_pct": round(t_share, 2),
+                "param_share_pct": round(p_share, 2),
+                "starvation_idx": round(starv, 2),
+            }
+        results[domain] = dom_out
+    return results
+
+
+def parse_training_logs(log_paths, base_params, batch_tokens=49152):
+    """Lens 5: Extract valid-adult bpc scaling trajectory and tokens/param from train logs."""
+    if not log_paths:
+        return None
+    points = []
+    cum_steps = 0
+    for lp in log_paths:
+        p = Path(lp)
+        if not p.exists():
+            continue
+        stage_max = 0
+        cur_step = 0
+        for line in p.read_text(errors="replace").splitlines():
+            m_st = re.search(r"\bstep\s+(\d+)\b", line)
+            if m_st:
+                cur_step = int(m_st.group(1))
+                stage_max = max(stage_max, cur_step)
+            m_bpc = re.search(r"([0-9]+\.[0-9]+)\s+(?:bpc|bits/character)\b", line)
+            if m_bpc and cur_step > 0:
+                points.append((cum_steps + cur_step, float(m_bpc.group(1)), p.name))
+        cum_steps += stage_max
+    if not points:
+        return None
+    # Deduplicate by cumulative step (keep latest)
+    by_s = {}
+    for s, bpc, src in points:
+        by_s[s] = (bpc, src)
+    ordered = sorted((s, bpc, src) for s, (bpc, src) in by_s.items())
+    max_step = ordered[-1][0]
+    total_tok = max_step * batch_tokens
+    tpp = total_tok / max(base_params, 1)
+
+    def _slope(lo_frac, hi_frac):
+        s_lo, s_hi = max_step * lo_frac, max_step * hi_frac
+        sub = [x for x in ordered if s_lo <= x[0] <= s_hi]
+        if len(sub) < 2:
+            return None
+        s0, b0, _ = sub[0]
+        s1, b1, _ = sub[-1]
+        if s1 <= s0 or s0 <= 0:
+            return None
+        doublings = math.log2(s1 / s0)
+        return {
+            "steps": [s0, s1],
+            "bpc": [round(b0, 4), round(b1, 4)],
+            "delta_bpc": round(b1 - b0, 4),
+            "bpc_per_doubling": round((b1 - b0) / max(doublings, 1e-6), 4),
+        }
+
+    return {
+        "total_steps": max_step,
+        "est_tokens_B": round(total_tok / 1e9, 3),
+        "tokens_per_base_param": round(tpp, 1),
+        "n_valid_points": len(ordered),
+        "first_point": {"step": ordered[0][0], "bpc": round(ordered[0][1], 4)},
+        "last_point": {"step": ordered[-1][0], "bpc": round(ordered[-1][1], 4)},
+        "early_10_40pct": _slope(0.08, 0.42),
+        "mid_40_84pct": _slope(0.38, 0.85),
+        "late_anneal": _slope(0.82, 1.01),
+    }
+
+
+def print_report(rep):
+    m = rep["meta"]
+    print(f"\n=== SATURATION & BOTTLENECK PROFILE: {m['ckpt']} ===")
+    print(
+        f"  Arch: d={m['d']} n_pre={m['n_pre']} n_loop={m['n_loop']}x{m['max_loops']} coda={m['coda']} "
+        f"mlp={m['mlp']}/{m['loop_mlp']}/{m['coda_mlp']} K={m['expand']} lex={m['lex_ent']} | "
+        f"base={m['base_params']:,} (total={m['total_params']:,}, vocab={m['vocab_size']:,})"
+    )
+
+    print("\n--- [1] Weight Spectral Saturation & [4] Parameter-Starvation Pressure ---")
+    print(f"  {'Subsystem':10s} {'Params':>9s} {'Share':>6s} | {'eRank%':>6s} {'sRank%':>6s} {'Top10E':>6s} | {'Prose Starv':>11s} {'Reas Starv':>10s} {'Prose gRMS':>10s}")
+    wsub = rep["weights"]["subsystems"]
+    gp = rep["gradients"]["prose"]
+    gr = rep["gradients"]["reasoning"]
+    for g in SUBSYSTEM_ORDER:
+        if g not in wsub:
+            continue
+        w = wsub[g]
+        ps = gp.get(g, {}).get("starvation_idx", 0.0)
+        rs = gr.get(g, {}).get("starvation_idx", 0.0)
+        prms = gp.get(g, {}).get("grad_rms", 0.0)
+        flag = " <-- STARVED" if (g not in ("vocab", "norms") and max(ps, rs) >= 1.45) else (" (headroom)" if (g not in ("vocab", "norms") and 0 < max(ps, rs) <= 0.70) else "")
+        print(
+            f"  {g:10s} {w['params']:9,d} {w['base_share_pct']:5.1f}% | "
+            f"{w['erank_pct']:5.1f}% {w['srank_pct']:5.1f}% {w['top10_energy_pct']:5.1f}% | "
+            f"{ps:10.2f}x {rs:9.2f}x {prms:10.5f}{flag}"
+        )
+
+    print("\n--- [2] Live MLP ReLU^2 Utilization & Residual Stream Effective Rank ---")
+    print(f"  {'Block':8s} {'Width':>5s} | {'Prose dead/act/hyp':>20s} {'eRank':>6s} | {'Reas dead/act/hyp':>20s} {'eRank':>6s}")
+    ap = rep["activations"]["prose"]
+    ar = rep["activations"]["reasoning"]
+    for b in ap:
+        p, r = ap[b], ar[b]
+        p_s = f"{p['dead_pct']:4.1f}/{p['active_pct']:4.1f}/{p['hyper_pct']:4.1f}%"
+        r_s = f"{r['dead_pct']:4.1f}/{r['active_pct']:4.1f}/{r['hyper_pct']:4.1f}%"
+        print(f"  {b:8s} {p['width']:5d} | {p_s:>20s} {p['act_erank_pct']:5.1f}% | {r_s:>20s} {r['act_erank_pct']:5.1f}%")
+
+    print("\n--- [3] Depth (Loop Passes) & Memory Overlay Utility ---")
+    ab = rep["ablations"]
+    v5 = ab["valid_512"]
+    v2 = ab["prose_2048"]
+    print(f"  valid-adult 512 : bpc={v5['bpc_on']:.4f} (off={v5['bpc_off']:.4f}) | overlay NLL gain={v5['overlay_nll_gain']:+.4f} nats | mean_passes={v5['mean_passes']:.2f}")
+    print(f"  prose 2048 (OOW): nll={v2['nll_on']:.4f} (off={v2['nll_off']:.4f}) | overlay NLL gain={v2['overlay_nll_gain']:+.4f} nats")
+    print(f"  reasoning (held): overlay NLL gain={ab['reasoning_overlay_nll_gain']:+.4f} nats")
+    lp = "  ".join(f"p<={k}:{v['nll']:.4f}({v['mean_passes']:.1f}p)" for k, v in ab["loop_cap_prose"].items())
+    lr = "  ".join(f"p<={k}:{v['nll']:.4f}({v['mean_passes']:.1f}p)" for k, v in ab["loop_cap_reasoning_adaptive"].items())
+    lf = "  ".join(f"p<={k}:{v['nll']:.4f}" for k, v in ab["loop_cap_reasoning_forced"].items())
+    print(f"  loop cap prose  : {lp}")
+    print(f"  loop cap reas   : {lr}")
+    print(f"  loop cap forced : {lf}")
+
+    tr = rep.get("trajectory")
+    if tr:
+        print("\n--- [5] Training Scaling Trajectory ---")
+        print(f"  total_steps={tr['total_steps']:,} (~{tr['est_tokens_B']:.2f}B tok = {tr['tokens_per_base_param']:.0f} tok/base_param) | valid bpc {tr['first_point']['bpc']:.4f} -> {tr['last_point']['bpc']:.4f}")
+        for lbl in ("early_10_40pct", "mid_40_84pct", "late_anneal"):
+            sl = tr.get(lbl)
+            if sl:
+                print(f"  {lbl:15s}: steps {sl['steps'][0]:6d}->{sl['steps'][1]:6d} | bpc {sl['bpc'][0]:.4f}->{sl['bpc'][1]:.4f} ({sl['delta_bpc']:+.4f}, {sl['bpc_per_doubling']:+.4f} bpc/2x tok)")
+
+
+def print_compare(paths):
+    reps = [json.loads(Path(p).read_text()) for p in paths]
+    names = [Path(p).parent.parent.name if Path(p).parent.name == "eval" else Path(p).stem for p in paths]
+    print("\n=== SATURATION COMPARISON ===")
+    hdr = f"  {'Metric':28s} " + " ".join(f"{n[:18]:>18s}" for n in names)
+    print(hdr)
+    print("  " + "-" * (len(hdr) - 2))
+
+    def row(label, fn):
+        vals = [fn(r) for r in reps]
+        print(f"  {label:28s} " + " ".join(f"{v:>18s}" for v in vals))
+
+    row("base_params", lambda r: f"{r['meta']['base_params']:,}")
+    row("valid_512 bpc (on)", lambda r: f"{r['ablations']['valid_512']['bpc_on']:.4f}")
+    row("valid_512 overlay gain", lambda r: f"{r['ablations']['valid_512']['overlay_nll_gain']:+.4f}")
+    row("prose_2048 overlay gain", lambda r: f"{r['ablations']['prose_2048']['overlay_nll_gain']:+.4f}")
+    row("reas overlay gain", lambda r: f"{r['ablations']['reasoning_overlay_nll_gain']:+.4f}")
+    row("reas NLL p<=1 -> p<=max", lambda r: (
+        lambda d: f"{d['1']['nll']:.3f}->{d[str(r['meta']['max_loops'])]['nll']:.3f}"
+    )(r["ablations"]["loop_cap_reasoning_adaptive"]))
+    for g in ("io.in", "io.out", "pre.mlp", "loop.attn", "loop.mlp", "coda.attn", "coda.mlp", "mem", "lex_ent", "pointer", "vocab"):
+        row(f"{g} eRank%", lambda r, g=g: f"{r['weights']['subsystems'].get(g, {}).get('erank_pct', 0):.1f}%")
+    for g in ("io.in", "io.out", "pre.attn", "pre.mlp", "loop.attn", "loop.mlp", "coda.attn", "coda.mlp", "mem", "lex_ent", "pointer", "vocab"):
+        row(f"{g} starv (P/R)", lambda r, g=g: (
+            f"{r['gradients']['prose'].get(g, {}).get('starvation_idx', 0):.2f}/"
+            f"{r['gradients']['reasoning'].get(g, {}).get('starvation_idx', 0):.2f}x"
+        ))
+    row("loop.0 dead/act% (P)", lambda r: (
+        lambda a: f"{a['dead_pct']:.1f}/{a['active_pct']:.1f}%"
+    )(r["activations"]["prose"].get("loop.0", {"dead_pct": 0, "active_pct": 0})))
+    row("loop.0 act eRank% (P/R)", lambda r: (
+        f"{r['activations']['prose'].get('loop.0', {}).get('act_erank_pct', 0):.1f}/"
+        f"{r['activations']['reasoning'].get('loop.0', {}).get('act_erank_pct', 0):.1f}%"
+    ))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Consistent saturation & bottleneck analyzer for SLM checkpoints.")
+    ap.add_argument("ckpt", nargs="?", help="Path to model.pt checkpoint")
+    ap.add_argument("--dev", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--valid-file", default=str(_DATA / "mix/mix11-valid.txt"))
+    ap.add_argument("--logs", nargs="*", default=[], help="Optional train_*.log files for scaling trajectory")
+    ap.add_argument("--batch-tokens", type=int, default=49152, help="Effective tokens/step for log trajectory")
+    ap.add_argument("--json", default=None, help="Output JSON report path")
+    ap.add_argument("--compare", nargs="+", default=None, help="Compare 2+ saved saturation JSON reports")
+    a = ap.parse_args()
+
+    if a.compare:
+        print_compare(a.compare)
+        return
+    if not a.ckpt:
+        ap.error("Provide a checkpoint path or --compare JSON files.")
+
+    t0 = time.time()
+    m = load(a.ckpt, a.dev).eval()
+    c = m.c
+
+    # 1. Weight spectral saturation (CPU SVD, ~1s)
+    w_rep = analyze_weights(m)
+    base_shares = {g: v["base_share_pct"] for g, v in w_rep["subsystems"].items()}
+
+    # Build deterministic fixed evaluation batches
+    corp = Corpus(a.valid_file)
+    (p512_conv, _, _), chars_512 = fixed_stories(corp, 256, 512, c.chunk, m.tok)
+    prose_512_idx, prose_512_mask = p512_conv[:, 0].long(), p512_conv[:, 1].bool()
+    (p2048_conv, _, _), _ = fixed_stories(corp, 32, 2048, c.chunk, m.tok)
+    prose_2048_idx, prose_2048_mask = p2048_conv[:, 0].long(), p2048_conv[:, 1].bool()
+    reason_idx, reason_mask = build_reasoning_batches(m, n_convs=24, seq_len=1024, seed=20261210)
+
+    # 2. Live activations & ReLU^2 utilization
+    act_rep = analyze_activations(m, a.dev, prose_512_idx, reason_idx)
+
+    # 3. Depth & memory ablations
+    abl_rep = analyze_ablations(m, a.dev, prose_512_idx, prose_512_mask, chars_512, prose_2048_idx, prose_2048_mask, reason_idx, reason_mask)
+
+    # 4. Empirical parameter-starvation gradient pressure (read-only; use prose_2048 so OOW dM + lex_ent are active!)
+    grad_rep = analyze_gradient_pressure(m, a.dev, prose_2048_idx, prose_2048_mask, reason_idx, reason_mask, base_shares)
+
+    # 5. Optional training scaling trajectory
+    traj_rep = parse_training_logs(a.logs, w_rep["base_params"], batch_tokens=a.batch_tokens)
+
+    sec = round(time.time() - t0, 1)
+    rep = {
+        "schema": "slm-saturation-v1",
+        "elapsed_s": sec,
+        "meta": {
+            "ckpt": str(a.ckpt),
+            "base_params": w_rep["base_params"],
+            "total_params": w_rep["total_params"],
+            "vocab_size": len(m.tok),
+            "d": c.d,
+            "n_pre": c.n_pre,
+            "n_loop": c.n_loop,
+            "max_loops": c.max_loops,
+            "coda": c.coda,
+            "mlp": c.mlp,
+            "loop_mlp": c.loop_mlp,
+            "coda_mlp": c.coda_mlp,
+            "chunk": c.chunk,
+            "expand": c.expand,
+            "lex_ent": c.lex_ent,
+        },
+        "weights": w_rep,
+        "activations": act_rep,
+        "ablations": abl_rep,
+        "gradients": grad_rep,
+        "trajectory": traj_rep,
+    }
+    print_report(rep)
+    print(f"\nDone in {sec:.1f}s.")
+    if a.json:
+        Path(a.json).parent.mkdir(parents=True, exist_ok=True)
+        Path(a.json).write_text(json.dumps(rep, indent=2))
+        print(f"SAVED -> {a.json}")
+
+
+if __name__ == "__main__":
+    main()
