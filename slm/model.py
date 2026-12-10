@@ -4675,8 +4675,15 @@ class SLM(nn.Module):
             cg_pools = self._cg_pools = {}
         pool_key = str(dev)
         if pool_key not in cg_pools:
-            cg_pools[pool_key] = (torch.cuda.graph_pool_handle(), torch.cuda.Stream(device=dev))
-        shared_pool, shared_stream = cg_pools[pool_key]
+            shared_pool = torch.cuda.graph_pool_handle()
+            shared_stream = torch.cuda.Stream(device=dev)
+            # Keep a 1-element sentinel graph attached so PyTorch never reaps `shared_pool` when
+            # sequential states (`eval` -> `rollout`) momentarily have 0 active step graphs (`use_count > 0`).
+            g_keep = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_keep, pool=shared_pool):
+                _keep_t = torch.zeros(1, device=dev)
+            cg_pools[pool_key] = (shared_pool, shared_stream, g_keep, _keep_t)
+        shared_pool, shared_stream = cg_pools[pool_key][0], cg_pools[pool_key][1]
         cg = {
             "key": key,
             "dev": dev,
