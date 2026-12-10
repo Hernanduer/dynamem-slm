@@ -288,7 +288,7 @@ def ingest(model, text, sweeps=8):
 class Stream:
     """One conversation's side of the wire: queues harness tokens, parses what the model emits."""
 
-    def __init__(self, fs, sets=None, tok=BYTES, bos=True, max_gen=384, max_calls=6, max_think=256):
+    def __init__(self, fs, sets=None, tok=BYTES, bos=True, max_gen=640, max_calls=6, max_think=512):
         self.fs, self.tok, self.max_gen, self.max_calls, self.max_think = fs, tok, max_gen, max_calls, max_think
         self.sets = {} if sets is None else sets  # name -> memory set, for <load>
         self.loaded, self.pending = set(), []     # names already loaded; sets waiting to be added
@@ -939,7 +939,7 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
 class Session:
     """One live conversation: the tool sandbox plus the model's memory state (KV window + overlay)."""
 
-    def __init__(self, model, fs, sets=None, state=None, thr=0.5, temp=0.0, max_gen=512, max_think=256,
+    def __init__(self, model, fs, sets=None, state=None, thr=0.5, temp=0.0, max_gen=768, max_think=512,
                  top_p=1.0, min_p=0.0, rep_penalty=1.0, rep_window=64, no_repeat_ngram=0, no_repeat_prior_ngram=0):
         self.model, self.fs, self.thr, self.temp = model, fs, thr, temp
         self.top_p, self.min_p = top_p, min_p

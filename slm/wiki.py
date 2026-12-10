@@ -39,10 +39,12 @@ _NON_ASCII_PAREN = re.compile(r"\s*\([^)]*[^\x00-\x7f][^)]*\)")
 _SLUG_STRIP = re.compile(r"[^a-z0-9_.-]+")
 _USER_AGENT = "slm-local-harness/1.0 (https://localhost; local research model)"
 
-DEFAULT_WIKI_DB = Path("/home/lucas/agents/slm/data/wiki/local_wiki.sqlite")
-DEFAULT_SIMPLE_WIKI = Path("/home/lucas/agents/slm/data/mix10b-src/clean-simple_english_wikipedia-train.txt")
-DEFAULT_FULL_WIKI = Path("/home/lucas/agents/slm/data/mix10b-src/wikipedia_en-train.txt")
-DEFAULT_WIKTIONARY = Path("/home/lucas/agents/slm/data/dict/simplewiktionary/defs.tsv")
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_DATA_ROOT = _REPO_ROOT / "data" if (_REPO_ROOT / "data").exists() else Path("/home/lucas/agents/slm/data")
+DEFAULT_WIKI_DB = _DATA_ROOT / "wiki/local_wiki.sqlite"
+DEFAULT_SIMPLE_WIKI = _DATA_ROOT / "mix10b-src/clean-simple_english_wikipedia-train.txt"
+DEFAULT_FULL_WIKI = _DATA_ROOT / "mix10b-src/wikipedia_en-train.txt"
+DEFAULT_WIKTIONARY = _DATA_ROOT / "dict/simplewiktionary/defs.tsv"
 _BAD_DICT_DEF = re.compile(
     r"^(plural|past|present|comparative|superlative|alternative|misspelling|abbreviation|short|diminutive|"
     r"feminine|masculine|form|variant|obsolete|archaic)\s+(of|for|spelling|tense|participle)\b",

@@ -218,7 +218,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt")
     ap.add_argument("--dev", default="cuda" if torch.cuda.is_available() else "cpu")
-    ap.add_argument("--raw-dir", default="/home/lucas/agents/slm/data/puzzles/raw")
+    _repo_data = Path(__file__).resolve().parents[2] / "data/puzzles/raw"
+    _default_raw = str(_repo_data if _repo_data.exists() else Path("/home/lucas/agents/slm/data/puzzles/raw"))
+    ap.add_argument("--raw-dir", default=_default_raw)
     ap.add_argument("--n-rs", type=int, default=300)
     ap.add_argument("--n-folio", type=int, default=203)
     ap.add_argument("--batch", type=int, default=32)

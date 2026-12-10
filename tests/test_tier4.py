@@ -15,7 +15,7 @@ from collections import Counter
 from pathlib import Path
 
 import slm.tasks as T
-from slm.tok import BYTES, Vocab
+from slm.tok import BYTES, THINK, Vocab
 
 ROOT = Path(__file__).resolve().parent.parent
 WORDS_4K = Vocab((ROOT / "slm/words.txt").read_text().split())
@@ -29,7 +29,9 @@ def _check_turn(t, tok, max_steps=T.STEPS, max_prompt=T.ROOM):
     assert t.prompt and t.answer
     if len(tok):
         assert len(tok.enc(t.prompt)) <= max_prompt, (T.task_name(t.tid), len(tok.enc(t.prompt)), max_prompt, t.prompt)
-        assert len(t.toks) <= max_prompt + 40, (T.task_name(t.tid), len(t.toks), t.prompt, t.answer)
+        # D290: plain-English <think> plans may run up to max_plan_toks=500 before the answer.
+        max_extra = 540 if THINK in t.toks else 40
+        assert len(t.toks) <= max_prompt + max_extra, (T.task_name(t.tid), len(t.toks), t.prompt, t.answer)
         assert t.trace, (T.task_name(t.tid), "missing trace", t.prompt)
         assert t.spots, (T.task_name(t.tid), "missing spots", t.prompt)
     for at, chain in t.trace.items():
@@ -787,7 +789,10 @@ def test_v13b_no_story_oow_distortion_and_no_accidental_oow_wipes():
                     name = T.task_name(t.tid)
                     if name in no_oow_tasks:
                         checked_no_oow += 1
-                        pred_end = pos + len(t.toks) - 2
+                        # D290: plain-English <think> blocks (stay_in_win=False) are allowed to roll older
+                        # prefix tokens into dM; check that the prompt itself never accidentally starts OOW.
+                        end_off = t.toks.index(THINK) if THINK in t.toks else (len(t.toks) - 2)
+                        pred_end = pos + end_off
                         base = max((pred_end // 256) - 1, 0) * 256
                         assert pos + 1 >= base, (
                             f"Accidental OOW on allow_oow=False task {name}: pos={pos}, len={len(t.toks)}, base={base}"

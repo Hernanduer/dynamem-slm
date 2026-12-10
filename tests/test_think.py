@@ -425,9 +425,9 @@ def test_compact_written_and_compact_cot_savings():
                 txt = tok.dec(body)
                 th_lens.append(len(body))
                 assert "—" not in txt, f"em-dash leaked in <think>: {txt!r}"
-                assert " -> " not in txt, f"spaced arrow leaked in <think>: {txt!r}"
-                assert len(body) <= 96, f"<think> exceeded 96 tokens ({len(body)}): {txt!r}"
-    assert th_lens and (sum(th_lens) / len(th_lens)) < 26.0, f"mean <think> len too high: {sum(th_lens)/len(th_lens):.1f}"
+                assert "->" not in txt and "=>" not in txt, f"DSL arrow leaked in <think>: {txt!r}"
+                assert len(body) <= 128, f"<think> exceeded 128 tokens ({len(body)}): {txt!r}"
+    assert th_lens and (sum(th_lens) / len(th_lens)) < 48.0, f"mean <think> len too high: {sum(th_lens)/len(th_lens):.1f}"
 
     # Verify interactive decoding guards (rep_penalty + no_repeat_ngram) NEVER penalize/block symbol token '->'
     from slm.harness import _pick_token
@@ -483,8 +483,12 @@ def test_tier4_thought_space_causal_budget_and_eval_invariance():
                         n_th += 1
                         s = turn.toks.index(THINK) + 1
                         e = turn.toks.index(END, s)
-                        max_th = 230 if task_nm == "grid_steps" else (220 if task_nm == "rel_compose" else 160)
+                        max_th = 500
                         assert e - s <= max_th, f"{task_nm} <think> len {e - s} > {max_th}: {tok.dec(turn.toks[s:e])!r}"
+                        th_dec = tok.dec(turn.toks[s:e], specials=False)
+                        assert "->" not in th_dec and "=>" not in th_dec and "; q:" not in th_dec and "init[" not in th_dec, (
+                            f"{task_nm} DSL marker leaked in plain-English <think>: {th_dec!r}"
+                        )
                         # Verify zero accidental SPACED byte-spelling of in-vocab words inside <think>
                         # (skip ALL-CAPS acronyms like 'TV' and verbatim raw-passage RACE `text:` substrings)
                         from slm.tok import SPACED
@@ -525,13 +529,13 @@ def test_tier4_thought_space_causal_budget_and_eval_invariance():
         T.REACH, T.VARIED = old_reach, old_varied
 
 
-def test_max_think_default_256_and_long_prompt_pointers_survive():
-    """D279 + E256: interactive `Stream` defaults to `max_think=256, max_gen=384`, and `build_turn`
-    preserves in-<think> pointers across prompts longer than legacy `ROOM=120` when `chunk=512`."""
+def test_max_think_default_512_and_long_prompt_pointers_survive():
+    """D290 + E256: interactive `Stream` defaults to `max_think=512, max_gen=640` (`Session` `512/768`), and
+    `build_turn` preserves in-<think> pointers across prompts longer than legacy `ROOM=120` when `chunk=512`."""
     from slm.tok import SYMBOLS
 
     s = Stream(MemFS())
-    assert s.max_think == 256 and s.max_gen == 384
+    assert s.max_think == 512 and s.max_gen == 640
 
     tok = Vocab(open("runs/diag/words/16384-mix10b.txt").read().split() + list(SYMBOLS))
     old_reach, old_varied = T.REACH, T.VARIED

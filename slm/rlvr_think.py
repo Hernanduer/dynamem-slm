@@ -1187,7 +1187,7 @@ def _prefill_unique_prompts(model, prefs_q, thr, dev):
 @torch.no_grad()
 def rollout_closed_loop(
     model, problems, K=8, temp=0.75, temp_asst=None, top_k=0, thr=0.5,
-    max_gen=224, max_think=160, beta_think=0.0012, max_think_pen=0.20, unclosed_pen=0.25,
+    max_gen=448, max_think=384, beta_think=0.0006, max_think_pen=0.20, unclosed_pen=0.25,
     scale=False, seed=0, cast=None, explore_think=0, collect_winners=False,
 ):
     """Run K closed-loop rollouts per problem via aligned ragged `SLM.step()` (fp32/fp64 native, no bf16

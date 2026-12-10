@@ -36,7 +36,7 @@ def _no_any(text, kws):
     return not any(k.lower() in low for k in kws)
 
 
-def _run_case(model, turns, dev, thr=0.5, max_think=256, prior_ngram=6, sets=None):
+def _run_case(model, turns, dev, thr=0.5, max_think=512, prior_ngram=6, sets=None):
     """Run one single- or multi-turn conversation cleanly and return final turn record + per-turn stats."""
     sess = Session(model, MemFS(), {} if sets is None else sets, thr=thr, temp=0.0, rep_penalty=1.12, no_repeat_ngram=4,
                    no_repeat_prior_ngram=prior_ngram, max_think=max_think)

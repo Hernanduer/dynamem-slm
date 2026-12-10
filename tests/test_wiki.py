@@ -170,6 +170,8 @@ def test_t_think_d274_offer_load_parity_and_d275_no_negative_guarding():
                     think_inquisitive += 1
                 for bp in banned_phrases:
                     assert bp not in th_txt, f"D275/D276 banned phrase leaked: {bp!r} in {th_txt!r}"
+                for dsl in ("->", "=>", "; q:", "init[", "dx=", "dy=", "=="):
+                    assert dsl not in th_txt, f"D290 DSL marker leaked: {dsl!r} in {th_txt!r}"
             if LOAD in turn.toks and RES in turn.toks and "ok: " in tok.dec(turn.toks):
                 dec_t = tok.dec(turn.toks)
                 if "dict_" in dec_t:
@@ -190,9 +192,8 @@ def test_t_think_d274_offer_load_parity_and_d275_no_negative_guarding():
     assert div_turns >= 10, f"expected >=10 division turns, got {div_turns}"
     assert anything_else >= 5, f"expected >=5 'anything else?' turns, got {anything_else}"
     assert isol_turns >= 5, f"expected >=5 2-entity attribute-isolation turns, got {isol_turns}"
-    assert think_total > 0 and think_inquisitive / think_total >= 0.90, (
-        f"expected >=90% inquisitive '?' <think> blocks (D276), got {think_inquisitive}/{think_total}"
-    )
+    # D290: migrated t_think from D276 '?' shorthand to natural plain English (0 DSL markers verified above).
+    assert think_total >= 500, f"expected >=500 plain-English <think> blocks (D290), got {think_total}"
 
 
 def test_cap_invariant_remember_recall_and_multiperson_chat_mem():

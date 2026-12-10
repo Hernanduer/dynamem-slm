@@ -3491,11 +3491,11 @@ def t_word_math(w):
         conv = []
         if spell_a:
             a_txt = _num_to_words(r, a)
-            conv.append(f"{a_txt}->{a}")
+            conv.append(f"{a_txt} is {a}")
         if spell_b:
             b_txt = _num_to_words(r, b)
-            conv.append(f"{b_txt}->{b}")
-        word_prefix = ", ".join(conv) + ";"
+            conv.append(f"{b_txt} is {b}")
+        word_prefix = " and ".join(conv).capitalize() + ". "
     body = [told("*", a=a, b=b)] if op == "*" else [told("start", a=a_txt), told(op, b=b_txt)]
     body = " ".join(body + [told(op, b=y) for _, op, y in rest]) + " "
     prompt = ask(w, "have now", xs, cap(p), body=body, capital=0.5) if owned else ask(w, "there now", xs, s, body=body, capital=0.5)
@@ -3503,8 +3503,8 @@ def t_word_math(w):
     answer = ", ".join(work)
     if use_think:
         final_v = steps[-1][0] + steps[-1][2] if steps[-1][1] == "+" else (steps[-1][0] - steps[-1][2] if steps[-1][1] == "-" else steps[-1][0] * steps[-1][2])
-        work_th = [f"{x}{op}{y}={x + y if op == '+' else x - y if op == '-' else x * y}" for x, op, y in steps]
-        plan = f"{word_prefix}{';'.join(work_th)}"
+        work_th = [f"{x} {op} {y} = {x + y if op == '+' else x - y if op == '-' else x * y}" for x, op, y in steps]
+        plan = f"{word_prefix}{', then '.join(work_th)}."
         final_ans = r.choice((str(final_v), f"{final_v}.", f"{final_v} {xs}.", f"{cap(p)} has {final_v} {xs}." if owned else f"There are {final_v} {xs}."))
         cue_hit = None
         if len(w.tok):
@@ -3527,7 +3527,7 @@ def t_word_math(w):
                 for chain, k, where in chains:
                     if where and all(where):
                         env.think_at_turn(t_start + k, chain, [(t_start + i, t_start + j) for i, j in where])
-                at += len(line) + 1
+                at += len(line) + 7
             fv_s = str(final_v)
             if len(w.tok) and 1 <= len(w.tok.enc(fv_s)) <= SLOTS:
                 pos_th = plan.rfind(fv_s)
@@ -3613,21 +3613,21 @@ def t_mem_math(w):
             env.load(head)
         if use_think:
             if form == "sum":
-                plan = f"{a}+{b}={a + b}"
+                plan = f"From memory, {a} + {b} = {a + b}."
                 final_ans = r.choice((str(a + b), f"{a + b}."))
                 t_start, _ = env.emit_think(plan)
-                _, chains = written(w, plan, 0, a, b, "+")
+                _, chains = written(w, plan, len("From memory, "), a, b, "+")
                 for chain, tok_k, where in chains:
                     if where and all(where):
                         env.think_at_turn(t_start + tok_k, chain, [(t_start + i, t_start + j) for i, j in where])
                 return final_ans
-            plan = f"{a}{op}{b}->{yn(holds)}"
+            plan = f"From memory, {a} {op} {b}, so {yn(holds)}."
             final_ans = yn(holds) if form == "holds" else (x if holds else y)
             t_start, _ = env.emit_think(plan)
-            pa = place(w, plan, 0, a)
-            pb = place(w, plan, len(f"{a}{op}"), b)
+            pa = place(w, plan, len("From memory, "), a)
+            pb = place(w, plan, len(f"From memory, {a} {op} "), b)
             cols = lesser(a, b, pa and (t_start + pa[0], t_start + pa[1]), pb and (t_start + pb[0], t_start + pb[1]))
-            prefix = f"{a}{op}{b}->"
+            prefix = f"From memory, {a} {op} {b}, so "
             pt = place(w, plan, len(prefix), yn(holds))
             if cols and pt and fits(len(cols[0])):
                 env.think_at_turn(t_start + pt[0], cols[0], cols[1])
@@ -4160,12 +4160,11 @@ def _spot_word(w, prompt, at, text, strip_cap=False):
     return found
 
 
-def _tier4_think_policy(w, prompt, plan, ans, cues=(), ans_anchor=None, max_plan_toks=160, plan_steps=(), stay_in_win=False):
-    """Build a pointer-grounded compact inquisitive `<think>plan<end>ans` policy for Tier-4 tasks (w.training only, E256).
+def _tier4_think_policy(w, prompt, plan, ans, cues=(), ans_anchor=None, max_plan_toks=500, plan_steps=(), stay_in_win=False):
+    """Build a pointer-grounded plain-English `<think>plan<end>ans` policy for Tier-4 tasks (w.training only, D290).
     `plan_steps`: optional sequence of `(ch_pos, w_txt, st_list, sp_list)` grounding tokens inside `<think>` directly
     to prompt spans (`(ci, cj)` or `("p", (ci, cj))`) or earlier `<think>` spans (`("t", (ti, tj))`).
-    `stay_in_win`: if True (for `allow_oow=False` tasks), refuse `<think>` when it would push `pred_end` past the
-    2-chunk window covering `pos + 1`.
+    Older `<think>`/prompt spans that slide out of the 2-chunk window into `dM` are converted to `NOWHERE` in `build_turn`.
     Returns `None` when the plan exceeds `max_plan_toks` or would overflow `w.left`."""
     if not w.training or not plan:
         return None
@@ -4313,7 +4312,7 @@ def _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_disp, unk_lb
             break
 
     q_str = f"not {goal}" if ask_neg else goal
-    buf = [f"{p}: "]
+    buf = [f"For {p}, "]
     refs = []  # (ch_pos, word, step_txt, item_idx)
 
     def _emit_lit(prop, neg, item_idx):
@@ -4328,15 +4327,18 @@ def _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_disp, unk_lb
         if goal in known_pos or goal in known_neg:
             return None, []
         if not p_facts:
-            return f"{p}: no facts; got {goal}? no; got not {goal}? no->{unk_lbl}", []
+            return f"For {p}, there are no facts. We have not proved {p} is {goal} or not {goal}, so the answer is {unk_lbl}.", []
+        buf.append(f"we know {p} is ")
         for fi, (f_idx, pr, ng) in enumerate(p_facts[:3]):
             if fi:
-                buf.append(", ")
+                buf.append(" and " if fi == len(p_facts[:3]) - 1 else ", ")
             _emit_lit(pr, ng, f_idx)
+        buf.append(".")
         for u, y, ng, r_idx in fired_order[:2]:
-            buf.append("; " + "&".join(u) + "->")
+            buf.append(" From " + " and ".join(u) + f", {p} is ")
             _emit_lit(y, ng, r_idx)
-        buf.append(f"; got {goal}? no; got not {goal}? no->{unk_lbl}")
+            buf.append(".")
+        buf.append(f" We have not proved {p} is {goal} or not {goal}, so the answer is {unk_lbl}.")
         return "".join(buf), refs
 
     tgt_neg = (base_ans == "no")
@@ -4362,14 +4364,17 @@ def _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_disp, unk_lb
 
     _visit(goal, tgt_neg)
     if not need_steps:
+        buf.append(f"we know {p} is ")
         _emit_lit(goal, tgt_neg, base_idx.get((goal, tgt_neg)))
+        buf.append(".")
         if extra_fact is not None and extra_fact[1] != goal:
-            buf.append("; ")
+            buf.append(f" We also know {p} is ")
             _emit_lit(extra_fact[1], extra_fact[2], extra_fact[0])
-        buf.append(f"; q: {q_str}? {ans_disp}")
+            buf.append(".")
+        buf.append(f" Checking the question: is {p} {q_str}? {ans_disp}.")
         return "".join(buf), refs
 
-    # Group sequential unary chains (`a->b; b->c` -> `a->b->c`) while keeping exact rule indices!
+    # Group sequential unary chains while keeping exact rule indices!
     chains = []  # list of (lhs_tuple, [(y, neg, r_idx), ...])
     for prems_u, y, neg, r_idx in need_steps:
         if len(prems_u) == 1 and chains and chains[-1][1][-1][0] == prems_u[0] and not chains[-1][1][-1][1]:
@@ -4379,25 +4384,27 @@ def _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_disp, unk_lb
 
     single_unary = (len(chains) == 1 and len(used_bases) == 1 and len(chains[0][0]) == 1)
     if not single_unary:
+        buf.append(f"we know {p} is ")
         for bi, (bp, bng) in enumerate(used_bases):
             if bi:
-                buf.append(", ")
+                buf.append(" and " if bi == len(used_bases) - 1 else ", ")
             _emit_lit(bp, bng, base_idx.get((bp, bng)))
-        buf.append("; ")
+        buf.append(".")
     for ci, (lhs_t, y_list) in enumerate(chains):
-        if ci:
-            buf.append("; ")
         if single_unary and ci == 0:
+            buf.append(f"we know {p} is ")
             _emit_lit(lhs_t[0], False, base_idx.get((lhs_t[0], False)))
         else:
-            buf.append("&".join(lhs_t))
-        for y, ng, r_idx in y_list:
-            buf.append("->")
+            buf.append(" Since " + " and ".join(lhs_t))
+        for yi, (y, ng, r_idx) in enumerate(y_list):
+            buf.append(f", {p} is " if yi == 0 else f", so {p} is ")
             _emit_lit(y, ng, r_idx)
+        buf.append(".")
     if extra_fact is not None and extra_fact[1] != goal:
-        buf.append("; ")
+        buf.append(f" We also know {p} is ")
         _emit_lit(extra_fact[1], extra_fact[2], extra_fact[0])
-    buf.append(f"; q: {q_str}? {ans_disp}")
+        buf.append(".")
+    buf.append(f" Checking the question: is {p} {q_str}? {ans_disp}.")
     return "".join(buf), refs
 
 
@@ -4547,7 +4554,7 @@ def t_rules_branch(w):
                     # E262: Pin asked direction FIRST (`ask: a<b;`), then trace true smaller->bigger chain (`lo->...->hi`),
                     # eliminating E261's prefix ambiguity that turned 12/13 qa18 <think> traces into false `(rev)? no`!
                     lo_f, hi_f = (a_obj, b_obj) if yes else (b_obj, a_obj)
-                    buf_f = ["ask: "]
+                    buf_f = ["The question asks if "]
                     psteps_f = []
                     q_s_f = len(prompt) - len(w.q[2])
                     ch_qa = sum(len(x) for x in buf_f)
@@ -4557,7 +4564,7 @@ def t_rules_branch(w):
                         sp_qa = _spot_word(w, prompt, q_s_f + q_a_pos, a_obj)
                         if sp_qa:
                             psteps_f.append((ch_qa, a_obj.split()[0], [_fit_key(a_obj)], [sp_qa]))
-                    buf_f.append(" < ")
+                    buf_f.append(" fits in ")
                     ch_qb = sum(len(x) for x in buf_f)
                     buf_f.append(b_obj)
                     q_b_pos = w.q[2].find(b_obj)
@@ -4565,7 +4572,7 @@ def t_rules_branch(w):
                         sp_qb = _spot_word(w, prompt, q_s_f + q_b_pos, b_obj)
                         if sp_qb:
                             psteps_f.append((ch_qb, b_obj.split()[0], [_fit_key(b_obj)], [sp_qb]))
-                    buf_f.append("; ")
+                    buf_f.append(". From smaller to bigger: ")
                     ch_lo = sum(len(x) for x in buf_f)
                     buf_f.append(lo_f)
                     q_lo_pos = w.q[2].find(lo_f)
@@ -4576,7 +4583,7 @@ def t_rules_branch(w):
                     cur_f = lo_f
                     while cur_f != hi_f and cur_f in nxt_map:
                         nv_f, si_f, ch_off_f = nxt_map[cur_f]
-                        buf_f.append("->")
+                        buf_f.append(" fits in ")
                         ch_nv = sum(len(x) for x in buf_f)
                         buf_f.append(nv_f)
                         sp_nv = _spot_word(w, prompt, starts[si_f] + ch_off_f, nv_f)
@@ -4584,9 +4591,9 @@ def t_rules_branch(w):
                             psteps_f.append((ch_nv, nv_f.split()[0], [_fit_key(nv_f)], [sp_nv]))
                         cur_f = nv_f
                     if yes:
-                        buf_f.append("; match? yes")
+                        buf_f.append(". That matches the question, so yes.")
                     else:
-                        buf_f.append("; rev->no")
+                        buf_f.append(". That is the reverse order, so no.")
                     plan_f = "".join(buf_f)
                     th_pol_f = _tier4_think_policy(
                         w, prompt, plan_f, ans_f,
@@ -5315,15 +5322,15 @@ def t_rules_branch(w):
                                     break
                         return _spot_word(w, pr_v, starts[si] + p_off + trim, pred_txt[trim:]) or _spot_word(w, pr_v, starts[si] + len(s) - 1 - len(kw), kw)
 
-                    buf_v = [f"{e0}: "]
+                    buf_v = [f"For the {e0}, "]
                     psteps_v = []
                     q_tail_off_v = max(0, len(pr_v) - 160)
                     q_tail_v = pr_v[q_tail_off_v:]
                     m_qe0 = re.search(rf"\b{re.escape(e0)}\b", q_tail_v)
                     sp_qe0 = _spot_word(w, pr_v, q_tail_off_v + m_qe0.start(), e0) if m_qe0 else None
                     if sp_qe0:
-                        psteps_v.append((0, e0, [e0], [sp_qe0]))
-                    # Locate queried predicate inside the question tail so `; q: {q_str}?` & `got {g_str}?` ALWAYS point to Q!
+                        psteps_v.append((len("For the "), e0, [e0], [sp_qe0]))
+                    # Locate queried predicate inside the question tail so question check ALWAYS points to Q!
                     q_pred_key_v = ask_prop if ask_prop is not None else q_o
                     m_qp_v = re.search(rf"\b{re.escape(q_pred_key_v)}\b", q_tail_v)
                     sp_qpred_v = _spot_word(w, pr_v, q_tail_off_v + m_qp_v.start(), q_pred_key_v) if m_qp_v else None
@@ -5350,45 +5357,48 @@ def t_rules_branch(w):
                     if base_ans == "it does not say":
                         all_v_br = ([chain_tags[:3]] if chain_tags else []) + [dc[:2] for dc in e0_dist_chains[:2] if dc]
                         if not all_v_br:
-                            buf_v.append("no facts")
+                            buf_v.append("there are no facts.")
                         else:
                             for bi_v, br_v in enumerate(all_v_br):
                                 if bi_v:
-                                    buf_v.append("; ")
+                                    buf_v.append(" Also, ")
                                 for si_v, (tg_v, st_v) in enumerate(br_v):
                                     if si_v:
-                                        buf_v.append("->")
+                                        buf_v.append(", which means ")
                                     _emit_vstep(tg_v, st_v)
-                        buf_v.append("; got ")
+                                buf_v.append(".")
+                        buf_v.append(" We have not proved ")
                         ch_gv = sum(len(x) for x in buf_v)
-                        buf_v.append(f"{g_str}? no; got not {g_str}? no->{unk_v}")
+                        buf_v.append(f"{g_str} or not {g_str}, so the answer is {unk_v}.")
                         if sp_qpred_v:
                             psteps_v.append((ch_gv, g_str.split()[0], [g_str.split()[0]], [sp_qpred_v]))
                     else:
                         if xfer_subj:
-                            buf_v.append(f"{xfer_subj} ")
+                            buf_v.append(f"since {xfer_subj} ")
                         c_tags = [tg for tg, _ in chain_tags]
                         if len(c_tags) >= 3 and c_tags[0] == "f0" and c_tags[1] == "f1":
                             _emit_vstep(chain_tags[0][0], chain_tags[0][1])
-                            buf_v.append("&")
+                            buf_v.append(" and ")
                             _emit_vstep(chain_tags[1][0], chain_tags[1][1])
                             for tg_v, st_v in chain_tags[2:]:
-                                buf_v.append("->")
+                                buf_v.append(", so ")
                                 _emit_vstep(tg_v, st_v)
                         else:
                             for si_v, (tg_v, st_v) in enumerate(chain_tags):
                                 if si_v:
-                                    buf_v.append("->")
+                                    buf_v.append(", so ")
                                 _emit_vstep(tg_v, st_v)
-                        # E268: 28% distractor branch after winning chain so `; q:` MUST point back to question, not echo last step!
+                        buf_v.append(".")
+                        # E268: 28% distractor branch after winning chain so question check MUST point back to question!
                         if e0_dist_chains and r.random() < 0.28:
                             dc_ex = e0_dist_chains[0][:1]
                             if dc_ex and dc_ex[0][1] != g_str and dc_ex[0][1] != f"not {g_str}":
-                                buf_v.append("; ")
+                                buf_v.append(" Also, ")
                                 _emit_vstep(dc_ex[0][0], dc_ex[0][1])
-                        buf_v.append("; q: ")
+                                buf_v.append(".")
+                        buf_v.append(" Checking the question: ")
                         ch_qv = sum(len(x) for x in buf_v)
-                        buf_v.append(f"{q_str}? {ans_v}")
+                        buf_v.append(f"{q_str}? {ans_v}.")
                         if sp_qpred_v:
                             qv_tok = "not" if ask_neg else g_str.split()[0]
                             qv_st = q_str if (not len(w.tok) or len(w.tok.enc(q_str)) <= SLOTS) else qv_tok
@@ -6145,12 +6155,12 @@ def t_rules_branch(w):
                     anc_r = ans_use if ans_use in ("yes", "no") else None
                 psteps_r = []
                 if plan_r and len(w.tok):
-                    # Ground subject `p` at index 0 of plan to its mention in the question!
+                    # Ground subject `p` right after `"For "` in plan to its mention in the question!
                     q_pos_p = pr_use.rfind(p)
                     if q_pos_p >= 0:
                         sp_qp = _spot_word(w, pr_use, q_pos_p, p, strip_cap=True)
                         if sp_qp:
-                            psteps_r.append((0, p, [people[0]], [sp_qp]))
+                            psteps_r.append((len("For "), p, [people[0]], [sp_qp]))
                     # Ground EVERY base fact and derived rule conclusion inside `<think>` directly to its sentence in `pr_use`!
                     for ch_r, wd_r, st_r, idx_r in refs_r:
                         s_r = sents[idx_r]
@@ -6160,20 +6170,22 @@ def t_rules_branch(w):
                             sp_r = _spot_word(w, pr_use, starts[idx_r] + len(s_r) - 1 - len(wd_r), wd_r)
                         if sp_r:
                             psteps_r.append((ch_r, wd_r, [st_r], [sp_r]))
-                    # E268: Ground `; q: {q_str}?` or `; got {goal}?` directly back to the question predicate in `pr_use`!
+                    # E268/D290: Ground question check directly back to the question predicate in `pr_use`!
                     q_tail_off_r = max(0, len(pr_use) - 140)
                     q_tail_r = pr_use[q_tail_off_r:]
                     m_qg_r = re.search(rf"\b{re.escape(goal)}\b", q_tail_r)
                     if m_qg_r:
                         sp_qg_r = _spot_word(w, pr_use, q_tail_off_r + m_qg_r.start(), goal)
                         if sp_qg_r:
-                            if "; q: " in plan_r:
-                                ch_qr = plan_r.rindex("; q: ") + 5
+                            chk_pfx = f"Checking the question: is {p} "
+                            unp_pfx = f"We have not proved {p} is "
+                            if chk_pfx in plan_r:
+                                ch_qr = plan_r.rindex(chk_pfx) + len(chk_pfx)
                                 qr_w = "not" if ask_neg else goal
                                 qr_st = f"not {goal}" if (ask_neg and len(w.tok.enc(f"not {goal}")) <= SLOTS) else goal
                                 psteps_r.append((ch_qr, qr_w, [qr_st], [sp_qg_r]))
-                            elif "; got " in plan_r:
-                                ch_gr = plan_r.index("; got ") + 6
+                            elif unp_pfx in plan_r:
+                                ch_gr = plan_r.index(unp_pfx) + len(unp_pfx)
                                 psteps_r.append((ch_gr, goal, [goal], [sp_qg_r]))
                 th_pol = _tier4_think_policy(
                     w, pr_use, plan_r, ans_use,
@@ -6310,21 +6322,25 @@ def t_world_track(w):
                             steps = [people_raw[0], def_r]
                             spots = [sp_def, NOWHERE]
                         p_th_a0 = 0.60
-                        th_plan_a0 = f"{people[0]}: either {rooms[0]} or {rooms[1]}->moved {def_r}; latest={def_r}=={asked_r}? {answer}"
+                        th_plan_a0 = (
+                            f"{people[0]} was either in the {rooms[0]} or the {rooms[1]}, "
+                            f"then moved to the {def_r}. So the latest room is {def_r}. "
+                            f"Asking about the {asked_r}: {answer}."
+                        )
                         m_idx_ow = sents.index(s_main)
                         sp_r0_ow = _spot_word(w, prompt, starts[m_idx_ow] + s_main.index(f"the {rooms[0]}") + 4, rooms[0])
                         sp_r1_ow = _spot_word(w, prompt, starts[m_idx_ow] + s_main.index(f"the {rooms[1]}") + 4, rooms[1])
                         q_at_ow = mention(w, 1)
                         sp_qa_ow = None if q_at_ow is None else _spot_word(w, prompt, len(prompt) - len(w.q[2]) + q_at_ow + len("in the "), asked_r)
                         if sp_r0_ow:
-                            th_psteps_a0.append((th_plan_a0.index(f"either {rooms[0]}") + 7, rooms[0], [rooms[0]], [sp_r0_ow]))
+                            th_psteps_a0.append((th_plan_a0.index(f"in the {rooms[0]}") + 7, rooms[0], [rooms[0]], [sp_r0_ow]))
                         if sp_r1_ow:
-                            th_psteps_a0.append((th_plan_a0.index(f" or {rooms[1]}->") + 4, rooms[1], [rooms[1]], [sp_r1_ow]))
+                            th_psteps_a0.append((th_plan_a0.index(f" or the {rooms[1]},") + 8, rooms[1], [rooms[1]], [sp_r1_ow]))
                         if sp_def:
-                            th_psteps_a0.append((th_plan_a0.index(f"->moved {def_r}") + 8, def_r, [def_r], [sp_def]))
-                            th_psteps_a0.append((th_plan_a0.index(f"latest={def_r}") + 7, def_r, [def_r], [sp_def]))
+                            th_psteps_a0.append((th_plan_a0.index(f"moved to the {def_r}") + 13, def_r, [def_r], [sp_def]))
+                            th_psteps_a0.append((th_plan_a0.index(f"latest room is {def_r}") + 15, def_r, [def_r], [sp_def]))
                         if sp_qa_ow:
-                            th_psteps_a0.append((th_plan_a0.rindex(f"=={asked_r}") + 2, asked_r, [asked_r], [sp_qa_ow]))
+                            th_psteps_a0.append((th_plan_a0.rindex(f"Asking about the {asked_r}:") + 17, asked_r, [asked_r], [sp_qa_ow]))
                     elif ow_roll < 0.46 and w.training:
                         # NEW (E261): Chained `either A or B` -> later `either C or D` overwrite (fixes qa10 2+ either 50%!)
                         s_main2 = r.choice((
@@ -6369,13 +6385,18 @@ def t_world_track(w):
                             steps = [people_raw[0], f"or {rooms[2]}", f"or {rooms[3]}"]
                             spots = [sp_r2, sp_r3, NOWHERE]
                         p_th_a0 = 0.55
-                        th_plan_a0 = f"{people[0]}: either {rooms[0]} or {rooms[1]}->either {rooms[2]} or {rooms[3]}; {asked_r} in {rooms[2]} or {rooms[3]}? {'yes->maybe' if answer == 'maybe' else 'no'}"
+                        th_plan_a0 = (
+                            f"{people[0]} was either in the {rooms[0]} or the {rooms[1]}, "
+                            f"then later either in the {rooms[2]} or the {rooms[3]}. "
+                            f"Asking about the {asked_r}: "
+                            f"{'it is one of the latest two rooms, so maybe' if answer == 'maybe' else 'it is neither of the latest two rooms, so no'}."
+                        )
                         sp_r2w = _spot_word(w, prompt, starts[m2_idx] + r2_off, rooms[2])
                         sp_r3w = _spot_word(w, prompt, starts[m2_idx] + r3_off, rooms[3])
                         if sp_r2w:
-                            th_psteps_a0.append((th_plan_a0.index(f"->either {rooms[2]}") + 9, rooms[2], [rooms[2]], [sp_r2w]))
+                            th_psteps_a0.append((th_plan_a0.index(f"later either in the {rooms[2]}") + 20, rooms[2], [rooms[2]], [sp_r2w]))
                         if sp_r3w:
-                            th_psteps_a0.append((th_plan_a0.index(f" or {rooms[3]};") + 4, rooms[3], [rooms[3]], [sp_r3w]))
+                            th_psteps_a0.append((th_plan_a0.index(f" or the {rooms[3]}.") + 8, rooms[3], [rooms[3]], [sp_r3w]))
                     elif ow_roll < 0.56 and w.training:
                         # NEW (E261): Degenerate same-room `either X or X` (bAbI qa10 `#5, #23, #43, #72` -> definite `X`!)
                         s_same = f"{people[0]} is either in the {rooms[0]} or the {rooms[0]}."
@@ -6403,9 +6424,12 @@ def t_world_track(w):
                             steps = [people_raw[0], rooms[0]]
                             spots = [sp_same, NOWHERE]
                         p_th_a0 = 0.25
-                        th_plan_a0 = f"{people[0]}: either {rooms[0]} or {rooms[0]}->{rooms[0]}; {rooms[0]}=={asked_r}? {answer}"
+                        th_plan_a0 = (
+                            f"{people[0]} is listed in the {rooms[0]} for both options, so {people[0]} is definitely in the {rooms[0]}. "
+                            f"Asking about the {asked_r}: {answer}."
+                        )
                         if sp_same:
-                            th_psteps_a0.append((th_plan_a0.index(f"->{rooms[0]}") + 2, rooms[0], [rooms[0]], [sp_same]))
+                            th_psteps_a0.append((th_plan_a0.index(f"definitely in the {rooms[0]}") + 18, rooms[0], [rooms[0]], [sp_same]))
                     else:
                         # Indefinite is latest state on people[0] (including definite-then-indefinite overwrite!)
                         sents = list(pre_sents)
@@ -6452,17 +6476,21 @@ def t_world_track(w):
                             steps = [people_raw[0], f"or {rooms[0]}", f"or {rooms[1]}"]
                             spots = [sp_r0, sp_r1, NOWHERE]
                         p_th_a0 = 0.38 if (had_pre_def or len(sents) >= 5) else 0.08
-                        th_plan_a0 = f"{people[0]}: either {rooms[0]} or {rooms[1]}; {asked_r} in {rooms[0]} or {rooms[1]}? {'yes->maybe' if answer == 'maybe' else 'no'}"
+                        th_plan_a0 = (
+                            f"{people[0]} is either in the {rooms[0]} or the {rooms[1]}. "
+                            f"Asking about the {asked_r}: "
+                            f"{'it is one of those two rooms, so maybe' if answer == 'maybe' else 'it is neither of those rooms, so no'}."
+                        )
                         sp_r0w = _spot_word(w, prompt, starts[m_idx] + r0_off, rooms[0])
                         sp_r1w = _spot_word(w, prompt, starts[m_idx] + r1_off, rooms[1])
                         q_at_e0 = mention(w, 1)
                         sp_qa_e0 = None if q_at_e0 is None else _spot_word(w, prompt, len(prompt) - len(w.q[2]) + q_at_e0 + len("in the "), asked_r)
                         if sp_r0w:
-                            th_psteps_a0.append((th_plan_a0.index(f"either {rooms[0]}") + 7, rooms[0], [rooms[0]], [sp_r0w]))
+                            th_psteps_a0.append((th_plan_a0.index(f"in the {rooms[0]}") + 7, rooms[0], [rooms[0]], [sp_r0w]))
                         if sp_r1w:
-                            th_psteps_a0.append((th_plan_a0.index(f" or {rooms[1]};") + 4, rooms[1], [rooms[1]], [sp_r1w]))
+                            th_psteps_a0.append((th_plan_a0.index(f" or the {rooms[1]}.") + 8, rooms[1], [rooms[1]], [sp_r1w]))
                         if sp_qa_e0:
-                            th_psteps_a0.append((th_plan_a0.index(f"; {asked_r} in ") + 2, asked_r, [asked_r], [sp_qa_e0]))
+                            th_psteps_a0.append((th_plan_a0.index(f"Asking about the {asked_r}:") + 17, asked_r, [asked_r], [sp_qa_e0]))
                 else:
                     s_neg = r.choice((
                         f"{people[0]} is not in the {rooms[0]}.",
@@ -6505,9 +6533,9 @@ def t_world_track(w):
                             steps = [people_raw[0], def_r]
                             spots = [sp_def, NOWHERE]
                         p_th_a0 = 0.38
-                        th_plan_a0 = f"{people[0]}: not {rooms[0]}->{def_r}; in {asked_r}? {answer}"
+                        th_plan_a0 = f"{people[0]} was not in the {rooms[0]}, then went to the {def_r}. Asking about the {asked_r}: {answer}."
                         if sp_def:
-                            th_psteps_a0.append((th_plan_a0.index(f"->{def_r}") + 2, def_r, [def_r], [sp_def]))
+                            th_psteps_a0.append((th_plan_a0.index(f"to the {def_r}.") + 7, def_r, [def_r], [sp_def]))
                     else:
                         tail_n = [f"{people[1]} {r.choice(v_inits)} the {rooms[0]}."] if (not short_a or r.random() < 0.7) else []
                         sents = list(pre_sents) + [s_neg] + tail_n
@@ -6525,9 +6553,9 @@ def t_world_track(w):
                         steps = [people_raw[0], f"not {rooms[0]}"]
                         spots = [sp_neg, NOWHERE]
                         p_th_a0 = 0.08
-                        th_plan_a0 = f"{people[0]}: not {rooms[0]}; in {rooms[0]}? no"
+                        th_plan_a0 = f"{people[0]} is not in the {rooms[0]}. Asking about the {rooms[0]}: no."
                         if sp_neg:
-                            th_psteps_a0.append((len(people[0]) + 2, "not", [f"not {rooms[0]}"], [sp_neg]))
+                            th_psteps_a0.append((th_plan_a0.index("not "), "not", [f"not {rooms[0]}"], [sp_neg]))
                 if len(w.tok) and len(w.tok.enc(prompt)) > room:
                     continue
                 # E261: Universal difficulty-gated <think> on Mode A indef/neg (38% hard overwrites/dense, 8% simple; NEVER 0%!)
@@ -6828,8 +6856,7 @@ def t_world_track(w):
                                     break
                     seq_rm = rm_hits if rm_hits else [(rm_c, None, 0) for rm_c in p_trail[p_l]]
                     for ri_m, (rm_c, si_m, off_m) in enumerate(seq_rm):
-                        if ri_m:
-                            buf_x.append("->")
+                        buf_x.append(", then to the " if ri_m else "went to the ")
                         ch_m = sum(len(x) for x in buf_x)
                         buf_x.append(rm_c)
                         if si_m is not None:
@@ -6838,61 +6865,67 @@ def t_world_track(w):
                                 psteps_x.append((ch_m, rm_c, [rm_c], [sp_m]))
 
                 if q_roll < 0.14:
-                    plan_a = f"{missing}: no mention->unknown"
+                    plan_a = f"There is no mention of the {missing}, so the answer is unknown."
                     cues_a = [missing]
                 elif q_roll < 0.58:
-                    buf_a = [f"{obj}: "]
+                    buf_a = [f"The {obj} is with "]
                     if obj in holder:
                         ch_h = sum(len(x) for x in buf_a)
-                        buf_a.append(f"{h_cap}; ")
+                        buf_a.append(f"{h_cap}. {h_cap} ")
                         if sp_h:
                             psteps_a.append((ch_h, h_cap, [p_low], [sp_h]))
                         _ground_ptrail(p_low, buf_a, psteps_a)
-                        buf_a.append(f"->loc: {rm}?")
+                        buf_a.append(f". So the {obj} is in the {rm}.")
                     else:
+                        buf_a = [f"The {obj} was dropped by "]
                         ch_d = sum(len(x) for x in buf_a)
-                        buf_a.append(f"drop {d_cap}@{rm}")
+                        buf_a.append(f"{d_cap} in the ")
+                        ch_r = sum(len(x) for x in buf_a)
+                        buf_a.append(rm)
                         if sp_d:
-                            psteps_a.append((ch_d + 5, d_cap, [p_low], [sp_d]))
+                            psteps_a.append((ch_d, d_cap, [p_low], [sp_d]))
                         if sp_r:
-                            psteps_a.append((ch_d + 6 + len(d_cap), rm, [rm], [sp_r]))
-                        buf_a.append(f"->loc: {rm}?")
+                            psteps_a.append((ch_r, rm, [rm], [sp_r]))
+                        buf_a.append(f". So the {obj} is in the {rm}.")
                     plan_a = "".join(buf_a)
                     cues_a, anc_a = [obj, p_low], rm
                 elif q_roll < 0.78:
-                    buf_a = [f"where {p_cap}: "]
+                    buf_a = [f"{p_cap} "]
                     _ground_ptrail(p_low, buf_a, psteps_a)
-                    buf_a.append(f"->loc: {rm}?")
+                    buf_a.append(f". So {p_cap} is in the {rm}.")
                     plan_a = "".join(buf_a)
                     cues_a, anc_a = [p_low], rm
                 else:
                     if ask_obj:
-                        buf_a = [f"{obj}: "]
                         if obj in holder:
+                            buf_a = [f"The {obj} is with "]
                             ch_h = sum(len(x) for x in buf_a)
-                            buf_a.append(f"{h_cap}; ")
+                            buf_a.append(f"{h_cap}. {h_cap} ")
                             sp_ha = _spot_word(w, prompt, starts[h_si] + h_off, h_cap, strip_cap=True)
                             if sp_ha:
                                 psteps_a.append((ch_h, h_cap, [p_low], [sp_ha]))
                             _ground_ptrail(p_low, buf_a, psteps_a)
                         else:
+                            buf_a = [f"The {obj} was dropped by "]
                             ch_d = sum(len(x) for x in buf_a)
-                            buf_a.append(f"drop {d_cap}@{true_room}")
+                            buf_a.append(f"{d_cap} in the ")
+                            ch_r = sum(len(x) for x in buf_a)
+                            buf_a.append(true_room)
                             sp_da = _spot_word(w, prompt, starts[d_si] + d_off, d_cap, strip_cap=True)
                             sp_ra = _spot_word(w, prompt, starts[l_si] + l_off, true_room)
                             if sp_da:
-                                psteps_a.append((ch_d + 5, d_cap, [p_low], [sp_da]))
+                                psteps_a.append((ch_d, d_cap, [p_low], [sp_da]))
                             if sp_ra:
-                                psteps_a.append((ch_d + 6 + len(d_cap), true_room, [true_room], [sp_ra]))
-                        buf_a.append(f"; in {asked_room}? {answer}")
+                                psteps_a.append((ch_r, true_room, [true_room], [sp_ra]))
+                        buf_a.append(f". Is the {obj} in the {asked_room}? {answer}.")
                         plan_a = "".join(buf_a)
                         cues_a, anc_a = [obj, asked_room], answer
                     else:
-                        buf_a = [f"{p_cap}: "]
+                        buf_a = [f"{p_cap} "]
                         _ground_ptrail(p_low, buf_a, psteps_a)
-                        buf_a.append("; in ")
+                        buf_a.append(f". Is {p_cap} in the ")
                         ch_ar = sum(len(x) for x in buf_a)
-                        buf_a.append(f"{asked_room}? {answer}")
+                        buf_a.append(f"{asked_room}? {answer}.")
                         q_at_da = mention(w, 1)
                         if q_at_da is not None:
                             sp_ar = _spot_word(w, prompt, len(prompt) - len(w.q[2]) + q_at_da + len("in the "), asked_room)
@@ -7615,13 +7648,12 @@ def t_world_track(w):
                 return ev_list
 
             if q_kind == "which" and seen_items:
-                buf_b = [f"{it}: "]
+                buf_b = [f"Tracking the {it}: "]
                 if sp_q_it and sp_q_it != NOWHERE:
-                    psteps_b.append((0, it, [it], [sp_q_it]))
+                    psteps_b.append((len("Tracking the "), it, [it], [sp_q_it]))
                 trail_b = item_ops.get(it, [])
                 for ti_b, hop_k in enumerate(trail_b):
-                    if ti_b:
-                        buf_b.append("->")
+                    buf_b.append(", then " if ti_b else "it goes through ")
                     ch_t = sum(len(x) for x in buf_b)
                     buf_b.append(hop_k)
                     if ti_b == len(trail_b) - 1:
@@ -7639,21 +7671,20 @@ def t_world_track(w):
                                 psteps_b.append((ch_t, hop_k, ["nothing"], [sp_g]))
                 if it in item_loc:
                     loc_k = item_loc[it][0]
-                    buf_b.append(f"; loc->{c_label[loc_k].replace('the ', '')}? yes")
+                    buf_b.append(f". So it is in {c_label[loc_k].replace('the ', '')}.")
                     anc_b = loc_k
                 else:
-                    buf_b.append("; in any? no->none")
+                    buf_b.append(". It is not in any container now, so none.")
                     anc_b = "none"
                 plan_b = "".join(buf_b)
                 cues_b = [it, cname]
             elif q_kind == "isin" and seen_items:
-                buf_b = [f"{it}: "]
+                buf_b = [f"Tracking the {it}: "]
                 if sp_q_it and sp_q_it != NOWHERE:
-                    psteps_b.append((0, it, [it], [sp_q_it]))
+                    psteps_b.append((len("Tracking the "), it, [it], [sp_q_it]))
                 trail_b = item_ops.get(it, [])
                 for ti_b, hop_k in enumerate(trail_b):
-                    if ti_b:
-                        buf_b.append("->")
+                    buf_b.append(", then " if ti_b else "it goes through ")
                     ch_t = sum(len(x) for x in buf_b)
                     buf_b.append(hop_k)
                     if ti_b == len(trail_b) - 1 and it in item_loc:
@@ -7661,21 +7692,21 @@ def t_world_track(w):
                         st_l, sp_l = _causal_item_to_k(si_x, it, ioff_x, lk_x, koff_x)
                         if sp_l and all(sp_l):
                             psteps_b.append((ch_t, hop_k, st_l, sp_l))
-                buf_b.append(f"; in {ask_k}? {answer}")
+                buf_b.append(f". Is it in {ask_k}? {answer}.")
                 plan_b = "".join(buf_b)
                 cues_b, anc_b = [it, ask_k], answer
             else:
                 lbl_b = c_label[k].replace("the ", "")
-                buf_b = [f"{lbl_b}: "]
+                buf_b = [f"For {lbl_b}, it starts "]
                 if sp_q_k:
-                    k_in_l = lbl_b.rindex(k)
+                    k_in_l = len("For ") + lbl_b.rindex(k)
                     psteps_b.append((k_in_l, k, [k], [sp_q_k]))
                 k_evs = _find_box_events(k)
                 init_si = k_evs[0][0] if k_evs else None
                 cur_items = sorted(set(box_init[k]))
                 item_ch_in_th = {}
                 if cur_items:
-                    buf_b.append("init[")
+                    buf_b.append("with ")
                     for bi_x, it_x in enumerate(cur_items):
                         if bi_x:
                             buf_b.append(", ")
@@ -7686,16 +7717,17 @@ def t_world_track(w):
                             sp_ix = _find_item_in_seg(init_si, it_x)
                             if sp_ix:
                                 psteps_b.append((ch_ix, it_x, [it_x], [sp_ix]))
-                    buf_b.append("]")
+                    buf_b.append(".")
                 else:
-                    buf_b.append("empty")
+                    ch_e0 = sum(len(x) for x in buf_b)
+                    buf_b.append("empty.")
                     if init_si is not None:
                         s_i0 = segs[init_si][0]
                         w_e0 = "empty" if "empty" in s_i0 else ("nothing" if "nothing" in s_i0 else None)
                         if w_e0:
                             sp_e0 = _spot_word(w, prompt, starts[init_si] + s_i0.index(w_e0), w_e0)
                             if sp_e0:
-                                psteps_b.append((len(lbl_b) + 2, "empty", ["nothing"], [sp_e0]))
+                                psteps_b.append((ch_e0, "empty", ["nothing"], [sp_e0]))
                 if box_ops[k]:
                     ev_cur = 1
                     n_bops = len(box_ops[k])
@@ -7704,7 +7736,7 @@ def t_world_track(w):
                         ev_cur += 1
                         is_last_op = (op_idx_b == n_bops - 1)
                         # Tag EVERY op with container label `lbl_b` and ground `k` to its mention in op sentence `si_op`!
-                        buf_b.append("; ")
+                        buf_b.append(" Then ")
                         ch_lbl_op = sum(len(x) for x in buf_b)
                         buf_b.append(lbl_b)
                         buf_b.append(" ")
@@ -7716,20 +7748,21 @@ def t_world_track(w):
                             if sp_opk:
                                 psteps_b.append((ch_lbl_op + lbl_b.rindex(k), k, [k], [sp_opk]))
                         if op_s == "clear":
+                            buf_b.append("is ")
                             ch_cl = sum(len(x) for x in buf_b)
-                            buf_b.append("clear")
+                            buf_b.append("cleared")
                             if si_op is not None:
                                 s_op = segs[si_op][0]
                                 sp_op0 = _spot_word(w, prompt, starts[si_op], s_op.split()[0], strip_cap=True)
                                 sp_cl = (sp_op0[0], sp_opk[1]) if (sp_op0 and sp_opk and sp_op0[0] <= sp_opk[1]) else sp_op0
                                 if sp_cl:
-                                    psteps_b.append((ch_cl, "clear", ["empty"], [sp_cl]))
+                                    psteps_b.append((ch_cl, "cleared", ["empty"], [sp_cl]))
                             cur_items = []
                             item_ch_in_th = {}
-                            buf_b.append("->empty" if is_last_op else "->[]")
+                            buf_b.append(", leaving it empty.")
                         else:
                             sgn, xs_str = op_s[0], op_s[1:]
-                            buf_b.append(sgn)
+                            buf_b.append("gets " if sgn == "+" else "loses ")
                             xs_list = xs_str.split(",")
                             for oi_x, it_x in enumerate(xs_list):
                                 if oi_x:
@@ -7756,9 +7789,9 @@ def t_world_track(w):
                             else:
                                 rem_set = set(xs_list)
                                 cur_items = [it_c for it_c in cur_items if it_c not in rem_set]
-                            # Explicit running state after EVERY op (E258 winner: ops1 +18pt, trunc 13->1!), grounding survivors into <think>!
+                            # Explicit running state after EVERY op in natural plain English, grounding survivors into <think>!
                             if cur_items:
-                                buf_b.append("->[")
+                                buf_b.append(", so now it holds ")
                                 new_ch_map = {}
                                 for ci_r, it_r in enumerate(cur_items):
                                     if ci_r:
@@ -7772,12 +7805,11 @@ def t_world_track(w):
                                         if sp_prev_t:
                                             psteps_b.append((ch_ir, it_r, [it_r], [("t", sp_prev_t)]))
                                     new_ch_map[it_r] = ch_ir
-                                buf_b.append("]")
+                                buf_b.append(".")
                                 item_ch_in_th = new_ch_map
                             else:
                                 item_ch_in_th = {}
-                                buf_b.append("->empty" if is_last_op else "->[]")
-                buf_b.append("?")
+                                buf_b.append(", leaving it empty.")
                 plan_b = "".join(buf_b)
                 cues_b = [k, cname]
                 anc_b = [hx[0] for hx in held_items] if held_items else "empty"
@@ -8802,9 +8834,9 @@ def t_grid_steps(w):
 
                 b_txt_g = _gn_short(chain[0])
                 e_txt_g = _gn_short(chain[-1])
-                buf_g = ["goal: "]
+                buf_g = ["Goal: find the direction from "]
                 psteps_g = []
-                # Ground BOTH anchor `chain[0]` and target `chain[-1]` in `goal: start->end` to the question!
+                # Ground BOTH anchor `chain[0]` and target `chain[-1]` to the question!
                 q_s_g = len(prompt) - len(w.q[2])
                 ch_gb = sum(len(x) for x in buf_g)
                 buf_g.append(b_txt_g)
@@ -8813,7 +8845,7 @@ def t_grid_steps(w):
                     sp_qb = _spot_word(w, prompt, q_s_g + m_qb.start(), b_txt_g, strip_cap=(ent_mode == "name"))
                     if sp_qb:
                         psteps_g.append((ch_gb, b_txt_g, [_gn_key(chain[0])], [sp_qb]))
-                buf_g.append("->")
+                buf_g.append(" to ")
                 ch_ge = sum(len(x) for x in buf_g)
                 buf_g.append(e_txt_g)
                 m_qe = re.search(rf"(?<![A-Za-z0-9]){re.escape(e_txt_g)}(?![A-Za-z0-9])", w.q[2])
@@ -8821,20 +8853,38 @@ def t_grid_steps(w):
                     sp_qe = _spot_word(w, prompt, q_s_g + m_qe.start(), e_txt_g, strip_cap=(ent_mode == "name"))
                     if sp_qe:
                         psteps_g.append((ch_ge, e_txt_g, [_gn_key(chain[-1])], [sp_qe]))
-                buf_g.append(f"; {b_txt_g}: 0,0")
+                buf_g.append(". Start at ")
+                ch_st_g = sum(len(x) for x in buf_g)
+                buf_g.append(b_txt_g)
+                if len(w.tok):
+                    cur_pg_s = "".join(buf_g)
+                    sp_st_t = _spot_word(w, cur_pg_s, ch_gb, b_txt_g, strip_cap=(ent_mode == "name"))
+                    if sp_st_t:
+                        psteps_g.append((ch_st_g, b_txt_g, [_gn_key(chain[0])], [("t", sp_st_t)]))
+                buf_g.append(" at (0, 0).")
+                prev_node_g = [ch_st_g, b_txt_g]
 
-                def _append_grid_th_hop(si_x, u_x, v_x, inv_x, uo_x, vo_x, ds_x, sdx_x, sdy_x, c0_x, c1_x, is_final=False, emit_chk=True, is_dead=False, compact_inv=False):
+                def _append_grid_th_hop(si_x, u_x, v_x, inv_x, uo_x, vo_x, ds_x, sdx_x, sdy_x, c0_x, c1_x, is_final=False, emit_chk=True, is_dead=False, compact_inv=False, is_back=False):
                     u_t = cap(u_x) if ent_mode == "name" else u_x
                     v_t = cap(v_x) if ent_mode == "name" else v_x
                     sp_ug = _spot_word(w, prompt, starts[si_x] + uo_x, u_t, strip_cap=(ent_mode == "name"))
                     sp_vg = _spot_word(w, prompt, starts[si_x] + vo_x, v_t, strip_cap=(ent_mode == "name"))
+                    u_lbl_x = _gn_short(u_x)
                     v_lbl_x = _gn_short(v_x)
                     eff_dir = dmap[(sdx_x, sdy_x)]
                     raw_dir = dmap[(-sdx_x, -sdy_x)] if inv_x else eff_dir
                     rx_x, ry_x = c1_x[0] - 5, c1_x[1] - 5
-                    c_str_x = f"{rx_x},{ry_x}"
+                    c_str_x = f"({rx_x}, {ry_x})"
 
-                    buf_g.append("->")
+                    buf_g.append(" From ")
+                    ch_ug = sum(len(x) for x in buf_g)
+                    buf_g.append(u_lbl_x)
+                    if len(w.tok):
+                        cur_pg0 = "".join(buf_g)
+                        sp_up_t = _spot_word(w, cur_pg0, prev_node_g[0], prev_node_g[1], strip_cap=(ent_mode == "name"))
+                        if sp_up_t:
+                            psteps_g.append((ch_ug, u_lbl_x, [_gn_key(u_x)], [("t", sp_up_t)]))
+                    buf_g.append(", go back to " if is_back else ", go to ")
                     ch_vg = sum(len(x) for x in buf_g)
                     buf_g.append(v_lbl_x)
                     # E263: ALWAYS 2-pass sentence-locking pointer (`[u, v] -> [sp_u, sp_v]`) so EVERY hop locates `cur`
@@ -8842,19 +8892,19 @@ def t_grid_steps(w):
                     if sp_ug and sp_vg:
                         uk_g, vk_g = _gn_key(u_x), _gn_key(v_x)
                         psteps_g.append((ch_vg, v_lbl_x, [uk_g, vk_g], [sp_ug, sp_vg]))
+                    prev_node_g[0], prev_node_g[1] = ch_vg, v_lbl_x
 
-                    # Compact `hops >= 5` & backtrack return hops so 100% of k05-k10 and `(dead)` traces fit under `max_plan_toks=230`!
                     if inv_x and hops <= 4 and (not compact_inv):
-                        buf_g.append(" (inv ")
+                        buf_g.append(" (opposite of ")
                         ch_dg = sum(len(x) for x in buf_g)
                         d_anchor_w = raw_dir.split("-")[0]
-                        buf_g.append(f"{raw_dir}->{eff_dir}: {sdx_x},{sdy_x}) ")
+                        buf_g.append(f"{raw_dir}, so {eff_dir}: {sdx_x}, {sdy_x}) at ")
                     else:
                         buf_g.append(" (")
                         ch_dg = sum(len(x) for x in buf_g)
                         d_anchor_w = eff_dir.split("-")[0]
-                        buf_g.append(f"{eff_dir}: {sdx_x},{sdy_x}) ")
-                    buf_g.append(c_str_x)
+                        buf_g.append(f"{eff_dir}: {sdx_x}, {sdy_x}) at ")
+                    buf_g.append(f"{c_str_x}.")
 
                     c0_st = f"{c0_x[0]}{c0_x[1]}"
                     if len(ds_x) == 2:
@@ -8875,15 +8925,15 @@ def t_grid_steps(w):
                         if sp_eg:
                             psteps_g.append((ch_dg, d_anchor_w, [c0_st], [sp_eg]))
 
-                    # Contrastive arrival check `; {cur}=={goal}? no [dead]` vs `; {goal}=={goal}? yes` (STOP!)
+                    # Contrastive arrival check in plain English
                     if emit_chk:
-                        buf_g.append("; ")
+                        buf_g.append(" Is ")
                         ch_ac = sum(len(x) for x in buf_g)
                         buf_g.append(v_lbl_x)
-                        buf_g.append("==")
+                        buf_g.append(" the target ")
                         ch_ag = sum(len(x) for x in buf_g)
                         buf_g.append(e_txt_g)
-                        buf_g.append("? yes" if is_final else ("? no (dead)" if is_dead else "? no"))
+                        buf_g.append("? Yes." if is_final else ("? No, dead end." if is_dead else "? No."))
                         if len(w.tok):
                             cur_pg = "".join(buf_g)
                             sp_vc_t = _spot_word(w, cur_pg, ch_vg, v_lbl_x, strip_cap=(ent_mode == "name"))
@@ -8910,7 +8960,7 @@ def t_grid_steps(w):
                                 si_b, ub_b, vb_b, inv_b, uo_b, vo_b, ds_b = by_bt[tid_b]
                                 c_bt = (coords[hi_g][0] + bdx_b, coords[hi_g][1] + bdy_b)
                                 _append_grid_th_hop(si_b, ub_b, vb_b, inv_b, uo_b, vo_b, ds_b, bdx_b, bdy_b, coords[hi_g], c_bt, is_final=False, emit_chk=True, is_dead=True, compact_inv=True)
-                                _append_grid_th_hop(si_b, vb_b, ub_b, not inv_b, vo_b, uo_b, ds_b, -bdx_b, -bdy_b, c_bt, coords[hi_g], is_final=False, emit_chk=False, compact_inv=True)
+                                _append_grid_th_hop(si_b, vb_b, ub_b, not inv_b, vo_b, uo_b, ds_b, -bdx_b, -bdy_b, c_bt, coords[hi_g], is_final=False, emit_chk=False, compact_inv=True, is_back=True)
                                 did_bt_th = True
                             elif bspec[0] == "bt2" and hops <= 4 and bspec[1] in by_bt and bspec[3] in by_bt:
                                 _, t1_b, d1_b, t2_b, d2_b = bspec
@@ -8920,8 +8970,8 @@ def t_grid_steps(w):
                                 c2 = (c1[0] + d2_b[0], c1[1] + d2_b[1])
                                 _append_grid_th_hop(si1, u1, v1, inv1, uo1, vo1, ds1, d1_b[0], d1_b[1], coords[hi_g], c1, is_final=False, emit_chk=True, compact_inv=True)
                                 _append_grid_th_hop(si2, u2, v2, inv2, uo2, vo2, ds2, d2_b[0], d2_b[1], c1, c2, is_final=False, emit_chk=True, is_dead=True, compact_inv=True)
-                                _append_grid_th_hop(si2, v2, u2, not inv2, vo2, uo2, ds2, -d2_b[0], -d2_b[1], c2, c1, is_final=False, emit_chk=False, compact_inv=True)
-                                _append_grid_th_hop(si1, v1, u1, not inv1, vo1, uo1, ds1, -d1_b[0], -d1_b[1], c1, coords[hi_g], is_final=False, emit_chk=False, compact_inv=True)
+                                _append_grid_th_hop(si2, v2, u2, not inv2, vo2, uo2, ds2, -d2_b[0], -d2_b[1], c2, c1, is_final=False, emit_chk=False, compact_inv=True, is_back=True)
+                                _append_grid_th_hop(si1, v1, u1, not inv1, vo1, uo1, ds1, -d1_b[0], -d1_b[1], c1, coords[hi_g], is_final=False, emit_chk=False, compact_inv=True, is_back=True)
                                 did_bt_th = True
                     step_dx, step_dy = deltas[hi_g]
                     is_fin_g = (hi_g == hops - 1)
@@ -8935,19 +8985,19 @@ def t_grid_steps(w):
                 dx_f, dy_f = coords[-1][0] - 5, coords[-1][1] - 5
                 if ask_yn:
                     ans_g = yn(yes)
-                    buf_g.append(f"; dx={dx_f}, dy={dy_f}->{true_dir}=={ask_d}? {ans_g}")
+                    buf_g.append(f" Total offset is ({dx_f}, {dy_f}), which is {true_dir}. Does that match {ask_d}? {ans_g}.")
                     anc_g = ans_g
                 else:
-                    buf_g.append(f"; dx={dx_f}, dy={dy_f}->{true_dir}?")
+                    buf_g.append(f" Total offset is ({dx_f}, {dy_f}), which is {true_dir}.")
                     anc_g = true_dir.split("-")[0]
                 plan_g = "".join(buf_g)
                 th_pol = _tier4_think_policy(
                     w, prompt, plan_g, answer,
                     cues=[chain[-1].split()[-1], chain[0].split()[-1]],
                     ans_anchor=anc_g,
-                    max_plan_toks=230,
+                    max_plan_toks=500,
                     plan_steps=psteps_g,
-                    stay_in_win=True,
+                    stay_in_win=False,
                 )
                 if th_pol is not None:
                     return prompt, th_pol
@@ -9718,7 +9768,7 @@ def t_rel_compose(w):
                 start_low = names_low[-1] if rev_rels is not None else names_low[0]
                 end_cap = names_cap[0] if rev_rels is not None else names_cap[-1]
                 end_low = names_low[0] if rev_rels is not None else names_low[-1]
-                buf_k = ["goal: "]
+                buf_k = ["Goal: trace the family path from "]
                 ch_ks = sum(len(x) for x in buf_k)
                 buf_k.append(start_cap)
                 q_pos_s2 = prompt.rfind(q_second)
@@ -9728,7 +9778,7 @@ def t_rel_compose(w):
                         sk0 = name_key(start_low, single=False)
                         psteps_k.append((ch_ks, start_cap, [sk0], [sp_qs2]))
                         _add_oov_cont_k(ch_ks, start_cap, sk0, sp_qs2)
-                buf_k.append("->")
+                buf_k.append(" to ")
                 ch_ke = sum(len(x) for x in buf_k)
                 buf_k.append(end_cap)
                 q_pos_s1 = prompt.rfind(q_first)
@@ -9738,6 +9788,7 @@ def t_rel_compose(w):
                         ek0 = name_key(end_low, single=False)
                         psteps_k.append((ch_ke, end_cap, [ek0], [sp_qs1]))
                         _add_oov_cont_k(ch_ke, end_cap, ek0, sp_qs1)
+                buf_k.append(".")
 
                 prev_dst_ch = ch_ks
                 prev_dst_txt = start_cap
@@ -9759,7 +9810,7 @@ def t_rel_compose(w):
                             sp_hb = find_word(si_b, h_cap, strip_cap=True)
                             sp_db = find_word(si_b, d_cap, strip_cap=True)
                             sp_rkb = find_word(si_b, rw_b, strip_cap=False)
-                            buf_k.append("; ")
+                            buf_k.append(" From ")
                             ch_bh = sum(len(x) for x in buf_k)
                             buf_k.append(h_cap)
                             if len(w.tok):
@@ -9769,21 +9820,21 @@ def t_rel_compose(w):
                                     hk_b = name_key(h_low, single=False)
                                     psteps_k.append((ch_bh, h_cap, [hk_b], [("t", sp_bh_t)]))
                                     _add_oov_cont_k(ch_bh, h_cap, hk_b, ("t", sp_bh_t))
-                            buf_k.append("->")
+                            buf_k.append(", we reach ")
                             ch_bd = sum(len(x) for x in buf_k)
                             buf_k.append(d_cap)
                             if sp_hb and sp_db:
                                 hk_b, dk_b = name_key(h_low, single=False), name_key(d_low, single=False)
                                 psteps_k.append((ch_bd, d_cap, [hk_b, dk_b], [sp_hb, sp_db]))
                                 _add_oov_cont_k(ch_bd, d_cap, dk_b, sp_db)
-                            buf_k.append(": ")
+                            buf_k.append(" as ")
                             ch_ber = sum(len(x) for x in buf_k)
                             buf_k.append(de_bt)
                             sp_kb = _kin_edge_span(sp_rkb, sp_db, sp_hb)
                             if sp_kb:
                                 psteps_k.append((ch_ber, de_bt.split("-")[0], [de_bt.split("-")[0]], [sp_kb]))
                             if si_k > 0:
-                                buf_k.append("=>")
+                                buf_k.append(", which gives ")
                                 ch_bcr = sum(len(x) for x in buf_k)
                                 buf_k.append(tmp_r)
                                 if prev_rel_ch is not None and prev_rel_txt and len(w.tok):
@@ -9792,9 +9843,9 @@ def t_rel_compose(w):
                                     sp_pr_b = _spot_word(w, cur_pk_b1, prev_rel_ch, pr_b0)
                                     if sp_pr_b:
                                         psteps_k.append((ch_bcr, tmp_r.split("-")[0], [pr_b0], [("t", sp_pr_b)]))
-                            buf_k.append("; ")
+                            buf_k.append(". Is ")
                             ch_bchk = sum(len(x) for x in buf_k)
-                            buf_k.append(f"{d_cap}=={end_cap}? no (dead); back ")
+                            buf_k.append(f"{d_cap} the target {end_cap}? No, dead end, so go back to ")
                             ch_brest = sum(len(x) for x in buf_k)
                             buf_k.append(h_cap)
                             if len(w.tok):
@@ -9821,6 +9872,7 @@ def t_rel_compose(w):
                                     if sp_pr_r:
                                         psteps_k.append((ch_brrel, pr_b1, [pr_b1], [("t", sp_pr_r)]))
                                 prev_rel_ch = ch_brrel
+                            buf_k.append(".")
                             did_bt_k = True
                     if rev_rels is not None:
                         ek_k = hops - 1 - si_k
@@ -9840,8 +9892,8 @@ def t_rel_compose(w):
                     sp_dst = find_word(sent_i, dst_c, strip_cap=True)
                     sp_rk = find_word(sent_i, rw_k, strip_cap=False)
 
-                    # Explicit `; cur->nxt:` on EVERY hop, grounding `cur` back into `<think>` so multi-hop never loses current node!
-                    buf_k.append("; ")
+                    # Plain-English hop grounding `cur` back into `<think>` so multi-hop never loses current node!
+                    buf_k.append(" From ")
                     ch_cur = sum(len(x) for x in buf_k)
                     buf_k.append(src_c)
                     if len(w.tok):
@@ -9851,7 +9903,7 @@ def t_rel_compose(w):
                             sk_cur = name_key(src_l, single=False)
                             psteps_k.append((ch_cur, src_c, [sk_cur], [("t", sp_pd_t)]))
                             _add_oov_cont_k(ch_cur, src_c, sk_cur, ("t", sp_pd_t))
-                    buf_k.append("->")
+                    buf_k.append(", we reach ")
                     ch_dst = sum(len(x) for x in buf_k)
                     buf_k.append(dst_c)
                     prev_dst_ch = ch_dst
@@ -9861,7 +9913,7 @@ def t_rel_compose(w):
                         sk_n, dk_n = name_key(src_l, single=False), name_key(dst_l, single=False)
                         psteps_k.append((ch_dst, dst_c, [sk_n, dk_n], [sp_src, sp_dst]))
                         _add_oov_cont_k(ch_dst, dst_c, dk_n, sp_dst)
-                    buf_k.append(": ")
+                    buf_k.append(" as ")
                     ch_er = sum(len(x) for x in buf_k)
                     buf_k.append(e_rel)
                     # Pointer 2: ground edge relation `e_rel` directly to `_kin_edge_span(sp_rk, sp_dst, sp_src)`!
@@ -9873,10 +9925,10 @@ def t_rel_compose(w):
                         prev_rel_ch = ch_er
                         prev_rel_txt = e_rel
                     else:
-                        buf_k.append("=>")
+                        buf_k.append(", which gives ")
                         ch_cr = sum(len(x) for x in buf_k)
                         buf_k.append(c_rel)
-                        # Pointer 3: ground composed relation `=>c_rel` back to previous composed relation in `<think>`!
+                        # Pointer 3: ground composed relation back to previous composed relation in `<think>`!
                         if prev_rel_ch is not None and prev_rel_txt and len(w.tok):
                             cur_pk = "".join(buf_k)
                             pr_base = prev_rel_txt.split("-")[0]
@@ -9885,18 +9937,18 @@ def t_rel_compose(w):
                                 psteps_k.append((ch_cr, c_rel.split("-")[0], [pr_base], [("t", sp_pr_t)]))
                         prev_rel_ch = ch_cr
                         prev_rel_txt = c_rel
+                    buf_k.append(".")
 
-                    # Contrastive arrival check `; {dst}=={end}? no` (keep walking!) vs `; {end}=={end}? yes` (STOP!)
-                    # Compact hops >= 6 (`emit_chk_k = is_fin_k`) so 100% of hops 6..12 fit under `max_plan_toks=220` & `stay_in_win=True`!
+                    # Plain-English contrastive arrival check
                     is_fin_k = (si_k == hops - 1)
                     emit_chk_k = is_fin_k or (hops <= 5)
                     if emit_chk_k:
-                        buf_k.append("; ")
+                        buf_k.append(" Is ")
                         ch_akc = sum(len(x) for x in buf_k)
                         buf_k.append(dst_c)
-                        buf_k.append("==")
+                        buf_k.append(" the target ")
                         ch_akg = sum(len(x) for x in buf_k)
-                        buf_k.append(f"{end_cap}? yes" if is_fin_k else f"{end_cap}? no")
+                        buf_k.append(f"{end_cap}? Yes, so the relation is {c_rel}." if is_fin_k else f"{end_cap}? No.")
                         if len(w.tok):
                             cur_pk_chk = "".join(buf_k)
                             sp_ld_t = _spot_word(w, cur_pk_chk, ch_dst, dst_c, strip_cap=True)
@@ -9915,9 +9967,9 @@ def t_rel_compose(w):
                     w, prompt, plan_k, answer,
                     cues=[q_first, q_second],
                     ans_anchor=answer.split("-")[0],
-                    max_plan_toks=220,
+                    max_plan_toks=500,
                     plan_steps=psteps_k,
-                    stay_in_win=True,
+                    stay_in_win=False,
                 )
                 if th_pol is not None:
                     return prompt, th_pol
@@ -10230,38 +10282,39 @@ def _t_race_mc(w, room, want_long=False):
             d_pick = d_cands[0] if d_cands else ""
             d_short = " ".join(d_pick.split()[:9]) if d_pick else ""
             if ev_clip and d_short and r.random() < 0.70:
-                plan_rc = f"q: {q_lbl_rc}? text: {ev_clip}; check: {d_short}? no; opt: {g_full}? yes"
-                if len(w.tok.enc(plan_rc)) > 140:
-                    plan_rc = f"q: {q_lbl_rc}? text: {ev_clip}; opt: {g_full}? yes"
+                plan_rc = f"The question asks about {q_lbl_rc}. The passage says: {ev_clip}. Checking '{d_short}', that does not match. The matching option is {g_full}."
+                if len(w.tok.enc(plan_rc)) > 200:
+                    plan_rc = f"The question asks about {q_lbl_rc}. The passage says: {ev_clip}. The matching option is {g_full}."
             elif ev_clip:
-                plan_rc = f"q: {q_lbl_rc}? text: {ev_clip}; opt: {g_full}? yes"
+                plan_rc = f"The question asks about {q_lbl_rc}. The passage says: {ev_clip}. The matching option is {g_full}."
             else:
-                plan_rc = f"q: {q_lbl_rc}? opt: {g_full}? yes"
+                plan_rc = f"The question asks about {q_lbl_rc}. The matching option is {g_full}."
 
             psteps_rc = []
+            q_end_rc = plan_rc.index(".")
             for _, _, q_st_off, q_orig, ql_w in picked_q:
                 sp_qw = _spot_word(w, prompt, q_start + q_st_off, q_orig, strip_cap=q_orig[0].isupper())
                 if sp_qw and _in_win_r(sp_qw, 0):
-                    pos_qh = plan_rc.find(ql_w, 3, plan_rc.index("?"))
+                    pos_qh = plan_rc.find(ql_w, len("The question asks about "), q_end_rc)
                     if pos_qh >= 0:
                         psteps_rc.append((pos_qh, ql_w, [ql_w], [sp_qw]))
             if ev_clip and ev_low and sp_ev and _in_win_r(sp_ev, 0):
                 m_evp = re.search(rf"\b{re.escape(ev_low)}\b", ev_clip, re.IGNORECASE)
                 if m_evp:
-                    psteps_rc.append((plan_rc.index("text: ") + 6 + m_evp.start(), m_evp.group(0), [ev_low], [sp_ev]))
-            opt_idx_rc = plan_rc.rfind("opt: ")
+                    psteps_rc.append((plan_rc.index("The passage says: ") + 18 + m_evp.start(), m_evp.group(0), [ev_low], [sp_ev]))
+            opt_idx_rc = plan_rc.rfind("The matching option is ")
             anc_rc_list = []
             if opt_low and sp_match and opt_idx_rc >= 0:
                 m_op = re.search(rf"\b{re.escape(opt_low)}\b", g_full, re.IGNORECASE)
                 if m_op:
-                    psteps_rc.append((opt_idx_rc + 5 + m_op.start(), m_op.group(0), [opt_low], [sp_match]))
+                    psteps_rc.append((opt_idx_rc + 23 + m_op.start(), m_op.group(0), [opt_low], [sp_match]))
                 anc_rc_list.append(opt_low)
             if first_diff < len(gold_toks) and gold_toks[first_diff] >= VOCAB and opt_idx_rc >= 0:
                 dw_rc = w.tok.dec([gold_toks[first_diff]], specials=False).strip()
                 if dw_rc and dw_rc.isalpha() and dw_rc.lower() != opt_low:
                     m_dr = re.search(rf"\b{re.escape(dw_rc)}\b", g_full, re.IGNORECASE)
                     if m_dr and sp_match:
-                        psteps_rc.append((opt_idx_rc + 5 + m_dr.start(), m_dr.group(0), [dw_rc.lower()], [sp_match]))
+                        psteps_rc.append((opt_idx_rc + 23 + m_dr.start(), m_dr.group(0), [dw_rc.lower()], [sp_match]))
                     anc_rc_list.append(dw_rc.lower())
             th_pol_race = _tier4_think_policy(
                 w, prompt, plan_rc, gold,
@@ -10897,12 +10950,12 @@ def t_story_pick(w):
             sp_anc_s = _win_spot(ev_si, anc_txt, anc_is_cap, 0)
             if w.training and r.random() < 0.25:
                 ev_c = ev_span_txt or ev_txt
-                plan_o = f"q: {anc_txt} ({q_type})? text: {ev_c}->{gold}? yes"
+                plan_o = f"The question asks about {anc_txt} ({q_type}). The passage says {ev_c}, so the answer is {gold}."
                 psteps_o = []
                 if sp_ev_use and sp_ev_use != NOWHERE:
                     m_eo = re.search(rf"\b{re.escape(ev_txt)}\b", ev_c, re.IGNORECASE)
                     if m_eo:
-                        psteps_o.append((plan_o.index("text: ") + 6 + m_eo.start(), m_eo.group(0), [key_w], [sp_ev_use]))
+                        psteps_o.append((plan_o.index("The passage says ") + 17 + m_eo.start(), m_eo.group(0), [key_w], [sp_ev_use]))
                 th_pol = _tier4_think_policy(w, prompt, plan_o, gold, cues=[anchor, key_w], ans_anchor=key_w, plan_steps=psteps_o)
                 if th_pol is not None:
                     return prompt, th_pol
@@ -10955,13 +11008,13 @@ def t_story_pick(w):
                 # E265: Calibrate hard 2-hop MC synthesis ABOVE 0.50 shared-<cap> barrier (`0.72` both in-window & OOW!)
                 if w.training and r.random() < 0.62:
                     d_sy = r.choice([o for o in opts if o != gold])
-                    plan_sy = f"q: {h0_w}->{h0_txt}->{h1_txt}; check: {d_sy}? no; opt: {gold}? yes"
+                    plan_sy = f"From the passage, {h0_w} connects to {h0_txt}, which leads to {h1_txt}. Checking '{d_sy}', that does not match. The matching option is {gold}."
                     psteps_sy = []
                     if sp0 != NOWHERE:
-                        psteps_sy.append((len(f"q: {h0_w}->"), h0_txt, [h0_txt.lower()], [sp0]))
+                        psteps_sy.append((len(f"From the passage, {h0_w} connects to "), h0_txt, [h0_txt.lower()], [sp0]))
                     if sp1 != NOWHERE:
-                        psteps_sy.append((len(f"q: {h0_w}->{h0_txt}->"), h1_txt, [h1_txt.lower()], [sp1]))
-                    psteps_sy.append((plan_sy.rfind("opt: ") + 5, gold.split()[0], [final_k], [sp_match]))
+                        psteps_sy.append((len(f"From the passage, {h0_w} connects to {h0_txt}, which leads to "), h1_txt, [h1_txt.lower()], [sp1]))
+                    psteps_sy.append((plan_sy.rfind("The matching option is ") + 23, gold.split()[0], [final_k], [sp_match]))
                     th_pol = _tier4_think_policy(w, prompt, plan_sy, gold, cues=[h0_w, final_k], ans_anchor=final_k, plan_steps=psteps_sy)
                     if th_pol is not None:
                         return prompt, th_pol
@@ -11028,19 +11081,19 @@ def t_story_pick(w):
                 g_short = " ".join(gold.split()[:12])
                 d_sp = " ".join(r.choice([o for o in opts if o != gold]).split()[:9])
                 if r.random() < 0.70:
-                    plan_sp = f"q: {anc_txt} {q_type}? text: {ev_c}; check: {d_sp}? no; opt: {g_short}? yes"
+                    plan_sp = f"The question asks about {anc_txt} ({q_type}). The passage says: {ev_c.rstrip('.')}. Checking '{d_sp.rstrip('.')}', that does not match. The matching option is {g_short.rstrip('.')}."
                 else:
-                    plan_sp = f"q: {anc_txt} {q_type}? text: {ev_c}; opt: {g_short}? yes"
+                    plan_sp = f"The question asks about {anc_txt} ({q_type}). The passage says: {ev_c.rstrip('.')}. The matching option is {g_short.rstrip('.')}."
                 psteps_sp = []
                 if sp_q_anc and _in_win(sp_q_anc, 0):
-                    psteps_sp.append((3, anc_txt, [anchor], [sp_q_anc]))
+                    psteps_sp.append((len("The question asks about "), anc_txt, [anchor], [sp_q_anc]))
                 sp_ev_t = _win_spot(ev_si, ev_txt, ev_strip, 0, span_x=ev_span_txt)
                 if sp_ev_t and sp_ev_t != NOWHERE:
                     m_es = re.search(rf"\b{re.escape(ev_txt)}\b", ev_c, re.IGNORECASE)
                     if m_es:
-                        psteps_sp.append((plan_sp.index("text: ") + 6 + m_es.start(), m_es.group(0), [key_w], [sp_ev_t]))
+                        psteps_sp.append((plan_sp.index("The passage says: ") + 18 + m_es.start(), m_es.group(0), [key_w], [sp_ev_t]))
                 if sp_match:
-                    psteps_sp.append((plan_sp.rfind("opt: ") + 5, g_short.split()[0], [key_w], [sp_match]))
+                    psteps_sp.append((plan_sp.rfind("The matching option is ") + 23, g_short.split()[0], [key_w], [sp_match]))
                 th_pol = _tier4_think_policy(w, prompt, plan_sp, gold, cues=[anchor, key_w], ans_anchor=key_w, plan_steps=psteps_sp)
                 if th_pol is not None:
                     return prompt, th_pol
@@ -11370,7 +11423,7 @@ def t_chat_mem(w):
                         x_d, y_d = r.randint(2, 9), r.randint(2, 9)
                         w.long_followups.append((f"quick check, what is {x_d} + {y_d}?", str(x_d + y_d), [], None))
                     order_idx = list(range(n_ppl)) if r.random() < 0.70 else list(reversed(range(n_ppl)))
-                    desc_all = ", ".join(f"{px}->{vx}" for px, vx in zip(ppl, vals))
+                    desc_all = ", ".join(f"{px}'s is {vx}" for px, vx in zip(ppl, vals))
                     for qi, idx_p in enumerate(order_idx):
                         px, vx = ppl[idx_p], vals[idx_p]
                         q_forms = (
@@ -11388,7 +11441,7 @@ def t_chat_mem(w):
                         pl_low = px.lower()
                         sp_p = _spot_word(w, q_txt, q_txt.rfind(px), px, strip_cap=True) if len(w.tok) else None
                         if r.random() < 0.40:
-                            th_q = f"whose {obj}? {desc_all}; asks: {px}->{vx}? yes"
+                            th_q = f"Checking each {obj}: {desc_all}. The question asks about {px}'s {obj}, which is {vx}."
                             st_q, sp_q = ([pl_low], [sp_p]) if (sp_p and _fits_slot(pl_low)) else ([], None)
                             w.long_followups.append((q_txt, a_txt, st_q, sp_q, [], th_q))
                         else:
@@ -11423,7 +11476,7 @@ def t_chat_mem(w):
                     ax_txt = r.choice(("Got it.", f"Okay, noted: {px}'s {attr_c} is {vx}."))
                     w.long_followups.append((tx_txt, ax_txt, [], None))
                 order_idx = list(range(n_ppl)) if r.random() < 0.70 else list(reversed(range(n_ppl)))
-                desc_all = ", ".join(f"{px}->{vx}" for px, vx in zip(ppl, vals))
+                desc_all = ", ".join(f"{px}'s is {vx}" for px, vx in zip(ppl, vals))
                 for qi, idx_p in enumerate(order_idx):
                     px, vx = ppl[idx_p], vals[idx_p]
                     q_txt = (f"so what is {px}'s {attr_c}?" if qi == 0 else f"and what is {px}'s {attr_c}?")
@@ -11431,7 +11484,7 @@ def t_chat_mem(w):
                     pl_low, vl_low = px.lower(), _val_low(vx)
                     sp_p = _spot_word(w, q_txt, q_txt.rfind(px), px, strip_cap=True) if len(w.tok) else None
                     if r.random() < 0.40:
-                        th_q = f"whose {attr_c}? {desc_all}; asks: {px}->{vx}? yes"
+                        th_q = f"Checking each {attr_c}: {desc_all}. The question asks about {px}'s {attr_c}, which is {vx}."
                         st_q, sp_q = ([pl_low], [sp_p]) if (sp_p and _fits_slot(pl_low)) else ([], None)
                         w.long_followups.append((q_txt, a_txt, st_q, sp_q, [], th_q))
                     else:
@@ -11505,8 +11558,8 @@ def t_chat_mem(w):
                         k2 = r.choice(avail2)
                     u_p, u_a, u_ch = _make_unknown_turn(k2)
                     if w.training and w.chat_facts and r.random() < 0.65:
-                        known_s = ", ".join(f"{fk}->{fv}" for fk, fv in sorted(w.chat_facts.items())[:4])
-                        th_unk = f"known: {known_s}; asks: {k2}? none->not told"
+                        known_s = ", ".join(f"{fk} is {fv}" for fk, fv in sorted(w.chat_facts.items())[:4])
+                        th_unk = f"I know {known_s}, and the user asked about {k2}, which was not shared."
                         u_kw = k2.split()[-1]
                         u_pos = u_p.lower().rfind(u_kw)
                         u_sp = _spot_word(w, u_p, u_pos, u_p[u_pos:u_pos + len(u_kw)]) if (len(w.tok) and u_pos >= 0) else None
@@ -11559,8 +11612,8 @@ def t_chat_mem(w):
                 k = r.choice(missing or list(CHAT_KEYS))
             prompt, answer, chains = _make_unknown_turn(k)
             if w.training and w.chat_facts and r.random() < 0.60:
-                known_s = ", ".join(f"{fk}->{fv}" for fk, fv in sorted(w.chat_facts.items())[:4])
-                th_unk = f"known: {known_s}; asks: {k}? none->not told"
+                known_s = ", ".join(f"{fk} is {fv}" for fk, fv in sorted(w.chat_facts.items())[:4])
+                th_unk = f"I know {known_s}, and the user asked about {k}, which was not shared."
                 th_pol = _tier4_think_policy(w, prompt, th_unk, answer, cues=[k.split()[-1], "name"])
                 if th_pol is not None:
                     return prompt, th_pol
@@ -11684,16 +11737,16 @@ def t_chat_mem(w):
                             ex_.append(("prompt", at_a + 1, list(st_), list(sp_)))
                 th_plan_, th_cue_, th_psteps_ = None, None, []
                 if w.training and ((L_ >= 3 and r.random() < 0.72) or (L_ == 2 and r.random() < 0.25)):
-                    buf_eq = [walk_[0]]
+                    buf_eq = ["Following the chain: ", walk_[0]]
                     if len(w.tok):
                         q_pos_ = p_.rfind(q_n)
                         sp_q_ = _spot_word(w, p_, q_pos_, q_n, strip_cap=(len(q_n) > 1 and q_n[0].isupper())) if q_pos_ >= 0 else None
                         q_low_ = _val_low(q_n)
                         if sp_q_ and _fits_slot(q_low_):
                             th_cue_ = (q_low_, sp_q_)
-                            th_psteps_.append((0, walk_[0], [q_low_], [sp_q_]))
-                    for uu_e, vv_e in zip(walk_, walk_[1:]):
-                        buf_eq.append("=")
+                            th_psteps_.append((len("Following the chain: "), walk_[0], [q_low_], [sp_q_]))
+                    for ei_eq, (uu_e, vv_e) in enumerate(zip(walk_, walk_[1:])):
+                        buf_eq.append(", which equals " if ei_eq else " equals ")
                         ch_ve = sum(len(x) for x in buf_eq)
                         buf_eq.append(vv_e)
                         if len(w.tok) and (uu_e, vv_e) in emap_:
@@ -11712,7 +11765,7 @@ def t_chat_mem(w):
                                         th_psteps_.append((ch_ve, vv_e, [v_st_e], [sp_v_e]))
                                 else:
                                     th_psteps_.append((ch_ve, vv_e, [v_st_e], [sp_v_e]))
-                    buf_eq.append(f"->{a_n}? yes")
+                    buf_eq.append(f". So {q_n} is {a_n}.")
                     th_plan_ = "".join(buf_eq)
                 return p_, ans_, nodes_, use_num_, q_n, ex_, th_plan_, th_cue_, a_n, th_psteps_
 
@@ -11790,7 +11843,7 @@ def t_chat_mem(w):
                 )))
                 ans = (r.choice((f"You have {ans1}.", f"{ans1} {item}.", f"{ans1}."))
                        if use_th_m else r.choice((f"{a} + {b} = {ans1}, so you have {ans1}.", f"{a} + {b} = {ans1}. You have {ans1}.")))
-            plan1 = f"{a}{op1}{b}={ans1}" if use_th_m else None
+            plan1 = f"{a} {op1} {b} = {ans1}." if use_th_m else None
             if r.random() < 0.60 and w.left >= 200:
                 c = r.randint(2, 20)
                 if r.random() < 0.65 or ans1 <= 2:
@@ -11805,8 +11858,8 @@ def t_chat_mem(w):
                     fu_a = (r.choice((f"Now you have {ans2}.", f"{ans2}."))
                             if use_th_m else r.choice((f"{ans1} - {c} = {ans2}, so now you have {ans2}.", f"{ans1} - {c} = {ans2}. Now you have {ans2}.")))
                 if use_th_m:
-                    eq2 = f"{ans1}{op2}{c}={ans2}"
-                    plan2 = f"prev:{ans1};{eq2}"
+                    eq2 = f"{ans1} {op2} {c} = {ans2}"
+                    plan2 = f"From before, {ans1}, so {eq2}."
                     _, fu_chains = written(w, plan2, plan2.rindex(eq2), ans1, c, op2)
                     fu_ex = [("think", k_t, ch, wh) for ch, k_t, wh in fu_chains if wh and all(wh)]
                     fu_st = [str(ans1)] if (len(w.tok) and _fits_slot(str(ans1))) else []
@@ -11863,12 +11916,12 @@ def t_chat_mem(w):
             if yes:
                 prompt = _humanize_prompt(r, f"quick question: if all {an_pl} are {adj} and {nm} is a {an}, is {nm} {adj}?")
                 ans = r.choice((f"Yes, {nm} is {adj}.", "Yes."))
-                syl_plan = f"all {an_pl}->{adj}, {nm}->{an}->{adj}? yes"
+                syl_plan = f"All {an_pl} are {adj}, and {nm} is a {an}, so {nm} is {adj}."
             else:
                 other = r.choice([x for x in ANIMALS if x != an])
                 prompt = _humanize_prompt(r, f"quick question: if all {an_pl} are {adj} and {nm} is a {other}, is {nm} {adj}?")
                 ans = r.choice((f"We can't tell, we only know {nm} is a {other}.", "Not necessarily."))
-                syl_plan = f"all {an_pl}->{adj}, {nm}->{other}!={an}->unknown"
+                syl_plan = f"All {an_pl} are {adj}, but {nm} is a {other}, not a {an}, so we cannot tell."
             if yes and r.random() < 0.40 and w.left >= 150:
                 fu_p = _humanize_prompt(r, r.choice((f"who was the {an} in that question?", f"who was the {an}?")))
                 fu_a = r.choice((f"{nm}.", f"{nm} was the {an}."))
@@ -11899,7 +11952,7 @@ def t_chat_mem(w):
         prompt = _humanize_prompt(r, f"if {ps[0]} is {adj_c} than {ps[1]} and {ps[1]} is {adj_c} than {ps[2]}, who is {want_w}?")
         ans = r.choice((f"{ans_p}.", f"{ans_p} is the {want_w}."))
         if w.training and r.random() < 0.50:
-            ord_plan = f"{ps[0]}>{ps[1]}>{ps[2]}; {want_w}->{ans_p}"
+            ord_plan = f"In order, {ps[0]} is {adj_c} than {ps[1]}, who is {adj_c} than {ps[2]}, so {ans_p} is the {want_w}."
             sp_w = _spot_word(w, prompt, prompt.rfind(want_w), want_w) if len(w.tok) else None
 
             def ord_think_policy(env):
@@ -12199,8 +12252,8 @@ def t_think(w):
         """Format compact word->digit conversion inside `<think>` (D278), decomposing compound tens 30% of the time."""
         if n >= 21 and n < 100 and n % 10 != 0 and r.random() < 0.30:
             t, u = divmod(n, 10)
-            return f"{sn}->{t * 10}+{u}={n}"
-        return f"{sn}->{n}"
+            return f"{sn} is {t * 10} + {u} = {n}"
+        return f"{sn} is {n}"
 
     def _attach_think_policy(prompt, plan_text, ans_text, cues, arith_steps=(), ans_anchor=None, ground_words=()):
         """Build a policy that attaches `<asst>` latent routing -> `<think>plan<end>` (+ optional in-think
@@ -12277,8 +12330,8 @@ def t_think(w):
                 f"which letter is right after {cur}?",
             )))
             th = r.choice((
-                f"abc: {p_ch}, {cur}, {nxt}, {nxt2}; after {cur}->{nxt}? yes",
-                f"abc: {cur}, {nxt}, {nxt2}; after {cur}->{nxt}? yes",
+                f"In the alphabet, {p_ch}, {cur}, {nxt}, {nxt2} come in order, so the letter after {cur} is {nxt}.",
+                f"Alphabet order: {cur}, {nxt}, {nxt2}. So after {cur} is {nxt}.",
             ))
             ans = r.choice((f"{nxt}.", f"The letter after {cur} is {nxt}."))
             cues = ["after", "letter", cur]
@@ -12291,8 +12344,8 @@ def t_think(w):
                 f"which letter is right before {cur}?",
             )))
             th = r.choice((
-                f"abc: {prv}, {cur}, {nxt}; before {cur}->{prv}? yes",
-                f"seq: {prv}, {cur}, {nxt}; {cur} prev->{prv}? yes",
+                f"In the alphabet, {prv}, {cur}, {nxt} come in order, so the letter before {cur} is {prv}.",
+                f"Alphabet order: {prv}, {cur}, {nxt}. So before {cur} is {prv}.",
             ))
             ans = r.choice((f"{prv}.", f"The letter before {cur} is {prv}."))
             cues = ["before", "letter", cur]
@@ -12301,7 +12354,7 @@ def t_think(w):
             idx = r.randint(1, 24)
             prv, mid, nxt = LETTERS[idx - 1], LETTERS[idx], LETTERS[idx + 1]
             p = _humanize_prompt(r, f"what letter is between {prv} and {nxt}?")
-            th = f"abc: {prv}, {mid}, {nxt}; between {prv}&{nxt}->{mid}? yes"
+            th = f"In the alphabet, {prv}, {mid}, {nxt} come in order, so between {prv} and {nxt} is {mid}."
             ans = r.choice((f"{mid}.", f"The letter between {prv} and {nxt} is {mid}."))
             cues = ["between", "letter"]
             tgt = mid
@@ -12320,8 +12373,8 @@ def t_think(w):
             sa, sb = _num_to_words(r, a), _num_to_words(r, b)
             op_sym = r.choice(("+", "plus"))
             p = _humanize_prompt(r, r.choice((f"what is {sa} {op_sym} {sb}?", f"okay, what about {sa} {op_sym} {sb}?")))
-            eq = f"{a}+{b}={a + b}"
-            th = f"{_word_conv(sa, a)}, {_word_conv(sb, b)};{eq}? yes"
+            eq = f"{a} + {b} = {a + b}"
+            th = f"{_word_conv(sa, a)}, and {_word_conv(sb, b)}. So {eq}."
             ans = f"{a + b}."
             cue_hit = _cue_in_prompt(p, [sa.split("-")[0].split()[0], sb.split("-")[0].split()[0]]) if len(w.tok) else None
             st, sp = ([cue_hit[0]], [cue_hit[1]]) if cue_hit else ([], None)
@@ -12331,9 +12384,9 @@ def t_think(w):
             q = r.randint(2, 9)
             a = b * q
             p = _humanize_prompt(r, r.choice((f"what is {a} divided by {b}?", f"{a} / {b} = ?")))
-            steps_m = ",".join(f"{k}->{k * b}" for k in range(1, q + 1))
-            chk = f"{q}*{b}={a}"
-            th = f"{a}/{b}:{steps_m};{chk}?->{q}"
+            steps_m = ", ".join(f"{k * b}" for k in range(1, q + 1))
+            chk = f"{q} * {b} = {a}"
+            th = f"Counting by {b} up to {a}: {steps_m} ({q} steps). Check: {chk}, so the quotient is {q}."
             ans = f"{q}."
             cue_hit = _cue_in_prompt(p, ["divided", str(a), str(b)]) if len(w.tok) else None
             st, sp = ([cue_hit[0]], [cue_hit[1]]) if cue_hit else ([], None)
@@ -12364,8 +12417,8 @@ def t_think(w):
                     f"what is {sn} as a number?",
                 )))
                 plan = r.choice((
-                    f"{_word_conv(sn, n)}? yes",
-                    f"digits? {_word_conv(sn, n)}, yes",
+                    f"In digits, {_word_conv(sn, n)}.",
+                    f"Converting to a number: {_word_conv(sn, n)}.",
                 ))
                 ans = r.choice((str(n), f"{n}.", f"{sn.capitalize()} is {n}."))
                 return prompt, _attach_think_policy(prompt, plan, ans, [sn.split("-")[0].split()[0], "number", "much"], ans_anchor=str(n))
@@ -12377,7 +12430,7 @@ def t_think(w):
                     f"is {sn} equal to {first_v} or {second_v}?",
                     f"does {sn} mean {first_v} or {second_v}?",
                 )))
-                plan = f"{sn}:{first_v} or {second_v}? {_word_conv(sn, n)}!={wrong}->{n}"
+                plan = f"Comparing {first_v} and {second_v}: {_word_conv(sn, n)}, not {wrong}, so the answer is {n}."
                 ans = r.choice((str(n), f"{n}.", f"{sn.capitalize()} is {n}."))
                 return prompt, _attach_think_policy(prompt, plan, ans, [sn.split("-")[0].split()[0], "or"], ans_anchor=str(n))
             prompt = _humanize_prompt(r, r.choice((
@@ -12385,7 +12438,7 @@ def t_think(w):
                 f"what is {n} in words?",
                 f"spell the number {n}.",
             )))
-            plan = f"{n}->{sn}? yes"
+            plan = f"Written in words, {n} is {sn}."
             ans = r.choice((f"{sn}.", f"{n} in words is {sn}."))
             return prompt, _attach_think_policy(prompt, plan, ans, [str(n), "words", "spell"])
 
@@ -12425,10 +12478,11 @@ def t_think(w):
                 conv_parts.append(_word_conv(sa, a))
             if use_wb:
                 conv_parts.append(_word_conv(sb, b))
-            eq = f"{a}{op_kind}{b}={res}"
+            eq = f"{a} {op_kind} {b} = {res}"
+            conv_str = (" and ".join(conv_parts).capitalize() + ". ") if conv_parts else ""
             plan = r.choice((
-                f"2 nums: {', '.join(conv_parts)};{eq}->done? yes",
-                f"{', '.join(conv_parts)};{eq}? yes",
+                f"{conv_str}Computing: {eq}.",
+                f"{conv_str}So {eq}.",
             ))
             ans = r.choice((str(res), f"{res}.", f"The answer is {res}."))
             cues = [sa.split("-")[0].split()[0], sb.split("-")[0].split()[0], op_w.split()[0]]
@@ -12448,10 +12502,9 @@ def t_think(w):
             )
 
         if sub < 0.76:
-            # A2 (D276/D278): Compact division by counting multiples (`1->b,2->2b,...->a`) + `written()` `*` self-check!
+            # A2: Plain-English division by counting multiples + `written()` `*` self-check!
             dk = r.random()
             if dk < 0.65:
-                # A2a: Exact small division (a = b * q) with compact step-by-step count-up by b's (never guesses q blind!)
                 if r.random() < 0.82:
                     b, q = r.randint(2, 9), r.randint(2, 12)
                     c_left, c_right = q, b
@@ -12473,14 +12526,14 @@ def t_think(w):
                     f"if you split {sa} into {sb} equal groups, how many are in each?",
                 )
                 prompt = _humanize_prompt(r, r.choice(p_forms))
-                steps_m = ",".join(f"{k}->{k * b}" for k in range(1, q + 1))
-                chk_eq = f"{c_left}*{c_right}={a}"
+                steps_m = ", ".join(f"{k * b}" for k in range(1, q + 1))
+                chk_eq = f"{c_left} * {c_right} = {a}"
                 if use_w:
-                    c_pre = [f"{sa}->{a}" if q >= 11 else _word_conv(sa, a)] + ([f"{sb}->{b}" if q >= 11 else _word_conv(sb, b)] if sb != str(b) else [])
-                    conv_pre = ", ".join(c_pre) + ";"
+                    c_pre = [f"{sa} is {a}" if q >= 11 else _word_conv(sa, a)] + ([f"{sb} is {b}" if q >= 11 else _word_conv(sb, b)] if sb != str(b) else [])
+                    conv_pre = " and ".join(c_pre).capitalize() + ". "
                 else:
                     conv_pre = ""
-                plan = f"{conv_pre}{a}/{b}:{steps_m};{chk_eq}?->{q}"
+                plan = f"{conv_pre}Counting by {b} up to {a}: {steps_m} ({q} steps). Check: {chk_eq}, so the answer is {q}."
                 ans = r.choice((str(q), f"{q}.", f"{a} divided by {b} is {q}."))
                 cues = ["divided", "divide", "split", sa.split("-")[0].split()[0], str(b)]
                 if w.left >= 220 and r.random() < 0.25:
@@ -12497,7 +12550,6 @@ def t_think(w):
                     ans_anchor=str(q),
                 )
             if dk < 0.84:
-                # A2b: Exact 2-digit quotient split division (b in 2..9, q in 11..29, a = b * q)
                 b = r.randint(2, 9)
                 q = r.randint(11, 29)
                 a = b * q
@@ -12511,14 +12563,14 @@ def t_think(w):
                     f"divide {a} by {b}.",
                 )))
                 if u_d == 0:
-                    chk_eq = f"{q}*{b}={a}"
-                    plan = f"{a}/{b}:{chk_eq}? yes->{q}"
+                    chk_eq = f"{q} * {b} = {a}"
+                    plan = f"Dividing {a} by {b}: {chk_eq}, so the answer is {q}."
                     steps_a = [(plan.rindex(chk_eq), q, b, "*")]
                 else:
-                    sub_eq = f"{a}-{a1}={rem}"
-                    mul_eq = f"{u_d}*{b}={rem}"
-                    add_eq = f"{t10}+{u_d}={q}"
-                    plan = f"{a}/{b}:{t10}*{b}={a1};{sub_eq};{mul_eq};{add_eq}? yes"
+                    sub_eq = f"{a} - {a1} = {rem}"
+                    mul_eq = f"{u_d} * {b} = {rem}"
+                    add_eq = f"{t10} + {u_d} = {q}"
+                    plan = f"Dividing {a} by {b}: {t10} * {b} = {a1}, leaving {sub_eq}. Since {mul_eq}, {add_eq}."
                     steps_a = [
                         (plan.index(sub_eq), a, a1, "-"),
                         (plan.index(mul_eq), u_d, b, "*"),
@@ -12527,7 +12579,6 @@ def t_think(w):
                 ans = r.choice((str(q), f"{q}.", f"{a} divided by {b} is {q}."))
                 return prompt, _attach_think_policy(prompt, plan, ans, ["divided", "divide", str(a), str(b)],
                                                     arith_steps=steps_a, ans_anchor=str(q))
-            # A2c: Small division with remainder (count by b's up to <= a, then subtract!)
             b = r.randint(2, 9)
             q = r.randint(1, 10)
             rem = r.randint(1, b - 1)
@@ -12538,9 +12589,9 @@ def t_think(w):
                 f"divide {a} by {b} and give the remainder.",
                 f"how many times does {b} go into {a}, and what is left over?",
             )))
-            steps_m = ",".join(f"{k}->{k * b}" for k in range(1, q + 1))
-            sub_eq = f"{a}-{prod}={rem}"
-            plan = f"{a}/{b}:{steps_m}({(q + 1) * b}>{a});{sub_eq}<{b}? yes->{q} rem {rem}"
+            steps_m = ", ".join(f"{k * b}" for k in range(1, q + 1))
+            sub_eq = f"{a} - {prod} = {rem}"
+            plan = f"Counting by {b} up to {a}: {steps_m} ({q} times, next is {(q + 1) * b} which is over {a}). Remainder: {sub_eq}, so {q} remainder {rem}."
             ans = r.choice((f"{q} remainder {rem}.", f"{q} with a remainder of {rem}."))
             return prompt, _attach_think_policy(
                 prompt, plan, ans, ["divided", "divide", "remainder", str(a)],
@@ -12567,13 +12618,13 @@ def t_think(w):
                 f"what is {a} {op_kind} {b} = ?",
                 f"compute {a} {op_kind} {b}?",
             )))
-            eq = f"{a}{op_kind}{b}={res}"
-            plan = r.choice((f"{eq}? yes", f"2 nums:{eq}->done? yes"))
+            eq = f"{a} {op_kind} {b} = {res}"
+            plan = r.choice((f"Computing: {eq}.", f"The result of {eq}."))
             ans = r.choice((str(res), f"{res}."))
             return prompt, _attach_think_policy(prompt, plan, ans, ["=", str(a), "compute"],
                                                 arith_steps=[(plan.rindex(eq), a, b, op_kind)], ans_anchor=str(res))
 
-        # A4: Two-step / 3-operand math (word-numbers & digits; explicitly tracks BOTH op1 & op2!)
+        # A4: Two-step / 3-operand math
         sub1 = r.random() < 0.25
         if sub1:
             a = _draw_word_num(r, 12, 55)
@@ -12586,8 +12637,9 @@ def t_think(w):
         c = _draw_word_num(r, 1, min(mid - 1, 25)) if sub2 else _draw_word_num(r, 2, 25)
         op2 = "-" if sub2 else "+"
         res = mid - c if sub2 else mid + c
-        eq1, eq2 = f"{a}{op1}{b}={mid}", f"{mid}{op2}{c}={res}"
-        if r.random() < 0.52:
+        eq1, eq2 = f"{a} {op1} {b} = {mid}", f"{mid} {op2} {c} = {res}"
+        use_w_a4 = r.random() < 0.52
+        if use_w_a4:
             wa, wb, wc = _num_to_words(r, a), _num_to_words(r, b), _num_to_words(r, c)
             w_op1 = "minus" if sub1 else "plus"
             w_op2 = "minus" if sub2 else "plus"
@@ -12599,7 +12651,8 @@ def t_think(w):
                 f"{wa} {w_op1} {wb} {w_op2} {wc}?",
                 f"{wa} {op1} {wb} {op2} {wc} = ?",
             )))
-            plan = f"{wa}->{a}, {wb}->{b}, {wc}->{c};{eq1}; next {op2}{c}->{eq2}? yes"
+            conv_a4 = f"{wa} is {a}, {wb} is {b}, and {wc} is {c}".capitalize()
+            plan = f"{conv_a4}. First, {eq1}, and then {eq2}."
             cues = [wa.split("-")[0].split()[0], "start", w_op1]
         else:
             prompt = _humanize_prompt(r, r.choice((
@@ -12608,10 +12661,10 @@ def t_think(w):
                 f"what is {a} {op1} {b} {op2} {c}?",
                 f"compute {a} {op1} {b} {op2} {c}",
             )))
-            plan = f"3 nums:{a}{op1}{b}{op2}{c};{eq1}; next {op2}{c}->{eq2}? yes"
+            plan = f"Step by step: first {eq1}, and then {eq2}."
             cues = [str(a), "=", "compute"]
         ans = r.choice((str(res), f"{res}.", f"That comes to {res}."))
-        gws_a4 = (wa, wb, wc) if "->" in plan and not plan.startswith("3 nums:") else ()
+        gws_a4 = (wa, wb, wc) if use_w_a4 else ()
         return prompt, _attach_think_policy(
             prompt, plan, ans, cues,
             arith_steps=[(plan.index(eq1), a, b, op1), (plan.rindex(eq2), mid, c, op2)],
@@ -12642,7 +12695,7 @@ def t_think(w):
                     "which numbers did I ask you to add first?",
                 )))
                 x0, y0, s0 = sums[0]
-                th = f"turn 1 sum? {x0}+{y0}={s0}, first? yes"
+                th = f"Looking back at the first turn, the user asked for {x0} + {y0} = {s0}."
                 fa = r.choice((
                     f"The first one you asked was {x0} + {y0}, which equals {s0}.",
                     f"You first asked me to add {x0} and {y0} ({s0}).",
@@ -12655,7 +12708,7 @@ def t_think(w):
                     "can you list the numbers I asked you to add before?",
                 )))
                 exprs = [f"{x} + {y}" for x, y, _ in sums]
-                th = "earlier sums? " + ",".join(f"{x}+{y}={s}" for x, y, s in sums) + "; all? yes"
+                th = "Looking back at earlier sums: " + ", ".join(f"{x} + {y} = {s}" for x, y, s in sums) + "."
                 listed = ", ".join(exprs[:-1]) + f", and {exprs[-1]}" if len(exprs) > 2 else f"{exprs[0]} and {exprs[1]}"
                 fa = r.choice((f"Yes, earlier you asked me to add {listed}.", f"Earlier you asked for {listed}."))
                 cue_hit = _cue_in_prompt(q, ["earlier", "numbers", "sums", "remember"])
@@ -12676,7 +12729,7 @@ def t_think(w):
                 "what facts have I shared with you so far?",
                 "can you summarize what I mentioned earlier?",
             )))
-            th = f"facts({len(kvs)}): " + ", ".join(f"{k}->{v}" for k, v in kvs) + "; all? yes"
+            th = "Reviewing what the user shared: " + ", ".join(f"{k} is {v}" for k, v in kvs) + "."
             items_s = [f"your {k} is {v}" for k, v in kvs]
             joined = ", ".join(items_s[:-1]) + f", and {items_s[-1]}" if len(items_s) > 2 else f"{items_s[0]} and {items_s[1]}"
             fa = f"Earlier you told me {joined}."
@@ -12706,7 +12759,7 @@ def t_think(w):
         ask_second = len(sent) >= 2 and r.random() < 0.30
         if ask_second:
             q = _humanize_prompt(r, r.choice(("what was my second message?", "what was the second thing I sent you?")))
-            th = f'turn 2?"{sent[1]}" exact? yes'
+            th = f'Checking turn 2: the exact message was "{sent[1]}".'
             fa = f'Your second message was: "{sent[1]}".'
             cue_hit = _cue_in_prompt(q, ["second", "message", "sent"])
         else:
@@ -12715,7 +12768,7 @@ def t_think(w):
                 "what was the very first thing I asked you?",
                 "can you repeat the first message I sent?",
             )))
-            th = f'turn 1?"{sent[0]}" exact? yes'
+            th = f'Checking turn 1: the exact message was "{sent[0]}".'
             fa = f'Your first message was: "{sent[0]}".'
             cue_hit = _cue_in_prompt(q, ["first", "message", "asked", "sent"])
         fu_st, fu_sp = ([cue_hit[0]], [cue_hit[1]]) if cue_hit else ([], None)
@@ -12731,7 +12784,7 @@ def t_think(w):
                 (
                     ("can you access the internet?", "are you able to access the internet?", "do you have internet access?", "can you browse the web?"),
                     ["internet", "web", "browse"],
-                    ("internet? no->local offline", "web access? no->local only"),
+                    ("I run offline locally, so I cannot access the internet.", "I have no web access because I run locally."),
                     (
                         "No, I can't access the internet because I run offline.",
                         "No, I don't have internet access—I only run locally.",
@@ -12740,7 +12793,7 @@ def t_think(w):
                 (
                     ("what is the weather right now?", "can you check today's news?", "what is the stock price today?"),
                     ["weather", "news", "stock", "today"],
-                    ("live data? offline->can't fetch", "real-time? no->offline"),
+                    ("That requires live internet data, and I run offline.", "I cannot check real-time data since I am offline."),
                     (
                         "I can't check live information like that since I run offline.",
                         "I don't have live internet data, so I can't check that.",
@@ -12749,7 +12802,7 @@ def t_think(w):
                 (
                     ("what time is it right now?", "what is today's date?", "can you check the current time?"),
                     ["time", "date", "current"],
-                    ("live clock? no->can't check time", "system clock? no->can't tell time"),
+                    ("I do not have a live system clock, so I cannot check the time.", "Without a clock, I cannot tell the current time or date."),
                     (
                         "I don't have access to a live clock, so I can't tell the current time or date.",
                         "I can't check the current time—I don't have a system clock.",
@@ -12758,7 +12811,7 @@ def t_think(w):
                 (
                     ("can you send an email for me?", "can you call my phone right now?", "can you text my friend?", "can you open a website?"),
                     ["email", "phone", "text", "website", "call"],
-                    ("external apps/net? no->local only", "messaging/net? no->offline"),
+                    ("I only run locally and have no access to outside apps or networks.", "I am offline, so I cannot send messages or open external apps."),
                     (
                         "No, I can't send messages, make calls, or connect to outside apps.",
                         "I can't do that—I don't have network or external app access.",
@@ -12779,8 +12832,8 @@ def t_think(w):
                         ("can you define what a memory set is?", "what is a memory set?", "what does memory set mean?", "explain what a memory set is."),
                         ["memory", "set", "define"],
                         (
-                            "memory set? saved local fact sheet, load on demand->yes",
-                            "memory set->local facts loaded on demand? yes",
+                            "A memory set is a saved local fact sheet that I can load on demand.",
+                            "Memory sets hold local facts that can be loaded into memory during chat.",
                         ),
                         (
                             "A memory set is a saved collection of local facts or notes that I can load into memory during chat to look up details.",
@@ -12791,8 +12844,8 @@ def t_think(w):
                         ("do you know about sets and loading sets for yourself?", "how do you load memory sets?", "how do memory sets work?"),
                         ["sets", "loading", "load"],
                         (
-                            "loading memory sets? yes->local load tool pulls fact sheet",
-                            "how load sets? local load tool->memory? yes",
+                            "Yes, I have a local load tool that pulls a saved memory set into memory.",
+                            "I can load saved local memory sets on demand using my load tool.",
                         ),
                         (
                             "Yes—memory sets are saved local fact sheets that I can load into memory using my load tool when you ask about a specific set.",
@@ -12803,8 +12856,8 @@ def t_think(w):
                         ("what are sandbox files?", "can you read local files?", "can you save notes to a file?"),
                         ["sandbox", "files", "notes", "read"],
                         (
-                            "sandbox files? local: read, write, append, list->yes",
-                            "sandbox files->local read, write, append, list? yes",
+                            "Sandbox files are local text files that I can read, write, append to, and list.",
+                            "Yes, my local file tools let me read, write, append, and list sandbox files.",
                         ),
                         (
                             "Sandbox files are text files inside my local sandbox folder—I can read, write, append to, and list them.",
@@ -12827,8 +12880,8 @@ def t_think(w):
                         ),
                         ["capable", "capabilities", "tools", "available", "can", "help"],
                         (
-                            "local capabilities? sandbox files, memory sets, chat recall, math, logic->full list",
-                            "tools: sandbox files, memory sets, references, chat recall, math, logic? yes",
+                            "My local capabilities include sandbox files, memory sets, chat recall, math, and logic.",
+                            "I should list my tools: sandbox files, memory and reference sets, chat memory, math, and logic.",
                         ),
                         (
                             "I run locally and can work with sandbox files (read, write, append, list), load saved memory and reference sets, remember our chat, and help with math and logic.",
@@ -12845,7 +12898,7 @@ def t_think(w):
                         "what are you capable of?",
                         "what capabilities do you have?",
                     )))
-                    th1 = "tools? sandbox files (read/write/append/list)+load memory sets->yes"
+                    th1 = "I have local sandbox file tools (read, write, append, list) and a tool to load memory sets."
                     a1 = "I have local sandbox file tools (read, write, append, list) and a load tool for saved memory sets."
                     p2 = _humanize_prompt(r, r.choice((
                         "anything else?",
@@ -12854,8 +12907,8 @@ def t_think(w):
                         "is there anything else you can do?",
                     )))
                     th2 = r.choice((
-                        "more beyond files & sets? yes->dictionary/reference lookup, chat recall, math, logic",
-                        "extra capabilities? yes->reference lookup, chat memory, offline math, logic",
+                        "Beyond files and sets, I can also look up dictionary and reference sets, remember our chat, and help with math and logic.",
+                        "Other capabilities to mention: reference lookup, chat memory, offline math, and logic.",
                     ))
                     a2 = r.choice((
                         "Yes—I can also load dictionary and reference entries, remember details from our chat, and help with offline math and logic.",
@@ -12870,7 +12923,7 @@ def t_think(w):
                 prompt = _humanize_prompt(r, r.choice(ps))
                 if idx_c in (1, 3) and w.left >= 220 and r.random() < 0.45:
                     fp = _humanize_prompt(r, r.choice(("can you define what a memory set is?", "what is a memory set?")))
-                    fth = "memory set? saved local fact sheet, load on demand->yes"
+                    fth = "A memory set is a saved local fact sheet that I can load on demand."
                     fa = "A memory set is a saved collection of local facts or notes that I can load into memory during chat to look up details."
                     fc = _cue_in_prompt(fp, ["memory", "set", "define"]) if len(w.tok) else None
                     fst, fsp = ([fc[0]], [fc[1]]) if fc else ([], None)
@@ -12889,8 +12942,8 @@ def t_think(w):
                 )))
                 nlist = ", ".join(new_items)
                 th2 = r.choice((
-                    f"more beyond {prev_short}? yes->{nlist}",
-                    f"other ideas besides {prev_short}? {nlist}->distinct? yes",
+                    f"Thinking of new ideas beyond {prev_short}: {nlist}.",
+                    f"Other distinct options besides {prev_short} are {nlist}.",
                 ))
                 c2 = _cue_in_prompt(p2, ["anything", "else", "suggest"]) if len(w.tok) else None
                 st2, sp2 = ([c2[0]], [c2[1]]) if c2 else ([], None)
@@ -12923,8 +12976,8 @@ def t_think(w):
                     f"do you know what {dword} means?",
                 )))
                 plan = r.choice((
-                    f"define {dword}? load->{dslug}",
-                    f"lookup {dword}? yes->load {dslug}",
+                    f"I should load the dictionary set {dslug} to define {dword}.",
+                    f"Let me look up {dword} by loading {dslug}.",
                 ))
                 res_txt = f"ok: {dlead}"[:MAX_RESULT]
                 ans = r.choice((dlead, f"{dword.capitalize()}: {dlead}"))
@@ -12949,7 +13002,7 @@ def t_think(w):
                 )))
                 a1 = f"{dbrief} Would you like me to load the full dictionary entry?"
                 p2 = _humanize_prompt(r, r.choice(("yes, please", "sure, go ahead", "yes, load it")))
-                th2 = f"full def {dword}? yes->load {dslug}"
+                th2 = f"The user wants the full definition of {dword}, so I should load {dslug}."
                 res_txt = f"ok: {dlead}"[:MAX_RESULT]
                 c2 = _cue_in_prompt(p2, ["yes", "sure", "load", "please"]) if len(w.tok) else None
                 st2, sp2 = ([c2[0]], [c2[1]]) if c2 else ([], None)
@@ -12962,7 +13015,7 @@ def t_think(w):
             mw = r.choice(missing_d or list(WORDS))
             mslug = f"dict_{mw}"[:32]
             p1 = _humanize_prompt(r, r.choice((f"give me a definition for {mw}", f"define {mw}.")))
-            plan_err = f"{mslug} found? no->say missing"
+            plan_err = f"The entry {mslug} was not found, so I should say it is missing."
             ans_err = f"I don't have a saved dictionary entry for {mw} right now."
             cue_hit = _cue_in_prompt(p1, [mw, "definition", "define"]) if len(w.tok) else None
 
@@ -13019,7 +13072,7 @@ def t_think(w):
                 a1 = f"{brief} {r.choice(offers)}"
                 p2 = _humanize_prompt(r, r.choice(confirms))
                 res_txt = f"ok: {lead}"[:MAX_RESULT]
-                th2 = f"confirm {disp}? yes->load {slug}"
+                th2 = f"The user confirmed wanting more on {disp}, so I should load {slug}."
                 a2 = r.choice((lead, f"Here is more on {disp}: {lead}"))
                 c2 = _cue_in_prompt(p2, ["more", "yes", "load", "details"]) if len(w.tok) else None
                 st2, sp2 = ([c2[0]], [c2[1]]) if c2 else ([], None)
@@ -13034,7 +13087,7 @@ def t_think(w):
                 ))
                 p2 = _humanize_prompt(r, r.choice(confirms))
                 res_txt = f"ok: {res_lead}"[:MAX_RESULT]
-                th2 = f"load {disp}? yes->load {slug}"
+                th2 = f"The user asked to load more on {disp}, so I should load {slug}."
                 c2 = _cue_in_prompt(p2, ["yes", "more", "load", "sure"]) if len(w.tok) else None
                 st2, sp2 = ([c2[0]], [c2[1]]) if c2 else ([], None)
                 w.extra_sheets[slug] = body
@@ -13059,7 +13112,7 @@ def t_think(w):
         p1 = _humanize_prompt(r, r.choice((f"tell me about {m_topic}.", f"can you tell me about {m_topic}?")))
         a1 = f"I don't have details on {m_topic} right now—would you like me to check my reference sets?"
         p2 = _humanize_prompt(r, r.choice(("yes, please check", "sure, look it up", "yes, tell me more")))
-        th2 = f"{m_topic} found? no->say missing"
+        th2 = f"No reference set was found for {m_topic}, so I should let the user know."
         a2 = f"I couldn't find a reference set for {m_topic}. You can enable live Wikipedia lookup or paste a note for me to read."
         w.long_followups.append((p2, a2, [], None, [], th2, (m_topic, "no set", False, True)))
         return p1, say(a1)
@@ -13076,7 +13129,7 @@ def t_think(w):
                 f"load {target} and tell me its {attr}.",
                 f"look up {target} {attr} in your sets.",
             )))
-            plan = f"{target} loaded? no->say missing"
+            plan = f"The memory set {target} is not available, so I should say it is missing."
             ans = r.choice((
                 f"I don't have a memory set for {target}, so I can't look up its {attr}.",
                 f"There is no memory set named {target} available.",
@@ -13098,7 +13151,7 @@ def t_think(w):
             return prompt, err_think_policy
 
         if dk < 0.46 and w.left >= 240:
-            # D2a: KV refuted-claim override & false-premise resistance (compact inquisitive self-check!)
+            # D2a: KV refuted-claim override & false-premise resistance
             n = _draw_word_num(r, 10, 90)
             sn = _num_to_words(r, n)
             wrong = _wrong_num_near(r, n)
@@ -13109,22 +13162,22 @@ def t_think(w):
                     f"wait, is {sn} = {wrong} or = {n}?",
                     f"is {sn} equal to {wrong} or {n}?",
                 )))
-                th1 = f"{sn}:{wrong} or {n}? {sn}->{n}!={wrong}"
+                th1 = f"Checking {wrong} versus {n}: {sn} is {n}, not {wrong}."
                 a1 = r.choice((str(n), f"{n}.", f"{sn.capitalize()} is {n}."))
                 p2 = _humanize_prompt(r, r.choice((
                     f"so what is {sn} + {b}?",
                     f"so what is {sn} + {b} ?",
                     f"okay, then what about {sn} + {b}?",
                 )))
-                eq2 = f"{n}+{b}={n + b}"
-                th2 = f"{sn}->{n}(!={wrong});{eq2}? yes"
+                eq2 = f"{n} + {b} = {n + b}"
+                th2 = f"{sn.capitalize()} is {n} (not {wrong}), so {eq2}."
                 a2 = r.choice((str(n + b), f"{n + b}."))
                 c2 = _cue_in_prompt(p2, [sn.split("-")[0].split()[0], str(b)]) if len(w.tok) else None
                 st2, sp2 = ([c2[0]], [c2[1]]) if c2 else ([], None)
                 w.long_followups.append((p2, a2, st2, sp2, _make_written_extra(th2, [(th2.rindex(eq2), n, b, "+")]), th2))
                 if r.random() < 0.50:
                     p3 = _humanize_prompt(r, r.choice((f"how much is {sn}?", f"how much is {sn} ?")))
-                    th3 = f"{sn}? still {n}"
+                    th3 = f"{sn.capitalize()} is still {n}."
                     c3 = _cue_in_prompt(p3, [sn.split("-")[0].split()[0], "much"]) if len(w.tok) else None
                     st3, sp3 = ([c3[0]], [c3[1]]) if c3 else ([], None)
                     w.long_followups.append((p3, str(n), st3, sp3, [], th3))
@@ -13135,8 +13188,8 @@ def t_think(w):
                 f"isn't {sn} + {b} = {wrong_sum}?",
                 f"someone told me {sn} + {b} is {wrong_sum}, is that right?",
             )))
-            eq = f"{n}+{b}={true_sum}"
-            plan = f"{sn}+{b}={wrong_sum}? {_word_conv(sn, n)};{eq}!={wrong_sum}->no"
+            eq = f"{n} + {b} = {true_sum}"
+            plan = f"Checking that claim: {_word_conv(sn, n)}, so {eq}, which is not {wrong_sum}."
             ans = f"No, {sn} + {b} is {true_sum}."
             return prompt, _attach_think_policy(prompt, plan, ans, [sn.split("-")[0].split()[0], str(wrong_sum)],
                                                 arith_steps=[(plan.rindex(eq), n, b, "+")], ans_anchor=str(true_sum))
@@ -13157,8 +13210,8 @@ def t_think(w):
                     f"wait, wouldn't the {e2} still be {c2}?",
                 )))
                 th2 = r.choice((
-                    f"user meant {e2}? {e1}->{c1}, {e2}->{c2}->still {c2}? yes",
-                    f"{e2} still {c2}? check: {e2}->{c2}, {e1}->{c1}->yes",
+                    f"The user meant the {e2}. The {e1} is {c1} and the {e2} is {c2}, so the {e2} is still {c2}.",
+                    f"Checking the {e2}: the {e2} is {c2} while the {e1} is {c1}, so yes, it is still {c2}.",
                 ))
                 a2 = r.choice((
                     f"Good catch—the {e2} is still {c2}.",
@@ -13168,7 +13221,7 @@ def t_think(w):
                 c_hit = _cue_in_prompt(p2, [c2, e2, "still", "no"]) if len(w.tok) else None
                 st2, sp2 = ([c_hit[0]], [c_hit[1]]) if c_hit else ([], None)
                 w.long_followups.append((p2, a2, st2, sp2, [], th2))
-                th1_iso = f"2 things: {e1}->{c1}, {e2}->{c2}; asks: {e1}->{c1}? yes"
+                th1_iso = f"There are two animals: the {e1} is {c1} and the {e2} is {c2}. The question asks about the {e1}, so {c1}."
                 return p1, _attach_think_policy(p1, th1_iso, a1, [e1, "color"], ans_anchor=c1, ground_words=(e1, c1, e2, c2))
 
             x0, y0 = r.randint(2, 12), r.randint(2, 12)
@@ -13178,25 +13231,25 @@ def t_think(w):
                 (
                     "maybe you got a little too fixated on the first message?",
                     ["fixated", "first", "message"],
-                    "fixated earlier? maybe->apologize, ask what to re-check",
+                    "I may have carried over an earlier answer, so I should acknowledge that and ask what to re-check.",
                     "Good point—I shouldn't carry over an earlier answer. What would you like me to re-check?",
                 ),
                 (
                     "it's probably just a training gap, not a big deal.",
                     ["training", "gap", "deal"],
-                    "casual feedback? yes->short friendly reply",
+                    "The user is giving casual feedback, so a short friendly reply fits best.",
                     "Fair enough! What else would you like to try?",
                 ),
                 (
                     "well that was not coherent",
                     ["coherent"],
-                    "confusing reply? yes->apologize, ask directly",
+                    "My last reply was confusing, so I should apologize and ask what to answer.",
                     "Sorry about that—I lost track. What specific question would you like me to answer?",
                 ),
                 (
                     "that didn't make sense, try again simply",
                     ["sense", "simply", "again"],
-                    "overcomplicated? yes->keep simple, ask focus",
+                    "I overcomplicated that, so I should keep it simple and ask what to focus on.",
                     "My bad, let's keep it simple. What would you like me to answer directly?",
                 ),
             )
@@ -13218,7 +13271,7 @@ def t_think(w):
         w.long_followups.append(_make_clean_pivot_followup())
         if w.left >= 240 and r.random() < 0.50:
             iq = _humanize_prompt(r, r.choice(("are you able to access the internet?", "can you check the internet?")))
-            ith = "internet? no->local offline"
+            ith = "I run offline locally, so I cannot access the internet."
             ia = "No, I can't access the internet—I run locally."
             ic = _cue_in_prompt(iq, ["internet"]) if len(w.tok) else None
             ist, isp = ([ic[0]], [ic[1]]) if ic else ([], None)
@@ -13241,8 +13294,8 @@ def t_think(w):
                 f"A box has {n1} {c1} {t1}, {n2} {c2} {t1}, and {n3} {t2}. How many {t1}?",
                 f"There are {n1} {c1} {t1}, {n3} {t2}, and {n2} {c2} {t1} on the table. How many {t1} in total?",
             )))
-            eq = f"{n1}+{n2}={tot}"
-            plan = f"{t1} only ({t2}!=): {eq}? yes"
+            eq = f"{n1} + {n2} = {tot}"
+            plan = f"Counting only {t1} and ignoring {t2}: {eq}."
             ans = r.choice((f"{tot} {t1}.", f"{tot}.", f"You have {tot} {t1}."))
             return prompt, _attach_think_policy(
                 prompt, plan, ans, [t1, str(n1)],
@@ -13259,7 +13312,7 @@ def t_think(w):
             ask_2nd = r.random() < 0.45
             if ask_2nd:
                 prompt = _humanize_prompt(r, f"{p1} is {hi_adj} than {p2}, and {p2} is {hi_adj} than {p3}. Who is second {rank_w}?")
-                plan = f"rank ({label}): 1: {p1}>2: {p2}>3: {p3}; second->{p2}? yes"
+                plan = f"Ordering from {label}: first is {p1}, second is {p2}, and third is {p3}. So second is {p2}."
                 ans = r.choice((f"{p2}.", f"{p2} is second {rank_w}."))
                 cues = ["second", hi_adj]
             else:
@@ -13267,7 +13320,7 @@ def t_think(w):
                     f"{p1} is {hi_adj} than {p2}. {p3} is {lo_adj} than {p2}. Who is in the middle?",
                     f"{p3} is {lo_adj} than {p2}, and {p1} is {hi_adj} than {p2}. Who is in the middle?",
                 )))
-                plan = f"order ({label}): {p1}>{p2}>{p3}; middle->{p2}? yes"
+                plan = f"Ordering from {label}: {p1}, then {p2}, then {p3}. So {p2} is in the middle."
                 ans = r.choice((f"{p2}.", f"{p2} is in the middle."))
                 cues = ["middle", hi_adj, lo_adj]
             return prompt, _attach_think_policy(prompt, plan, ans, cues, ans_anchor=p2, ground_words=(p1, p2, p3, p2))
@@ -13294,7 +13347,7 @@ def t_think(w):
                 f"My {r1_k}'s {r2_k} is my what?",
                 f"What do you call your {r1_k}'s {r2_k}?",
             )))
-            plan = f"{r1_k}->{r2_k}=>{res_k}? yes"
+            plan = f"The {r2_k} of my {r1_k} is my {res_k}."
             ans = r.choice((f"Your {res_k}.", f"That is your {res_k}.", f"A {res_k}."))
             return prompt, _attach_think_policy(prompt, plan, ans, [r1_k, r2_k], ans_anchor=res_k.split("-")[0], ground_words=(r1_k, r2_k))
 
@@ -13313,7 +13366,7 @@ def t_think(w):
                     f"A {c1} {e1} {verb} a {c2} {e2}. What color is the {asked_e}?",
                     f"If {owner} has a {c1} {e1}, and the {e1} {verb} a {c2} {e2}, what color is the {asked_e}?",
                 )))
-                plan = f"2 things: {e1}->{c1}, {e2}->{c2}; asks: {asked_e}; {vdesc} change? no->{asked_e}->{asked_a}"
+                plan = f"The {e1} is {c1} and the {e2} is {c2}. Does {vdesc} change color? No, so the {asked_e} is still {asked_a}."
                 ans = r.choice((f"{asked_a.capitalize()}.", f"The {asked_e} would still be {asked_a}.", f"Still {asked_a}."))
                 cues = [asked_e, "color"]
                 gws_e4 = (e1, c1, e2, c2, asked_e, asked_a)
@@ -13327,7 +13380,7 @@ def t_think(w):
                     f"A {m1} {o1} {rel} a {m2} {o2}. What material is the {asked_e} made of?",
                     f"If a {m1} {o1} {rel} a {m2} {o2}, what material is the {asked_e}?",
                 )))
-                plan = f"2 objects: {o1}->{m1}, {o2}->{m2}; asks: {asked_e}; change? no->{asked_e}->{asked_a}"
+                plan = f"The {o1} is {m1} and the {o2} is {m2}. Being next to or inside another object does not change material, so the {asked_e} is {asked_a}."
                 ans = r.choice((f"{asked_a.capitalize()}.", f"The {asked_e} is {asked_a}."))
                 cues = [asked_e, "material", "made"]
                 gws_e4 = (o1, m1, o2, m2, asked_e, asked_a)
@@ -13338,7 +13391,7 @@ def t_think(w):
                 e1, e2 = r.sample(_ISOL_CREATURES, 2)
                 asked_e, asked_a = (e2, s2) if ask_second else (e1, s1)
                 prompt = _humanize_prompt(r, f"A {s1} {e1} jumped over a {s2} {e2}. Is the {asked_e} {s1} or {s2}?")
-                plan = f"2 animals: {e1}->{s1}, {e2}->{s2}; asks: {asked_e}->{asked_a}? yes"
+                plan = f"The {e1} is {s1} and the {e2} is {s2}. The question asks about the {asked_e}, which is {asked_a}."
                 ans = r.choice((f"{asked_a.capitalize()}.", f"The {asked_e} is {asked_a}."))
                 cues = [asked_e, s1, s2]
                 gws_e4 = (e1, s1, e2, s2, asked_e, asked_a)
@@ -13347,34 +13400,34 @@ def t_think(w):
                 o1, o2 = r.sample(_ISOL_OBJECTS, 2)
                 asked_e, asked_a = (o2, c2) if ask_second else (o1, c1)
                 prompt = _humanize_prompt(r, f"A {c1} {o1} is placed inside a {c2} {o2}. What color is the {asked_e}?")
-                plan = f"2 objects: {o1}->{c1}, {o2}->{c2}; asks: {asked_e}->{asked_a}? yes"
+                plan = f"The {o1} is {c1} and the {o2} is {c2}. The question asks about the {asked_e}, which is {asked_a}."
                 ans = r.choice((f"{asked_a.capitalize()}.", f"The {asked_e} is {asked_a}."))
                 cues = [asked_e, "color"]
                 gws_e4 = (o1, c1, o2, c2, asked_e, asked_a)
             return prompt, _attach_think_policy(prompt, plan, ans, cues, ans_anchor=asked_a, ground_words=gws_e4)
 
-        # E5: Weekday step-counting with compact `k->...->1` countdown stopping rule (forward & backward)
+        # E5: Weekday step-counting in plain English (forward & backward)
         d0 = r.randrange(7)
         k_days = r.randint(2, 5)
         go_back = r.random() < 0.30
         if go_back:
             ans_day = CHAT_DAYS[(d0 - k_days) % 7]
-            steps_d = ",".join(f"{k_days - j + 1}->{CHAT_DAYS[(d0 - j) % 7]}" for j in range(1, k_days + 1))
+            steps_d = ", ".join(CHAT_DAYS[(d0 - j) % 7] for j in range(1, k_days + 1))
             prompt = _humanize_prompt(r, r.choice((
                 f"If today is {CHAT_DAYS[d0]}, what day was {k_days} days ago?",
                 f"Today is {CHAT_DAYS[d0]}. What day was {k_days} days earlier?",
             )))
-            plan = f"{CHAT_DAYS[d0]}-{k_days}d:{steps_d}->{ans_day}? yes"
+            plan = f"Counting back {k_days} days from {CHAT_DAYS[d0]}: {steps_d}. So it was {ans_day}."
             ans = r.choice((f"{ans_day}.", f"It was {ans_day}."))
             return prompt, _attach_think_policy(prompt, plan, ans, [CHAT_DAYS[d0], "days", "ago"], ans_anchor=ans_day)
         ans_day = CHAT_DAYS[(d0 + k_days) % 7]
-        steps_d = ",".join(f"{k_days - j + 1}->{CHAT_DAYS[(d0 + j) % 7]}" for j in range(1, k_days + 1))
+        steps_d = ", ".join(CHAT_DAYS[(d0 + j) % 7] for j in range(1, k_days + 1))
         prompt = _humanize_prompt(r, r.choice((
             f"If today is {CHAT_DAYS[d0]}, what day is {k_days} days later?",
             f"Today is {CHAT_DAYS[d0]}. What day will it be in {k_days} days?",
             f"What day is {k_days} days after {CHAT_DAYS[d0]}?",
         )))
-        plan = f"{CHAT_DAYS[d0]}+{k_days}d:{steps_d}->{ans_day}? yes"
+        plan = f"Counting forward {k_days} days from {CHAT_DAYS[d0]}: {steps_d}. So it will be {ans_day}."
         ans = r.choice((f"{ans_day}.", f"It will be {ans_day}."))
         return prompt, _attach_think_policy(prompt, plan, ans, [CHAT_DAYS[d0], "days", "later"], ans_anchor=ans_day)
 
@@ -13588,7 +13641,7 @@ def _followup_turn(r, prev, tok, fs_files):
             a = f"first {walk}, so the answer is {ans}."
             head = [USER] + tok.enc(q) + [ASST]
             if r.random() < 0.40:
-                th_toks = [THINK] + tok.enc(f"trace:{'->'.join(step_strs)}->{ans}") + [END]
+                th_toks = [THINK] + tok.enc(f"Tracing the steps: first {walk}, so the answer is {ans}.") + [END]
             else:
                 th_toks = []
             tail = tok.enc(a) + [EOT]
