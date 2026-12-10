@@ -119,8 +119,27 @@ def matrix_spectral_stats(t, center=False):
     )
 
 
+def iter_attn_slices(model):
+    """Yield `(key, weight_tensor, grad_or_none)` for each block group's Q, K, V, and O projections."""
+    for grp in ("pre", "loop", "coda"):
+        seq = getattr(model, grp, None)
+        if seq is None:
+            continue
+        for blk in seq:
+            if not (hasattr(blk, "qkv") and hasattr(blk, "proj") and hasattr(blk, "h") and hasattr(blk, "g") and hasattr(blk, "hd")):
+                continue
+            qd = blk.h * blk.hd
+            kvd = blk.g * blk.hd
+            w = blk.qkv.weight
+            g = blk.qkv.weight.grad
+            yield f"{grp}.Q", w[:qd], (None if g is None else g[:qd])
+            yield f"{grp}.K", w[qd:qd + kvd], (None if g is None else g[qd:qd + kvd])
+            yield f"{grp}.V", w[qd + kvd:], (None if g is None else g[qd + kvd:])
+            yield f"{grp}.O", blk.proj.weight, blk.proj.weight.grad
+
+
 def analyze_weights(model):
-    """Lens 1: Parameter share and SVD spectral saturation per subsystem."""
+    """Lens 1: Parameter share and SVD spectral saturation per subsystem + Q/K/V/O attention breakout."""
     base_total = int(model.n_params())
     groups = defaultdict(lambda: {"params": 0, "mats": []})
     per_matrix = {}
@@ -135,11 +154,7 @@ def analyze_weights(model):
                 groups[g]["mats"].append(st)
                 per_matrix[name] = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in st.items()}
 
-    out = {}
-    for g in SUBSYSTEM_ORDER:
-        if g not in groups:
-            continue
-        info = groups[g]
+    def _summarize(info, is_vocab=False):
         mats = info["mats"]
         wsum = sum(m["numel"] for m in mats) or 1
         if mats:
@@ -150,9 +165,9 @@ def analyze_weights(model):
             nz = sum(m["near_zero"] * m["numel"] for m in mats) / wsum
         else:
             er = sr = t10 = rms = nz = 0.0
-        out[g] = {
+        return {
             "params": info["params"],
-            "base_share_pct": round(100.0 * info["params"] / max(base_total, 1), 2) if g != "vocab" else 0.0,
+            "base_share_pct": round(100.0 * info["params"] / max(base_total, 1), 2) if not is_vocab else 0.0,
             "n_mats": len(mats),
             "erank_pct": round(100.0 * er, 1),
             "srank_pct": round(100.0 * sr, 1),
@@ -160,7 +175,30 @@ def analyze_weights(model):
             "rms": round(rms, 4),
             "near_zero_pct": round(100.0 * nz, 1),
         }
-    return {"base_params": base_total, "total_params": sum(p.numel() for p in model.parameters()), "subsystems": out, "matrices": per_matrix}
+
+    out = {g: _summarize(groups[g], is_vocab=(g == "vocab")) for g in SUBSYSTEM_ORDER if g in groups}
+
+    # Attention Q / K / V / O breakout
+    qkv_groups = defaultdict(lambda: {"params": 0, "mats": []})
+    qkv_order = []
+    for kname, wt, _ in iter_attn_slices(model):
+        if kname not in qkv_groups:
+            qkv_order.append(kname)
+        qkv_groups[kname]["params"] += wt.numel()
+        st = matrix_spectral_stats(wt)
+        if st is not None:
+            st["shape"] = list(wt.shape)
+            st["numel"] = wt.numel()
+            qkv_groups[kname]["mats"].append(st)
+    attn_qkv = {k: _summarize(qkv_groups[k]) for k in qkv_order}
+
+    return {
+        "base_params": base_total,
+        "total_params": sum(p.numel() for p in model.parameters()),
+        "subsystems": out,
+        "attn_qkv": attn_qkv,
+        "matrices": per_matrix,
+    }
 
 
 def build_reasoning_batches(model, n_convs=24, seq_len=1024, seed=20261210):
@@ -399,6 +437,20 @@ def analyze_gradient_pressure(model, dev, prose_idx, prose_mask, reason_idx, rea
             agg[g]["w2"] += float(wt.pow(2).sum().item())
             agg[g]["taylor"] += float((gr * wt).abs().sum().item())
             agg[g]["n"] += p.numel()
+
+        qkv_agg = defaultdict(lambda: {"g2": 0.0, "w2": 0.0, "taylor": 0.0, "n": 0})
+        qkv_order = []
+        for kname, wt_s, gr_s in iter_attn_slices(model):
+            if gr_s is None:
+                continue
+            if kname not in qkv_agg:
+                qkv_order.append(kname)
+            gr = gr_s.detach().float() / max(n_batches, 1)
+            wt = wt_s.detach().float()
+            qkv_agg[kname]["g2"] += float(gr.pow(2).sum().item())
+            qkv_agg[kname]["w2"] += float(wt.pow(2).sum().item())
+            qkv_agg[kname]["taylor"] += float((gr * wt).abs().sum().item())
+            qkv_agg[kname]["n"] += wt.numel()
         model.zero_grad(set_to_none=True)
 
         base_taylor = sum(v["taylor"] for k, v in agg.items() if k not in ("vocab", "norms")) or 1e-12
@@ -422,7 +474,25 @@ def analyze_gradient_pressure(model, dev, prose_idx, prose_mask, reason_idx, rea
                 "param_share_pct": round(p_share, 2),
                 "starvation_idx": round(starv, 2),
             }
+        qkv_out = {}
+        for kname in qkv_order:
+            v = qkv_agg[kname]
+            g_norm = math.sqrt(v["g2"])
+            w_norm = math.sqrt(v["w2"])
+            g_rms = g_norm / math.sqrt(max(v["n"], 1))
+            rel = g_norm / (w_norm + 1e-8)
+            t_share = 100.0 * v["taylor"] / base_taylor
+            p_share = 100.0 * v["n"] / base_n
+            starv = (t_share / p_share) if p_share > 0 else 0.0
+            qkv_out[kname] = {
+                "grad_rms": round(g_rms, 6),
+                "rel_pressure": round(rel, 4),
+                "taylor_share_pct": round(t_share, 2),
+                "param_share_pct": round(p_share, 2),
+                "starvation_idx": round(starv, 2),
+            }
         results[domain] = dom_out
+        results[f"{domain}_qkv"] = qkv_out
     return results
 
 
@@ -516,6 +586,23 @@ def print_report(rep):
             f"{ps:10.2f}x {rs:9.2f}x {prms:10.5f}{flag}"
         )
 
+    wqkv = rep["weights"].get("attn_qkv")
+    if wqkv:
+        gp_q = rep["gradients"].get("prose_qkv", {})
+        gr_q = rep["gradients"].get("reasoning_qkv", {})
+        print("\n--- [1b] Attention Q / K / V / O Breakout (GQA Head Pressure) ---")
+        print(f"  {'Attn Slice':10s} {'Params':>9s} {'Share':>6s} | {'eRank%':>6s} {'sRank%':>6s} {'Top10E':>6s} | {'Prose Starv':>11s} {'Reas Starv':>10s} {'Prose gRMS':>10s}")
+        for k, w in wqkv.items():
+            ps = gp_q.get(k, {}).get("starvation_idx", 0.0)
+            rs = gr_q.get(k, {}).get("starvation_idx", 0.0)
+            prms = gp_q.get(k, {}).get("grad_rms", 0.0)
+            flag = " <-- STARVED" if max(ps, rs) >= 1.45 else (" (headroom)" if 0 < max(ps, rs) <= 0.70 else "")
+            print(
+                f"  {k:10s} {w['params']:9,d} {w['base_share_pct']:5.2f}% | "
+                f"{w['erank_pct']:5.1f}% {w['srank_pct']:5.1f}% {w['top10_energy_pct']:5.1f}% | "
+                f"{ps:10.2f}x {rs:9.2f}x {prms:10.5f}{flag}"
+            )
+
     print("\n--- [2] Live MLP ReLU^2 Utilization & Residual Stream Effective Rank ---")
     print(f"  {'Block':8s} {'Width':>5s} | {'Prose dead/act/hyp':>20s} {'eRank':>6s} | {'Reas dead/act/hyp':>20s} {'eRank':>6s}")
     ap = rep["activations"]["prose"]
@@ -577,6 +664,13 @@ def print_compare(paths):
             f"{r['gradients']['prose'].get(g, {}).get('starvation_idx', 0):.2f}/"
             f"{r['gradients']['reasoning'].get(g, {}).get('starvation_idx', 0):.2f}x"
         ))
+    for k in ("pre.Q", "pre.K", "pre.V", "pre.O", "loop.Q", "loop.K", "loop.V", "loop.O", "coda.Q", "coda.K", "coda.V", "coda.O"):
+        if any(k in r["weights"].get("attn_qkv", {}) for r in reps):
+            row(f"{k} eRank | st(P/R)", lambda r, k=k: (
+                f"{r['weights'].get('attn_qkv', {}).get(k, {}).get('erank_pct', 0):4.1f}% "
+                f"{r['gradients'].get('prose_qkv', {}).get(k, {}).get('starvation_idx', 0):.1f}/"
+                f"{r['gradients'].get('reasoning_qkv', {}).get(k, {}).get('starvation_idx', 0):.1f}x"
+            ))
     row("loop.0 dead/act% (P)", lambda r: (
         lambda a: f"{a['dead_pct']:.1f}/{a['active_pct']:.1f}%"
     )(r["activations"]["prose"].get("loop.0", {"dead_pct": 0, "active_pct": 0})))
