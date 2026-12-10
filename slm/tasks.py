@@ -4274,9 +4274,11 @@ def _tier4_think_policy(w, prompt, plan, ans, cues=(), ans_anchor=None, max_plan
     return policy
 
 
-def _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_disp, unk_lbl="unknown"):
+def _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_disp, unk_lbl="unknown", extra_fact=None):
     """Exact minimal forward-chaining `<think>` trace + exact source-sentence refs for `t_rules_branch` adj/prop.
-    Returns `(plan_str, refs)` where each ref is `(ch_pos, word_in_plan, step_txt, item_idx)`."""
+    Returns `(plan_str, refs)` where each ref is `(ch_pos, word_in_plan, step_txt, item_idx)`.
+    Optional `extra_fact=(f_idx, prop, neg)` appends an irrelevant base fact of `p` before `; q:` so the last
+    predicate before `; q:` is NOT always `goal` (destroys the copy-last-predicate shortcut!)."""
     known_pos = {pr for _, pr, ng in p_facts if not ng}
     known_neg = {pr for _, pr, ng in p_facts if ng}
     base_idx = {}
@@ -4361,6 +4363,9 @@ def _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_disp, unk_lb
     _visit(goal, tgt_neg)
     if not need_steps:
         _emit_lit(goal, tgt_neg, base_idx.get((goal, tgt_neg)))
+        if extra_fact is not None and extra_fact[1] != goal:
+            buf.append("; ")
+            _emit_lit(extra_fact[1], extra_fact[2], extra_fact[0])
         buf.append(f"; q: {q_str}? {ans_disp}")
         return "".join(buf), refs
 
@@ -4389,6 +4394,9 @@ def _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_disp, unk_lb
         for y, ng, r_idx in y_list:
             buf.append("->")
             _emit_lit(y, ng, r_idx)
+    if extra_fact is not None and extra_fact[1] != goal:
+        buf.append("; ")
+        _emit_lit(extra_fact[1], extra_fact[2], extra_fact[0])
     buf.append(f"; q: {q_str}? {ans_disp}")
     return "".join(buf), refs
 
@@ -5259,10 +5267,11 @@ def t_rules_branch(w):
                 spots.append(q_end_sp if answer == "yes" else NOWHERE)
             if len(steps) == len(spots) and all(spots) and fits(len(steps)):
                 want_folio_v = bool(w.training and (not want_oow_v) and (r.random() < 0.15))
-                # E266: Keep FOLIO bridge calibrated (15%) with 50% newline premises; nudge ProofWriter d1/d2+ <think> (36%/58%)!
+                # E268: Calibrated ProofWriter p_th (d0=10%, d1=28%, d2+=48%) + question-anchored `; q:` / `got` pointers
+                # + 28% distractor-branch contrast before `; q:` (kills q: copy-last-predicate drift!).
                 d0_v = (len(chain_tags) <= 1 and base_ans != "it does not say")
                 d1_v = (len(chain_tags) == 2 and base_ans != "it does not say")
-                p_th_v = 1.0 if want_folio_v else (0.22 if want_oow_v else (0.10 if d0_v else (0.36 if d1_v else 0.58)))
+                p_th_v = 1.0 if want_folio_v else (0.22 if want_oow_v else (0.10 if d0_v else (0.28 if d1_v else 0.48)))
                 if w.training and r.random() < p_th_v:
                     g_str = ask_prop if ask_prop is not None else f"{q_v[1]} {q_o}"
                     q_str = f"not {g_str}" if ask_neg else g_str
@@ -5314,6 +5323,17 @@ def t_rules_branch(w):
                     sp_qe0 = _spot_word(w, pr_v, q_tail_off_v + m_qe0.start(), e0) if m_qe0 else None
                     if sp_qe0:
                         psteps_v.append((0, e0, [e0], [sp_qe0]))
+                    # Locate queried predicate inside the question tail so `; q: {q_str}?` & `got {g_str}?` ALWAYS point to Q!
+                    q_pred_key_v = ask_prop if ask_prop is not None else q_o
+                    m_qp_v = re.search(rf"\b{re.escape(q_pred_key_v)}\b", q_tail_v)
+                    sp_qpred_v = _spot_word(w, pr_v, q_tail_off_v + m_qp_v.start(), q_pred_key_v) if m_qp_v else None
+                    if ask_prop is None and sp_qpred_v:
+                        # Include verb word before object in question span (`likes the rabbit` / `does not like the rabbit`)
+                        m_qv_v = re.search(rf"\b(?:{re.escape(q_v[0])}|{re.escape(q_v[1])})\b", q_tail_v)
+                        if m_qv_v:
+                            sp_qv_w = _spot_word(w, pr_v, q_tail_off_v + m_qv_v.start(), m_qv_v.group(0))
+                            if sp_qv_w and sp_qv_w[0] <= sp_qpred_v[1]:
+                                sp_qpred_v = (sp_qv_w[0], sp_qpred_v[1])
 
                     def _emit_vstep(tag, stxt):
                         is_n = stxt.startswith("not ")
@@ -5339,7 +5359,11 @@ def t_rules_branch(w):
                                     if si_v:
                                         buf_v.append("->")
                                     _emit_vstep(tg_v, st_v)
-                        buf_v.append(f"; got {g_str}? no; got not {g_str}? no->{unk_v}")
+                        buf_v.append("; got ")
+                        ch_gv = sum(len(x) for x in buf_v)
+                        buf_v.append(f"{g_str}? no; got not {g_str}? no->{unk_v}")
+                        if sp_qpred_v:
+                            psteps_v.append((ch_gv, g_str.split()[0], [g_str.split()[0]], [sp_qpred_v]))
                     else:
                         if xfer_subj:
                             buf_v.append(f"{xfer_subj} ")
@@ -5356,7 +5380,19 @@ def t_rules_branch(w):
                                 if si_v:
                                     buf_v.append("->")
                                 _emit_vstep(tg_v, st_v)
-                        buf_v.append(f"; q: {q_str}? {ans_v}")
+                        # E268: 28% distractor branch after winning chain so `; q:` MUST point back to question, not echo last step!
+                        if e0_dist_chains and r.random() < 0.28:
+                            dc_ex = e0_dist_chains[0][:1]
+                            if dc_ex and dc_ex[0][1] != g_str and dc_ex[0][1] != f"not {g_str}":
+                                buf_v.append("; ")
+                                _emit_vstep(dc_ex[0][0], dc_ex[0][1])
+                        buf_v.append("; q: ")
+                        ch_qv = sum(len(x) for x in buf_v)
+                        buf_v.append(f"{q_str}? {ans_v}")
+                        if sp_qpred_v:
+                            qv_tok = "not" if ask_neg else g_str.split()[0]
+                            qv_st = q_str if (not len(w.tok) or len(w.tok.enc(q_str)) <= SLOTS) else qv_tok
+                            psteps_v.append((ch_qv, qv_tok, [qv_st], [sp_qpred_v]))
                     plan_v = "".join(buf_v)
                     th_pol = _tier4_think_policy(
                         w, pr_v, plan_v, ans_v,
@@ -6081,13 +6117,16 @@ def t_rules_branch(w):
 
         if len(steps) == len(spots) and all(spots) and fits(len(steps)):
             want_folio_r = bool(w.training and (not want_oow_r) and (r.random() < 0.15))
-            # E266: Keep FOLIO bridge calibrated (15%) with 50% newline premises; nudge ProofWriter d1/d2+ <think> (36%/58%)!
+            # E268: Calibrated ProofWriter p_th (d0=10%, d1=28%, d2+=48%) + question-anchored `; q:` / `got` pointers
+            # + 28% distractor-fact contrast before `; q:` (kills q: copy-last-predicate drift!).
             d0_r = mode in ("yes_direct", "no_direct")
             d1_r = mode in ("yes_1hop", "no_1hop")
-            p_th_r = 1.0 if want_folio_r else (0.22 if want_oow_r else (0.10 if d0_r else (0.36 if d1_r else 0.58)))
+            p_th_r = 1.0 if want_folio_r else (0.22 if want_oow_r else (0.10 if d0_r else (0.28 if d1_r else 0.48)))
             if w.training and r.random() < p_th_r:
                 # Separate FOLIO True/False/Uncertain <think> bridge (~15% non-OOW, exact `\n\n` matching FOLIO v2!)
                 use_folio_fmt = want_folio_r
+                ex_f_cands = [x for x in p_facts if x[1] != goal]
+                extra_f_r = r.choice(ex_f_cands) if (base_ans != "it does not say" and ex_f_cands and r.random() < 0.28) else None
                 if use_folio_fmt:
                     ans_use = {"yes": "True", "no": "False", "it does not say": "Uncertain"}[answer]
                     prem_r = "\n".join(sents) if r.random() < 0.50 else body.rstrip()
@@ -6097,12 +6136,12 @@ def t_rules_branch(w):
                         "Given these premises, is the conclusion True, False, or Uncertain?"
                     )
                     pr_use = f"{prem_r}\n\n{stem_r}\nConclusion: {p} is {'not ' if ask_neg else ''}{goal}."
-                    plan_r, refs_r = _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_use, unk_lbl="Uncertain")
+                    plan_r, refs_r = _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_use, unk_lbl="Uncertain", extra_fact=extra_f_r)
                     anc_r = ans_use
                 else:
                     ans_use = answer
                     pr_use = prompt
-                    plan_r, refs_r = _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_use, unk_lbl="unknown")
+                    plan_r, refs_r = _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_use, unk_lbl="unknown", extra_fact=extra_f_r)
                     anc_r = ans_use if ans_use in ("yes", "no") else None
                 psteps_r = []
                 if plan_r and len(w.tok):
@@ -6121,6 +6160,21 @@ def t_rules_branch(w):
                             sp_r = _spot_word(w, pr_use, starts[idx_r] + len(s_r) - 1 - len(wd_r), wd_r)
                         if sp_r:
                             psteps_r.append((ch_r, wd_r, [st_r], [sp_r]))
+                    # E268: Ground `; q: {q_str}?` or `; got {goal}?` directly back to the question predicate in `pr_use`!
+                    q_tail_off_r = max(0, len(pr_use) - 140)
+                    q_tail_r = pr_use[q_tail_off_r:]
+                    m_qg_r = re.search(rf"\b{re.escape(goal)}\b", q_tail_r)
+                    if m_qg_r:
+                        sp_qg_r = _spot_word(w, pr_use, q_tail_off_r + m_qg_r.start(), goal)
+                        if sp_qg_r:
+                            if "; q: " in plan_r:
+                                ch_qr = plan_r.rindex("; q: ") + 5
+                                qr_w = "not" if ask_neg else goal
+                                qr_st = f"not {goal}" if (ask_neg and len(w.tok.enc(f"not {goal}")) <= SLOTS) else goal
+                                psteps_r.append((ch_qr, qr_w, [qr_st], [sp_qg_r]))
+                            elif "; got " in plan_r:
+                                ch_gr = plan_r.index("; got ") + 6
+                                psteps_r.append((ch_gr, goal, [goal], [sp_qg_r]))
                 th_pol = _tier4_think_policy(
                     w, pr_use, plan_r, ans_use,
                     cues=[people[0], goal], ans_anchor=anc_r, plan_steps=psteps_r,
@@ -6255,17 +6309,22 @@ def t_world_track(w):
                             prompt = ask(w, "prop", people[0], f"in the {asked_r}", body=body, capital=0.5)
                             steps = [people_raw[0], def_r]
                             spots = [sp_def, NOWHERE]
-                        p_th_a0 = 0.55
+                        p_th_a0 = 0.60
                         th_plan_a0 = f"{people[0]}: either {rooms[0]} or {rooms[1]}->moved {def_r}; latest={def_r}=={asked_r}? {answer}"
                         m_idx_ow = sents.index(s_main)
                         sp_r0_ow = _spot_word(w, prompt, starts[m_idx_ow] + s_main.index(f"the {rooms[0]}") + 4, rooms[0])
                         sp_r1_ow = _spot_word(w, prompt, starts[m_idx_ow] + s_main.index(f"the {rooms[1]}") + 4, rooms[1])
+                        q_at_ow = mention(w, 1)
+                        sp_qa_ow = None if q_at_ow is None else _spot_word(w, prompt, len(prompt) - len(w.q[2]) + q_at_ow + len("in the "), asked_r)
                         if sp_r0_ow:
                             th_psteps_a0.append((th_plan_a0.index(f"either {rooms[0]}") + 7, rooms[0], [rooms[0]], [sp_r0_ow]))
                         if sp_r1_ow:
                             th_psteps_a0.append((th_plan_a0.index(f" or {rooms[1]}->") + 4, rooms[1], [rooms[1]], [sp_r1_ow]))
                         if sp_def:
                             th_psteps_a0.append((th_plan_a0.index(f"->moved {def_r}") + 8, def_r, [def_r], [sp_def]))
+                            th_psteps_a0.append((th_plan_a0.index(f"latest={def_r}") + 7, def_r, [def_r], [sp_def]))
+                        if sp_qa_ow:
+                            th_psteps_a0.append((th_plan_a0.rindex(f"=={asked_r}") + 2, asked_r, [asked_r], [sp_qa_ow]))
                     elif ow_roll < 0.46 and w.training:
                         # NEW (E261): Chained `either A or B` -> later `either C or D` overwrite (fixes qa10 2+ either 50%!)
                         s_main2 = r.choice((
@@ -6396,10 +6455,14 @@ def t_world_track(w):
                         th_plan_a0 = f"{people[0]}: either {rooms[0]} or {rooms[1]}; {asked_r} in {rooms[0]} or {rooms[1]}? {'yes->maybe' if answer == 'maybe' else 'no'}"
                         sp_r0w = _spot_word(w, prompt, starts[m_idx] + r0_off, rooms[0])
                         sp_r1w = _spot_word(w, prompt, starts[m_idx] + r1_off, rooms[1])
+                        q_at_e0 = mention(w, 1)
+                        sp_qa_e0 = None if q_at_e0 is None else _spot_word(w, prompt, len(prompt) - len(w.q[2]) + q_at_e0 + len("in the "), asked_r)
                         if sp_r0w:
                             th_psteps_a0.append((th_plan_a0.index(f"either {rooms[0]}") + 7, rooms[0], [rooms[0]], [sp_r0w]))
                         if sp_r1w:
                             th_psteps_a0.append((th_plan_a0.index(f" or {rooms[1]};") + 4, rooms[1], [rooms[1]], [sp_r1w]))
+                        if sp_qa_e0:
+                            th_psteps_a0.append((th_plan_a0.index(f"; {asked_r} in ") + 2, asked_r, [asked_r], [sp_qa_e0]))
                 else:
                     s_neg = r.choice((
                         f"{people[0]} is not in the {rooms[0]}.",
@@ -6692,6 +6755,16 @@ def t_world_track(w):
                     l_si, l_off = loc_src[p_low]
                     stale = [rm for rm in past_rooms.get(p_low, []) if rm != true_room]
                     asked_room = true_room if yes else r.choice(stale or [rm for rm in rooms if rm != true_room])
+                    # E268: 25% distractor `either` sentence on ANOTHER person (`people[2]`) while `p_cap` stays definite
+                    # (kills bAbI qa10 bug where seeing `either` anywhere hallucinated `Julie: either ...`!).
+                    had_dist_either = False
+                    if w.training and (not want_oow_a) and r.random() < 0.25:
+                        er0, er1 = r.sample(rooms, 2)
+                        s_de = f"{people[2]} is either in the {er0} or the {er1}."
+                        sents.append(s_de)
+                        starts.append(len(body))
+                        body = body + s_de + " "
+                        had_dist_either = True
                     prompt = ask(w, "prop", p_cap, f"in the {asked_room}", body=body, capital=0.5)
                     q_at = mention(w, 1)
                     here = NOWHERE if not yes else (
@@ -6740,7 +6813,7 @@ def t_world_track(w):
             elif q_roll < 0.78:
                 p_th_a = 0.22 if len(p_trail[p_low]) >= 2 else 0.08
             else:
-                p_th_a = 0.25 if (ask_obj or len(p_trail[p_low]) >= 2) else 0.08
+                p_th_a = 0.48 if (not ask_obj and locals().get("had_dist_either", False)) else (0.25 if (ask_obj or len(p_trail[p_low]) >= 2) else 0.08)
             if w.training and r.random() < p_th_a:
                 plan_a, cues_a, anc_a, psteps_a = None, (), None, []
 
@@ -6817,7 +6890,14 @@ def t_world_track(w):
                     else:
                         buf_a = [f"{p_cap}: "]
                         _ground_ptrail(p_low, buf_a, psteps_a)
-                        buf_a.append(f"; in {asked_room}? {answer}")
+                        buf_a.append("; in ")
+                        ch_ar = sum(len(x) for x in buf_a)
+                        buf_a.append(f"{asked_room}? {answer}")
+                        q_at_da = mention(w, 1)
+                        if q_at_da is not None:
+                            sp_ar = _spot_word(w, prompt, len(prompt) - len(w.q[2]) + q_at_da + len("in the "), asked_room)
+                            if sp_ar:
+                                psteps_a.append((ch_ar, asked_room, [asked_room], [sp_ar]))
                         plan_a = "".join(buf_a)
                         cues_a, anc_a = [p_low, asked_room], answer
                 th_pol = _tier4_think_policy(w, prompt, plan_a, answer, cues=cues_a, ans_anchor=anc_a, plan_steps=psteps_a)
@@ -7942,6 +8022,10 @@ def t_grid_steps(w):
                     s = f"Put {b_s} at the clock center; {a_low} sits between {h1} and {h2}."
                     h_off = s.rindex(f"between {h1} and {h2}") + (8 if h_diag == h1 else 8 + len(h1) + 5)
                     return s, s.index(f"; {a_low} sits") + 2 + a_low_in, 4 + b_in_s, [(h_off, h_diag, None, None)]
+                if w.training and r.random() < 0.30:
+                    s = f"Suppose {b_s} sits at the clock center; {a_low} is located between {h1} and {h2}."
+                    h_off = s.rindex(f"between {h1} and {h2}") + (8 if h_diag == h1 else 8 + len(h1) + 5)
+                    return s, s.index(f"; {a_low} is located") + 2 + a_low_in, 8 + b_in_s, [(h_off, h_diag, None, None)]
                 if r.random() < 0.50:
                     # Compact phrasing: `a_s`, `h_diag`, and `b_s` stay within ~5-6 tokens (zero span dead-zone!)
                     s = f"{a_s} rests between {h1} and {h2} on the clock around {b_s}."
@@ -7987,8 +8071,14 @@ def t_grid_steps(w):
                     h_off_d = s.index(f"the {h_w} from", v_off_d) + 4
                     specs = [(v_off_d, v_w, (0, dy), None), (h_off_d, h_w, (dx, 0), None)]
                 elif df == 6:
-                    # E263/E266: 45-degree corner phrasings (D105-clean!)
+                    # E263/E266/E268: 45-degree corner phrasings (100% in-vocab & D105-clean — kills `"45" -> clock "4"` bug!)
                     v_cor45 = "upper" if dy > 0 else "lower"
+                    if w.training and r.random() < 0.25:
+                        s = f"{a_s} sits at a 45 degree angle to {b_s}, in the {v_cor45} {h_w}-hand corner."
+                        v_off_d = s.index(f"the {v_cor45} {h_w}-hand", len(a_s)) + 4
+                        h_off_d = v_off_d + len(v_cor45) + 1
+                        b_off_45 = s.index(f"to {b_s},", len(a_s)) + 3 + b_in_s
+                        return s, a_in_s, b_off_45, [(v_off_d, v_cor45, (0, dy), b_off_45), (h_off_d, h_w, (dx, 0), b_off_45)]
                     r45 = r.randrange(4)
                     if r45 == 0:
                         s = f"{a_s} sits at a 45 degree angle {v_w} and {h_w} from {b_s}."
@@ -8518,6 +8608,10 @@ def t_grid_steps(w):
         sents = [x[0] for x in edge_items]
         body = " ".join(sents) + " "
         q_a, q_b = obj_lbl(chain[-1]), obj_lbl(chain[0])
+        # E268: Question-only wrapper on bare-letter bodies (`the agent U`, `the object I`) — kills `goal: Agent->U` trap!
+        if w.training and ent_mode == "letter" and gnoun is None and len(w.tok) >= 8192 and r.random() < 0.34:
+            qw_n = r.choice(("agent", "object", "item", "symbol", "unit"))
+            q_a, q_b = f"the {qw_n} {chain[-1]}", f"the {qw_n} {chain[0]}"
 
         fx, fy = coords[-1]
         sx = 0 if fx == 5 else (1 if fx > 5 else -1)
@@ -8555,8 +8649,13 @@ def t_grid_steps(w):
                 "how is {0} set relative to {1}?", "in relation to {1}, where does {0} lie?",
                 "describe the link from {1} to {0}.", "what is the relative place of {0} to {1}?",
             )
-            if len(w.tok) >= 8192 and "relation" in w.tok and "relative" in w.tok and r.random() < 0.40:
-                q_raw = r.choice(_rel_qs).format(q_a, q_b)
+            _rel_qs_tr = _rel_qs + (
+                "tell me the relation of {0} to {1}.",
+                "give the relation of {0} to {1}.",
+                "state the spatial relation of {0} to {1}.",
+            )
+            if len(w.tok) >= 8192 and "relation" in w.tok and "relative" in w.tok and r.random() < (0.50 if w.training else 0.40):
+                q_raw = r.choice(_rel_qs_tr if w.training else _rel_qs).format(q_a, q_b)
                 if len(w.tok.enc(body + q_raw)) <= room_g:
                     prompt = ask(w, None, q_raw, body=body, capital=0.5)
                     if len(w.tok.enc(prompt)) > room_g:
@@ -8934,7 +9033,20 @@ def t_rel_compose(w):
         r.shuffle(oov_m)
         used_oov_init = set()
 
-        def _pop_oov(pool):
+        _syl_a = ("ka", "mo", "ve", "ta", "li", "sa", "ro", "de", "mi", "la", "ne", "co", "fa", "bi", "ze", "na", "re", "va", "lo", "ke")
+        _syl_b = ("ri", "le", "na", "ve", "do", "mi", "sa", "lo", "ra", "ti", "no", "ma", "el", "ar", "en", "in", "or", "an")
+        _syl_f = ("na", "la", "ra", "ia", "ne", "le", "ta", "sa", "da", "va", "ma", "ya")
+        _syl_m = ("on", "en", "an", "ar", "us", "er", "in", "or", "el", "am", "os", "as")
+
+        def _pop_oov(pool, is_f=False):
+            # E268: 40% procedural novel multi-byte OOV names (guaranteed not in 16k vocab) so <think> learns generalizable
+            # character-level name copying instead of memorizing fixed 84 T4_OOV names (fixes Myrna->Myrina, Kimberley->Kimber)!
+            if w.training and len(w.tok) > 5000 and r.random() < 0.40:
+                for _ in range(12):
+                    nm = r.choice(_syl_a) + (r.choice(_syl_b) if r.random() < 0.70 else "") + r.choice(_syl_f if is_f else _syl_m)
+                    if nm[0] not in used_oov_init and nm not in w.tok and len(w.tok.enc(cap(nm))) >= 3:
+                        used_oov_init.add(nm[0])
+                        return nm
             for idx_o, nm in enumerate(pool):
                 if nm[0] not in used_oov_init:
                     used_oov_init.add(nm[0])
@@ -8947,12 +9059,12 @@ def t_rel_compose(w):
             r.shuffle(f_pool)
             r.shuffle(m_pool)
             g0 = r.choice(("m", "f"))
-            cand0 = _pop_oov(oov_m if g0 == "m" else oov_f) if (use_oov and r.random() < 0.45) else None
+            cand0 = _pop_oov(oov_m if g0 == "m" else oov_f, is_f=(g0 == "f")) if (use_oov and r.random() < 0.45) else None
             anchor_low = cand0 if cand0 is not None else (m_pool.pop() if g0 == "m" else f_pool.pop())
         else:
             pool_n = list(r.sample(w.open("name", PEOPLE), hops + 1 + n_dist))
             g0 = r.choice(("m", "f"))
-            cand0 = _pop_oov(oov_m if g0 == "m" else oov_f) if (use_oov and r.random() < 0.35) else None
+            cand0 = _pop_oov(oov_m if g0 == "m" else oov_f, is_f=(g0 == "f")) if (use_oov and r.random() < 0.35) else None
             anchor_low = cand0 if cand0 is not None else pool_n.pop()
 
         # 30% on 2..4 hops (training, E265; 24% on <=3 hops in eval/coverage): start from a 2nd-order kinship relation
@@ -9007,7 +9119,7 @@ def t_rel_compose(w):
         for e in edges:
             g = T4_KIN_GENDER[e]
             genders.append(g)
-            cand_o = _pop_oov(oov_m if g == "m" else oov_f) if (use_oov and r.random() < (0.55 if w.training else 0.40)) else None
+            cand_o = _pop_oov(oov_m if g == "m" else oov_f, is_f=(g == "f")) if (use_oov and r.random() < (0.55 if w.training else 0.40)) else None
             if cand_o is not None:
                 names_low.append(cand_o)
             elif gendered:
@@ -9450,6 +9562,16 @@ def t_rel_compose(w):
             )), []))
 
         r.shuffle(sent_items)
+        # E268: 22% short narrative filler after an edge sentence (`They had a wonderful time.`), matching real CLUTRR flow
+        # without moving any entity offset inside `sent_items[i]`!
+        if w.training and sent_items and r.random() < 0.22:
+            _cl_fillers = (
+                " They had a wonderful time.", " It was a lovely day.",
+                " Everyone enjoyed the afternoon.", " They laughed all evening.",
+            )
+            fi_c = r.randrange(len(sent_items))
+            s_orig, tags_orig = sent_items[fi_c]
+            sent_items[fi_c] = (s_orig + r.choice(_cl_fillers), tags_orig)
         is_long_rc = _want_long(w, 0.08)
         room_rc = room
         if is_long_rc:
@@ -9765,9 +9887,9 @@ def t_rel_compose(w):
                         prev_rel_txt = c_rel
 
                     # Contrastive arrival check `; {dst}=={end}? no` (keep walking!) vs `; {end}=={end}? yes` (STOP!)
-                    # Compact for `hops >= 6` so 100% of long chains fit cleanly under `max_plan_toks=220`!
+                    # Compact hops >= 6 (`emit_chk_k = is_fin_k`) so 100% of hops 6..12 fit under `max_plan_toks=220` & `stay_in_win=True`!
                     is_fin_k = (si_k == hops - 1)
-                    emit_chk_k = is_fin_k or (hops <= 5) or (si_k in (0, hops - 2))
+                    emit_chk_k = is_fin_k or (hops <= 5)
                     if emit_chk_k:
                         buf_k.append("; ")
                         ch_akc = sum(len(x) for x in buf_k)
