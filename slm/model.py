@@ -4670,11 +4670,18 @@ class SLM(nn.Module):
             return cg
 
         W_static = 2 * C
+        cg_pools = getattr(self, "_cg_pools", None)
+        if cg_pools is None:
+            cg_pools = self._cg_pools = {}
+        pool_key = str(dev)
+        if pool_key not in cg_pools:
+            cg_pools[pool_key] = (torch.cuda.graph_pool_handle(), torch.cuda.Stream(device=dev))
+        shared_pool, shared_stream = cg_pools[pool_key]
         cg = {
             "key": key,
             "dev": dev,
-            "pool": torch.cuda.graph_pool_handle(),
-            "stream": torch.cuda.Stream(device=dev),
+            "pool": shared_pool,
+            "stream": shared_stream,
             "tok": torch.empty((B,), dtype=torch.long, device=dev),
             "pos": torch.empty((B,), dtype=torch.long, device=dev),
             "n": torch.empty((B,), dtype=torch.long, device=dev),
