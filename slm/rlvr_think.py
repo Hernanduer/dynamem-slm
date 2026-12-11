@@ -29,6 +29,8 @@ import torch.nn.functional as F
 
 from slm import tasks as T
 from slm.harness import _compact_state, _prefill_aligned, _sel0
+from slm.layers import rope, wide
+from slm.objectives import Passes, _ponder
 from slm.rlvr import _mask_topk, make_ban
 from slm.tok import ASST, BOS, END, EOT, OPS, PAD, THINK, USER
 
@@ -137,6 +139,37 @@ def _named_labels(reply, choices):
         if not any(l2 != lab and len(_norm_txt(p2)) > len(np) and _has_words(p2, p) for l2, p2 in hits):
             keep.add(lab)
     return keep
+
+
+_DSL_LEAK_RE = re.compile(r"->|=>|;\s*q:|init\[|dx=|dy=|==")
+
+
+def _has_think_repetition(th_blocks):
+    """Detect degenerate parrot/ping-pong loops inside `<think>` (e.g. 'The conclusion is False.' x2+
+    or repeating 5-word n-grams >= 3 times), targeting FOLIO CL & StepGame ping-pong failures."""
+    if not th_blocks:
+        return False
+    txt = " ".join(th_blocks).strip()
+    if not txt:
+        return False
+    # 1. Exact repeated sentence/clause (len >= 10 chars after normalization)
+    sents = [_norm_txt(s) for s in re.split(r"[.!?\n]+", txt)]
+    sents = [s for s in sents if len(s) >= 10]
+    if len(sents) >= 2:
+        sc = Counter(sents)
+        if max(sc.values()) >= 2:
+            return True
+    # 2. Repeated 5-word n-gram >= 3 times (catches oscillating multi-hop loops)
+    words = _norm_txt(txt).split()
+    if len(words) >= 15:
+        ng = Counter(tuple(words[i:i + 5]) for i in range(len(words) - 4))
+        if max(ng.values()) >= 3:
+            return True
+    return False
+
+
+def _has_dsl_leak(th_blocks):
+    return any(_DSL_LEAK_RE.search(b) for b in (th_blocks or ()))
 
 
 def _is_clean_answer(ans, max_chars=260):
@@ -301,7 +334,6 @@ def _make_world_track_checker(prompt, gold):
 
     # 5. Empty container ("nothing" / "none") or multi/single item set ("the ink and the trail", "the straw")
     # Extract scenario items from prompt (`the <noun>` excluding colors, container nouns from question, and "one")
-    q_words = set(re.findall(r"[a-z]+", q_sent))
     # Colored container nouns ("the red crib") -> exclude both color and container word
     cont_nouns = set()
     for col_w, noun_w in re.findall(r"\bthe\s+([a-z]+)\s+([a-z]+)\b", p_low):
@@ -406,6 +438,94 @@ class ThinkProblem:
     want_think: bool
     check_fn: object      # callable(answer_str, think_blocks_str_list) -> bool
     desc: str = ""
+    format_fn: object = None  # optional callable(answer_str) -> bool for partial full-option format shaping
+
+
+def _make_compound_mc_example(r):
+    """100% D105-clean synthetic multi-clause assignment MC (zero overlap with MuSR): 3 people, 2 roles
+    (1 solo + 1 pair), semicolon-separated permuted options, plus a plain-English `<think>` plan."""
+    role_pairs = (
+        ("Setup", "Cleanup"), ("Cooking", "Serving"), ("Packing", "Checking"),
+        ("Sorting", "Labeling"), ("Painting", "Sanding"), ("Writing", "Editing"),
+        ("Planning", "Hosting"), ("Driving", "Navigation"), ("Mixing", "Baking"),
+        ("Loading", "Unloading"), ("Filing", "Reviewing"), ("Framing", "Wiring"),
+    )
+    r1, r2 = r.choice(role_pairs)
+    p_solo, p_b, p_c = (T.cap(x) for x in r.sample(T.PEOPLE, 3))
+    style = r.randrange(4)
+    if style == 0:
+        story = (
+            f"{p_solo}, {p_b}, and {p_c} need to split two jobs: one person on {r1}, and two people on {r2}. "
+            f"{p_solo} has the most experience handling {r1} alone. "
+            f"{p_b} and {p_c} work very well together on {r2}, while neither wants to do {r1} solo."
+        )
+        plan = (
+            f"We need one person for {r1} and two for {r2}. "
+            f"{p_solo} is best for {r1} alone, and {p_b} and {p_c} pair well on {r2}. "
+            f"The matching full option is {r1}: {p_solo}, {r2}: {p_b} and {p_c}."
+        )
+    elif style == 1:
+        story = (
+            f"For the project, one person must take {r1} and the other two must team up on {r2}. "
+            f"{p_b} struggled with {r1} before and prefers teaming up with {p_c}. "
+            f"{p_c} also does best on {r2} alongside {p_b}, whereas {p_solo} is strong at {r1} independently."
+        )
+        plan = (
+            f"{p_b} and {p_c} belong together on {r2}, leaving {p_solo} for {r1}. "
+            f"So the full option is {r1}: {p_solo}, {r2}: {p_b} and {p_c}."
+        )
+    elif style == 2:
+        story = (
+            f"The team of {p_b}, {p_solo}, and {p_c} must assign one solo lead for {r1} and a pair for {r2}. "
+            f"{p_solo} does not enjoy pair work on {r2} and excels at {r1}. "
+            f"{p_b} and {p_c} are an efficient pair for {r2}."
+        )
+        plan = (
+            f"{p_solo} excels solo at {r1}, while {p_b} and {p_c} make a strong pair for {r2}. "
+            f"Therefore the best assignment is {r1}: {p_solo}, {r2}: {p_b} and {p_c}."
+        )
+    else:
+        story = (
+            f"Three volunteers—{p_c}, {p_solo}, and {p_b}—must cover {r1} (1 person) and {r2} (2 people). "
+            f"Only {p_solo} is certified for {r1}. {p_b} and {p_c} collaborate smoothly on {r2}."
+        )
+        plan = (
+            f"Only {p_solo} can take {r1}, so {p_b} and {p_c} cover {r2}. "
+            f"Matching the full option gives {r1}: {p_solo}, {r2}: {p_b} and {p_c}."
+        )
+    gold = f"{r1}: {p_solo}, {r2}: {p_b} and {p_c}"
+    d1 = f"{r1}: {p_b}, {r2}: {p_solo} and {p_c}"
+    d2 = f"{r1}: {p_c}, {r2}: {p_solo} and {p_b}"
+    opts = [gold, d1, d2]
+    r.shuffle(opts)
+    q = r.choice((
+        "What is the best team assignment?",
+        "Which assignment fits everyone best?",
+        "How should the tasks be assigned?",
+    ))
+    prompt = f"{story}\n\n{q} which one: {opts[0]}; {opts[1]} or {opts[2]}?"
+    return prompt, opts, gold, plan
+
+
+def compound_mc_sft_conv(r, max_len, tok):
+    """Pack 100% D105-clean plain-English compound-option assignment turns into a `T.Conv` for SFT cold-start."""
+    tid = T.KINDS.index("story_pick") if "story_pick" in T.KINDS else 0
+    turns = []
+    used = 1  # BOS
+    while used < max_len - 48:
+        prompt, _, gold, plan = _make_compound_mc_example(r)
+        head = [USER] + tok.enc(prompt) + [ASST]
+        use_th = r.random() < 0.80
+        tail = ([THINK] + tok.enc(plan) + [END] + tok.enc(gold) + [EOT]) if use_th else (tok.enc(gold) + [EOT])
+        toks = head + tail
+        if used + len(toks) > max_len:
+            if not turns:
+                toks = toks[:max_len - used]
+                turns.append(T.Turn(tid, prompt, gold, toks, ([0] * len(head) + [1] * len(tail))[:len(toks)], {}, {}, []))
+            break
+        turns.append(T.Turn(tid, prompt, gold, toks, [0] * len(head) + [1] * len(tail), {}, {}, []))
+        used += len(toks)
+    return T.Conv(turns, {}, {}, tok)
 
 
 class ThinkTaskPool:
@@ -745,11 +865,12 @@ class ThinkTaskPool:
             _add("esnli", 4, bool(self.esnli))
             _add("drop_num", 4, bool(self.drop_num))
             _add("gsm8k", 3, bool(self.gsm8k))
-            # ~22% Tier-4 & fast-path/chat retention
+            # ~24% Tier-4, compound MC, & fast-path/chat retention
             _add("world_track", 6)
             _add("grid_steps", 5)
             _add("rules_branch", 4)
             _add("rel_compose", 3)
+            _add("compound_mc", 5)
             _add("fast_path", 3)
             _add("word_math", 1)
             _add("meta_reset", 1)
@@ -851,6 +972,8 @@ class ThinkTaskPool:
             use_race = bool(self.race_mc) and (not self.logic_mc or r.random() < 0.60)
             u, opts, gold = r.choice(self.race_mc if use_race else self.logic_mc)
             return ThinkProblem((), u, "adult_mc", True, _make_options_mc_checker(opts, gold), f"mc={gold[:20]}")
+        if kind == "compound_mc":
+            return self._compound_mc(r)
         if kind == "word_math":
             return self._word_math(r)
         if kind == "gsm8k":
@@ -1006,6 +1129,14 @@ class ThinkTaskPool:
         return ThinkProblem((ref_turn, dis_turn), q, "meta_reset", True,
                             lambda ans, th, t=nxt: _check_word(ans, t, forbid=("files", "weather", "provide me")), f"reset={nxt}")
 
+    def _compound_mc(self, r):
+        """100% D105-clean synthetic multi-clause assignment MC with full-option format checker."""
+        prompt, opts, gold, _ = _make_compound_mc_example(r)
+        opt_norms = frozenset(_norm_txt(o) for o in opts)
+        fmt_chk = lambda ans, ons=opt_norms: _is_clean_answer(ans) and _norm_txt(ans) in ons
+        p_solo = gold.split(": ", 1)[1].split(",", 1)[0]
+        return ThinkProblem((), prompt, "compound_mc", True, _make_options_mc_checker(opts, gold), f"cmp={p_solo}", format_fn=fmt_chk)
+
     def _fast_path(self, r):
         if r.random() < 0.65:
             a, b = r.randint(1, 25), r.randint(1, 15)
@@ -1121,15 +1252,24 @@ class _PrefStub:
 
 @dataclass
 class ClosedTraj:
-    idx: torch.Tensor           # (B, L) long (right-padded with PAD to multiple of chunk)
-    sampled_mask: torch.Tensor  # (B, L) bool: position t whose next token idx[b, t+1] was policy-sampled
-    temp_map: torch.Tensor      # (B, L) float32: exact sampling temp at each sampled position
-    old_logp: torch.Tensor      # (B, L) float64: exact rollout log-prob at each sampled position
-    adv: torch.Tensor           # (B,) float32: Dr. GRPO group-relative advantage per rollout
-    rewards: torch.Tensor       # (B,) float32
-    ref_logp: torch.Tensor = None  # (B, L) float32: frozen ref log-probs at sampled positions
+    idx: torch.Tensor                  # (B, L) long (right-padded with PAD to multiple of chunk)
+    sampled_mask: torch.Tensor         # (B, L) bool: position t whose next token idx[b, t+1] was policy-sampled
+    temp_map: torch.Tensor             # (B, L) float64/float32: exact sampling temp at each sampled position
+    old_logp: torch.Tensor             # (B, L) float64: exact rollout log-prob at each sampled position
+    adv: torch.Tensor                  # (B,) float32: Dr. GRPO group-relative advantage per rollout
+    rewards: torch.Tensor              # (B,) float32
+    ref_logp: torch.Tensor = None      # (B, L) float32: frozen ref log-probs at halted pass
+    thr_map: torch.Tensor = None       # (B, L) float32: per-token halt threshold matching rollout (None => scalar thr)
+    ref_pass_logp: torch.Tensor = None # (R, B, L) float32: frozen ref per-pass log-probs at sampled positions
+    ref_pass_mask: torch.Tensor = None # (R, B, L) bool: passes ran by ref_model at sampled positions
+    old_pass_logp: torch.Tensor = None # (R, B, L) float32: epoch-0 per-pass log-probs for multi-epoch PPO clipping
+    depth_mode: torch.Tensor = None    # (B,) int8: 0=normal, -1=forced shallow (1-pass), +1=forced deep (max_loops)
     K: int = 1
     n_active: int = 0
+    n_sampled: int = 0
+    n_mp_active: int = 0
+    n_mid_kl: int = 0
+    win_mp_adv_sum: float = 0.0
 
     def slice_rows(self, rows):
         rows = torch.as_tensor(rows, dtype=torch.long, device=self.idx.device)
@@ -1141,9 +1281,29 @@ class ClosedTraj:
             adv=self.adv[rows],
             rewards=self.rewards[rows],
             ref_logp=None if self.ref_logp is None else self.ref_logp[rows],
+            thr_map=None if self.thr_map is None else self.thr_map[rows],
+            ref_pass_logp=None if self.ref_pass_logp is None else self.ref_pass_logp[:, rows],
+            ref_pass_mask=None if self.ref_pass_mask is None else self.ref_pass_mask[:, rows],
+            old_pass_logp=None if self.old_pass_logp is None else self.old_pass_logp[:, rows],
+            depth_mode=None if self.depth_mode is None else self.depth_mode[rows],
             K=self.K,
             n_active=self.n_active,
+            n_sampled=self.n_sampled,
+            n_mp_active=self.n_mp_active,
+            n_mid_kl=self.n_mid_kl,
+            win_mp_adv_sum=self.win_mp_adv_sum,
         )
+
+
+@dataclass
+class PassReplay:
+    """Differentiable per-pass replay output from ONE `SLM.forward(deep=True)` pass."""
+    cur: torch.Tensor        # (B, L): log-prob at each sampled position's halted pass (matches `SLM.step()`)
+    pass_logp: torch.Tensor  # (R, B, L): log-prob at EVERY pass r each sampled position ran (through coda when present)
+    pass_mask: torch.Tensor  # (R, B, L) bool: ran & sampled_mask
+    stop: torch.Tensor       # (R, B, L): differentiable halt logits per pass
+    ran: torch.Tensor        # (R, B, L) bool: which passes ran at every (b, t)
+    at: torch.Tensor         # (B, L) long: halted pass index per (b, t)
 
 
 def _encode_prefix(problem, tok):
@@ -1156,31 +1316,23 @@ def _encode_prefix(problem, tok):
 
 def _prefill_unique_prompts(model, prefs_q, thr, dev):
     """Prefill `B_q` unique prefixes (each ending in `[ASST]`) leaving ONLY `[ASST]` unstepped.
-    Uses zero-copy `_prefill_aligned` whenever prompt lengths differ (and `thr == 0.5`), returning
+    Uses zero-copy `_prefill_aligned` whenever prompt lengths differ (exact for any `thr`), returning
     `(state, ord_q)` where state row `rank` corresponds to original prompt `ord_q[rank]`."""
     B_q = len(prefs_q)
     st_q = model.init_state(B_q, dev)
     uniq_lens = {len(p) for p in prefs_q}
-    if B_q > 1 and len(uniq_lens) > 1 and thr == 0.5:
+    if B_q > 1 and len(uniq_lens) > 1:
         stubs = [_PrefStub(p) for p in prefs_q]
-        ord_q = _prefill_aligned(model, stubs, st_q, overlay=True, dev=dev, want_recent=False)
+        ord_q = _prefill_aligned(model, stubs, st_q, overlay=True, dev=dev, want_recent=False, thr=thr)
         return st_q, ord_q
 
     ord_q = list(range(B_q))
-    if len(uniq_lens) == 1:
-        L_p = len(prefs_q[0]) - 1
-        if L_p > 0:
-            toks_t = torch.tensor([p[:L_p] for p in prefs_q], dtype=torch.long, device=dev)
-            took = model.prefill(toks_t, st_q, overlay=True) if model.c.fed_once else 0
-            for j in range(took, L_p):
-                model.step(toks_t[:, j], st_q, overlay=True, thr=thr, head=False)
-        return st_q, ord_q
-
-    # Rare fallback: mixed prompt lengths with non-default `thr != 0.5`
-    max_p = max(len(p) for p in prefs_q) - 1
-    for j in range(max_p):
-        toks_j = [p[j] if j < len(p) - 1 else PAD for p in prefs_q]
-        model.step(torch.tensor(toks_j, dtype=torch.long, device=dev), st_q, overlay=True, thr=thr, head=False)
+    L_p = len(prefs_q[0]) - 1
+    if L_p > 0:
+        toks_t = torch.tensor([p[:L_p] for p in prefs_q], dtype=torch.long, device=dev)
+        took = model.prefill(toks_t, st_q, overlay=True) if model.c.fed_once else 0
+        for j in range(took, L_p):
+            model.step(toks_t[:, j], st_q, overlay=True, thr=thr, head=False)
     return st_q, ord_q
 
 
@@ -1188,15 +1340,26 @@ def _prefill_unique_prompts(model, prefs_q, thr, dev):
 def rollout_closed_loop(
     model, problems, K=8, temp=0.75, temp_asst=None, top_k=0, thr=0.5,
     max_gen=448, max_think=384, beta_think=0.0006, max_think_pen=0.20, unclosed_pen=0.25,
-    scale=False, seed=0, cast=None, explore_think=0, collect_winners=False,
+    rep_pen=0.0, latent_bonus=0.0, mc_format_bonus=0.0, scale=False, seed=0, cast=None,
+    explore_think=0, explore_depth=0, depth_mode="direct", beta_pass=0.0,
+    cap_loops=None, collect_winners=False,
 ):
     """Run K closed-loop rollouts per problem via aligned ragged `SLM.step()` (fp32/fp64 native, no bf16
     autocast overhead on eager `step()`), shared-prefix `[ASST]` expansion, vectorized GPU sampling, and
-    active-batch compaction. When `explore_think > 0` (with `temp_asst > 0` and `K >= explore_think + 2`),
-    the last `explore_think` rollouts of each prompt probe the opposite `[ASST]` mode (`THINK` if the free
-    rollouts mostly skipped `<think>`, or non-`THINK` if they mostly entered `<think>`), recording the exact
-    unmasked `log p_theta(t0)` so GRPO discovers both `<think>` rescue and direct latent-loop fast paths."""
+    active-batch compaction.
+
+    Counterfactual exploration modes (when `temp_asst > 0`):
+      - `explore_think > 0`: probes opposite `[ASST]` mode (`THINK` vs non-`THINK`) on `n_think` rollouts/prompt.
+      - `explore_depth > 0`: probes latent loop depth on `n_depth` rollouts/prompt (`n_shallow = n_depth // 2`
+        forced 1-pass `thr=0.0`, `n_deep = n_depth - n_shallow` forced `max_loops`-pass `thr=1.0`), starting right
+        at `[ASST]` so the very first answer token gets full multi-pass vs 1-pass credit assignment. With
+        `depth_mode="direct"` (default), depth-probe rollouts forbid `<think>` at `[ASST]` for pure latent-depth
+        contrast at minimal compute; with `depth_mode="free"`, they sample `[ASST]` freely.
+      - `cap_loops`: caps `model.c.cap` during rollout (defaults to `c.max_loops` whenever `explore_depth > 0`
+        so `SLM.step()` and `replay_tokens_per_pass(..., deep=True)` match bit-for-bit with zero `beyond` drift).
+    """
     del cast  # Eager `SLM.step()` runs faster and cleaner in native dtype (fp32 on CUDA, fp64 in parity tests)
+    assert depth_mode in ("direct", "free"), f"unknown depth_mode {depth_mode!r}"
     t0 = time.time()
     c, tok = model.c, model.tok
     dev = next(model.parameters()).device
@@ -1206,156 +1369,296 @@ def rollout_closed_loop(
     ban = make_ban(model, dev)
     ban[list(OPS)] = float("-inf")
 
-    gen = torch.Generator(device=dev).manual_seed(int(seed))
-    prefs_q = [_encode_prefix(p, tok) for p in problems]
+    n_depth = min(max(0, int(explore_depth)), max(0, K - 2)) if temp_asst > 0.0 else 0
+    n_shallow = n_depth // 2
+    n_deep = n_depth - n_shallow
+    n_think = min(max(0, int(explore_think)), max(0, K - n_depth - 2)) if temp_asst > 0.0 else 0
+    n_free = K - n_depth - n_think
 
-    # Stage 1: Prefill the `B_q` unique prompts ONCE in aligned lockstep, leaving only final `[ASST]`.
-    st_q, ord_q = _prefill_unique_prompts(model, prefs_q, thr, dev)
-    rank_of = [0] * B_q
-    for rank, orig_q in enumerate(ord_q):
-        rank_of[orig_q] = rank
+    eff_cap = cap_loops if cap_loops is not None else (c.max_loops if n_depth > 0 else None)
+    orig_cap = c.cap
+    if eff_cap is not None:
+        c.cap = min(orig_cap, max(c.max_loops, int(eff_cap))) if int(eff_cap) >= c.max_loops else int(eff_cap)
+        if c.cap < c.max_loops:
+            c.cap = 0
 
-    # Stage 2: Run ONE batched `[ASST]` step on `B_q` rows (8x fewer deep-loop passes!), sample K first tokens.
-    logits0 = model.step(torch.full((B_q,), ASST, dtype=torch.long, device=dev), st_q, overlay=True, thr=thr, head=True)
-    lg_dtype = torch.float64 if logits0.dtype == torch.float64 else torch.float32
-    ban_lg = ban.to(lg_dtype)
-    rows_lg0 = logits0.to(lg_dtype) + ban_lg
-    rank_t = torch.tensor(rank_of, dtype=torch.long, device=dev)
-    rows_lg0_q = rows_lg0.index_select(0, rank_t)  # canonical prompt order 0..B_q-1
+    try:
+        gen = torch.Generator(device=dev).manual_seed(int(seed))
+        prefs_q = [_encode_prefix(p, tok) for p in problems]
 
-    next_tok = [PAD] * B
-    next_sampled = [False] * B
-    next_temp = [0.0] * B
-    next_lp = [0.0] * B
-    if temp_asst <= 0.0:
-        tok0_q = rows_lg0_q.argmax(-1).tolist()
+        # Stage 1: Prefill the `B_q` unique prompts ONCE in aligned lockstep, leaving only final `[ASST]`.
+        st_q, ord_q = _prefill_unique_prompts(model, prefs_q, thr, dev)
+        rank_of = [0] * B_q
+        for rank, orig_q in enumerate(ord_q):
+            rank_of[orig_q] = rank
+
+        # Per-rollout depth mode and threshold (0=normal, -1=shallow thr=0.0, +1=deep thr=1.0)
+        dmode_roll = [0] * B
+        thr_roll = [float(thr)] * B
         for q in range(B_q):
-            for k in range(K):
-                next_tok[q * K + k] = tok0_q[q]
-    else:
-        z0 = _mask_topk(rows_lg0_q / temp_asst, top_k)
-        lsm0 = F.log_softmax(z0, -1)
-        tok0_qk = torch.multinomial(lsm0.exp().float(), K, replacement=True, generator=gen)  # (B_q, K)
-        # Optional counterfactual `[ASST]` mode exploration on the last `n_exp` rollouts of each prompt (vectorized, 0 syncs):
-        n_exp = min(max(0, int(explore_think)), max(0, K - 2))
-        if n_exp > 0:
-            n_free = K - n_exp
-            z0_no_th = z0.clone()
-            z0_no_th[:, THINK] = float("-inf")
-            p0_no_th = F.softmax(z0_no_th, -1).float()
-            alt_no_th = torch.multinomial(p0_no_th, n_exp, replacement=True, generator=gen)  # (B_q, n_exp)
-            free_th_q = (tok0_qk[:, :n_free] == THINK).sum(dim=1)  # (B_q,)
-            want_th = (free_th_q * 2 < n_free)[:, None]            # (B_q, 1)
-            th_ok = torch.isfinite(lsm0[:, THINK])[:, None]        # (B_q, 1)
-            th_fill = torch.full((B_q, n_exp), THINK, dtype=tok0_qk.dtype, device=dev)
-            tok0_qk[:, n_free:] = torch.where(want_th, torch.where(th_ok, th_fill, tok0_qk[:, n_free:]), alt_no_th)
-        lp0_qk = lsm0.gather(1, tok0_qk)
-        tok0_cpu = tok0_qk.to("cpu", non_blocking=True)
-        lp0_list = lp0_qk.tolist()
-        tok0_list = tok0_cpu.tolist()
-        for q in range(B_q):
-            for k in range(K):
-                i = q * K + k
-                next_tok[i] = tok0_list[q][k]
-                next_sampled[i] = True
-                next_temp[i] = float(temp_asst)
-                next_lp[i] = float(lp0_list[q][k])
+            base_i = q * K
+            for j in range(n_shallow):
+                dmode_roll[base_i + n_free + n_think + j] = -1
+                thr_roll[base_i + n_free + n_think + j] = 0.0
+            for j in range(n_deep):
+                dmode_roll[base_i + n_free + n_think + n_shallow + j] = 1
+                thr_roll[base_i + n_free + n_think + n_shallow + j] = 1.0
 
-    # Expand post-`[ASST]` state from `B_q` -> `B_q * K` (zero copy when K == 1!)
-    if K == 1:
-        state = st_q
-        active = list(ord_q)
-    else:
-        expand_idx = [rank_of[q] for q in range(B_q) for _ in range(K)]
-        state = _expand_state_indices(st_q, expand_idx, dev)
-        del st_q
-        active = list(range(B))
+        # Stage 2: Run ONE batched `[ASST]` step across all unique (prompt, depth_mode) rows.
+        next_tok = [PAD] * B
+        next_sampled = [False] * B
+        next_temp = [0.0] * B
+        next_lp = [0.0] * B
 
-    seqs = [list(prefs_q[i // K]) for i in range(B)]
-    sampled_flags = [[False] * len(seqs[i]) for i in range(B)]
-    sampled_temps = [[0.0] * len(seqs[i]) for i in range(B)]
-    sampled_lps = [[0.0] * len(seqs[i]) for i in range(B)]
-    done = [False] * B
-    in_think = [False] * B
-    think_n = [0] * B
-    gen_n = [0] * B
+        if n_depth == 0:
+            st_q["each"] = torch.zeros((B_q, 2), dtype=torch.long, device=dev)
+            logits0 = model.step(torch.full((B_q,), ASST, dtype=torch.long, device=dev), st_q, overlay=True, thr=thr, head=True)
+            asst_passes_rank = st_q.pop("each")[:, 0].tolist()
+            lg_dtype = torch.float64 if logits0.dtype == torch.float64 else torch.float32
+            ban_lg = ban.to(lg_dtype)
+            rows_lg0 = logits0.to(lg_dtype) + ban_lg
+            rank_t = torch.tensor(rank_of, dtype=torch.long, device=dev)
+            rows_lg0_q = rows_lg0.index_select(0, rank_t)  # canonical prompt order 0..B_q-1
 
-    # Stage 3: Vectorized autoregressive decoding with automatic compaction of finished rollouts.
-    for _ in range(max_gen + 1):
-        alive_pos = [pos_a for pos_a, i in enumerate(active) if not done[i]]
-        if not alive_pos:
-            break
-        n_dead = len(active) - len(alive_pos)
-        do_compact = (
-            (len(alive_pos) <= len(active) // 2 and len(active) >= 8)
-            if dev.type == "cuda"
-            else (n_dead >= 4 or (n_dead > 0 and len(alive_pos) <= len(active) // 2))
-        )
-        if do_compact and alive_pos:
-            _compact_state(state, alive_pos, dev)
-            active = [active[p] for p in alive_pos]
-
-        step_toks = [PAD] * len(active)
-        takers_pos = []
-        for pos_a, i in enumerate(active):
-            if done[i]:
-                continue
-            t_i = next_tok[i]
-            is_s = next_sampled[i]
-            tp_i = next_temp[i]
-            lp_i = next_lp[i]
-            gen_n[i] += 1
-            if gen_n[i] > max_gen:
-                t_i, is_s, tp_i, lp_i = EOT, False, 0.0, 0.0
-            elif in_think[i]:
-                if t_i == EOT:
-                    in_think[i] = False
-                elif t_i == END:
-                    in_think[i] = False
-                elif think_n[i] >= max_think:
-                    t_i, is_s, tp_i, lp_i = END, False, 0.0, 0.0
-                    in_think[i] = False
-                else:
-                    think_n[i] += 1
-            elif t_i == THINK:
-                in_think[i] = True
-                think_n[i] = 0
-            if t_i == EOT:
-                done[i] = True
+            if temp_asst <= 0.0:
+                tok0_q = rows_lg0_q.argmax(-1).tolist()
+                for q in range(B_q):
+                    for k in range(K):
+                        next_tok[q * K + k] = tok0_q[q]
             else:
-                takers_pos.append(pos_a)
-            step_toks[pos_a] = t_i
-            seqs[i].append(t_i)
-            sampled_flags[i].append(is_s)
-            sampled_temps[i].append(tp_i)
-            sampled_lps[i].append(lp_i)
+                z0 = _mask_topk(rows_lg0_q / temp_asst, top_k)
+                lsm0 = F.log_softmax(z0, -1)
+                tok0_qk = torch.multinomial(lsm0.exp().float(), K, replacement=True, generator=gen)  # (B_q, K)
+                if n_think > 0:
+                    # Mask THINK before `_mask_topk` so `top_k == 1` with `argmax == THINK` never yields all-`-inf` -> NaN
+                    r0_nt = rows_lg0_q.clone()
+                    r0_nt[:, THINK] = float("-inf")
+                    z0_no_th = _mask_topk(r0_nt / temp_asst, top_k)
+                    p0_no_th = F.softmax(torch.where(torch.isfinite(z0_no_th).any(-1, keepdim=True), z0_no_th, z0), -1).float()
+                    alt_no_th = torch.multinomial(p0_no_th, n_think, replacement=True, generator=gen)
+                    free_th_q = (tok0_qk[:, :n_free] == THINK).sum(dim=1)
+                    want_th = (free_th_q * 2 < n_free)[:, None]
+                    th_ok = torch.isfinite(lsm0[:, THINK])[:, None]
+                    th_fill = torch.full((B_q, n_think), THINK, dtype=tok0_qk.dtype, device=dev)
+                    tok0_qk[:, n_free:n_free + n_think] = torch.where(
+                        want_th, torch.where(th_ok, th_fill, tok0_qk[:, n_free:n_free + n_think]), alt_no_th,
+                    )
+                lp0_qk = lsm0.gather(1, tok0_qk)
+                tok0_cpu = tok0_qk.to("cpu", non_blocking=True)
+                lp0_list = lp0_qk.tolist()
+                tok0_list = tok0_cpu.tolist()
+                for q in range(B_q):
+                    for k in range(K):
+                        i = q * K + k
+                        next_tok[i] = tok0_list[q][k]
+                        next_sampled[i] = True
+                        next_temp[i] = float(temp_asst)
+                        next_lp[i] = float(lp0_list[q][k])
 
-        if not takers_pos:
-            break
-
-        head_arg = torch.tensor(takers_pos, dtype=torch.long, device=dev) if len(takers_pos) < len(active) else True
-        logits = model.step(torch.tensor(step_toks, dtype=torch.long, device=dev), state, overlay=True, thr=thr, head=head_arg)
-        rows_lg = logits.to(lg_dtype) + ban_lg
-        if temp <= 0.0:
-            tok_outs = rows_lg.argmax(-1).tolist()
-            for ri, pos_a in enumerate(takers_pos):
-                i = active[pos_a]
-                next_tok[i], next_sampled[i], next_temp[i], next_lp[i] = tok_outs[ri], False, 0.0, 0.0
+            if K == 1:
+                state = st_q
+                active = list(ord_q)
+                roll_passes = [asst_passes_rank[rank_of[q]] for q in range(B_q)]
+            else:
+                expand_idx = [rank_of[q] for q in range(B_q) for _ in range(K)]
+                state = _expand_state_indices(st_q, expand_idx, dev)
+                del st_q
+                active = list(range(B))
+                roll_passes = [asst_passes_rank[e] for e in expand_idx]
         else:
-            z = _mask_topk(rows_lg / temp, top_k)
-            lsm = F.log_softmax(z, -1)
-            probs_s = lsm.exp() if lsm.dtype == torch.float32 else lsm.exp().float()
-            tok_t = torch.multinomial(probs_s, 1, generator=gen)[:, 0]
-            lp_t = lsm.gather(1, tok_t[:, None])[:, 0]
-            tok_cpu = tok_t.to("cpu", non_blocking=True)
-            lp_outs = lp_t.tolist()
-            tok_outs = tok_cpu.tolist()
-            for ri, pos_a in enumerate(takers_pos):
-                i = active[pos_a]
-                next_tok[i] = tok_outs[ri]
-                next_sampled[i] = True
-                next_temp[i] = float(temp)
-                next_lp[i] = float(lp_outs[ri])
+            # Vectorized multi-depth `[ASST]` step: [normal(0..B_q-1), shallow?, deep?]
+            modes = [(0, float(thr))]
+            if n_shallow > 0:
+                modes.append((-1, 0.0))
+            if n_deep > 0:
+                modes.append((1, 1.0))
+            mode_to_slot = {m_id: idx_m for idx_m, (m_id, _) in enumerate(modes)}
+            M_modes = len(modes)
+            st_m = _expand_state_indices(st_q, [rank_of[q] for _ in range(M_modes) for q in range(B_q)], dev)
+            del st_q
+            thr_m = torch.tensor([tv for _, tv in modes for _ in range(B_q)], dtype=torch.float32, device=dev)
+            st_m["each"] = torch.zeros((M_modes * B_q, 2), dtype=torch.long, device=dev)
+            logits_m = model.step(
+                torch.full((M_modes * B_q,), ASST, dtype=torch.long, device=dev),
+                st_m, overlay=True, thr=thr_m, head=True,
+            )
+            asst_passes_m = st_m.pop("each")[:, 0].tolist()
+            lg_dtype = torch.float64 if logits_m.dtype == torch.float64 else torch.float32
+            ban_lg = ban.to(lg_dtype)
+            rows_lg_m = logits_m.to(lg_dtype) + ban_lg  # (M_modes * B_q, V)
+
+            def _sample_asst_slice(rows_lg_slice, n_cols, force_direct=False, n_think_sub=0):
+                z_s = _mask_topk(rows_lg_slice / temp_asst, top_k)
+                lsm_s = F.log_softmax(z_s, -1)
+                if force_direct:
+                    # Mask THINK before `_mask_topk` so `top_k == 1` never produces an all-`-inf` row
+                    r_nt = rows_lg_slice.clone()
+                    r_nt[:, THINK] = float("-inf")
+                    z_nt = _mask_topk(r_nt / temp_asst, top_k)
+                    p_nt = F.softmax(torch.where(torch.isfinite(z_nt).any(-1, keepdim=True), z_nt, z_s), -1).float()
+                    toks_s = torch.multinomial(p_nt, n_cols, replacement=True, generator=gen)
+                else:
+                    toks_s = torch.multinomial(lsm_s.exp().float(), n_cols, replacement=True, generator=gen)
+                    if n_think_sub > 0:
+                        nf = n_cols - n_think_sub
+                        r_nt = rows_lg_slice.clone()
+                        r_nt[:, THINK] = float("-inf")
+                        z_nt = _mask_topk(r_nt / temp_asst, top_k)
+                        p_nt = F.softmax(torch.where(torch.isfinite(z_nt).any(-1, keepdim=True), z_nt, z_s), -1).float()
+                        alt_nt = torch.multinomial(p_nt, n_think_sub, replacement=True, generator=gen)
+                        free_th = (toks_s[:, :nf] == THINK).sum(dim=1)
+                        want_th = (free_th * 2 < nf)[:, None]
+                        th_ok = torch.isfinite(lsm_s[:, THINK])[:, None]
+                        th_fill = torch.full((B_q, n_think_sub), THINK, dtype=toks_s.dtype, device=dev)
+                        toks_s[:, nf:] = torch.where(want_th, torch.where(th_ok, th_fill, toks_s[:, nf:]), alt_nt)
+                lps_s = lsm_s.gather(1, toks_s)
+                return toks_s.to("cpu").tolist(), lps_s.tolist()
+
+            n_norm = n_free + n_think
+            tok_norm, lp_norm = _sample_asst_slice(rows_lg_m[:B_q], n_norm, force_direct=False, n_think_sub=n_think)
+            tok_sh = lp_sh = tok_dp = lp_dp = None
+            if n_shallow > 0:
+                s_off = mode_to_slot[-1] * B_q
+                tok_sh, lp_sh = _sample_asst_slice(rows_lg_m[s_off:s_off + B_q], n_shallow, force_direct=(depth_mode == "direct"))
+            if n_deep > 0:
+                d_off = mode_to_slot[1] * B_q
+                tok_dp, lp_dp = _sample_asst_slice(rows_lg_m[d_off:d_off + B_q], n_deep, force_direct=(depth_mode == "direct"))
+
+            expand_idx = []
+            for q in range(B_q):
+                base_i = q * K
+                for k in range(n_norm):
+                    i = base_i + k
+                    next_tok[i], next_sampled[i], next_temp[i], next_lp[i] = tok_norm[q][k], True, float(temp_asst), float(lp_norm[q][k])
+                    expand_idx.append(mode_to_slot[0] * B_q + q)
+                for j in range(n_shallow):
+                    i = base_i + n_norm + j
+                    next_tok[i], next_sampled[i], next_temp[i], next_lp[i] = tok_sh[q][j], True, float(temp_asst), float(lp_sh[q][j])
+                    expand_idx.append(mode_to_slot[-1] * B_q + q)
+                for j in range(n_deep):
+                    i = base_i + n_norm + n_shallow + j
+                    next_tok[i], next_sampled[i], next_temp[i], next_lp[i] = tok_dp[q][j], True, float(temp_asst), float(lp_dp[q][j])
+                    expand_idx.append(mode_to_slot[1] * B_q + q)
+
+            state = _expand_state_indices(st_m, expand_idx, dev)
+            del st_m
+            active = list(range(B))
+            roll_passes = [asst_passes_m[e] for e in expand_idx]
+
+        roll_toks = [1] * B
+        state["each"] = torch.zeros((len(active), 2), dtype=torch.long, device=dev)
+
+        seqs = [list(prefs_q[i // K]) for i in range(B)]
+        sampled_flags = [[False] * len(seqs[i]) for i in range(B)]
+        sampled_temps = [[0.0] * len(seqs[i]) for i in range(B)]
+        sampled_lps = [[0.0] * len(seqs[i]) for i in range(B)]
+        done = [False] * B
+        in_think = [False] * B
+        think_n = [0] * B
+        gen_n = [0] * B
+
+        # Stage 3: Vectorized autoregressive decoding with automatic compaction of finished rollouts.
+        for _ in range(max_gen + 1):
+            alive_pos = [pos_a for pos_a, i in enumerate(active) if not done[i]]
+            if not alive_pos:
+                break
+            n_dead = len(active) - len(alive_pos)
+            do_compact = (
+                (len(alive_pos) <= len(active) // 2 and len(active) >= 8)
+                if dev.type == "cuda"
+                else (n_dead >= 4 or (n_dead > 0 and len(alive_pos) <= len(active) // 2))
+            )
+            if do_compact and alive_pos:
+                each_now = state.pop("each")
+                ep_l = each_now[:, 0].tolist()
+                et_l = each_now[:, 1].tolist()
+                for pos_a, i in enumerate(active):
+                    roll_passes[i] += ep_l[pos_a]
+                    roll_toks[i] += et_l[pos_a]
+                _compact_state(state, alive_pos, dev)
+                active = [active[p] for p in alive_pos]
+                state["each"] = torch.zeros((len(active), 2), dtype=torch.long, device=dev)
+
+            step_toks = [PAD] * len(active)
+            takers_pos = []
+            for pos_a, i in enumerate(active):
+                if done[i]:
+                    continue
+                t_i = next_tok[i]
+                is_s = next_sampled[i]
+                tp_i = next_temp[i]
+                lp_i = next_lp[i]
+                gen_n[i] += 1
+                if gen_n[i] > max_gen:
+                    t_i, is_s, tp_i, lp_i = EOT, False, 0.0, 0.0
+                elif in_think[i]:
+                    if t_i == EOT:
+                        in_think[i] = False
+                    elif t_i == END:
+                        in_think[i] = False
+                    elif think_n[i] >= max_think:
+                        t_i, is_s, tp_i, lp_i = END, False, 0.0, 0.0
+                        in_think[i] = False
+                    else:
+                        think_n[i] += 1
+                elif t_i == THINK:
+                    in_think[i] = True
+                    think_n[i] = 0
+                if t_i == EOT:
+                    done[i] = True
+                    # Feed PAD (not EOT) into `model.step` while sibling streams finish so finished rows never
+                    # run an extra 1-pass `EOT` step that skews `state["each"]` / `beta_pass`.
+                    step_toks[pos_a] = PAD
+                else:
+                    takers_pos.append(pos_a)
+                    step_toks[pos_a] = t_i
+                seqs[i].append(t_i)
+                sampled_flags[i].append(is_s)
+                sampled_temps[i].append(tp_i)
+                sampled_lps[i].append(lp_i)
+
+            if not takers_pos:
+                break
+
+            head_arg = torch.tensor(takers_pos, dtype=torch.long, device=dev) if len(takers_pos) < len(active) else True
+            # Use scalar `thr` whenever all surviving streams share one threshold (re-engages CUDA Graph fast path!).
+            active_thrs = [thr_roll[i] for i in active]
+            if all(t == active_thrs[0] for t in active_thrs):
+                step_thr = active_thrs[0]
+            else:
+                step_thr = torch.tensor(active_thrs, dtype=torch.float32, device=dev)
+            logits = model.step(torch.tensor(step_toks, dtype=torch.long, device=dev), state, overlay=True, thr=step_thr, head=head_arg)
+            rows_lg = logits.to(lg_dtype) + ban_lg
+            if temp <= 0.0:
+                tok_outs = rows_lg.argmax(-1).tolist()
+                for ri, pos_a in enumerate(takers_pos):
+                    i = active[pos_a]
+                    next_tok[i], next_sampled[i], next_temp[i], next_lp[i] = tok_outs[ri], False, 0.0, 0.0
+            else:
+                z = _mask_topk(rows_lg / temp, top_k)
+                lsm = F.log_softmax(z, -1)
+                probs_s = lsm.exp() if lsm.dtype == torch.float32 else lsm.exp().float()
+                tok_t = torch.multinomial(probs_s, 1, generator=gen)[:, 0]
+                lp_t = lsm.gather(1, tok_t[:, None])[:, 0]
+                tok_cpu = tok_t.to("cpu", non_blocking=True)
+                lp_outs = lp_t.tolist()
+                tok_outs = tok_cpu.tolist()
+                for ri, pos_a in enumerate(takers_pos):
+                    i = active[pos_a]
+                    next_tok[i] = tok_outs[ri]
+                    next_sampled[i] = True
+                    next_temp[i] = float(temp)
+                    next_lp[i] = float(lp_outs[ri])
+
+        if "each" in state:
+            each_now = state.pop("each")
+            ep_l = each_now[:, 0].tolist()
+            et_l = each_now[:, 1].tolist()
+            for pos_a, i in enumerate(active):
+                roll_passes[i] += ep_l[pos_a]
+                roll_toks[i] += et_l[pos_a]
+    finally:
+        c.cap = orig_cap
 
     # Pack sequences right-padded to a multiple of chunk (exact SLM.forward requirement)
     max_seq = max(len(s) for s in seqs)
@@ -1364,10 +1667,14 @@ def rollout_closed_loop(
     sampled_mask = torch.zeros((B, L), dtype=torch.bool)
     temp_map = torch.ones((B, L), dtype=torch.float64)
     old_logp = torch.zeros((B, L), dtype=torch.float64)
+    thr_map = torch.full((B, L), float(thr), dtype=torch.float32) if n_depth > 0 else None
 
     for i in range(B):
         s = seqs[i]
         idx[i, :len(s)] = torch.tensor(s, dtype=torch.long)
+        if thr_map is not None:
+            pref_len = len(prefs_q[i // K])
+            thr_map[i, pref_len - 1:] = thr_roll[i]
         for pos_y in range(1, len(s)):
             if sampled_flags[i][pos_y]:
                 sampled_mask[i, pos_y - 1] = True
@@ -1393,13 +1700,23 @@ def rollout_closed_loop(
             th_blocks, ans_str, unclosed, th_toks = _split_think_answer(gen_toks, tok)
             used_th = bool(th_blocks)
             ok = bool(prob.check_fn(ans_str, th_blocks))
+            rep = _has_think_repetition(th_blocks) if used_th else False
+            avg_p_i = roll_passes[i] / max(1, roll_toks[i])
             if ok:
-                pen = min(max_think_pen, beta_think * th_toks) + (unclosed_pen if unclosed else 0.0)
-                r_grp[k] = max(0.05, 1.0 - pen)
+                pen = (
+                    min(max_think_pen, beta_think * th_toks)
+                    + (unclosed_pen if unclosed else 0.0)
+                    + (rep_pen if rep else 0.0)
+                    + (min(0.15, beta_pass * max(0.0, avg_p_i - 1.0)) if beta_pass > 0.0 else 0.0)
+                )
+                bonus = (latent_bonus if (not used_th and latent_bonus > 0.0) else 0.0)
+                r_grp[k] = max(0.05, 1.0 - pen + bonus)
+            elif mc_format_bonus > 0.0 and prob.format_fn is not None and not rep and not unclosed and prob.format_fn(ans_str):
+                r_grp[k] = min(0.20, float(mc_format_bonus))
             else:
                 r_grp[k] = 0.0
             if collect_winners:
-                grp_meta.append((ok, used_th, unclosed, th_toks, th_blocks, ans_str))
+                grp_meta.append((ok, used_th, unclosed, th_toks, th_blocks, ans_str, rep))
             pk[0] += int(ok)
             pk[1] += 1
             pk[4] += int(used_th)
@@ -1410,6 +1727,18 @@ def rollout_closed_loop(
             st["used_think"] += int(used_th)
             st["think_toks"] += th_toks
             st["unclosed"] += int(unclosed)
+            st["roll_passes"] += roll_passes[i]
+            st["roll_toks"] += roll_toks[i]
+            if dmode_roll[i] < 0:
+                st["sh_n"] += 1
+                st["sh_ok"] += int(ok)
+                st["sh_passes"] += roll_passes[i]
+                st["sh_toks"] += roll_toks[i]
+            elif dmode_roll[i] > 0:
+                st["dp_n"] += 1
+                st["dp_ok"] += int(ok)
+                st["dp_passes"] += roll_passes[i]
+                st["dp_toks"] += roll_toks[i]
             if prob.want_think:
                 st["hard_n"] += 1
                 st["hard_th"] += int(used_th)
@@ -1425,9 +1754,13 @@ def rollout_closed_loop(
             # Capture the single best clean winning `<think>` rollout on non-trivial prompts (STaR self-distillation)
             grp_acc = sum(1 for m in grp_meta if m[0]) / max(1, K)
             best_w = None
-            for k, (ok, used_th, unclosed, th_toks, th_blocks, ans_str) in enumerate(grp_meta):
-                if ok and used_th and not unclosed and 6 <= th_toks <= max_think and float(a_grp[k].item()) > 0.05:
-                    cand = (float(r_grp[k].item()), -th_toks, k, th_blocks[0], ans_str, th_toks, float(a_grp[k].item()))
+            for k, (ok, used_th, unclosed, th_toks, th_blocks, ans_str, rep) in enumerate(grp_meta):
+                if (
+                    ok and used_th and not unclosed and not rep and not _has_dsl_leak(th_blocks)
+                    and 6 <= th_toks <= max_think and float(a_grp[k].item()) > 0.05
+                ):
+                    th_joined = " | ".join(th_blocks) if len(th_blocks) > 1 else th_blocks[0]
+                    cand = (float(r_grp[k].item()), -th_toks, k, th_joined, ans_str, th_toks, float(a_grp[k].item()))
                     if best_w is None or cand[:2] > best_w[:2]:
                         best_w = cand
             if best_w is not None:
@@ -1453,6 +1786,7 @@ def rollout_closed_loop(
         st["reward_sum"] += float(r_grp.sum().item())
 
     n_active = int((sampled_mask & (adv[:, None] != 0.0)).sum().item())
+    n_sampled = int(sampled_mask.sum().item())
     tr = ClosedTraj(
         idx=idx.to(dev),
         sampled_mask=sampled_mask.to(dev),
@@ -1460,8 +1794,11 @@ def rollout_closed_loop(
         old_logp=old_logp.to(dev),
         adv=adv.to(dev),
         rewards=rewards.to(dev),
+        thr_map=None if thr_map is None else thr_map.to(dev),
+        depth_mode=torch.tensor(dmode_roll, dtype=torch.int8, device=dev),
         K=K,
         n_active=n_active,
+        n_sampled=n_sampled,
     )
     return tr, {
         "prompts": int(st["prompts"]),
@@ -1476,11 +1813,32 @@ def rollout_closed_loop(
         "easy_acc": st["easy_ok"] / max(1, st["easy_n"]),
         "hard_th": st["hard_th"] / max(1, st["hard_n"]),
         "easy_th": st["easy_th"] / max(1, st["easy_n"]),
+        "sh_ok": int(st["sh_ok"]),
+        "sh_n": int(st["sh_n"]),
+        "dp_ok": int(st["dp_ok"]),
+        "dp_n": int(st["dp_n"]),
+        "avg_passes": float(st["roll_passes"]) / max(1, int(st["roll_toks"])),
+        "sh_avg_passes": float(st["sh_passes"]) / max(1, int(st["sh_toks"])),
+        "dp_avg_passes": float(st["dp_passes"]) / max(1, int(st["dp_toks"])),
         "seconds": time.time() - t0,
         "L": L,
         "per_kind": per_kind,
         "winners": winners,
     }
+
+
+def _score_hidden_logp(h_sel, y_sel, t_sel, table, ban, top_k=0, blk=1024):
+    """Chunked log-prob computation for selected hidden rows `h_sel (M, d)` -> `(M,)`."""
+    if len(y_sel) == 0:
+        return h_sel.new_zeros((0,), dtype=torch.float64 if table.dtype == torch.float64 else torch.float32)
+    lps = []
+    for s in range(0, len(y_sel), blk):
+        lg = F.linear(h_sel[s:s + blk], table)
+        z_raw = (lg if lg.dtype == torch.float64 else lg.float()) + ban.to(lg.dtype if lg.dtype == torch.float64 else torch.float32)
+        z = _mask_topk(z_raw / t_sel[s:s + blk, None].to(z_raw.dtype), top_k)
+        lsm = F.log_softmax(z, -1)
+        lps.append(lsm.gather(1, y_sel[s:s + blk, None])[:, 0])
+    return torch.cat(lps)
 
 
 def replay_tokens(model, tr, thr=0.5, top_k=0, cap=None):
@@ -1490,35 +1848,151 @@ def replay_tokens(model, tr, thr=0.5, top_k=0, cap=None):
     ban = make_ban(model, dev)
     ban[list(OPS)] = float("-inf")
 
-    h_final, info = model(tr.idx, thr=thr, head=False, cap=cap)
+    thr_arg = tr.thr_map.to(dev) if tr.thr_map is not None else thr
+    h_final, info = model(tr.idx, thr=thr_arg, head=False, cap=cap)
     table = info["table"]
-    out = torch.zeros((B, L), dtype=torch.float32, device=dev)
+    out = torch.zeros((B, L), dtype=torch.float64 if table.dtype == torch.float64 else torch.float32, device=dev)
     if not tr.sampled_mask.any():
         return out
     mb, mt = tr.sampled_mask.nonzero(as_tuple=True)
-    y = tr.idx[mb, mt + 1]
-    t_sel = tr.temp_map[mb, mt]
-    h_sel = h_final[mb, mt]
-
-    lps = []
-    blk = 1024
-    for s in range(0, len(mb), blk):
-        lg = F.linear(h_sel[s:s + blk], table)
-        z_raw = (lg if lg.dtype == torch.float64 else lg.float()) + ban.to(lg.dtype if lg.dtype == torch.float64 else torch.float32)
-        z = _mask_topk(z_raw / t_sel[s:s + blk, None].to(z_raw.dtype), top_k)
-        lsm = F.log_softmax(z, -1)
-        lps.append(lsm.gather(1, y[s:s + blk, None])[:, 0])
-    lp_cat = torch.cat(lps)
-    if lp_cat.dtype == torch.float64:
-        out = out.double()
+    lp_cat = _score_hidden_logp(h_final[mb, mt], tr.idx[mb, mt + 1], tr.temp_map[mb, mt], table, ban, top_k=top_k)
     return out.index_put((mb, mt), lp_cat)
+
+
+def replay_tokens_per_pass(model, tr, thr=0.5, top_k=0, cap=None, explore_mask=None):
+    """ONE parallel `SLM.forward(deep=True)` pass returning differentiable log-probs at EVERY pass `r`
+    that each sampled position ran (through `coda` via `_coda_kv` + `_coda_rows` when `c.coda > 0`) plus
+    differentiable `halt` logits `stop (R, B, L)`.
+
+    `cur` uses `top_k=top_k` (bit-exact match to `SLM.step()` rollout `old_logp` when `explore_mask is None`
+    and rollout was capped to `c.max_loops`); `pass_logp` uses uniform full-softmax (`top_k=0`) across ALL
+    passes `r = 0..R-1` so per-pass GRPO, per-pass KL, and PonderNet halt cost are always apples-to-apples
+    and finite even when `top_k > 0`."""
+    c, dev = model.c, tr.idx.device
+    B, L = tr.idx.shape
+    ban = make_ban(model, dev)
+    ban[list(OPS)] = float("-inf")
+    thr_arg = tr.thr_map.to(dev) if tr.thr_map is not None else thr
+    cis = rope(0, L, c.hd, dev)
+    eff_cap = c.max_loops if cap is None else min(int(cap), c.max_loops)
+
+    try:
+        out = model(
+            tr.idx, thr=thr_arg, deep=True, explore=explore_mask,
+            rest=(explore_mask is None), cis=cis, head=False, cap=eff_cap,
+        )
+    finally:
+        # Clear autograd-attached caches written by `SLM.forward(deep=True)` so prelude graph never leaks in VRAM.
+        if hasattr(model, "_x_pre"):
+            model._x_pre = None
+        if hasattr(model, "_xs_halt"):
+            model._xs_halt = None
+
+    run = Passes.read(out, c, far=None)
+    h, stop, ran, coda = run.h, run.stop, run.ran, run.coda
+    R = len(h)
+    table = run.table if run.table is not None else model.table()
+    lp_dtype = torch.float64 if table.dtype == torch.float64 else torch.float32
+
+    if explore_mask is None:
+        at = (ran.sum(0) - 1).clamp(min=0)
+        held = coda[1] if c.coda else None
+    else:
+        if c.coda:
+            held, at = model._coda_held(coda[0], coda[1], stop, ran, thr=thr_arg, where=True)
+        else:
+            cut = torch.logit(torch.as_tensor(thr_arg, dtype=torch.float32, device=dev))
+            fire = ran & (stop > cut)
+            first = fire.to(torch.uint8).argmax(0)
+            at = torch.where(fire.any(0), first, (ran.sum(0) - 1).clamp(min=0))
+            held = None
+
+    cur = torch.zeros((B, L), dtype=lp_dtype, device=dev)
+    pass_logp = torch.zeros((R, B, L), dtype=lp_dtype, device=dev)
+    pass_mask = ran & tr.sampled_mask[None]
+
+    if not tr.sampled_mask.any():
+        return PassReplay(cur=cur, pass_logp=pass_logp, pass_mask=pass_mask, stop=stop, ran=ran, at=at)
+
+    r_grid = torch.arange(R, device=dev)[:, None, None]
+    mid_mask = pass_mask & (r_grid != at[None])
+    has_mid = bool(mid_mask.any().item())
+
+    mb, mt = tr.sampled_mask.nonzero(as_tuple=True)
+    if c.coda:
+        xs = coda[0]
+        if has_mid:
+            out_held, kvs = model._coda_kv(held, cis)
+            h_final = model.norm(out_held)
+            mr, m_b, m_t = mid_mask.nonzero(as_tuple=True)
+            u_mid = xs[mr, m_b, m_t]
+            h_mid = model.norm(model._coda_rows(u_mid, kvs, cis, m_b, m_t, quick=False))
+        else:
+            h_final = model.norm(model._coda(held, cis))
+            mr = m_b = m_t = h_mid = None
+        h_fin_sel = h_final[mb, mt]
+    else:
+        h_fin_sel = h[at[mb, mt], mb, mt]
+        if has_mid:
+            mr, m_b, m_t = mid_mask.nonzero(as_tuple=True)
+            h_mid = h[mr, m_b, m_t]
+        else:
+            mr = m_b = m_t = h_mid = None
+
+    lp_fin = _score_hidden_logp(h_fin_sel, tr.idx[mb, mt + 1], tr.temp_map[mb, mt], table, ban, top_k=top_k)
+    cur = cur.index_put((mb, mt), lp_fin)
+    lp_fin_full = (
+        lp_fin if top_k <= 0
+        else _score_hidden_logp(h_fin_sel, tr.idx[mb, mt + 1], tr.temp_map[mb, mt], table, ban, top_k=0)
+    )
+    pass_logp = pass_logp.index_put((at[mb, mt], mb, mt), lp_fin_full)
+
+    if has_mid:
+        lp_mid = _score_hidden_logp(h_mid, tr.idx[m_b, m_t + 1], tr.temp_map[m_b, m_t], table, ban, top_k=0)
+        pass_logp = pass_logp.index_put((mr, m_b, m_t), lp_mid)
+
+    return PassReplay(cur=cur, pass_logp=pass_logp, pass_mask=pass_mask, stop=stop, ran=ran, at=at)
+
+
+def _schulman_k3_kl(ref_lp, cur_lp, kl_clip=2.0):
+    """C1-linearized Schulman k3 KL divergence elementwise on matching finite tensors."""
+    diff = (ref_lp.to(cur_lp.dtype) - cur_lp).clamp(-10.0, 10.0)
+    if kl_clip is not None and kl_clip > 0.0:
+        c_kl = float(kl_clip)
+        d_lo = diff.clamp(max=c_kl)
+        return (torch.exp(d_lo) - d_lo - 1.0) + (math.exp(c_kl) - 1.0) * (diff - d_lo)
+    return torch.exp(diff) - diff - 1.0
 
 
 def grpo_think_loss(
     model, tr, thr=0.5, top_k=0, clip_eps=0.2, kl_beta=0.04, kl_clip=2.0, on_policy=True, cap=None,
+    per_pass=False, pass_pg_weight=0.0, pass_kl_weight=0.0, halt_weight=0.0, halt_beta=0.02,
+    explore_mask=None,
 ):
-    """PPO/GRPO clipped surrogate + C1-linearized Schulman k3 KL penalty over closed-loop sampled tokens."""
-    cur = replay_tokens(model, tr, thr=thr, top_k=top_k, cap=cap)
+    """PPO/GRPO clipped surrogate + C1-linearized Schulman k3 KL over closed-loop rollouts.
+
+    Every loss term normalizes by global batch denominators stored on `tr` (`n_active`, `n_sampled`,
+    `n_mp_active`, `n_mid_kl`, `win_mp_adv_sum`) when populated, falling back to local micro-batch
+    denominators when `0` — guaranteeing exact micro-batch-size invariance across any `eff_micro`.
+
+    When `per_pass=True` (or any of `pass_pg_weight`, `pass_kl_weight`, `halt_weight` > 0):
+      - Runs `replay_tokens_per_pass` (`SLM.forward(deep=True)`) so EVERY pass `r` a sampled token ran
+        is scored through `coda` in ONE forward pass.
+      - `pass_pg_weight`: per-token-normalized GRPO surrogate on intermediate passes `r != at[b, t]`
+        (uses `tr.old_pass_logp` for PPO clipping when `not on_policy`).
+      - `pass_kl_weight`: per-pass Schulman k3 KL anchor against `tr.ref_pass_logp` (prevents pass-2+ drift).
+      - `halt_weight`: Rao-Blackwellized PonderNet halt loss (`slm.objectives._ponder`) on winning multi-pass
+        tokens (`adv > 0, passes >= 2`) using detached `-pass_logp + halt_beta * r`, training `halt` to stay
+        open when extra passes raise winning-token log-prob and stop early when pass 0 already suffices.
+    """
+    use_pp = bool(per_pass or pass_pg_weight > 0.0 or pass_kl_weight > 0.0 or halt_weight > 0.0)
+    if use_pp:
+        pr = replay_tokens_per_pass(model, tr, thr=thr, top_k=top_k, cap=cap, explore_mask=explore_mask)
+        cur = pr.cur
+    else:
+        pr = None
+        cur = replay_tokens(model, tr, thr=thr, top_k=top_k, cap=cap)
+
     adv_tok = tr.adv[:, None].expand_as(cur)
     active = tr.sampled_mask & (adv_tok != 0.0) & torch.isfinite(cur)
     denom = max(1, tr.n_active or int(active.sum().item()))
@@ -1540,19 +2014,85 @@ def grpo_think_loss(
     if kl_beta > 0.0 and tr.ref_logp is not None and tr.sampled_mask.any():
         sm = tr.sampled_mask & torch.isfinite(cur) & torch.isfinite(tr.ref_logp)
         if sm.any():
-            diff = (tr.ref_logp[sm].to(cur.dtype) - cur[sm]).clamp(-10.0, 10.0)
-            if kl_clip is not None and kl_clip > 0.0:
-                c_kl = float(kl_clip)
-                d_lo = diff.clamp(max=c_kl)
-                k3 = (torch.exp(d_lo) - d_lo - 1.0) + (math.exp(c_kl) - 1.0) * (diff - d_lo)
-            else:
-                k3 = torch.exp(diff) - diff - 1.0
-            kl = k3.mean()
+            denom_kl = max(1, tr.n_sampled or int(sm.sum().item()))
+            kl = _schulman_k3_kl(tr.ref_logp[sm], cur[sm], kl_clip=kl_clip).sum() / denom_kl
 
-    total = pg + kl_beta * kl
+    pg_pass = cur.new_zeros(())
+    kl_pass = cur.new_zeros(())
+    halt_loss = cur.new_zeros(())
+    multi_frac = 0.0
+    mean_passes = 1.0
+
+    if use_pp:
+        R = len(pr.pass_logp)
+        r_grid = torch.arange(R, device=cur.device)[:, None, None]
+        tok_passes = pr.pass_mask.sum(0)  # (B, L)
+        if tr.sampled_mask.any():
+            mean_passes = float(tok_passes[tr.sampled_mask].float().mean().item())
+            multi_frac = float((tok_passes[tr.sampled_mask] >= 2).float().mean().item())
+        mid_mask = pr.pass_mask & (r_grid != pr.at[None])
+
+        # 1. Per-pass auxiliary GRPO on intermediate passes (per-token normalized, global batch denominator)
+        if pass_pg_weight > 0.0:
+            mid_act = mid_mask & (adv_tok[None] != 0.0) & torch.isfinite(pr.pass_logp)
+            if mid_act.any():
+                n_mid_per_tok = mid_act.sum(0).clamp(min=1)  # (B, L)
+                n_mp_toks = int((mid_act.any(0)).sum().item())
+                denom_mp = max(1, tr.n_mp_active or n_mp_toks)
+                w_mid = (1.0 / n_mid_per_tok.to(cur.dtype))[None].expand_as(pr.pass_logp)[mid_act]
+                if on_policy or tr.old_pass_logp is None:
+                    old_m = pr.pass_logp.detach()[mid_act]
+                else:
+                    R_o = min(R, tr.old_pass_logp.shape[0])
+                    old_full = pr.pass_logp.detach().clone()
+                    old_full[:R_o] = tr.old_pass_logp[:R_o].to(cur.dtype)
+                    old_m = old_full[mid_act]
+                lr_m = (pr.pass_logp[mid_act] - old_m).clamp(-10.0, 10.0)
+                rat_m = torch.exp(lr_m)
+                a_m = adv_tok[None].expand_as(pr.pass_logp)[mid_act].to(cur.dtype)
+                s1_m = rat_m * a_m
+                s2_m = rat_m.clamp(1.0 - clip_eps, 1.0 + clip_eps) * a_m
+                pg_pass = -(torch.minimum(s1_m, s2_m) * w_mid).sum() / denom_mp
+
+        # 2. Per-pass KL anchor against frozen reference model's intermediate passes (global denominator)
+        if kl_beta > 0.0 and pass_kl_weight > 0.0 and tr.ref_pass_logp is not None and tr.ref_pass_mask is not None:
+            R_c = min(R, tr.ref_pass_logp.shape[0])
+            mid_kl = (
+                mid_mask[:R_c]
+                & tr.ref_pass_mask[:R_c]
+                & torch.isfinite(pr.pass_logp[:R_c])
+                & torch.isfinite(tr.ref_pass_logp[:R_c])
+            )
+            if mid_kl.any():
+                denom_mkl = max(1, tr.n_mid_kl or int(mid_kl.sum().item()))
+                kl_pass = _schulman_k3_kl(tr.ref_pass_logp[:R_c][mid_kl], pr.pass_logp[:R_c][mid_kl], kl_clip=kl_clip).sum() / denom_mkl
+
+        # 3. PonderNet halt supervision on winning multi-pass tokens (`adv > 0`, `passes >= 2`, global weight denom)
+        if halt_weight > 0.0 and R >= 2:
+            multi_win = (tok_passes >= 2) & (adv_tok > 0.0) & torch.isfinite(cur)
+            if multi_win.any():
+                w_raw = torch.where(multi_win, adv_tok.clamp(min=0.0).float(), 0.0)
+                denom_win = float(tr.win_mp_adv_sum) if tr.win_mp_adv_sum > 0.0 else float(w_raw.sum().item())
+                w_norm = w_raw / max(1e-6, denom_win)
+                plp_f = pr.pass_logp.detach().float()
+                cost = torch.where(torch.isfinite(plp_f), -plp_f + float(halt_beta) * r_grid.float(), 20.0).clamp(0.0, 30.0)
+                halt_loss = _ponder(wide(pr.stop), cost, pr.pass_mask, w_norm).to(cur.dtype)
+
+    total = (
+        pg
+        + pass_pg_weight * pg_pass
+        + kl_beta * (kl + pass_kl_weight * kl_pass)
+        + halt_weight * halt_loss
+    )
     return total, {
         "pg": float(pg.detach().item()),
+        "pg_pass": float(pg_pass.detach().item()),
         "kl": float(kl.detach().item()),
+        "kl_pass": float(kl_pass.detach().item()),
+        "halt": float(halt_loss.detach().item()),
         "clip_frac": clip_frac,
+        "multi_frac": multi_frac,
+        "mean_passes": mean_passes,
         "cur": cur.detach(),
+        "pass_logp": None if pr is None else pr.pass_logp.detach(),
     }

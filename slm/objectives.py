@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 
 from .head import HEAD, _Head
-from .layers import wide
+from .layers import block_mask_2chunk, wide
 from .tok import PAD
 
 
@@ -150,7 +150,9 @@ def said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, lstep):
     out = kvs = None
     if n[2] + n[3]:  # the coda over the held states and each block's keys|values of them, one run
         with torch.set_grad_enabled(quick and bool(n[0] + n[2])):
-            out, kvs = (model.quick_coda_kv if quick and model.quick_coda_kv else model._coda_kv)(held, cis)
+            use_qck = quick and model.quick_coda_kv is not None
+            bm_c = block_mask_2chunk(held.shape[1], model.c.chunk, held.device) if use_qck else None
+            out, kvs = model.quick_coda_kv(held, cis, bm_c) if use_qck else model._coda_kv(held, cis)
         with torch.set_grad_enabled(quick and bool(n[2])):
             out = model.norm(out).to(hs.dtype).flatten(0, 1)  # (B * T, d)
     elif n[0] + n[1]:  # (no row's pass is the one its token is held at, which is rare: the keys|values alone, the last block not run)

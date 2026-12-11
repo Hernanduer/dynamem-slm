@@ -168,9 +168,9 @@ def nearby_sdot_h2(idx: torch.Tensor, val: torch.Tensor, widx: torch.Tensor, wva
     return _nearby_sdot_h2(idx, val, widx, wval, weigh)
 
 
-BUCKETS = (16, 32, 64, 128)
-BUCKET_E = {16: 64, 32: 128, 64: 256, 128: 512}
-K_MAX = max(BUCKETS) + 1  # +1 dummy sink row at index K_b
+BUCKETS = (15, 31, 63, 127)
+BUCKET_E = {15: 64, 31: 128, 63: 256, 127: 512}
+K_MAX = max(BUCKETS) + 1  # +1 dummy sink row at index K_b -> kp in (16, 32, 64, 128), 16-aligned for Blackwell cuBLASLt
 E_MAX = max(BUCKET_E.values())
 
 
@@ -326,7 +326,7 @@ class BeyondCGPool:
         self._compiled_a = self._compiled_b = None
         self.active_seg_id = -1
 
-    def _part_a(self, xk, sk, phk, on, lift, ck, sees, wi, wj, ww, weigh, err, widx, wval, xak, v0k, *rest):
+    def _part_a(self, xk, sk, phk, on, lift, ck, sees, wi, wj, ww, tlim, bounds, wj32, ww32, weigh, err, widx, wval, xak, v0k, *rest):
         from .memory import nearby_rows_scatter_heads
         m = self.m
         n_loop = len(m.loop)
@@ -336,7 +336,7 @@ class BeyondCGPool:
         xk_in = xk if xak is None else xk + xak
         xk_in = xk_in + torch.where(on[:, None], m._mhc_read_2d(hnk, sk), 0).to(xk.dtype)
         xk_in = xk_in + torch.where(on[:, None], m._ares_read_2d(hnk, phk, None), 0).to(xk.dtype)
-        out_b = m._rows_blocks(xk_in, lift, ck, wins, sees, wi, wj, ww, on, v0k, midk)
+        out_b = m._rows_blocks(xk_in, lift, ck, wins, sees, wi, wj, ww, on, v0k, midk, r_meta=(tlim, bounds, wj32, ww32))
         y, new_midk = out_b if midk is not None else (out_b, [])
         h_m, _, z = m.mem.query_heads(y[None])
         z_idx, z_val = z[0][0], z[1][0]
@@ -395,6 +395,11 @@ class BeyondCGPool:
             wi=torch.zeros((E_MAX,), dtype=torch.long, device=dev),
             wj=torch.zeros((E_MAX,), dtype=torch.long, device=dev),
             ww=torch.zeros((E_MAX,), dtype=torch.long, device=dev),
+            tlim=torch.zeros((K_MAX,), dtype=torch.int32, device=dev),
+            bounds=torch.zeros((K_MAX + 1,), dtype=torch.int32, device=dev),
+            wj32=torch.zeros((E_MAX,), dtype=torch.int32, device=dev),
+            ww32=torch.zeros((E_MAX,), dtype=torch.int32, device=dev),
+            arange_kp=torch.arange(K_MAX + 1, dtype=torch.long, device=dev),
             weigh=torch.zeros((K_MAX, C), dtype=sample["weigh"].dtype, device=dev),
             err=torch.zeros((K_MAX, C, dv), dtype=edt, device=dev),
             widx=torch.zeros((K_MAX, C, A), dtype=sample["widx"].dtype, device=dev),
@@ -477,6 +482,8 @@ class BeyondCGPool:
         lift_l = leaf(sb["lift"])
         ck_s, sees_s = sb["ck"][:kp], sb["sees"][:kp]
         wi_s, wj_s, ww_s = sb["wi"][:eb], sb["wj"][:eb], sb["ww"][:eb]
+        tlim_s, bounds_s = sb["tlim"][:kp], sb["bounds"][:kp + 1]
+        wj32_s, ww32_s = sb["wj32"][:eb], sb["ww32"][:eb]
         weigh_s, err_l, widx_s, wval_l = sb["weigh"][:kp], leaf(sb["err"][:kp]), sb["widx"][:kp], leaf(sb["wval"][:kp])
         xak_l = leaf(sb["xak"][:kp])
         v0k_buf = torch.zeros((1, g_h, kp, hd_h), dtype=vdt, device=dev)
@@ -487,6 +494,10 @@ class BeyondCGPool:
         wi_s.fill_(kb)
         wj_s.fill_(kb)
         ww_s.copy_(torch.arange(eb, device=dev))
+        tlim_s.zero_()
+        bounds_s.zero_()
+        wj32_s.zero_()
+        ww32_s.zero_()
         sees_s.zero_()
         sees_s[:, :, :, 0] = True
         on_s.zero_()
@@ -501,7 +512,7 @@ class BeyondCGPool:
         if self.all_params is None:
             cand_p = [p for p in self.m.parameters() if p.requires_grad]
             with ac():
-                oa = self._part_a(xk_l, sk_l, phk_l, on_s, lift_l, ck_s, sees_s, wi_s, wj_s, ww_s, weigh_s, err_l, widx_s, wval_l, xak_l, v0k_l, *wins_l, *midk_l)
+                oa = self._part_a(xk_l, sk_l, phk_l, on_s, lift_l, ck_s, sees_s, wi_s, wj_s, ww_s, tlim_s, bounds_s, wj32_s, ww32_s, weigh_s, err_l, widx_s, wval_l, xak_l, v0k_l, *wins_l, *midk_l)
                 a_diff = [oa[0], oa[1], oa[3], oa[4], oa[5], oa[6], *oa[7:]]
                 ga_all = torch.autograd.grad(a_diff, cand_p, [torch.ones_like(t) for t in a_diff], allow_unused=True)
                 self.a_params = [p for p, g in zip(cand_p, ga_all) if g is not None]
@@ -527,7 +538,7 @@ class BeyondCGPool:
                     self._compiled_a = torch.compile(self._part_a, fullgraph=True, dynamic=True)
                     self._compiled_b = torch.compile(self._part_b, fullgraph=True, dynamic=True)
                 fn_a, fn_b = self._compiled_a, self._compiled_b
-                for td in (xk_l, wi_s, wj_s, ww_s, weigh_s, err_l, widx_s, wval_l, xk_bl):
+                for td in (xk_l, wi_s, wj_s, ww_s, tlim_s, bounds_s, wj32_s, ww32_s, weigh_s, err_l, widx_s, wval_l, xk_bl):
                     torch._dynamo.maybe_mark_dynamic(td, 0)
                 for w_ in wins_l:
                     torch._dynamo.mark_static(w_, 1)
@@ -548,7 +559,7 @@ class BeyondCGPool:
         with torch.cuda.stream(s):
             for _ in range(3):
                 with ac():
-                    oa = fn_a(xk_l, sk_l, phk_l, on_s, lift_l, ck_s, sees_s, wi_s, wj_s, ww_s, weigh_s, err_l, widx_s, wval_l, xak_l, v0k_l, *wins_l, *midk_l)
+                    oa = fn_a(xk_l, sk_l, phk_l, on_s, lift_l, ck_s, sees_s, wi_s, wj_s, ww_s, tlim_s, bounds_s, wj32_s, ww32_s, weigh_s, err_l, widx_s, wval_l, xak_l, v0k_l, *wins_l, *midk_l)
                     ga = torch.autograd.grad([oa[0], oa[1], oa[3], oa[4], oa[5], oa[6], *oa[7:]], a_targets, a_gouts, allow_unused=True)
                     ob = fn_b(xk_bl, sk_bl, phk_bl, on_s, back_l, got_l, gd_s, y_l, hm_l, nb_l, hnk_l, xkin_l)
                     gb = torch.autograd.grad(ob, b_targets, b_gouts, allow_unused=True)
@@ -565,7 +576,7 @@ class BeyondCGPool:
         ga_bwd = torch.cuda.CUDAGraph()
         with torch.cuda.graph(ga_fwd, pool=self.pool, stream=s):
             with ac():
-                oa = fn_a(xk_l, sk_l, phk_l, on_s, lift_l, ck_s, sees_s, wi_s, wj_s, ww_s, weigh_s, err_l, widx_s, wval_l, xak_l, v0k_l, *wins_l, *midk_l)
+                oa = fn_a(xk_l, sk_l, phk_l, on_s, lift_l, ck_s, sees_s, wi_s, wj_s, ww_s, tlim_s, bounds_s, wj32_s, ww32_s, weigh_s, err_l, widx_s, wval_l, xak_l, v0k_l, *wins_l, *midk_l)
             with torch.no_grad():
                 sb["y"][:kp].copy_(oa[0]); sb["h_m"][:kp].copy_(oa[1])
                 sb["z_idx"][:kp].copy_(oa[2]); sb["z_val"][:kp].copy_(oa[3])
@@ -647,11 +658,20 @@ class BeyondCGPool:
                 sb["lift"].copy_(lift)
             sb["ck"][:K].copy_(ck); sb["ck"][K:kp].zero_()
             sb["sees"][:K].copy_(sees)
+            sb["tlim"][:K].copy_(sees[:, 0, 0].sum(-1, dtype=torch.int32).clamp(min=1) - 1)
             if K < kp:
                 sb["sees"][K:kp].zero_()
                 sb["sees"][K:kp, :, :, 0] = True
+                sb["tlim"][K:kp].zero_()
             if E:
                 sb["wi"][:E].copy_(wi); sb["wj"][:E].copy_(wj); sb["ww"][:E].copy_(ww)
+                sb["bounds"][:K + 1].copy_(torch.searchsorted(wi, sb["arange_kp"][:K + 1]).to(torch.int32))
+                if K < kp:
+                    sb["bounds"][K + 1:kp + 1].fill_(E)
+                sb["wj32"][:E].copy_(wj.to(torch.int32))
+                sb["ww32"][:E].copy_(ww.to(torch.int32))
+            else:
+                sb["bounds"][:kp + 1].zero_()
             if E < eb:
                 sb["wi"][E:eb].fill_(kb); sb["wj"][E:eb].fill_(kb)
                 sb["ww"][E:eb].copy_(sb["arange_e"][:eb - E])

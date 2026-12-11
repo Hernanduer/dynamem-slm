@@ -14,6 +14,7 @@ import triton.language as tl
 def _soft_inplace_kernel(
     logits_ptr, yb_ptr, tb_ptr, cb_ptr, ce_ptr, tot_ptr,
     stride_m, ls, zloss, V: tl.constexpr, BLOCK_V: tl.constexpr, FOLD: tl.constexpr,
+    HAS_LS: tl.constexpr, HAS_ZLOSS: tl.constexpr,
 ):
     row = tl.program_id(0)
     row_ptr = logits_ptr + row * stride_m
@@ -27,18 +28,26 @@ def _soft_inplace_kernel(
     acc = 0.0
     l_sum = 0.0
     offs = tl.arange(0, BLOCK_V)
+    LOG2E: tl.constexpr = 1.4426950408889634
+    LN2: tl.constexpr = 0.6931471805599453
     for v0 in range(0, V, BLOCK_V):
         cols = v0 + offs
         mask = cols < V
         x = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
         tm = tl.max(x, axis=0)
         nm = tl.maximum(m, tm)
-        acc = acc * tl.exp(m - nm) + tl.sum(tl.where(mask, tl.exp(x - nm), 0.0), axis=0)
-        l_sum += tl.sum(tl.where(mask, x, 0.0), axis=0)
+        acc = acc * tl.math.exp2((m - nm) * LOG2E) + tl.sum(tl.where(mask, tl.math.exp2((x - nm) * LOG2E), 0.0), axis=0)
+        if HAS_LS:
+            l_sum += tl.sum(tl.where(mask, x, 0.0), axis=0)
         m = nm
-    lse = m + tl.log(acc)
+    lse = m + tl.math.log2(acc) * LN2
     tl.store(ce_ptr + row, lse - ly)
-    tl.store(tot_ptr + row, (lse - (1.0 - ls) * lt - ls * (l_sum / V) + zloss * lse * lse) * cb)
+    loss_r = lse - lt
+    if HAS_LS:
+        loss_r = lse - (1.0 - ls) * lt - ls * (l_sum / V)
+    if HAS_ZLOSS:
+        loss_r = loss_r + zloss * lse * lse
+    tl.store(tot_ptr + row, loss_r * cb)
     # Wait for every warp's read of row_ptr[yb/tb] before any warp overwrites row_ptr in-place.
     tl.debug_barrier()
 
@@ -48,15 +57,19 @@ def _soft_inplace_kernel(
             cols = v0 + offs
             tl.store(row_ptr + cols, z, mask=cols < V)
     else:
-        ls_v = ls / V
-        one_minus = 1.0 - ls + ls_v
-        p_scale = 1.0 + 2.0 * zloss * lse
+        ls_v = ls / V if HAS_LS else 0.0
+        one_minus = (1.0 - ls + ls_v) if HAS_LS else 1.0
+        p_scale = (1.0 + 2.0 * zloss * lse) if HAS_ZLOSS else 1.0
+        lse_l2 = lse * LOG2E
         for v0 in range(0, V, BLOCK_V):
             cols = v0 + offs
             mask = cols < V
             x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-            p = tl.exp(x - lse) * p_scale
-            g = tl.where(cols == tb, p - one_minus, p - ls_v)
+            p = tl.math.exp2(x * LOG2E - lse_l2) * p_scale
+            if HAS_LS:
+                g = tl.where(cols == tb, p - one_minus, p - ls_v)
+            else:
+                g = tl.where(cols == tb, p - 1.0, p)
             if FOLD:
                 g = g * cb
             tl.store(row_ptr + cols, g.to(logits_ptr.dtype.element_ty), mask=mask)
@@ -76,15 +89,17 @@ def _ce_only_kernel(
     m = -float("inf")
     acc = 0.0
     offs = tl.arange(0, BLOCK_V)
+    LOG2E: tl.constexpr = 1.4426950408889634
+    LN2: tl.constexpr = 0.6931471805599453
     for v0 in range(0, V, BLOCK_V):
         cols = v0 + offs
         mask = cols < V
         x = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
         tm = tl.max(x, axis=0)
         nm = tl.maximum(m, tm)
-        acc = acc * tl.exp(m - nm) + tl.sum(tl.where(mask, tl.exp(x - nm), 0.0), axis=0)
+        acc = acc * tl.math.exp2((m - nm) * LOG2E) + tl.sum(tl.where(mask, tl.math.exp2((x - nm) * LOG2E), 0.0), axis=0)
         m = nm
-    lse = m + tl.log(acc)
+    lse = m + tl.math.log2(acc) * LN2
     ly = tl.load(row_ptr + yb).to(tl.float32)
     lt = tl.load(row_ptr + tb).to(tl.float32)
     tl.store(ce_ptr + row, lse - ly)
@@ -108,7 +123,8 @@ def soft_inplace(logits: torch.Tensor, yb: torch.Tensor, tb: torch.Tensor, cb: t
         block_v, warps = _block_cfg(V)
         _soft_inplace_kernel[(M,)](
             logits, yb.reshape(-1), tb.reshape(-1), cb.reshape(-1), ce, tot_r,
-            logits.stride(0), float(ls), float(zloss), V=V, BLOCK_V=block_v, FOLD=fold, num_warps=warps,
+            logits.stride(0), float(ls), float(zloss), V=V, BLOCK_V=block_v, FOLD=fold,
+            HAS_LS=(ls > 0.0), HAS_ZLOSS=(zloss > 0.0), num_warps=warps,
         )
     return ce, (tot_r.sum() if return_sum else None), logits
 

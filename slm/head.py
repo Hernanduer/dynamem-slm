@@ -81,7 +81,7 @@ SOFT = {"fn": _soft, "ce": _ce}  # `compile_conv` puts the compiled functions he
 # review's T7). block: rows scored at a time (8192: a block's logits and their gradient are 145 MB at 4,432 words, more than the
 # RTX 4080's 64 MB L2 cache). fold: each row's coefficient is taken into the gradient inside `_soft` (one multiply, in 32 bits,
 # before the 16-bit cast) where it was taken three times after it on the products' sides: the same numbers to rounding.
-HEAD = {"block": 2048, "fold": True}
+HEAD = {"block": 1536, "fold": True}
 
 
 class _Head(torch.autograd.Function):

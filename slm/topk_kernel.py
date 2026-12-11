@@ -159,3 +159,106 @@ def top_tiled_bf16(q: torch.Tensor, R: torch.Tensor, k: int, block: int = 4096):
     Rt = (R if R.dtype == torch.bfloat16 else R.to(torch.bfloat16)).t()
     v, i = _top_tiled_bf16_op(q2, Rt, k, block)
     return v.view(*lead, k), i.view(*lead, k)
+
+
+@triton.jit
+def _topk_4hist_fp32_kernel(
+    sc_ptr, top_v_ptr, top_i_ptr, stride_n,
+    K_COLS: tl.constexpr, K_OUT: tl.constexpr, G: tl.constexpr, K_PAD: tl.constexpr,
+):
+    """Exact single-CTA 4-pass 256-bin histogram + 2D hierarchical scan top-k for FP32 scores.
+    3-4x faster than PyTorch `sbtopk::gatherTopK<float>` during FP32 decode/RLVR rollouts."""
+    M: tl.constexpr = K_COLS // G
+    row = tl.program_id(0)
+    base_ptr = sc_ptr + row * stride_n
+    offs = tl.arange(0, K_COLS)
+    bits = tl.load(base_ptr + offs).to(tl.uint32, bitcast=True)
+    bits = tl.where(bits == 0x80000000, tl.full([K_COLS], 0, tl.uint32), bits)
+    ordered = tl.where((bits >> 31) != 0, ~bits, bits | 0x80000000)
+
+    bins256 = tl.arange(0, 256)
+    h3 = tl.histogram((255 - ((ordered >> 24) & 0xFF)).to(tl.int32), 256)
+    cs3 = tl.cumsum(h3, axis=0)
+    b3 = tl.sum((cs3 < K_OUT).to(tl.int32), axis=0)
+    n_gt = tl.sum(tl.where(bins256 < b3, h3, 0), axis=0)
+    v3 = (255 - b3).to(tl.uint32)
+    in_b = (ordered >> 24) == v3
+
+    h2 = tl.histogram((255 - ((ordered >> 16) & 0xFF)).to(tl.int32), 256, mask=in_b)
+    cs2 = tl.cumsum(h2, axis=0)
+    b2 = tl.sum((cs2 < (K_OUT - n_gt)).to(tl.int32), axis=0)
+    n_gt += tl.sum(tl.where(bins256 < b2, h2, 0), axis=0)
+    v2 = (255 - b2).to(tl.uint32)
+    in_b = in_b & (((ordered >> 16) & 0xFF) == v2)
+
+    h1 = tl.histogram((255 - ((ordered >> 8) & 0xFF)).to(tl.int32), 256, mask=in_b)
+    cs1 = tl.cumsum(h1, axis=0)
+    b1 = tl.sum((cs1 < (K_OUT - n_gt)).to(tl.int32), axis=0)
+    n_gt += tl.sum(tl.where(bins256 < b1, h1, 0), axis=0)
+    v1 = (255 - b1).to(tl.uint32)
+    in_b = in_b & (((ordered >> 8) & 0xFF) == v1)
+
+    h0 = tl.histogram((255 - (ordered & 0xFF)).to(tl.int32), 256, mask=in_b)
+    cs0 = tl.cumsum(h0, axis=0)
+    b0 = tl.sum((cs0 < (K_OUT - n_gt)).to(tl.int32), axis=0)
+    n_gt += tl.sum(tl.where(bins256 < b0, h0, 0), axis=0)
+    v0 = (255 - b0).to(tl.uint32)
+
+    thr = (v3 << 24) | (v2 << 16) | (v1 << 8) | v0
+    need_eq = K_OUT - n_gt
+    ord2 = tl.reshape(ordered, (M, G))
+    is_gt = ord2 > thr
+    is_eq = ord2 == thr
+    packed = (is_gt.to(tl.int32) << 16) | is_eq.to(tl.int32)
+    row_tot = tl.sum(packed, axis=1)
+    row_base = tl.cumsum(row_tot, axis=0) - row_tot
+    pc = row_base[:, None] + tl.cumsum(packed, axis=1)
+    gt_rank = pc >> 16
+    eq_rank = pc & 0xFFFF
+    take = is_gt | (is_eq & (eq_rank <= need_eq))
+    is_last = is_eq & (eq_rank == need_eq)
+    slot = tl.where(is_last, K_OUT - 1, gt_rank + tl.minimum(eq_rank, need_eq - 1) - 1)
+    offs2 = tl.arange(0, M)[:, None] * G + tl.arange(0, G)[None, :]
+    tl.store(top_i_ptr + row * K_OUT + slot, offs2.to(tl.int32), mask=take, cache_modifier=".cg")
+    _ = tl.inline_asm_elementwise("membar.cta; mov.u32 $0, 0;", "=r", [], dtype=tl.int32, is_pure=False, pack=1)
+    tl.debug_barrier()
+    r = tl.arange(0, K_PAD)
+    km = r < K_OUT
+    idx = tl.load(top_i_ptr + row * K_OUT + r, mask=km, other=0, cache_modifier=".cg")
+    val = tl.load(base_ptr + idx, mask=km, other=0.0)
+    tl.store(top_v_ptr + row * K_OUT + r, val, mask=km)
+
+
+@torch.library.custom_op("slm::topk_fp32_i32", mutates_args=())
+def _topk_fp32_op(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    N, K = scores.shape
+    top_v = torch.empty((N, k), dtype=scores.dtype, device=scores.device)
+    top_i = torch.empty((N, k), dtype=torch.int32, device=scores.device)
+    if N == 0:
+        return top_v, top_i
+    k_pad = 32 if k <= 32 else 64
+    warps = 8 if K >= 8192 else 4
+    _topk_4hist_fp32_kernel[(N,)](scores, top_v, top_i, scores.stride(0), K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, num_warps=warps)
+    return top_v, top_i
+
+
+@_topk_fp32_op.register_fake
+def _(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    N = scores.shape[0]
+    return scores.new_empty((N, k)), scores.new_empty((N, k), dtype=torch.int32)
+
+
+def can_triton_topk_fp32(scores: torch.Tensor, k: int) -> bool:
+    K = scores.shape[-1]
+    # Single-CTA 4-pass histogram beats PyTorch sbtopk on small-N decode (N <= 512);
+    # for large-N prefill (e.g. B=128, L=256 -> N=32,768), PyTorch gatherTopK is faster.
+    return (scores.is_cuda and scores.dtype == torch.float32 and 0 < k <= 64
+            and K in (1024, 2048, 4096, 8192) and scores.stride(-1) == 1
+            and (scores.numel() // K) <= 512)
+
+
+def topk_fp32(scores: torch.Tensor, k: int):
+    lead = scores.shape[:-1]
+    s2 = scores.reshape(-1, scores.shape[-1]).contiguous()
+    v, i = _topk_fp32_op(s2, k)
+    return v.view(*lead, k), i.view(*lead, k)

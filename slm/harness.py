@@ -508,7 +508,7 @@ def _view_slice(x, a, b):
     return x
 
 
-def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False):
+def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr=0.5):
     """Prefill variable-length prompts in sorted contiguous zero-copy suffix views, then pack into a single
     ragged per-stream-`pos` state so ALL `B` streams enter their final queued token (`[ASST]`) in lockstep!
     Mutates `state` in place (reordering internal rows into ascending-length `order`) and returns `order`
@@ -567,7 +567,7 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False):
             lex_prev_before = st_act.get("lex_prev")
             took = model.prefill(toks_t, st_act, overlay) if model.c.fed_once else 0
             for j in range(took, delta):
-                model.step(toks_t[:, j], st_act, overlay, thr=0.5, head=False)
+                model.step(toks_t[:, j], st_act, overlay, thr=thr, head=False)
             tot_passes = tot_passes + (st_act["passes"] - p0)
             tot_tokens = tot_tokens + (st_act["tokens"] - t0)
             done_toks = target_len

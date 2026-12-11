@@ -21,6 +21,7 @@ from slm.rlvr_think import (
     freeze_think_rlvr_base,
     grpo_think_loss,
     replay_tokens,
+    replay_tokens_per_pass,
     rollout_closed_loop,
 )
 from slm.tok import END, EOT, THINK, Vocab
@@ -213,10 +214,314 @@ def test_general_verifiers_and_pool():
     assert not mc_chk("I have nerve pain; I have other head glands.", [])
     assert not mc_chk("I have nerve pain " + "extra " * 20, [])
 
-    # 100% context-grounded pool must exclude closed-book `sci_cs_mc` trivia
+    # 100% context-grounded pool must exclude closed-book `sci_cs_mc` trivia and include `compound_mc`
     gr_pool = ThinkTaskPool(tok, mode="grounded", hard_p=0.5)
     assert len(gr_pool.sci_cs_mc) == 0
     gr_probs = gr_pool.sample(250, seed=101)
     gr_kinds = {p.kind for p in gr_probs}
     assert "sci_cs_mc" not in gr_kinds
-    assert {"read_mc", "hotpot_qa", "logic_mc", "folio_tr", "world_track", "fast_path"} <= gr_kinds
+    assert {"read_mc", "hotpot_qa", "logic_mc", "folio_tr", "world_track", "compound_mc", "fast_path"} <= gr_kinds
+
+    # Anti-repetition, DSL leak guards, and compound_mc SFT/format cold-start
+    from slm.rlvr_think import _has_dsl_leak, _has_think_repetition, compound_mc_sft_conv
+    from slm.data import as_tensor
+    assert _has_think_repetition(["The conclusion is False. The conclusion is False."])
+    assert _has_think_repetition(["Go to W (left). Go to Y (right). Go to W (left). Go to Y (right). Go to W (left)."])
+    assert not _has_think_repetition(["From Alice, we reach Bob as son. From Bob, we reach Cara as sister, giving daughter."])
+    assert _has_dsl_leak(["A -> B => C"])
+    assert not _has_dsl_leak(["Start at A at (0, 0). From A, go to B (right: 1, 0) at (1, 0)."])
+
+    cmp_prob = gr_pool._compound_mc(random.Random(7))
+    assert cmp_prob.format_fn is not None
+    opts_tail = cmp_prob.prompt.split("which one: ", 1)[1].rstrip("?")
+    opt0, rest_o = opts_tail.split("; ", 1)
+    assert cmp_prob.format_fn(opt0)
+    assert not cmp_prob.format_fn(opt0.split(",")[0])  # truncated half-option rejected!
+    cconv = compound_mc_sft_conv(random.Random(7), 1024, tok)
+    assert len(cconv.turns) >= 2
+    batch_c, _, _ = as_tensor([cconv], 1024, 512, 1)
+    assert batch_c.shape[0] == 1 and batch_c.shape[-1] == 1024
+
+
+def test_explore_depth_rollout_and_per_pass_replay_exact_fp64():
+    """Counterfactual `explore_depth` (shallow thr=0.0 vs deep thr=1.0 starting at `[ASST]`) and
+    `replay_tokens_per_pass` (`SLM.forward(deep=True)` + `_coda_rows`) must match `SLM.step()` rollout
+    `old_logp` to <1e-8 in fp64 across base, full-feature, and no-coda models."""
+    for full, coda in ((False, 1), (True, 1), (False, 0)):
+        m = _tiny_model(double=True, seed=31 + int(full) + 2 * coda, full=full)
+        if coda == 0:
+            kw = dict(
+                d=48, n_head=4, kv_heads=2, head=12, mlp=96, n_pre=1, n_loop=2, coda=0,
+                chunk=32, max_loops=3, dk=24, dv=16, expand=64, active=4,
+                feed=True, slots=2, point=16, nowhere=True, fed_once=True,
+                halt_best=True, halt_delta=True,
+            )
+            torch.manual_seed(41)
+            m = SLM(Config(**kw)).double().eval()
+        with torch.no_grad():
+            m.emb.weight[THINK].mul_(2.0)
+            m.emb.weight[END].mul_(1.5)
+        probs = [
+            ThinkProblem((), "what is 5 + 5?", "fast_path", False, lambda a, t: True),
+            ThinkProblem((("hi", "ok"),), "fifteen plus ten ?", "word_math", True, lambda a, t: False),
+        ]
+        tr, st = rollout_closed_loop(
+            m, probs, K=6, temp=0.9, temp_asst=1.2, top_k=24, thr=0.5,
+            max_gen=12, max_think=4, seed=77, explore_think=1, explore_depth=2, depth_mode="direct",
+        )
+        assert tr.thr_map is not None and tr.depth_mode is not None
+        assert st["sh_n"] == 2 and st["dp_n"] == 2
+        assert abs(st["sh_avg_passes"] - 1.0) < 1e-6, f"shallow probe must run 1.0 pass/tok, got {st['sh_avg_passes']}"
+        assert abs(st["dp_avg_passes"] - float(m.c.max_loops)) < 1e-6, (
+            f"deep probe must run max_loops={m.c.max_loops} passes/tok, got {st['dp_avg_passes']}"
+        )
+        with torch.no_grad():
+            pr = replay_tokens_per_pass(m, tr, thr=0.5, top_k=24, cap=m.c.max_loops)
+            rep_plain = replay_tokens(m, tr, thr=0.5, top_k=24, cap=m.c.max_loops)
+        sm = tr.sampled_mask
+        err_roll = float((pr.cur[sm].double() - tr.old_logp[sm].double()).abs().max().item())
+        err_plain = float((pr.cur[sm].double() - rep_plain[sm].double()).abs().max().item())
+        assert err_roll < 1e-8, f"fp64 per-pass replay vs rollout mismatch (full={full}, coda={coda}): {err_roll}"
+        assert err_plain < 1e-10, f"fp64 per-pass cur vs plain replay mismatch (full={full}, coda={coda}): {err_plain}"
+
+        # Deep-probe rows must have exact multi-pass coverage (`R == max_loops`, all passes finite at sampled positions)
+        deep_rows = (tr.depth_mode == 1).nonzero()[:, 0]
+        assert pr.pass_logp.shape[0] == m.c.max_loops
+        for dr in deep_rows.tolist():
+            s_pos = sm[dr].nonzero()[:, 0]
+            assert len(s_pos) > 0
+            assert pr.pass_mask[:, dr, s_pos].all(), "every generated token on deep probe must run all passes"
+            assert torch.isfinite(pr.pass_logp[:, dr, s_pos]).all()
+            # Pass 0 of `[ASST]` (first sampled position, where all prior prompt tokens are identical)
+            # must match a pure 1-pass `thr=0.0` replay at `[ASST]`!
+            t0 = int(s_pos[0].item())
+            tr_1p = tr.slice_rows([dr])
+            tr_1p.thr_map = tr_1p.thr_map.clone()
+            tr_1p.thr_map[0, t0:] = 0.0
+            with torch.no_grad():
+                lp_1p = replay_tokens(m, tr_1p, thr=0.5, top_k=0, cap=m.c.max_loops)[0, t0].double()
+            err_p0 = abs(float(pr.pass_logp[0, dr, t0].double().item()) - float(lp_1p.item()))
+            assert err_p0 < 1e-8, f"intermediate pass-0 coda_rows mismatch vs 1-pass forward (full={full}, coda={coda}): {err_p0}"
+
+
+def test_per_pass_grpo_gradients_all_passes_and_halt():
+    """Per-pass GRPO must produce 0 initial KL (both final & per-pass) against identical ref,
+    and deliver non-zero gradients into EVERY pass vector `passes[0..R-1]`, `halt`, `step_gate`, `loop`, and `coda`."""
+    m = _tiny_model(double=False, seed=53, full=True)
+    ref = copy.deepcopy(m).eval()
+    probs = [
+        ThinkProblem((), "5 + 1", "fast_path", False, lambda a, t: len(a) % 2 == 0),
+        ThinkProblem((), "fifteen + ten ?", "word_math", True, lambda a, t: len(t) > 0),
+    ]
+    tr, _ = rollout_closed_loop(
+        m, probs, K=6, temp=0.9, temp_asst=1.1, top_k=0, max_gen=10, max_think=4,
+        seed=19, explore_think=1, explore_depth=2, depth_mode="direct",
+    )
+    with torch.no_grad():
+        rpr = replay_tokens_per_pass(ref, tr, thr=0.5, top_k=0, cap=m.c.max_loops)
+        tr.ref_logp = rpr.cur
+        tr.ref_pass_logp = rpr.pass_logp
+        tr.ref_pass_mask = rpr.pass_mask
+    # Ensure deep-probe rows (index 5 and 11) have positive advantage so PonderNet halt loss activates
+    adv_vals = [-0.5, 0.5, -0.5, 0.5, -0.5, 1.0, -0.5, 0.5, -0.5, 0.5, -0.5, 1.0]
+    tr.adv = torch.tensor(adv_vals, dtype=torch.float32)
+    tr.n_active = int((tr.sampled_mask & (tr.adv[:, None] != 0.0)).sum().item())
+
+    # `step_up` starts zero-initialized (identity gate), so make it non-zero to verify grad flow through step_down/step_dx too
+    with torch.no_grad():
+        if hasattr(m, "step_up"):
+            m.step_up.weight.fill_(0.1)
+    freeze_think_rlvr_base(m)
+    m.train()
+    loss, info = grpo_think_loss(
+        m, tr, thr=0.5, top_k=0, clip_eps=0.2, kl_beta=0.05, on_policy=True, cap=m.c.max_loops,
+        per_pass=True, pass_pg_weight=0.35, pass_kl_weight=1.0, halt_weight=0.15, halt_beta=0.02,
+    )
+    assert abs(info["kl"]) < 1e-4 and abs(info["kl_pass"]) < 1e-4, f"initial KLs must be ~0, got {info}"
+    assert info["multi_frac"] > 0.0 and info["mean_passes"] > 1.0
+    assert info["halt"] >= 0.0
+    loss.backward()
+    assert m.passes.grad is not None
+    for r in range(m.c.max_loops):
+        assert m.passes.grad[r].abs().sum().item() > 0, f"passes[{r}] received zero gradient!"
+    assert m.halt.weight.grad is not None and m.halt.weight.grad.abs().sum().item() > 0
+    assert m.halt.bias.grad is not None and m.halt.bias.grad.abs().sum().item() > 0
+    assert m.loop[0].qkv.weight.grad is not None and m.loop[0].qkv.weight.grad.abs().sum().item() > 0
+    assert m.coda[0].qkv.weight.grad is not None and m.coda[0].qkv.weight.grad.abs().sum().item() > 0
+    for sg_attr in ("step_down", "step_up", "step_dx"):
+        if hasattr(m, sg_attr):
+            p = getattr(m, sg_attr).weight
+            assert p.grad is not None and p.grad.abs().sum().item() > 0, f"{sg_attr} received zero gradient!"
+    assert getattr(m, "_x_pre", None) is None and getattr(m, "_xs_halt", None) is None, "replay leaked _x_pre/_xs_halt"
+
+
+def test_per_pass_audit_regressions():
+    """Regression suite covering every audit finding:
+    1. `thr != 0.5` mixed prompt lengths rollout vs replay parity
+    2. `explore_mask` forces all `max_loops` passes (`rest=False`)
+    3. `top_k=5` gives uniform full-softmax `pass_logp` across all passes while keeping `cur` rollout-exact
+    4. `top_k=1` with `THINK` as argmax never produces NaN in `explore_think` / `explore_depth`
+    5. Early `EOT` on deep probe keeps exact `dp_avg_passes == max_loops` even when siblings continue
+    6. Multi-microbatch exact loss & gradient invariance (`eff_micro=2` vs full batch)
+    7. `on_policy=False` (`epochs > 1`) engages PPO clipping on `pg_pass` via `old_pass_logp`."""
+    # 1. Mixed prompt lengths at thr=0.3 must match fp64 rollout-vs-replay
+    m64 = _tiny_model(double=True, seed=71, full=True)
+    probs_mix = [
+        ThinkProblem((), "hi?", "fast_path", False, lambda a, t: True),
+        ThinkProblem((("a", "b"),), "this is a much longer multi-turn prompt for mixed lengths!", "word_math", True, lambda a, t: False),
+    ]
+    tr_t, _ = rollout_closed_loop(
+        m64, probs_mix, K=2, temp=0.9, temp_asst=1.0, top_k=0, thr=0.3,
+        max_gen=6, max_think=3, seed=5, cap_loops=m64.c.max_loops,
+    )
+    with torch.no_grad():
+        pr_t = replay_tokens_per_pass(m64, tr_t, thr=0.3, top_k=0, cap=m64.c.max_loops)
+    err_t = float((pr_t.cur[tr_t.sampled_mask].double() - tr_t.old_logp[tr_t.sampled_mask].double()).abs().max().item())
+    assert err_t < 1e-8, f"thr=0.3 mixed-length rollout vs replay diverged: {err_t}"
+    assert getattr(m64, "_x_pre", None) is None and getattr(m64, "_xs_halt", None) is None
+
+    # 2. explore_mask forces every explored token to run all max_loops passes
+    with torch.no_grad():
+        pr_exp = replay_tokens_per_pass(m64, tr_t, thr=0.3, top_k=0, cap=m64.c.max_loops, explore_mask=tr_t.sampled_mask)
+    assert pr_exp.pass_mask.shape[0] == m64.c.max_loops
+    assert (pr_exp.pass_mask.sum(0)[tr_t.sampled_mask] == m64.c.max_loops).all(), "explore_mask did not run all passes!"
+
+    # 3. top_k=5: cur matches top_k=5 rollout, while pass_logp[at] matches full-softmax top_k=0 (no +3.6 nat bias)
+    tr_k5, _ = rollout_closed_loop(
+        m64, probs_mix, K=4, temp=0.9, temp_asst=1.0, top_k=5, thr=0.5,
+        max_gen=6, max_think=3, seed=9, explore_depth=2, depth_mode="direct",
+    )
+    with torch.no_grad():
+        pr_k5 = replay_tokens_per_pass(m64, tr_k5, thr=0.5, top_k=5, cap=m64.c.max_loops)
+        pr_k0 = replay_tokens_per_pass(m64, tr_k5, thr=0.5, top_k=0, cap=m64.c.max_loops)
+    sm5 = tr_k5.sampled_mask
+    assert float((pr_k5.cur[sm5].double() - tr_k5.old_logp[sm5].double()).abs().max().item()) < 1e-8
+    assert float((pr_k5.pass_logp[pr_k5.pass_mask].double() - pr_k0.pass_logp[pr_k0.pass_mask].double()).abs().max().item()) < 1e-10
+
+    # 4. top_k=1 with argmax == THINK must not crash or produce NaN in explore_think / explore_depth
+    m_th = _tiny_model(double=False, seed=73, full=False)
+    with torch.no_grad():
+        m_th.emb.weight.zero_()
+        m_th.emb.weight[THINK].fill_(50.0)
+        m_th.emb.weight[EOT].fill_(1.0)
+    tr_k1, _ = rollout_closed_loop(
+        m_th, [ThinkProblem((), "hi?", "fast_path", False, lambda a, t: True)],
+        K=6, temp=0.9, temp_asst=1.0, top_k=1, thr=0.5, max_gen=4, max_think=2,
+        seed=11, explore_think=1, explore_depth=2, depth_mode="direct",
+    )
+    assert not torch.isnan(tr_k1.old_logp).any()
+    # Counterfactual direct rollouts under top_k=1 sample #2 token (not THINK), so their unmasked top_k=1 logp is -inf (finite on free rollouts)
+    assert torch.isfinite(tr_k1.old_logp[:3][tr_k1.sampled_mask[:3]]).all()
+
+    # 5. Early EOT on deep probe keeps exact dp_avg_passes == max_loops when siblings keep running
+    m_eot = _tiny_model(double=False, seed=79, full=False)
+    with torch.no_grad():
+        m_eot.emb.weight[EOT].mul_(3.0)
+    _, st_eot = rollout_closed_loop(
+        m_eot, probs_mix, K=6, temp=1.0, temp_asst=1.0, top_k=0, thr=0.5,
+        max_gen=12, max_think=4, seed=13, explore_think=1, explore_depth=2, depth_mode="direct",
+    )
+    assert abs(st_eot["dp_avg_passes"] - float(m_eot.c.max_loops)) < 1e-6, f"early EOT skewed dp_avg_passes: {st_eot['dp_avg_passes']}"
+
+    # 6. Multi-microbatch exact loss & gradient invariance (eff_micro=2 vs full batch B=8)
+    m_mb = _tiny_model(double=False, seed=83, full=True)
+    ref_mb = copy.deepcopy(m_mb).eval()
+    tr_mb, _ = rollout_closed_loop(
+        m_mb, probs_mix, K=4, temp=0.9, temp_asst=1.1, top_k=0, thr=0.5,
+        max_gen=8, max_think=3, seed=17, explore_depth=2, depth_mode="direct",
+    )
+    tr_mb.adv = torch.tensor([-0.5, 0.5, -0.5, 1.0, 0.0, 0.0, -0.5, 1.0], dtype=torch.float32)
+    tr_mb.n_active = int((tr_mb.sampled_mask & (tr_mb.adv[:, None] != 0.0)).sum().item())
+    tr_mb.n_sampled = int(tr_mb.sampled_mask.sum().item())
+    with torch.no_grad():
+        rpr = replay_tokens_per_pass(ref_mb, tr_mb, thr=0.5, top_k=0, cap=m_mb.c.max_loops)
+        tr_mb.ref_logp = rpr.cur
+        tr_mb.ref_pass_logp = rpr.pass_logp
+        tr_mb.ref_pass_mask = rpr.pass_mask
+        # Slightly perturb model so KL > 0 and gradients are non-trivial across all terms
+        m_mb.passes.add_(0.05)
+    ref_tp = tr_mb.ref_pass_mask.sum(0)
+    mp_all = ref_tp >= 2
+    tr_mb.n_mp_active = int((mp_all & (tr_mb.adv[:, None] != 0.0)).sum().item())
+    tr_mb.n_mid_kl = int((ref_tp - 1).clamp(min=0).sum().item())
+    tr_mb.win_mp_adv_sum = float(torch.where(mp_all & (tr_mb.adv[:, None] > 0.0), tr_mb.adv[:, None].clamp(min=0.0), 0.0).sum().item())
+
+    m_mb.train()
+    m_mb.zero_grad(set_to_none=True)
+    loss_full, info_full = grpo_think_loss(
+        m_mb, tr_mb, thr=0.5, top_k=0, kl_beta=0.05, on_policy=True, cap=m_mb.c.max_loops,
+        per_pass=True, pass_pg_weight=0.35, pass_kl_weight=1.0, halt_weight=0.15, halt_beta=0.02,
+    )
+    loss_full.backward()
+    grads_full = {n: p.grad.clone() for n, p in m_mb.named_parameters() if p.grad is not None}
+
+    m_mb.zero_grad(set_to_none=True)
+    loss_sum = 0.0
+    for s0 in range(0, len(tr_mb.idx), 2):
+        sub = tr_mb.slice_rows(range(s0, s0 + 2))
+        l_sub, _ = grpo_think_loss(
+            m_mb, sub, thr=0.5, top_k=0, kl_beta=0.05, on_policy=True, cap=m_mb.c.max_loops,
+            per_pass=True, pass_pg_weight=0.35, pass_kl_weight=1.0, halt_weight=0.15, halt_beta=0.02,
+        )
+        l_sub.backward()
+        loss_sum += float(l_sub.detach().item())
+    assert abs(loss_sum - float(loss_full.detach().item())) < 1e-5, f"microbatch loss mismatch: {loss_sum} vs {loss_full.item()}"
+    for n, g_f in grads_full.items():
+        g_m = dict(m_mb.named_parameters())[n].grad
+        diff = float((g_m - g_f).abs().max().item())
+        assert diff < 1e-5, f"microbatch grad mismatch on {n}: {diff}"
+
+    # 7. on_policy=False with old_pass_logp engages PPO clipping on pg_pass (different from on_policy=True when perturbed)
+    tr_mb.old_pass_logp = info_full["pass_logp"].clone()
+    with torch.no_grad():
+        m_mb.passes.add_(0.4)  # large shift so ratio_mid moves away from 1.0
+    _, info_on = grpo_think_loss(
+        m_mb, tr_mb, thr=0.5, top_k=0, clip_eps=0.1, kl_beta=0.0, on_policy=True, cap=m_mb.c.max_loops,
+        per_pass=True, pass_pg_weight=0.35, pass_kl_weight=0.0, halt_weight=0.0,
+    )
+    _, info_off = grpo_think_loss(
+        m_mb, tr_mb, thr=0.5, top_k=0, clip_eps=0.1, kl_beta=0.0, on_policy=False, cap=m_mb.c.max_loops,
+        per_pass=True, pass_pg_weight=0.35, pass_kl_weight=0.0, halt_weight=0.0,
+    )
+    assert abs(info_off["pg_pass"] - info_on["pg_pass"]) > 1e-3, (
+        f"on_policy=False did not use old_pass_logp for PPO clipping: on={info_on['pg_pass']} off={info_off['pg_pass']}"
+    )
+
+
+def test_per_pass_kl_catches_late_pass_drift_and_ponder_direction():
+    """Verify (1) per-pass KL detects drift in passes r>=1 even when pass 0 is unchanged, and
+    (2) PonderNet halt loss pushes stop[0] DOWN when pass 2 beats pass 0 and UP when pass 0 already wins."""
+    m = _tiny_model(double=False, seed=61, full=True)
+    ref = copy.deepcopy(m).eval()
+    probs = [ThinkProblem((), "fifteen + ten ?", "word_math", True, lambda a, t: True)]
+    tr, _ = rollout_closed_loop(
+        m, probs, K=4, temp=0.9, temp_asst=1.1, top_k=0, max_gen=8, max_think=3,
+        seed=29, explore_think=0, explore_depth=2, depth_mode="direct",
+    )
+    with torch.no_grad():
+        rpr = replay_tokens_per_pass(ref, tr, thr=0.5, top_k=0, cap=m.c.max_loops)
+        tr.ref_logp = rpr.cur
+        tr.ref_pass_logp = rpr.pass_logp
+        tr.ref_pass_mask = rpr.pass_mask
+        # Perturb ONLY pass 1 vector -> pass 0 unchanged, intermediate pass 1 drifts!
+        m.passes[1].add_(0.5)
+    tr.adv = torch.tensor([0.0, 0.0, -0.5, 0.5])
+    tr.n_active = int((tr.sampled_mask & (tr.adv[:, None] != 0.0)).sum().item())
+    _, info = grpo_think_loss(
+        m, tr, thr=0.5, top_k=0, kl_beta=0.05, on_policy=True, cap=m.c.max_loops,
+        per_pass=True, pass_pg_weight=0.0, pass_kl_weight=1.0, halt_weight=0.0,
+    )
+    assert info["kl_pass"] > 1e-4, f"per-pass KL must detect pass-1 drift, got {info['kl_pass']}"
+
+    # PonderNet direction check:
+    from slm.objectives import _ponder
+    ran = torch.ones((3, 1, 1), dtype=torch.bool)
+    w = torch.ones((1, 1))
+    # Case A: pass 2 much better than pass 0 -> gradient descent must push stop[0] DOWN (grad > 0)
+    s_a = torch.zeros((3, 1, 1), requires_grad=True)
+    _ponder(s_a, torch.tensor([2.5, 1.0, 0.1]).view(3, 1, 1), ran, w).backward()
+    assert s_a.grad[0].item() > 0, f"pass 2 wins -> dL/dstop[0] must be > 0 (push stop DOWN), got {s_a.grad[0].item()}"
+    # Case B: pass 0 already best -> gradient descent must push stop[0] UP (grad < 0)
+    s_b = torch.zeros((3, 1, 1), requires_grad=True)
+    _ponder(s_b, torch.tensor([0.05, 0.15, 0.25]).view(3, 1, 1), ran, w).backward()
+    assert s_b.grad[0].item() < 0, f"pass 0 wins -> dL/dstop[0] must be < 0 (push stop UP), got {s_b.grad[0].item()}"

@@ -186,7 +186,8 @@ def test_weight_counts_and_muon_partition():
     assert m_v23.n_params() - m_base.n_params() == loop2_n + vis_n
 
     hidden = [n for n, _ in m_v23.named_parameters() if train_mod.MUON.fullmatch(n)]
-    assert len(hidden) == 36, len(hidden)
+    assert len(hidden) == 38, len(hidden)
+    assert "mem.q_extra.weight" in hidden and "mem.o_extra.weight" in hidden
     for k in ("loop.2.qkv.weight", "loop.2.proj.weight", "loop.2.fc.weight", "loop.2.out.weight"):
         assert k in hidden
     assert "aim_vis.weight" not in hidden

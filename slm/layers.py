@@ -75,6 +75,41 @@ def relu2(x):
 
 
 _ROPE = {}  # the training pass's rotary tables, by (length, head width, device)
+_MASK_MODS = {}  # cached 2-chunk causal mask_mod function, by C (one object across all T -> 0 recompiles)
+_BLOCK_MASKS = {}  # cached 2-chunk causal BlockMask 8-tensor tuples for dynamic flex_attention, by (T, C, device)
+
+
+def _mask_mod_2chunk(C: int):
+    fn = _MASK_MODS.get(C)
+    if fn is None:
+        def _mask_2chunk(b, h, q_idx, kv_idx):
+            return (kv_idx <= q_idx) & ((kv_idx // C) >= (q_idx // C) - 1)
+        _MASK_MODS[C] = fn = _mask_2chunk
+    return fn
+
+
+def block_mask_2chunk(T: int, C: int, device):
+    """Cached dynamic-shape `flex_attention` 8-tensor tuple for exact 2-chunk causal attention
+    `(kv_idx <= q_idx) & (kv_idx // C >= q_idx // C - 1)`. Marks the `T // 128` dims dynamic so
+    `torch.compile(dynamic=True)` compiles ONE graph across all `T in {1024, 2048, 4096, 8192}` with zero recompiles.
+    Returns None when `T <= C`, `C < 128`, `C % 128 != 0`, or on CPU."""
+    if not (torch.cuda.is_available() and str(device).startswith("cuda") and T > C and C >= 128 and C % 128 == 0):
+        return None
+    key = (int(T), int(C), str(device))
+    bm = _BLOCK_MASKS.get(key)
+    if bm is None:
+        from torch.nn.attention.flex_attention import create_block_mask
+        raw = create_block_mask(_mask_mod_2chunk(int(C)), B=None, H=None, Q_LEN=int(T), KV_LEN=int(T), device=device)
+        bm = (
+            raw.kv_num_blocks, raw.kv_indices, raw.full_kv_num_blocks, raw.full_kv_indices,
+            raw.q_num_blocks, raw.q_indices, raw.full_q_num_blocks, raw.full_q_indices,
+        )
+        _BLOCK_MASKS[key] = bm
+    for t in bm:
+        torch._dynamo.maybe_mark_dynamic(t, 2)
+        if t.ndim == 4:
+            torch._dynamo.maybe_mark_dynamic(t, 3)
+    return bm
 
 
 _GROWN = {}  # (head width, device) -> the phases of positions 0..N-1, N doubled as a conversation read as it comes grows (`rope`)
@@ -348,22 +383,64 @@ class Block(nn.Module):
                 return x + mk.relu2_mlp_chunked(xn, self.fc.weight, self.out.weight)
         return x + self.out(self.act(self.fc(xn)))
 
-    def forward(self, x, cis, C, mlp=True, keep=False, v0=None):
+    def _qkv_split_gate(self, x, cis, v0=None):
+        """Like `qkv_gate`, returning `(q, k, v, gate)` separately with zero `torch.cat((k, v), -1)` copy."""
+        (B, n, d), h, g = x.shape, self.h, self.g
+        xn = self.n1(x)
+        qkv = self.qkv(xn).view(B, n, 1, h + 2 * g, self.hd)
+        gate = None if self.agate is None else torch.sigmoid(self.agate(xn)).transpose(1, 2).unsqueeze(-1)
+        qk = wide(qkv[..., :h + g, :])
+        if self.qk:
+            qk = F.rms_norm(qk, (self.hd,), eps=1e-6) * torch.cat((self.gq.expand(h, -1), self.gk.expand(g, -1)))
+        a, b = qk.unflatten(-1, (-1, 2)).unbind(-1)
+        cos, sin = cis.unbind(-1)
+        qk = torch.stack((a * cos - b * sin, a * sin + b * cos), -1).flatten(-2).to(qkv.dtype)[:, :, 0]
+        q = qk[:, :, :h].transpose(1, 2)
+        k = qk[:, :, h:].transpose(1, 2)
+        v = self._val(qkv[:, :, 0, h + g:].transpose(1, 2), v0)
+        return q, k, v, gate
+
+    def _sdpa_kv(self, q, k, v, C, bm=None):
+        """Chunked 2-chunk causal SDPA on separate `k, v (B, g, T, hd)`. Uses zero-copy 1-graph dynamic
+        `flex_attention` when a precomputed 2-chunk 8-tensor tuple `bm` is supplied inside `torch.compile` on CUDA bf16/fp16."""
+        shared = self.g != self.h
+        if (bm is not None and torch.compiler.is_compiling() and q.is_cuda
+                and q.dtype in (torch.float16, torch.bfloat16) and self.hd in (16, 32, 64, 128)
+                and torch.cuda.get_device_properties(q.device).major >= 8 and _flash_on()):
+            from torch.nn.attention.flex_attention import BlockMask, flex_attention
+            if isinstance(bm, tuple):
+                T = q.shape[2]
+                bm = BlockMask(
+                    seq_lengths=(T, T),
+                    kv_num_blocks=bm[0], kv_indices=bm[1],
+                    full_kv_num_blocks=bm[2], full_kv_indices=bm[3],
+                    q_num_blocks=bm[4], q_indices=bm[5],
+                    full_q_num_blocks=bm[6], full_q_indices=bm[7],
+                    BLOCK_SIZE=(128, 128), mask_mod=_mask_mod_2chunk(C),
+                )
+            return flex_attention(q, k, v, block_mask=bm, enable_gqa=shared)
+        if q.shape[2] == C:
+            return F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=shared)
+        return self._sdpa(q, torch.cat((k, v), -1), C)
+
+    def forward(self, x, cis, C, mlp=True, keep=False, v0=None, bm=None, keep_v=False):
         """Whole sequence at once: each chunk of C tokens attends to itself, causally, and to the
         chunk before. mlp=False: the attention alone, x + its projection (`SLM.thin_mlp`: the MLP is `mlp`, for some tokens).
         keep (with the MLP): -> (the output, the tokens' keys|values (B, g, T, 2 * hd), as `keys` gave them: `SLM._coda_kv`).
+        keep_v (with the MLP): -> (the output, v (B, g, T, hd)) with zero `cat(k, v)` copy (`_prelude` `pre[0]`).
         v0: with `Config.v_res`, pre[0]'s grouped value vectors (B, g, T, hd) mixed into v."""
         if self.canon is not None:
             x = self._apply_canon(x)
-        q, kv, gate = self.qkv_gate(x, cis, v0)
-        made = kv
-        att = self._sdpa(q, kv, C)
+        q, k, v, gate = self._qkv_split_gate(x, cis, v0)
+        att = self._sdpa_kv(q, k, v, C, bm=bm)
         if gate is not None:
             att = att * gate
         if not mlp:
             return x + self.proj(att.transpose(1, 2).flatten(2))
         x = self.finish(x, att, chunk_mlp=True)
-        return (x, made) if keep else x
+        if keep_v:
+            return x, v
+        return (x, torch.cat((k, v), -1)) if keep else x
 
     def mlp(self, x):
         """The MLP of `finish`, with its residual: x is the state after the attention's projection was added."""

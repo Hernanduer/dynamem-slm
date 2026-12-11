@@ -368,14 +368,15 @@ def _decode_sdpa_gate_step_kernel(
     stride_gb,
     N_SCALAR, W,
     H: tl.constexpr, G: tl.constexpr, HD: tl.constexpr,
-    BLOCK_N: tl.constexpr, INV_SQRT_HD: tl.constexpr,
-    HAS_NPTR: tl.constexpr, HAS_ROWPTR: tl.constexpr, HAS_GATE: tl.constexpr,
+    BLOCK_N: tl.constexpr, INV_SQRT_HD_LOG2: tl.constexpr,
+    HAS_NPTR: tl.constexpr, HAS_ROWPTR: tl.constexpr, HAS_GATE: tl.constexpr, HAS_GBIAS: tl.constexpr,
 ):
     ki = tl.program_id(0)
     hi = tl.program_id(1)
     gi = hi // (H // G)
     row = tl.load(row_ptr + ki) if HAS_ROWPTR else ki
     n_lim = tl.load(n_ptr + ki) if HAS_NPTR else N_SCALAR
+    n_lim = tl.minimum(n_lim, W - 1)
 
     di = tl.arange(0, HD)
     q = tl.load(q_ptr + ki * stride_qb + hi * stride_qh + di).to(tl.float32)
@@ -386,29 +387,30 @@ def _decode_sdpa_gate_step_kernel(
 
     kv_base = kv_ptr + row * stride_kvb + gi * stride_kvg
     offs_n0 = tl.arange(0, BLOCK_N)
-    for start_n in range(0, W, BLOCK_N):
-        if start_n <= n_lim:
-            offs_n = start_n + offs_n0
-            mask_n = offs_n <= n_lim
-            ptrs_k = kv_base + offs_n[:, None] * stride_kvn + di[None, :]
-            k = tl.load(ptrs_k, mask=mask_n[:, None], other=0.0).to(tl.float32)
-            qk = tl.sum(k * q[None, :], axis=1) * INV_SQRT_HD
-            qk = tl.where(mask_n, qk, -1e30)
+    for start_n in range(0, n_lim + 1, BLOCK_N):
+        offs_n = start_n + offs_n0
+        mask_n = offs_n <= n_lim
+        ptrs_k = kv_base + offs_n[:, None] * stride_kvn + di[None, :]
+        k = tl.load(ptrs_k, mask=mask_n[:, None], other=0.0).to(tl.float32)
+        qk = tl.sum(k * q[None, :], axis=1) * INV_SQRT_HD_LOG2
+        qk = tl.where(mask_n, qk, -1e30)
 
-            m_ij = tl.max(qk, axis=0)
-            m_new = tl.maximum(m_i, m_ij)
-            alpha = tl.exp(m_i - m_new)
-            p = tl.where(mask_n, tl.exp(qk - m_new), 0.0)
-            l_i = l_i * alpha + tl.sum(p, axis=0)
+        m_ij = tl.max(qk, axis=0)
+        m_new = tl.maximum(m_i, m_ij)
+        alpha = tl.math.exp2(m_i - m_new)
+        p = tl.where(mask_n, tl.math.exp2(qk - m_new), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=0)
 
-            ptrs_v = kv_base + offs_n[:, None] * stride_kvn + HD + di[None, :]
-            v = tl.load(ptrs_v, mask=mask_n[:, None], other=0.0).to(tl.float32)
-            acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
-            m_i = m_new
+        ptrs_v = kv_base + offs_n[:, None] * stride_kvn + HD + di[None, :]
+        v = tl.load(ptrs_v, mask=mask_n[:, None], other=0.0).to(tl.float32)
+        acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
+        m_i = m_new
 
-    out_h = acc / l_i
+    out_h = tl.where(l_i > 0.0, acc / l_i, 0.0)
     if HAS_GATE:
-        gr = tl.load(graw_ptr + ki * stride_gb + hi).to(tl.float32) + tl.load(gbias_ptr + hi).to(tl.float32)
+        gr = tl.load(graw_ptr + ki * stride_gb + hi).to(tl.float32)
+        if HAS_GBIAS:
+            gr = gr + tl.load(gbias_ptr + hi).to(tl.float32)
         out_h = out_h * tl.sigmoid(gr)
     tl.store(out_ptr + ki * (H * HD) + hi * HD + di, out_h.to(out_ptr.dtype.element_ty))
 
@@ -431,21 +433,23 @@ def decode_sdpa_gate_step(
     has_nptr = torch.is_tensor(n_bound)
     has_row = row_idx is not None
     has_gate = gate_raw is not None
+    has_gbias = has_gate and (gate_bias is not None)
     dummy_i = qc
     n_t = n_bound.contiguous() if has_nptr else dummy_i
     n_sc = 0 if has_nptr else int(n_bound)
     r_t = row_idx.contiguous() if has_row else dummy_i
     gr_t = gate_raw.reshape(K, H).contiguous() if has_gate else qc
-    gb_t = gate_bias.contiguous() if (has_gate and gate_bias is not None) else qc.new_zeros(H)
+    gb_t = gate_bias.contiguous() if has_gbias else qc
     block_n = 64
+    inv_sqrt_log2 = (1.0 / math.sqrt(HD)) * 1.4426950408889634
     _decode_sdpa_gate_step_kernel[(K, H)](
         qc, kv, n_t, r_t, gr_t, gb_t, out,
         qc.stride(0), qc.stride(1),
         kv.stride(0), kv.stride(1), kv.stride(2),
         gr_t.stride(0) if has_gate else 0,
         n_sc, int(W), H=H, G=G, HD=HD, BLOCK_N=block_n,
-        INV_SQRT_HD=1.0 / math.sqrt(HD),
-        HAS_NPTR=has_nptr, HAS_ROWPTR=has_row, HAS_GATE=has_gate,
+        INV_SQRT_HD_LOG2=inv_sqrt_log2,
+        HAS_NPTR=has_nptr, HAS_ROWPTR=has_row, HAS_GATE=has_gate, HAS_GBIAS=has_gbias,
         num_warps=2,
     )
     return out

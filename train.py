@@ -33,6 +33,8 @@ import argparse
 import json
 import math
 import os
+if __name__ == "__main__":
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import random
 import re
 import time
@@ -201,7 +203,7 @@ def word_table(dw=None, id_dim=None, id_scale=None, swap=None, old=None, words=T
 
 # The hidden matrices Muon trains (the user's design, 20 November): the blocks' four, the memory's three, the pointer's
 # three. NOT word, word_in, emb, vocab, the pass vectors or the gates, which have two dimensions too: AdamW trains those.
-MUON = re.compile(r"(pre|loop|coda)\.\d+\.(qkv|proj|fc|out)\.weight|mem\.(q|v|o|retro_qp|retro_kp|retro_k)\.weight|(spot|aim|after)\.weight|lex_ent\.(v_self|v_sh1|o_ent)\.weight")
+MUON = re.compile(r"(pre|loop|coda)\.\d+\.(qkv|proj|fc|out)\.weight|mem\.(q|q_extra|v|o|o_extra|retro_qp|retro_kp|retro_k)\.weight|(spot|aim|after)\.weight|lex_ent\.(v_self|v_sh1|o_ent)\.weight")
 
 
 class Both:
@@ -580,6 +582,8 @@ def main(argv=None, carried=None):
     ap.add_argument("--kv-heads", type=int, default=2,
                     help="new model: heads of keys and values shared by the 6 query heads (default 2: 1,400,104 base weights with the other defaults; 3 works "
                          "too; 0 = one for each query head)")
+    ap.add_argument("--coda-n-head", type=int, default=None, help="new model: query heads in coda block(s) (default BASE 2)")
+    ap.add_argument("--coda-kv-heads", type=int, default=None, help="new model: KV heads in coda block(s) (default BASE 1)")
     ap.add_argument("--mlp", type=int, default=None, help="width of prelude MLPs (default 384 for new model; with --resume may widen >= old)")
     ap.add_argument("--loop-mlp", type=int, default=None, help="width of loop MLPs (default BASE 512 for new model; with --resume may widen >= old)")
     ap.add_argument("--coda-mlp", type=int, default=None, help="width of coda MLPs (default BASE 384 for new model; with --resume may widen >= old)")
@@ -955,6 +959,12 @@ def main(argv=None, carried=None):
     if a.n_head is not None:
         assert not old or a.n_head == old.c.n_head, f"--n-head ({a.n_head}) cannot change on --resume (old {old.c.n_head})"
         cfg.n_head = a.n_head
+    if a.coda_n_head is not None:
+        assert not old or a.coda_n_head == old.c.coda_n_head, f"--coda-n-head ({a.coda_n_head}) cannot change on --resume (old {old.c.coda_n_head})"
+        cfg.coda_n_head = a.coda_n_head
+    if a.coda_kv_heads is not None:
+        assert not old or a.coda_kv_heads == old.c.coda_kv_heads, f"--coda-kv-heads ({a.coda_kv_heads}) cannot change on --resume (old {old.c.coda_kv_heads})"
+        cfg.coda_kv_heads = a.coda_kv_heads
     if a.n_loop is not None:
         assert a.n_loop >= 0, f"--n-loop ({a.n_loop}) must be >= 0"
         if old:
@@ -1193,7 +1203,7 @@ def main(argv=None, carried=None):
     if a.compile != "off" and dev == "cuda" and model.quick is None and model.conv is None:  # (a carried model is compiled already)
         model.compile_conv(workers=a.compile_workers, whole=a.compile == "whole", rows=a.compile_rows, dynamic=True if a.compile_dynamic else None, prelude=a.compile_prelude,
                            graphs=a.compile_graphs, coda=a.compile_coda)
-    if a.mlp is None and a.loop_mlp is None and a.coda_mlp is None and a.n_loop is None and a.d is None and a.n_head is None:
+    if a.mlp is None and a.loop_mlp is None and a.coda_mlp is None and a.n_loop is None and a.d is None and a.n_head is None and a.coda_n_head is None and a.coda_kv_heads is None:
         assert model.n_params() <= 1_500_000, model.n_params()  # default architecture guard (design-192: 1,400,104; explicit --mlp/--loop-mlp/--coda-mlp/--n-loop/--d may scale wider)
     print(f"{model.n_params():,} base weights, {len(tok):,} word tokens, on {dev}")
     if cfg.anchor:

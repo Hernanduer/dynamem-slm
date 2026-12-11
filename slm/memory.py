@@ -118,6 +118,8 @@ class _Top(torch.autograd.Function):
             scores = q @ R.T
             if tk and tk.can_triton_topk(scores, k):
                 top, idx = tk.topk_bf16(scores, k)
+            elif tk and tk.can_triton_topk_fp32(scores, k):
+                top, idx = tk.topk_fp32(scores, k)
             else:
                 top, idx = scores.topk(k, dim=-1)
         ctx.save_for_backward(idx, R)
@@ -789,10 +791,17 @@ class Overlay(nn.Module):
 
     @exact
     def nearby_now_heads(self, zs, writes, weigh, err):
-        """Fused multi-head `nearby_now`: zs (B, 1, H, active) -> (B, 1, H, dv) in 1 scatter + 1 gather + 1 bmm."""
+        """Fused multi-head `nearby_now`: zs (B, 1, H, active) -> (B, 1, H, dv). Uses bit-exact Triton `nearby_sdot_h2`
+        when eligible (eliminating dense `(B, H, K)` scatter + `(B, H, C*A)` gather + sum)."""
         (qi, qv), (idx, val) = zs, writes
         B, _, H, _ = qi.shape
         n_w, A = idx.shape[1], idx.shape[2]
+        if TRITON and qi.is_cuda and H == 2 and A in (16, 32) and n_w > 0 and (n_w % 8 == 0) and err.dtype == torch.float32 and qv.dtype != torch.float64:
+            from .beyond_cg import can_nearby_sdot_h2, nearby_sdot_h2
+            qi0 = qi[:, 0] if qi.dtype == idx.dtype else qi[:, 0].to(idx.dtype)
+            if can_nearby_sdot_h2(qi0, idx):
+                bw = nearby_sdot_h2(qi0, wide(qv[:, 0]), idx, wide(val), wide(weigh[:, 0]))
+                return (bw @ err).unsqueeze(1)
         dense = wide(qv).new_zeros(B, H, len(self.R)).scatter_(2, qi[:, 0].long(), wide(qv[:, 0]))
         flat_w = idx.flatten(1).long()[:, None].expand(B, H, n_w * A)
         both = (dense.gather(2, flat_w).view(B, H, n_w, A) * wide(val)[:, None]).sum(-1)
@@ -1529,7 +1538,7 @@ class Pending:
                         v_r_all = rv.new_empty(K_d, *rv.shape[1:])
                         g_r_all = rg.new_empty(K_d, *rg.shape[1:])
                         if isinstance(rz, tuple):
-                            kzi_r_all = rz[0].new_empty(K_d, *rz[0].shape[1:])
+                            kzi_r_all = torch.empty((K_d, *rz[0].shape[1:]), dtype=torch.long, device=rz[0].device)
                             kzv_r_all = rz[1].new_empty(K_d, *rz[1].shape[1:])
                         else:
                             kzv_r_all = rz.new_empty(K_d, *rz.shape[1:])
@@ -1538,7 +1547,7 @@ class Pending:
                     v_r_all.index_copy_(0, loc_t, rv)
                     g_r_all.index_copy_(0, loc_t, rg)
                     if kzi_r_all is not None:
-                        kzi_r_all.index_copy_(0, loc_t, rz[0])
+                        kzi_r_all.index_copy_(0, loc_t, rz[0].long())
                         kzv_r_all.index_copy_(0, loc_t, rz[1])
                     else:
                         kzv_r_all.index_copy_(0, loc_t, rz)
@@ -1800,10 +1809,11 @@ def nearby_rows_scatter_heads(mem, zs, cut):
     K, H, _ = idx.shape
     _, C, A = widx.shape
     with torch.autocast("cuda", enabled=False):
-        if idx.is_cuda and H == 2 and A in (16, 32):
+        if TRITON and idx.is_cuda and H == 2 and A in (16, 32) and err.dtype == torch.float32 and val.dtype != torch.float64:
             bcg = _beyond_cg_mod()
-            if bcg.can_nearby_sdot_h2(idx, widx):
-                return bcg.nearby_sdot_h2(idx, val, widx, wval, weigh) @ err
+            idx_m = idx if idx.dtype == widx.dtype else idx.to(widx.dtype)
+            if bcg.can_nearby_sdot_h2(idx_m, widx):
+                return bcg.nearby_sdot_h2(idx_m, wide(val), widx, wide(wval), wide(weigh)) @ err
         v = wide(val)
         dense = v.new_zeros(K, H, len(mem.R)).scatter(2, idx.long(), v)
         flat_w = widx.flatten(1).long()[:, None].expand(K, H, C * A)

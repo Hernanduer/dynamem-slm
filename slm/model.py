@@ -49,7 +49,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _grad_ckpt
 
-from .layers import RMSNorm, _mlp_kernels, _thin_sdpa_kernels, wide
+from .layers import RMSNorm, _mlp_kernels, _thin_sdpa_kernels, block_mask_2chunk, wide
 from .layers import QK_TOP, Block, relu2, rope  # (moved: all still importable from here)
 from .head import HEAD, SOFT, _Head, _ce, _soft  # (the same objects: `compile_conv` and train.py set their entries)
 from .memory import Pending
@@ -63,6 +63,18 @@ _SPAN_KERNELS = None
 _MHC_KERNELS = None
 _AIM_KERNELS = None
 _STEP_KERNELS = None
+_ROWS_SDPA_KERNELS = None
+
+
+def _rows_sdpa_kernels():
+    global _ROWS_SDPA_KERNELS
+    if _ROWS_SDPA_KERNELS is None:
+        try:
+            from . import rows_sdpa_kernel
+        except ImportError:
+            rows_sdpa_kernel = False
+        _ROWS_SDPA_KERNELS = rows_sdpa_kernel
+    return _ROWS_SDPA_KERNELS or None
 
 
 def _span_kernels():
@@ -663,23 +675,24 @@ class SLM(nn.Module):
         assert T % C == 0, "length must be a multiple of the chunk size"
         cis = rope(0, T, self.c.hd, dev) if cis is None else cis
         x = F.embedding(idx, self.table(read=True)) if x_emb is None else x_emb
-        out = self.quick_pre(x, cis) if (compiled and self.quick_pre is not None and torch.is_grad_enabled()) else self._prelude(x, cis)
+        use_q = compiled and self.quick_pre is not None and torch.is_grad_enabled()
+        bm = block_mask_2chunk(T, C, dev) if use_q else None
+        out = self.quick_pre(x, cis, bm) if use_q else self._prelude(x, cis)
         if self.c.v_res and len(self.pre):
             x, v0 = out
         else:
             x, v0 = out, None
         return (x, cis, v0) if keep_v else (x, cis)
 
-    def _prelude(self, x, cis):
+    def _prelude(self, x, cis, bm=None):
         """The blocks before the loop: a function of its own so that it can be compiled."""
         if self.c.v_res and len(self.pre):
-            x, kv0 = self.pre[0](x, cis, self.c.chunk, keep=True)
-            v0 = kv0[..., self.c.hd:]
+            x, v0 = self.pre[0](x, cis, self.c.chunk, keep_v=True, bm=bm)
             for blk in self.pre[1:]:
-                x = blk(x, cis, self.c.chunk, v0=v0)
+                x = blk(x, cis, self.c.chunk, v0=v0, bm=bm)
             return x, v0
         for blk in self.pre:
-            x = blk(x, cis, self.c.chunk)
+            x = blk(x, cis, self.c.chunk, bm=bm)
         return x
 
     quick_pre = None  # set by `compile_conv(prelude=True)`: `_prelude`, compiled (a switch, to be timed on the card: train.py --compile-prelude)
@@ -687,7 +700,7 @@ class SLM(nn.Module):
     quick_coda_packed = quick_coda_packed_eval = None
     coda_packed = True
 
-    def _coda(self, x, cis):
+    def _coda(self, x, cis, bm=None):
         """The blocks after the loop (`Config.coda`) over whole conversations: x (B, T, d), every token's final state, each
         read with the final states of the tokens before it in its window, as the blocks before the loop read the input.
         -> what the head scores, before its norm. `step` runs the same a token a call, once the token's last pass is done.
@@ -696,17 +709,17 @@ class SLM(nn.Module):
         stand at pass r: at its first pass their first-pass states, whatever chain they ran after it. A token that stops
         after its first pass never reads what the token before it found. The coda reads every token's finished state."""
         for blk in self.coda:
-            x = blk(x, cis, self.c.chunk)
+            x = blk(x, cis, self.c.chunk, bm=bm)
         return x
 
-    def _coda_kv(self, x, cis):
+    def _coda_kv(self, x, cis, bm=None):
         """`_coda`, and each block's keys|values of what it read, (B, g, T, 2 * hd) a block, as `Block.keys` gives them:
         training reads both of the held states (`slm.objectives.said`), in one run. Until the evening of 20 November that was
         `_coda` and `_coda_finals`, two runs: every block but the last ran twice, and the first's keys|values were made twice
         (a review of that day's changes, finding 5)."""
         kvs = []
         for blk in self.coda:
-            x, kv = blk(x, cis, self.c.chunk, keep=True)
+            x, kv = blk(x, cis, self.c.chunk, keep=True, bm=bm)
             kvs.append(kv)
         return x, kvs
 
@@ -1122,7 +1135,8 @@ class SLM(nn.Module):
         """N325 (mHC): flat 2D read from private scratchpad lanes s (N, S, d) using h (N, d) -> (N, d).
         Compiled as one graph for all pass paths (`quick_mhc_read`). Starts at exact 0 when `mhc_in == 0`."""
         S = self.c.lanes - 1
-        raw_in = F.linear(h, self.mhc_gate.weight[:S], self.mhc_gate.bias[:S])
+        with torch.amp.autocast(h.device.type, enabled=False):
+            raw_in = F.linear(wide(h), wide(self.mhc_gate.weight[:S]), wide(self.mhc_gate.bias[:S]))
         if not torch.is_grad_enabled() and on_triton(s) and s.shape[-1] <= 512 and not torch.compiler.is_compiling():
             sk = _step_kernels()
             if sk is not None:
@@ -1151,7 +1165,8 @@ class SLM(nn.Module):
         """N325 (mHC/xHC): exact r == 0 write when lanes s == 0 (`M @ 0 == 0`): skips Sinkhorn + einsum over all B*T tokens.
         h_new, delta: (N, d) -> (N, S, d). Compiled as one graph (`quick_mhc_first`)."""
         S = self.c.lanes - 1
-        raw_w = F.linear(h_new, self.mhc_gate.weight[S:2 * S], self.mhc_gate.bias[S:2 * S])
+        with torch.amp.autocast(h_new.device.type, enabled=False):
+            raw_w = F.linear(wide(h_new), wide(self.mhc_gate.weight[S:2 * S]), wide(self.mhc_gate.bias[S:2 * S]))
         if (self.c.simple_hc and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
                 and on_triton(delta) and delta.shape[-1] <= 512 and S <= 16):
             sk = _step_kernels()
@@ -1166,7 +1181,8 @@ class SLM(nn.Module):
         Under mHC: s_next = (1 - g_w) * (M @ s) + g_w * (mhc_out * delta) with Sinkhorn doubly-stochastic M."""
         S = self.c.lanes - 1
         if self.c.simple_hc:
-            raw_w = F.linear(h_new, self.mhc_gate.weight[S:2 * S], self.mhc_gate.bias[S:2 * S])
+            with torch.amp.autocast(h_new.device.type, enabled=False):
+                raw_w = F.linear(wide(h_new), wide(self.mhc_gate.weight[S:2 * S]), wide(self.mhc_gate.bias[S:2 * S]))
             if (not torch.is_grad_enabled() and not torch.compiler.is_compiling()
                     and on_triton(s) and s.shape[-1] <= 512 and S <= 16):
                 sk = _step_kernels()
@@ -1532,7 +1548,9 @@ class SLM(nn.Module):
             k_ent = min(n, int(round(ent_share * n)))
             if k_ent:
                 if self.c.coda:
-                    coda_out = self.quick_coda_eval(x0, cis) if self.training and self.quick_coda_eval is not None else self._coda(x0, cis)
+                    use_qe = self.training and self.quick_coda_eval is not None
+                    bm_e = block_mask_2chunk(x0.shape[1], self.c.chunk, x0.device) if use_qe else None
+                    coda_out = self.quick_coda_eval(x0, cis, bm_e) if use_qe else self._coda(x0, cis)
                     z0 = self.norm(coda_out)
                 else:
                     z0 = h0
@@ -2483,11 +2501,14 @@ class SLM(nn.Module):
                 )
                 if do_think_ckpt:
                     t_ckpt = self.quick_think_ckpt if self.quick_think_ckpt is not None else self._think_ckpt
-                    out_t = t_ckpt(begin, lift, on, cis, v0=v0, mid=mid)
+                    bm_t = block_mask_2chunk(T, C, dev) if self.quick_think_ckpt is not None else None
+                    out_t = t_ckpt(begin, lift, on, cis, v0=v0, mid=mid, bm=bm_t) if bm_t is not None else t_ckpt(begin, lift, on, cis, v0=v0, mid=mid)
                 else:
                     vkw = {} if v0 is None else {"v0": v0}
                     if mid is not None:
                         vkw["mid"] = mid
+                    if think is self.quick or think is self.quick_sets:
+                        vkw["bm"] = block_mask_2chunk(T, C, dev)
                     out_t = think(begin, lift, on, cis, **vkw)
                 y, h, q, z = out_t[:4]
                 if c.loop_mid_kv and len(self.loop) > 1:
@@ -2902,21 +2923,31 @@ class SLM(nn.Module):
         cut = None if near is None else (near[1][own, t % self.c.chunk], near[2].index_select(0, own), *(part.index_select(0, own) for part in near[3]))
         return own, pairs, cut
 
-    def _rows_blocks(self, xk, lift, ck, wins, sees, wi, wj, ww, on=None, v0k=None, midk=None):
+    def _rows_blocks(self, xk, lift, ck, wins, sees, wi, wj, ww, on=None, v0k=None, midk=None, r_meta=None):
         """A pass's blocks for tokens run by themselves: states xk (K, d), rotary phases ck (K, ...), their windows
         (`_windows`), each token's keys laid over its place in the windows it stands in; on (K,): those still running
         (None: all). -> the states after the blocks (and updated midk when midk is not None)."""
         y = xk + lift
         new_midk = [] if midk is not None else None
         K_r = len(xk)
+        rk = _rows_sdpa_kernels() if (xk.is_cuda and on_triton(xk)) else None
         for i, (blk, win) in enumerate(zip(self.loop, wins)):
             q, new, gate = blk.qkv_gate(y[None], ck, v0k)  # the K tokens as one row: (1, h, K, hd) and (1, g, K, 2 * hd)
-            k, v = win.index_put((wi, ww), new[0].transpose(0, 1)[wj].to(win.dtype)).transpose(1, 2).chunk(2, -1)
-            # Native GQA L_q=1 attention (avoids CUTLASS fmha_cutlassB 64x64 tile padding: 4.8-73.9x faster on K=48..256)
-            grp = blk.h // blk.g
-            qg = q[0].transpose(0, 1).view(K_r, blk.g, grp, blk.hd)
-            sc = wide(torch.matmul(qg, k.transpose(-1, -2)) / math.sqrt(blk.hd)).masked_fill(~sees, -1e9)
-            att = torch.matmul(torch.softmax(sc, dim=-1).to(v.dtype), v).view(K_r, blk.h, 1, blk.hd)
+            q_k = q[0].transpose(0, 1)
+            new_k = new[0].transpose(0, 1).to(win.dtype)
+            if rk is not None and rk.can_rows_sdpa(q_k, win, new_k):
+                if r_meta is None:
+                    tlim = sees[:, 0, 0].sum(-1, dtype=torch.int32).clamp(min=1) - 1
+                    bounds = torch.searchsorted(wi, torch.arange(K_r + 1, device=wi.device, dtype=wi.dtype)).to(torch.int32)
+                    r_meta = (tlim, bounds, wj.to(torch.int32), ww.to(torch.int32))
+                att = rk.rows_sdpa_overlay(q_k, win, new_k, *r_meta).unsqueeze(2)
+            else:
+                k, v = win.index_put((wi, ww), new_k[wj]).transpose(1, 2).chunk(2, -1)
+                # Native GQA L_q=1 attention (avoids CUTLASS fmha_cutlassB 64x64 tile padding: 4.8-73.9x faster on K=48..256)
+                grp = blk.h // blk.g
+                qg = q_k.view(K_r, blk.g, grp, blk.hd)
+                sc = wide(torch.matmul(qg, k.transpose(-1, -2)) / math.sqrt(blk.hd)).masked_fill(~sees, -1e9)
+                att = torch.matmul(torch.softmax(sc, dim=-1).to(v.dtype), v).view(K_r, blk.h, 1, blk.hd)
             out = blk.finish(y[:, None], att, None if gate is None else gate[0].transpose(0, 1)[:, :, None])[:, 0]
             if midk is not None and i < len(self.loop) - 1:
                 y = out if on is None else torch.where(on[:, None], out, midk[i])
@@ -4191,7 +4222,7 @@ class SLM(nn.Module):
             return xk, h, stop, went, xn, sk, phk
         return xk, h, stop, went, xn, sk
 
-    def think(self, x, lift, on, cis, v0=None, mid=None):
+    def think(self, x, lift, on, cis, v0=None, mid=None, bm=None):
         """A pass's two blocks, and what the pass asks the memory. x (B, T, d); lift: the pass's own
         vector; on (B, T, 1): the tokens still running (stopped ones stay frozen).
         -> the states after the blocks, and `Overlay.query` of them. A function of its own so
@@ -4202,10 +4233,10 @@ class SLM(nn.Module):
         kv_mids = [] if want_mid else None
         for i, blk in enumerate(self.loop):
             if want_mid and i > 0:
-                out, kvi = blk(y, cis, self.c.chunk, keep=True, v0=v0)
+                out, kvi = blk(y, cis, self.c.chunk, keep=True, v0=v0, bm=bm)
                 kv_mids.append(kvi)
             else:
-                out = blk(y, cis, self.c.chunk, v0=v0)
+                out = blk(y, cis, self.c.chunk, v0=v0, bm=bm)
             if want_mid and i < len(self.loop) - 1:
                 y = torch.where(on, out, y if mid is None else mid[i])
                 new_mid.append(y)
@@ -4214,12 +4245,12 @@ class SLM(nn.Module):
         mq = self.mem.query_heads(y) if self.mem.read_h > 1 else self.mem.query(y)
         return (y, *mq) + ((new_mid, kv_mids) if want_mid else ())
 
-    def _think_ckpt(self, bx, lift, on, cis, v0=None, mid=None):
+    def _think_ckpt(self, bx, lift, on, cis, v0=None, mid=None, bm=None):
         """Compiled-safe activation-checkpointed `think` for dense `n_loop >= 3` passes."""
         has_v0 = v0 is not None
         has_mid = mid is not None
         def _inner(bx_, lx_, ox_, cx_, *extra):
-            ew = {}
+            ew = {"bm": bm}
             p = 0
             if has_v0:
                 ew["v0"] = extra[p]
@@ -4281,6 +4312,7 @@ class SLM(nn.Module):
         _mhc_kernels()
         _aim_kernels()
         _thin_sdpa_kernels()
+        _rows_sdpa_kernels()
         _mlp_kernels()
         SOFT["fn"] = torch.compile(_soft, dynamic=True)  # one graph for any number of rows
         SOFT["ce"] = torch.compile(_ce, dynamic=True)  # (the losses alone, where no gradient is wanted)

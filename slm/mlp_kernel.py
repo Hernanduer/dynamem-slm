@@ -188,9 +188,13 @@ def can_chunk_relu2_mlp(x: torch.Tensor, w_fc: torch.Tensor, min_m: int = 1024) 
     return x.dtype == torch.bfloat16
 
 
-def relu2_mlp_chunked(x: torch.Tensor, w_fc: torch.Tensor, w_out: torch.Tensor, chunk: int = 4096) -> torch.Tensor:
+def relu2_mlp_chunked(x: torch.Tensor, w_fc: torch.Tensor, w_out: torch.Tensor, chunk: int = 0) -> torch.Tensor:
     lead = x.shape[:-1]
     x2 = x.reshape(-1, x.shape[-1])
     if x2.dtype != torch.bfloat16 and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16:
         x2 = x2.to(torch.bfloat16)
+    if chunk <= 0:
+        # Target ~18 MiB bf16 intermediate tile (2 tiles = ~36 MiB L2-resident on 64 MB Ada L2):
+        # M <= 1536 -> 6144 (4 tiles for N=24576, -11.6%); M > 1536 -> 4096 (6 tiles, 16 MiB each).
+        chunk = 6144 if w_fc.shape[0] <= 1536 else 4096
     return _relu2_mlp_fwd_op(x2, w_fc, w_out, chunk).view(*lead, x.shape[-1])
