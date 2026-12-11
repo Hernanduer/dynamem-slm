@@ -1287,7 +1287,7 @@ def try_rows_tail_cg(model, x, h, stop, active, b, t, start_r, D, tie, cis, seen
     if (not getattr(model, "rows_tail_cg", True) or not getattr(model, "beyond_cg", False)
             or not x.is_cuda or not torch.is_grad_enabled() or torch.compiler.is_compiling()
             or start_r < model.PASS_HIST - 1 or S <= 0
-            or model.mem.slow or model.mem.read_h <= 1 or not c.mem_gate or not c.step_gate
+            or model.mem.slow or model.mem.read_h <= 1 or not c.mem_gate or not c.step_gate or c.mem_pre_loop
             or lanes is None or phist is None or xa is None or v0 is None or mid is None or near is None
             or shared is None or K == 0 or K > max(BUCKETS)
             or (sets is not None and not isinstance(sets, Loaded))):
@@ -1361,7 +1361,7 @@ def try_beyond_cg(model, x, rows, start, cis, seen, sets, feeds, place, thoughts
     if (not forced or not x.is_cuda or not torch.is_grad_enabled() or torch.compiler.is_compiling()
             or pick is not None or said is not None or aimed is not None or free is not None
             or own_fed is not None or ran is not None or start < model.PASS_HIST - 1
-            or model.mem.slow or model.mem.read_h <= 1 or not c.mem_gate or not c.step_gate
+            or model.mem.slow or model.mem.read_h <= 1 or not c.mem_gate or not c.step_gate or c.mem_pre_loop
             or lanes is None or phist is None or xa is None or v0 is None or mid is None or near is None
             or shared is None or last < start or len(rows) == 0 or len(rows) > max(BUCKETS)
             or (sets is not None and not isinstance(sets, Loaded))):

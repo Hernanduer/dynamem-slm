@@ -1,0 +1,348 @@
+"""Exact fp64, CUDA, compile, and step/prefill parity tests for `Config.mem_pre_loop` (D293:
+Overlay `dM` read & pass-0 write moved to the entrance of `loop[0]`, within-chunk `near` dropped)."""
+import copy
+import pytest
+import torch
+
+from slm.model import ASST, Config, SLM, load, save
+
+
+def _cfg(**over):
+    kw = dict(
+        vocab=272, d=64, n_head=4, head=16, kv_heads=4, mlp=128, loop_mlp=128, coda_mlp=128,
+        n_pre=2, n_loop=3, chunk=8, max_loops=4, cap=10, dk=32, dv=32, expand=128, active=8,
+        near=False, mem_pre_loop=True, coda=1, coda_n_head=4, coda_kv_heads=4,
+        feed=True, slots=2, point=16, ahead=True, nowhere=True,
+        point_mid=True, point_ctx=True, point_pos=True, point_pos_cap=1.5, point_span=True,
+        point_span_mono=True, point_vis=True, aim_mlp=32,
+        qk_norm=True, v_res=True, pre_canon=True, anchor=True,
+        lanes=4, lane_k=2, simple_hc=True, pass_attn=16, pass_attn_heads=2, loopback=True,
+        step_gate=16, step_gate_dx=True, halt_delta=True, mem_gate=True,
+        loop_mid_kv=True, attn_gate=True, mem_read_heads=2, retro_bind=16, retro_heads=1,
+        lex_ent=64, set_decay=0.08, fed_once=True, no_m=True,
+    )
+    kw.update(over)
+    return Config(**kw)
+
+
+def _init_nontrivial(m):
+    with torch.no_grad():
+        for name in ("mhc_in", "mhc_out", "ares_out", "aimed", "aimed_mid", "aimed_ctx", "anchor"):
+            if hasattr(m, name):
+                getattr(m, name).normal_(0, 0.25)
+        for name in ("aim_pos", "aim_span", "aim_vis", "aim_down", "step_down", "step_up"):
+            if hasattr(m, name):
+                getattr(m, name).weight.normal_(0, 0.2)
+        if hasattr(m, "mem") and hasattr(m.mem, "o"):
+            m.mem.o.weight.normal_(0, 0.25)
+            if hasattr(m.mem, "o_extra"):
+                m.mem.o_extra.weight.normal_(0, 0.25)
+        if hasattr(m, "lex_ent"):
+            m.lex_ent.o_ent.weight.normal_(0, 0.25)
+
+
+def test_mem_pre_loop_guards_and_zero_weight_delta(tmp_path):
+    with pytest.raises(AssertionError, match="near"):
+        SLM(_cfg(mem_pre_loop=True, near=True))
+    m_pre = SLM(_cfg(mem_pre_loop=True, near=False))
+    m_post = SLM(_cfg(mem_pre_loop=False, near=False))
+    assert m_pre.n_params() == m_post.n_params()
+    save(m_pre, str(tmp_path))
+    m_loaded = load(str(tmp_path / "model.pt"))
+    assert m_loaded.c.mem_pre_loop is True and m_loaded.c.near is False
+
+
+def test_mem_pre_loop_causal_loop0_sees_dm_on_pass0():
+    """Verify `dM` read actually enters `loop[0]` on pass 0 under `mem_pre_loop=True` (unlike `False`)."""
+    torch.manual_seed(7)
+    for pre_flag in (True, False):
+        m = SLM(_cfg(mem_pre_loop=pre_flag, lex_ent=0, mem_read_heads=2)).double().eval()
+        _init_nontrivial(m)
+        B, T = 1, 16
+        idx = torch.randint(10, 50, (B, T))
+        seen_in = []
+        hook = m.loop[0].register_forward_pre_hook(lambda mod, args: seen_in.append(args[0].detach().clone()))
+        try:
+            sheet = torch.randint(10, 50, (B, 1, 8))
+            sets = m.write_sets(sheet)
+            load_at = torch.tensor([[0]])
+            m.forward(idx, overlay=True, sets=sets, load_at=load_at, thr=0.9999)
+            in_with = seen_in.pop()
+            m.forward(idx, overlay=True, sets=None, load_at=None, thr=0.9999)
+            in_without = seen_in.pop()
+        finally:
+            hook.remove()
+        diff = (in_with - in_without).abs().max().item()
+        if pre_flag:
+            assert diff > 1e-4, f"loop[0] input did not see dM read on pass 0 (diff={diff})"
+        else:
+            assert diff < 1e-12, f"post-loop model unexpectedly leaked dM into pass-0 loop[0] (diff={diff})"
+
+
+def test_mem_pre_loop_write_set_matches_forward_dm_fp64():
+    """Verify `write_set` and `_sheet_encode` produce the exact same `dM` as `forward()` pass 0."""
+    torch.manual_seed(11)
+    m = SLM(_cfg(lex_ent=0, chunk=8)).double().eval()
+    _init_nontrivial(m)
+    idx = torch.randint(10, 50, (2, 16))
+    dm_ws = m.write_set(idx, sweeps=1, allow_compile=False)
+    # _write_set_pair (non-compiled) & forward overlay
+    _, info = m.forward(idx, overlay=True, thr=0.9999)
+    dm_fwd = info["dM"]
+    assert (dm_ws - dm_fwd).abs().max().item() < 1e-12, f"write_set vs forward dM diff {(dm_ws - dm_fwd).abs().max().item()}"
+    # _sheet_encode matches write_set plan directly
+    x_emb = torch.nn.functional.embedding(idx, m.table(read=True))
+    from slm.model import rope
+    cis = rope(0, idx.shape[1], m.c.hd, idx.device).double()
+    cis_r = rope(0, idx.shape[1], m.mem.retro_d, idx.device).double()
+    rows, val_z, v, scale, sp, slow = m._sheet_encode(x_emb, idx != 0, cis, cis_r)
+    dM = val_z.new_zeros(len(idx), m.c.expand, m.c.dv)
+    for s in range(rows.shape[1]):
+        dM = (m.mem.write_first_gathered if s == 0 else m.mem.write_gathered)(
+            dM, rows[:, s], val_z[:, s], None if slow is None else slow[:, s], v[:, s], scale[:, s],
+        )
+    assert (dM - dm_ws).abs().max().item() < 1e-12
+
+
+@pytest.mark.parametrize("mem_read_heads", [1, 2])
+def test_mem_pre_loop_all_training_paths_exact_fp64(mem_read_heads):
+    """Exact fp64 fwd + bwd parity (`< 1e-10`) across dense == thin (thin_mlp False & True) == split == rows_pass
+    == story `_rows_tail` == `beyond()`, WITH loaded fact sheets (`sheets`, `load_at`) and `set_decay`."""
+    torch.manual_seed(29 + mem_read_heads)
+    m_base = SLM(_cfg(mem_read_heads=mem_read_heads, chunk=8, max_loops=4, cap=8)).double().train()
+    _init_nontrivial(m_base)
+    with torch.no_grad():
+        m_base.halt.bias.fill_(0.6)  # mixed halting across passes 0..3
+
+    B, T = 2, 24
+    idx = torch.randint(10, 50, (B, T))
+    idx[:, 0] = ASST
+    w = torch.ones(B, T, dtype=torch.float64)
+    think = torch.zeros(B, T, dtype=torch.bool)
+    think[:, 4:18] = True
+    calm = torch.ones(B, T, dtype=torch.bool)
+    sheets = torch.randint(10, 50, (B, 2, 8))
+    load_at = torch.tensor([[0, 10], [2, 17]])
+    thoughts = torch.full((B, 7, m_base.c.slots, T), -1, dtype=torch.long)
+    thoughts[0, :6, 0, 10] = 15; thoughts[0, :6, 1, 10] = 20
+    thoughts[1, :5, 0, 14] = 18; thoughts[1, :5, 1, 14] = 22
+
+    def run_variant(alone, alone_fed, thin_fed, thin_mlp, split, rest, use_thoughts):
+        m = copy.deepcopy(m_base)
+        m.alone, m.alone_fed, m.thin_fed, m.thin_mlp, m.split = alone, alone_fed, thin_fed, thin_mlp, split
+        torch.manual_seed(2026)
+        loss, _ = m.loss(
+            idx, w, think, sheets=sheets, load_at=load_at,
+            p_seq=0.5 if not rest else 0.0, p_think=0.25 if not rest else 0.0,
+            calm=calm, rest=rest,
+            thoughts=thoughts if use_thoughts else None,
+            p_chain=1.0 if use_thoughts else 0.0,
+        )
+        loss.backward()
+        grads = {n: (torch.zeros_like(p) if p.grad is None else p.grad.clone()) for n, p in m.named_parameters()}
+        return loss.item(), grads
+
+    # 1. Task batch with beyond() chains: dense vs thin(False) vs thin(True) vs split vs rows_pass
+    l_ref, g_ref = run_variant(0.0, 0.0, False, False, False, False, True)
+    for label, kw in (
+        ("thin_no_mlp", dict(alone=0.0, alone_fed=0.0, thin_fed=True, thin_mlp=False, split=False)),
+        ("thin_mlp", dict(alone=0.0, alone_fed=0.0, thin_fed=True, thin_mlp=True, split=False)),
+        ("split", dict(alone=1.0, alone_fed=0.0, thin_fed=False, thin_mlp=False, split=True)),
+        ("rows_pass", dict(alone=1.0, alone_fed=1.0, thin_fed=False, thin_mlp=False, split=False)),
+    ):
+        lv, gv = run_variant(**kw, rest=False, use_thoughts=True)
+        assert abs(lv - l_ref) < 1e-10, f"task {label} (H={mem_read_heads}) loss diff {abs(lv - l_ref)}"
+        for n in g_ref:
+            diff = (gv[n] - g_ref[n]).abs().max().item()
+            assert diff < 1e-9, f"task {label} (H={mem_read_heads}) grad diff {diff:.3e} on {n}"
+
+    # 2. Story batch (`rest=True`): dense vs `_rows_tail`
+    ls_ref, gs_ref = run_variant(0.0, 0.0, False, False, False, True, False)
+    ls_rt, gs_rt = run_variant(1.0, 1.0, False, False, False, True, False)
+    assert abs(ls_rt - ls_ref) < 1e-10, f"story _rows_tail (H={mem_read_heads}) loss diff {abs(ls_rt - ls_ref)}"
+    for n in gs_ref:
+        diff = (gs_rt[n] - gs_ref[n]).abs().max().item()
+        assert diff < 1e-9, f"story _rows_tail (H={mem_read_heads}) grad diff {diff:.3e} on {n}"
+
+
+@pytest.mark.parametrize("mode", ["1p", "4p", "gated", "deep", "bare"])
+def test_mem_pre_loop_forward_step_prefill_parity_fp64(mode):
+    """Exact fp64 parity (`< 1e-10`) of `forward()` == `step()` == `prefill() + step()` across 3 chunks."""
+    torch.manual_seed(43)
+    m = SLM(_cfg(chunk=4, max_loops=4, cap=8, mem_read_heads=2)).double().eval()
+    _init_nontrivial(m)
+    overlay = (mode != "bare")
+    with torch.no_grad():
+        if mode == "1p":
+            m.halt.bias.fill_(10.0)
+            thr = 0.5
+        elif mode == "4p":
+            m.halt.bias.fill_(-10.0)
+            m.says.bias.fill_(-5.0)
+            thr = 0.9999
+        elif mode == "gated":
+            m.halt.bias.fill_(0.0)
+            m.says.bias.fill_(0.2)
+            thr = 0.5
+        elif mode == "deep":
+            m.halt.bias.fill_(-10.0)
+            m.says.bias.fill_(5.0)
+            thr = 0.5
+        else:  # bare (overlay=False)
+            m.halt.bias.fill_(0.0)
+            m.says.bias.fill_(0.1)
+            thr = 0.5
+
+    B, T = 3, 12  # 3 full chunks -> exercises chunk folding, dM read across chunks, window slide
+    idx = torch.randint(10, 50, (B, T))
+    # First 5 tokens are prompt (fed_once=True), then ASST at pos 5 -> tests prefill() + step()!
+    idx[:, 5] = ASST
+
+    fwd_logits, fwd_info = m.forward(idx, overlay=overlay, thr=thr)
+
+    # 1. Pure token-by-token step()
+    st = m.init_state(B, idx.device)
+    step_logits = torch.stack([m.step(idx[:, p], st, overlay=overlay, thr=thr) for p in range(T)], 1)
+    assert int(st["passes"]) == int(fwd_info["passes"])
+    assert (step_logits - fwd_logits).abs().max().item() < 1e-10
+
+    # 2. Chunked prefill() for prompt tokens followed by step()
+    st_pf = m.init_state(B, idx.device)
+    n_pf = m.prefill(idx, st_pf, overlay=overlay)
+    assert n_pf == 5
+    tail_logits = torch.stack([m.step(idx[:, p], st_pf, overlay=overlay, thr=thr) for p in range(n_pf, T)], 1)
+    assert (tail_logits - fwd_logits[:, n_pf:]).abs().max().item() < 1e-10
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_mem_pre_loop_cuda_compiled_and_step_cg_target_arch():
+    """Verify compiled fullgraph training (`8Q/8KV@64`, `dw=192`, `id_dim=64`, `mem_pre_loop=True`, `near=False`)
+    and CUDA-Graph `step()` parity against eager `forward()`."""
+    dev = torch.device("cuda")
+    torch.manual_seed(293)
+    cfg = _cfg(
+        d=256, n_head=8, head=64, kv_heads=8, coda_n_head=8, coda_kv_heads=8,
+        mlp=512, loop_mlp=512, coda_mlp=512, chunk=64, words=64, dw=192, id_dim=64,
+        small_emb=True, in_proj=True, dk=160, dv=128, expand=512, active=16,
+        lanes=8, lane_k=4, pass_attn=32, pass_attn_heads=4, lex_ent=256, retro_bind=64,
+        mem_pre_loop=True, near=False,
+    )
+    m_c = SLM(cfg).to(dev).train()
+    _init_nontrivial(m_c)
+    with torch.no_grad():
+        m_c.halt.bias.fill_(0.8)
+    m_e = copy.deepcopy(m_c)
+    m_c.thin_mlp = m_e.thin_mlp = True
+    m_c.compile_conv(workers=1, rows=True, prelude=True, coda=True)
+
+    B, T = 2, 128
+    idx = torch.randint(10, 50, (B, T), device=dev)
+    idx[:, 0] = ASST
+    w = torch.ones(B, T, device=dev)
+    think = torch.zeros(B, T, dtype=torch.bool, device=dev)
+    think[:, 64:96] = True
+    calm = torch.ones(B, T, dtype=torch.bool, device=dev)
+    sheets = torch.randint(10, 50, (B, 1, 64), device=dev)
+    load_at = torch.tensor([[0], [32]], device=dev)
+    thoughts = torch.full((B, 7, cfg.slots, T), -1, dtype=torch.long, device=dev)
+    thoughts[0, :6, 0, 72:80] = 15; thoughts[0, :6, 1, 72:80] = 20
+    thoughts[1, :5, 0, 72:80] = 18; thoughts[1, :5, 1, 72:80] = 22
+
+    # 1. Compiled task + sheets + beyond() + thin_mlp vs eager in bf16
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        torch.manual_seed(55)
+        lc, _ = m_c.loss(idx, w, think, sheets=sheets, load_at=load_at, p_seq=0.5, p_think=0.25, calm=calm, rest=False, thoughts=thoughts, p_chain=1.0)
+        torch.manual_seed(55)
+        le, _ = m_e.loss(idx, w, think, sheets=sheets, load_at=load_at, p_seq=0.5, p_think=0.25, calm=calm, rest=False, thoughts=thoughts, p_chain=1.0)
+    assert abs(lc.item() - le.item()) < 1e-2, f"compiled task diff {abs(lc.item() - le.item())}"
+    lc.backward()
+    # Verify key parameters received finite non-None gradients
+    for name in ("word.weight", "word_in.weight", "mem.q.weight", "mem.q_extra.weight", "mem.o.weight", "mem.o_extra.weight", "mem.eta", "reads.weight", "loop.0.qkv.weight"):
+        p = dict(m_c.named_parameters())[name]
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"bad grad on {name}"
+
+    # 2. Compiled story `_rows_tail`
+    m_c.zero_grad(set_to_none=True)
+    m_e.zero_grad(set_to_none=True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        torch.manual_seed(56)
+        lcs, _ = m_c.loss(idx, w, think, p_seq=0.0, p_think=0.0, calm=calm, rest=True)
+        torch.manual_seed(56)
+        les, _ = m_e.loss(idx, w, think, p_seq=0.0, p_think=0.0, calm=calm, rest=True)
+    assert abs(lcs.item() - les.item()) < 1e-2, f"compiled story diff {abs(lcs.item() - les.item())}"
+    lcs.backward()
+
+    # 3. CUDA Graph `step()` vs `forward()` in fp32 across 2 chunks (128 tokens)
+    m_eval = copy.deepcopy(m_e).eval()
+    with torch.no_grad():
+        m_eval.halt.bias.fill_(0.0)
+        fwd_l, fwd_i = m_eval.forward(idx, overlay=True, thr=0.5)
+        st = m_eval.init_state(B, dev)
+        st_l = torch.stack([m_eval.step(idx[:, p], st, overlay=True, thr=0.5) for p in range(T)], 1)
+        assert "_cg" in st, "CUDA graph step path did not activate"
+        assert int(st["passes"]) == int(fwd_i["passes"])
+        assert (st_l - fwd_l).abs().max().item() < 2e-4, f"CUDA-Graph step vs forward diff {(st_l - fwd_l).abs().max().item()}"
+
+
+def test_mem_pre_loop_harness_ragged_matches_single_fp64():
+    """Verify batched ragged `harness.run` (`_prefill_aligned` + `step(rag=True)` + `pend.end_rows`)
+    matches single-stream `harness.run` under `mem_pre_loop=True` across chunk boundaries."""
+    from slm.harness import MemFS, Stream, run
+
+    torch.manual_seed(77)
+    m = SLM(_cfg(chunk=4, max_loops=4, cap=6, mem_read_heads=2)).double().eval()
+    _init_nontrivial(m)
+    with torch.no_grad():
+        m.halt.bias.fill_(0.0)
+    prompts = ["Hello world!", "A slightly longer prompt crossing chunks."]
+    # Single-stream reference
+    ref_outs = []
+    for p in prompts:
+        st1 = m.init_state(1, torch.device("cpu"))
+        s1 = Stream(MemFS(), max_gen=12)
+        s1.user(p)
+        run(m, [s1], st1, overlay=True, thr=0.5, max_steps=64)
+        ref_outs.append(list(s1.answer))
+    # Batched ragged
+    st2 = m.init_state(2, torch.device("cpu"))
+    streams = []
+    for p in prompts:
+        s = Stream(MemFS(), max_gen=12)
+        s.user(p)
+        streams.append(s)
+    run(m, streams, st2, overlay=True, thr=0.5, max_steps=64)
+    assert [list(s.answer) for s in streams] == ref_outs
+
+
+def test_mem_pre_loop_train_cli_forces_no_near(tmp_path, monkeypatch):
+    """Verify `train.py --mem-pre-loop --second-at 0` forces `cfg.near=False` even in Stage 2,
+    runs cleanly end-to-end, and blocks flipping `--mem-pre-loop` on `--resume`."""
+    import train as train_mod
+    Vocab = train_mod.Vocab
+
+    monkeypatch.setattr(train_mod, "fixed_convs", lambda n, max_len, chunk, seed="eval", tok=Vocab(), real=train_mod.fixed_convs: real(2, max_len, chunk, seed, tok))
+    monkeypatch.setattr(train_mod.torch.cuda, "is_available", lambda: False)
+
+    out_dir = tmp_path / "run"
+    common = [
+        "--out", str(out_dir),
+        "--stories", "", "--held", "", "--words", "",
+        "--no-compile", "--no-bf16", "--workers", "1",
+        "--d", "64", "--n-head", "4", "--head", "16", "--kv-heads", "4",
+        "--coda-n-head", "4", "--coda-kv-heads", "4",
+        "--mlp", "128", "--loop-mlp", "128", "--coda-mlp", "128",
+        "--n-loop", "3", "--chunk", "16", "--lens", "32", "--story-max", "32",
+        "--batch-tokens", "64", "--grad-accum", "1",
+        "--expand", "128", "--dv", "32", "--mem-read-heads", "2",
+        "--retro-bind", "16", "--lex-ent", "64", "--lanes", "4", "--lane-k", "2", "--simple-hc",
+        "--pass-attn", "16", "--pass-attn-heads", "2", "--loopback",
+        "--near", "--second-at", "0", "--steps", "2", "--stop-at", "1", "--eval-every", "4",
+    ]
+    train_mod.main(common + ["--mem-pre-loop"])
+    m = load(str(out_dir / "model.pt"))
+    assert m.c.mem_pre_loop is True
+    assert m.c.near is False
+    # Resuming with conflicting --no-mem-pre-loop must fail loudly
+    with pytest.raises(AssertionError, match="mem-pre-loop"):
+        train_mod.main(common + ["--resume", str(out_dir / "model.pt"), "--start-step", "1", "--stop-at", "2", "--no-mem-pre-loop"])
+

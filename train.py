@@ -874,6 +874,8 @@ def main(argv=None, carried=None):
                     help="v18 (D235): number of independent retrospective pointer heads (default 1; 2 x 64 = +55,617 over v17)")
     ap.add_argument("--mem-read-heads", type=int, default=None, metavar="H",
                     help="v19: parallel dM read query heads (default 1; 2 = +q_extra/+o_extra decoupled read head, zero write gate)")
+    ap.add_argument("--mem-pre-loop", action=argparse.BooleanOptionalAction, default=None,
+                    help="D293: move Overlay (dM) read & pass-0 write to entrance of loop[0] and disable within-chunk near (+0 base weights)")
     ap.add_argument("--multi-sweep", action="store_true",
                     help="v19/v26: train sheet `compact_sets` across sweeps in {1 (75%), 2 (12.5%), 4 (12.5%)} (reuses `plan`, +0 weights)")
     ap.add_argument("--set-decay", type=float, default=None, metavar="D",
@@ -980,7 +982,7 @@ def main(argv=None, carried=None):
                 assert v_mlp >= old_v, f"--{k_mlp.replace('_', '-')} ({v_mlp}) must be >= checkpoint's ({old_v})"
             setattr(cfg, k_mlp, v_mlp)
     cfg.near = reads_inside(a.near, cfg.expand, second, cfg.near)
-    for name in ("chunk", "anchor", "lanes", "lane_k", "simple_hc", "pass_attn", "pass_attn_heads", "infiloop", "loopback",
+    for name in ("chunk", "anchor", "lanes", "lane_k", "simple_hc", "mem_pre_loop", "pass_attn", "pass_attn_heads", "infiloop", "loopback",
                  "step_drop", "whole_drop", "self_feed", "silent_on", "silent_explore",
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
@@ -989,6 +991,11 @@ def main(argv=None, carried=None):
                  "set_decay", "mem_decay", "lex_decay"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
+    if old and a.mem_pre_loop is not None:
+        assert a.mem_pre_loop == old.c.mem_pre_loop, f"--mem-pre-loop ({a.mem_pre_loop}) cannot change on --resume (old {old.c.mem_pre_loop})"
+    if cfg.mem_pre_loop:
+        a.near = False
+        cfg.near = False
     if not old and a.ponder_calm is None and cfg.explore_ent > 0:
         cfg.ponder_calm = 0.005
     assert cfg.chunk >= 16 and all(L % cfg.chunk == 0 for L in a.lens), f"--chunk ({cfg.chunk}) must divide every length in --lens ({a.lens})"
@@ -1234,6 +1241,8 @@ def main(argv=None, carried=None):
         print(f"v4/delib: step_gate_dx={cfg.step_gate_dx} calm_focus={cfg.calm_focus} rand_is={cfg.rand_is:g} gate_drop={cfg.gate_drop:g} (+{d_n:,} weights)", flush=True)
     if cfg.point_mid:
         print(f"v5/reasoning: point_mid=True (+{cfg.d} weights)", flush=True)
+    if cfg.mem_pre_loop:
+        print("D293: mem_pre_loop=True (Overlay dM read & pass-0 write at entrance of loop[0], near=False, +0 weights)", flush=True)
     if cfg.lane_k or cfg.pass_attn or cfg.infiloop or cfg.simple_hc or cfg.point_ctx or cfg.aim_mlp:
         a_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("ares_", "infiloop_", "lb_")))
         c_n = sum(p.numel() for n, p in model.named_parameters() if n == "aimed_ctx")
