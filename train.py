@@ -1644,7 +1644,7 @@ def main(argv=None, carried=None):
                     print("  swap: " + "  ".join(f"{kind} batches {b:.0f}: {r / max(b, 1):.1f} of {a.swap} rows swapped words ({e / max(b, 1):.0f} eligible), "
                                                  f"{s / max(w, 1):.1%} of word tokens" for kind, (b, r, e, w, s) in zip(("task", "story"), tally.tolist())), flush=True)
                     tally.zero_()
-            if step % a.eval_every == 0 or step == last:
+            if (a.eval_every > 0 and step % a.eval_every == 0) or step == last:
                 drawn = rng_state(dev)  # (the evaluation takes nothing from training's random draws: their state is put back after it)
                 model.eval()
                 # The five columns in one call: the sets written once a batch, the turns with their chains counted from the pass that

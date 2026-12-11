@@ -3691,7 +3691,7 @@ T4_WIDE_CONTAINERS = (
     "crib", "nest", "pantry", "closet", "cellar", "attic", "cupboard", "wardrobe", "dresser", "purse",
     "wallet", "backpack", "suitcase",
 )
-T4_GRID_NOUNS = ("dot", "mark", "pin", "piece", "block", "spot", "point", "item", "symbol", "token")
+T4_GRID_NOUNS = ("dot", "mark", "pin", "piece", "block", "spot", "point", "item", "symbol", "token", "unit", "marker", "node", "figure")
 T4_GRID_SHAPES = ("block", "ring", "cube", "star", "disc", "plate", "tile", "bar", "card", "stone")
 T4_PLACES = (
     "meadow", "harbor", "garden", "hill", "lake", "beach", "cabin",
@@ -4367,11 +4367,12 @@ def _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_disp, unk_lb
         buf.append(f"we know {p} is ")
         _emit_lit(goal, tgt_neg, base_idx.get((goal, tgt_neg)))
         buf.append(".")
-        if extra_fact is not None and extra_fact[1] != goal:
+        if extra_fact is not None and extra_fact[1] != goal and (extra_fact[1], extra_fact[2]) not in used_bases:
             buf.append(f" We also know {p} is ")
             _emit_lit(extra_fact[1], extra_fact[2], extra_fact[0])
             buf.append(".")
-        buf.append(f" Checking the question: is {p} {q_str}? {ans_disp}.")
+        verdict_rel = "that matches" if (tgt_neg == ask_neg) else "that contradicts it"
+        buf.append(f" The question asks if {p} is {q_str}: {verdict_rel}, so {ans_disp}.")
         return "".join(buf), refs
 
     # Group sequential unary chains while keeping exact rule indices!
@@ -4400,11 +4401,12 @@ def _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_disp, unk_lb
             buf.append(f", {p} is " if yi == 0 else f", so {p} is ")
             _emit_lit(y, ng, r_idx)
         buf.append(".")
-    if extra_fact is not None and extra_fact[1] != goal:
+    if extra_fact is not None and extra_fact[1] != goal and (extra_fact[1], extra_fact[2]) not in used_bases:
         buf.append(f" We also know {p} is ")
         _emit_lit(extra_fact[1], extra_fact[2], extra_fact[0])
         buf.append(".")
-    buf.append(f" Checking the question: is {p} {q_str}? {ans_disp}.")
+    verdict_rel = "that matches" if (tgt_neg == ask_neg) else "that contradicts it"
+    buf.append(f" The question asks if {p} is {q_str}: {verdict_rel}, so {ans_disp}.")
     return "".join(buf), refs
 
 
@@ -5281,7 +5283,11 @@ def t_rules_branch(w):
                 p_th_v = 1.0 if want_folio_v else (0.22 if want_oow_v else (0.10 if d0_v else (0.28 if d1_v else 0.48)))
                 if w.training and r.random() < p_th_v:
                     g_str = ask_prop if ask_prop is not None else f"{q_v[1]} {q_o}"
-                    q_str = f"not {g_str}" if ask_neg else g_str
+                    asked_v = (
+                        f"the {e0} is {'not ' if ask_neg else ''}{ask_prop}"
+                        if ask_prop is not None else
+                        f"the {e0} {'does not ' + q_v[1] if ask_neg else q_v[0]} the {q_o}"
+                    )
                     if want_folio_v:
                         ans_v = {"yes": "True", "no": "False", "it does not say": "Uncertain"}[answer]
                         unk_v = "Uncertain"
@@ -5342,17 +5348,36 @@ def t_rules_branch(w):
                             if sp_qv_w and sp_qv_w[0] <= sp_qpred_v[1]:
                                 sp_qpred_v = (sp_qv_w[0], sp_qpred_v[1])
 
+                    def _vstep_english(tag, stxt):
+                        """Render a grammatical English predicate phrase (preserving full verb object on negated verbs!)."""
+                        if tag in by_tag:
+                            si, _kw, p_off = by_tag[tag]
+                            raw_p = sents[si][p_off:-1].strip()
+                            if raw_p.startswith("are not "):
+                                raw_p = "is not " + raw_p[len("are not "):]
+                            elif raw_p.startswith("are "):
+                                raw_p = "is " + raw_p[len("are "):]
+                            elif raw_p.startswith("do not "):
+                                raw_p = "does not " + raw_p[len("do not "):]
+                            elif raw_p.startswith("do "):
+                                raw_p = raw_p[len("do "):]
+                            if raw_p:
+                                return raw_p
+                        return stxt
+
                     def _emit_vstep(tag, stxt):
-                        is_n = stxt.startswith("not ")
-                        core = stxt[4:] if is_n else stxt
-                        if is_n:
-                            buf_v.append("not ")
-                        ch_v = sum(len(x) for x in buf_v)
-                        buf_v.append(core)
+                        eng = _vstep_english(tag, stxt)
+                        core = stxt[4:] if stxt.startswith("not ") else stxt
+                        ch_base = sum(len(x) for x in buf_v)
+                        buf_v.append(eng)
                         sp_t = _vtag_sp(tag)
                         if sp_t:
-                            st_w = stxt if (not len(w.tok) or len(w.tok.enc(stxt)) <= SLOTS) else core.split()[0]
-                            psteps_v.append((ch_v, core.split()[0], [st_w], [sp_t]))
+                            kw_tok = core.split()[0]
+                            m_kw = re.search(rf"\b{re.escape(kw_tok)}\b", eng)
+                            ch_v = ch_base + (m_kw.start() if m_kw else 0)
+                            w_anchor = m_kw.group(0) if m_kw else eng.split()[0]
+                            st_w = stxt if (not len(w.tok) or len(w.tok.enc(stxt)) <= SLOTS) else kw_tok
+                            psteps_v.append((ch_v, w_anchor, [st_w], [sp_t]))
 
                     if base_ans == "it does not say":
                         all_v_br = ([chain_tags[:3]] if chain_tags else []) + [dc[:2] for dc in e0_dist_chains[:2] if dc]
@@ -5361,47 +5386,62 @@ def t_rules_branch(w):
                         else:
                             for bi_v, br_v in enumerate(all_v_br):
                                 if bi_v:
-                                    buf_v.append(" Also, ")
+                                    buf_v.append(f" Also, the {e0} ")
+                                else:
+                                    buf_v.append(f"we know the {e0} ")
                                 for si_v, (tg_v, st_v) in enumerate(br_v):
                                     if si_v:
-                                        buf_v.append(", which means ")
+                                        buf_v.append(f", so the {e0} ")
                                     _emit_vstep(tg_v, st_v)
                                 buf_v.append(".")
+                        unp_pos = (
+                            f"the {e0} is {ask_prop} or is not {ask_prop}"
+                            if ask_prop is not None else
+                            f"the {e0} {q_v[0]} the {q_o} or does not {q_v[1]} the {q_o}"
+                        )
                         buf_v.append(" We have not proved ")
                         ch_gv = sum(len(x) for x in buf_v)
-                        buf_v.append(f"{g_str} or not {g_str}, so the answer is {unk_v}.")
+                        buf_v.append(f"{unp_pos}, so the answer is {unk_v}.")
                         if sp_qpred_v:
-                            psteps_v.append((ch_gv, g_str.split()[0], [g_str.split()[0]], [sp_qpred_v]))
+                            key_u = ask_prop if ask_prop is not None else q_v[0]
+                            m_gu = re.search(rf"\b{re.escape(key_u)}\b", unp_pos)
+                            ch_gu = ch_gv + (m_gu.start() if m_gu else 0)
+                            psteps_v.append((ch_gu, key_u, [g_str.split()[0]], [sp_qpred_v]))
                     else:
                         if xfer_subj:
-                            buf_v.append(f"since {xfer_subj} ")
+                            buf_v.append(f"since the {xfer_subj} ")
+                        else:
+                            buf_v.append(f"we know the {e0} ")
                         c_tags = [tg for tg, _ in chain_tags]
                         if len(c_tags) >= 3 and c_tags[0] == "f0" and c_tags[1] == "f1":
                             _emit_vstep(chain_tags[0][0], chain_tags[0][1])
                             buf_v.append(" and ")
                             _emit_vstep(chain_tags[1][0], chain_tags[1][1])
                             for tg_v, st_v in chain_tags[2:]:
-                                buf_v.append(", so ")
+                                buf_v.append(f", so the {e0} ")
                                 _emit_vstep(tg_v, st_v)
                         else:
                             for si_v, (tg_v, st_v) in enumerate(chain_tags):
                                 if si_v:
-                                    buf_v.append(", so ")
+                                    buf_v.append(f", so the {e0} ")
                                 _emit_vstep(tg_v, st_v)
                         buf_v.append(".")
-                        # E268: 28% distractor branch after winning chain so question check MUST point back to question!
-                        if e0_dist_chains and r.random() < 0.28:
+                        # Distractor branch after winning chain so question check MUST point back to question
+                        if e0_dist_chains and r.random() < 0.18:
                             dc_ex = e0_dist_chains[0][:1]
                             if dc_ex and dc_ex[0][1] != g_str and dc_ex[0][1] != f"not {g_str}":
-                                buf_v.append(" Also, ")
+                                buf_v.append(f" Also, the {e0} ")
                                 _emit_vstep(dc_ex[0][0], dc_ex[0][1])
                                 buf_v.append(".")
-                        buf_v.append(" Checking the question: ")
-                        ch_qv = sum(len(x) for x in buf_v)
-                        buf_v.append(f"{q_str}? {ans_v}.")
+                        rel_v = "that matches" if (answer == "yes") else "that contradicts it"
+                        buf_v.append(" The question asks if ")
+                        ch_qv_base = sum(len(x) for x in buf_v)
+                        buf_v.append(f"{asked_v}: {rel_v}, so {ans_v}.")
                         if sp_qpred_v:
-                            qv_tok = "not" if ask_neg else g_str.split()[0]
-                            qv_st = q_str if (not len(w.tok) or len(w.tok.enc(q_str)) <= SLOTS) else qv_tok
+                            qv_tok = "not" if ask_neg else (ask_prop if ask_prop is not None else q_v[0])
+                            m_qvk = re.search(rf"\b{re.escape(qv_tok)}\b", asked_v)
+                            ch_qv = ch_qv_base + (m_qvk.start() if m_qvk else 0)
+                            qv_st = f"not {g_str}" if (ask_neg and (not len(w.tok) or len(w.tok.enc(f"not {g_str}")) <= SLOTS)) else g_str.split()[0]
                             psteps_v.append((ch_qv, qv_tok, [qv_st], [sp_qpred_v]))
                     plan_v = "".join(buf_v)
                     th_pol = _tier4_think_policy(
@@ -6136,7 +6176,7 @@ def t_rules_branch(w):
                 # Separate FOLIO True/False/Uncertain <think> bridge (~15% non-OOW, exact `\n\n` matching FOLIO v2!)
                 use_folio_fmt = want_folio_r
                 ex_f_cands = [x for x in p_facts if x[1] != goal]
-                extra_f_r = r.choice(ex_f_cands) if (base_ans != "it does not say" and ex_f_cands and r.random() < 0.28) else None
+                extra_f_r = r.choice(ex_f_cands) if (base_ans != "it does not say" and ex_f_cands and r.random() < 0.18) else None
                 if use_folio_fmt:
                     ans_use = {"yes": "True", "no": "False", "it does not say": "Uncertain"}[answer]
                     prem_r = "\n".join(sents) if r.random() < 0.50 else body.rstrip()
@@ -6177,7 +6217,7 @@ def t_rules_branch(w):
                     if m_qg_r:
                         sp_qg_r = _spot_word(w, pr_use, q_tail_off_r + m_qg_r.start(), goal)
                         if sp_qg_r:
-                            chk_pfx = f"Checking the question: is {p} "
+                            chk_pfx = f"The question asks if {p} is "
                             unp_pfx = f"We have not proved {p} is "
                             if chk_pfx in plan_r:
                                 ch_qr = plan_r.rindex(chk_pfx) + len(chk_pfx)
@@ -7835,7 +7875,7 @@ def t_grid_steps(w):
     r = w.r
     room = _room(w)
     while True:
-        card = r.random() < 0.16
+        card = r.random() < 0.06
         dmap = T4_DIRS_CARD if card else T4_DIRS_REL
         if len(w.tok):
             max_h = min(15, (REACH - 2) // 2) if REACH > STEPS else 2
@@ -7879,7 +7919,8 @@ def t_grid_steps(w):
         if len(pool_e) < hops + 1:
             continue
         n_dist = min(n_dist, len(pool_e) - (hops + 1))
-        mix_card = (not card) and (hops + n_dist >= 2) and (r.random() < 0.28)
+        mix_card = (not card) and (hops + n_dist >= 2) and (r.random() < 0.48)
+        mix_card_all = mix_card and w.training and (len(w.tok) >= 8192) and ("relation" in w.tok) and ("relative" in w.tok) and (r.random() < 0.35)
         raw_ents = r.sample(pool_e, hops + 1 + n_dist)
         if ent_mode == "letter":
             wrap_roll = r.random()
@@ -7940,8 +7981,8 @@ def t_grid_steps(w):
             v_leads = ("sits", "lies", "rests", "stands", "is set", "stays", "waits", "is kept", "is found", "appears",
                        "is seated")
             # SG-4: Mixed compass-word edges inside relative prompts (answer stays relative: north=above, etc.);
-            # always leave >=1 relative edge in the prompt so pure-compass prompts remain unambiguously cardinal!
-            if mix_card and allow_mix_card and r.random() < 0.38:
+            # when `mix_card_all` is active, even 100%-compass edges map cleanly to relative answers on explicit relation questions!
+            if mix_card and allow_mix_card and r.random() < (0.85 if mix_card_all else 0.42):
                 v_lead = r.choice(v_leads)
                 adv = r.choice(("", "just ", "straight ", "directly "))
                 if dx != 0 and dy != 0:
@@ -8622,7 +8663,7 @@ def t_grid_steps(w):
                     s = fmt_edge(ex_b, ex_a, dx_d, dy_d)[0]
                     edge_items.append((s, None, None, None, False, 0, 0, ()))
 
-        if mix_card and not rel_edge_seen[0]:
+        if mix_card and (not mix_card_all) and not rel_edge_seen[0]:
             continue
         r.shuffle(edge_items)
         is_long_g = _want_long(w, 0.28)
@@ -8686,7 +8727,27 @@ def t_grid_steps(w):
                 "give the relation of {0} to {1}.",
                 "state the spatial relation of {0} to {1}.",
             )
-            if len(w.tok) >= 8192 and "relation" in w.tok and "relative" in w.tok and r.random() < (0.50 if w.training else 0.40):
+            if card:
+                # Cardinal answers ONLY on explicit compass questions (never leak northwest/southwest onto relative-place questions!).
+                _card_qs = (
+                    "which compass direction is {0} from {1}?",
+                    "on a compass, where is {0} from {1}?",
+                    "what compass direction is {0} from {1}?",
+                )
+                if len(w.tok) >= 8192 and "compass" in w.tok:
+                    q_raw = r.choice(_card_qs).format(q_a, q_b)
+                    if len(w.tok.enc(body + q_raw)) <= room_g:
+                        prompt = ask(w, None, q_raw, body=body, capital=0.5)
+                        if len(w.tok.enc(prompt)) > room_g:
+                            prompt = body + q_raw
+                            w.q = (None, (q_a, q_b), q_raw)
+                        else:
+                            w.q = (None, (q_a, q_b), w.q[2])
+                    else:
+                        prompt = ask(w, "grid", q_a, q_b, body=body, capital=0.5)
+                else:
+                    prompt = ask(w, "grid", q_a, q_b, body=body, capital=0.5)
+            elif len(w.tok) >= 8192 and "relation" in w.tok and "relative" in w.tok and (mix_card_all or r.random() < (0.55 if w.training else 0.40)):
                 q_raw = r.choice(_rel_qs_tr if w.training else _rel_qs).format(q_a, q_b)
                 if len(w.tok.enc(body + q_raw)) <= room_g:
                     prompt = ask(w, None, q_raw, body=body, capital=0.5)
@@ -8817,13 +8878,12 @@ def t_grid_steps(w):
             spots.append(NOWHERE)
 
         if all(spots) and fits(len(steps)):
-            # E262: Universal difficulty-gated <think> + contrastive `cur==goal? no/yes` on EVERY hop
-            # (fixes 73.3% StepGame wrong_arrival_node + k01 overshoot + dead-end backtrack-and-continue!)
+            # Compact plain-English StepGame <think> (~50% shorter -> 10-14 hops fit well under 220 tokens with zero truncation)
+            # + explicit coordinate-restoring dead-end backtrack (eliminates U->A->U cycle & coordinate drift!).
             if ask_yn:
-                p_th_g = 0.34 if hops >= 2 else 0.08
+                p_th_g = 0.36 if hops >= 2 else 0.08
             else:
-                # E266: Moderate StepGame p_th keeping s12a's exact backtrack syntax (zero mid-run syntax shock!)
-                p_th_g = 0.22 if hops == 1 else (0.40 if hops == 2 else 0.55)
+                p_th_g = 0.20 if hops == 1 else (0.45 if hops == 2 else 0.65)
             if w.training and r.random() < p_th_g:
                 def _gn_short(nd):
                     return cap(nd) if ent_mode == "name" else nd
@@ -8834,7 +8894,7 @@ def t_grid_steps(w):
 
                 b_txt_g = _gn_short(chain[0])
                 e_txt_g = _gn_short(chain[-1])
-                buf_g = ["Goal: find the direction from "]
+                buf_g = ["Goal: "]
                 psteps_g = []
                 # Ground BOTH anchor `chain[0]` and target `chain[-1]` to the question!
                 q_s_g = len(prompt) - len(w.q[2])
@@ -8861,50 +8921,39 @@ def t_grid_steps(w):
                     sp_st_t = _spot_word(w, cur_pg_s, ch_gb, b_txt_g, strip_cap=(ent_mode == "name"))
                     if sp_st_t:
                         psteps_g.append((ch_st_g, b_txt_g, [_gn_key(chain[0])], [("t", sp_st_t)]))
-                buf_g.append(" at (0, 0).")
+                buf_g.append(" (0, 0).")
                 prev_node_g = [ch_st_g, b_txt_g]
 
-                def _append_grid_th_hop(si_x, u_x, v_x, inv_x, uo_x, vo_x, ds_x, sdx_x, sdy_x, c0_x, c1_x, is_final=False, emit_chk=True, is_dead=False, compact_inv=False, is_back=False):
+                def _append_grid_th_hop(si_x, u_x, v_x, inv_x, uo_x, vo_x, ds_x, sdx_x, sdy_x, c0_x, c1_x, compact_inv=False):
                     u_t = cap(u_x) if ent_mode == "name" else u_x
                     v_t = cap(v_x) if ent_mode == "name" else v_x
                     sp_ug = _spot_word(w, prompt, starts[si_x] + uo_x, u_t, strip_cap=(ent_mode == "name"))
                     sp_vg = _spot_word(w, prompt, starts[si_x] + vo_x, v_t, strip_cap=(ent_mode == "name"))
-                    u_lbl_x = _gn_short(u_x)
                     v_lbl_x = _gn_short(v_x)
                     eff_dir = dmap[(sdx_x, sdy_x)]
                     raw_dir = dmap[(-sdx_x, -sdy_x)] if inv_x else eff_dir
                     rx_x, ry_x = c1_x[0] - 5, c1_x[1] - 5
                     c_str_x = f"({rx_x}, {ry_x})"
 
-                    buf_g.append(" From ")
-                    ch_ug = sum(len(x) for x in buf_g)
-                    buf_g.append(u_lbl_x)
-                    if len(w.tok):
-                        cur_pg0 = "".join(buf_g)
-                        sp_up_t = _spot_word(w, cur_pg0, prev_node_g[0], prev_node_g[1], strip_cap=(ent_mode == "name"))
-                        if sp_up_t:
-                            psteps_g.append((ch_ug, u_lbl_x, [_gn_key(u_x)], [("t", sp_up_t)]))
-                    buf_g.append(", go back to " if is_back else ", go to ")
+                    buf_g.append(" To ")
                     ch_vg = sum(len(x) for x in buf_g)
                     buf_g.append(v_lbl_x)
-                    # E263: ALWAYS 2-pass sentence-locking pointer (`[u, v] -> [sp_u, sp_v]`) so EVERY hop locates `cur`
-                    # inside `si_x` BEFORE jumping to `nxt` (eliminates cross-sentence teleporting!)
+                    # 2-pass sentence-locking pointer (`[u, v] -> [sp_u, sp_v]`): locates current node inside `si_x` before jumping!
                     if sp_ug and sp_vg:
                         uk_g, vk_g = _gn_key(u_x), _gn_key(v_x)
                         psteps_g.append((ch_vg, v_lbl_x, [uk_g, vk_g], [sp_ug, sp_vg]))
                     prev_node_g[0], prev_node_g[1] = ch_vg, v_lbl_x
 
-                    if inv_x and hops <= 4 and (not compact_inv):
-                        buf_g.append(" (opposite of ")
+                    if inv_x and hops <= 3 and (not compact_inv):
+                        buf_g.append(", opposite of ")
                         ch_dg = sum(len(x) for x in buf_g)
                         d_anchor_w = raw_dir.split("-")[0]
-                        buf_g.append(f"{raw_dir}, so {eff_dir}: {sdx_x}, {sdy_x}) at ")
+                        buf_g.append(f"{raw_dir} so {eff_dir} ({sdx_x}, {sdy_x}): {c_str_x}.")
                     else:
-                        buf_g.append(" (")
+                        buf_g.append(", ")
                         ch_dg = sum(len(x) for x in buf_g)
                         d_anchor_w = eff_dir.split("-")[0]
-                        buf_g.append(f"{eff_dir}: {sdx_x}, {sdy_x}) at ")
-                    buf_g.append(f"{c_str_x}.")
+                        buf_g.append(f"{eff_dir} ({sdx_x}, {sdy_x}): {c_str_x}.")
 
                     c0_st = f"{c0_x[0]}{c0_x[1]}"
                     if len(ds_x) == 2:
@@ -8925,23 +8974,20 @@ def t_grid_steps(w):
                         if sp_eg:
                             psteps_g.append((ch_dg, d_anchor_w, [c0_st], [sp_eg]))
 
-                    # Contrastive arrival check in plain English
-                    if emit_chk:
-                        buf_g.append(" Is ")
-                        ch_ac = sum(len(x) for x in buf_g)
-                        buf_g.append(v_lbl_x)
-                        buf_g.append(" the target ")
-                        ch_ag = sum(len(x) for x in buf_g)
-                        buf_g.append(e_txt_g)
-                        buf_g.append("? Yes." if is_final else ("? No, dead end." if is_dead else "? No."))
-                        if len(w.tok):
-                            cur_pg = "".join(buf_g)
-                            sp_vc_t = _spot_word(w, cur_pg, ch_vg, v_lbl_x, strip_cap=(ent_mode == "name"))
-                            sp_ge_t = _spot_word(w, cur_pg, ch_ge, e_txt_g, strip_cap=(ent_mode == "name"))
-                            if sp_vc_t:
-                                psteps_g.append((ch_ac, v_lbl_x, [_gn_key(v_x)], [("t", sp_vc_t)]))
-                            if sp_ge_t:
-                                psteps_g.append((ch_ag, e_txt_g, [_gn_key(chain[-1])], [("t", sp_ge_t)]))
+                def _append_grid_backtrack(dead_x, host_x, host_c, host_ch, host_lbl):
+                    """Explicit coordinate-restoring backtrack (never re-walks an edge with stale coords!)."""
+                    hx, hy = host_c[0] - 5, host_c[1] - 5
+                    dead_lbl = _gn_short(dead_x)
+                    buf_g.append(f" Dead end at {dead_lbl}; back to ")
+                    ch_bk = sum(len(x) for x in buf_g)
+                    buf_g.append(host_lbl)
+                    if len(w.tok):
+                        cur_pg_bk = "".join(buf_g)
+                        sp_hk_t = _spot_word(w, cur_pg_bk, host_ch, host_lbl, strip_cap=(ent_mode == "name"))
+                        if sp_hk_t:
+                            psteps_g.append((ch_bk, host_lbl, [_gn_key(host_x)], [("t", sp_hk_t)]))
+                    buf_g.append(f" at ({hx}, {hy}).")
+                    prev_node_g[0], prev_node_g[1] = ch_bk, host_lbl
 
                 did_bt_th = False
                 want_bt_th = bool((not ask_yn) and 2 <= hops <= 5 and r.random() < 0.38)
@@ -8955,12 +9001,13 @@ def t_grid_steps(w):
                         if bt_cands:
                             bt_cands.sort(key=lambda x: x[0])
                             _, bspec = bt_cands[0]
+                            host_ch_saved, host_lbl_saved = prev_node_g[0], prev_node_g[1]
                             if bspec[0] == "bt1":
                                 _, tid_b, (bdx_b, bdy_b) = bspec
                                 si_b, ub_b, vb_b, inv_b, uo_b, vo_b, ds_b = by_bt[tid_b]
                                 c_bt = (coords[hi_g][0] + bdx_b, coords[hi_g][1] + bdy_b)
-                                _append_grid_th_hop(si_b, ub_b, vb_b, inv_b, uo_b, vo_b, ds_b, bdx_b, bdy_b, coords[hi_g], c_bt, is_final=False, emit_chk=True, is_dead=True, compact_inv=True)
-                                _append_grid_th_hop(si_b, vb_b, ub_b, not inv_b, vo_b, uo_b, ds_b, -bdx_b, -bdy_b, c_bt, coords[hi_g], is_final=False, emit_chk=False, compact_inv=True, is_back=True)
+                                _append_grid_th_hop(si_b, ub_b, vb_b, inv_b, uo_b, vo_b, ds_b, bdx_b, bdy_b, coords[hi_g], c_bt, compact_inv=True)
+                                _append_grid_backtrack(vb_b, ub_b, coords[hi_g], host_ch_saved, host_lbl_saved)
                                 did_bt_th = True
                             elif bspec[0] == "bt2" and hops <= 4 and bspec[1] in by_bt and bspec[3] in by_bt:
                                 _, t1_b, d1_b, t2_b, d2_b = bspec
@@ -8968,27 +9015,31 @@ def t_grid_steps(w):
                                 si2, u2, v2, inv2, uo2, vo2, ds2 = by_bt[t2_b]
                                 c1 = (coords[hi_g][0] + d1_b[0], coords[hi_g][1] + d1_b[1])
                                 c2 = (c1[0] + d2_b[0], c1[1] + d2_b[1])
-                                _append_grid_th_hop(si1, u1, v1, inv1, uo1, vo1, ds1, d1_b[0], d1_b[1], coords[hi_g], c1, is_final=False, emit_chk=True, compact_inv=True)
-                                _append_grid_th_hop(si2, u2, v2, inv2, uo2, vo2, ds2, d2_b[0], d2_b[1], c1, c2, is_final=False, emit_chk=True, is_dead=True, compact_inv=True)
-                                _append_grid_th_hop(si2, v2, u2, not inv2, vo2, uo2, ds2, -d2_b[0], -d2_b[1], c2, c1, is_final=False, emit_chk=False, compact_inv=True, is_back=True)
-                                _append_grid_th_hop(si1, v1, u1, not inv1, vo1, uo1, ds1, -d1_b[0], -d1_b[1], c1, coords[hi_g], is_final=False, emit_chk=False, compact_inv=True, is_back=True)
+                                _append_grid_th_hop(si1, u1, v1, inv1, uo1, vo1, ds1, d1_b[0], d1_b[1], coords[hi_g], c1, compact_inv=True)
+                                _append_grid_th_hop(si2, u2, v2, inv2, uo2, vo2, ds2, d2_b[0], d2_b[1], c1, c2, compact_inv=True)
+                                _append_grid_backtrack(v2, u1, coords[hi_g], host_ch_saved, host_lbl_saved)
                                 did_bt_th = True
                     step_dx, step_dy = deltas[hi_g]
-                    is_fin_g = (hi_g == hops - 1)
-                    emit_chk_g = is_fin_g or (hops <= 4 and not did_bt_th) or (hi_g in (0, hops - 2))
                     _append_grid_th_hop(
                         si_g, u_g, v_g, inv_g, uo_g, vo_g, ds_g,
                         step_dx, step_dy, coords[hi_g], coords[hi_g + 1],
-                        is_final=is_fin_g, emit_chk=emit_chk_g,
                     )
 
                 dx_f, dy_f = coords[-1][0] - 5, coords[-1][1] - 5
+                buf_g.append(" Reached ")
+                ch_fin_g = sum(len(x) for x in buf_g)
+                buf_g.append(e_txt_g)
+                if len(w.tok):
+                    cur_pg_fin = "".join(buf_g)
+                    sp_ge_t = _spot_word(w, cur_pg_fin, ch_ge, e_txt_g, strip_cap=(ent_mode == "name"))
+                    if sp_ge_t:
+                        psteps_g.append((ch_fin_g, e_txt_g, [_gn_key(chain[-1])], [("t", sp_ge_t)]))
                 if ask_yn:
                     ans_g = yn(yes)
-                    buf_g.append(f" Total offset is ({dx_f}, {dy_f}), which is {true_dir}. Does that match {ask_d}? {ans_g}.")
+                    buf_g.append(f" at ({dx_f}, {dy_f}): {true_dir}. Matches {ask_d}? {ans_g}.")
                     anc_g = ans_g
                 else:
-                    buf_g.append(f" Total offset is ({dx_f}, {dy_f}), which is {true_dir}.")
+                    buf_g.append(f" at ({dx_f}, {dy_f}): {true_dir}.")
                     anc_g = true_dir.split("-")[0]
                 plan_g = "".join(buf_g)
                 th_pol = _tier4_think_policy(
@@ -9073,7 +9124,8 @@ def t_rel_compose(w):
             hops = r.choices(hs, ws)[0]
         else:
             hops = size(r, 2, 3, max(3, max_h))
-        gendered = (SPLIT != "held") and (not len(w.tok) or r.random() < 0.84)
+        # 88% gendered names + 12% neutral/ungendered training so graph-following stays sharp without Dan=granddaughter contradictions
+        gendered = (SPLIT != "held") and (not len(w.tok) or r.random() < 0.88)
         # E262: Real CLUTRR names are ~75%+ OOV byte-spelled; raise OOV name coverage so <think> stops truncating OOV names to 1 letter!
         use_oov = len(w.tok) > 5000 and r.random() < (0.75 if w.training else 0.50)
         n_dist = 1 if hops >= 6 else (r.choice((1, 2, 3)) if room >= 150 else r.choice((1, 2)))
@@ -9112,7 +9164,17 @@ def t_rel_compose(w):
             cand0 = _pop_oov(oov_m if g0 == "m" else oov_f, is_f=(g0 == "f")) if (use_oov and r.random() < 0.45) else None
             anchor_low = cand0 if cand0 is not None else (m_pool.pop() if g0 == "m" else f_pool.pop())
         else:
-            pool_n = list(r.sample(w.open("name", PEOPLE), hops + 1 + n_dist))
+            if w.training and SPLIT != "held":
+                _neut = ["alex", "pat", "kim", "lee", "ray", "sky", "robin", "casey", "morgan", "jordan", "taylor", "jamie", "avery", "riley", "quinn", "drew"]
+                need_n = hops + 1 + n_dist
+                if len(_neut) >= need_n:
+                    pool_n = list(r.sample(_neut, need_n))
+                else:
+                    rest_n = [x for x in w.open("name", PEOPLE) if x not in _neut and x not in T4_MALE and x not in T4_FEMALE]
+                    pool_n = list(_neut) + list(r.sample(rest_n, min(len(rest_n), need_n - len(_neut))))
+                    r.shuffle(pool_n)
+            else:
+                pool_n = list(r.sample(w.open("name", PEOPLE), hops + 1 + n_dist))
             g0 = r.choice(("m", "f"))
             cand0 = _pop_oov(oov_m if g0 == "m" else oov_f, is_f=(g0 == "f")) if (use_oov and r.random() < 0.35) else None
             anchor_low = cand0 if cand0 is not None else pool_n.pop()
@@ -9262,11 +9324,17 @@ def t_rel_compose(w):
                 srel = colloq[srel]
             # E265: Trailing appositive relation (`made lunch for Lisa, his daughter` — fixes E264 CLUTRR wife/daughter mix-up!)
             if r.random() < 0.12:
-                ap_k = r.randrange(3)
+                ap_k = r.randrange(5)
                 if ap_k == 0:
                     return f"{sa} made {ml} for {sb}, {pron} {srel}.", srel
                 if ap_k == 1:
                     return f"{sa} brought a gift for {sb}, {pron} {srel}.", srel
+                if ap_k == 2:
+                    return f"{sb} is the proud {srel} of {sa}.", srel
+                if ap_k == 3 and srel_base in ("son", "daughter"):
+                    par_w = "father" if ga == "m" else "mother"
+                    ev_w = r.choice(("dance", "trip", "dinner", "game"))
+                    return f"{sa} and {sb} went to a {par_w} {srel_base} {ev_w} together.", srel_base
                 return f"{sa} went to the {pl} with {sb}, {pron} {srel}.", srel
             # E263: Boost 2-sentence pronoun coreference (`His/Her name is X.`) from ~8% to ~23% (matches real CLUTRR coref!)
             if hops <= 6 and r.random() < 0.16:
@@ -9452,14 +9520,23 @@ def t_rel_compose(w):
                     continue
                 if (gendered and edges[i] in ("brother", "sister")
                         and r2 in ("father", "mother", "grandfather", "grandmother", "uncle", "aunt")
-                        and r.random() < 0.45):
-                    # NEW (E259): Plural pronoun possessive (`A and her brother B were at the park when their mother C called.`)
-                    s = r.choice((
-                        f"{u_c} and {pron_u} {edges[i]} {m_c} were at the {pl} when their {r2} {v_c} called.",
-                        f"{u_c} and {pron_u} {edges[i]}, {m_c}, went to the {pl} with their {r2} {v_c}.",
-                        f"{u_c} and {pron_u} {edges[i]} {m_c} made {ml} for their {r2}, {v_c}.",
-                    ))
-                    sent_items.append((s, [(i, u_c, m_c, edges[i]), (i + 1, m_c, v_c, r2)]))
+                        and r.random() < 0.52):
+                    # Plural sibling + possessive parent/grandparent (`A and B are brothers. C is their father / father of their father.`)
+                    sib_pl = "brothers" if (edges[i] == "brother" and genders[i] == "m") else ("sisters" if (edges[i] == "sister" and genders[i] == "f") else None)
+                    cands_pl = [
+                        (f"{u_c} and {pron_u} {edges[i]} {m_c} were at the {pl} when their {r2} {v_c} called.", edges[i], r2),
+                        (f"{u_c} and {pron_u} {edges[i]}, {m_c}, went to the {pl} with their {r2} {v_c}.", edges[i], r2),
+                        (f"{u_c} and {pron_u} {edges[i]} {m_c} made {ml} for their {r2}, {v_c}.", edges[i], r2),
+                    ]
+                    if sib_pl:
+                        cands_pl.append((f"{u_c} and {m_c} are {sib_pl}. {v_c} is their {r2}.", sib_pl, r2))
+                        cands_pl.append((f"{u_c} and {m_c} are {sib_pl}. Their {r2} is {v_c}.", sib_pl, r2))
+                        if r2 in ("grandfather", "grandmother"):
+                            gp_par = "father" if r2 == "grandfather" else "mother"
+                            gp_mid = r.choice(("father", "mother"))
+                            cands_pl.append((f"{u_c} and {m_c} are {sib_pl}. {v_c} is the {gp_par} of their {gp_mid}.", sib_pl, gp_par))
+                    s, rw1_p, rw2_p = r.choice(cands_pl)
+                    sent_items.append((s, [(i, u_c, m_c, rw1_p), (i + 1, m_c, v_c, rw2_p)]))
                     i += 2
                     continue
                 if (gendered and ir1 in ("brother", "sister") and r2 in ("brother", "sister")
@@ -9752,10 +9829,9 @@ def t_rel_compose(w):
             answer = rels[-1]
 
         if all(spots) and fits(len(steps)):
-            # E265: Explicit dead-end backtracking `(dead); back {host} ({prev_rel})` on `fam_bt` (cures A->B->A->B ping-pong!),
-            # full-length OOV multi-byte name continuation pointers (fixes Cornel/Gabriel/Machell truncation!), and
-            # higher p_th on hops 2..10 (kills r1_distill_cot bleed on hops02-04!).
-            p_th_k = 0.10 if hops == 1 else (0.30 if hops == 2 else (0.42 if hops <= 4 else 0.52))
+            # Compact plain-English CLUTRR <think> (~55% shorter -> 10 hops in ~145 tokens, zero truncation!)
+            # while keeping full 2-pass sentence-locking pointers + OOV continuation pointers and balanced direct-latent share!
+            p_th_k = 0.10 if hops == 1 else (0.32 if hops == 2 else (0.44 if hops <= 4 else 0.54))
             if w.training and r.random() < p_th_k:
                 psteps_k = []
 
@@ -9768,7 +9844,7 @@ def t_rel_compose(w):
                 start_low = names_low[-1] if rev_rels is not None else names_low[0]
                 end_cap = names_cap[0] if rev_rels is not None else names_cap[-1]
                 end_low = names_low[0] if rev_rels is not None else names_low[-1]
-                buf_k = ["Goal: trace the family path from "]
+                buf_k = ["Path from "]
                 ch_ks = sum(len(x) for x in buf_k)
                 buf_k.append(start_cap)
                 q_pos_s2 = prompt.rfind(q_second)
@@ -9788,7 +9864,7 @@ def t_rel_compose(w):
                         ek0 = name_key(end_low, single=False)
                         psteps_k.append((ch_ke, end_cap, [ek0], [sp_qs1]))
                         _add_oov_cont_k(ch_ke, end_cap, ek0, sp_qs1)
-                buf_k.append(".")
+                buf_k.append(":")
 
                 prev_dst_ch = ch_ks
                 prev_dst_txt = start_cap
@@ -9810,50 +9886,25 @@ def t_rel_compose(w):
                             sp_hb = find_word(si_b, h_cap, strip_cap=True)
                             sp_db = find_word(si_b, d_cap, strip_cap=True)
                             sp_rkb = find_word(si_b, rw_b, strip_cap=False)
-                            buf_k.append(" From ")
-                            ch_bh = sum(len(x) for x in buf_k)
-                            buf_k.append(h_cap)
-                            if len(w.tok):
-                                cur_pk_b0 = "".join(buf_k)
-                                sp_bh_t = _spot_word(w, cur_pk_b0, prev_dst_ch, prev_dst_txt, strip_cap=True)
-                                if sp_bh_t:
-                                    hk_b = name_key(h_low, single=False)
-                                    psteps_k.append((ch_bh, h_cap, [hk_b], [("t", sp_bh_t)]))
-                                    _add_oov_cont_k(ch_bh, h_cap, hk_b, ("t", sp_bh_t))
-                            buf_k.append(", we reach ")
+                            buf_k.append(" ")
                             ch_bd = sum(len(x) for x in buf_k)
                             buf_k.append(d_cap)
                             if sp_hb and sp_db:
                                 hk_b, dk_b = name_key(h_low, single=False), name_key(d_low, single=False)
                                 psteps_k.append((ch_bd, d_cap, [hk_b, dk_b], [sp_hb, sp_db]))
                                 _add_oov_cont_k(ch_bd, d_cap, dk_b, sp_db)
-                            buf_k.append(" as ")
+                            buf_k.append(" is ")
                             ch_ber = sum(len(x) for x in buf_k)
                             buf_k.append(de_bt)
                             sp_kb = _kin_edge_span(sp_rkb, sp_db, sp_hb)
                             if sp_kb:
                                 psteps_k.append((ch_ber, de_bt.split("-")[0], [de_bt.split("-")[0]], [sp_kb]))
-                            if si_k > 0:
-                                buf_k.append(", which gives ")
-                                ch_bcr = sum(len(x) for x in buf_k)
-                                buf_k.append(tmp_r)
-                                if prev_rel_ch is not None and prev_rel_txt and len(w.tok):
-                                    cur_pk_b1 = "".join(buf_k)
-                                    pr_b0 = prev_rel_txt.split("-")[0]
-                                    sp_pr_b = _spot_word(w, cur_pk_b1, prev_rel_ch, pr_b0)
-                                    if sp_pr_b:
-                                        psteps_k.append((ch_bcr, tmp_r.split("-")[0], [pr_b0], [("t", sp_pr_b)]))
-                            buf_k.append(". Is ")
-                            ch_bchk = sum(len(x) for x in buf_k)
-                            buf_k.append(f"{d_cap} the target {end_cap}? No, dead end, so go back to ")
+                            buf_k.append(" (dead end; back to ")
                             ch_brest = sum(len(x) for x in buf_k)
                             buf_k.append(h_cap)
                             if len(w.tok):
                                 cur_pk_b2 = "".join(buf_k)
-                                sp_bd_t = _spot_word(w, cur_pk_b2, ch_bd, d_cap, strip_cap=True)
                                 sp_hr_t = _spot_word(w, cur_pk_b2, prev_dst_ch, prev_dst_txt, strip_cap=True)
-                                if sp_bd_t:
-                                    psteps_k.append((ch_bchk, d_cap, [name_key(d_low, single=False)], [("t", sp_bd_t)]))
                                 if sp_hr_t:
                                     hk_r = name_key(h_low, single=False)
                                     psteps_k.append((ch_brest, h_cap, [hk_r], [("t", sp_hr_t)]))
@@ -9861,10 +9912,9 @@ def t_rel_compose(w):
                             prev_dst_ch = ch_brest
                             prev_dst_txt = h_cap
                             if si_k > 0 and prev_rel_txt:
-                                buf_k.append(" (")
+                                buf_k.append(" as ")
                                 ch_brrel = sum(len(x) for x in buf_k)
                                 buf_k.append(prev_rel_txt)
-                                buf_k.append(")")
                                 if prev_rel_ch is not None and len(w.tok):
                                     cur_pk_b3 = "".join(buf_k)
                                     pr_b1 = prev_rel_txt.split("-")[0]
@@ -9872,7 +9922,7 @@ def t_rel_compose(w):
                                     if sp_pr_r:
                                         psteps_k.append((ch_brrel, pr_b1, [pr_b1], [("t", sp_pr_r)]))
                                 prev_rel_ch = ch_brrel
-                            buf_k.append(".")
+                            buf_k.append(");")
                             did_bt_k = True
                     if rev_rels is not None:
                         ek_k = hops - 1 - si_k
@@ -9892,28 +9942,17 @@ def t_rel_compose(w):
                     sp_dst = find_word(sent_i, dst_c, strip_cap=True)
                     sp_rk = find_word(sent_i, rw_k, strip_cap=False)
 
-                    # Plain-English hop grounding `cur` back into `<think>` so multi-hop never loses current node!
-                    buf_k.append(" From ")
-                    ch_cur = sum(len(x) for x in buf_k)
-                    buf_k.append(src_c)
-                    if len(w.tok):
-                        cur_pk_pre = "".join(buf_k)
-                        sp_pd_t = _spot_word(w, cur_pk_pre, prev_dst_ch, prev_dst_txt, strip_cap=True)
-                        if sp_pd_t:
-                            sk_cur = name_key(src_l, single=False)
-                            psteps_k.append((ch_cur, src_c, [sk_cur], [("t", sp_pd_t)]))
-                            _add_oov_cont_k(ch_cur, src_c, sk_cur, ("t", sp_pd_t))
-                    buf_k.append(", we reach ")
+                    buf_k.append(" ")
                     ch_dst = sum(len(x) for x in buf_k)
                     buf_k.append(dst_c)
                     prev_dst_ch = ch_dst
                     prev_dst_txt = dst_c
-                    # Pointer 1 (E263): ALWAYS 2-pass sentence-locking pointer (`sp_src -> sp_dst` in `sent_i`) + OOV continuation!
+                    # Pointer 1: ALWAYS 2-pass sentence-locking pointer (`sp_src -> sp_dst` in `sent_i`) + OOV continuation!
                     if sp_src and sp_dst:
                         sk_n, dk_n = name_key(src_l, single=False), name_key(dst_l, single=False)
                         psteps_k.append((ch_dst, dst_c, [sk_n, dk_n], [sp_src, sp_dst]))
                         _add_oov_cont_k(ch_dst, dst_c, dk_n, sp_dst)
-                    buf_k.append(" as ")
+                    buf_k.append(" is ")
                     ch_er = sum(len(x) for x in buf_k)
                     buf_k.append(e_rel)
                     # Pointer 2: ground edge relation `e_rel` directly to `_kin_edge_span(sp_rk, sp_dst, sp_src)`!
@@ -9925,7 +9964,7 @@ def t_rel_compose(w):
                         prev_rel_ch = ch_er
                         prev_rel_txt = e_rel
                     else:
-                        buf_k.append(", which gives ")
+                        buf_k.append(", so ")
                         ch_cr = sum(len(x) for x in buf_k)
                         buf_k.append(c_rel)
                         # Pointer 3: ground composed relation back to previous composed relation in `<think>`!
@@ -9937,26 +9976,16 @@ def t_rel_compose(w):
                                 psteps_k.append((ch_cr, c_rel.split("-")[0], [pr_base], [("t", sp_pr_t)]))
                         prev_rel_ch = ch_cr
                         prev_rel_txt = c_rel
-                    buf_k.append(".")
-
-                    # Plain-English contrastive arrival check
                     is_fin_k = (si_k == hops - 1)
-                    emit_chk_k = is_fin_k or (hops <= 5)
-                    if emit_chk_k:
-                        buf_k.append(" Is ")
-                        ch_akc = sum(len(x) for x in buf_k)
-                        buf_k.append(dst_c)
-                        buf_k.append(" the target ")
+                    buf_k.append("." if is_fin_k else ";")
+
+                    if is_fin_k:
+                        buf_k.append(" Reached ")
                         ch_akg = sum(len(x) for x in buf_k)
-                        buf_k.append(f"{end_cap}? Yes, so the relation is {c_rel}." if is_fin_k else f"{end_cap}? No.")
+                        buf_k.append(f"{end_cap}: {c_rel}.")
                         if len(w.tok):
                             cur_pk_chk = "".join(buf_k)
-                            sp_ld_t = _spot_word(w, cur_pk_chk, ch_dst, dst_c, strip_cap=True)
                             sp_ke_t = _spot_word(w, cur_pk_chk, ch_ke, end_cap, strip_cap=True)
-                            if sp_ld_t:
-                                dk_chk = name_key(dst_l, single=False)
-                                psteps_k.append((ch_akc, dst_c, [dk_chk], [("t", sp_ld_t)]))
-                                _add_oov_cont_k(ch_akc, dst_c, dk_chk, ("t", sp_ld_t))
                             if sp_ke_t:
                                 ek_chk = name_key(end_low, single=False)
                                 psteps_k.append((ch_akg, end_cap, [ek_chk], [("t", sp_ke_t)]))
@@ -11543,10 +11572,11 @@ def t_chat_mem(w):
             for _, at_c, st_c, sp_c in chains:
                 think(w, st_c, at=at_c, spots=sp_c)
 
-            # 24% rich multi-turn memory episode: adversarial key-overlap abstention OR multi-key live overwrite!
-            if w.left >= 320 and r.random() < 0.24:
+            # 32% rich multi-turn memory episode: adversarial key-overlap abstention, multi-key live overwrite, OR delayed recall after chitchat!
+            if w.left >= 320 and r.random() < 0.32:
                 avail2 = [k2 for k2 in CHAT_KEYS if k2 not in w.chat_facts]
-                if avail2 and r.random() < 0.50:
+                ep_roll = r.random()
+                if avail2 and ep_roll < 0.35:
                     # Episode A: Adversarial key-overlap abstention (e.g., tell "name" -> ask "sister's name?" -> abstain -> tell -> recall)
                     if k == "name":
                         cand = [k2 for k2 in _NAMED_KEYS if k2 in avail2]
@@ -11574,6 +11604,31 @@ def t_chat_mem(w):
                         w.long_followups.append((t2_p, t2_a, [], None, t2_ch))
                         r2_p, r2_a, r2_ch = _make_recall_turn(k2, v2, after_update=False)
                         w.long_followups.append((r2_p, r2_a, [], None, r2_ch))
+                elif ep_roll < 0.68 and w.training:
+                    # Episode D: Delayed personal-fact recall across 2 unrelated intervening turns (arithmetic / ordering / banter) with `<think>`!
+                    da, db = r.randint(3, 19), r.randint(2, 15)
+                    w.long_followups.append((_humanize_prompt(r, f"what is {da} + {db}?"), str(da + db), [], None, []))
+                    if r.random() < 0.60:
+                        ord_ps = [cap(x) for x in r.sample(w.open("name", PEOPLE), 3)]
+                        adj_o, end_o = r.choice((("taller", "shortest"), ("older", "youngest"), ("faster", "slowest")))
+                        w.long_followups.append((
+                            _humanize_prompt(r, f"if {ord_ps[0]} is {adj_o} than {ord_ps[1]} and {ord_ps[1]} is {adj_o} than {ord_ps[2]}, who is {end_o}?"),
+                            f"{ord_ps[2]} is the {end_o}.", [], None, [],
+                        ))
+                    else:
+                        w.long_followups.append((
+                            _humanize_prompt(r, r.choice(("cool, thanks", "nice, that makes sense", "got it, quick check next"))),
+                            r.choice(("Glad that helped!", "Sounds good, go ahead.")), [], None, [],
+                        ))
+                    dr_p, dr_a, dr_ch = _make_recall_turn(k, v, after_update=False)
+                    if r.random() < 0.68:
+                        th_dr = f"Checking earlier messages: the user said their {k} is {v}."
+                        kh_d = _key_head(k)
+                        sp_dk = _spot_key(dr_p, k) if len(w.tok) else None
+                        d_st, d_sp = ([kh_d], [sp_dk]) if (sp_dk and _fits_slot(kh_d)) else ([], None)
+                        w.long_followups.append((dr_p, dr_a, d_st, d_sp, [], th_dr))
+                    else:
+                        w.long_followups.append((dr_p, dr_a, [], None, dr_ch))
                 elif avail2:
                     # Episode B: Multi-key tell -> non-recency recall of k1 (prevents k2 overwriting k1!) -> overwrite k2 -> verify updated k2!
                     k2 = r.choice(avail2)
@@ -11587,7 +11642,14 @@ def t_chat_mem(w):
                     w.long_followups.append((t2_p, t2_a, [], None, t2_ch))
                     w.long_followups.append((r1_p, r1_a, [], None, r1_ch))
                     w.long_followups.append((up_p, up_a, [], None, up_ch))
-                    w.long_followups.append((r2_p, r2_a, [], None, r2_ch))
+                    if w.training and r.random() < 0.55:
+                        th_u = f"The user updated their {k2} from {v2} to {v2_new}, so now it is {v2_new}."
+                        kh_u = _key_head(k2)
+                        sp_uk = _spot_key(r2_p, k2) if len(w.tok) else None
+                        u2_st, u2_sp = ([kh_u], [sp_uk]) if (sp_uk and _fits_slot(kh_u)) else ([], None)
+                        w.long_followups.append((r2_p, r2_a, u2_st, u2_sp, [], th_u))
+                    else:
+                        w.long_followups.append((r2_p, r2_a, [], None, r2_ch))
             elif v in T4_UPPER and w.left >= 140 and r.random() < 0.55:
                 # Reinforce positive single-letter name recall (`['name', 'H'] -> "Your name is H."`) against abstention!
                 rs_p, rs_a, rs_ch = _make_recall_turn(k, v, after_update=False)
@@ -11598,6 +11660,15 @@ def t_chat_mem(w):
             k = r.choice(sorted(w.chat_facts))
             v = w.chat_facts[k]
             prompt, answer, chains = _make_recall_turn(k, v, after_update=False)
+            if w.training and len(w.chat_facts) >= 3 and r.random() < 0.12:
+                th_rec = f"Checking earlier messages: the user said their {k} is {v}."
+                th_pol = _tier4_think_policy(
+                    w, prompt, th_rec, answer,
+                    cues=[_key_head(k), "remember"],
+                    ans_anchor=(v if _fits_slot(_val_low(v)) else None),
+                )
+                if th_pol is not None:
+                    return prompt, th_pol
             for _, at_c, st_c, sp_c in chains:
                 think(w, st_c, at=at_c, spots=sp_c)
             return prompt, say(answer)
@@ -11621,25 +11692,41 @@ def t_chat_mem(w):
                 think(w, st_c, at=at_c, spots=sp_c)
             return prompt, say(answer)
 
-        # Brief conversational meta / greeting / feedback exchange (prevents SODA / Alpaca refusal drift!)
+        # Brief conversational meta / greeting / casual-observation exchange (prevents robotic "Sure, I'd be happy to help!" deflection!)
         meta_pairs = (
-            ("thanks!", "You're welcome! Let me know if you need anything else."),
-            ("nice, thanks", "You're welcome! Glad that helped."),
-            ("okay that makes sense", "Great, let me know what you'd like to do next."),
-            ("keep it short", "Got it, I'll keep my answers brief."),
-            ("just give me a straight answer", "Sure, I'll keep it short and direct."),
-            ("hey how is it going?", "Doing well, thanks! How can I help you today?"),
-            ("how is it going?", "Doing well, thanks! What can I help you with?"),
-            ("hey, how are you?", "I'm doing well, thanks! How can I help?"),
-            ("hi there!", "Hi! How can I help you today?"),
-            ("what's up?", "Not much! What can I help you with today?"),
-            ("interesting, good to know", "Glad to hear it! Ask anytime."),
-            ("well that's a better breakdown than before", "Glad that was clearer! Let me know what else you want to test."),
-            ("interesting that your outputs are like that", "Yep, I try to keep my replies simple and direct."),
-            ("gotcha", "Sounds good, ask whenever you're ready."),
+            ("thanks!", "You're welcome! Let me know if you need anything else.", None),
+            ("nice, thanks", "You're welcome! Glad that helped.", None),
+            ("okay that makes sense", "Great, let me know what you'd like to do next.", None),
+            ("keep it short", "Got it, I'll keep my answers brief.", None),
+            ("just give me a straight answer", "Sure, I'll keep it short and direct.", None),
+            ("hey how is it going?", "Doing well, thanks! How can I help you today?", None),
+            ("how is it going?", "Doing well, thanks! What can I help you with?", None),
+            ("hey, how are you?", "I'm doing well, thanks! How can I help?", None),
+            ("hi there!", "Hi! How can I help you today?", None),
+            ("what's up?", "Not much! What can I help you with today?", None),
+            ("interesting, good to know", "Glad to hear it! Ask anytime.",
+             "The user is making a casual remark, so a brief natural reply fits best."),
+            ("well that's a better breakdown than before", "Glad that was clearer! Let me know what else you want to test.",
+             "The user is complimenting the last explanation; acknowledge briefly and invite the next question."),
+            ("interesting that your outputs are like that", "Yep, I try to keep my replies plain and direct.",
+             "The user is commenting on how my replies look rather than asking a task; respond naturally and briefly."),
+            ("interesting that your replies stay so direct", "Thanks, I try to keep things simple and straight to the point.",
+             "This is a casual observation about my style, so a short friendly reply fits best."),
+            ("huh, I noticed you don't add much fluff", "Yeah, I aim to keep answers short and clear.",
+             "The user is making a casual comment about my style; reply conversationally without a canned offer."),
+            ("that's pretty neat", "Glad you think so! Anything else you want to try?",
+             "The user is reacting casually; acknowledge warmly and briefly."),
+            ("wait, really?", "Yep! Let me know if you want me to explain any part of it.",
+             "The user sounds surprised; confirm briefly and offer to clarify if needed."),
+            ("gotcha", "Sounds good, ask whenever you're ready.", None),
         )
-        mp, ma = r.choice(meta_pairs)
-        return _humanize_prompt(r, mp), say(ma)
+        mp, ma, mth = r.choice(meta_pairs)
+        mp_h = _humanize_prompt(r, mp)
+        if mth and w.training and r.random() < 0.55:
+            th_pol_m = _tier4_think_policy(w, mp_h, mth, ma, cues=["interesting", "noticed", "neat", "really", "breakdown"])
+            if th_pol_m is not None:
+                return mp_h, th_pol_m
+        return mp_h, say(ma)
 
     # Sub-mode 2 (32%): Informal bidirectional equality chains, columnar casual math, & quick syllogisms/ordering
     if r.random() < 0.62:
@@ -11685,7 +11772,12 @@ def t_chat_mem(w):
                 if len(edges_) == 2:
                     body_ = f"{edges_[0][0]} and {edges_[1][0]}"
                 else:
-                    body_ = ", ".join(e[0] for e in edges_[:-1]) + f", and {'if ' if r.random() < 0.45 else ''}{edges_[-1][0]}"
+                    jr_ = r.random()
+                    if len(edges_) == 3 and jr_ >= 0.55:
+                        body_ = (f"{edges_[0][0]} and {edges_[1][0]}, and if {edges_[2][0]}" if jr_ < 0.80
+                                 else f"{edges_[0][0]} and {edges_[1][0]} and {edges_[2][0]}")
+                    else:
+                        body_ = ", ".join(e[0] for e in edges_[:-1]) + f", and {'if ' if jr_ < 0.30 else ''}{edges_[-1][0]}"
                 ask_r = (not use_num_) and (r.random() < 0.62)
                 q_n = nodes_[-1] if ask_r else nodes_[0]
                 a_n = nodes_[0] if ask_r else nodes_[-1]
@@ -12208,6 +12300,117 @@ _ISOL_MATERIALS = ("wooden", "metal", "glass", "plastic", "clay", "brass", "silv
 _ISOL_OBJECTS = ("box", "jar", "bowl", "cup", "tray", "crate", "chest", "basket", "mug", "tin", "spoon", "key", "ring", "bottle", "plate")
 _ISOL_SIZES = (("tiny", "giant"), ("small", "large"), ("short", "tall"), ("thin", "thick"))
 
+_CONCISE_EXPLAIN = (
+    (
+        ("why do sunsets look red and orange in one sentence?", "in one sentence, why is a sunset red and orange?", "briefly explain why sunsets turn red."),
+        ["sunsets", "sunset", "red", "orange"],
+        "Plan one clear sentence: low sunlight travels through more atmosphere, scattering away blue light so longer red and orange wavelengths remain.",
+        "Sunsets look red and orange because low sunlight travels through thicker air, scattering away shorter blue wavelengths and leaving longer red and orange light.",
+    ),
+    (
+        ("why do clouds look white in one sentence?", "briefly explain why clouds appear white."),
+        ["clouds", "white", "appear"],
+        "Keep it to one sentence: water droplets in clouds are large enough to scatter all colors of sunlight equally, which blends into white.",
+        "Clouds look white because their water droplets scatter every color of sunlight about equally, combining into white light.",
+    ),
+    (
+        ("how does a glass prism split light in one sentence?", "briefly explain why a prism makes a spectrum of colors."),
+        ["prism", "light", "colors", "spectrum"],
+        "Plan one accurate sentence: different wavelengths of light bend by slightly different angles when passing through glass, separating white light into colors.",
+        "A glass prism splits white light into colors because shorter blue wavelengths bend slightly more than longer red wavelengths as light passes through the glass.",
+    ),
+    (
+        ("why do we have seasons in one sentence?", "briefly explain why seasons happen."),
+        ["seasons", "sentence", "briefly"],
+        "Plan one clear sentence: Earth's tilted axis changes how directly sunlight hits each hemisphere as it orbits the Sun.",
+        "Seasons happen because Earth's axis is tilted, so different hemispheres lean toward or away from the Sun as Earth orbits it.",
+    ),
+    (
+        ("how do rainbows form in one sentence?", "briefly explain how a rainbow forms."),
+        ["rainbow", "rainbows", "form"],
+        "Plan one concise sentence: sunlight refracts, reflects, and disperses into colors inside falling raindrops.",
+        "A rainbow forms when sunlight bends, reflects inside falling raindrops, and splits into separate colors as it exits.",
+    ),
+    (
+        ("why does ice float on water in one sentence?", "briefly explain why ice floats."),
+        ["ice", "float", "water"],
+        "Keep it to one sentence: water molecules arrange into a crystal lattice when freezing, making ice less dense than liquid water.",
+        "Ice floats because freezing locks water molecules into an open crystal lattice that is less dense than liquid water.",
+    ),
+    (
+        ("how do airplanes stay in the air in one sentence?", "briefly explain how airplanes fly."),
+        ["airplanes", "air", "fly"],
+        "Plan a concise one-sentence answer: curved wings push air downward and create lower pressure above, generating upward lift.",
+        "Airplanes stay aloft because air moving over their curved wings creates upward lift that balances gravity.",
+    ),
+    (
+        ("why do leaves change color in autumn in one sentence?", "briefly explain why leaves turn orange and yellow in fall."),
+        ["leaves", "autumn", "fall", "color"],
+        "Plan one clear sentence: shorter days cause trees to break down green chlorophyll, revealing yellow and orange pigments underneath.",
+        "As days shorten, trees stop making green chlorophyll, allowing the yellow and orange pigments in leaves to show through.",
+    ),
+    (
+        ("how do plants make food in one sentence?", "in one sentence, what is photosynthesis?"),
+        ["plants", "photosynthesis", "food"],
+        "Keep it concise and one sentence: plants use sunlight to turn carbon dioxide and water into sugar and oxygen.",
+        "Plants use sunlight during photosynthesis to convert water and carbon dioxide into sugars for energy while releasing oxygen.",
+    ),
+    (
+        ("why does the ocean have tides in one sentence?", "briefly explain what causes ocean tides."),
+        ["tides", "ocean", "causes"],
+        "Plan one crisp sentence: the Moon's and Sun's gravitational pull bulges Earth's ocean water as Earth rotates.",
+        "Ocean tides are caused mainly by the gravitational pull of the Moon and the Sun acting on Earth's water as the planet spins.",
+    ),
+    (
+        ("how does a compass work in one sentence?", "briefly explain how a compass points north."),
+        ["compass", "north", "work"],
+        "Plan one sentence: a compass holds a lightweight magnetized needle that aligns with Earth's magnetic field.",
+        "A compass works using a small magnetized needle that rotates freely to line up with Earth's magnetic field.",
+    ),
+    (
+        ("why do we see lightning before hearing thunder in one sentence?", "briefly explain why thunder comes after lightning."),
+        ["lightning", "thunder", "hearing"],
+        "Plan one accurate sentence: light travels vastly faster through air than sound does.",
+        "We see lightning before hearing thunder because light travels almost a million times faster than sound through air.",
+    ),
+    (
+        ("how do vaccines work in one sentence?", "briefly explain what a vaccine does."),
+        ["vaccine", "vaccines", "work"],
+        "Keep it accurate and one sentence: vaccines train the immune system to recognize and fight a germ safely.",
+        "Vaccines train the immune system to recognize a harmless piece or copy of a germ so it can fight off the real infection faster.",
+    ),
+    (
+        ("what makes popcorn pop in one sentence?", "briefly explain why popcorn pops."),
+        ["popcorn", "pop", "pops"],
+        "Plan one concise sentence: trapped water inside the kernel turns to steam, builds pressure, and bursts the hard hull.",
+        "Heat turns the tiny drop of water inside each kernel into pressurized steam until the hard shell bursts open and the starch puffs out.",
+    ),
+    (
+        ("why do stars twinkle in one sentence?", "briefly explain why stars appear to twinkle."),
+        ["stars", "twinkle", "appear"],
+        "Keep it to one sentence: turbulent layers of Earth's atmosphere bend starlight slightly as it travels to our eyes.",
+        "Stars appear to twinkle because moving pockets of warm and cool air in Earth's atmosphere constantly bend their light on its way to our eyes.",
+    ),
+    (
+        ("how does sound travel in one sentence?", "briefly explain how sound moves through air."),
+        ["sound", "travel", "moves"],
+        "Plan one crisp sentence: vibrating objects push nearby air molecules into pressure waves that reach our ears.",
+        "Sound travels as pressure waves created when a vibrating object pushes and pulls nearby molecules of air, water, or solid material.",
+    ),
+    (
+        ("why does salt melt ice in one sentence?", "briefly explain why salt is put on icy roads."),
+        ["salt", "melt", "ice", "icy"],
+        "Plan one clear sentence: dissolved salt lowers the freezing point of water so ice melts at colder temperatures.",
+        "Salt lowers the freezing point of water, making ice melt even when the air temperature is slightly below normal freezing.",
+    ),
+    (
+        ("how does a solar eclipse happen in one sentence?", "briefly explain what causes a solar eclipse."),
+        ["eclipse", "solar", "happen"],
+        "Plan one concise sentence: the Moon passes directly between Earth and the Sun, casting its shadow on Earth.",
+        "A solar eclipse occurs when the Moon moves directly between Earth and the Sun, blocking sunlight and casting a shadow onto Earth.",
+    ),
+)
+
 
 def t_think(w):
     """Hybrid Thinking v4 curriculum (D272/D274/D275/D276): teaches the initial `<asst>` latent loop to decide whether
@@ -12302,18 +12505,21 @@ def t_think(w):
                     if where and all(where):
                         env.think_at_turn(t_start + k_t, chain, [(t_start + i, t_start + j) for i, j in where])
             if ans_anchor and len(w.tok) and _fits_slot(ans_anchor):
-                pos_th = plan_text.rfind(ans_anchor)
+                alow = ans_anchor.lower()
+                pos_th = plan_text.lower().rfind(alow)
                 if pos_th >= 0:
-                    sp_th = _spot_word(w, plan_text, pos_th, ans_anchor, strip_cap=(len(ans_anchor) > 1 and ans_anchor[0].isupper()))
-                    pos_a = ans_text.find(ans_anchor)
+                    th_sub = plan_text[pos_th:pos_th + len(ans_anchor)]
+                    sp_th = _spot_word(w, plan_text, pos_th, th_sub, strip_cap=(len(th_sub) > 1 and th_sub[0].isupper()))
+                    pos_a = ans_text.lower().find(alow)
                     if sp_th and pos_a >= 0:
-                        pl_a = place(w, ans_text, pos_a, ans_anchor)
+                        a_sub = ans_text[pos_a:pos_a + len(ans_anchor)]
+                        pl_a = place(w, ans_text, pos_a, a_sub)
                         if pl_a:
                             at_a = pl_a[0]
                             a_ids = w.tok.enc(ans_text)
                             if at_a < len(a_ids) and a_ids[at_a] == CAP and at_a + 1 < len(a_ids):
                                 at_a += 1
-                            env.think([ans_anchor.lower()], at=at_a, spots=[(t_start + sp_th[0], t_start + sp_th[1])])
+                            env.think([alow], at=at_a, spots=[(t_start + sp_th[0], t_start + sp_th[1])])
             return ans_text
 
         return policy
@@ -13278,13 +13484,18 @@ def t_think(w):
             w.long_followups.append((iq, ia, ist, isp, [], ith))
         return p0, say(a0)
 
-    # Mode E (15%): Everyday inquisitive reasoning (alphabet, distractor count, 3-way order, 2-entity isolation, weekdays)
+    # Mode E (15%): Everyday inquisitive reasoning (alphabet, distractor count, 3-way order, 2-entity isolation, weekdays, concise explain)
     if u < 0.92:
         ek = r.random()
-        if ek < 0.16:
+        if ek < 0.14:
+            # E0: Concise everyday explanation / 1-sentence constraint planning (`<think>` plans 1-2 accurate facts + length constraint!)
+            qs_e, cues_e, plan_e, ans_e = r.choice(_CONCISE_EXPLAIN)
+            prompt = _humanize_prompt(r, r.choice(qs_e))
+            return prompt, _attach_think_policy(prompt, plan_e, ans_e, cues_e)
+        if ek < 0.27:
             p, th, ans, cues, tgt = _make_alpha_item()
             return p, _attach_think_policy(p, th, ans, cues, ans_anchor=tgt)
-        if ek < 0.30:
+        if ek < 0.40:
             c1, c2 = r.sample(COLORS, 2)
             t1, t2 = r.sample(("apples", "balls", "books", "cups", "hats", "bags", "pens", "boxes", "kites", "rings"), 2)
             n1, n2, n3 = r.randint(2, 18), r.randint(2, 18), r.randint(2, 15)

@@ -525,3 +525,121 @@ def test_per_pass_kl_catches_late_pass_drift_and_ponder_direction():
     s_b = torch.zeros((3, 1, 1), requires_grad=True)
     _ponder(s_b, torch.tensor([0.05, 0.15, 0.25]).view(3, 1, 1), ran, w).backward()
     assert s_b.grad[0].item() < 0, f"pass 0 wins -> dL/dstop[0] must be < 0 (push stop UP), got {s_b.grad[0].item()}"
+
+
+def test_thought_quality_audit_and_chat_pool():
+    """Verify upgraded RLVR thought-quality audit catches DSL leaks (`q:`, `; check:`, `; opt:`),
+    word-stutter, tautologies, thought-answer contradictions, and ungrounded gibberish while passing
+    clean plain-English traces; and verify `chat_recall` / `chat_concise` tasks sample & check cleanly."""
+    from slm.rlvr_think import audit_think_quality
+
+    # 1. Expanded DSL leak catches old & residual check/opt/q/text DSL
+    assert audit_think_quality(["q: person? text: Hello; check: right? no; opt: left? yes"], "Who left?", "left", "read_mc")["dsl"]
+    assert audit_think_quality(["Step A -> Step B"], "Where is B from A?", "right", "grid_steps")["dsl"]
+    assert not audit_think_quality(["Path from Ted to Carl: Emma is daughter. Reached Carl: daughter."], "Who is Carl to Ted?", "daughter", "rel_compose")["dsl"]
+
+    # 2. Stutter, tautology, semicolon ping-pong, visited-entity cycle, and name-math gibberish detection
+    assert audit_think_quality(["Writing: Writing; Writing:Will. He was a helpful team."], "Context here", "yes", "anli_tr")["rep"]
+    assert audit_think_quality(["Not all coaches are coaches, so the conclusion is false."], "Coaches play.", "False", "folio_tr")["rep"]
+    assert audit_think_quality(
+        ["Path from Jason to Chad: Robert is grandson; Jason is grandfather, so grandson; Robert is grandfather, so grandson; Jason is grandson, so grandson; Robert is grandfather, so grandson. Reached Chad: grandson."],
+        "Robert is Chad's brother. Jason is grandfather of Robert. Who is Chad to Jason?", "grandson", "rel_compose",
+    )["rep"]
+    assert audit_think_quality(
+        "Guillermina + Myrna = Guillermina + Guillermina\nGuillermina + Guillermina = Guillermina",
+        "Who is Guillermina to Myrna?", "daughter", "rel_compose",
+    )["rep"]
+    assert not audit_think_quality(["For the fox, we know the fox does not serve the fox. The question asks if the fox does not serve the fox: that matches, so yes."], "The fox does not serve the fox.", "yes", "rules_branch")["rep"]
+    # Accept plain str or list[str] seamlessly
+    assert audit_think_quality("Path from Ted to Carl: Carl is uncle. Reached Carl: uncle.", "Who is Carl to Ted?", "uncle", "rel_compose")["clean"]
+
+    # 3. Thought-answer contradiction detection (including 'cannot determine' + False and chat_concise mismatches)
+    assert audit_think_quality(["For the rabbit, cold and sees the lion, so is not young. The question asks if the rabbit is not young: that matches, so yes."], "no", "no", "rules_branch")["contra"]
+    assert audit_think_quality(["If Roger Federer is an NBA player then not centerback. Therefore, the conclusion is not clear."], "Roger Federer is a player.", "True", "folio_tr")["contra"]
+    assert audit_think_quality(["For the conclusion, we cannot determine whether he is a professor. Therefore, the statement is False."], "He teaches history.", "False", "folio_tr")["contra"]
+    assert audit_think_quality(["Ordering from oldest to youngest: first is Alice, second is Bob, and third is Carl. So second is Bob."], "Who is second oldest?", "Tom is second oldest.", "chat_concise")["contra"]
+    assert audit_think_quality(["The spoon is silver and the bowl is wooden. Being inside does not change its color, so the spoon is still silver."], "What color is the spoon?", "Lend.", "chat_concise")["contra"]
+    assert audit_think_quality(["Ordering from oldest to youngest: first is Alice, second is Bob, and third is Carl. So second is Bob."], "Who is second oldest?", "Bob is second oldest.", "chat_concise")["clean"]
+    assert not audit_think_quality(["For the rabbit, cold and sees the lion, so is not young. The question asks if the rabbit is not young: that matches, so yes."], "The rabbit is not young?", "yes", "rules_branch")["contra"]
+    assert audit_think_quality(["Goal: U to K. Start at U (0, 0). Reached K at (0, 2): above."], "Where is K from U?", "below", "grid_steps")["contra"]
+    assert audit_think_quality(["Path from Ted to Carl: Carl is uncle. Reached Carl: uncle."], "Who is Carl to Ted?", "father", "rel_compose")["contra"]
+
+    # 4. Ungrounded gibberish detection
+    assert audit_think_quality(["The banana flew across the quiet moonlit ocean yesterday."], "Premise: All tigers eat meat and hunt deer in forests.", "True", "folio_tr")["ungrounded"]
+    assert not audit_think_quality(["Since all tigers eat meat, the tiger in the forest eats meat. So True."], "Premise: All tigers eat meat and hunt deer in forests.", "True", "folio_tr")["ungrounded"]
+    assert not audit_think_quality(["Goal: U to K. Start at U (0, 0). To K, above (0, 1): (0, 1). Reached K at (0, 1): above."], "K is above U. Where is K from U?", "above", "grid_steps")["ungrounded"]
+
+    # 5. Chat tasks in ThinkTaskPool(mode='grounded')
+    tok = Vocab(open("runs/diag/words/16384-endings.txt").read().split())
+    pool = ThinkTaskPool(tok, mode="grounded", hard_p=0.5)
+    r = random.Random(2026)
+    seen = set()
+    for _ in range(300):
+        p = pool.sample_one(r)
+        seen.add(p.kind)
+        if p.kind == "chat_recall":
+            assert p.prefix_turns, "chat_recall must include multi-turn prefix"
+            assert not p.check_fn("I'm sorry, I can't help with that.", [])
+        if p.kind == "chat_concise":
+            assert not p.check_fn("I'm sorry, I'm not sure what you're asking.", [])
+    assert "chat_recall" in seen and "chat_concise" in seen
+    assert "rel_compose" in seen and "grid_steps" in seen and "rules_branch" in seen
+
+
+def test_fixed_cot_generators_invariants():
+    """Verify E278 CoT fixes across ProofWriter, StepGame, CLUTRR, and `_attach_think_policy`."""
+    import re
+    tok = Vocab(open("runs/diag/words/16384-mix10b.txt").read().split())
+    old_reach, old_fit = T.REACH, T.FIT
+    T.REACH, T.FIT = 36, 36
+    try:
+        r = random.Random(123)
+        # 1. StepGame: zero cardinal answers on relative/relation prompts, compact <think>
+        sg_idx = [x[0] for x in T.TASKS].index("grid_steps")
+        sg_th = []
+        for _ in range(80):
+            w = T.World(r, tok=tok); w.training = True; w.at = (0, 512); w.left = 1024
+            turn = T.build_turn(w, sg_idx, 0, 512)
+            assert turn is not None
+            if "relative" in turn.prompt.lower() or "relation" in turn.prompt.lower():
+                assert turn.answer not in ("north", "south", "east", "west", "northeast", "northwest", "southeast", "southwest")
+            if THINK in turn.toks and END in turn.toks:
+                i0 = turn.toks.index(THINK) + 1; i1 = turn.toks.index(END, i0)
+                sg_th.append(i1 - i0)
+        assert sg_th and (sum(sg_th) / len(sg_th)) < 215, f"StepGame <think> too bloated: avg={sum(sg_th)/len(sg_th):.1f}t"
+
+        # 2. CLUTRR: zero gender contradictions in training, compact <think> (<120 avg toks)
+        cl_idx = [x[0] for x in T.TASKS].index("rel_compose")
+        cl_th = []
+        for _ in range(80):
+            w = T.World(r, tok=tok); w.training = True; w.at = (0, 512); w.left = 1024
+            turn = T.build_turn(w, cl_idx, 0, 512)
+            assert turn is not None
+            if THINK in turn.toks and END in turn.toks:
+                i0 = turn.toks.index(THINK) + 1; i1 = turn.toks.index(END, i0)
+                cl_th.append(i1 - i0)
+                th_s = tok.dec(turn.toks[i0:i1])
+                for mn in T.T4_MALE:
+                    assert not re.search(rf"\b{mn.capitalize()} is (?:mother|daughter|sister|wife|aunt|niece|grandmother|granddaughter)\b", th_s), th_s
+                for fnm in T.T4_FEMALE:
+                    assert not re.search(rf"\b{fnm.capitalize()} is (?:father|son|brother|husband|uncle|nephew|grandfather|grandson)\b", th_s), th_s
+        assert cl_th and (sum(cl_th) / len(cl_th)) < 115, f"CLUTRR <think> too bloated: avg={sum(cl_th)/len(cl_th):.1f}t"
+
+        # 3. ProofWriter: explicit match/contradict polarity check & grammatical verb phrases
+        pw_idx = [x[0] for x in T.TASKS].index("rules_branch")
+        pw_checked = 0
+        for _ in range(100):
+            w = T.World(r, tok=tok); w.training = True; w.at = (0, 512); w.left = 1024
+            turn = T.build_turn(w, pw_idx, 0, 512)
+            assert turn is not None
+            if THINK in turn.toks and END in turn.toks:
+                i0 = turn.toks.index(THINK) + 1; i1 = turn.toks.index(END, i0)
+                th_s = tok.dec(turn.toks[i0:i1])
+                if "The question asks if" in th_s and ("that matches" in th_s or "that contradicts it" in th_s):
+                    pw_checked += 1
+                    assert not ("that matches, so no" in th_s or "that contradicts it, so yes" in th_s), th_s
+                    assert not ("that matches, so False" in th_s or "that contradicts it, so True" in th_s), th_s
+                assert not re.search(r"For the [a-z]+, not [a-z]+\.", th_s), th_s
+        assert pw_checked >= 15, f"Expected explicit match/contradict PW traces, got {pw_checked}"
+    finally:
+        T.REACH, T.FIT = old_reach, old_fit

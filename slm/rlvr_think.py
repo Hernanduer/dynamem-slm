@@ -141,19 +141,64 @@ def _named_labels(reply, choices):
     return keep
 
 
-_DSL_LEAK_RE = re.compile(r"->|=>|;\s*q:|init\[|dx=|dy=|==")
+_DSL_LEAK_RE = re.compile(r"->|=>|;\s*(?:q|check|opt|text)\s*:|\bq:\s|\btext:\s|init\[|dx=|dy=|==")
+
+_STUTTER_OK = frozenset({
+    "the", "and", "not", "for", "from", "into", "that", "this", "with", "are", "was", "were",
+    "have", "has", "had", "but", "all", "can", "will", "then", "than", "one", "two", "yes", "now",
+})
+
+_TAUTOLOGY_RE = re.compile(
+    r"\b(?:all|no|not\s+all)\s+([a-z]{3,})\s+(?:are|is)\s+\1\b"
+    r"|\b([a-z]{4,})\s+(?:is|are)\s+\2\b"
+)
+
+_GROUNDED_STOPWORDS = frozenset({
+    "the", "and", "for", "that", "this", "with", "from", "into", "are", "was", "were", "have",
+    "has", "had", "not", "but", "all", "can", "will", "then", "than", "what", "which", "who",
+    "where", "when", "why", "how", "does", "did", "true", "false", "yes", "uncertain", "unknown",
+    "answer", "question", "conclusion", "premises", "based", "above", "given", "following",
+    "option", "options", "text", "context", "passage", "statement", "sentence", "therefore",
+    "because", "since", "about", "there", "their", "they", "them", "she", "her", "his", "him",
+    "its", "our", "your", "you", "one", "two", "three", "only", "also", "some", "any", "each",
+    "more", "most", "very", "just", "would", "could", "should", "being", "been", "say", "says",
+    "said", "tell", "know", "check", "checking", "goal", "start", "step", "reached", "path",
+    "matches", "contradicts", "proved", "means", "gives", "relates", "relation", "relative",
+})
+
+_GROUNDED_KINDS = frozenset({
+    "read_mc", "logic_mc", "folio_tr", "anli_tr", "esnli", "hotpot_qa", "strategy_boolq",
+    "grid_steps", "rel_compose", "rules_branch", "world_track", "compound_mc", "drop_num",
+})
+
+
+_PINGPONG_SKIP_CAPS = frozenset({
+    "Path", "Goal", "Start", "To", "From", "Reached", "Dead", "For", "Also", "The", "We", "So",
+    "Then", "Checking", "Therefore", "First", "Second", "Third", "If", "No", "Yes", "True", "False",
+    "Uncertain", "Unknown", "Based", "Given", "Looking", "Ordering", "Following", "Counting",
+})
+
+_NAME_MATH_STUTTER_RE = re.compile(r"\b([A-Za-z]{3,})\s*\+\s*\1\b", re.IGNORECASE)
+
+
+def _as_th_blocks(th_blocks):
+    if not th_blocks:
+        return ()
+    if isinstance(th_blocks, str):
+        return (th_blocks,)
+    return th_blocks
 
 
 def _has_think_repetition(th_blocks):
-    """Detect degenerate parrot/ping-pong loops inside `<think>` (e.g. 'The conclusion is False.' x2+
-    or repeating 5-word n-grams >= 3 times), targeting FOLIO CL & StepGame ping-pong failures."""
-    if not th_blocks:
+    """Detect degenerate parrot/ping-pong loops, word stutter, visited-entity cycles, or trivial tautologies inside `<think>`."""
+    blocks = _as_th_blocks(th_blocks)
+    if not blocks:
         return False
-    txt = " ".join(th_blocks).strip()
+    txt = " ".join(blocks).strip()
     if not txt:
         return False
-    # 1. Exact repeated sentence/clause (len >= 10 chars after normalization)
-    sents = [_norm_txt(s) for s in re.split(r"[.!?\n]+", txt)]
+    # 1. Exact repeated sentence or semicolon-delimited clause (len >= 10 chars after normalization; catches CLUTRR `; X is Y, so Z;` loops!)
+    sents = [_norm_txt(s) for s in re.split(r"[.!?\n;]+", txt)]
     sents = [s for s in sents if len(s) >= 10]
     if len(sents) >= 2:
         sc = Counter(sents)
@@ -165,11 +210,143 @@ def _has_think_repetition(th_blocks):
         ng = Counter(tuple(words[i:i + 5]) for i in range(len(words) - 4))
         if max(ng.values()) >= 3:
             return True
+    # 3. Short word stutter: same non-stopword alpha word (len >= 3) appearing >= 3 times in a 6-word window
+    #    (skip legitimate 1-hop `"Path from X to Y: Y ... Reached Y"` header/footer echo; Check #4 guards graph ping-pong!)
+    stutter_txt = re.sub(r"^(?:Path\s+from\s+\S+\s+to\s+\S+\s*:|Goal\s*:\s*\S+\s+to\s+\S+\s*[.])", "", txt)
+    stutter_txt = re.sub(r"Reached\s+\S+.*$", "", stutter_txt)
+    s_words = _norm_txt(stutter_txt).split()
+    if len(s_words) >= 5:
+        win = min(6, len(s_words))
+        for i in range(len(s_words) - win + 1):
+            wc = Counter(w for w in s_words[i:i + win] if len(w) >= 3 and w.isalpha() and w not in _STUTTER_OK)
+            if wc and max(wc.values()) >= 3:
+                return True
+    # 4. Visited-entity ping-pong inside `Path from ...` / `Goal: ...` graph walks (same name visited >= 4 times)
+    if txt.startswith(("Path from ", "Goal:")):
+        ent_hits = [w for w in re.findall(r"\b[A-Z][a-z]{2,}\b", txt) if w not in _PINGPONG_SKIP_CAPS]
+        if ent_hits and max(Counter(ent_hits).values()) >= 4:
+            return True
+    # 5. Name-arithmetic gibberish (`Guillermina + Guillermina = Guillermina`) or trivial tautology (`not all X are X`)
+    if _NAME_MATH_STUTTER_RE.search(txt):
+        return True
+    norm_all = _norm_txt(txt)
+    if _TAUTOLOGY_RE.search(norm_all):
+        return True
     return False
 
 
 def _has_dsl_leak(th_blocks):
-    return any(_DSL_LEAK_RE.search(b) for b in (th_blocks or ()))
+    return any(_DSL_LEAK_RE.search(b) for b in _as_th_blocks(th_blocks))
+
+
+def _has_think_answer_contradiction(th_blocks, ans_str, kind=""):
+    """Detect direct contradiction between `<think>`'s explicit final verdict and the final answer."""
+    blocks = _as_th_blocks(th_blocks)
+    if not blocks or not (ans_str or "").strip():
+        return False
+    txt = " ".join(blocks).strip()
+    if not txt:
+        return False
+    tail = txt[-220:].lower()
+    ans_low = ans_str.strip().lower()
+
+    if kind in ("rules_branch", "folio_tr", "anli_tr", "esnli", "strategy_boolq", ""):
+        ans_hits = _named_labels(ans_low, _PW_CHOICES)
+        ans_pol = None
+        if len(ans_hits) == 1:
+            av = next(iter(ans_hits))
+            ans_pol = "pos" if av == "yes" else ("neg" if av == "no" else "unk")
+        m = list(re.finditer(
+            r"(?:(?:so|therefore|thus)\s+(?:the\s+answer\s+is\s+|it\s+is\s+|the\s+conclusion\s+is\s+|the\s+statement\s+is\s+)?|(?:the\s+)?(?:conclusion|statement)\s+is\s+|answer\s+is\s+)"
+            r"(not\s+clear|unclear|not\s+stated|not\s+mentioned|not\s+supported|cannot\s+be\s+determined|does\s+not\s+follow|not\s+necessarily|"
+            r"not\s+true|not\s+correct|not\s+accurately\s+described|incorrect|"
+            r"yes|no|true|false|uncertain|unknown|it does not say|cannot tell|can't tell)\b",
+            tail,
+        ))
+        if m and ans_pol is not None:
+            tv = re.sub(r"\s+", " ", m[-1].group(1).strip())
+            if tv in ("yes", "true"):
+                th_pol = "pos"
+            elif tv in ("no", "false", "not true", "not correct", "not accurately described", "incorrect"):
+                th_pol = "neg"
+            else:
+                th_pol = "unk"
+            if th_pol != ans_pol:
+                return True
+        # Catch `"we cannot determine ... Therefore, the statement is False/True"` self-contradictions!
+        if ans_pol in ("pos", "neg") and re.search(
+            r"\b(?:cannot|can't|could\s+not|unable\s+to)\s+(?:determine|tell|conclude)\b|\bnot\s+enough\s+information\b",
+            tail,
+        ):
+            return True
+
+    if kind == "grid_steps":
+        m = list(re.finditer(r"(?:which\s+is|:\s*)\s*([a-z-]+)\s*[.]?$", tail))
+        if m:
+            th_dir = _named_labels(m[-1].group(1), _ALL_DIR_CHOICES)
+            ans_dir = _named_labels(ans_low, _ALL_DIR_CHOICES)
+            if len(th_dir) == 1 and len(ans_dir) == 1 and th_dir != ans_dir:
+                return True
+
+    if kind == "rel_compose":
+        m = list(re.finditer(r"(?:relation\s+is|reached\s+[a-z0-9_'-]+\s*:)\s*([a-z-]+)\s*[.]?$", tail))
+        if m:
+            th_rel = _named_labels(m[-1].group(1), _KIN_CHOICES)
+            ans_rel = _named_labels(ans_low, _KIN_CHOICES)
+            if len(th_rel) == 1 and len(ans_rel) == 1 and th_rel != ans_rel:
+                return True
+
+    if kind in ("chat_concise", ""):
+        # Catch `<think>` stating `"So second is Bob."` / `"so the spoon is still silver."` / `"So D is A."` while `<asst>` outputs a different word!
+        m_cc = list(re.finditer(
+            r"(?:so\s+second\s+is|so\s+[a-z0-9_'-]+\s+is\s+in\s+the\s+middle|is\s+still|so\s+[a-z0-9_'-]+\s+is)\s+([a-z0-9_'-]+)\s*[.]?$",
+            tail,
+        ))
+        if m_cc:
+            th_val = m_cc[-1].group(1).strip()
+            if th_val and th_val not in ("not", "in", "the", "a", "an") and not re.search(rf"(?<![a-z0-9]){re.escape(th_val)}(?![a-z0-9])", ans_low):
+                return True
+
+    return False
+
+
+def _is_ungrounded_think(th_blocks, prompt, kind=""):
+    """Detect hallucinated/off-topic `<think>` sharing zero content tokens with the prompt on grounded tasks."""
+    blocks = _as_th_blocks(th_blocks)
+    if not blocks or kind not in _GROUNDED_KINDS:
+        return False
+    txt = " ".join(blocks).strip()
+    th_words = _norm_txt(txt).split()
+    if len(th_words) < 6:
+        return False
+    p_words = _norm_txt(prompt).split()
+    p_content = {w for w in p_words if len(w) >= 3 and w.isalpha() and w not in _GROUNDED_STOPWORDS}
+    th_content = {w for w in th_words if len(w) >= 3 and w.isalpha() and w not in _GROUNDED_STOPWORDS}
+    if kind == "grid_steps":
+        # Allow single uppercase entity letters (e.g., U, K, A) to ground StepGame traces
+        p_lets = set(re.findall(r"\b[A-Z]\b", prompt or ""))
+        th_lets = set(re.findall(r"\b[A-Z]\b", txt))
+        if p_lets & th_lets:
+            return False
+    if len(p_content) >= 3 and not (th_content & p_content):
+        return True
+    return False
+
+
+def audit_think_quality(th_blocks, prompt, ans_str, kind=""):
+    """Run all general plain-English thought-quality checks (DSL leak, repetition/stutter/tautology,
+    thought-answer contradiction, ungrounded hallucination)."""
+    dsl = _has_dsl_leak(th_blocks)
+    rep = _has_think_repetition(th_blocks)
+    contra = _has_think_answer_contradiction(th_blocks, ans_str, kind=kind)
+    ungrounded = _is_ungrounded_think(th_blocks, prompt, kind=kind)
+    return {
+        "dsl": dsl,
+        "rep": rep,
+        "contra": contra,
+        "ungrounded": ungrounded,
+        "clean": not (dsl or rep or contra or ungrounded),
+    }
 
 
 def _is_clean_answer(ans, max_chars=260):
@@ -855,25 +1032,28 @@ class ThinkTaskPool:
                 if ok and w > 0:
                     kinds.append(k)
                     weights.append(w)
-            # ~78% 100%-context-grounded verifiable real English reasoning tasks (zero closed-book trivia!)
-            _add("read_mc", 18, bool(self.read_mc))
-            _add("hotpot_qa", 16, bool(self.hotpot_qa))
-            _add("logic_mc", 14, bool(self.logic_mc))
-            _add("folio_tr", 11, bool(self.folio_tr))
-            _add("anli_tr", 6, bool(self.anli_tr))
-            _add("strategy_boolq", 6, bool(self.strategy_boolq))  # passage-backed BoolQ only
-            _add("esnli", 4, bool(self.esnli))
-            _add("drop_num", 4, bool(self.drop_num))
-            _add("gsm8k", 3, bool(self.gsm8k))
-            # ~24% Tier-4, compound MC, & fast-path/chat retention
-            _add("world_track", 6)
-            _add("grid_steps", 5)
-            _add("rules_branch", 4)
-            _add("rel_compose", 3)
+            # ~50% 100%-context-grounded verifiable real English reasoning tasks (zero closed-book trivia!)
+            _add("read_mc", 12, bool(self.read_mc))
+            _add("hotpot_qa", 10, bool(self.hotpot_qa))
+            _add("logic_mc", 9, bool(self.logic_mc))
+            _add("folio_tr", 8, bool(self.folio_tr))
+            _add("anli_tr", 4, bool(self.anli_tr))
+            _add("strategy_boolq", 4, bool(self.strategy_boolq))  # passage-backed BoolQ only
+            _add("esnli", 2, bool(self.esnli))
+            _add("drop_num", 2, bool(self.drop_num))
+            _add("gsm8k", 2, bool(self.gsm8k))
+            # ~35% Tier-4 & compound MC (strong balanced pressure on CLUTRR / StepGame / ProofWriter / Boxes!)
+            _add("rel_compose", 8)
+            _add("grid_steps", 8)
+            _add("rules_branch", 8)
+            _add("world_track", 7)
             _add("compound_mc", 5)
+            # ~15% Stereotypical chatting (delayed recall, live updates, honest unknown, equality/riddle/concise) & fast-path
+            _add("chat_recall", 6)
+            _add("chat_concise", 5)
             _add("fast_path", 3)
+            _add("meta_reset", 2)
             _add("word_math", 1)
-            _add("meta_reset", 1)
         elif self.mode == "general":
             kinds, weights = [], []
             def _add(k, w, ok=True):
@@ -974,6 +1154,10 @@ class ThinkTaskPool:
             return ThinkProblem((), u, "adult_mc", True, _make_options_mc_checker(opts, gold), f"mc={gold[:20]}")
         if kind == "compound_mc":
             return self._compound_mc(r)
+        if kind == "chat_recall":
+            return self._chat_recall(r)
+        if kind == "chat_concise":
+            return self._chat_concise(r)
         if kind == "word_math":
             return self._word_math(r)
         if kind == "gsm8k":
@@ -1136,6 +1320,166 @@ class ThinkTaskPool:
         fmt_chk = lambda ans, ons=opt_norms: _is_clean_answer(ans) and _norm_txt(ans) in ons
         p_solo = gold.split(": ", 1)[1].split(",", 1)[0]
         return ThinkProblem((), prompt, "compound_mc", True, _make_options_mc_checker(opts, gold), f"cmp={p_solo}", format_fn=fmt_chk)
+
+    def _chat_recall(self, r):
+        """Verifiable stereotypical chatting memory: delayed recall after chitchat, live updates, & honest abstention."""
+        ck = r.random()
+        if ck < 0.42:
+            # Delayed personal-fact recall after 2 unrelated intervening turns (arithmetic + ordering/banter)
+            key_kind = r.choice(("secret code", "pin", "lucky number", "favorite color", "city", "pet", "hobby"))
+            if key_kind in ("secret code", "pin", "lucky number"):
+                val = str(r.randint(100, 999))
+                val_is_num = True
+                forbid_vals = ()
+            elif key_kind == "favorite color":
+                val, dec_v = r.sample(T.COLORS, 2)
+                val_is_num = False
+                forbid_vals = (dec_v,)
+            elif key_kind == "city":
+                val, dec_v = r.sample(T.CHAT_CITIES, 2)
+                val_is_num = False
+                forbid_vals = (dec_v,)
+            elif key_kind == "pet":
+                val, dec_v = r.sample(T.CHAT_PETS, 2)
+                val_is_num = False
+                forbid_vals = (dec_v,)
+            else:
+                val, dec_v = r.sample(T.CHAT_HOBBIES, 2)
+                val_is_num = False
+                forbid_vals = (dec_v,)
+            t0_u = T._humanize_prompt(r, r.choice((
+                f"please remember my {key_kind} is {val}",
+                f"hey remember my {key_kind} is {val}",
+                f"just so you know, my {key_kind} is {val}",
+            )))
+            t0_a = f"Got it, I'll remember your {key_kind} is {val}."
+            x_d, y_d = r.randint(3, 19), r.randint(2, 14)
+            t1 = (T._humanize_prompt(r, f"what is {x_d} + {y_d}?"), str(x_d + y_d))
+            p1, p2, p3 = (T.cap(x) for x in r.sample(T.PEOPLE, 3))
+            t2 = (
+                T._humanize_prompt(r, f"if {p1} is taller than {p2} and {p2} is taller than {p3}, who is shortest?"),
+                f"{p3} is the shortest.",
+            )
+            q = T._humanize_prompt(r, r.choice((
+                f"okay do you still remember my {key_kind}?",
+                f"what did I say my {key_kind} was?",
+                f"can you remember my {key_kind}?",
+            )))
+            forbid_all = tuple(forbid_vals) + (p1, p2, p3)
+            if val_is_num:
+                chk = lambda ans, th, t=int(val), fb=(x_d + y_d,): _check_exact_int(ans, t, forbid=fb) and len(ans.split()) <= 30
+            else:
+                chk = lambda ans, th, t=val, fb=forbid_all: _check_word(ans, t, forbid=fb) and len(ans.split()) <= 30
+            return ThinkProblem(((t0_u, t0_a), t1, t2), q, "chat_recall", True, chk, f"crec={val}")
+
+        if ck < 0.76:
+            # Multi-key tell + live overwrite -> query updated or untouched key (forbidding stale value!)
+            k1, k2 = r.sample(("favorite color", "city", "pet", "hobby"), 2)
+            def _draw_pair(k_x):
+                pool_x = T.COLORS if k_x == "favorite color" else (T.CHAT_CITIES if k_x == "city" else (T.CHAT_PETS if k_x == "pet" else T.CHAT_HOBBIES))
+                return r.sample(pool_x, 2)
+            v1, _ = _draw_pair(k1)
+            v2_old, v2_new = _draw_pair(k2)
+            pref = (
+                (T._humanize_prompt(r, f"hey remember my {k1} is {v1}"), f"Got it, I'll remember your {k1} is {v1}."),
+                (T._humanize_prompt(r, f"also my {k2} is {v2_old}"), f"Okay, noted: your {k2} is {v2_old}."),
+                (T._humanize_prompt(r, f"wait actually change my {k2} to {v2_new}"), f"Got it, I've updated your {k2} to {v2_new}."),
+            )
+            if r.random() < 0.65:
+                q = T._humanize_prompt(r, r.choice((f"ok what's my {k2} now?", f"what is my {k2} now?")))
+                chk = lambda ans, th, t=v2_new, fb=(v2_old, v1): _check_word(ans, t, forbid=fb) and len(ans.split()) <= 30
+                return ThinkProblem(pref, q, "chat_recall", True, chk, f"cupd={v2_new}")
+            q = T._humanize_prompt(r, r.choice((f"what's my {k1} again?", f"do you remember my {k1}?")))
+            chk = lambda ans, th, t=v1, fb=(v2_old, v2_new): _check_word(ans, t, forbid=fb) and len(ans.split()) <= 30
+            return ThinkProblem(pref, q, "chat_recall", True, chk, f"ckeep={v1}")
+
+        # Honest unknown abstention on unmentioned personal fact (adversarial key collision with user's name)
+        uname = T.cap(r.choice(T.PEOPLE))
+        miss_k = r.choice(("sister", "brother", "dog", "cat", "boss", "teacher"))
+        pref = ((T._humanize_prompt(r, f"hi im {uname}"), f"Hi {uname}! How can I help?"),)
+        q = T._humanize_prompt(r, r.choice((f"what is my {miss_k}'s name?", f"do you remember my {miss_k}'s name?")))
+        _unk_kws = ("don't know", "do not know", "not sure", "haven't told", "have not told", "didn't tell",
+                    "did not tell", "didn't mention", "did not mention", "haven't shared", "not mentioned")
+        def _chk_unk(ans, th, un=uname.lower()):
+            if not _is_clean_answer(ans, max_chars=180) or len(ans.split()) > 35:
+                return False
+            low = ans.lower()
+            return any(kw in low for kw in _unk_kws) and ("keep up with you" not in low) and (not re.search(rf"\b{re.escape(un)}\b", low))
+        return ThinkProblem(pref, q, "chat_recall", True, _chk_unk, f"cunk={miss_k}")
+
+    def _chat_concise(self, r):
+        """Verifiable everyday chat reasoning & conciseness: informal equality chains, attribute isolation, 3-way order."""
+        sub = r.random()
+        if sub < 0.40:
+            # Informal 3-hop bidirectional equality chain (`if A is b and C is D, and if b == C, then what is D?`)
+            use_num = r.random() < 0.35
+            lets = r.sample(T.T4_UPPER, 3 if use_num else 4)
+            nodes = [ch.lower() if r.random() < 0.45 else ch for ch in lets]
+            if use_num:
+                nodes.append(str(r.randint(2, 95)))
+            ops = (" is ", " = ", " == ", " equals ", " means ")
+            edges = []
+            for ii in range(3):
+                u_n, v_n = nodes[ii], nodes[ii + 1]
+                op_ = r.choice(ops)
+                edges.append(f"{u_n}{op_}{v_n}" if r.random() < 0.5 else f"{v_n}{op_}{u_n}")
+            r.shuffle(edges)
+            ask_r = (not use_num) and (r.random() < 0.65)
+            q_n = nodes[-1] if ask_r else nodes[0]
+            a_n = nodes[0] if ask_r else nodes[-1]
+            forb = tuple(x for x in nodes[1:-1] if x.lower() != a_n.lower())
+            if r.random() < 0.45:
+                if r.random() < 0.55:
+                    body = f"{edges[0]} and {edges[1]}, and {'if ' if r.random() < 0.55 else ''}{edges[2]}"
+                else:
+                    body = f"{edges[0]} and {edges[1]} and {edges[2]}"
+            else:
+                body = f"{edges[0]}, {edges[1]}, and {edges[2]}"
+            prompt = T._humanize_prompt(r, f"if {body}, then what is {q_n}?")
+            if use_num and not ask_r:
+                chk = lambda ans, th, t=int(a_n): _check_exact_int(ans, t) and len(ans.split()) <= 25
+            else:
+                def _chk_eq(ans, th, t=a_n, fb=forb):
+                    if not _is_clean_answer(ans, max_chars=120) or len(ans.split()) > 25:
+                        return False
+                    # Case-insensitive exact word check on short answer, forbidding intermediate chain letters
+                    if not re.search(rf"(?<![A-Za-z0-9]){re.escape(t)}(?![A-Za-z0-9])", ans, re.IGNORECASE):
+                        return False
+                    s_core = ans.strip().rstrip(".")
+                    if s_core.lower() == t.lower():
+                        return True
+                    return not any(re.search(rf"(?<![A-Za-z0-9]){re.escape(b)}(?![A-Za-z0-9])", ans, re.IGNORECASE) for b in fb)
+                chk = _chk_eq
+            return ThinkProblem((), prompt, "chat_concise", True, chk, f"ceq={a_n}")
+
+        if sub < 0.75:
+            # 2-entity attribute preservation riddle (directly rewards faithful answer-from-thought extraction!)
+            if r.random() < 0.50:
+                c1, c2 = r.sample(T.COLORS, 2)
+                e1, e2 = r.sample(T._ISOL_CREATURES, 2)
+                verb, _ = r.choice(T._ISOL_VERBS)
+                ask_2 = r.random() < 0.65
+                asked_e, tgt, other = (e2, c2, c1) if ask_2 else (e1, c1, c2)
+                prompt = T._humanize_prompt(r, f"If a {c1} {e1} {verb} a {c2} {e2}, what color would the {asked_e} be?")
+            else:
+                m1, m2 = r.sample(T._ISOL_MATERIALS, 2)
+                o1, o2 = r.sample(T._ISOL_OBJECTS, 2)
+                ask_2 = r.random() < 0.50
+                asked_e, tgt, other = (o2, m2, m1) if ask_2 else (o1, m1, m2)
+                rel = r.choice(("rests inside", "sits inside", "rests on top of", "is packed next to"))
+                prompt = T._humanize_prompt(r, f"A {m1} {o1} {rel} a {m2} {o2}. What material is the {asked_e} made of?")
+            chk = lambda ans, th, t=tgt, fb=(other,): _check_word(ans, t, forbid=fb) and len(ans.split()) <= 25
+            return ThinkProblem((), prompt, "chat_concise", True, chk, f"ciso={tgt}")
+
+        # 3-way ordering / middle / second-ranked concise reasoning
+        p1, p2, p3 = (T.cap(x) for x in r.sample(T.PEOPLE, 3))
+        hi, lo, rk = r.choice((("taller", "shorter", "tallest"), ("older", "younger", "oldest"), ("faster", "slower", "fastest")))
+        if r.random() < 0.55:
+            prompt = T._humanize_prompt(r, f"{p1} is {hi} than {p2}, and {p2} is {hi} than {p3}. Who is second {rk}?")
+        else:
+            prompt = T._humanize_prompt(r, f"{p1} is {hi} than {p2}. {p3} is {lo} than {p2}. Who is in the middle?")
+        chk = lambda ans, th, t=p2, fb=(p1, p3): _check_word(ans, t, forbid=fb) and len(ans.split()) <= 25
+        return ThinkProblem((), prompt, "chat_concise", True, chk, f"cord={p2}")
 
     def _fast_path(self, r):
         if r.random() < 0.65:
@@ -1340,7 +1684,8 @@ def _prefill_unique_prompts(model, prefs_q, thr, dev):
 def rollout_closed_loop(
     model, problems, K=8, temp=0.75, temp_asst=None, top_k=0, thr=0.5,
     max_gen=448, max_think=384, beta_think=0.0006, max_think_pen=0.20, unclosed_pen=0.25,
-    rep_pen=0.0, latent_bonus=0.0, mc_format_bonus=0.0, scale=False, seed=0, cast=None,
+    rep_pen=0.0, dsl_pen=0.45, contra_pen=0.45, ungrounded_pen=0.30,
+    latent_bonus=0.0, mc_format_bonus=0.0, scale=False, seed=0, cast=None,
     explore_think=0, explore_depth=0, depth_mode="direct", beta_pass=0.0,
     cap_loops=None, collect_winners=False,
 ):
@@ -1700,23 +2045,32 @@ def rollout_closed_loop(
             th_blocks, ans_str, unclosed, th_toks = _split_think_answer(gen_toks, tok)
             used_th = bool(th_blocks)
             ok = bool(prob.check_fn(ans_str, th_blocks))
-            rep = _has_think_repetition(th_blocks) if used_th else False
+            qa = audit_think_quality(th_blocks, prob.prompt, ans_str, kind=prob.kind) if used_th else {"dsl": False, "rep": False, "contra": False, "ungrounded": False, "clean": True}
+            rep, dsl, contra, ungr = qa["rep"], qa["dsl"], qa["contra"], qa["ungrounded"]
+            if used_th:
+                st["dsl_leaks"] += int(dsl)
+                st["rep_hits"] += int(rep)
+                st["contra_hits"] += int(contra)
+                st["ungrounded_hits"] += int(ungr)
             avg_p_i = roll_passes[i] / max(1, roll_toks[i])
             if ok:
                 pen = (
                     min(max_think_pen, beta_think * th_toks)
                     + (unclosed_pen if unclosed else 0.0)
                     + (rep_pen if rep else 0.0)
+                    + (dsl_pen if dsl else 0.0)
+                    + (contra_pen if contra else 0.0)
+                    + (ungrounded_pen if ungr else 0.0)
                     + (min(0.15, beta_pass * max(0.0, avg_p_i - 1.0)) if beta_pass > 0.0 else 0.0)
                 )
                 bonus = (latent_bonus if (not used_th and latent_bonus > 0.0) else 0.0)
                 r_grp[k] = max(0.05, 1.0 - pen + bonus)
-            elif mc_format_bonus > 0.0 and prob.format_fn is not None and not rep and not unclosed and prob.format_fn(ans_str):
+            elif mc_format_bonus > 0.0 and prob.format_fn is not None and qa["clean"] and not unclosed and prob.format_fn(ans_str):
                 r_grp[k] = min(0.20, float(mc_format_bonus))
             else:
                 r_grp[k] = 0.0
             if collect_winners:
-                grp_meta.append((ok, used_th, unclosed, th_toks, th_blocks, ans_str, rep))
+                grp_meta.append((ok, used_th, unclosed, th_toks, th_blocks, ans_str, qa["clean"]))
             pk[0] += int(ok)
             pk[1] += 1
             pk[4] += int(used_th)
@@ -1754,9 +2108,9 @@ def rollout_closed_loop(
             # Capture the single best clean winning `<think>` rollout on non-trivial prompts (STaR self-distillation)
             grp_acc = sum(1 for m in grp_meta if m[0]) / max(1, K)
             best_w = None
-            for k, (ok, used_th, unclosed, th_toks, th_blocks, ans_str, rep) in enumerate(grp_meta):
+            for k, (ok, used_th, unclosed, th_toks, th_blocks, ans_str, is_clean) in enumerate(grp_meta):
                 if (
-                    ok and used_th and not unclosed and not rep and not _has_dsl_leak(th_blocks)
+                    ok and used_th and not unclosed and is_clean
                     and 6 <= th_toks <= max_think and float(a_grp[k].item()) > 0.05
                 ):
                     th_joined = " | ".join(th_blocks) if len(th_blocks) > 1 else th_blocks[0]
@@ -1809,6 +2163,10 @@ def rollout_closed_loop(
         "used_think": int(st["used_think"]),
         "think_toks": int(st["think_toks"]),
         "unclosed": int(st["unclosed"]),
+        "dsl_leaks": int(st["dsl_leaks"]),
+        "rep_hits": int(st["rep_hits"]),
+        "contra_hits": int(st["contra_hits"]),
+        "ungrounded_hits": int(st["ungrounded_hits"]),
         "hard_acc": st["hard_ok"] / max(1, st["hard_n"]),
         "easy_acc": st["easy_ok"] / max(1, st["easy_n"]),
         "hard_th": st["hard_th"] / max(1, st["hard_n"]),

@@ -135,7 +135,10 @@ def main(argv=None):
     ap.add_argument("--beta-think", type=float, default=0.0006, help="per-<think>-token cost on right rollouts")
     ap.add_argument("--max-think-pen", type=float, default=0.20)
     ap.add_argument("--unclosed-pen", type=float, default=0.25)
-    ap.add_argument("--rep-pen", type=float, default=0.25, help="penalty on right rollouts with degenerate repeating <think> loops")
+    ap.add_argument("--rep-pen", type=float, default=0.30, help="penalty on right rollouts with degenerate repeating/stutter/tautology <think>")
+    ap.add_argument("--dsl-pen", type=float, default=0.45, help="penalty on right rollouts leaking synthetic DSL inside <think>")
+    ap.add_argument("--contra-pen", type=float, default=0.45, help="penalty on right rollouts whose <think> conclusion contradicts the final answer")
+    ap.add_argument("--ungrounded-pen", type=float, default=0.30, help="penalty on right rollouts whose <think> shares zero content with the prompt")
     ap.add_argument("--latent-bonus", type=float, default=0.0, help="extra reward on correct direct latent-loop rollouts (explicit->latent CoT transfer)")
     ap.add_argument("--mc-format-bonus", type=float, default=0.15, help="gentle cold-start shaping reward on complete listed compound_mc options")
     ap.add_argument("--scale", action=argparse.BooleanOptionalAction, default=False)
@@ -223,7 +226,7 @@ def main(argv=None):
         f"logic_mc={len(pool.logic_mc):,} hotpot={len(pool.hotpot_qa):,} sci_cs={len(pool.sci_cs_mc):,} drop={len(pool.drop_num):,} gsm={len(pool.gsm8k):,} | "
         f"prompts={a.prompts} K={a.K} micro={a.micro} steps={a.steps} max_gen={a.max_gen} max_think={a.max_think}\n"
         f"  temp={a.temp} temp_asst={a.temp_asst} explore_think={a.explore_think} explore_depth={eff_exp_depth}({a.depth_mode}) top_k={a.top_k} "
-        f"beta_think={a.beta_think} rep_pen={a.rep_pen} latent_bonus={a.latent_bonus} mc_fmt={a.mc_format_bonus} beta_pass={a.beta_pass}\n"
+        f"beta_think={a.beta_think} rep={a.rep_pen} dsl={a.dsl_pen} contra={a.contra_pen} ungr={a.ungrounded_pen} latent_bonus={a.latent_bonus} mc_fmt={a.mc_format_bonus} beta_pass={a.beta_pass}\n"
         f"  kl={a.kl} pp_pg={eff_pass_pg} pp_kl={eff_pass_kl} halt={eff_halt_w}(b={a.halt_beta}) lr={a.lr:.1e} "
         f"sft_every={a.sft_every}(w={a.sft_weight},p_st={a.sft_p_story},len={a.sft_len},stories={Path(a.stories).name if stories else 'none'}) save_winners={a.save_winners}",
         flush=True,
@@ -256,7 +259,8 @@ def main(argv=None):
             model, problems, K=a.K, temp=a.temp, temp_asst=a.temp_asst, top_k=a.top_k, thr=a.thr,
             max_gen=a.max_gen, max_think=a.max_think, beta_think=a.beta_think,
             max_think_pen=a.max_think_pen, unclosed_pen=a.unclosed_pen,
-            rep_pen=a.rep_pen, latent_bonus=a.latent_bonus, mc_format_bonus=a.mc_format_bonus,
+            rep_pen=a.rep_pen, dsl_pen=a.dsl_pen, contra_pen=a.contra_pen, ungrounded_pen=a.ungrounded_pen,
+            latent_bonus=a.latent_bonus, mc_format_bonus=a.mc_format_bonus,
             scale=a.scale, seed=1_000_003 * a.seed + step, cast=cast,
             explore_think=a.explore_think, explore_depth=eff_exp_depth, depth_mode=a.depth_mode,
             beta_pass=a.beta_pass, cap_loops=eff_cap, collect_winners=a.save_winners,
@@ -403,6 +407,10 @@ def main(argv=None):
         win["used_think"] += st["used_think"]
         win["think_toks"] += st["think_toks"]
         win["unclosed"] += st["unclosed"]
+        win["dsl_leaks"] += st.get("dsl_leaks", 0)
+        win["rep_hits"] += st.get("rep_hits", 0)
+        win["contra_hits"] += st.get("contra_hits", 0)
+        win["ungrounded_hits"] += st.get("ungrounded_hits", 0)
         win["sh_ok"] += st.get("sh_ok", 0)
         win["sh_n"] += st.get("sh_n", 0)
         win["dp_ok"] += st.get("dp_ok", 0)
@@ -442,8 +450,9 @@ def main(argv=None):
                 f" sh/dp={100*win['sh_ok']/max(1,win['sh_n']):.0f}%/{100*win['dp_ok']/max(1,win['dp_n']):.0f}%"
                 if win["dp_n"] else ""
             )
+            qa_s = f" qa={win['dsl_leaks']}d/{win['rep_hits']}r/{win['contra_hits']}c/{win['ungrounded_hits']}u" if win["used_think"] else ""
             print(
-                f"step {step:4d}/{a.steps}  acc={acc:.1%}  mv={mv:.0%}  <think>={th_r:.0%}({avg_t:.1f}t,unc={win['unclosed']}){dp_s}  "
+                f"step {step:4d}/{a.steps}  acc={acc:.1%}  mv={mv:.0%}  <think>={th_r:.0%}({avg_t:.1f}t,unc={win['unclosed']}){qa_s}{dp_s}  "
                 f"pg={win['pg']/ns:+.4f}  kl={win['kl']/ns:.4f}{pp_s}{sft_s}  g={win['gnorm']/ns:.2f}  lr={lr:.1e}  "
                 f"t={win['roll_s']/ns:.2f}+{win['ref_s']/ns:.2f}+{win['rep_s']/ns:.2f}s{peak}",
                 flush=True,
