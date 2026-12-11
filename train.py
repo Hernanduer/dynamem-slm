@@ -544,6 +544,8 @@ def main(argv=None, carried=None):
                     help="v13: loss weight on answer tokens of turns whose prompt start scrolled strictly outside the 2*chunk window (0 = off / 1.0)")
     ap.add_argument("--oow-ctx-norm", action="store_true",
                     help="v13: normalize read-only prompt --ctx-weight by min(1, 128/turn_len) on long task turns (>128 tok) so long OOW filler never drowns OOW answers or bloats open-text drift")
+    ap.add_argument("--wake-retro", type=float, default=None,
+                    help="warm-start only: clamp mem.retro_g.bias >= this logit (e.g. -1.2) on resume to wake dormant retro_bind gates (+0 base weights)")
     ap.add_argument("--no-long-oow", action="store_true",
                     help="v13: disable tasks.LONG_OOW expansion (for clean non-OOW factorial ablations from the same frozen tree)")
     ap.add_argument("--p-seq", type=float, default=0.5,
@@ -1177,6 +1179,12 @@ def main(argv=None, carried=None):
             print(f"widened {widened} block MLPs with exact 0.0 identity warm-start ({old.c.mlp}/{old.c.loop_mlp}/{old.c.coda_mlp} -> {cfg.mlp}/{cfg.loop_mlp}/{cfg.coda_mlp}; {model.n_params():,} base weights)")
         if widened_lanes:
             print(f"widened mHC lanes {old.c.lanes} -> {cfg.lanes} (lane_k={cfg.lane_k}, old {S_old} lanes preserved, new {S_new - S_old} lanes zero-read init; {model.n_params():,} base weights)")
+    if a.wake_retro is not None and not a.start_step and cfg.retro_bind > 0 and hasattr(model.mem, "retro_g"):
+        with torch.no_grad():
+            before_b = model.mem.retro_g.bias.detach().float().tolist()
+            model.mem.retro_g.bias.clamp_(min=float(a.wake_retro))
+            after_b = model.mem.retro_g.bias.detach().float().tolist()
+        print(f"wake-retro: mem.retro_g.bias {before_b} -> {after_b} (min={a.wake_retro:g}, +0 base weights)", flush=True)
     if a.init_think:
         with torch.no_grad():
             proto = 0.5 * (model.emb.weight[LOAD] + model.emb.weight[END])

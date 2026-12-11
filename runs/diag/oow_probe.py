@@ -446,6 +446,7 @@ def main():
     ap.add_argument("--json", help="write full metrics JSON")
     ap.add_argument("--compare", help="baseline JSON to print deltas against")
     ap.add_argument("--long", action="store_true", help="also evaluate extended OOW buckets (oow_2048, oow_4096, oow_8192); default OOW_AVG unchanged")
+    ap.add_argument("--closed-loop", action="store_true", help="also evaluate closed-loop generation (allowing <think>...<end>) on OOW buckets")
     a = ap.parse_args()
 
     t0 = time.time()
@@ -553,6 +554,33 @@ def main():
         for fam in ("passage_fact", "story_mc", "world_state", "rules_fact", "kv_prose"):
             row = " | ".join(f"{lb}:{fmt_cell(lb):>12s}" for lb in ("oow_2048", "oow_4096", "oow_8192"))
             print(f"  {fam:14s} | {row}")
+
+    if a.closed_loop:
+        from slm.harness import MemFS, Stream, run as run_harness
+        cl_bks = ("oow_650", "oow_1050") + (("oow_2048", "oow_8192") if a.long else ())
+        res["closed_loop"] = {}
+        print("\n=== CLOSED-LOOP OOW (allows <think>...<end>) ===")
+        with torch.no_grad():
+            for bk in cl_bks:
+                res["closed_loop"][bk] = {}
+                cells = []
+                for fam in ("passage_fact", "story_mc", "world_state", "rules_fact", "kv_prose"):
+                    cases = data[bk][fam]
+                    streams = []
+                    for it in cases:
+                        s = Stream(MemFS(), tok=m.tok, max_gen=128, max_think=96)
+                        s.user(it["prompt"])
+                        streams.append(s)
+                    st = m.init_state(len(streams), a.device)
+                    run_harness(m, streams, st, overlay=True, thr=0.5, max_steps=16384, align=True, compact=True)
+                    ok = sum(int(m.tok.dec(s.answer, specials=False).strip() == it["answer"].strip()) for it, s in zip(cases, streams))
+                    th_n = sum(int(bool(s.think_blocks)) for s in streams)
+                    acc = 100.0 * ok / len(cases)
+                    res["closed_loop"][bk][fam] = {"exact": acc, "think_pct": 100.0 * th_n / len(cases)}
+                    cells.append(f"{fam[:5]}={acc:5.1f}%(th:{100*th_n/len(cases):2.0f}%)")
+                avg_cl = sum(v["exact"] for v in res["closed_loop"][bk].values()) / 5.0
+                res["closed_loop"][bk]["avg"] = avg_cl
+                print(f"  {bk:8s} avg={avg_cl:5.1f}% | " + " | ".join(cells))
 
     if a.json:
         Path(a.json).parent.mkdir(parents=True, exist_ok=True)

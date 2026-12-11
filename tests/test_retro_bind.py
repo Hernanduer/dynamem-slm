@@ -283,7 +283,7 @@ def test_retro_heads_2_parity_grads_and_param_count():
     m_new.load_state_dict(merged)
     assert torch.equal(m_new.mem.retro_qp.weight[:16], m_old.mem.retro_qp.weight)
     assert torch.equal(m_new.mem.retro_k.weight[:24], m_old.mem.retro_k.weight)
-    assert float(m_new.mem.retro_g.bias[1].detach()) == -3.0 and float(m_new.mem.retro_g.weight[1].detach().abs().max()) < 0.1
+    assert abs(float(m_new.mem.retro_g.bias[1].detach()) - (-1.2)) < 1e-6 and float(m_new.mem.retro_g.weight[1].detach().abs().max()) < 0.1
 
 
 def test_dv_128_retro_128_parity_and_param_count():

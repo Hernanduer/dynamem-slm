@@ -380,7 +380,7 @@ class Overlay(nn.Module):
             self.retro_k = nn.Linear(c.d, H * c.dk, bias=False)
             self.retro_g = nn.Linear(c.d, H)
             nn.init.zeros_(self.retro_g.weight)
-            nn.init.constant_(self.retro_g.bias, -3.0)
+            nn.init.constant_(self.retro_g.bias, -1.2)
 
     @exact
     def query(self, x):

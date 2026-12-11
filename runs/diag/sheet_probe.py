@@ -27,17 +27,23 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "build/wt-main") not in sys.path and not Path("slm").is_dir():
     sys.path.insert(0, str(ROOT / "build/wt-main"))
 
+from slm.harness import MemFS, Stream, run as run_harness
 from slm.model import load
 from slm.stories import Corpus, WikiSheets, marked
 from slm.tasks import (
     ANIMALS, ATTRS, CHAT_HOBBIES, CHAT_JOBS, CHAT_SUBJS, COLORS, FOODS, NAMES, PEOPLE,
     T4_ROOMS, T4_ST_ITEMS, T4_ST_PLACES, THINGS, World, _EXTRA_ATTR_NOUNS, pack_sheets,
 )
-from slm.tok import ASST, BOS, END, EOT, LOAD, PAD, RES, USER, Vocab
+from slm.tok import ASST, BOS, END, EOT, LOAD, PAD, RES, THINK, USER, Vocab
 
 
 def _norm_txt(s):
     return " ".join(re.findall(r"[a-z0-9]+", s.lower()))
+
+
+def _squad_norm(s):
+    ws = [w for w in re.findall(r"[a-z0-9]+", s.lower()) if w not in ("a", "an", "the")]
+    return " ".join(ws)
 
 
 def _token_f1(pred, gold):
@@ -218,6 +224,7 @@ def eval_sheet_cases(model, dev, cases, sweeps=1, overlay=True, kind="kv"):
     `<load>def_{c0}_{c1}<end>` emission accuracy."""
     tok, C = model.tok, model.c.chunk
     pos_exact = pos_tok_ok = pos_tok_tot = pos_tot = 0
+    pos_t0_ok = pos_t0_nt_ok = pos_t0_think = pos_t1_ok = pos_t1_tot = 0
     neg_exact = neg_tot = 0
     load_exact = load_tot = 0
     pos_nll_sum = 0.0
@@ -283,6 +290,15 @@ def eval_sheet_cases(model, dev, cases, sweeps=1, overlay=True, kind="kv"):
                 pos_tok_ok += ok_toks
                 pos_tok_tot += len(tgt)
                 pos_nll_sum += nll
+                pos_t0_ok += int(pred[0].item() == tgt[0].item())
+                pos_t0_think += int(pred[0].item() == THINK)
+                lg0_nt = lg[0].clone()
+                if lg0_nt.shape[0] > THINK:
+                    lg0_nt[THINK] = float("-inf")
+                pos_t0_nt_ok += int(lg0_nt.argmax(-1).item() == tgt[0].item())
+                if len(tgt) > 1:
+                    pos_t1_ok += int((pred[1:] == tgt[1:]).sum())
+                    pos_t1_tot += len(tgt) - 1
             else:
                 neg_tot += 1
                 neg_exact += int(ok_all)
@@ -291,6 +307,10 @@ def eval_sheet_cases(model, dev, cases, sweeps=1, overlay=True, kind="kv"):
     return {
         "pos_exact": round(100.0 * pos_exact / max(pos_tot, 1), 1),
         "pos_tok": round(100.0 * pos_tok_ok / max(pos_tok_tot, 1), 1),
+        "pos_t0": round(100.0 * pos_t0_ok / max(pos_tot, 1), 1),
+        "pos_t0_nt": round(100.0 * pos_t0_nt_ok / max(pos_tot, 1), 1),
+        "pos_t0_think": round(100.0 * pos_t0_think / max(pos_tot, 1), 1),
+        "pos_t1": round(100.0 * pos_t1_ok / max(pos_t1_tot, 1), 1) if pos_t1_tot else None,
         "pos_nll": round(pos_nll_sum / max(pos_tot, 1), 3),
         "pos_n": pos_tot,
         "neg_exact": round(100.0 * neg_exact / max(neg_tot, 1), 1) if neg_tot else None,
@@ -301,6 +321,94 @@ def eval_sheet_cases(model, dev, cases, sweeps=1, overlay=True, kind="kv"):
     }
 
 
+@torch.no_grad()
+def eval_wiki_closed_loop(model, dev, cases, sweeps=1, overlay=True, max_think=128, max_gen=192):
+    """Closed-loop multi-turn cleared-context `<load>` evaluation on held-out Wikipedia sections.
+    Allows autonomous `<load>head<end>` and `<think>...<end>` sentence recall before emitting the final answer."""
+    tok, C = model.tok, model.c.chunk
+    streams = []
+    turn_idx = [0] * len(cases)
+    records = [[] for _ in cases]  # per-case list of (pred, think_str, think_toks, trunc, gold, is_pos, q)
+
+    for case in cases:
+        head, sheet_txt, qs = case["head"], case["sheet"], case["qs"]
+        sh = torch.tensor(pack_sheets([sheet_txt], C, tok), dtype=torch.long, device=dev)
+        dM = model.write_set(sh, sweeps=sweeps)[0] if overlay else model.mem.q.weight.new_zeros(model.c.expand or model.c.dk, model.c.dv)
+        s = Stream(MemFS(), sets={head: dM}, tok=tok, max_gen=max_gen, max_think=max_think)
+        q0 = qs[0][0]
+        s.user(f"from the {head} notes: {q0}")
+        streams.append(s)
+
+    def on_idle(i, s):
+        ti = turn_idx[i]
+        qs = cases[i]["qs"]
+        if ti < len(qs):
+            q, gold, is_pos = qs[ti]
+            pred = tok.dec(s.answer, specials=False).strip()
+            th_toks = sum(len(b) for b in s.think_blocks)
+            th_str = " | ".join(tok.dec(b, specials=False).strip() for b in s.think_blocks)
+            records[i].append((pred, th_str, th_toks, bool(s.truncated), gold, is_pos, q))
+            turn_idx[i] = ti + 1
+            if turn_idx[i] < len(qs):
+                s.user(qs[turn_idx[i]][0])
+
+    state = model.init_state(len(streams), dev)
+    run_harness(model, streams, state, on_idle=on_idle, overlay=overlay, thr=0.5, max_steps=16384)
+
+    pos_n = neg_n = pos_exact = pos_ci = pos_norm = pos_gip = 0
+    neg_exact = neg_soft = trunc_n = think_n = think_tok_sum = 0
+    f1_sum = 0.0
+    load_ok = sum(int(case["head"] in s.loaded) for case, s in zip(cases, streams))
+    samples = []
+    for case, recs in zip(cases, records):
+        for pred, th_str, th_toks, trunc, gold, is_pos, q in recs:
+            trunc_n += int(trunc)
+            if th_toks > 0:
+                think_n += 1
+                think_tok_sum += th_toks
+            if is_pos:
+                pos_n += 1
+                ok_ex = (pred == gold)
+                ok_ci = (pred.lower() == gold.lower())
+                ok_nm = (_squad_norm(pred) == _squad_norm(gold))
+                ng, np_ = _norm_txt(gold), _norm_txt(pred)
+                ok_gip = bool(ng and ng in np_)
+                f1 = _token_f1(pred, gold)
+                pos_exact += int(ok_ex)
+                pos_ci += int(ok_ci)
+                pos_norm += int(ok_nm)
+                pos_gip += int(ok_gip)
+                f1_sum += f1
+                if len(samples) < 8:
+                    samples.append({"head": case["head"], "pos": True, "q": q, "gold": gold, "think": th_str,
+                                    "pred": pred, "exact": ok_ex, "norm": ok_nm, "f1": round(f1, 2)})
+            else:
+                neg_n += 1
+                pl = pred.lower().rstrip(".")
+                neg_exact += int(pl == "it does not say")
+                neg_soft += int(pl in ("it does not say", "unknown", "not stated"))
+                if len(samples) < 10 and sum(1 for x in samples if not x["pos"]) < 2:
+                    samples.append({"head": case["head"], "pos": False, "q": q, "gold": gold, "think": th_str,
+                                    "pred": pred, "exact": pl == "it does not say"})
+    tot = max(pos_n + neg_n, 1)
+    return {
+        "exact": round(100.0 * pos_exact / max(pos_n, 1), 1),
+        "ci": round(100.0 * pos_ci / max(pos_n, 1), 1),
+        "norm_em": round(100.0 * pos_norm / max(pos_n, 1), 1),
+        "f1": round(100.0 * f1_sum / max(pos_n, 1), 1),
+        "gold_in_pred": round(100.0 * pos_gip / max(pos_n, 1), 1),
+        "pos_n": pos_n,
+        "unans": round(100.0 * neg_exact / max(neg_n, 1), 1) if neg_n else None,
+        "unans_soft": round(100.0 * neg_soft / max(neg_n, 1), 1) if neg_n else None,
+        "neg_n": neg_n,
+        "load_ok": round(100.0 * load_ok / max(len(cases), 1), 1),
+        "think_rate": round(100.0 * think_n / tot, 1),
+        "avg_think_toks": round(think_tok_sum / max(think_n, 1), 1) if think_n else 0.0,
+        "trunc": trunc_n,
+        "samples": samples,
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt")
@@ -308,6 +416,7 @@ def main():
     ap.add_argument("--kv-sheets", type=int, default=8)
     ap.add_argument("--wiki-sections", type=int, default=24)
     ap.add_argument("--common-words", help="optional reference word list to also score a fixed cross-vocab held OOV cohort")
+    ap.add_argument("--no-cl", action="store_true", help="skip closed-loop generation eval on wiki_sheet")
     ap.add_argument("--json", help="optional JSON output path")
     a = ap.parse_args()
 
@@ -333,9 +442,23 @@ def main():
     woff = eval_sheet_cases(m, a.dev, wcases, sweeps=1, overlay=False, kind="wiki")
     res["wiki"] = {"s1": w1, "s4": w4, "off": woff}
     print(f"  wiki ({len(wcases)} secs, {w1['pos_n']} pos / {w1['neg_n']} neg Qs):")
-    print(f"    1-sweep: exact={w1['pos_exact']:5.1f}% tok={w1['pos_tok']:5.1f}% nll={w1['pos_nll']:.3f} | unans={w1['neg_exact']}% (nll={w1['neg_nll']})")
-    print(f"    4-sweep: exact={w4['pos_exact']:5.1f}% tok={w4['pos_tok']:5.1f}% nll={w4['pos_nll']:.3f} | unans={w4['neg_exact']}% (nll={w4['neg_nll']})")
+    print(f"    1-sweep: exact={w1['pos_exact']:5.1f}% tok={w1['pos_tok']:5.1f}% (t0={w1['pos_t0']:5.1f}%/nt={w1['pos_t0_nt']:5.1f}%/th0={w1['pos_t0_think']:4.1f}% t1={w1['pos_t1']}%) nll={w1['pos_nll']:.3f} | unans={w1['neg_exact']}% (nll={w1['neg_nll']})")
+    print(f"    4-sweep: exact={w4['pos_exact']:5.1f}% tok={w4['pos_tok']:5.1f}% (t0={w4['pos_t0']:5.1f}%/nt={w4['pos_t0_nt']:5.1f}%/th0={w4['pos_t0_think']:4.1f}% t1={w4['pos_t1']}%) nll={w4['pos_nll']:.3f} | unans={w4['neg_exact']}% (nll={w4['neg_nll']})")
     print(f"    off    : exact={woff['pos_exact']:5.1f}% tok={woff['pos_tok']:5.1f}% nll={woff['pos_nll']:.3f} (dM_nll_gain: 1s={w1['pos_nll']-woff['pos_nll']:+.3f}, 4s={w4['pos_nll']-woff['pos_nll']:+.3f})")
+    if not a.no_cl:
+        cl1 = eval_wiki_closed_loop(m, a.dev, wcases, sweeps=1, overlay=True)
+        cl4 = eval_wiki_closed_loop(m, a.dev, wcases, sweeps=4, overlay=True)
+        cloff = eval_wiki_closed_loop(m, a.dev, wcases, sweeps=1, overlay=False)
+        res["wiki_cl"] = {"s1": cl1, "s4": cl4, "off": cloff}
+        print("  wiki closed-loop (allows autonomous <load> + <think>...<end>):")
+        for lbl, cl in (("1-sweep", cl1), ("4-sweep", cl4), ("off    ", cloff)):
+            print(f"    {lbl}: exact={cl['exact']:5.1f}% ci={cl['ci']:5.1f}% norm={cl['norm_em']:5.1f}% F1={cl['f1']:5.1f}% gip={cl['gold_in_pred']:5.1f}% | "
+                  f"unans={cl['unans']}% load={cl['load_ok']:5.1f}% think={cl['think_rate']:5.1f}% (avg={cl['avg_think_toks']:.1f}t, trunc={cl['trunc']})")
+        if cl4["samples"]:
+            print("  wiki_cl 4-sweep sample audit (first 4):")
+            for sm in cl4["samples"][:4]:
+                th_p = (sm["think"][:110] + "...") if len(sm["think"]) > 110 else sm["think"]
+                print(f"    [{sm['head']}] Q={sm['q']!r} | gold={sm['gold']!r} | pred={sm['pred']!r} | think={th_p!r}")
 
     ocases = build_oov_def_cases(m.tok)
     if ocases:
