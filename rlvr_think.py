@@ -456,7 +456,7 @@ def main(argv=None):
             win.clear()
             win_kinds.clear()
 
-        if step % a.eval_every == 0 or step == a.steps:
+        if (a.eval_every > 0 and step % a.eval_every == 0) or step == a.steps:
             acc_v, hv, ev, hth, eth, det_v = eval_greedy_think(model, val_problems, thr=a.thr, max_gen=a.max_gen, max_think=a.max_think, cast=cast)
             print(
                 f"  eval step {step:4d}: acc={acc_v:.1%} ({acc_v-acc0:+.1%}) hard={hv:.1%} easy={ev:.1%} "

@@ -646,7 +646,7 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr
                                    v_c.new_zeros(B, C, v_c.shape[-1]), g_c.new_zeros(B, C, g_c.shape[-1]))
             out_buf_rag[0][act_off:hi, :cl] = kq_c
             if out_buf_rag[1] is not None:
-                out_buf_rag[1][act_off:hi, :cl] = torch.cat([z[0][:cnt] for z in kz_l], 1)
+                out_buf_rag[1][act_off:hi, :cl] = torch.cat([z[0][:cnt].to(out_buf_rag[1].dtype) for z in kz_l], 1)
                 out_buf_rag[2][act_off:hi, :cl] = torch.cat([z[1][:cnt] for z in kz_l], 1)
             else:
                 out_buf_rag[2][act_off:hi, :cl] = torch.cat([z[:cnt] for z in kz_l], 1)
@@ -662,7 +662,7 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr
                                 nr[2].new_zeros(B, C, 1), nr[3].new_zeros(B, C, nr[3].shape[-1]),
                                 nr[4].new_zeros(B, nr[4].shape[-1]), None]
                 for j in range(4):
-                    out_near[j][act_off:hi, :nc] = nr[j][:cnt, :nc]
+                    out_near[j][act_off:hi, :nc] = nr[j][:cnt, :nc].to(out_near[j].dtype)
                 out_near[4][act_off:hi] = nr[4][:cnt]
 
         if model.mem.retro_d:

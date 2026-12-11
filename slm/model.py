@@ -4843,14 +4843,14 @@ class SLM(nn.Module):
                 if near_on:
                     err = v_f if (dm_zero_flag and not self.mem.slow) else self.mem.miss(kq_p, kz_p, v_f, dM_t)
                     idx_n, val_n = kz_p
-                    sk_step.vec_write_step(near_t[0], idx_n[:, 0], c_g)
+                    sk_step.vec_write_step(near_t[0], idx_n[:, 0].to(near_t[0].dtype), c_g)
                     sk_step.vec_write_step(near_t[1], val_n[:, 0], c_g)
                     sk_step.vec_write_step(near_t[2], wide(g_f[:, 0]), c_g)
                     sk_step.vec_write_step(near_t[3], wide(err[:, 0]), c_g)
                     near_t[4].scatter_add_(1, idx_n[:, 0].long(), wide(val_n[:, 0]) * wide(g_f[:, 0]))
                 if is_rag and overlay:
                     sk_step.vec_write_step(br_t[0], kq_p[:, 0], c_g)
-                    sk_step.vec_write_step(br_t[1], kz_p[0][:, 0], c_g)
+                    sk_step.vec_write_step(br_t[1], kz_p[0][:, 0].to(br_t[1].dtype), c_g)
                     sk_step.vec_write_step(br_t[2], kz_p[1][:, 0], c_g)
                     sk_step.vec_write_step(br_t[3], v_f[:, 0], c_g)
                     sk_step.vec_write_step(br_t[4], g_f[:, 0], c_g)

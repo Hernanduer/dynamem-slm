@@ -763,7 +763,7 @@ class Overlay(nn.Module):
             kept = [idx.new_zeros(B, C, A), val.new_zeros(B, C, A), wide(g).new_zeros(B, C, 1), wide(err).new_zeros(B, C, err.shape[-1]),
                     wide(val).new_zeros(B, len(self.R)), 0]
         n = kept[5]
-        kept[0][:, n], kept[1][:, n], kept[2][:, n], kept[3][:, n] = idx[:, 0], val[:, 0], wide(g[:, 0]), wide(err[:, 0])
+        kept[0][:, n], kept[1][:, n], kept[2][:, n], kept[3][:, n] = idx[:, 0].to(kept[0].dtype), val[:, 0], wide(g[:, 0]), wide(err[:, 0])
         kept[4].scatter_add_(1, idx[:, 0].long(), wide(val[:, 0]) * wide(g[:, 0]))
         kept[5] = n + 1
         return kept
@@ -817,7 +817,7 @@ class Overlay(nn.Module):
             kept = [idx.new_zeros(B, C, A), val.new_zeros(B, C, A), wide(g).new_zeros(B, C, 1), wide(err).new_zeros(B, C, err.shape[-1]),
                     wide(val).new_zeros(B, len(self.R)), 0]
         n, before = kept[5], kept[4].clone()
-        kept[0][:, n:n + L], kept[1][:, n:n + L], kept[2][:, n:n + L], kept[3][:, n:n + L] = idx, val, wide(g), wide(err)
+        kept[0][:, n:n + L], kept[1][:, n:n + L], kept[2][:, n:n + L], kept[3][:, n:n + L] = idx.to(kept[0].dtype), val, wide(g), wide(err)
         kept[4].scatter_add_(1, idx.flatten(1).long(), (wide(val) * wide(g)).flatten(1))  # (a token's keys are all different: `near_add`'s adds, in its order)
         kept[5] = n + L
         return kept, (n, before)
@@ -1290,7 +1290,7 @@ class Pending:
                     kept = [idx_n.new_zeros(B, C, A), val_n.new_zeros(B, C, A), wide(g_f).new_zeros(B, C, 1),
                             wide(err).new_zeros(B, C, err.shape[-1]), wide(val_n).new_zeros(B, len(mem.R)), None]
                     st["near"] = kept
-                kept[0][b_all, c_b] = idx_n[:, 0]
+                kept[0][b_all, c_b] = idx_n[:, 0].to(kept[0].dtype)
                 kept[1][b_all, c_b] = val_n[:, 0]
                 kept[2][b_all, c_b] = wide(g_f[:, 0])
                 kept[3][b_all, c_b] = wide(err[:, 0])
@@ -1309,7 +1309,7 @@ class Pending:
                     st["buf_rag"] = br
                 br[0][b_all, c_b] = kq_p[:, 0]
                 if br[1] is not None:
-                    br[1][b_all, c_b] = kz_p[0][:, 0]
+                    br[1][b_all, c_b] = kz_p[0][:, 0].to(br[1].dtype)
                     br[2][b_all, c_b] = kz_p[1][:, 0]
                 else:
                     br[2][b_all, c_b] = kz_p[:, 0]
