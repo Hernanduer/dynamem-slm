@@ -172,14 +172,17 @@ class Corpus:
     """Random access to the stories of one file, or a zero-copy JSON composite manifest of multiple files/ranges.
     The index of story offsets is built on first use and kept next to each `.txt` file."""
 
-    def __init__(self, path, how=None, preserve_indent=False):
+    def __init__(self, path, how=None, preserve_indent=False, raw_utf8=False):
         self.path, self._map, self.how = path, None, how  # how: every text given so (`given`), else by its part
         self.preserve_indent = bool(preserve_indent or how == "code")
+        self.raw_utf8 = bool(raw_utf8)
         self._parts = self._ends = self._draw = self._files = None
         self._chat_idx = self._chat_draw = None
         if str(path).endswith(".json"):
             base = os.path.dirname(os.path.abspath(path))
             spec = json.loads(open(path, encoding="utf-8").read())
+            spec_utf8 = bool(raw_utf8 or spec.get("raw_utf8"))
+            self.raw_utf8 = spec_utf8
             parts, ends, draw, acc, n = [], [], [], 0.0, 0
             chat_idx, chat_draw, c_acc = [], [], 0.0
             files = {}
@@ -187,9 +190,10 @@ class Corpus:
             for k_i, p in enumerate(spec["parts"]):
                 fp = p["file"] if os.path.isabs(p["file"]) else os.path.normpath(os.path.join(base, p["file"]))
                 keep_ind = bool(p.get("preserve_indent") or p.get("how") == "code")
-                fkey = (fp, True) if keep_ind else fp
+                part_utf8 = bool(p.get("raw_utf8", spec_utf8))
+                fkey = (fp, keep_ind, part_utf8) if (keep_ind or part_utf8) else fp
                 if fkey not in files:
-                    files[fkey] = Corpus(fp, preserve_indent=keep_ind)
+                    files[fkey] = Corpus(fp, preserve_indent=keep_ind, raw_utf8=part_utf8)
                 c = files[fkey]
                 lo = int(p.get("start", 0))
                 hi = int(p.get("end", len(c) - 1))
@@ -201,7 +205,7 @@ class Corpus:
                 draw.append(acc)
                 parts.append({
                     "name": p.get("name", ""), "file": fp, "fkey": fkey, "start": lo, "len": hi - lo,
-                    "how": p["how"], "chat": bool(p.get("chat")), "preserve_indent": keep_ind,
+                    "how": p["how"], "chat": bool(p.get("chat")), "preserve_indent": keep_ind, "raw_utf8": part_utf8,
                 })
                 if p.get("chat") if any_chat_tag else (p["how"] in ("qa", "ask", "talk", "code")):
                     c_acc += w_p
@@ -237,14 +241,16 @@ class Corpus:
             with open(self.path, "rb") as f:
                 self._map = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         text = self._map[self.cuts[i]:self.cuts[i + 1]].decode("utf-8", "replace").replace(END.decode(), "")
+        if not self.raw_utf8:
+            text = text.translate(TIDY)
         if self.preserve_indent:
-            lines = [line.translate(TIDY).rstrip() for line in text.replace("\r\n", "\n").split("\n")]
+            lines = [line.rstrip() for line in text.replace("\r\n", "\n").split("\n")]
             while lines and not lines[0]:
                 lines.pop(0)
             while lines and not lines[-1]:
                 lines.pop()
             return "\n".join(lines)
-        return "\n".join(filter(None, (" ".join(line.split()) for line in text.translate(TIDY).split("\n"))))
+        return "\n".join(filter(None, (" ".join(line.split()) for line in text.split("\n"))))
 
 
 def request(r, text, tok, how="story"):

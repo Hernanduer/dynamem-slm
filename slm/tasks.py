@@ -10083,9 +10083,9 @@ def _load_race_mc():
                 if p.exists():
                     return p
         return None
-    p_race = _find("data/mix10b-src/clean-race_reading_comprehension-train.txt", "data/mix7-src/race-train.txt")
-    p_quail = _find("data/mix10b-src/quail-train.txt")
-    p_cosmo = _find("data/mix10b-src/cosmosqa-train.txt")
+    p_race = _find("data/mix17/train/race-train.txt", "data/mix10b-src/clean-race_reading_comprehension-train.txt", "data/mix7-src/race-train.txt")
+    p_quail = _find("data/mix17/train/quail-train.txt", "data/mix10b-src/quail-train.txt")
+    p_cosmo = _find("data/mix17/train/cosmosqa-train.txt", "data/mix10b-src/cosmosqa-train.txt")
     race_d = _parse_mc_file(p_race, max_chars=2600, drop_nota_ans=False) if p_race else ()
     quail_d = _parse_mc_file(p_quail, max_chars=2600, drop_nota_ans=True) if p_quail else ()
     cosmo_d = _parse_mc_file(p_cosmo, max_chars=2600, drop_nota_ans=True) if p_cosmo else ()

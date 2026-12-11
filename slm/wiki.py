@@ -42,8 +42,16 @@ _USER_AGENT = "slm-local-harness/1.0 (https://localhost; local research model)"
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DATA_ROOT = _REPO_ROOT / "data" if (_REPO_ROOT / "data").exists() else Path("/home/lucas/agents/slm/data")
 DEFAULT_WIKI_DB = _DATA_ROOT / "wiki/local_wiki.sqlite"
-DEFAULT_SIMPLE_WIKI = _DATA_ROOT / "mix10b-src/clean-simple_english_wikipedia-train.txt"
-DEFAULT_FULL_WIKI = _DATA_ROOT / "mix10b-src/wikipedia_en-train.txt"
+DEFAULT_SIMPLE_WIKI = (
+    _DATA_ROOT / "mix17/train/simple_wiki-train.txt"
+    if (_DATA_ROOT / "mix17/train/simple_wiki-train.txt").exists()
+    else _DATA_ROOT / "mix10b-src/clean-simple_english_wikipedia-train.txt"
+)
+DEFAULT_FULL_WIKI = (
+    _DATA_ROOT / "mix17/train/wikipedia_en-train.txt"
+    if (_DATA_ROOT / "mix17/train/wikipedia_en-train.txt").exists()
+    else _DATA_ROOT / "mix10b-src/wikipedia_en-train.txt"
+)
 DEFAULT_WIKTIONARY = _DATA_ROOT / "dict/simplewiktionary/defs.tsv"
 _BAD_DICT_DEF = re.compile(
     r"^(plural|past|present|comparative|superlative|alternative|misspelling|abbreviation|short|diminutive|"

@@ -158,7 +158,7 @@ def main(argv=None):
     ap.add_argument("--sft-len", type=int, default=1024)
     ap.add_argument("--sft-p-story", type=float, default=0.35)
     ap.add_argument("--think-story", type=float, default=0.85)
-    ap.add_argument("--stories", default="data/mix/mix15-english-anneal.json")
+    ap.add_argument("--stories", default="data/mix/mix17-anneal.json" if Path("data/mix/mix17-anneal.json").exists() else "data/mix/mix15-english-anneal.json")
     ap.add_argument("--eval-every", type=int, default=40)
     ap.add_argument("--eval-n", type=int, default=80)
     ap.add_argument("--log-every", type=int, default=5)

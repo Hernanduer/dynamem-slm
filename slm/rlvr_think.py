@@ -715,41 +715,45 @@ class ThinkTaskPool:
         self.mode = mode
         self.hard_p = float(hard_p)
         root = Path(data_root) if data_root else (Path(__file__).resolve().parents[1] / "data")
-        # Prefer balanced 33/33/33 FOLIO train (`folio-train-bal.txt`), fall back to `folio-train.txt`
-        folio_p = root / "mix11-src" / "folio-train-bal.txt"
-        if not folio_p.exists():
-            folio_p = root / "mix11-src" / "folio-train.txt"
+        def _pick(*rels):
+            for rel in rels:
+                p = root / rel
+                if p.exists():
+                    return p
+            return root / rels[-1]
+        # Prefer self-contained mix17/train/ first, falling back to legacy mix10b/mix11/mix13 directories
+        folio_p = _pick("mix17/train/folio-train.txt", "mix11-src/folio-train-bal.txt", "mix11-src/folio-train.txt")
         self.folio_tr = self._load_folio(folio_p)
-        self.race_mc = self._load_mc(root / "mix10b-src" / "clean-race_reading_comprehension-train.txt", limit=8000)
+        self.race_mc = self._load_mc(_pick("mix17/train/race-train.txt", "mix10b-src/clean-race_reading_comprehension-train.txt"), limit=8000)
         self.logic_mc = (
-            self._load_mc(root / "mix10b-src" / "logiqa2-train.txt", limit=6000)
-            + self._load_mc(root / "mix10b-src" / "reclor-train.txt", limit=3500)
+            self._load_mc(_pick("mix17/train/logiqa2-train.txt", "mix10b-src/logiqa2-train.txt"), limit=6000)
+            + self._load_mc(_pick("mix17/train/reclor-train.txt", "mix10b-src/reclor-train.txt"), limit=3500)
         )
-        self.gsm8k = self._load_gsm8k(root / "mix10b-src" / "math_reasoning-train.txt") if mode != "tier4" else ()
-        self.esnli = self._load_esnli(root / "mix10b-src" / "clean-e_snli-train.txt") if mode != "tier4" else ()
+        self.gsm8k = self._load_gsm8k(_pick("mix17/train/math_reasoning-train.txt", "mix10b-src/math_reasoning-train.txt")) if mode != "tier4" else ()
+        self.esnli = self._load_esnli(_pick("mix17/train/e_snli-train.txt", "mix10b-src/clean-e_snli-train.txt")) if mode != "tier4" else ()
         if mode in ("general", "grounded"):
             self.read_mc = (
-                self._load_mc(root / "mix10b-src" / "quail-train.txt", limit=5000, max_chars=1550)
-                + self._load_mc(root / "mix10b-src" / "cosmosqa-train.txt", limit=6000, max_chars=1350)
+                self._load_mc(_pick("mix17/train/quail-train.txt", "mix10b-src/quail-train.txt"), limit=5000, max_chars=1550)
+                + self._load_mc(_pick("mix17/train/cosmosqa-train.txt", "mix10b-src/cosmosqa-train.txt"), limit=6000, max_chars=1350)
                 + self.race_mc[:5000]
             )
             if mode == "general":
                 self.sci_cs_mc = (
-                    self._load_mc(root / "mix10b-src" / "arc_obqa-train.txt", limit=5000, max_chars=700)
-                    + self._load_mc(root / "mix10b-src" / "commonsenseqa-train.txt", limit=5000, max_chars=700)
-                    + self._load_mc(root / "mix13-cot-src" / "ecqa_human_cot-train.txt", limit=5000, max_chars=700)
-                    + self._load_mc(root / "mix13-cot-src" / "scienceqa_text_cot-train.txt", limit=5000, max_chars=900)
+                    self._load_mc(_pick("mix17/train/arc_obqa-train.txt", "mix10b-src/arc_obqa-train.txt"), limit=5000, max_chars=700)
+                    + self._load_mc(_pick("mix17/train/commonsenseqa-train.txt", "mix10b-src/commonsenseqa-train.txt"), limit=5000, max_chars=700)
+                    + self._load_mc(_pick("mix17/train/ecqa_human_cot-train.txt", "mix13-cot-src/ecqa_human_cot-train.txt"), limit=5000, max_chars=700)
+                    + self._load_mc(_pick("mix17/train/scienceqa_text_cot-train.txt", "mix13-cot-src/scienceqa_text_cot-train.txt"), limit=5000, max_chars=900)
                 )
             else:
                 self.sci_cs_mc = ()
-            self.hotpot_qa = self._load_hotpot(root / "mix13-cot-src" / "hotpot_clues_cot-train.txt", limit=12000)
-            self.anli_tr = self._load_anli(root / "mix13-cot-src" / "anli_reasons_cot-train.txt", limit_per_class=4000)
-            yn_paths = [root / "mix10b-src" / "clean-boolq-train.txt"]
+            self.hotpot_qa = self._load_hotpot(_pick("mix17/train/hotpot_clues_cot-train.txt", "mix13-cot-src/hotpot_clues_cot-train.txt"), limit=12000)
+            self.anli_tr = self._load_anli(_pick("mix17/train/anli_reasons_cot-train.txt", "mix13-cot-src/anli_reasons_cot-train.txt"), limit_per_class=4000)
+            yn_paths = [_pick("mix17/train/boolq-train.txt", "mix10b-src/clean-boolq-train.txt")]
             if mode == "general":
-                yn_paths.append(root / "mix10b-src" / "strategyqa-train.txt")
+                yn_paths.append(_pick("mix17/train/strategyqa-train.txt", "mix10b-src/strategyqa-train.txt"))
             self.strategy_boolq = self._load_yes_no_balanced(yn_paths, limit_per_class=3000)
-            self.drop_num = self._load_drop_int(root / "mix10b-src" / "clean-drop_numerical_reading_qa-train.txt", limit=4000)
-            self.gsm8k = self.gsm8k + self._load_cot_int(root / "mix13-cot-src" / "gsm8k_socratic_cot-train.txt", limit=5000)
+            self.drop_num = self._load_drop_int(_pick("mix17/train/drop-train.txt", "mix10b-src/clean-drop_numerical_reading_qa-train.txt"), limit=4000)
+            self.gsm8k = self.gsm8k + self._load_cot_int(_pick("mix17/train/gsm8k_socratic_cot-train.txt", "mix13-cot-src/gsm8k_socratic_cot-train.txt"), limit=5000)
         else:
             self.read_mc = ()
             self.sci_cs_mc = ()
@@ -834,7 +838,7 @@ class ThinkTaskPool:
                 continue
             u, _, a = chunk.partition("<|reply|>")
             u, a = u.strip(), _strip_think_tags(a)
-            if u and a and len(u) <= 1700 and 1 <= len(a) <= 80:
+            if u and a and len(u) <= 3200 and 1 <= len(a) <= 80:
                 out.append((u, a))
                 if len(out) >= limit:
                     break
