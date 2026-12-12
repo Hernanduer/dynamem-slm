@@ -318,17 +318,19 @@ def analyze_activations(model, dev, prose_idx, reason_idx):
 @torch.no_grad()
 def eval_nll_and_passes(model, dev, idx_all, mask_all=None, overlay=True, max_loops_cap=None, thr=0.5, bs=8, mask_think=False):
     """Exact cross-entropy NLL over valid (or masked) next-token positions + true passes per scored token."""
-    orig_loops = model.c.max_loops
+    orig_loops, orig_cap = model.c.max_loops, model.c.cap
     if max_loops_cap is not None:
-        model.c.max_loops = min(orig_loops, int(max_loops_cap))
+        cap_v = int(max_loops_cap)
+        model.c.max_loops = min(orig_loops, cap_v)
+        model.c.cap = min(orig_cap, cap_v)
     total_nll = 0.0
     total_toks = 0
-    spent_sum = 0.0
+    passes_sum = 0.0
     try:
         for i in range(0, idx_all.shape[0], bs):
             x = idx_all[i:i + bs].to(dev)
-            spent = []
-            logits, _ = model(x, overlay=overlay, thr=thr, spent=spent)
+            count = torch.zeros_like(x, dtype=torch.long)
+            logits, _ = model(x, overlay=overlay, thr=thr, count=count)
             tgt = x[:, 1:]
             lg = logits[:, :-1].float()
             if mask_think:
@@ -341,13 +343,12 @@ def eval_nll_and_passes(model, dev, idx_all, mask_all=None, overlay=True, max_lo
             if valid.any():
                 total_nll += float(F.cross_entropy(lg[valid], tgt[valid], reduction="sum").item())
                 total_toks += int(valid.sum().item())
-            if spent:
-                # `spent` counts pass-executions over non-fed (spoken) positions in SLM.forward
-                spent_sum += sum(float(v.item() if torch.is_tensor(v) else v) for v in spent)
+                passes_sum += float(count[:, :-1][valid].sum().item())
     finally:
         model.c.max_loops = orig_loops
+        model.c.cap = orig_cap
     mean_nll = total_nll / max(total_toks, 1)
-    passes_per_scored = spent_sum / max(total_toks, 1) if spent_sum > 0 else 1.0
+    passes_per_scored = passes_sum / max(total_toks, 1) if total_toks > 0 else 1.0
     return mean_nll, total_toks, passes_per_scored
 
 
