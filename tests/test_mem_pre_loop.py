@@ -274,6 +274,7 @@ def test_mem_pre_loop_cuda_compiled_and_step_cg_target_arch():
 
     # 3. CUDA Graph `step()` vs `forward()` in fp32 across 2 chunks (128 tokens)
     m_eval = copy.deepcopy(m_e).eval()
+    m_eval.kv_half = False
     with torch.no_grad():
         m_eval.halt.bias.fill_(0.0)
         fwd_l, fwd_i = m_eval.forward(idx, overlay=True, thr=0.5)

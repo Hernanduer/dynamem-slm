@@ -503,8 +503,9 @@ class Block(nn.Module):
                         n_bound = kv_win.shape[2] - 1
                     att_flat = sk.decode_sdpa_gate_step(q, kv_win, n_bound, g_raw, g_bias, None, kv_win.shape[2])
                 proj_out = self.proj(att_flat)
-                x2 = x + proj_out
-                h_act = self.act(self.fc(self.n2(x2)))
+                x2, xn2 = sk.add_rms_norm_step(x, proj_out, self.n2.w)
+                fc_out = self.fc(xn2)
+                h_act = sk.relu2_step(fc_out) if self.act is relu2 else self.act(fc_out)
                 out = x2 + self.out(h_act)
                 return (out, new[..., self.hd:]) if keep_v else out
         q, new, gate = self.qkv_gate(x, cis, v0)

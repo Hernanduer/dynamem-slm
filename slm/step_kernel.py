@@ -660,19 +660,21 @@ def relu2_step(x: torch.Tensor) -> torch.Tensor:
 
 @triton.jit
 def _deep_overlay_scatter_kernel(
-    win_ptr, rows_ptr, slots_ptr, mine_ptr, ncur_ptr, where_ptr,
+    win_ptr, rows_ptr, slots_ptr, mine_ptr, ncur_ptr, where_ptr, fend_ptr,
     stride_wb, stride_wg, stride_wn,
     stride_mi, stride_mg,
     G: tl.constexpr, TWO_HD: tl.constexpr, BLOCK_2HD: tl.constexpr,
     HAS_WHERE: tl.constexpr, HAS_SLOTS_T: tl.constexpr, SLOT_SCALAR,
     HAS_NCUR_T: tl.constexpr, NCUR_SCALAR,
+    HAS_FEND: tl.constexpr, CUR_R,
 ):
     idx = tl.program_id(0)
     row = tl.load(rows_ptr + idx)
     dst_row = tl.load(where_ptr + row) if HAS_WHERE else row
     slot = tl.load(slots_ptr + idx) if HAS_SLOTS_T else SLOT_SCALAR
     n_lim = tl.load(ncur_ptr + row) if HAS_NCUR_T else NCUR_SCALAR
-    if (dst_row >= 0) and (slot < n_lim):
+    f_ok = (tl.load(fend_ptr + idx) <= CUR_R) if HAS_FEND else True
+    if (dst_row >= 0) and (slot < n_lim) and f_ok:
         offs = tl.arange(0, BLOCK_2HD)
         mask = offs < TWO_HD
         for g in tl.static_range(G):
@@ -680,8 +682,8 @@ def _deep_overlay_scatter_kernel(
             tl.store(win_ptr + dst_row * stride_wb + g * stride_wg + slot * stride_wn + offs, v.to(win_ptr.dtype.element_ty), mask=mask)
 
 
-def deep_overlay_scatter(win: torch.Tensor, rows: torch.Tensor, slots, mine_b: torch.Tensor, n_cur, where=None):
-    """Zero-sync in-place overlay of one `st['deep'][r]` entry onto `win (K, G, W, 2*HD)` on CUDA."""
+def deep_overlay_scatter(win: torch.Tensor, rows: torch.Tensor, slots, mine_b: torch.Tensor, n_cur, where=None, f_ends=None, cur_r: int = 0):
+    """Zero-sync in-place overlay of one `st['deep'][r]` / `st['mid'][r]` / `st['mid_end']` entry onto `win (K, G, W, 2*HD)` on CUDA."""
     M = rows.shape[0]
     if M == 0:
         return
@@ -689,17 +691,20 @@ def deep_overlay_scatter(win: torch.Tensor, rows: torch.Tensor, slots, mine_b: t
     has_where = where is not None
     has_slots_t = torch.is_tensor(slots)
     has_ncur_t = torch.is_tensor(n_cur)
+    has_fend = f_ends is not None
     dummy = rows
     mc = mine_b.contiguous()
     block_2hd = triton.next_power_of_2(max(TWO_HD, 16))
     _deep_overlay_scatter_kernel[(M,)](
         win, rows.contiguous(), slots.contiguous() if has_slots_t else dummy,
         mc, n_cur.contiguous() if has_ncur_t else dummy, where.contiguous() if has_where else dummy,
+        f_ends.contiguous() if has_fend else dummy,
         win.stride(0), win.stride(1), win.stride(2),
         mc.stride(0), mc.stride(1),
         G=G, TWO_HD=TWO_HD, BLOCK_2HD=block_2hd, HAS_WHERE=has_where, HAS_SLOTS_T=has_slots_t,
         SLOT_SCALAR=0 if has_slots_t else int(slots),
         HAS_NCUR_T=has_ncur_t, NCUR_SCALAR=0 if has_ncur_t else int(n_cur),
+        HAS_FEND=has_fend, CUR_R=int(cur_r),
         num_warps=1,
     )
 

@@ -28,6 +28,7 @@ import torch
 import torch.nn.functional as F
 
 from slm import tasks as T
+from slm.cache import expand_sparse_entries
 from slm.harness import _compact_state, _prefill_aligned, _sel0
 from slm.layers import rope, wide
 from slm.objectives import Passes, _ponder
@@ -1530,8 +1531,9 @@ def _split_think_answer(gen_toks, tok):
     return [tok.dec(b).strip() for b in blocks], tok.dec(ans).strip(), unclosed, sum(len(b) for b in blocks)
 
 
-def _expand_state_indices(state, idx_list, dev):
-    """Gather/replicate rows `idx_list` (may repeat indices) from scalar or ragged inference `state`."""
+def _expand_state_indices(state, idx_list, dev, consume=False):
+    """Gather/replicate rows `idx_list` (may repeat indices) from scalar or ragged inference `state`.
+    When `consume=True`, frees each `state['kv'][b]` immediately after expansion so peak KV memory never doubles."""
     idx_t = torch.tensor(idx_list, dtype=torch.long, device=dev)
     was_zero = (state.get("_dM_zero_ref") is state["dM"] and state["dM"]._version == 0)
     out = {"passes": 0, "tokens": 0}
@@ -1545,7 +1547,18 @@ def _expand_state_indices(state, idx_list, dev):
     for k in ("retro_n", "retro_pos"):
         if k in state:
             out[k] = state[k]
-    for k in ("kv", "dM", "key", "buf", "buf_rag", "retro_kv", "retro_buf", "retro_buf_rag",
+    if "kv" in state and state["kv"] is not None:
+        kv_in = state["kv"]
+        kv_out = [None] * len(kv_in)
+        for bi in range(len(kv_in)):
+            if kv_in[bi] is not None:
+                kv_out[bi] = kv_in[bi].index_select(0, idx_t)
+                if consume:
+                    kv_in[bi] = None
+        out["kv"] = kv_out
+    elif "kv" in state:
+        out["kv"] = None
+    for k in ("dM", "key", "buf", "buf_rag", "retro_kv", "retro_buf", "retro_buf_rag",
               "lex_dM", "lex_buf", "lex_buf_rag", "lex_prev", "lex_pend", "lex_pend_rag", "lex_has",
               "place", "spot", "canon", "turn", "res"):
         if k in state and state[k] is not None:
@@ -1564,30 +1577,30 @@ def _expand_state_indices(state, idx_list, dev):
         out["near"] = [_sel0(nr[i], idx_t) for i in range(5)] + [nr[5]]
     else:
         out["near"] = None
-    if state.get("deep"):
+    if state.get("deep") or state.get("mid") or state.get("mid_end"):
         by_old = defaultdict(list)
         for new_r, old_r in enumerate(idx_list):
             by_old[old_r].append(new_r)
-        new_deep = {}
-        for r, entries in state["deep"].items():
-            kept_e = []
-            for rows, slot, mine in entries:
-                rows_l = rows.tolist()
-                new_rows, src_k = [], []
-                for k_i, old_r in enumerate(rows_l):
-                    for nr in by_old.get(old_r, ()):
-                        new_rows.append(nr)
-                        src_k.append(k_i)
-                if new_rows:
-                    nr_t = torch.tensor(new_rows, dtype=torch.long, device=dev)
-                    sk_t = torch.tensor(src_k, dtype=torch.long, device=dev)
-                    s_new = slot.index_select(0, sk_t) if torch.is_tensor(slot) else slot
-                    kept_e.append((nr_t, s_new, [m.index_select(0, sk_t) for m in mine]))
-            if kept_e:
-                new_deep[r] = kept_e
-        out["deep"] = new_deep
+        for dkey in ("deep", "mid"):
+            if state.get(dkey):
+                new_d = {}
+                for r, entries in state[dkey].items():
+                    kept_e = expand_sparse_entries(entries, by_old, dev, has_fend=False)
+                    if kept_e:
+                        new_d[r] = kept_e
+                out[dkey] = new_d
+            elif dkey == "deep" or dkey in state:
+                out[dkey] = {}
+        if state.get("mid_end"):
+            out["mid_end"] = expand_sparse_entries(state["mid_end"], by_old, dev, has_fend=True)
+        elif "mid_end" in state:
+            out["mid_end"] = []
     else:
         out["deep"] = {}
+        if "mid" in state:
+            out["mid"] = {}
+        if "mid_end" in state:
+            out["mid_end"] = []
     return out
 
 
@@ -1810,7 +1823,7 @@ def rollout_closed_loop(
                 roll_passes = [asst_passes_rank[rank_of[q]] for q in range(B_q)]
             else:
                 expand_idx = [rank_of[q] for q in range(B_q) for _ in range(K)]
-                state = _expand_state_indices(st_q, expand_idx, dev)
+                state = _expand_state_indices(st_q, expand_idx, dev, consume=True)
                 del st_q
                 active = list(range(B))
                 roll_passes = [asst_passes_rank[e] for e in expand_idx]
@@ -1823,7 +1836,7 @@ def rollout_closed_loop(
                 modes.append((1, 1.0))
             mode_to_slot = {m_id: idx_m for idx_m, (m_id, _) in enumerate(modes)}
             M_modes = len(modes)
-            st_m = _expand_state_indices(st_q, [rank_of[q] for _ in range(M_modes) for q in range(B_q)], dev)
+            st_m = _expand_state_indices(st_q, [rank_of[q] for _ in range(M_modes) for q in range(B_q)], dev, consume=True)
             del st_q
             thr_m = torch.tensor([tv for _, tv in modes for _ in range(B_q)], dtype=torch.float32, device=dev)
             st_m["each"] = torch.zeros((M_modes * B_q, 2), dtype=torch.long, device=dev)
@@ -1889,7 +1902,7 @@ def rollout_closed_loop(
                     next_tok[i], next_sampled[i], next_temp[i], next_lp[i] = tok_dp[q][j], True, float(temp_asst), float(lp_dp[q][j])
                     expand_idx.append(mode_to_slot[1] * B_q + q)
 
-            state = _expand_state_indices(st_m, expand_idx, dev)
+            state = _expand_state_indices(st_m, expand_idx, dev, consume=True)
             del st_m
             active = list(range(B))
             roll_passes = [asst_passes_m[e] for e in expand_idx]

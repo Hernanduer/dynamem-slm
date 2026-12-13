@@ -395,6 +395,7 @@ def test_champion_full_step_cuda_vs_cpu_parity():
         if p is not None:
             p.data.normal_(0.0, 0.3)
     m_gpu = SLM(cfg).float().cuda().eval()
+    m_gpu.kv_half = False
     m_gpu.load_state_dict({k: v.float().cuda() for k, v in m_cpu.state_dict().items()})
 
     prompts = ["hi", "test prompt 1", "a much longer prompt crossing chunk 16 boundary!!", "another prompt 42"]
@@ -479,6 +480,90 @@ def test_cuda_graph_multichunk_and_ragged_parity():
         assert res_r["ref"][1] == res_r["cg"][1] and res_r["ref"][2] == res_r["cg"][2]
         for a, b in zip(res_r["ref"][0], res_r["cg"][0]):
             assert float((a - b).abs().max().item()) < 5e-3
+    finally:
+        if prev_env is None:
+            os.environ.pop("SLM_NO_CUDA_GRAPH", None)
+        else:
+            os.environ["SLM_NO_CUDA_GRAPH"] = prev_env
+
+
+@torch.no_grad()
+def test_sparse_mid_kv_exact_fp64_parity():
+    """Opt-in `sparse_mid=True` keeps only 1 dense pass on `loop[1:]` while staying bit-exact (`<1e-10`)
+    to `SLM.forward()` across multi-pass, deep (`r >= max_loops`), window slides, ragged align, and compaction."""
+    from slm.harness import _compact_state
+    from slm.rlvr_think import _expand_state_indices
+
+    torch.manual_seed(301)
+    cfg = _full_cfg(
+        d=64, n_head=4, kv_heads=2, mlp=128, n_loop=3,
+        lanes=4, lane_k=2, simple_hc=True,
+        pass_attn=16, pass_attn_heads=2, loopback=True,
+        step_gate=8, step_gate_dx=True, attn_gate=True,
+        point=16, chunk=4, max_loops=4, cap=7,
+    )
+    m = SLM(cfg).double().eval()
+    m.sparse_mid = True
+    m.halt.bias.data.fill_(-0.2)
+    m.says.bias.data.fill_(2.0)
+
+    B, T = 3, 12  # 3 full chunks -> exercises slide() + deep + multi-pass mid_end!
+    idx = torch.randint(10, 60, (B, T))
+    idx[:, 4] = ASST
+    fwd_l, fwd_i = m.forward(idx, overlay=True, thr=0.5)
+
+    st = m.init_state(B, idx.device)
+    step_l = torch.stack([m.step(idx[:, t], st, overlay=True, thr=0.5) for t in range(T)], 1)
+    first = len(m.pre)
+    assert st["kv"][first].shape[1] == cfg.max_loops + 1
+    assert st["kv"][first + 1].shape[1] == 1 and st["kv"][first + 2].shape[1] == 1
+    assert int(st["passes"]) == int(fwd_i["passes"])
+    assert (step_l - fwd_l).abs().max().item() < 1e-10
+
+    # Verify consume=True expansion + _compact_state preserve exact parity
+    st_exp = _expand_state_indices(st, [0, 2, 0], idx.device, consume=True)
+    assert all(k is None for k in st["kv"])
+    next_tok = torch.tensor([15, 22, 15], dtype=torch.long)
+    out_exp = m.step(next_tok, st_exp, overlay=True, thr=0.5)
+    assert (out_exp[0] - out_exp[2]).abs().max().item() < 1e-12
+    _compact_state(st_exp, [1, 2], idx.device)
+    assert st_exp["kv"][first + 1].shape[0] == 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.no_grad()
+def test_cuda_kv_half_and_tensor_thr_cuda_graph():
+    """Verify default `kv_half=True` stores KV in bf16 on CUDA (2x less VRAM) while tensor per-stream `thr`
+    activates CUDA Graphs (`_cg`) and matches eager (`SLM_NO_CUDA_GRAPH=1`)."""
+    import os
+    dev = torch.device("cuda")
+    torch.manual_seed(302)
+    cfg = _full_cfg(
+        d=128, n_head=4, kv_heads=4, mlp=256, n_loop=3,
+        lanes=8, lane_k=4, simple_hc=True,
+        pass_attn=16, pass_attn_heads=4, loopback=True,
+        step_gate=8, step_gate_dx=True, attn_gate=True,
+        point=16, chunk=16, max_loops=4, cap=6,
+    )
+    m = SLM(cfg).float().to(dev).eval()
+    assert m.kv_half is True
+    seq = torch.randint(10, 120, (4, 24), device=dev)
+    seq[:, 4] = ASST
+    thr_vec = torch.tensor([0.0, 0.5, 1.0, 0.5], dtype=torch.float32, device=dev)
+
+    prev_env = os.environ.get("SLM_NO_CUDA_GRAPH")
+    try:
+        outs = {}
+        for tag, val in (("ref", "1"), ("cg", "0")):
+            os.environ["SLM_NO_CUDA_GRAPH"] = val
+            st = m.init_state(4, dev)
+            m.prefill(seq[:, :4], st)
+            lgs = [m.step(seq[:, t], st, overlay=True, thr=thr_vec, head=True) for t in range(4, 24)]
+            outs[tag] = (torch.stack(lgs), int(st["passes"].item()), "_cg" in st, st["kv"][0].dtype)
+        assert outs["cg"][2], "Per-stream tensor `thr` failed to activate CUDA Graphs"
+        assert outs["cg"][3] == torch.bfloat16, f"Expected bf16 KV under kv_half=True, got {outs['cg'][3]}"
+        assert outs["ref"][1] == outs["cg"][1]
+        assert float((outs["ref"][0] - outs["cg"][0]).abs().max().item()) < 5e-4
     finally:
         if prev_env is None:
             os.environ.pop("SLM_NO_CUDA_GRAPH", None)

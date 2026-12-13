@@ -327,6 +327,7 @@ def test_cuda_triton_kernels_and_step_parity():
     # (never `.fill_(c)`!) so lane/head/dim indexing bugs like `(S, D)` vs `(D,)` are always caught!
     import slm.model as model_mod
     m = SLM(_v12_cfg(d=192, n_head=6, kv_heads=2, mlp=512, chunk=16, max_loops=4, cap=8, point=32, aim_mlp=128)).to(dev).eval()
+    m.kv_half = False
     with torch.no_grad():
         m.mhc_in.normal_(0, 0.3); m.mhc_out.normal_(0, 0.3); m.ares_out.normal_(0, 0.3)
         m.aimed.normal_(0, 0.3); m.aimed_mid.normal_(0, 0.3); m.aimed_ctx.normal_(0, 0.3)

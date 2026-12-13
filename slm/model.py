@@ -284,7 +284,8 @@ def unit_tags(n):
     return (x / x.norm(dim=-1, keepdim=True)).float()
 
 
-_CUTS = {}  # (threshold, device) -> its logit, for a threshold given as a number (`stop_cut`, a token a call)
+_CUTS = {}
+_CG_POOLS = {}  # module-level CUDA graph pool handles/streams keyed by device (keeps SLM deepcopy-safe)  # (threshold, device) -> its logit, for a threshold given as a number (`stop_cut`, a token a call)
 
 _TURN, _RESULT = (ASST, USER, EOT, BOS), (ASST, RES, ERR, END, THINK)  # the tokens that open or close a turn's part, a result, or <think> (`fed_next`)
 
@@ -3517,7 +3518,9 @@ class SLM(nn.Module):
             return (*out, ph)
         return out
 
-    thin_ckpt = True  # activation-checkpoint `_thin_blocks` + compact `kv_mid` on `n_loop >= 3` thin passes (r >= 1)
+    thin_ckpt = True   # activation-checkpoint `_thin_blocks` + compact `kv_mid` on `n_loop >= 3` thin passes (r >= 1)
+    kv_half = True     # store inference `Window` KV cache in bf16 on CUDA (2x less VRAM & SDPA BW, exact fp64/CPU)
+    sparse_mid = False # optional sparse `loop[1:]` KV overlay (another 2.1x less VRAM for huge B>=128 evals)
 
     def _thin_blocks(self, x, lift, cis, on, b, t, v0=None, mid=None, kv_mid=None, kv_k=None):
         """Run `blocks_rows` (with `thin_mlp`) or `blocks` alone (no `_thin_query`), returning `yk` (or `(yk, ...)`)."""
@@ -5064,7 +5067,7 @@ class SLM(nn.Module):
         has_each = "each" in st
 
         key = (
-            B, win.rag, bool(overlay), bool(bare), dm_zero_flag, near_on, lex_has_flag,
+            B, win.rag, bool(win.sparse_mid), bool(overlay), bool(bare), dm_zero_flag, near_on, lex_has_flag,
             table.dtype, table.data_ptr(), tbl_read.data_ptr(), ac_on, ac_dt,
             rope_tbl.data_ptr(),
             tuple(k.data_ptr() for k in kv),
@@ -5087,9 +5090,7 @@ class SLM(nn.Module):
             return cg
 
         W_static = 2 * C
-        cg_pools = getattr(self, "_cg_pools", None)
-        if cg_pools is None:
-            cg_pools = self._cg_pools = {}
+        cg_pools = _CG_POOLS
         pool_key = str(dev)
         if pool_key not in cg_pools:
             shared_pool = torch.cuda.graph_pool_handle()
@@ -5110,7 +5111,7 @@ class SLM(nn.Module):
             "pos": torch.empty((B,), dtype=torch.long, device=dev),
             "n": torch.empty((B,), dtype=torch.long, device=dev),
             "c": torch.empty((B,), dtype=torch.long, device=dev),
-            "cut": torch.empty((1, 1), dtype=torch.float32, device=dev),
+            "cut": torch.empty((B, 1), dtype=torch.float32, device=dev),
             "x_coda": None,
             "p0_st": 0, "p0_g": None, "p0_out": None,
             "fin_st": 0, "fin_g": None, "fin_out": None,
@@ -5120,6 +5121,7 @@ class SLM(nn.Module):
 
         # Snapshot tensor refs so closures do NOT retain `st` (breaks st -> cg -> fn -> st cycle!)
         is_rag = win.rag
+        sparse_mid = win.sparse_mid
         canon_t = tuple(st["canon"]) if c.pre_canon else None
         place_t = st["place"] if c.point else None
         spot_t = st["spot"] if c.point else None
@@ -5239,7 +5241,7 @@ class SLM(nn.Module):
 
             if c.mem_pre_loop and not bare:
                 y = _p0_mem(y)
-            y_mid_list = [] if c.loop_mid_kv else None
+            y_mid_list = [] if (c.loop_mid_kv and not sparse_mid) else None
             for i, blk in enumerate(self.loop):
                 kv_pass = kv[first + i][:, 0]
                 def skv_loop(new, _kv=kv_pass):
@@ -5281,7 +5283,7 @@ class SLM(nn.Module):
                 rest = (base_x[:, None] + self.passes[left_u][None, :, None]).flatten(0, 1)
                 v0_r = None if v0_f is None else v0_f[:, None].expand(-1, len(left_u), -1, -1, -1).flatten(0, 1)
                 cis_u = cis_g.repeat_interleave(len(left_u), dim=0)
-                for i, blk in enumerate(self.loop):
+                for i, blk in enumerate(self.loop[:1] if sparse_mid else self.loop):
                     kv_blk = kv[first + i]
                     if c.loop_mid_kv and i > 0:
                         sk_step.kv_copy_pass0_step(kv_blk, n_g)
@@ -5342,7 +5344,7 @@ class SLM(nn.Module):
         token's coda reads this one's finished state, as `forward` reads it."""
         c, first, table = self.c, len(self.pre), self.table()
         B, C, D, top = len(tok), c.chunk, c.max_loops, c.top
-        win = Window(st, B, C, D, top, first, len(self.loop), tok.device)  # this token's slot in every buffer of the window: `win.n`
+        win = Window(st, B, C, D, top, first, len(self.loop), tok.device, sparse_mid=(c.loop_mid_kv and self.sparse_mid), kv_half=self.kv_half)  # this token's slot in every buffer of the window: `win.n`
         pend = Pending(self.mem, st, C, overlay, c.near)  # the overlay, the chunk's writes, and what this token reads of them
 
         sk_step = _step_kernels() if (not torch.is_grad_enabled() and tok.is_cuda) else None
@@ -5352,7 +5354,7 @@ class SLM(nn.Module):
         pos_b, pos_cpu = (st["pos"], st["_pos_cpu"]) if win.rag else (None, None)
         cg = (
             self._get_step_cg(tok, st, win, pend, overlay, bare, table, sk_step)
-            if (use_fast_kv and head is not False and isinstance(thr, (int, float)))
+            if (use_fast_kv and head is not False)
             else None
         )
         cg_coda = None
@@ -5366,7 +5368,7 @@ class SLM(nn.Module):
                 cg["pos"].fill_(st["pos"])
                 cg["n"].fill_(win.n)
                 cg["c"].fill_(st["pos"] % C)
-            cg["cut"].copy_(stop_cut(thr, tok.device).view(1, 1))
+            cg["cut"].copy_(stop_cut(thr, tok.device).reshape(-1, 1).expand(B, 1))
             p0 = self._cg_run_stage(cg, "p0", cg["run_p0"])
             fl = p0["flags"].tolist()
             if cg["need_say_chk"]:
@@ -5434,7 +5436,7 @@ class SLM(nn.Module):
             real = p0["real"]
             active = p0["active"].clone()
             cut = stop_cut(thr, tok.device).reshape(-1, 1)
-            y_mid = [t.clone() for t in p0["y_mid"]] if c.loop_mid_kv else None
+            y_mid = [t.clone() for t in p0["y_mid"]] if p0["y_mid"] is not None else None
             win.filed.fill_(1)
             if c.near and overlay and not bare:
                 kept = st["near"]
@@ -5519,7 +5521,7 @@ class SLM(nn.Module):
             xa = self.anchor * x if c.anchor else None
             lanes = None
             phist = None
-            y_mid = [None] * max(0, len(self.loop) - 1) if c.loop_mid_kv else None
+            y_mid = [None] * max(0, len(self.loop) - 1) if (c.loop_mid_kv and not win.sparse_mid) else None
             if c.point:  # only the new token is projected: the rest of the window was, when it was new
                 here = F.rms_norm(x, x.shape[-1:])
                 place, keys = win.kept("place", here), win.kept("spot", self.spots(here))
@@ -5842,9 +5844,10 @@ class SLM(nn.Module):
         # are filed directly, without the attention and MLP work.
         if len(self.loop):
             P = win.kv[first].shape[1]
+            loop_fill = self.loop[:1] if win.sparse_mid else self.loop
             if last_r == 0 and D > 1:
                 # Zero-sync 1-pass fast path: every stream stopped after pass 0 (filed == 1). Compute unique passes 1..D-1
-                # once for loop[0] (copy slot D-1 -> D when P > D) and directly copy pass-0 KV for loop[1:] when loop_mid_kv.
+                # once for loop[0] (copy slot D-1 -> D when P > D); under sparse_mid loop[1:] keeps only pass 0!
                 if P > 1:
                     p_hi = min(P, D)
                     left_u = _arange(1, p_hi, tok.device)
@@ -5852,7 +5855,7 @@ class SLM(nn.Module):
                     rest = (base_x[:, None] + self.passes[left_u][None, :, None]).flatten(0, 1)
                     v0_r = None if v0 is None else v0[:, None].expand(-1, len(left_u), -1, -1, -1).flatten(0, 1)
                     cis_u = cis.repeat_interleave(len(left_u), dim=0) if win.rag else cis
-                    for i, blk in enumerate(self.loop):
+                    for i, blk in enumerate(loop_fill):
                         if win.rag:
                             kv_p = win.kv[first + i].permute(0, 3, 2, 1, 4)  # (B, 2C, g, P, 2hd)
                             if y_mid is not None and i > 0:
@@ -5873,6 +5876,8 @@ class SLM(nn.Module):
                                 if P > D:
                                     dst_k[:, D] = dst_k[:, D - 1]
             else:
+                if win.sparse_mid:
+                    win.commit_mid_end()
                 ran_deep = last_r >= D
                 need = torch.arange(P, device=tok.device) >= win.filed[:, None]
                 copy_d = (win.filed < D) if P > D else None
@@ -5884,7 +5889,7 @@ class SLM(nn.Module):
                     rest = (xr if xa is None else xr + xa.index_select(0, row)) + self.passes[left.clamp(max=D - 1), None]
                     v0_r = None if v0 is None else v0.index_select(0, row)
                     cis_r = cis.index_select(0, row) if win.rag else cis
-                    for i, blk in enumerate(self.loop):
+                    for i, blk in enumerate(loop_fill):
                         if y_mid is not None and i > 0:
                             if not ran_deep:
                                 if win.rag:
@@ -5903,11 +5908,11 @@ class SLM(nn.Module):
                         cd_idx = copy_d.nonzero()[:, 0]
                         if len(cd_idx):
                             n_cd = win.n.index_select(0, cd_idx)
-                            for i in range(len(self.loop)):
+                            for i in range(len(loop_fill)):
                                 kv_p = win.kv[first + i].permute(0, 1, 3, 2, 4)
                                 kv_p[cd_idx, D, n_cd] = kv_p[cd_idx, D - 1, n_cd]
                     else:
-                        for i in range(len(self.loop)):
+                        for i in range(len(loop_fill)):
                             dst_k = win.kv[first + i][:, :, :, win.n]
                             dst_k[:, D] = torch.where(copy_d[:, None, None], dst_k[:, D - 1], dst_k[:, D])
         logits_coda = None
@@ -5985,7 +5990,7 @@ class SLM(nn.Module):
         """`prefill` for a run inside one chunk: `step`'s work for tokens that run pass 0 alone, in its order."""
         c, first = self.c, len(self.pre)
         (B, L), C, D = tok.shape, c.chunk, c.max_loops
-        win = Window(st, B, C, D, c.top, first, len(self.loop), tok.device, L)  # the run's slots in every buffer of the window
+        win = Window(st, B, C, D, c.top, first, len(self.loop), tok.device, L, sparse_mid=(c.loop_mid_kv and self.sparse_mid), kv_half=self.kv_half)  # the run's slots in every buffer of the window
         pend = Pending(self.mem, st, C, overlay, c.near)
         cis = rope(st["pos"], L, c.hd, tok.device, grown=True)  # (the table a conversation read as it comes keeps: `rope`)
         x = F.embedding(tok, self.table(read=True))
@@ -6018,7 +6023,7 @@ class SLM(nn.Module):
             c_w = self.mem.each(code, lambda part: part[..., 0, :]) if self.mem.read_h > 1 else code
             pend.file_run(h, q_w, c_w, real, pos=st["pos"])
             y = y + pend.read_run(q, code, h=h).to(y.dtype)
-        y_mid = [] if (c.loop_mid_kv and len(self.loop) > 1) else None
+        y_mid = [] if (c.loop_mid_kv and not win.sparse_mid and len(self.loop) > 1) else None
         for i, blk in enumerate(self.loop):
             y = blk.step(y, cis, win.run(first + i), v0=v0)
             if y_mid is not None and i < len(self.loop) - 1:
@@ -6041,7 +6046,7 @@ class SLM(nn.Module):
             base_x = x if xa is None else x + xa
             rest = (base_x[:, None] + self.passes[left][None, :, None]).flatten(0, 1) if len(left) else None
             v0_rest = None if (v0 is None or not len(left)) else v0[:, None].expand(-1, len(left), -1, -1, -1).flatten(0, 1)
-            for i, blk in enumerate(self.loop):
+            for i, blk in enumerate(self.loop[:1] if win.sparse_mid else self.loop):
                 dst_k = win.kv[first + i][:, :, :, win.n:win.n + L]
                 if y_mid is not None and i > 0:
                     dst_k[:, 1:] = dst_k[:, :1]

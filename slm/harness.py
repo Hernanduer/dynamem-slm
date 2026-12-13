@@ -17,6 +17,7 @@ from collections import deque
 
 import torch
 
+from .cache import compact_sparse_entries
 from .tok import APPEND, ASST, BOS, BYTES, CAP, END, EOT, ERR, HARNESS_ONLY, LOAD, LS, OPS, PAD, READ, RES, SEP, THINK, USER, VOCAB
 
 NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}\Z")
@@ -459,7 +460,15 @@ def _compact_state(state, keep_list, dev):
         state["_pos_cpu"] = [state["_pos_cpu"][j] for j in keep_list]
     if "_retro_n_cpu" in state:
         state["_retro_n_cpu"] = [state["_retro_n_cpu"][j] for j in keep_list]
-    for k in ("kv", "dM", "key", "buf", "buf_rag", "retro_kv", "retro_buf", "retro_buf_rag",
+    if "kv" in state and state["kv"] is not None:
+        kv_list = state["kv"]
+        new_kv = [None] * len(kv_list)
+        for bi in range(len(kv_list)):
+            if kv_list[bi] is not None:
+                new_kv[bi] = kv_list[bi].index_select(0, keep_t)
+                kv_list[bi] = None
+        state["kv"] = new_kv
+    for k in ("dM", "key", "buf", "buf_rag", "retro_kv", "retro_buf", "retro_buf_rag",
               "lex_dM", "lex_buf", "lex_buf_rag", "lex_prev", "lex_pend", "lex_pend_rag", "lex_has",
               "place", "spot", "canon", "turn", "res"):
         if k in state and state[k] is not None:
@@ -473,21 +482,19 @@ def _compact_state(state, keep_list, dev):
     if state.get("near") is not None:
         nr = state["near"]
         state["near"] = [_sel0(nr[i], keep_t) for i in range(5)] + [nr[5]]
-    if state.get("deep"):
+    if state.get("deep") or state.get("mid") or state.get("mid_end"):
         old_to_new = keep_t.new_full((B_old,), -1)
         old_to_new.index_copy_(0, keep_t, torch.arange(len(keep_list), device=dev))
-        new_deep = {}
-        for r, entries in state["deep"].items():
-            kept_e = []
-            for rows, slot, mine in entries:
-                mapped = old_to_new[rows]
-                hit = mapped >= 0
-                if hit.any():
-                    s_new = slot[hit] if torch.is_tensor(slot) else slot
-                    kept_e.append((mapped[hit], s_new, [m[hit] for m in mine]))
-            if kept_e:
-                new_deep[r] = kept_e
-        state["deep"] = new_deep
+        for dkey in ("deep", "mid"):
+            if state.get(dkey):
+                new_d = {}
+                for r, entries in state[dkey].items():
+                    kept_e = compact_sparse_entries(entries, old_to_new, has_fend=False)
+                    if kept_e:
+                        new_d[r] = kept_e
+                state[dkey] = new_d
+        if state.get("mid_end"):
+            state["mid_end"] = compact_sparse_entries(state["mid_end"], old_to_new, has_fend=True)
     if "recent" in state and state["recent"]:
         state["recent"] = deque(((pos, [row[j] for j in keep_list]) for pos, row in state["recent"]),
                                 maxlen=state["recent"].maxlen)
@@ -551,6 +558,8 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr
                     torch.full((B, C), PAD, dtype=torch.long, device=dev),
                     torch.zeros(B, C, model.c.d, dtype=model.emb.weight.dtype, device=dev)) if model.c.lex_ent else None
     deep_all = {}
+    mid_all = {}
+    mid_end_all = []
 
     st_act = state
     act_off = 0
@@ -698,15 +707,20 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr
                 out_lex_pend[2][act_off:hi] = lp[1][:cnt]
                 out_lex_pend[3][act_off:hi] = lp[2][:cnt]
 
-        if st_act.get("deep"):
-            for r, entries in st_act["deep"].items():
-                for rows_d, slot_d, mine_d in entries:
-                    hit = rows_d < cnt
-                    if hit.any():
-                        deep_all.setdefault(r, []).append(
-                            (rows_d[hit] + act_off, torch.full((int(hit.sum()),), slot_d, dtype=torch.long, device=dev),
-                             [m[hit] for m in mine_d])
-                        )
+        for dkey, dst_all in (("deep", deep_all), ("mid", mid_all)):
+            if st_act.get(dkey):
+                for r, entries in st_act[dkey].items():
+                    for rows_d, slot_d, mine_d in entries:
+                        hit = rows_d < cnt
+                        if hit.any():
+                            s_hit = slot_d[hit] if torch.is_tensor(slot_d) else torch.full((int(hit.sum()),), slot_d, dtype=torch.long, device=dev)
+                            dst_all.setdefault(r, []).append((rows_d[hit] + act_off, s_hit, [m[hit] for m in mine_d]))
+        if st_act.get("mid_end"):
+            for rows_d, slot_d, fend_d, mine_d in st_act["mid_end"]:
+                hit = rows_d < cnt
+                if hit.any():
+                    s_hit = slot_d[hit] if torch.is_tensor(slot_d) else torch.full((int(hit.sum()),), slot_d, dtype=torch.long, device=dev)
+                    mid_end_all.append((rows_d[hit] + act_off, s_hit, fend_d[hit], [m[hit] for m in mine_d]))
 
         # Advance `st_act` to ZERO-COPY contiguous view `[hi : B]` of master `state`!
         if cnt < n_act:
@@ -729,17 +743,27 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr
                     next_st[k_s] = st_act[k_s]
             nr = st_act.get("near")
             next_st["near"] = None if nr is None else ([nr[j][cnt:] for j in range(5)] + [nr[5]])
-            if st_act.get("deep"):
-                nd = {}
-                for r, entries in st_act["deep"].items():
-                    kept_e = []
-                    for rows_d, slot_d, mine_d in entries:
-                        hit = rows_d >= cnt
-                        if hit.any():
-                            kept_e.append((rows_d[hit] - cnt, slot_d, [m[hit] for m in mine_d]))
-                    if kept_e:
-                        nd[r] = kept_e
-                next_st["deep"] = nd
+            for dkey in ("deep", "mid"):
+                if st_act.get(dkey):
+                    nd = {}
+                    for r, entries in st_act[dkey].items():
+                        kept_e = []
+                        for rows_d, slot_d, mine_d in entries:
+                            hit = rows_d >= cnt
+                            if hit.any():
+                                s_k = slot_d[hit] if torch.is_tensor(slot_d) else slot_d
+                                kept_e.append((rows_d[hit] - cnt, s_k, [m[hit] for m in mine_d]))
+                        if kept_e:
+                            nd[r] = kept_e
+                    next_st[dkey] = nd
+            if st_act.get("mid_end"):
+                nme = []
+                for rows_d, slot_d, fend_d, mine_d in st_act["mid_end"]:
+                    hit = rows_d >= cnt
+                    if hit.any():
+                        s_k = slot_d[hit] if torch.is_tensor(slot_d) else slot_d
+                        nme.append((rows_d[hit] - cnt, s_k, fend_d[hit], [m[hit] for m in mine_d]))
+                next_st["mid_end"] = nme
             st_act = next_st
         act_off = hi
 
@@ -782,6 +806,10 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr
         state["lex_buf_rag"] = out_lex_buf
         state["lex_pend_rag"] = out_lex_pend
     state["deep"] = deep_all
+    if mid_all or "mid" in state:
+        state["mid"] = mid_all
+    if mid_end_all or "mid_end" in state:
+        state["mid_end"] = mid_end_all
 
     if want_recent:
         rr = [deque(maxlen=2 * C) for _ in range(B)]
