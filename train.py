@@ -149,15 +149,16 @@ BASE = dict(n_pre=2, dk=160, no_m=True, after_spot=True, qk_norm=True, fed_once=
 TABLE = dict(dw=80, id_dim=32)
 SWAP = 64  # fresh rows a batch, with a split table
 # Colab GPU runtime preset (the user, 28 November, D218): folded behind `--colab` so local RTX 4080 defaults stay untouched.
-LOCAL_RUNTIME = dict(batch_tokens=24576, lr=2e-3, swap=SWAP, workers=2, compile_workers=1, gpu_gb=11.0)
-COLAB_RUNTIME = dict(batch_tokens=49152, lr=2e-3, swap=128, workers=8, compile_workers=8, gpu_gb=48.0)
+# Local RTX 4080 defaults to 2 x 24,576 = 49,152 eff tok/step (-27..28% wall vs 3 x 16,384, D297) to match Colab's 49,152 tok/step.
+LOCAL_RUNTIME = dict(batch_tokens=24576, grad_accum=2, lr=2e-3, swap=SWAP, workers=2, compile_workers=1, gpu_gb=11.0)
+COLAB_RUNTIME = dict(batch_tokens=49152, grad_accum=1, lr=2e-3, swap=128, workers=8, compile_workers=8, gpu_gb=48.0)
 
 
 def resolve_runtime(a):
     """Fill unset runtime options from LOCAL_RUNTIME (default) or COLAB_RUNTIME (--colab); explicit CLI flags win."""
     preset = COLAB_RUNTIME if getattr(a, "colab", False) else LOCAL_RUNTIME
-    for k in ("batch_tokens", "lr", "workers", "compile_workers", "gpu_gb"):
-        if getattr(a, k) is None:
+    for k in ("batch_tokens", "grad_accum", "lr", "workers", "compile_workers", "gpu_gb"):
+        if getattr(a, k, None) is None:
             setattr(a, k, preset[k])
     return preset["swap"]
 
@@ -528,8 +529,8 @@ def main(argv=None, carried=None):
                     help="the steps the schedule is laid out for: the first stage (capped at 14,000 by default), the second, and the rate's "
                          "fall at the end of it (D248: 14,000 + 19,846 + 6,154 = 40,000). --stop-at ends a run before it; --start-step carries one on")
     ap.add_argument("--batch-tokens", type=int, default=None, help="tokens per micro-batch (default: 24576 locally, 49152 with --colab)")
-    ap.add_argument("--grad-accum", type=int, default=1,
-                    help="micro-batches accumulated per optimizer step (default: 1; e.g. --batch-tokens 24576 --grad-accum 2 matches Colab's 49,152 tokens/step)")
+    ap.add_argument("--grad-accum", type=int, default=None,
+                    help="micro-batches accumulated per optimizer step (default: 2 locally for 24,576 x 2 = 49,152 tokens/step, 1 with --colab)")
     ap.add_argument("--lens", type=int, nargs="+", default=[512, 1024, 2048, 4096],
                     help="conversation lengths in tokens, one drawn per batch; multiples of the chunk size")
     ap.add_argument("--lr", type=float, default=None, help="learning rate for Muon (and AdamW unless --lr-adam is set; default: 2e-3, unscaled under --colab per D218)")
@@ -1685,7 +1686,7 @@ def main(argv=None, carried=None):
                       + (f", on the held split {new['logic']:.1%}/{new['all']:.1%}" if new else ""), flush=True)
                 # The mix moves at the evaluations every --eval-every steps alone: one at a --stop-at between them leaves it, so that a
                 # run carried on from there is given what the run that did not stop had
-                if a.adapt and step % a.eval_every == 0:
+                if a.adapt and a.eval_every > 0 and step % a.eval_every == 0:
                     errors, times = remix(strict, errors, hi=a.adapt_max)
                     data.mix.copy_(mix * times)  # the workers read it from shared memory ...
                     data.mix_at.fill_(step * grad_accum)  # ... for the batches of the steps after this one, which wait for it

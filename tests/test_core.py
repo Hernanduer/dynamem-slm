@@ -5000,23 +5000,23 @@ def test_colab_runtime_preset_and_overrides(tmp_path, capsys, monkeypatch):
     import train
 
     # 1. Local default vs --colab preset resolution
-    ns_local = argparse.Namespace(colab=False, batch_tokens=None, lr=None, workers=None, compile_workers=None, gpu_gb=None)
+    ns_local = argparse.Namespace(colab=False, batch_tokens=None, grad_accum=None, lr=None, workers=None, compile_workers=None, gpu_gb=None)
     assert train.resolve_runtime(ns_local) == train.SWAP == 64
-    assert (ns_local.batch_tokens, ns_local.lr, ns_local.workers, ns_local.compile_workers, ns_local.gpu_gb) == (24576, 2e-3, 2, 1, 11.0)
+    assert (ns_local.batch_tokens, ns_local.grad_accum, ns_local.lr, ns_local.workers, ns_local.compile_workers, ns_local.gpu_gb) == (24576, 2, 2e-3, 2, 1, 11.0)
     assert train.word_table(default_swap=train.SWAP)[3] == 64
 
-    ns_colab = argparse.Namespace(colab=True, batch_tokens=None, lr=None, workers=None, compile_workers=None, gpu_gb=None)
+    ns_colab = argparse.Namespace(colab=True, batch_tokens=None, grad_accum=None, lr=None, workers=None, compile_workers=None, gpu_gb=None)
     d_swap = train.resolve_runtime(ns_colab)
     assert d_swap == 128
-    assert (ns_colab.batch_tokens, ns_colab.lr, ns_colab.workers, ns_colab.compile_workers, ns_colab.gpu_gb) == (49152, 2e-3, 8, 8, 48.0)
+    assert (ns_colab.batch_tokens, ns_colab.grad_accum, ns_colab.lr, ns_colab.workers, ns_colab.compile_workers, ns_colab.gpu_gb) == (49152, 1, 2e-3, 8, 8, 48.0)
     assert train.word_table(default_swap=d_swap)[3] == 128
     assert train.word_table(words=False, default_swap=d_swap)[3] == 0
     assert train.word_table(swap=32, default_swap=d_swap)[3] == 32
 
     # 2. Explicit CLI overrides win over --colab
-    ns_ov = argparse.Namespace(colab=True, batch_tokens=512, lr=1e-3, workers=2, compile_workers=3, gpu_gb=12.0)
+    ns_ov = argparse.Namespace(colab=True, batch_tokens=512, grad_accum=3, lr=1e-3, workers=2, compile_workers=3, gpu_gb=12.0)
     assert train.resolve_runtime(ns_ov) == 128
-    assert (ns_ov.batch_tokens, ns_ov.lr, ns_ov.workers, ns_ov.compile_workers, ns_ov.gpu_gb) == (512, 1e-3, 2, 3, 12.0)
+    assert (ns_ov.batch_tokens, ns_ov.grad_accum, ns_ov.lr, ns_ov.workers, ns_ov.compile_workers, ns_ov.gpu_gb) == (512, 3, 1e-3, 2, 3, 12.0)
 
     # 3. End-to-end tiny CPU run with --colab + overrides + --words '' (swap stays 0) + --task-zloss-s1 (S1 -> S2)
     monkeypatch.setattr(T, "REACH", T.REACH)
