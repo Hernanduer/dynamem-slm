@@ -10,6 +10,7 @@ from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as _grad_ckpt
 
 from .head import HEAD, _Head
 from .layers import block_mask_2chunk, wide
@@ -150,9 +151,15 @@ def said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, lstep):
     out = kvs = None
     if n[2] + n[3]:  # the coda over the held states and each block's keys|values of them, one run
         with torch.set_grad_enabled(quick and bool(n[0] + n[2])):
-            use_qck = quick and model.quick_coda_kv is not None
-            bm_c = block_mask_2chunk(held.shape[1], model.c.chunk, held.device) if use_qck else None
-            out, kvs = model.quick_coda_kv(held, cis, bm_c) if use_qck else model._coda_kv(held, cis)
+            do_ck = quick and bool(n[0] + n[2]) and getattr(model, "coda_ckpt", False) and len(model.coda) >= 2 and not torch.compiler.is_compiling()
+            if do_ck:
+                use_qck = model.quick_coda_kv_ckpt is not None
+                bm_c = block_mask_2chunk(held.shape[1], model.c.chunk, held.device) if use_qck else None
+                out, kvs = model.quick_coda_kv_ckpt(held, cis, bm_c) if use_qck else model._coda_kv_ckpt(held, cis)
+            else:
+                use_qck = quick and model.quick_coda_kv is not None
+                bm_c = block_mask_2chunk(held.shape[1], model.c.chunk, held.device) if use_qck else None
+                out, kvs = model.quick_coda_kv(held, cis, bm_c) if use_qck else model._coda_kv(held, cis)
         with torch.set_grad_enabled(quick and bool(n[2])):
             out = model.norm(out).to(hs.dtype).flatten(0, 1)  # (B * T, d)
     elif n[0] + n[1]:  # (no row's pass is the one its token is held at, which is rare: the keys|values alone, the last block not run)
@@ -374,14 +381,32 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
             each, m = each * (1 + regret * w * (gain - delta).clamp(0, 4)), m * w
         num, den = (each * m).sum(), m.sum()
     def _quiet_halt(ob, ot):
-        hk = _gather_all_passes(h, ob, ot).detach()
-        if c.halt_delta:
-            xs_src = coda[0] if coda is not None else model._xs_halt
-            x_cur = _gather_all_passes(xs_src, ob, ot).detach()
-            x_prev = torch.cat((model._x_pre[ob, ot].detach()[None], x_cur[:-1]), 0)
-            hfn = model.quick_halt_only if model.training and model.quick_halt_only is not None else model._halt
-            return wide(hfn(hk, x_cur, x_prev))
-        return wide(model.halt(hk).squeeze(-1))
+        q_chunk = getattr(model, "quiet_halt_chunk", 4096)
+        xs_src = (coda[0] if coda is not None else model._xs_halt) if c.halt_delta else None
+        x_pre = model._x_pre.detach() if c.halt_delta else None
+        do_q_ckpt = torch.is_grad_enabled() and bool(getattr(model, "coda_ckpt", False)) and not torch.compiler.is_compiling()
+        hfn = model.quick_halt_only if model.training and model.quick_halt_only is not None else model._halt
+
+        def _one(b_c, t_c):
+            hk = _gather_all_passes(h, b_c, t_c).detach()
+            if c.halt_delta:
+                x_cur = _gather_all_passes(xs_src, b_c, t_c).detach()
+                x_prev = torch.cat((x_pre[b_c, t_c][None], x_cur[:-1]), 0)
+                return wide(hfn(hk, x_cur, x_prev))
+            return wide(model.halt(hk).squeeze(-1))
+
+        K = len(ob)
+        if q_chunk >= 2 and K > q_chunk:
+            n_ch = (K + q_chunk - 1) // q_chunk
+            base, rem = divmod(K, n_ch)
+            parts, pos = [], 0
+            for ci in range(n_ch):
+                sz = base + (1 if ci < rem else 0)
+                b_c, t_c = ob[pos:pos + sz], ot[pos:pos + sz]
+                parts.append(_grad_ckpt(_one, b_c, t_c, use_reentrant=False) if do_q_ckpt else _one(b_c, t_c))
+                pos += sz
+            return torch.cat(parts, 1)
+        return _grad_ckpt(_one, ob, ot, use_reentrant=False) if do_q_ckpt else _one(ob, ot)
     def _late_gain():
         if not c.halt_best:
             return lce - lend

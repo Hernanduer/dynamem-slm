@@ -1,6 +1,7 @@
 """Exact fp64, CUDA, compile, and step/prefill parity tests for `Config.mem_pre_loop` (D293:
 Overlay `dM` read & pass-0 write moved to the entrance of `loop[0]`, within-chunk `near` dropped)."""
 import copy
+from dataclasses import replace
 import pytest
 import torch
 
@@ -464,4 +465,166 @@ def test_n_pre_and_coda_cli_and_8layer_parity(tmp_path, monkeypatch):
     assert (pre_l - fwd_l[:, took:]).abs().max().item() < 1e-10
 
 
+def test_coda_ckpt_and_quiet_halt_chunk_exact_fp64_grad_parity():
+    """Verify per-block `_coda_kv_ckpt`, chunked `_coda_rows`, and chunked/checkpointed `_quiet_halt`
+    produce exact fp64 forward & backward gradient parity across all parameters on 8-layer A4 (`coda=2`),
+    including task batches, `rest=True` `ponder_calm` (`halt_best=True/False`), `len(b)=1/3` edge cases,
+    and frozen-input `_coda_kv_ckpt`."""
+    torch.manual_seed(909)
+    cfg = _cfg(n_pre=3, n_loop=3, coda=2, chunk=4, max_loops=4, cap=6, mem_read_heads=2,
+               ponder_calm=0.005, halt_best=True, halt_delta=True)
+    m_ref = SLM(cfg).double().train()
+    _init_nontrivial(m_ref)
+    with torch.no_grad():
+        m_ref.halt.bias.fill_(-1.5)  # force multi-pass execution across all tokens (fresh-init burst)
+        m_ref.says.bias.fill_(0.2)
+    m_ref.coda_ckpt = False
+    m_ref.coda_row_chunk = 0
+    m_ref.quiet_halt_chunk = 0
 
+    m_opt = copy.deepcopy(m_ref)
+    m_opt.coda_ckpt = True
+    m_opt.coda_row_chunk = 5
+    m_opt.quiet_halt_chunk = 3
+
+    B, T = 2, 16
+    idx = torch.randint(10, 60, (B, T))
+    idx[:, 6] = ASST
+    w = torch.ones(B, T, dtype=torch.float64)
+    think = torch.zeros(B, T, dtype=torch.bool)
+    think[:, 6:14] = True
+    calm = torch.ones(B, T, dtype=torch.bool)
+    thoughts = torch.full((B, 5, cfg.slots, T), -1, dtype=torch.long)
+    thoughts[0, :2, 0, 8:11] = 15
+    thoughts[1, :3, 0, 8:10] = 19
+
+    # 1. Task batch (full `said()` with i1/i2/i3/i4, `_coda_kv_ckpt`, chunked `_coda_rows`)
+    torch.manual_seed(11)
+    l_ref, _ = m_ref.loss(idx, w, think, p_seq=0.5, p_think=0.5, calm=calm, rest=False, thoughts=thoughts, p_chain=1.0)
+    l_ref.backward()
+    torch.manual_seed(11)
+    l_opt, _ = m_opt.loss(idx, w, think, p_seq=0.5, p_think=0.5, calm=calm, rest=False, thoughts=thoughts, p_chain=1.0)
+    l_opt.backward()
+    assert abs(l_opt.item() - l_ref.item()) < 1e-12, f"task loss diff {abs(l_opt.item() - l_ref.item())}"
+    for (n1, p1), (_, p2) in zip(m_ref.named_parameters(), m_opt.named_parameters()):
+        if p1.grad is None:
+            assert p2.grad is None, f"unexpected grad on {n1}"
+        else:
+            assert p2.grad is not None, f"missing grad on {n1}"
+            d = (p1.grad - p2.grad).abs().max().item()
+            assert d < 1e-11, f"task grad diff on {n1}: {d}"
+
+    # 2. Open-text `rest=True` `ponder_calm` batch (`halt_best=True` AND `halt_best=False`)
+    for halt_best in (True, False):
+        m_ref.c = replace(m_ref.c, halt_best=halt_best)
+        m_opt.c = replace(m_opt.c, halt_best=halt_best)
+        m_ref.zero_grad(set_to_none=True)
+        m_opt.zero_grad(set_to_none=True)
+        torch.manual_seed(22)
+        lr_s, _ = m_ref.loss(idx, w, torch.zeros_like(think), p_seq=0.0, p_think=0.0, calm=calm, rest=True)
+        lr_s.backward()
+        torch.manual_seed(22)
+        lo_s, _ = m_opt.loss(idx, w, torch.zeros_like(think), p_seq=0.0, p_think=0.0, calm=calm, rest=True)
+        lo_s.backward()
+        assert abs(lo_s.item() - lr_s.item()) < 1e-12, f"rest(halt_best={halt_best}) loss diff {abs(lo_s.item() - lr_s.item())}"
+        for (n1, p1), (_, p2) in zip(m_ref.named_parameters(), m_opt.named_parameters()):
+            if p1.grad is None:
+                assert p2.grad is None, f"unexpected grad on {n1}"
+            else:
+                assert p2.grad is not None, f"missing grad on {n1}"
+                assert (p1.grad - p2.grad).abs().max().item() < 1e-11, f"rest(halt_best={halt_best}) grad diff on {n1}"
+        for hname in ("halt.weight", "halt.bias", "halt_delta.weight", "halt_mag.weight", "coda.0.qkv.weight", "coda.1.fc.weight"):
+            g2 = dict(m_opt.named_parameters())[hname].grad
+            assert g2 is not None and g2.abs().max().item() > 0.0, f"missing/zero grad on {hname}"
+
+    # 3. Chunk edge cases (`len(b) == 1, 3` with `coda_row_chunk = 2`) & frozen-input `_coda_kv_ckpt`
+    from slm.layers import rope
+    cis = rope(0, T, cfg.hd, idx.device)
+    held = torch.randn(B, T, cfg.d, dtype=torch.float64)  # requires_grad=False
+    m_ref.zero_grad(set_to_none=True)
+    m_opt.zero_grad(set_to_none=True)
+    out_r, kvs_r = m_ref._coda_kv(held, cis)
+    out_r.pow(2).mean().backward()
+    out_o, kvs_o = m_opt._coda_kv_ckpt(held, cis)
+    out_o.pow(2).mean().backward()
+    assert (out_o - out_r).abs().max().item() < 1e-12
+    for kr, ko in zip(kvs_r, kvs_o):
+        assert (ko - kr).abs().max().item() < 1e-12
+    for cname in ("coda.0.qkv.weight", "coda.0.fc.weight", "coda.1.qkv.weight", "coda.1.fc.weight"):
+        g1 = dict(m_ref.named_parameters())[cname].grad
+        g2 = dict(m_opt.named_parameters())[cname].grad
+        assert g1 is not None and g2 is not None and g2.abs().max().item() > 0.0
+        assert (g1 - g2).abs().max().item() < 1e-12
+
+    m_opt.coda_row_chunk = 2
+    with torch.no_grad():
+        for k_len in (1, 3, 7):
+            u = torch.randn(k_len, cfg.d, dtype=torch.float64)
+            bb = torch.arange(k_len) % B
+            tt = torch.arange(k_len) % T
+            got_r = m_ref._coda_rows(u, kvs_r, cis, bb, tt)
+            got_o = m_opt._coda_rows(u, kvs_r, cis, bb, tt)
+            assert (got_o - got_r).abs().max().item() < 1e-12
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for compiled packed coda ckpt test")
+def test_coda_ckpt_cuda_compiled_parity_and_vram():
+    """Verify compiled `quick_coda_kv_ckpt` + `quick_coda_packed_ckpt` + chunked `_coda_rows` + `_quiet_halt`
+    match uncheckpointed `coda=2` on CUDA in bf16 and reduce peak VRAM on unhalted 8-pass bursts."""
+    dev = torch.device("cuda")
+    torch.manual_seed(910)
+    cfg = _cfg(d=128, n_head=4, head=32, kv_heads=4, coda_n_head=4, coda_kv_heads=4,
+               mlp=256, loop_mlp=256, coda_mlp=256, n_pre=3, n_loop=3, coda=2,
+               chunk=32, max_loops=8, cap=8, mem_read_heads=2, ponder_calm=0.005, halt_best=True)
+    m_plain = SLM(cfg).to(dev).train()
+    _init_nontrivial(m_plain)
+    with torch.no_grad():
+        m_plain.halt.bias.fill_(-4.0)  # all 8 passes run (fresh-init burst)
+    m_plain.thin_mlp = True
+    m_plain.coda_ckpt = False
+    m_plain.coda_row_chunk = 0
+    m_plain.quiet_halt_chunk = 0
+    m_ckpt = copy.deepcopy(m_plain)
+    m_ckpt.coda_ckpt = True
+    m_ckpt.coda_row_chunk = 512
+    m_ckpt.quiet_halt_chunk = 256
+    m_plain.compile_conv(workers=1, rows=True, prelude=True, coda=True)
+    m_ckpt.compile_conv(workers=1, rows=True, prelude=True, coda=True)
+
+    B, T = 4, 256
+    idx = torch.randint(10, 60, (B, T), device=dev)
+    w = torch.ones(B, T, device=dev)
+    think = torch.zeros(B, T, dtype=torch.bool, device=dev)
+    calm = torch.ones(B, T, dtype=torch.bool, device=dev)
+
+    # Warmup compile on both
+    for m in (m_plain, m_ckpt):
+        m.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            torch.manual_seed(42)
+            l, _ = m.loss(idx, w, think, p_seq=0.0, p_think=0.0, calm=calm, rest=True)
+        l.backward()
+
+    # Measured parity + peak VRAM
+    peaks, losses = {}, {}
+    for name, m in (("plain", m_plain), ("ckpt", m_ckpt)):
+        m.zero_grad(set_to_none=True)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            torch.manual_seed(43)
+            l, _ = m.loss(idx, w, think, p_seq=0.0, p_think=0.0, calm=calm, rest=True)
+        l.backward()
+        torch.cuda.synchronize()
+        losses[name] = l.item()
+        peaks[name] = torch.cuda.max_memory_allocated()
+
+    assert abs(losses["ckpt"] - losses["plain"]) < 1e-2, f"CUDA compiled loss diff {losses}"
+    assert peaks["ckpt"] < peaks["plain"], f"expected ckpt peak < plain peak, got {peaks}"
+    for pname in ("coda.0.qkv.weight", "coda.1.fc.weight", "halt.weight", "halt_delta.weight"):
+        g1 = dict(m_plain.named_parameters())[pname].grad
+        g2 = dict(m_ckpt.named_parameters())[pname].grad
+        assert g1 is not None and g2 is not None and torch.isfinite(g2).all()
+        rel = (g1 - g2).abs().max().item() / max(g1.abs().max().item(), 1e-6)
+        assert rel < 5e-2, f"CUDA compiled grad diff on {pname}: rel={rel}"

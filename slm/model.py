@@ -699,9 +699,12 @@ class SLM(nn.Module):
         return x
 
     quick_pre = None  # set by `compile_conv(prelude=True)`: `_prelude`, compiled (a switch, to be timed on the card: train.py --compile-prelude)
-    quick_coda_kv = quick_coda_rows = quick_coda_eval = None  # set by `compile_conv(coda=True)`
-    quick_coda_packed = quick_coda_packed_eval = None
+    quick_coda_kv = quick_coda_kv_ckpt = quick_coda_rows = quick_coda_eval = None  # set by `compile_conv(coda=True)`
+    quick_coda_packed = quick_coda_packed_ckpt = quick_coda_packed_eval = None
     coda_packed = True
+    coda_ckpt = True        # activation-checkpoint `_coda_rows` (and multi-block `_coda_kv`) during training (+0 weights, exact parity)
+    coda_row_chunk = 24576  # max rows per `_coda_rows` slice (rows are independent given held `kvs`; caps fresh-init 8-pass bursts)
+    quiet_halt_chunk = 4096 # max tokens per `_quiet_halt` slice in `slm.objectives` (avoids (R, K, d) stack/fp32 temp spike)
 
     def _coda(self, x, cis, bm=None):
         """The blocks after the loop (`Config.coda`) over whole conversations: x (B, T, d), every token's final state, each
@@ -723,6 +726,17 @@ class SLM(nn.Module):
         kvs = []
         for blk in self.coda:
             x, kv = blk(x, cis, self.c.chunk, keep=True, bm=bm)
+            kvs.append(kv)
+        return x, kvs
+
+    def _coda_kv_ckpt(self, x, cis, bm=None):
+        """Activation-checkpointed `_coda_kv` for multi-block codas (`coda >= 2`): checkpoints each coda block
+        (`use_reentrant=False`) so forward keeps only block boundaries instead of every block's full-sequence MLP/QKV activations."""
+        kvs = []
+        for blk in self.coda:
+            def _one(x_, cis_, _blk=blk):
+                return _blk(x_, cis_, self.c.chunk, keep=True, bm=bm)
+            x, kv = _grad_ckpt(_one, x, cis, use_reentrant=False)
             kvs.append(kv)
         return x, kvs
 
@@ -831,13 +845,33 @@ class SLM(nn.Module):
         of its own, and so did two sizes equal by chance at the first call when they parted: a review of 20 November's
         changes, finding 2)."""
         C, T, dev = self.c.chunk, kvs[0].shape[2], u.device
+        chunk = self.coda_row_chunk
+        if chunk >= 2 and len(b) > chunk and not torch.compiler.is_compiling():
+            K = len(b)
+            n_ch = (K + chunk - 1) // chunk
+            base, rem = divmod(K, n_ch)
+            parts, pos = [], 0
+            for ci in range(n_ch):
+                sz = base + (1 if ci < rem else 0)
+                parts.append(self._coda_rows(u[pos:pos + sz], kvs, cis, b[pos:pos + sz], t[pos:pos + sz], quick))
+                pos += sz
+            return torch.cat(parts, 0)
         if u.is_cuda and self.coda_packed and len(b) > 0 and on_triton(u):
             ts_k = _thin_sdpa_kernels()
             if ts_k is not None and all(ts_k.can_triton_thin_sdpa_cfg(u, blk.qkv.weight.dtype, C, blk.h, blk.g, blk.hd) for blk in self.coda):
                 use_q = quick and self.quick_coda_packed is not None
                 if use_q and len(b) == 1:
                     return self._coda_rows(u.repeat(2, 1), kvs, cis, b.repeat(2), t.repeat(2), quick)[:1]
-                run = (self.quick_coda_packed if torch.is_grad_enabled() else (self.quick_coda_packed_eval or self.quick_coda_packed)) if use_q else self._coda_rows_packed
+                do_ckpt = self.coda_ckpt and torch.is_grad_enabled() and not torch.compiler.is_compiling()
+                if use_q:
+                    if not torch.is_grad_enabled():
+                        run = self.quick_coda_packed_eval or self.quick_coda_packed
+                    elif do_ckpt and self.quick_coda_packed_ckpt is not None:
+                        run = self.quick_coda_packed_ckpt
+                    else:
+                        run = self.quick_coda_packed
+                else:
+                    run = self._coda_rows_packed_ckpt if do_ckpt else self._coda_rows_packed
                 return run(u, kvs, cis, b, t)
         quick = quick and self.quick_coda_rows is not None
         if quick and len(b) == 1:
@@ -901,6 +935,24 @@ class SLM(nn.Module):
             q, new, gate = blk.qkv_gate(us[None], ci)
             att = ts_k.coda_sdpa_packed(q[0].transpose(0, 1), new[0].transpose(0, 1), kv, C, at, bounds)
             us = blk.finish(us[:, None], att[:, :, None], None if gate is None else gate[0].transpose(0, 1)[:, :, None])[:, 0]
+        return torch.empty_like(us).index_copy(0, order, us)
+
+    def _coda_rows_packed_ckpt(self, u, kvs, cis, b, t):
+        """Activation-checkpointed `_coda_rows_packed`: runs index prep once and checkpoints each coda block
+        (`use_reentrant=False`) so forward saves no MLP/QKV activations and backward materializes at most 1 coda block."""
+        (B, _, T, _), C = kvs[0].shape, self.c.chunk
+        ts_k = _thin_sdpa_kernels()
+        order = (b * T + t).argsort()
+        bs, ts_pos = b[order], t[order]
+        at, bounds = ts_k.prepare_thin_sdpa_index(bs, ts_pos, B, T, C)
+        us = u[order]
+        ci = cis[ts_pos]
+        for blk, kv in zip(self.coda, kvs):
+            def _one(us_, kv_, ci_, at_, bounds_, _blk=blk):
+                q, new, gate = _blk.qkv_gate(us_[None], ci_)
+                att = ts_k.coda_sdpa_packed(q[0].transpose(0, 1), new[0].transpose(0, 1), kv_, C, at_, bounds_)
+                return _blk.finish(us_[:, None], att[:, :, None], None if gate is None else gate[0].transpose(0, 1)[:, :, None])[:, 0]
+            us = _grad_ckpt(_one, us, kv, ci, at, bounds, use_reentrant=False)
         return torch.empty_like(us).index_copy(0, order, us)
 
     def _coda_rows_packed_eval(self, u, kvs, cis, b, t):
@@ -4766,9 +4818,12 @@ class SLM(nn.Module):
             self._beyond_cg_pool = None
         if coda and self.c.coda and not whole:  # the blocks after the loop, in training (`slm.objectives`): over the held states with their keys|values
             self.quick_coda_kv = torch.compile(self._coda_kv, fullgraph=True, dynamic=dyn)
+            if len(self.coda) >= 2:
+                self.quick_coda_kv_ckpt = torch.compile(self._coda_kv_ckpt, fullgraph=True, dynamic=dyn)
             self.quick_coda_rows = torch.compile(self._coda_rows_run, fullgraph=True)  # (`_coda_rows` marks the sizes that vary)
             self.quick_coda_rows_eval = torch.compile(self._coda_rows_run_eval, fullgraph=True)  # dedicated no_grad graph (distinct fn: no grad_mode collision)
             self.quick_coda_packed = torch.compile(self._coda_rows_packed, fullgraph=True, dynamic=True)
+            self.quick_coda_packed_ckpt = torch.compile(self._coda_rows_packed_ckpt, fullgraph=True, dynamic=True)
             self.quick_coda_packed_eval = torch.compile(self._coda_rows_packed_eval, fullgraph=True, dynamic=True)
             if self.c.explore_ent:  # dedicated no_grad coda for `_ent_hard` so `quick_coda_kv` never recompiles on grad_mode
                 self.quick_coda_eval = torch.compile(self._coda, fullgraph=True, dynamic=dyn)
