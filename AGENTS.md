@@ -29,7 +29,7 @@ Training, scoring and diagnostics are `train.py`, `evaluate.py`, `hops.py`, `pro
 `tools/pm.sh resume` prints the rules in force; `tools/pm.sh show R001` gives one with the user's words. In short:
 
 - Never launch the Workflow tool without the user's explicit approval for that specific run.
-- The machine is shared with the user's other sessions: 15 GB of host RAM and one RTX 4080 (16 GB). Check `free -m`, `nvidia-smi` and `ps` before anything heavy; stay under `train.py --gpu-gb 11`; one local training at a time; compile with one worker; score on the CPU with `OMP_NUM_THREADS=4`. Details: `tools/pm.sh show environment`.
+- The machine is shared with the user's other sessions: 15 GB of host RAM and one RTX 4080 (16 GB). Check `free -m`, `nvidia-smi` and `ps` before anything heavy; stay under `train.py --gpu-gb 12` (D298); one local training at a time; compile with one worker; score on the CPU with `OMP_NUM_THREADS=4`. Details: `tools/pm.sh show environment`.
 - Colab first while a runtime is connected, the local GPU only when it is not. Never print or share the Colab connect link or its token; ask before uploading project data. Details: `tools/pm.sh show colab`.
 - Short test runs judged by the relevant probe; never call a difference noise without a measured spread (about 2 points overall, 10 or more on one task between two seeds).
 - About 1M base weights is a target to stay close to, not a cap; only base weights count. State the count when it changes.

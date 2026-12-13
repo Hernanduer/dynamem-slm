@@ -5002,7 +5002,7 @@ def test_colab_runtime_preset_and_overrides(tmp_path, capsys, monkeypatch):
     # 1. Local default vs --colab preset resolution
     ns_local = argparse.Namespace(colab=False, batch_tokens=None, grad_accum=None, lr=None, workers=None, compile_workers=None, gpu_gb=None)
     assert train.resolve_runtime(ns_local) == train.SWAP == 64
-    assert (ns_local.batch_tokens, ns_local.grad_accum, ns_local.lr, ns_local.workers, ns_local.compile_workers, ns_local.gpu_gb) == (24576, 2, 2e-3, 2, 1, 11.0)
+    assert (ns_local.batch_tokens, ns_local.grad_accum, ns_local.lr, ns_local.workers, ns_local.compile_workers, ns_local.gpu_gb) == (24576, 2, 2e-3, 2, 1, 12.0)
     assert train.word_table(default_swap=train.SWAP)[3] == 64
 
     ns_colab = argparse.Namespace(colab=True, batch_tokens=None, grad_accum=None, lr=None, workers=None, compile_workers=None, gpu_gb=None)

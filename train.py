@@ -149,8 +149,8 @@ BASE = dict(n_pre=2, dk=160, no_m=True, after_spot=True, qk_norm=True, fed_once=
 TABLE = dict(dw=80, id_dim=32)
 SWAP = 64  # fresh rows a batch, with a split table
 # Colab GPU runtime preset (the user, 28 November, D218): folded behind `--colab` so local RTX 4080 defaults stay untouched.
-# Local RTX 4080 defaults to 2 x 24,576 = 49,152 eff tok/step (-27..28% wall vs 3 x 16,384, D297) to match Colab's 49,152 tok/step.
-LOCAL_RUNTIME = dict(batch_tokens=24576, grad_accum=2, lr=2e-3, swap=SWAP, workers=2, compile_workers=1, gpu_gb=11.0)
+# Local RTX 4080 defaults to 2 x 24,576 = 49,152 eff tok/step under 12 GB cap (-27..28% wall vs 3 x 16,384, D297/D298) to match Colab's 49,152 tok/step.
+LOCAL_RUNTIME = dict(batch_tokens=24576, grad_accum=2, lr=2e-3, swap=SWAP, workers=2, compile_workers=1, gpu_gb=12.0)
 COLAB_RUNTIME = dict(batch_tokens=49152, grad_accum=1, lr=2e-3, swap=128, workers=8, compile_workers=8, gpu_gb=48.0)
 
 
@@ -636,7 +636,7 @@ def main(argv=None, carried=None):
                          "cached) for about a seventh more tokens a second. `whole`: the whole conversation pass, about ten minutes for a quarter more")
     ap.add_argument("--no-compile", dest="compile", action="store_const", const="off", help="compile nothing (on a CPU nothing is compiled anyway)")
     ap.add_argument("--gpu-gb", type=float, default=None,
-                    help="most GPU memory the run may hold (default: 11 locally, 48 with --colab); past the card's own memory training slows more than tenfold")
+                    help="most GPU memory the run may hold (default: 12 locally, 48 with --colab); past the card's own memory training slows more than tenfold")
     ap.add_argument("--no-feed", action="store_true", help="the loop does not read back the thoughts its passes say")
     ap.add_argument("--slot-weight", type=float, default=8.0, help="loss weight of a thought token in a slot after the first")
     ap.add_argument("--point", type=int, default=32,
