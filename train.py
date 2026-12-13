@@ -577,7 +577,9 @@ def main(argv=None, carried=None):
                     help="word list for a new model, one word per line (default: slm/words.txt); '' = the model reads bytes only")
     ap.add_argument("--d", type=int, default=None, help="new model: residual width d (default BASE 192)")
     ap.add_argument("--n-head", type=int, default=None, help="new model: query heads (default BASE 6; must divide d/head if head is given)")
+    ap.add_argument("--n-pre", "--pre", dest="n_pre", type=int, default=None, help="new model: prelude blocks before the loop (default BASE 2)")
     ap.add_argument("--n-loop", type=int, default=None, help="number of weight-tied loop blocks (default Config.n_loop=2; with --resume may add >= old zero-init residual layers)")
+    ap.add_argument("--coda", type=int, default=None, help="new model: coda blocks after the loop (default BASE 1)")
     ap.add_argument("--head", type=int, default=32, help="new model: width of an attention head (a multiple of 8 keeps 16-bit attention fast)")
     ap.add_argument("--near", action=argparse.BooleanOptionalAction, default=True,
                     help="from the second stage on a token also reads what the earlier tokens of its own chunk wrote to the memory (no weights; "
@@ -970,6 +972,14 @@ def main(argv=None, carried=None):
     if a.coda_kv_heads is not None:
         assert not old or a.coda_kv_heads == old.c.coda_kv_heads, f"--coda-kv-heads ({a.coda_kv_heads}) cannot change on --resume (old {old.c.coda_kv_heads})"
         cfg.coda_kv_heads = a.coda_kv_heads
+    if a.n_pre is not None:
+        assert a.n_pre >= 0, f"--n-pre ({a.n_pre}) must be >= 0"
+        assert not old or a.n_pre == old.c.n_pre, f"--n-pre ({a.n_pre}) cannot change on --resume (old {old.c.n_pre})"
+        cfg.n_pre = a.n_pre
+    if a.coda is not None:
+        assert a.coda >= 0, f"--coda ({a.coda}) must be >= 0"
+        assert not old or a.coda == old.c.coda, f"--coda ({a.coda}) cannot change on --resume (old {old.c.coda})"
+        cfg.coda = a.coda
     if a.n_loop is not None:
         assert a.n_loop >= 0, f"--n-loop ({a.n_loop}) must be >= 0"
         if old:
@@ -1219,7 +1229,7 @@ def main(argv=None, carried=None):
     if a.compile != "off" and dev == "cuda" and model.quick is None and model.conv is None:  # (a carried model is compiled already)
         model.compile_conv(workers=a.compile_workers, whole=a.compile == "whole", rows=a.compile_rows, dynamic=True if a.compile_dynamic else None, prelude=a.compile_prelude,
                            graphs=a.compile_graphs, coda=a.compile_coda)
-    if a.mlp is None and a.loop_mlp is None and a.coda_mlp is None and a.n_loop is None and a.d is None and a.n_head is None and a.coda_n_head is None and a.coda_kv_heads is None:
+    if a.mlp is None and a.loop_mlp is None and a.coda_mlp is None and a.n_pre is None and a.n_loop is None and a.coda is None and a.d is None and a.n_head is None and a.coda_n_head is None and a.coda_kv_heads is None:
         assert model.n_params() <= 1_500_000, model.n_params()  # default architecture guard (design-192: 1,400,104; explicit --mlp/--loop-mlp/--coda-mlp/--n-loop/--d may scale wider)
     print(f"{model.n_params():,} base weights, {len(tok):,} word tokens, on {dev}")
     if cfg.anchor:

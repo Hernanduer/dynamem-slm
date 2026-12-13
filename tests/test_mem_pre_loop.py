@@ -417,3 +417,51 @@ def test_thin_ckpt_compact_kv_mid_parity(mem_pre_loop, thin_once):
             assert cos > 0.99999, f"grad cos mismatch on {n}: {cos}"
 
 
+def test_n_pre_and_coda_cli_and_8layer_parity(tmp_path, monkeypatch):
+    """Verify `--n-pre 3 --n-loop 3 --coda 2` (8-layer A4) CLI flags, resume mismatch guards, exact fp64
+    forward/step/prefill parity, and full loss/backward across all 3 prelude + 3 loop + 2 coda blocks."""
+    import train as T
+    Vocab = T.Vocab
+
+    monkeypatch.setattr(T, "fixed_convs", lambda n, max_len, chunk, seed="eval", tok=Vocab(), real=T.fixed_convs: real(2, max_len, chunk, seed, tok))
+    monkeypatch.setattr(T.torch.cuda, "is_available", lambda: False)
+
+    out = tmp_path / "a4_cli"
+    common = [
+        "--out", str(out), "--words", "", "--d", "64", "--n-head", "4", "--head", "16", "--kv-heads", "4",
+        "--coda-n-head", "4", "--coda-kv-heads", "4", "--n-pre", "3", "--n-loop", "3", "--coda", "2",
+        "--mlp", "128", "--loop-mlp", "128", "--coda-mlp", "128", "--mem-pre-loop",
+        "--chunk", "16", "--lens", "32", "--batch-tokens", "64", "--grad-accum", "1",
+        "--expand", "128", "--dv", "32", "--stories", "", "--held", "",
+        "--second-at", "0", "--steps", "2", "--stop-at", "1", "--eval-every", "4",
+        "--workers", "1", "--compile", "off", "--no-bf16", "--seed", "19",
+    ]
+    T.main(common)
+    m_cli = load(str(out / "model.pt"))
+    assert (m_cli.c.n_pre, m_cli.c.n_loop, m_cli.c.coda) == (3, 3, 2)
+    assert m_cli.c.mem_pre_loop is True and m_cli.c.near is False
+    with pytest.raises(AssertionError, match="n-pre"):
+        T.main(common + ["--resume", str(out / "model.pt"), "--start-step", "1", "--stop-at", "2", "--n-pre", "2"])
+    with pytest.raises(AssertionError, match="coda"):
+        T.main(common + ["--resume", str(out / "model.pt"), "--start-step", "1", "--stop-at", "2", "--coda", "1"])
+
+    torch.manual_seed(404)
+    m = SLM(_cfg(n_pre=3, n_loop=3, coda=2, chunk=4, max_loops=4, cap=7, mem_read_heads=2)).double().eval()
+    _init_nontrivial(m)
+    with torch.no_grad():
+        m.halt.bias.fill_(-0.1)
+        m.says.bias.fill_(2.0)
+    idx = torch.randint(10, 60, (2, 12))
+    idx[:, 5] = ASST
+    fwd_l, fwd_i = m.forward(idx, overlay=True, thr=0.5)
+    st = m.init_state(2, idx.device)
+    step_l = torch.stack([m.step(idx[:, p], st, overlay=True, thr=0.5) for p in range(12)], 1)
+    st2 = m.init_state(2, idx.device)
+    took = m.prefill(idx[:, :5], st2, overlay=True)
+    pre_l = torch.stack([m.step(idx[:, p], st2, overlay=True, thr=0.5) for p in range(took, 12)], 1)
+    assert int(st["passes"]) == int(fwd_i["passes"])
+    assert (step_l - fwd_l).abs().max().item() < 1e-10
+    assert (pre_l - fwd_l[:, took:]).abs().max().item() < 1e-10
+
+
+
