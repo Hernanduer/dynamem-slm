@@ -346,3 +346,73 @@ def test_mem_pre_loop_train_cli_forces_no_near(tmp_path, monkeypatch):
     with pytest.raises(AssertionError, match="mem-pre-loop"):
         train_mod.main(common + ["--resume", str(out_dir / "model.pt"), "--start-step", "1", "--stop-at", "2", "--no-mem-pre-loop"])
 
+
+@pytest.mark.parametrize("mem_pre_loop", [True, False])
+@pytest.mark.parametrize("thin_once", [True, False])
+def test_thin_ckpt_compact_kv_mid_parity(mem_pre_loop, thin_once):
+    """D299: activation-checkpointed `_thin_blocks_ckpt` + compact `kv_mid` must match uncheckpointed
+    dense-`kv_mid` thin passes in loss, `reads` count, and every parameter gradient across both
+    `mem_pre_loop` modes and both `thin_once=True/False`."""
+    from slm.tok import ASST, BOS, END, EOT, LOAD, PAD, RES, USER
+
+    torch.manual_seed(299)
+    cfg = _cfg(chunk=8, max_loops=4, cap=6, mem_pre_loop=mem_pre_loop, near=False,
+               mem_read_heads=2, mem_gate=True, step_gate=16, step_gate_dx=True,
+               loop_mid_kv=True, fed_once=True, halt_best=True)
+    m = SLM(cfg).train()
+    m.mem.fast_crowd = True
+    m.mem.one_back = True
+    m.split = False
+    m.thin_fed = True
+    m.thin_mlp = True
+    m.thin_once = thin_once
+    m.alone_fed = 0.0  # force `_thin_go` even on tiny batch
+    _init_nontrivial(m)
+    with torch.no_grad():
+        m.reads.bias.fill_(1.0)
+        m.halt.bias.fill_(-0.5)
+
+    B, T = 2, 24
+    idx = torch.randint(40, 80, (B, T))
+    idx[:, 0] = BOS
+    idx[:, 1] = USER
+    idx[:, 6] = ASST
+    idx[:, 7] = LOAD
+    idx[:, 9] = END
+    idx[:, 10] = RES
+    idx[:, 12] = END
+    idx[:, 17] = EOT
+    idx[:, 18] = USER
+    idx[:, 21] = ASST
+    idx[:, 23] = EOT
+    weight = torch.zeros(B, T)
+    weight[:, 13:18] = 2.0
+    weight[:, 22:24] = 2.0
+    think = torch.zeros(B, T, dtype=torch.bool)
+    think[:, 12:17] = True
+    think[:, 21:23] = True
+    sheets = torch.randint(40, 80, (B, 1, 8))
+    load_at = torch.full((B, 1), 9, dtype=torch.long)
+
+    outs = {}
+    for ck in (False, True):
+        m.thin_ckpt = ck
+        m.zero_grad(set_to_none=True)
+        torch.manual_seed(42)
+        loss, st = m.loss(idx, weight, think, sheets=sheets, load_at=load_at,
+                          p_seq=0.5, p_think=1.0, regret=4.0, read_cost=1e-3)
+        loss.backward()
+        grads = {n: p.grad.detach().clone() for n, p in m.named_parameters() if p.grad is not None}
+        outs[ck] = (loss.item(), float(st["reads"]), grads)
+
+    l0, r0, g0 = outs[False]
+    l1, r1, g1 = outs[True]
+    assert abs(l0 - l1) < 1e-5, f"loss mismatch ({mem_pre_loop}, {thin_once}): {l0} vs {l1}"
+    assert abs(r0 - r1) < 1e-6, f"reads mismatch: {r0} vs {r1}"
+    assert set(g0.keys()) == set(g1.keys())
+    for n in g0:
+        if g0[n].norm() > 1e-6:
+            cos = torch.nn.functional.cosine_similarity(g0[n].flatten(), g1[n].flatten(), dim=0).item()
+            assert cos > 0.99999, f"grad cos mismatch on {n}: {cos}"
+
+
