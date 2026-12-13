@@ -149,9 +149,9 @@ BASE = dict(n_pre=2, dk=160, no_m=True, after_spot=True, qk_norm=True, fed_once=
 TABLE = dict(dw=80, id_dim=32)
 SWAP = 64  # fresh rows a batch, with a split table
 # Colab GPU runtime preset (the user, 28 November, D218): folded behind `--colab` so local RTX 4080 defaults stay untouched.
-# Local RTX 4080 defaults to 2 x 24,576 = 49,152 eff tok/step under 12 GB cap (-27..28% wall vs 3 x 16,384, D297/D298) to match Colab's 49,152 tok/step.
-LOCAL_RUNTIME = dict(batch_tokens=24576, grad_accum=2, lr=2e-3, swap=SWAP, workers=2, compile_workers=1, gpu_gb=12.0)
-COLAB_RUNTIME = dict(batch_tokens=49152, grad_accum=1, lr=2e-3, swap=128, workers=8, compile_workers=8, gpu_gb=48.0)
+# All runtimes (local RTX 4080 & Colab) match at 1 x 40,960 tok/step (grad_accum=1, swap=107, D300; exact multiple of 512..8192).
+LOCAL_RUNTIME = dict(batch_tokens=40960, grad_accum=1, lr=2e-3, swap=107, workers=2, compile_workers=1, gpu_gb=12.0)
+COLAB_RUNTIME = dict(batch_tokens=40960, grad_accum=1, lr=2e-3, swap=107, workers=8, compile_workers=8, gpu_gb=48.0)
 
 
 def resolve_runtime(a):
@@ -523,14 +523,14 @@ def main(argv=None, carried=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="runs/v0")
     ap.add_argument("--colab", action="store_true",
-                    help="Colab GPU runtime preset (D218): defaults --batch-tokens 49152, --lr 2e-3, --swap 128 (with split table), "
+                    help="Colab GPU runtime preset (D218/D300): defaults --batch-tokens 40960, --grad-accum 1, --lr 2e-3, --swap 107 (with split table), "
                          "--workers 8, --compile-workers 8, --gpu-gb 48; explicit CLI flags still override")
     ap.add_argument("--steps", type=int, default=40000,
                     help="the steps the schedule is laid out for: the first stage (capped at 14,000 by default), the second, and the rate's "
                          "fall at the end of it (D248: 14,000 + 19,846 + 6,154 = 40,000). --stop-at ends a run before it; --start-step carries one on")
-    ap.add_argument("--batch-tokens", type=int, default=None, help="tokens per micro-batch (default: 24576 locally, 49152 with --colab)")
+    ap.add_argument("--batch-tokens", type=int, default=None, help="tokens per micro-batch (default: 40960 on all runtimes, D300)")
     ap.add_argument("--grad-accum", type=int, default=None,
-                    help="micro-batches accumulated per optimizer step (default: 2 locally for 24,576 x 2 = 49,152 tokens/step, 1 with --colab)")
+                    help="micro-batches accumulated per optimizer step (default: 1 on all runtimes for 40,960 tokens/step, D300)")
     ap.add_argument("--lens", type=int, nargs="+", default=[512, 1024, 2048, 4096],
                     help="conversation lengths in tokens, one drawn per batch; multiples of the chunk size")
     ap.add_argument("--lr", type=float, default=None, help="learning rate for Muon (and AdamW unless --lr-adam is set; default: 2e-3, unscaled under --colab per D218)")
