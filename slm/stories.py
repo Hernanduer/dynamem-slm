@@ -312,10 +312,10 @@ def _split_rationale(pname, ans):
     if "\nAnswer:" in s:
         steps, _, final = s.rpartition("\nAnswer:")
         steps, final = steps.strip(), final.strip()
-        if 12 <= len(steps) <= 600 and 1 <= len(final) <= 64:
+        if 12 <= len(steps) <= 1800 and 1 <= len(final) <= 64:
             return steps, final
         return None
-    if pname == "e-SNLI" and ". " in s:
+    if pname.startswith("e-SNLI") and ". " in s:
         verdict, _, expl = s.partition(". ")
         verdict, expl = verdict.strip(), expl.strip()
         if verdict.lower() in ("yes", "no", "it does not say") and 12 <= len(expl) <= 260:
@@ -327,7 +327,7 @@ def _split_rationale(pname, ans):
         if verdict.lower() in ("yes", "no") and 12 <= len(expl) <= 320:
             return expl, verdict + "."
         return None
-    if pname == "QASC" and ". " in s:
+    if pname.startswith("QASC") and ". " in s:
         short, _, fact = s.partition(". ")
         short, fact = short.strip(), fact.strip()
         if "\n" not in short and 1 <= len(short) <= 40 and 15 <= len(fact) <= 260:

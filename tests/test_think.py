@@ -244,11 +244,17 @@ def test_stories_rationale_to_think_conversion():
     assert S._split_rationale("e-SNLI", "no. One cannot be smiling and frowning at the same time.") == (
         "One cannot be smiling and frowning at the same time.", "no."
     )
+    assert S._split_rationale("e-SNLI natural language inference & reasons", "no. One cannot be smiling and frowning at the same time.") == (
+        "One cannot be smiling and frowning at the same time.", "no."
+    )
     assert S._split_rationale(
         "StrategyQA multi-hop yes/no",
         "No. The Soviet Union provided free education to children of those who died in the later war.",
     ) == ("The Soviet Union provided free education to children of those who died in the later war.", "No.")
     assert S._split_rationale("QASC", "beads. Beads of water can be formed by clouds.") == (
+        "Beads of water can be formed by clouds.", "beads."
+    )
+    assert S._split_rationale("QASC multi-hop science MC", "beads. Beads of water can be formed by clouds.") == (
         "Beads of water can be formed by clouds.", "beads."
     )
     assert S._split_rationale("SciQ factual science QA", "Lower density. Warm air is less dense than cold air so it rises.") == (
