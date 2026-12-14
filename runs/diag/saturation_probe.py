@@ -55,7 +55,7 @@ SUBSYSTEM_ORDER = (
     "pre.attn", "pre.mlp",
     "loop.attn", "loop.mlp",
     "coda.attn", "coda.mlp",
-    "mem", "lex_ent", "pointer", "loop_ctrl", "norms", "vocab",
+    "mem", "lex_ent", "pointer", "loop_ctrl", "norms", "vocab", "vocab_in",
 )
 
 
@@ -63,6 +63,8 @@ def classify_param(name):
     """Map any SLM parameter name into a canonical subsystem bucket (1D RMSNorm scales isolated in `norms`)."""
     if name == "vocab":
         return "vocab"
+    if name == "vocab_in":
+        return "vocab_in"
     if name == "norm.w" or name.endswith((".n1.w", ".n2.w", ".norm.w", ".in_norm.w")):
         return "norms"
     if name.startswith(("word_in.", "emb.")):
@@ -147,7 +149,7 @@ def analyze_weights(model):
         g = classify_param(name)
         groups[g]["params"] += p.numel()
         if p.ndim >= 2 and min(p.shape[0], p.numel() // p.shape[0]) >= 2:
-            st = matrix_spectral_stats(p, center=(name in ("vocab", "emb.weight")))
+            st = matrix_spectral_stats(p, center=(name in ("vocab", "vocab_in", "emb.weight")))
             if st is not None:
                 st["shape"] = list(p.shape)
                 st["numel"] = p.numel()
@@ -176,7 +178,7 @@ def analyze_weights(model):
             "near_zero_pct": round(100.0 * nz, 1),
         }
 
-    out = {g: _summarize(groups[g], is_vocab=(g == "vocab")) for g in SUBSYSTEM_ORDER if g in groups}
+    out = {g: _summarize(groups[g], is_vocab=(g in ("vocab", "vocab_in"))) for g in SUBSYSTEM_ORDER if g in groups}
 
     # Attention Q / K / V / O breakout
     qkv_groups = defaultdict(lambda: {"params": 0, "mats": []})
@@ -454,8 +456,8 @@ def analyze_gradient_pressure(model, dev, prose_idx, prose_mask, reason_idx, rea
             qkv_agg[kname]["n"] += wt.numel()
         model.zero_grad(set_to_none=True)
 
-        base_taylor = sum(v["taylor"] for k, v in agg.items() if k not in ("vocab", "norms")) or 1e-12
-        base_n = sum(v["n"] for k, v in agg.items() if k not in ("vocab", "norms")) or 1
+        base_taylor = sum(v["taylor"] for k, v in agg.items() if k not in ("vocab", "vocab_in", "norms")) or 1e-12
+        base_n = sum(v["n"] for k, v in agg.items() if k not in ("vocab", "vocab_in", "norms")) or 1
         dom_out = {}
         for g in SUBSYSTEM_ORDER:
             if g not in agg:
@@ -466,7 +468,7 @@ def analyze_gradient_pressure(model, dev, prose_idx, prose_mask, reason_idx, rea
             g_rms = g_norm / math.sqrt(max(v["n"], 1))
             rel = g_norm / (w_norm + 1e-8)
             t_share = 100.0 * v["taylor"] / base_taylor
-            p_share = (100.0 * v["n"] / base_n) if g == "vocab" else base_shares.get(g, 0.0)
+            p_share = (100.0 * v["n"] / base_n) if g in ("vocab", "vocab_in") else base_shares.get(g, 0.0)
             starv = (t_share / p_share) if (p_share > 0 and g != "norms") else 0.0
             dom_out[g] = {
                 "grad_rms": round(g_rms, 6),
@@ -580,7 +582,7 @@ def print_report(rep):
         ps = gp.get(g, {}).get("starvation_idx", 0.0)
         rs = gr.get(g, {}).get("starvation_idx", 0.0)
         prms = gp.get(g, {}).get("grad_rms", 0.0)
-        flag = " <-- STARVED" if (g not in ("vocab", "norms") and max(ps, rs) >= 1.45) else (" (headroom)" if (g not in ("vocab", "norms") and 0 < max(ps, rs) <= 0.70) else "")
+        flag = " <-- STARVED" if (g not in ("vocab", "vocab_in", "norms") and max(ps, rs) >= 1.45) else (" (headroom)" if (g not in ("vocab", "vocab_in", "norms") and 0 < max(ps, rs) <= 0.70) else "")
         print(
             f"  {g:10s} {w['params']:9,d} {w['base_share_pct']:5.1f}% | "
             f"{w['erank_pct']:5.1f}% {w['srank_pct']:5.1f}% {w['top10_energy_pct']:5.1f}% | "

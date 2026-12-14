@@ -407,7 +407,7 @@ def carry_partial(opt, saved, names, saved_names=None):
                         # Allow widening MLP fc/out weights (zero-pad new neurons) or mHC lanes (fresh momentum on mhc_* only)
                         if n.startswith("mhc_") or n == "none":
                             continue
-                        if (n == "vocab" or n.endswith((".fc.weight", ".out.weight"))) and all(
+                        if (n in ("vocab", "vocab_in") or n.endswith((".fc.weight", ".out.weight"))) and all(
                             (not torch.is_tensor(v)) or (v.ndim == 0) or (
                                 v.ndim == p.ndim and all(a <= b for a, b in zip(v.shape, p.shape))
                             ) for v in st.values()
@@ -462,9 +462,12 @@ def save_swa(model, swa_sum, swa_n, folder, **extra):
     avg = {k: ((swa_sum[k] / swa_n).to(v.dtype) if v.is_floating_point() else v.detach().cpu()) for k, v in sd.items()}
     cfg = asdict(model.c)
     del cfg["id_scale"]
-    torch.save({"cfg": cfg, "model": {k: v for k, v in avg.items() if k != "vocab"}, "swa_n": swa_n, **extra}, folder / "model.pt")
+    torch.save({"cfg": cfg, "model": {k: v for k, v in avg.items() if k not in ("vocab", "vocab_in")}, "swa_n": swa_n, **extra}, folder / "model.pt")
     if model.c.words:
-        torch.save({**model.tok.to_dict(), "vectors": avg["vocab"]}, folder / "vocab.pt")
+        vdata = {**model.tok.to_dict(), "vectors": avg["vocab"]}
+        if model.c.untied_vocab:
+            vdata["vectors_in"] = avg["vocab_in"]
+        torch.save(vdata, folder / "vocab.pt")
 
 
 def wsd(step, steps, fall, floor=0.05, cosine=False):
@@ -602,6 +605,8 @@ def main(argv=None, carried=None):
                                                "November. A checkpoint keeps its own")
     ap.add_argument("--id-scale", type=float, help="new model with a name tag: its length (default `Config.id_scale`; fixed, not learned). "
                                                    "A checkpoint keeps its own")
+    ap.add_argument("--untied-vocab", action="store_true",
+                    help="new model: separate non-base input (`vocab_in`) and output (`vocab`) word idea tables (+0 base weights)")
     ap.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True,
                     help="train in 16-bit floats on a GPU (weights stay 32-bit), the memory's products and top-k included")
     ap.add_argument("--calm-cost", type=float, default=0.02, metavar="NATS",
@@ -962,10 +967,13 @@ def main(argv=None, carried=None):
     if a.colab:
         print(f"colab preset (D218): batch_tokens={a.batch_tokens} lr={a.lr:g} swap={a.swap} workers={a.workers} compile_workers={a.compile_workers} gpu_gb={a.gpu_gb:g}", flush=True)
     cfg = (replace(old.c, expand=old.c.expand if a.expand is None else a.expand, **think) if old else
-           Config(**BASE, small_emb=bool(len(tok)), expand=expand, words=len(tok), in_proj=bool(len(tok)), head=a.head, kv_heads=a.kv_heads,
+           Config(**BASE, small_emb=bool(len(tok)), expand=expand, words=len(tok), in_proj=bool(len(tok)),
+                  untied_vocab=bool(a.untied_vocab and len(tok)), head=a.head, kv_heads=a.kv_heads,
                   mlp=384 if a.mlp is None else a.mlp,
                   dw=dw, id_dim=id_dim, id_scale=id_scale,
                   lex_min_id=(tok.lex_min_id if getattr(tok, "is_unigram", False) else 0), **think))
+    if old and a.untied_vocab:
+        assert old.c.untied_vocab, "--untied-vocab cannot be added on --resume to a tied checkpoint"
     if a.d is not None:
         assert not old or a.d == old.c.d, f"--d ({a.d}) cannot change on --resume (old {old.c.d})"
         cfg.d = a.d
@@ -1323,8 +1331,8 @@ def main(argv=None, carried=None):
         print(f"swap training: {a.swap} fresh rows a batch, a in [{lo}, {hi}], " + ("the words asked for first" if a.swap_asked else "--no-swap-asked"), flush=True)
 
     hidden = [(name, p) for name, p in model.named_parameters() if MUON.fullmatch(name)]  # Muon's matrices
-    decay_np = [(name, p) for name, p in model.named_parameters() if p.ndim >= 2 and name != "vocab" and not MUON.fullmatch(name)]
-    rest_np = [(name, p) for name, p in model.named_parameters() if p.ndim < 2 or name == "vocab"]
+    decay_np = [(name, p) for name, p in model.named_parameters() if p.ndim >= 2 and name not in ("vocab", "vocab_in") and not MUON.fullmatch(name)]
+    rest_np = [(name, p) for name, p in model.named_parameters() if p.ndim < 2 or name in ("vocab", "vocab_in")]
     decay, rest = [p for _, p in decay_np], [p for _, p in rest_np]
     opt_names = [[[n for n, _ in decay_np], [n for n, _ in rest_np]], [[n for n, _ in hidden]]]
     lr_adam = a.lr if a.lr_adam is None else a.lr_adam
@@ -1627,7 +1635,13 @@ def main(argv=None, carried=None):
                 if a.compile_graphs and dev == "cuda":  # a new micro-step for the CUDA graphs: the last outputs may be written over
                     torch.compiler.cudagraph_mark_step_begin()
                 no_says = (F.pad(tid[:, 1:], (0, 1), value=0) == story_tid) if (not a.story_says and not rest and quiet) else None
-                with standing(model, plan.rows(model.vocab, model.id_scale if cfg.id_dim else None)) if a.swap else nullcontext(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
+                if a.swap:
+                    _id_sc = model.id_scale if cfg.id_dim else None
+                    _swap_ctx = standing(model, plan.rows(model.vocab, _id_sc),
+                                         plan.rows(model.vocab_in, _id_sc) if cfg.untied_vocab else None)
+                else:
+                    _swap_ctx = nullcontext()
+                with _swap_ctx, torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
                     loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
                                              write_cost=a.write_cost, thoughts=(None if ((rest or (got.get("sheet") and not got.get("thinks"))) and not a.story_says) else thoughts), p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
                                              points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,

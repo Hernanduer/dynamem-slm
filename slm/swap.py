@@ -151,12 +151,12 @@ def draw(idx, said, thoughts, sheets, load_at, words, k, lo, hi, gen, dw, asked_
 
 
 @contextmanager
-def standing(model, rows):
+def standing(model, rows, rows_in=None):
     """While this lasts, every table the model reads (`SLM.vectors`: its scoring table, its input table, the thoughts read
-    back, the loss's head) is its own rows followed by `rows`. Afterwards the model is as it was: nothing of them is a
-    parameter, a buffer or saved."""
+    back, the loss's head) is its own rows followed by `rows` (or `rows_in` for `read=True` when `untied_vocab=True`).
+    Afterwards the model is as it was: nothing of them is a parameter, a buffer or saved."""
     own = type(model).vectors
-    model.vectors = lambda: torch.cat((own(model), rows))
+    model.vectors = lambda read=False: torch.cat((own(model, read=read), rows_in if (read and rows_in is not None) else rows))
     try:
         yield
     finally:

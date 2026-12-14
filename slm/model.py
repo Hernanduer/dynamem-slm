@@ -142,6 +142,7 @@ class Config:
     words: int = 0      # word tokens, on top of the base vocabulary
     dw: int = 64        # size of a word's vector in the vocabulary table
     in_proj: bool = False  # words are read through a projection of their own, not the one that scores them
+    untied_vocab: bool = False  # separate non-base input (`vocab_in`) and output (`vocab`) word idea tables (requires in_proj)
     slots: int = 1      # tokens a pass can say as a thought (one item of a chain of thought)
     feed: bool = False  # the next pass reads back the thought a pass said
     point: int = 0      # width of the key a pass points with at a place in its attention window (0 = it cannot point)
@@ -418,7 +419,10 @@ class SLM(nn.Module):
         assert not c.id_dim or (c.words and 0 < c.id_dim < c.dw), "a name tag is part of a word's row: give words, and dw above id_dim"
         self.emb = nn.Embedding(c.vocab, c.dw if c.small_emb else c.d)
         if c.words:
-            self.vocab = nn.Parameter(torch.randn(c.words, c.dw - c.id_dim) / math.sqrt(c.dw))  # memory, not base weights; with id_dim the idea part
+            assert not c.untied_vocab or c.in_proj, "untied_vocab requires in_proj=True"
+            self.vocab = nn.Parameter(torch.randn(c.words, c.dw - c.id_dim) / math.sqrt(c.dw))  # memory, not base weights; output word ideas (or shared when tied)
+            if c.untied_vocab:
+                self.vocab_in = nn.Parameter(torch.randn(c.words, c.dw - c.id_dim) / math.sqrt(c.dw))  # memory, not base weights; input word ideas
             if c.id_dim:
                 # The name tags: made from the word list's spelling whenever the model is given one (`tok`), never saved. Their
                 # length is fixed (`Config.id_scale`): a buffer, saved with the weights and not trained, so that a checkpoint
@@ -519,7 +523,7 @@ class SLM(nn.Module):
         assert not (c.mem_pre_loop and c.near), "mem_pre_loop moves dM read/write before loop[0] and drops within-chunk near"
         depth = c.n_pre + c.coda + c.n_loop * c.max_loops
         for name, p in self.named_parameters():
-            if p.ndim == 2 and name not in ("mem.M", "passes", "vocab", "fed", "aimed", "aimed_ctx", "aim_pos.weight", "aim_span.weight", "aim_vis.weight"):
+            if p.ndim == 2 and name not in ("mem.M", "passes", "vocab", "vocab_in", "fed", "aimed", "aimed_ctx", "aim_pos.weight", "aim_span.weight", "aim_vis.weight"):
                 nn.init.normal_(p, std=0.02 / math.sqrt(2 * depth) if name.endswith(("proj.weight", "out.weight")) else 0.02)
         nn.init.zeros_(self.halt.weight)
         if c.small_emb:  # as the words' vectors start: the projection then gives both the size a full-width vector starts with
@@ -636,31 +640,34 @@ class SLM(nn.Module):
                 self.word_ids.copy_(torch.tensor([hash_id(value.hash_key(i), self.c.id_dim) for i in range(len(value))], dtype=torch.float32))
 
     def n_params(self):
-        """Base weights. The vocabulary table is memory and is not counted (nor are the name tags and their length: buffers,
+        """Base weights. The vocabulary table(s) are memory and are not counted (nor are the name tags and their length: buffers,
         made from the spelling and fixed)."""
-        return sum(p.numel() for name, p in self.named_parameters() if name != "vocab")
+        return sum(p.numel() for name, p in self.named_parameters() if name not in ("vocab", "vocab_in"))
 
-    def listed(self):
-        """The words' own vectors, (words, dw): `vocab`, or with `id_dim` each word's idea (`vocab`) followed by its name tag
-        times `id_scale`."""
+    def listed(self, read=False):
+        """The words' own vectors, (words, dw): `vocab` (or `vocab_in` when `read and untied_vocab`), or with `id_dim`
+        each word's idea followed by its name tag times `id_scale`."""
+        v = self.vocab_in if (read and self.c.untied_vocab) else self.vocab
         if not self.c.id_dim:
-            return self.vocab
-        return torch.cat((self.vocab, self.id_scale * self.word_ids.to(self.vocab.dtype)), 1)
+            return v
+        return torch.cat((v, self.id_scale * self.word_ids.to(v.dtype)), 1)
 
-    def vectors(self):
+    def vectors(self, read=False):
         """Every token's own vector with `small_emb`, (V, dw): the bytes and protocol tokens, then the words (`listed`). `table`
         is these through `word` (or `word_in`, to read them)."""
-        return torch.cat((self.emb.weight, self.listed()))
+        return torch.cat((self.emb.weight, self.listed(read=read)))
 
     _held = None  # inside `loss`: the vectors and tables of this step, made once (`table`, `_vectors`)
 
-    def _vectors(self):
+    def _vectors(self, read=False):
         """`vectors()`, made once a training step (`loss` holds them; swap training's `standing` puts its rows in them)."""
+        read = bool(read and self.c.untied_vocab)
         if self._held is None:
-            return self.vectors()
-        if "vectors" not in self._held:
-            self._held["vectors"] = self.vectors()
-        return self._held["vectors"]
+            return self.vectors(read=read)
+        key = "vectors_in" if read else "vectors"
+        if key not in self._held:
+            self._held[key] = self.vectors(read=read)
+        return self._held[key]
 
     def table(self, read=False):
         """One vector per token id: the table that scores tokens as outputs or, with `read`, the
@@ -678,15 +685,16 @@ class SLM(nn.Module):
         proj = self.word_in if read else self.word
         def build():
             if self.c.small_emb:  # bytes and protocol tokens are `dw` wide like the words, and one product projects them all.
-                return wide(proj(self._vectors()))  # 32-bit, as the table with full-width byte vectors is: the states stay 32-bit where training runs its products in 16
-            return torch.cat((self.emb.weight, proj(self.listed())))
+                return wide(proj(self._vectors(read=read)))  # 32-bit, as the table with full-width byte vectors is: the states stay 32-bit where training runs its products in 16
+            return torch.cat((self.emb.weight, proj(self.listed(read=read))))
         if self._held is not None:  # inside one training step (`loss`): built once, read by every part of the step
             if read not in self._held:
                 self._held[read] = build()
             return self._held[read]
         if self.training or torch.is_grad_enabled():
             return build()
-        stamp = [(p._version, p.data_ptr(), p.dtype) for p in (self.emb.weight, self.vocab, proj.weight) + ((self.id_scale, self.word_ids) if self.c.id_dim else ())]
+        vtab = self.vocab_in if (read and self.c.untied_vocab) else self.vocab
+        stamp = [(p._version, p.data_ptr(), p.dtype) for p in (self.emb.weight, vtab, proj.weight) + ((self.id_scale, self.word_ids) if self.c.id_dim else ())]
         if self._table.get(read, (None,))[0] != stamp:
             self._table[read] = stamp, build()
         return self._table[read][1]
@@ -2371,7 +2379,8 @@ class SLM(nn.Module):
 
     def _pre_frozen(self):
         """True iff every parameter touched by `_open` + `lex_ent` has `requires_grad == False`."""
-        if isinstance(getattr(self, "vocab", None), nn.Parameter) and self.vocab.requires_grad:
+        v_in = getattr(self, "vocab_in", None) if self.c.untied_vocab else getattr(self, "vocab", None)
+        if isinstance(v_in, nn.Parameter) and v_in.requires_grad:
             return False
         parts = (
             self.emb,
@@ -6188,6 +6197,10 @@ def grow(model, words, like=512, noise=0.5):
     state, had = model.state_dict(), model.vocab.detach()
     rare = had[-like:]
     state["vocab"] = torch.cat((had, rare.mean(0) + noise * rare.std(0) * torch.randn(len(more), had.shape[1], device=had.device)))
+    if model.c.untied_vocab:
+        had_in = model.vocab_in.detach()
+        rare_in = had_in[-like:]
+        state["vocab_in"] = torch.cat((had_in, rare_in.mean(0) + noise * rare_in.std(0) * torch.randn(len(more), had_in.shape[1], device=had_in.device)))
     out.load_state_dict(state)
     out.tok, out.mem.half = Vocab(model.tok.words + more), model.mem.half
     return out.train(model.training)
@@ -6196,11 +6209,14 @@ def grow(model, words, like=512, noise=0.5):
 def save(model, folder, **extra):
     """Write model.pt (base weights) and, for a model with word tokens, vocab.pt (the word list and
     its vectors: with `id_dim` the idea parts alone, the tags are made again from the words on load) into `folder`."""
-    weights, cfg = {k: v for k, v in model.state_dict().items() if k != "vocab"}, asdict(model.c)
+    weights, cfg = {k: v for k, v in model.state_dict().items() if k not in ("vocab", "vocab_in")}, asdict(model.c)
     del cfg["id_scale"]  # a name tag's length is the state dict's (`load`): so the code of before 19 November, and of code-sp / code-sf, loads it too
     torch.save({"cfg": cfg, "model": weights, **extra}, os.path.join(folder, "model.pt"))
     if model.c.words:
-        torch.save({**model.tok.to_dict(), "vectors": model.vocab.detach().cpu()}, os.path.join(folder, "vocab.pt"))
+        vdata = {**model.tok.to_dict(), "vectors": model.vocab.detach().cpu()}
+        if model.c.untied_vocab:
+            vdata["vectors_in"] = model.vocab_in.detach().cpu()
+        torch.save(vdata, os.path.join(folder, "vocab.pt"))
 
 
 def load(path, device="cpu"):
@@ -6214,6 +6230,8 @@ def load(path, device="cpu"):
     if model.c.words:
         vocab = torch.load(os.path.join(os.path.dirname(path), "vocab.pt"), map_location=device)
         ck["model"]["vocab"], model.tok = vocab["vectors"], Vocab.from_dict(vocab)
+        if model.c.untied_vocab:
+            ck["model"]["vocab_in"] = vocab["vectors_in"]
     model.load_state_dict(ck["model"])
     if model.c.id_dim:  # the name tag's length is the state dict's (`save` keeps it out of the cfg, as code-sp / code-sf did)
         model.c.id_scale = model.id_scale.item()
