@@ -163,6 +163,7 @@ class Config:
     # from its original). THE place of its value for a new model (train.py --id-scale overrides it). A model keeps its own in its
     # state dict (the buffer `SLM.id_scale`): the test checkpoints of code-sp / code-sf, which have no such key here, load with theirs.
     id_scale: float = 1.0
+    lex_min_id: int = 0       # lower bound for LexEntOverlay keys (0 -> VOCAB = 272 for legacy; > 272 skips Band 0 non-lex pieces in Unigram)
     # E1 (19 November, Gemini's review, D125; adopted 20 November): a position whose next token is given (the prompt, a tool's
     # result: `fed_next`) runs pass 0 and stops, whatever the gate, the curriculum or an exploration draw says, in training,
     # scoring and chat alike. Off here, as every checkpoint made before it is; a new model has it (train.py's `BASE`).
@@ -268,9 +269,10 @@ def hash_id(word, dim):
     unsigned integer n, made x_i = (n + 0.5) / 32768 - 1 (uniform in (-1, 1), exact). Nothing is subtracted. The first
     `dim` are divided by the root of the sum of their squares (summed in order, in 64-bit floats) and returned as Python
     floats; the table keeps them in 32 bits. A fresh tag of swap training is drawn the same way (`unit_tags`)."""
+    raw = word if isinstance(word, bytes) else word.encode("utf-8")
     data, j = b"", 0
     while len(data) < 2 * dim:
-        data += hashlib.blake2b(ID_SALT + word.encode("utf-8") + (b"/%d" % j if j else b""), digest_size=64).digest()
+        data += hashlib.blake2b(ID_SALT + raw + (b"/%d" % j if j else b""), digest_size=64).digest()
         j += 1
     x = [(int.from_bytes(data[2 * i:2 * i + 2], "big") + 0.5) / 32768 - 1 for i in range(dim)]
     n = math.sqrt(sum(v * v for v in x))
@@ -596,7 +598,7 @@ class SLM(nn.Module):
                 nn.init.zeros_(blk.agate.weight)
                 nn.init.constant_(blk.agate.bias, 4.0)
         if c.lex_ent:  # v14: pre-loop signed-CountSketch lexical entity overlay (made last so base weight init/RNG stay untouched, o_ent = 0.0)
-            self.lex_ent = LexEntOverlay(c.d, c.dv, K=c.lex_ent, decay=c.lex_decay)
+            self.lex_ent = LexEntOverlay(c.d, c.dv, K=c.lex_ent, decay=c.lex_decay, vocab_lo=c.lex_min_id or VOCAB)
         self._lex_active = True  # v15: set False during Stage 1 (--lex-ent-stage2) to prevent story-only drift before LONG_OOW activates
 
     @property
@@ -610,7 +612,7 @@ class SLM(nn.Module):
         if self.c.id_dim and len(value):
             assert len(value) == self.c.words, f"{len(value)} words for a table of {self.c.words}"
             with torch.no_grad():
-                self.word_ids.copy_(torch.tensor([hash_id(w, self.c.id_dim) for w in value.words], dtype=torch.float32))
+                self.word_ids.copy_(torch.tensor([hash_id(value.hash_key(i), self.c.id_dim) for i in range(len(value))], dtype=torch.float32))
 
     def n_params(self):
         """Base weights. The vocabulary table is memory and is not counted (nor are the name tags and their length: buffers,
@@ -6150,6 +6152,7 @@ def grow(model, words, like=512, noise=0.5):
     93% right at once, for 0.009 bits a character on stories (0.582 against 0.573). With 1.0,
     the rare words' own spread, random vectors score high somewhere in every context: stories
     1.35 bits a character and 58% of the questions with the words it had."""
+    assert not getattr(model.tok, "is_unigram", False), "grow() is for legacy word lists, not Unigram vocabs"
     more = [w for w in dict.fromkeys(words) if w not in model.tok]
     if not more:
         return model
@@ -6169,7 +6172,7 @@ def save(model, folder, **extra):
     del cfg["id_scale"]  # a name tag's length is the state dict's (`load`): so the code of before 19 November, and of code-sp / code-sf, loads it too
     torch.save({"cfg": cfg, "model": weights, **extra}, os.path.join(folder, "model.pt"))
     if model.c.words:
-        torch.save({"words": model.tok.words, "vectors": model.vocab.detach().cpu()}, os.path.join(folder, "vocab.pt"))
+        torch.save({**model.tok.to_dict(), "vectors": model.vocab.detach().cpu()}, os.path.join(folder, "vocab.pt"))
 
 
 def load(path, device="cpu"):
@@ -6182,7 +6185,7 @@ def load(path, device="cpu"):
     model = SLM(Config(**{k: v for k, v in ck["cfg"].items() if k in Config.__dataclass_fields__})).to(device)
     if model.c.words:
         vocab = torch.load(os.path.join(os.path.dirname(path), "vocab.pt"), map_location=device)
-        ck["model"]["vocab"], model.tok = vocab["vectors"], Vocab(vocab["words"])
+        ck["model"]["vocab"], model.tok = vocab["vectors"], Vocab.from_dict(vocab)
     model.load_state_dict(ck["model"])
     if model.c.id_dim:  # the name tag's length is the state dict's (`save` keeps it out of the cfg, as code-sp / code-sf did)
         model.c.id_scale = model.id_scale.item()

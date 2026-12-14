@@ -261,7 +261,7 @@ def request(r, text, tok, how="story"):
     x = r.random()
     if x < 0.5:
         return r.choice(plain)
-    topics = sorted({w for w in re.findall(r"[a-z]+", text.lower()) if tok.ids.get(w.encode(), 0) >= VOCAB + COMMON})
+    topics = sorted({w for w in re.findall(r"[a-z]+", text.lower()) if tok.is_topic_word(w, COMMON)})
     if not topics:
         return plain[0]
     return about[int(4 * x) % len(about)] + " and ".join(r.sample(topics, min(len(topics), r.randint(1, 3))))
@@ -496,7 +496,8 @@ class WikiSheets:
         src = next((p for p in cands if p.exists()), None)
         if src is None:
             return ()
-        vset = set(tok.words)
+        is_ug = bool(getattr(tok, "is_unigram", False))
+        vset = set(tok.plain) if is_ug else set(tok.words)
         ok_cache = {}
 
         def _def_word_ok(wd):
@@ -506,8 +507,15 @@ class WikiSheets:
             if wd in _OOV_SHORT_OK:
                 ok_cache[wd] = True
                 return True
-            ids = tok.enc(wd)
-            ok = bool(ids) and all(t >= VOCAB for t in ids)
+            if is_ug:
+                if wd in tok:
+                    ok_cache[wd] = True
+                    return True
+                ids = tok.enc(wd)
+                ok = bool(ids) and len(ids) <= 2 and all(t >= tok.lex_min_id for t in ids)
+            else:
+                ids = tok.enc(wd)
+                ok = bool(ids) and all(t >= VOCAB for t in ids)
             ok_cache[wd] = ok
             return ok
 
@@ -520,9 +528,12 @@ class WikiSheets:
             w, pos, d = parts[0].strip().lower(), parts[1].strip().lower(), parts[2].strip()
             if w in seen or not (w.isalpha() and 5 <= len(w) <= 13) or w in vset:
                 continue
-            # Require genuinely byte-spelled OOV words (no stem+ending split; D231: "spelled letter by letter")
+            # Require genuinely OOV headwords (legacy: byte-spelled letter-by-letter; Unigram: multi-token, not a single piece)
             w_ids = tok.enc(w)
-            if len(w_ids) != len(w) or any(t >= VOCAB for t in w_ids):
+            if is_ug:
+                if len(w_ids) < 2:
+                    continue
+            elif len(w_ids) != len(w) or any(t >= VOCAB for t in w_ids):
                 continue
             if not d.isascii() or _OOV_BAD_DEF.search(d) or "etc." in d.lower() or "e.g." in d.lower():
                 continue

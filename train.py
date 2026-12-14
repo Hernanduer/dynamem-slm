@@ -464,7 +464,7 @@ def save_swa(model, swa_sum, swa_n, folder, **extra):
     del cfg["id_scale"]
     torch.save({"cfg": cfg, "model": {k: v for k, v in avg.items() if k != "vocab"}, "swa_n": swa_n, **extra}, folder / "model.pt")
     if model.c.words:
-        torch.save({"words": model.tok.words, "vectors": avg["vocab"]}, folder / "vocab.pt")
+        torch.save({**model.tok.to_dict(), "vectors": avg["vocab"]}, folder / "vocab.pt")
 
 
 def wsd(step, steps, fall, floor=0.05, cosine=False):
@@ -574,7 +574,9 @@ def main(argv=None, carried=None):
     ap.add_argument("--dv", type=int, default=None, metavar="D",
                     help="overlay dM & LexEnt value dimension (default 64; 128 doubles dM & LexEnt capacity, FlashAttention-2 native with --retro-bind 128)")
     ap.add_argument("--words", default=str(HERE / "slm" / "words.txt"),
-                    help="word list for a new model, one word per line (default: slm/words.txt); '' = the model reads bytes only")
+                    help="word list or Unigram JSON vocab for a new model (default: slm/words.txt); '' = the model reads bytes only")
+    ap.add_argument("--unigram", default="",
+                    help="path to a 3-band UTF-8 Unigram JSON vocabulary (overrides --words for a fresh run)")
     ap.add_argument("--d", type=int, default=None, help="new model: residual width d (default BASE 192)")
     ap.add_argument("--n-head", type=int, default=None, help="new model: query heads (default BASE 6; must divide d/head if head is given)")
     ap.add_argument("--n-pre", "--pre", dest="n_pre", type=int, default=None, help="new model: prelude blocks before the loop (default BASE 2)")
@@ -923,13 +925,14 @@ def main(argv=None, carried=None):
         assert old and len(old.tok), "--grow adds words to a trained model with word tokens: give --resume"
         had, old = len(old.tok), grow(old, Path(a.grow).read_text().split())
         print(f"{len(old.tok) - had:,} new words, {len(old.tok):,} in all")
-    if a.add_symbols and old and len(old.tok):
+    if a.add_symbols and old and len(old.tok) and not getattr(old.tok, "is_unigram", False):
         missing = [s for s in SYMBOLS if s not in old.tok]
         if missing:
             had, old = len(old.tok), grow(old, missing)
             print(f"added {len(missing)} symbol token(s) {missing} to vocab table ({had:,} -> {len(old.tok):,}, +0 base weights)", flush=True)
-    tok = old.tok if old else Vocab(Path(a.words).read_text().split()) if a.words else Vocab()
-    if a.add_symbols and not old and len(tok):
+    vocab_src = a.unigram or a.words
+    tok = old.tok if old else Vocab.load_file(vocab_src) if vocab_src else Vocab()
+    if a.add_symbols and not old and len(tok) and not getattr(tok, "is_unigram", False):
         missing = [s for s in SYMBOLS if s not in tok]
         if missing:
             tok = Vocab(tok.words + missing)
@@ -959,7 +962,8 @@ def main(argv=None, carried=None):
     cfg = (replace(old.c, expand=old.c.expand if a.expand is None else a.expand, **think) if old else
            Config(**BASE, small_emb=bool(len(tok)), expand=expand, words=len(tok), in_proj=bool(len(tok)), head=a.head, kv_heads=a.kv_heads,
                   mlp=384 if a.mlp is None else a.mlp,
-                  dw=dw, id_dim=id_dim, id_scale=id_scale, **think))
+                  dw=dw, id_dim=id_dim, id_scale=id_scale,
+                  lex_min_id=(tok.lex_min_id if getattr(tok, "is_unigram", False) else 0), **think))
     if a.d is not None:
         assert not old or a.d == old.c.d, f"--d ({a.d}) cannot change on --resume (old {old.c.d})"
         cfg.d = a.d
@@ -1304,8 +1308,8 @@ def main(argv=None, carried=None):
         assert cfg.id_dim or lo < 1, "--swap on a table without name tags: a fresh row at a = 1 is its word's own row; give --swap-a below 1"
         assert not (dev == "cuda" and a.compile == "whole"), "--swap has not been tried with --compile whole"
         swapper = torch.Generator(device=dev)  # seeded from the run's seed and the step, batch by batch: a run carried on draws as it would have
-        fixed = None  # a list's endings ("-s", ...) and symbols ("->") are never swapped (slm.tok.ENDINGS/SYMBOLS)
-        fixed_ids = (*tok.ending, *tok.symbol)
+        fixed = None  # legacy: endings & symbols; Unigram: Band 0 (non-lex) & Band 1 (continuation subwords) are never swapped
+        fixed_ids = tok.fixed_ids()
         if fixed_ids:
             fixed = torch.zeros(len(tok), dtype=torch.bool, device=dev)
             fixed[[i - VOCAB for i in fixed_ids]] = True
@@ -1593,7 +1597,7 @@ def main(argv=None, carried=None):
                     # their scatters of -1s: a third review of the speed, item E)
                     plan = draw(idx, mask > 0, thoughts if got["thinks"] else None, sheets if len(held) else None, load_at if len(held) else None,
                                 len(tok), a.swap, lo, hi, swapper, cfg.dw - cfg.id_dim, a.swap_asked, cfg.id_dim, fixed)
-                    words = (idx >= VOCAB).sum()
+                    words = (idx >= tok.word_min_id).sum()
                     idx = plan.remap(idx)  # (the thoughts and sheets only where the draw had them: elsewhere they are all -1s and PAD, which it keeps as they are)
                     thoughts, sheets = (plan.remap(t) if had else t for t, had in ((thoughts, got["thinks"]), (sheets, len(held))))
                     tally[int(story)] += torch.stack([t.float() for t in (words.new_ones(()), plan.real.sum(), plan.eligible.sum(), words, (idx >= VOCAB + len(tok)).sum())])

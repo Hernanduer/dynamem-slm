@@ -42,15 +42,21 @@ _USER_AGENT = "slm-local-harness/1.0 (https://localhost; local research model)"
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DATA_ROOT = _REPO_ROOT / "data" if (_REPO_ROOT / "data").exists() else Path("/home/lucas/agents/slm/data")
 DEFAULT_WIKI_DB = _DATA_ROOT / "wiki/local_wiki.sqlite"
-DEFAULT_SIMPLE_WIKI = (
-    _DATA_ROOT / "mix17/train/simple_wiki-train.txt"
-    if (_DATA_ROOT / "mix17/train/simple_wiki-train.txt").exists()
-    else _DATA_ROOT / "mix10b-src/clean-simple_english_wikipedia-train.txt"
+DEFAULT_SIMPLE_WIKI = next(
+    (p for p in (
+        _DATA_ROOT / "mix18/train/simple_wiki-train.txt",
+        _DATA_ROOT / "mix17/train/simple_wiki-train.txt",
+        _DATA_ROOT / "mix10b-src/clean-simple_english_wikipedia-train.txt",
+    ) if p.exists()),
+    _DATA_ROOT / "mix18/train/simple_wiki-train.txt",
 )
-DEFAULT_FULL_WIKI = (
-    _DATA_ROOT / "mix17/train/wikipedia_en-train.txt"
-    if (_DATA_ROOT / "mix17/train/wikipedia_en-train.txt").exists()
-    else _DATA_ROOT / "mix10b-src/wikipedia_en-train.txt"
+DEFAULT_FULL_WIKI = next(
+    (p for p in (
+        _DATA_ROOT / "mix18/train/wikipedia_en-train.txt",
+        _DATA_ROOT / "mix17/train/wikipedia_en-train.txt",
+        _DATA_ROOT / "mix10b-src/wikipedia_en-train.txt",
+    ) if p.exists()),
+    _DATA_ROOT / "mix18/train/wikipedia_en-train.txt",
 )
 DEFAULT_WIKTIONARY = _DATA_ROOT / "dict/simplewiktionary/defs.tsv"
 _BAD_DICT_DEF = re.compile(
@@ -361,6 +367,29 @@ def build_index(out_db=DEFAULT_WIKI_DB, simple_path=DEFAULT_SIMPLE_WIKI, full_pa
     return len(best)
 
 
+_LOAD_STOPWORDS = frozenset(
+    "what who whom whose which where when why how "
+    "the a an is are was were be been being am "
+    "do does did have has had can could will would shall should may might must "
+    "it its this that these those i me my mine you your yours he him his she her hers "
+    "we us our ours they them their theirs "
+    "yes no not ok okay sure thanks thank hi hey hello bye please sorry "
+    "well just very really so too also here there now then "
+    "and or but if of in on at to for with by from about into out up down over under "
+    "again more some any all none both each other such only same than".split()
+)
+
+
+def is_stopword_query(query):
+    """True when `query` is a bare conversational stopword / interrogative (without an explicit `dict_`/`def_` prefix)."""
+    sl = slugify(query)
+    if not sl:
+        return True
+    if any(sl.startswith(p) and len(sl) > len(p) for p in ("dict_", "def_", "define_")):
+        return False
+    return len(sl) <= 1 or sl in _LOAD_STOPWORDS
+
+
 class LocalWikiIndex:
     """Fast read-only SQLite lookup over local Wikipedia articles (`< 5 ms` per query)."""
 
@@ -431,14 +460,18 @@ class LocalWikiIndex:
             return None
         con = self._conn()
         # 0) Explicit dictionary prefix (`dict_divide`, `def_divide`, or `define_divide`) -> Wiktionary first, else articles
+        explicit_dict = False
         for pref in ("dict_", "def_", "define_"):
             if sl.startswith(pref) and len(sl) > len(pref):
+                explicit_dict = True
                 bare = sl[len(pref):]
                 hit_d = self._lookup_dict(con, bare)
                 if hit_d is not None:
                     return hit_d
                 sl = bare
                 break
+        if not explicit_dict and (len(sl) <= 1 or sl in _LOAD_STOPWORDS):
+            return None
         # 1) Exact slug + simple singular/plural/compact variants in Wikipedia articles
         cands = [sl]
         if sl.endswith("ies") and len(sl) > 4:
@@ -463,11 +496,12 @@ class LocalWikiIndex:
             hit_d = self._lookup_dict(con, cand)
             if hit_d is not None:
                 return hit_d
-        # 3) FTS5 title search (all tokens must match; prefer shortest title & longest article)
+        # 3) FTS5 title search (all content tokens must match; reject pure-stopword phrases like "who_are_you")
         words = [w for w in re.findall(r"[a-z0-9]+", sl.replace("_", " ")) if len(w) >= 2]
-        if not words:
+        content_words = [w for w in words if w not in _LOAD_STOPWORDS]
+        if not content_words:
             return None
-        fts_q = " AND ".join(f'"{w}"' for w in words[:4])
+        fts_q = " AND ".join(f'"{w}"' for w in content_words[:4])
         try:
             rows = con.execute(
                 """

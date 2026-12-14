@@ -689,7 +689,7 @@ def test_v13_long_oow_expansion():
                                     )
                         if chunk == 256 and plen > 256:
                             checked_prompts += 1
-                            if WORDS_16K_PATH.exists() and (name in ("passage", "who", "color", "where", "world_track", "rules_branch", "every") or (name == "story_pick" and plen > 512)):
+                            if WORDS_16K_PATH.exists() and (name in ("passage", "who", "color", "where", "world_track", "rules_branch", "every") or (name == "story_pick" and not t.real_corpus)):
                                 ids = tok.enc(t.prompt + " " + t.answer)
                                 bad = [chr(b) for b in ids if 97 <= b <= 122]
                                 assert not bad, (name, bad, t.prompt[:200])

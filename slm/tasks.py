@@ -533,9 +533,15 @@ class World:
             return short
         key = id(self.tok), kind, SPLIT, SPAN
         if key not in _open:
-            many = self.tok.plain[slice(*SPAN)] if kind == "word" else [x for x in MANY[kind] if x in self.tok]
-            _open[key] = self.tok, tuple(x for x in many if len(x) > 1 and x not in STOP
-                                         and (SPLIT != "held" or held(x) and x not in TAUGHT))
+            if kind == "word":
+                many = self.tok.plain[slice(*SPAN)]
+            elif kind == "name" and getattr(self.tok, "is_unigram", False):
+                many = [x for x in MANY[kind] if x in self.tok or x.capitalize() in self.tok]
+            else:
+                many = [x for x in MANY[kind] if x in self.tok]
+            pool = tuple(x for x in many if len(x) > 1 and x not in STOP
+                         and (SPLIT != "held" or held(x) and x not in TAUGHT))
+            _open[key] = self.tok, (pool if len(pool) >= max(8, len(short)) else tuple(short))
         return _open[key][1]
 
     def things(self, n, short, pool=WORDS):
@@ -1787,10 +1793,15 @@ def columns(w, prompt, a, b, op):
 
     An earlier chain (push 6: each digit thinking the digits after it, a token a pass, nothing
     read back) did nothing for arithmetic and was taken out."""
-    sa, sb, at = str(a), str(b), prompt.index(f"{a} {op} {b}")
-    sign = place(w, prompt, at + len(sa) + 1, op)
+    sa, sb = str(a), str(b)
+    spaced_pat = f"{a} {op} {b}"
+    if spaced_pat in prompt:
+        at, op_off, b_off = prompt.index(spaced_pat), len(sa) + 1, len(sa) + 3
+    else:
+        at, op_off, b_off = prompt.index(f"{a}{op}{b}"), len(sa), len(sa) + len(op)
+    sign = place(w, prompt, at + op_off, op)
     here = lambda s, start: lambda j: place(w, prompt, start + len(s) - 1 - j, s[len(s) - 1 - j]) if j < len(s) else sign
-    answer, chains = worked(a, b, op, here(sa, at), here(sb, at + len(sa) + 3))
+    answer, chains = worked(a, b, op, here(sa, at), here(sb, at + b_off))
     for chain, k, where in chains:
         think(w, chain, k, where)
     return answer
@@ -1876,13 +1887,15 @@ def t_add(w):
     of the six kinds of `arith`): they are where arithmetic misses, and under one name with
     even / odd and comparisons the adaptive mix could not tell. All three think (`columns`)."""
     a, b = operands(w.r)
-    prompt = asked(w, f"{a} + {b}")  # asked first: the columns' places are in the question
+    expr = f"{a}+{b}" if (w.training and w.varied_body > 0.0 and w.r.random() < 0.25) else f"{a} + {b}"
+    prompt = asked(w, expr)  # asked first: the columns' places are in the question
     return prompt, say(columns(w, prompt, a, b, "+"))
 
 
 def t_sub(w):
     a, b = operands(w.r)
-    prompt = asked(w, f"{a} - {b}")
+    expr = f"{a}-{b}" if (w.training and w.varied_body > 0.0 and w.r.random() < 0.25) else f"{a} - {b}"
+    prompt = asked(w, expr)
     return prompt, say(columns(w, prompt, a, b, "-"))
 
 
@@ -1895,7 +1908,8 @@ def t_mul(w):
     while True:
         a, b = w.r.randint(2, 99), w.r.randint(2, 9)
         if aside(a, b):
-            prompt = asked(w, f"{a} * {b}")
+            expr = f"{a}*{b}" if (w.training and w.varied_body > 0.0 and w.r.random() < 0.25) else f"{a} * {b}"
+            prompt = asked(w, expr)
             return prompt, say(columns(w, prompt, a, b, "*"))
 
 
@@ -2567,13 +2581,18 @@ def passage(w, apart=None):
     if fact and len(w.tok):  # yes or no: what the question is about, (who gave it away,) what the passage says of it, and that again in the question
         def stands(at, x):  # where x stands in the prompt; of a name, its word without the <cap> before it: a pass says what it points at
             found = place(w, prompt, at, x)
-            return found and (found[1] + 1 - len(w.tok.enc(x.lower())), found[1])
+            if not found or getattr(w.tok, "is_unigram", False):
+                return found
+            return (found[1] + 1 - len(w.tok.enc(x.lower())), found[1])
         (i, at), (j, to), what, asked = src[fact], val[fact], facts[key], mention(w, 0 if fact[0] == "owner" else 1)  # ("does Tom have the ball?": the owner comes first)
         here = NOWHERE if not yes else asked is not None and stands(len(prompt) - len(w.q[2]) + asked, what)
         gave = hands[key][:-1] if fact[0] == "owner" else []
         found = [stands(start(i) + at, key)] + [QUIET] * len(gave) + [stands(start(j) + to, what), here]
         if all(found):  # (a place that is not the step's own tokens: the thoughts as they were, and no pointing)
-            steps, spots = [key.lower()] + gave + [what.lower()] * 2, found
+            if getattr(w.tok, "is_unigram", False):
+                steps, spots = [key] + gave + [what] * 2, found
+            else:
+                steps, spots = [key.lower()] + gave + [what.lower()] * 2, found
     if want_oow_pas and w.at and len(w.tok):
         # Strictly-OOW Pass-0 direct dM retrieval: avoid wasting Pass 0 on an OOW NOWHERE cue!
         pos_p, ch_p = w.at
@@ -4153,7 +4172,7 @@ def _spot_word(w, prompt, at, text, strip_cap=False):
     found = place(w, prompt, at, text)
     if not found:
         return None
-    if strip_cap and len(w.tok):
+    if strip_cap and len(w.tok) and not getattr(w.tok, "is_unigram", False):
         low = len(w.tok.enc(text.lower()))
         if found[1] - found[0] + 1 > low:
             return found[1] + 1 - low, found[1]
@@ -4251,11 +4270,11 @@ def _tier4_think_policy(w, prompt, plan, ans, cues=(), ans_anchor=None, max_plan
             for anc_item in anc_list:
                 if not anc_item:
                     continue
-                alow = anc_item.lower()
+                alow = anc_item if getattr(w.tok, "is_unigram", False) else anc_item.lower()
                 if not (1 <= len(w.tok.enc(alow)) <= SLOTS):
                     continue
-                pos_th = plan.lower().rfind(alow)
-                pos_a = ans.lower().find(alow)
+                pos_th = plan.lower().rfind(anc_item.lower())
+                pos_a = ans.lower().find(anc_item.lower())
                 if pos_th >= 0 and pos_a >= 0:
                     th_sub = plan[pos_th:pos_th + len(anc_item)]
                     a_sub = ans[pos_a:pos_a + len(anc_item)]
@@ -10083,9 +10102,9 @@ def _load_race_mc():
                 if p.exists():
                     return p
         return None
-    p_race = _find("data/mix17/train/race-train.txt", "data/mix10b-src/clean-race_reading_comprehension-train.txt", "data/mix7-src/race-train.txt")
-    p_quail = _find("data/mix17/train/quail-train.txt", "data/mix10b-src/quail-train.txt")
-    p_cosmo = _find("data/mix17/train/cosmosqa-train.txt", "data/mix10b-src/cosmosqa-train.txt")
+    p_race = _find("data/mix18/train/race-train.txt", "data/mix17/train/race-train.txt", "data/mix10b-src/clean-race_reading_comprehension-train.txt", "data/mix7-src/race-train.txt")
+    p_quail = _find("data/mix18/train/quail-train.txt", "data/mix17/train/quail-train.txt", "data/mix10b-src/quail-train.txt")
+    p_cosmo = _find("data/mix18/train/cosmosqa-train.txt", "data/mix17/train/cosmosqa-train.txt", "data/mix10b-src/cosmosqa-train.txt")
     race_d = _parse_mc_file(p_race, max_chars=2600, drop_nota_ans=False) if p_race else ()
     quail_d = _parse_mc_file(p_quail, max_chars=2600, drop_nota_ans=True) if p_quail else ()
     cosmo_d = _parse_mc_file(p_cosmo, max_chars=2600, drop_nota_ans=True) if p_cosmo else ()
@@ -11236,6 +11255,8 @@ def t_chat_mem(w):
         return k.split()[-1]
 
     def _val_low(v):
+        if getattr(w.tok, "is_unigram", False):
+            return v
         return v if (len(v) == 1 and v.isupper()) else v.lower()
 
     def _spot_key(prompt, k):
@@ -11521,6 +11542,51 @@ def t_chat_mem(w):
                         sp_q = [sp_p or NOWHERE, NOWHERE] if st_q else None
                         w.long_followups.append((q_txt, a_txt, st_q, sp_q))
                 return p1_txt, say(a1_txt)
+
+        # Episode D (training only, D306): Long-context (>512 tok) conversational dM/LexEnt recall with ZERO `<load>`!
+        # Pushes personal chat facts strictly out-of-window via natural topic Q&A filler turns so the model recalls
+        # them cleanly from dM/LexEnt with `<think>` instead of firing bogus `<load>what<end>` calls.
+        if not recall_only and w.training and w.left >= 760 and r.random() < 0.16:
+            ks = r.sample(CHAT_KEYS, 3)
+            k1, k2, k_miss = ks[0], ks[1], ks[2]
+            v1, v2 = _chat_val_for(w, k1), _chat_val_for(w, k2)
+            w.chat_facts[k1], w.chat_facts[k2] = v1, v2
+            p0 = r.choice((
+                f"Hey, please remember two things for me: my {k1} is {v1}, and my {k2} is {v2}.",
+                f"Quick note for later: my {k1} is {v1} and my {k2} is {v2}.",
+                f"Can you keep track of this? My {k1} is {v1}, and my {k2} is {v2}.",
+            ))
+            a0 = f"Got it — I'll remember your {k1} is {v1} and your {k2} is {v2}."
+            # Add enough topic Q&A filler turns to exceed 2*chunk (512+ tokens) cleanly within w.left
+            ch_d = w.at[1] if getattr(w, "at", None) else 256
+            tok_budget = min(w.left - 190, max(560, 2 * ch_d + 90))
+            used_toks = len(w.tok.enc(p0 + a0)) + 4 if len(w.tok) else len(p0 + a0)
+            fillers = list(_GENERAL_TOPICS)
+            r.shuffle(fillers)
+            for top_nm, top_desc in fillers:
+                if used_toks >= tok_budget:
+                    break
+                fq = r.choice((f"Tell me about {top_nm}.", f"What are {top_nm}?" if top_nm.endswith("s") else f"What is {top_nm}?", f"Briefly explain {top_nm}."))
+                f_cost = (len(w.tok.enc(fq + top_desc)) + 4) if len(w.tok) else len(fq + top_desc)
+                if used_toks + f_cost > w.left - 160:
+                    break
+                w.long_followups.append((fq, top_desc, [], None))
+                used_toks += f_cost
+            q1 = r.choice((f"Back at the start of our chat, what did I say my {k1} is?", f"Do you still remember my {k1}?", f"Remind me what my {k1} is."))
+            th1 = f"Checking earlier in our conversation: the user told me their {k1} is {v1}."
+            a1 = f"You told me your {k1} is {v1}."
+            w.long_followups.append((q1, a1, [], None, [], th1))
+            if r.random() < 0.70:
+                q2 = r.choice((f"And what about my {k2}?", f"What did I say my {k2} was?"))
+                th2 = f"Checking earlier in our conversation: the user told me their {k2} is {v2}."
+                a2 = f"Your {k2} is {v2}."
+                w.long_followups.append((q2, a2, [], None, [], th2))
+            elif r.random() < 0.50:
+                qm = f"Did I tell you my {k_miss}?"
+                thm = f"Checking earlier turns: the user shared {k1} and {k2}, but never mentioned their {k_miss}."
+                am = f"No, you haven't mentioned your {k_miss} yet."
+                w.long_followups.append((qm, am, [], None, [], thm))
+            return p0, say(a0)
 
         if not recall_only and not w.chat_facts and w.left >= 180 and r.random() < 0.12:
             # Natural casual greeting Turn 0 -> immediate real tell/recall follow-up (fixes Alpaca refusal on greetings!)
@@ -11911,6 +11977,96 @@ def t_chat_mem(w):
             return prompt, say(ans)
 
         if sr < 0.80:
+            # D306 (training only): Unspaced casual arithmetic (`4+4 ?`, `22/11`, `12*8`) & nested spatial containers in chat!
+            if w.training and r.random() < 0.38:
+                if r.random() < 0.50:
+                    _held_m = {(4, "+", 4), (22, "/", 11), (15, "+", 27), (84, "-", 29), (7, "*", 9)}
+                    for _ in range(12):
+                        op_u = r.choice(("+", "-", "*", "/"))
+                        if op_u == "+":
+                            ax, bx = r.randint(2, 95), r.randint(2, 95)
+                            vx = ax + bx
+                            th_u = f"{ax} + {bx} = {vx}."
+                        elif op_u == "-":
+                            ax = r.randint(12, 120)
+                            bx = r.randint(2, ax - 1)
+                            vx = ax - bx
+                            th_u = f"{ax} - {bx} = {vx}."
+                        elif op_u == "*":
+                            ax, bx = r.randint(2, 95), r.randint(2, 9)
+                            vx = ax * bx
+                            th_u = f"{ax} * {bx} = {vx}."
+                        else:
+                            bx = r.randint(2, 15)
+                            vx = r.randint(2, 15)
+                            ax = bx * vx
+                            th_u = f"Check: {vx} * {bx} = {ax}, so {ax} / {bx} = {vx}."
+                        if (ax, op_u, bx) not in _held_m:
+                            break
+                    expr = f"{ax}{op_u}{bx}" if r.random() < 0.78 else f"{ax} {op_u} {bx}"
+                    prompt = r.choice((f"{expr}", f"{expr} ?", f"{expr}?", f"what is {expr}?", f"what's {expr}?"))
+                    ans = r.choice((f"{vx}", f"{vx}.", f"{ax} {op_u} {bx} = {vx}."))
+
+                    def unspaced_math_policy(env):
+                        if env is None or not hasattr(env, "emit_think"):
+                            return ans
+                        t_start, _ = env.emit_think(th_u)
+                        if op_u in ("+", "-", "*"):
+                            _, chs = written(w, th_u, 0, ax, bx, op_u)
+                            for chain, k_t, where in chs:
+                                if where and all(where):
+                                    env.think_at_turn(t_start + k_t, chain, [(t_start + i, t_start + j) for i, j in where])
+                        elif bx <= 9:
+                            _, chs = written(w, th_u, 7, vx, bx, "*")
+                            for chain, k_t, where in chs:
+                                if where and all(where):
+                                    env.think_at_turn(t_start + k_t, chain, [(t_start + i, t_start + j) for i, j in where])
+                        fv_s = str(vx)
+                        if len(w.tok) and 1 <= len(w.tok.enc(fv_s)) <= SLOTS:
+                            pos_th = th_u.rfind(fv_s)
+                            pos_fa = ans.rfind(fv_s)
+                            if pos_th >= 0 and pos_fa >= 0:
+                                sp_th = _spot_word(w, th_u, pos_th, fv_s)
+                                pl_fa = place(w, ans, pos_fa, fv_s)
+                                if sp_th and pl_fa:
+                                    env.think([fv_s], at=pl_fa[0], spots=[(t_start + sp_th[0], t_start + sp_th[1])])
+                        return ans
+                    return prompt, unspaced_math_policy
+
+                # Nested spatial containers in natural chat (excludes held-out blue key / red box / green tote bag)
+                _sp_c = ("red", "blue", "green", "yellow", "orange", "purple", "white", "black", "silver", "brown", "pink", "gray", "gold", "teal")
+                _sp_it = ("coin", "ring", "watch", "pen", "stamp", "marble", "button", "ribbon", "ticket", "badge", "locket", "compass", "key", "dice", "pin", "clip")
+                _sp_in = ("box", "pouch", "tin", "jar", "envelope", "case", "folder", "cup", "canister", "sleeve", "wallet", "tray")
+                _sp_out = ("backpack", "suitcase", "crate", "duffel bag", "tote bag", "basket", "trunk", "locker", "drawer", "cabinet", "satchel", "cooler")
+                while True:
+                    c1, c2, c3 = r.sample(_sp_c, 3)
+                    it_n, in_n, out_n = r.choice(_sp_it), r.choice(_sp_in), r.choice(_sp_out)
+                    if not (c1 == "blue" and it_n == "key" and c2 == "red" and in_n == "box" and c3 == "green" and out_n == "tote bag"):
+                        break
+                prompt = r.choice((
+                    f"I put the {c1} {it_n} in the {c2} {in_n}, and I put the {c2} {in_n} in the {c3} {out_n}. Where is the {c1} {it_n}?",
+                    f"If I put a {c1} {it_n} inside a {c2} {in_n}, and put that {c2} {in_n} inside a {c3} {out_n}, where is the {c1} {it_n}?",
+                    f"My {c1} {it_n} is in the {c2} {in_n}, and the {c2} {in_n} is in the {c3} {out_n}. Where is the {c1} {it_n}?",
+                ))
+                th_sp = (f"Track the nesting: the {c1} {it_n} is inside the {c2} {in_n}, and the {c2} {in_n} is inside the {c3} {out_n}. "
+                         f"So the {c1} {it_n} is in the {c2} {in_n}, inside the {c3} {out_n}.")
+                ans = f"The {c1} {it_n} is in the {c2} {in_n}, which is inside the {c3} {out_n}."
+                if w.left >= 160 and r.random() < 0.70:
+                    if r.random() < 0.55:
+                        fu_p = r.choice((f"What color was the {it_n}?", f"Remind me, what color is the {it_n}?"))
+                        fu_th = f"From earlier: the {it_n} is {c1} (while the {in_n} is {c2} and the {out_n} is {c3})."
+                        fu_a = f"The {it_n} is {c1}."
+                    else:
+                        new_out = r.choice([o for o in _sp_out if o != out_n])
+                        new_c = r.choice([c for c in _sp_c if c not in (c1, c2, c3)])
+                        fu_p = f"I moved the {c2} {in_n} into the {new_c} {new_out}. Now where is the {c1} {it_n}?"
+                        fu_th = (f"The {c1} {it_n} stayed inside the {c2} {in_n}, which moved into the {new_c} {new_out}. "
+                                 f"So the {c1} {it_n} is now in the {c2} {in_n} inside the {new_c} {new_out}.")
+                        fu_a = f"Now it's in the {c2} {in_n}, inside the {new_c} {new_out}."
+                    w.long_followups.append((fu_p, fu_a, [], None, [], fu_th))
+                th_pol_sp = _tier4_think_policy(w, prompt, th_sp, ans)
+                return prompt, (th_pol_sp if th_pol_sp is not None else say(ans))
+
             # Casual multi-turn word arithmetic using proven columnar `written()` chains (60% inside `<think>` in training)!
             item = r.choice(FOODS)
             a = r.randint(6, 45)
@@ -13758,6 +13914,7 @@ class Turn:
     spots: dict = field(default_factory=dict)  # token of the answer -> the (first, last) token of the turn each pass points at
     start: int = 0    # where the answer starts in toks: after the prompt and, in a turn with tool calls, after the last result
     plain: str = ""   # the prompt with its question in its first wording and nothing added (`first`)
+    real_corpus: bool = False  # True for real-prose corpus passages (RACE/QUAIL/CosmosQA in story_pick)
 
 
 @dataclass
@@ -13774,6 +13931,7 @@ def build_turn(w, i, pos, chunk):
     w.trace, w.spots = {}, {}
     w.long_followups = []
     w._used_long = False
+    w._used_race = False
     w.at = pos, chunk  # (`t_mem_math` asks for a fact only once it has left the attention window)
     w.tidy()
     out = fn(w)
@@ -13813,7 +13971,8 @@ def build_turn(w, i, pos, chunk):
         w.seen[w.touch] = pos + len(head) + len(env.toks) + len(tail) - 1
     return Turn(KINDS.index(w.kind or name), prompt, answer, head + env.toks + tail,
                 [0] * len(head) + env.mask + [1] * len(tail), before, dict(w.fs.files),
-                [(entry, len(head) + at) for entry, at in env.loads], w.trace, spots, start, first(w, prompt) if w.q else prompt)
+                [(entry, len(head) + at) for entry, at in env.loads], w.trace, spots, start,
+                first(w, prompt) if w.q else prompt, real_corpus=bool(w._used_race))
 
 
 NARROW = 0.15  # the share of TRAINING conversations that are about a few things (`conversation`); scoring has none
@@ -14645,7 +14804,7 @@ def oov_task_conv(r, max_len, chunk, tok, oov_defs):
             sp_kw_p = _spot_ci(prompt, kw_win, core_s, core_s + len(core_t)) if core_s >= 0 else None
             sp_kw_a = _spot_ci(ans, kw_win, win_s, win_e)
             kw_tok = tuple(tok.enc(kw_win))
-            pw_tok = tuple(tok.enc(p_win.lower()))
+            pw_tok = tuple(tok.enc(p_win if getattr(tok, "is_unigram", False) else p_win.lower()))
             at_pw = _ans_at(ans, p_win)
             a_ids = tok.enc(ans)
             if not (sp_first and sp_pw and sp_wt_pr and sp_kw_p and sp_kw_a and at_pw is not None and sp_kw_a[1] < at_pw

@@ -1843,12 +1843,13 @@ class LexEntOverlay(nn.Module):
 
     A = 8
 
-    def __init__(self, d, dv, K=1024, decay=0.0):
+    def __init__(self, d, dv, K=1024, decay=0.0, vocab_lo=VOCAB):
         super().__init__()
         A = self.A
         assert K > 0 and K % A == 0 and ((K // A) & ((K // A) - 1)) == 0, \
             f"lex_ent K ({K}) must be positive, divisible by {A}, with power-of-2 block size K//{A}"
         self.K, self.dv, self.blk = K, dv, K // A
+        self.vocab_lo = int(vocab_lo)
         self.gamma = 1.0 - float(decay)
         gen = torch.Generator().manual_seed(1414)
         self.register_buffer("_h_mul1", torch.randint(1, 1 << 60, (A,), generator=gen, dtype=torch.int64) | 1, persistent=False)
@@ -1873,10 +1874,9 @@ class LexEntOverlay(nn.Module):
         nn.init.constant_(self.g_sh1.bias, -1.0)
         nn.init.zeros_(self.o_ent.weight)
 
-    @staticmethod
-    def _is_key(ids):
-        """Word tokens (>= VOCAB, incl. grow/swap IDs) and ASCII digits ('0'..'9'); excludes PAD, protocol & punctuation."""
-        return (ids >= VOCAB) | ((ids >= 48) & (ids <= 57))
+    def _is_key(self, ids):
+        """Word/lexical tokens (>= vocab_lo, incl. grow/swap IDs) and ASCII digits ('0'..'9'); excludes PAD, protocol & non-lex punct."""
+        return (ids >= self.vocab_lo) | ((ids >= 48) & (ids <= 57))
 
     @staticmethod
     def _idf(ids_bc, dtype):
@@ -2059,7 +2059,7 @@ class LexEntOverlay(nn.Module):
         lk = _lex_kernels() if (dM.is_cuda and acc == torch.float32 and not torch.is_grad_enabled()) else None
         with torch.autocast("cuda", enabled=False):
             if lk is not None:
-                out = lk.lex_ent_read_triton(id0, dM, self._h_mul1, self._h_mul2, self._h_add, self._h_off, self.blk, VOCAB)
+                out = lk.lex_ent_read_triton(id0, dM, self._h_mul1, self._h_mul2, self._h_add, self._h_off, self.blk, self.vocab_lo)
             else:
                 B, L = id0.shape
                 li0, lv0 = self._hash(id0, acc)
@@ -2085,7 +2085,7 @@ class LexEntOverlay(nn.Module):
         lk = _lex_kernels() if (dM.is_cuda and acc == torch.float32) else None
         with torch.autocast("cuda", enabled=False):
             if lk is not None:
-                out = lk.lex_ent_read_triton(id0, dM, self._h_mul1, self._h_mul2, self._h_add, self._h_off, self.blk, VOCAB)
+                out = lk.lex_ent_read_triton(id0, dM, self._h_mul1, self._h_mul2, self._h_add, self._h_off, self.blk, self.vocab_lo)
             else:
                 B = id0.shape[0]
                 li0, lv0 = self._hash(id0, acc)

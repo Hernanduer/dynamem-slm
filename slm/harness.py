@@ -78,7 +78,8 @@ class DirFS:
 
 def is_text(toks, tok):
     """Whether the tokens are plain text in vocabulary `tok`: no protocol tokens among them."""
-    return not any(255 < t < VOCAB and not (t == CAP and len(tok)) for t in toks)
+    allow_cap = bool(len(tok)) and not getattr(tok, "is_unigram", False)
+    return not any(255 < t < VOCAB and not (t == CAP and allow_cap) for t in toks)
 
 
 def execute(fs, op, args, tok=BYTES):
@@ -245,12 +246,14 @@ class WikiSetStore:
 
     def resolve(self, name):
         """Resolve `name` in order: 1) cached `SetDir`, 2) offline `LocalWikiIndex`, 3) live Wikipedia if `self.live`."""
-        from .wiki import fetch_live_wikipedia, slugify
+        from .wiki import fetch_live_wikipedia, is_stopword_query, slugify
         if name in self._mem or name in self.set_dir:
             return name
         sl = slugify(name)
         if sl and (sl in self._mem or sl in self.set_dir):
             return sl
+        if is_stopword_query(name):
+            return None
         hit = self.wiki_index.lookup(name) if self.wiki_index is not None else None
         if hit is None and self.live:
             hit = fetch_live_wikipedia(name)
@@ -362,8 +365,8 @@ class Stream:
         return guess
 
 
-def _is_word_tok(t, sym_ids=()):
-    return (t >= VOCAB and t not in sym_ids) or 65 <= t <= 90 or 97 <= t <= 122
+def _is_word_tok(t, sym_ids=(), lex_min_id=VOCAB):
+    return (t >= lex_min_id and t not in sym_ids) or 65 <= t <= 90 or 97 <= t <= 122
 
 
 def _pick_token(row, stream, temp, top_p, min_p, rep_penalty, rep_window, no_repeat_ngram, no_repeat_prior_ngram=0):
@@ -373,6 +376,7 @@ def _pick_token(row, stream, temp, top_p, min_p, rep_penalty, rep_window, no_rep
     gen = stream._think if stream._think is not None else stream.answer
     tok = getattr(stream, "tok", None)
     sym_ids = getattr(tok, "symbol", ()) if tok is not None else ()
+    lex_min_id = getattr(tok, "lex_min_id", VOCAB) if tok is not None else VOCAB
     has_prior = bool(no_repeat_prior_ngram >= 3 and len(gen) >= no_repeat_prior_ngram - 1 and getattr(stream, "prior_answers", ()))
     need_copy = (not in_call and ((rep_penalty > 1.0 and gen) or (no_repeat_ngram >= 2 and len(gen) >= no_repeat_ngram - 1) or has_prior))
     if need_copy:
@@ -390,7 +394,7 @@ def _pick_token(row, stream, temp, top_p, min_p, rep_penalty, rep_window, no_rep
             prefix = gen[-(n - 1):]
             # Block any word/letter n-gram (including short letter+punctuation loops like " D: D: D:"),
             # while leaving pure digit/symbol sequences ("2222", "1->7,2->14") and pure punctuation untouched.
-            if any(_is_word_tok(t, sym_ids) for t in prefix):
+            if any(_is_word_tok(t, sym_ids, lex_min_id) for t in prefix):
                 banned = {gen[j + n - 1] for j in range(len(gen) - n + 1) if gen[j:j + n - 1] == prefix}
                 banned = {t for t in banned if t not in (EOT, END, THINK) and t not in OPS}
                 if banned:
@@ -847,7 +851,8 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
     """
     dev = next(model.parameters()).device
     ban = torch.zeros(VOCAB + model.c.words, device=dev)
-    ban[[t for t in range(256, VOCAB) if t in HARNESS_ONLY or (t == CAP and not model.c.words)]] = float("-inf")
+    ban_cap = (not model.c.words) or getattr(model.tok, "is_unigram", False)
+    ban[[t for t in range(256, VOCAB) if t in HARNESS_ONLY or (t == CAP and ban_cap)]] = float("-inf")
     streams = list(streams)
     orig_idx = list(range(len(streams)))
     orig_each = state.get("each") if ((compact or align) and on_idle is None) else None
