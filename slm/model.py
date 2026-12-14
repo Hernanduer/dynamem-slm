@@ -327,16 +327,37 @@ def _opens(tok, res, before):
     return held(res) | ((tok == END) & ~held(before) & (before != THINK))
 
 
+def _add_stat(st, key, delta):
+    """Accumulate scalar counter (`tokens`, `passes`) in-place when already a 0-D tensor on the same device
+    so CUDA-graph captured buffer pointers stay valid across turns and `prefill()` calls."""
+    cur = st.get(key)
+    if torch.is_tensor(cur) and cur.ndim == 0 and not cur.requires_grad:
+        if torch.is_tensor(delta):
+            if cur.device == delta.device:
+                cur.add_(delta.to(cur.dtype))
+                return
+        else:
+            cur.add_(delta)
+            return
+    st[key] = cur + delta
+
+
 def given_now(tok, st):
     """`fed_next` a token a call: tok (B,), the state of `SLM.step` (it keeps the last turn and result tokens of each
     stream) -> (B,) bool, True where the next token is given."""
     turn, res = st.get("turn"), st.get("res")
     if turn is None:
         turn, res = torch.full_like(tok, PAD), torch.full_like(tok, PAD)
-    before = res
-    turn = torch.where(_isin(tok, _TURN), tok, turn)
-    res = torch.where(_isin(tok, _RESULT), tok, res)
-    st["turn"], st["res"] = turn, res
+        st["turn"], st["res"] = turn, res
+    before = res.clone()
+    new_turn = torch.where(_isin(tok, _TURN), tok, turn)
+    new_res = torch.where(_isin(tok, _RESULT), tok, res)
+    if turn.shape == new_turn.shape and turn.device == new_turn.device and not turn.requires_grad:
+        turn.copy_(new_turn)
+        res.copy_(new_res)
+    else:
+        st["turn"], st["res"] = new_turn, new_res
+        turn, res = new_turn, new_res
     return ~((turn == ASST) & ~_opens(tok, res, before))
 
 
@@ -5021,8 +5042,8 @@ class SLM(nn.Module):
             **Window.fresh(len(self.pre) + len(self.loop) + self.c.coda),  # the window's entries (slm/cache.py)
             **Pending.fresh(self.c, B, device, self.emb.weight.dtype),  # the memory's: the overlay, the key before, the chunk's writes (slm/memory.py)
             **(self.lex_ent.fresh(B, device, self.emb.weight.dtype) if self.c.lex_ent else {}),
-            "passes": 0,                                # loop passes spent on real tokens, for reporting
-            "tokens": 0,                                # real (non-padding) tokens consumed
+            "passes": torch.zeros((), dtype=torch.long, device=device),  # loop passes spent on real tokens, for reporting
+            "tokens": torch.zeros((), dtype=torch.long, device=device),  # real (non-padding) tokens consumed
         }
 
     @staticmethod
@@ -5378,7 +5399,7 @@ class SLM(nn.Module):
         return cg
 
     @torch.no_grad()
-    def step(self, tok, st, overlay=True, thr=0.5, said=None, aimed=None, head=True):
+    def step(self, tok, st, overlay=True, thr=0.5, said=None, aimed=None, head=True, pad_thoughts=True):
         """Inference: feed one token per stream (B,), get next-token logits (B, V). thr: float or (B,).
         said: a list that collects, per pass, the thoughts read back, (B, 1, slots) with -1 for none.
         aimed: the same for the places pointed at: (B, 1, 2) first and last position in the conversation.
@@ -5448,14 +5469,15 @@ class SLM(nn.Module):
                         st["near"][5] += 1
             n_go = sum(k_lst)
             if n_go == 0:
-                if c.feed and 0 < top - 1:
-                    if said is not None:
-                        said.append(torch.full((B, 1, c.slots), -1, device=tok.device))
-                    if c.point and aimed is not None:
-                        aimed.append(torch.full((B, 1, 2), -1, device=tok.device))
-                for got, had in ((said, heard), (aimed, shown)):
-                    if got is not None and len(got) > had:
-                        got += [got[-1].new_full(got[-1].shape, -1)] * (top - 1 - (len(got) - had))
+                if pad_thoughts:
+                    if c.feed and 0 < top - 1:
+                        if said is not None:
+                            said.append(torch.full((B, 1, c.slots), -1, device=tok.device))
+                        if c.point and aimed is not None:
+                            aimed.append(torch.full((B, 1, 2), -1, device=tok.device))
+                    for got, had in ((said, heard), (aimed, shown)):
+                        if got is not None and len(got) > had:
+                            got += [got[-1].new_full(got[-1].shape, -1)] * (top - 1 - (len(got) - had))
                 logits_cg = self._cg_run_stage(cg, "fin", cg["run_fin"])
                 if win.rag:
                     st["pos"] = pos_b + 1
@@ -5590,7 +5612,7 @@ class SLM(nn.Module):
             active, real = torch.ones(len(tok), 1, dtype=torch.bool, device=tok.device), (tok != PAD)[:, None]
             once = given_now(tok, st)[:, None] if c.fed_once else None  # streams whose next token is given: pass 0 alone (`Config.fed_once`)
             cut = stop_cut(thr, tok.device).reshape(-1, 1)
-            st["tokens"] = st["tokens"] + real.sum()
+            _add_stat(st, "tokens", real.sum())
             if "each" in st:
                 st["each"][:, 1] += real[:, 0]
             going = None  # the streams still running, found once a pass, after its gates (`few`; until 19 November four looks at the card a pass)
@@ -5660,10 +5682,7 @@ class SLM(nn.Module):
                 stop_f = self._halt(hf, x_new_f, xf)
                 gate_f = self.says(hf) if c.feed else None
                 real_f = real.index_select(0, few)
-                if cg_coda is not None:
-                    st["passes"].add_(real_f.sum())
-                else:
-                    st["passes"] = st["passes"] + real_f.sum()
+                _add_stat(st, "passes", real_f.sum())
                 if "each" in st:
                     st["each"][few, 0] += real_f[:, 0]
                 cut_f = cut if cut.shape[0] == 1 else cut.index_select(0, few)
@@ -5693,13 +5712,14 @@ class SLM(nn.Module):
                         lanes = lanes.index_copy(0, few, self._mhc_write(hf, x_new_f - begin_f, lf))
                     if c.pass_attn or c.infiloop:
                         phist = phist.index_copy(0, few, self._phist_push(pf, hf, delta=(x_new_f - begin_f) if c.loopback else None))
-                if c.feed and r < top - 1 and not n_go_f:
-                    if said is not None:
-                        said.append(torch.full((B, 1, c.slots), -1, device=tok.device))
-                    if c.point and aimed is not None:
-                        aimed.append(torch.full((B, 1, 2), -1, device=tok.device))
-                elif c.feed and r < top - 1:
-                    if (not must_say_f) and not any_say_f:
+                if c.feed and r < top - 1:
+                    if not n_go_f:
+                        if pad_thoughts:
+                            if said is not None:
+                                said.append(torch.full((B, 1, c.slots), -1, device=tok.device))
+                            if c.point and aimed is not None:
+                                aimed.append(torch.full((B, 1, 2), -1, device=tok.device))
+                    elif (not must_say_f) and not any_say_f:
                         if vis_prev is not None:
                             vis_prev.zero_()
                         if said is not None:
@@ -5813,10 +5833,7 @@ class SLM(nn.Module):
                 must_say = (r >= D - 1 and top > D and (not c.silent_on or r >= D - 1 + c.silent_on))
                 need_say_chk = bool(c.feed and r < top - 1 and not must_say)
                 gate = self.says(h) if (c.feed and ((r >= D - 1 and top > D) or need_say_chk)) else None
-                if cg_coda is not None:
-                    st["passes"].add_((active & real).sum())
-                else:
-                    st["passes"] = st["passes"] + (active & real).sum()
+                _add_stat(st, "passes", (active & real).sum())
                 if "each" in st:
                     st["each"][:, 0] += (active & real)[:, 0]
                 if r >= D - 1 and top > D:  # going on past the first D passes: the gate's own word, and a thought said (`onward`); padding does not
@@ -5850,53 +5867,55 @@ class SLM(nn.Module):
                             phist = self._phist_init(x_pre, h, delta0=(x_new - begin) if c.loopback else None)
                         else:
                             phist = self._phist_push(phist, h, on, delta=(x_new - begin) if c.loopback else None)
-                if c.feed and r < top - 1 and not n_go:  # every stream has stopped: no thought is read back and no place
-                    if said is not None:
-                        said.append(torch.full((B, 1, c.slots), -1, device=tok.device))
-                    if c.point and aimed is not None:
-                        aimed.append(torch.full((B, 1, 2), -1, device=tok.device))
-                elif c.feed and r < top - 1:
-                    if gate is None:
-                        gate = self.says(h)
-                    if (not must_say) and not any_say:
-                        if vis_prev is not None:
-                            vis_prev.zero_()
-                        if said is not None:
-                            said.append(torch.full((B, 1, c.slots), -1, device=tok.device))
-                        if c.point and aimed is not None:
-                            aimed.append(torch.full((B, 1, 2), -1, device=tok.device))
+                if c.feed and r < top - 1:
+                    if not n_go:  # every stream has stopped: no thought is read back and no place
+                        if pad_thoughts:
+                            if said is not None:
+                                said.append(torch.full((B, 1, c.slots), -1, device=tok.device))
+                            if c.point and aimed is not None:
+                                aimed.append(torch.full((B, 1, 2), -1, device=tok.device))
                     else:
-                        x = x + self.reread(h, table, active, said=said, feeds=feeds, gate=gate)
-                        if c.point:  # the window is the conversation as far as this pass can see: its last position is this token
-                            own = []
-                            if not kn_ready:
-                                kn_full = self._spots_kn_full(keys)
-                                kn_ready = True
-                            if c.point_mid and place_cs is None:
-                                place_cs = self._place_cs(place)
-                            vis_step = None
-                            if c.point_vis and vis_cnt is not None:
-                                if use_fast_kv and 2 * C <= 2048:
-                                    vis_step = sk_step.vis_pack_step(vis_prev, vis_cnt, None)
-                                else:
-                                    vis_step = torch.stack((vis_prev, (0.5 * vis_cnt).clamp(max=1.0)), 1)
-                            x = x + self.repoint(h, place, keys, active, aimed=own, here=win.n, place_cs=place_cs, gate=gate, kn_full=kn_full, vis_step=vis_step)
-                            if c.point_vis:
-                                if vis_prev is None:
-                                    vis_prev = torch.zeros((B, 2 * C), dtype=torch.float32, device=tok.device)
-                                    vis_cnt = torch.zeros((B, 2 * C), dtype=torch.float32, device=tok.device)
-                                o0 = own[0][:, 0]  # (B, 2) window coords, -1 for none
-                                if use_fast_kv and 2 * C <= 2048:
-                                    sk_step.vis_update_step(vis_prev, vis_cnt, o0, None)
-                                else:
-                                    pointed = o0[:, 0] >= 0
-                                    p0 = o0[:, 0:1]
-                                    p1 = torch.maximum(p0, o0[:, 1:2])
-                                    cur = (pointed[:, None] & (w_idx_vis >= p0) & (w_idx_vis <= p1)).float()
-                                    vis_prev = cur
-                                    vis_cnt = vis_cnt + cur
-                            if aimed is not None:
-                                aimed.append(torch.where(own[0] >= 0, own[0] + origin, -1))
+                        if gate is None:
+                            gate = self.says(h)
+                        if (not must_say) and not any_say:
+                            if vis_prev is not None:
+                                vis_prev.zero_()
+                            if said is not None:
+                                said.append(torch.full((B, 1, c.slots), -1, device=tok.device))
+                            if c.point and aimed is not None:
+                                aimed.append(torch.full((B, 1, 2), -1, device=tok.device))
+                        else:
+                            x = x + self.reread(h, table, active, said=said, feeds=feeds, gate=gate)
+                            if c.point:  # the window is the conversation as far as this pass can see: its last position is this token
+                                own = []
+                                if not kn_ready:
+                                    kn_full = self._spots_kn_full(keys)
+                                    kn_ready = True
+                                if c.point_mid and place_cs is None:
+                                    place_cs = self._place_cs(place)
+                                vis_step = None
+                                if c.point_vis and vis_cnt is not None:
+                                    if use_fast_kv and 2 * C <= 2048:
+                                        vis_step = sk_step.vis_pack_step(vis_prev, vis_cnt, None)
+                                    else:
+                                        vis_step = torch.stack((vis_prev, (0.5 * vis_cnt).clamp(max=1.0)), 1)
+                                x = x + self.repoint(h, place, keys, active, aimed=own, here=win.n, place_cs=place_cs, gate=gate, kn_full=kn_full, vis_step=vis_step)
+                                if c.point_vis:
+                                    if vis_prev is None:
+                                        vis_prev = torch.zeros((B, 2 * C), dtype=torch.float32, device=tok.device)
+                                        vis_cnt = torch.zeros((B, 2 * C), dtype=torch.float32, device=tok.device)
+                                    o0 = own[0][:, 0]  # (B, 2) window coords, -1 for none
+                                    if use_fast_kv and 2 * C <= 2048:
+                                        sk_step.vis_update_step(vis_prev, vis_cnt, o0, None)
+                                    else:
+                                        pointed = o0[:, 0] >= 0
+                                        p0 = o0[:, 0:1]
+                                        p1 = torch.maximum(p0, o0[:, 1:2])
+                                        cur = (pointed[:, None] & (w_idx_vis >= p0) & (w_idx_vis <= p1)).float()
+                                        vis_prev = cur
+                                        vis_cnt = vis_cnt + cur
+                                if aimed is not None:
+                                    aimed.append(torch.where(own[0] >= 0, own[0] + origin, -1))
         # Everyone has stopped, or the cap has ended it. The passes a stream did not run see its frozen state, so their keys|values
         # are filed directly, without the attention and MLP work.
         if len(self.loop):
@@ -5988,9 +6007,10 @@ class SLM(nn.Module):
                 else:
                     skv = win.held_step(b, 0) if use_fast_kv else None
                     x = blk.step(x, cis, None if use_fast_kv else win.held(b, 0), attn_mask=attn_mask, step_kv=skv)
-        for got, had in ((said, heard), (aimed, shown)):  # passes skipped because every stream had stopped said nothing: top - 1 a token
-            if got is not None and len(got) > had:
-                got += [got[-1].new_full(got[-1].shape, -1)] * (top - 1 - (len(got) - had))
+        if pad_thoughts:
+            for got, had in ((said, heard), (aimed, shown)):  # passes skipped because every stream had stopped said nothing: top - 1 a token
+                if got is not None and len(got) > had:
+                    got += [got[-1].new_full(got[-1].shape, -1)] * (top - 1 - (len(got) - had))
         if win.rag:
             st["pos"] = pos_b + 1
             pos_cpu = [p + 1 for p in pos_cpu]
@@ -6035,7 +6055,15 @@ class SLM(nn.Module):
         once, turn, res = given_run(toks, st)
         n = int(once.all(0).cumprod(0).sum())
         if n:
-            st["turn"], st["res"] = turn[:, n - 1].clone(), res[:, n - 1].clone()
+            t_end, r_end = turn[:, n - 1], res[:, n - 1]
+            cur_t, cur_r = st.get("turn"), st.get("res")
+            if (cur_t is not None and cur_r is not None
+                    and cur_t.shape == t_end.shape and cur_t.device == t_end.device
+                    and cur_r.shape == r_end.shape and cur_r.device == r_end.device):
+                cur_t.copy_(t_end)
+                cur_r.copy_(r_end)
+            else:
+                st["turn"], st["res"] = t_end.clone(), r_end.clone()
         a, C = 0, self.c.chunk
         while a < n:
             b = min(n, a + C - st["pos"] % C)
@@ -6070,7 +6098,7 @@ class SLM(nn.Module):
             here = F.rms_norm(x, x.shape[-1:])
             win.kept("place", here), win.kept("spot", self.spots(here))
         real = tok != PAD
-        st["tokens"] = st["tokens"] + real.sum()
+        _add_stat(st, "tokens", real.sum())
         if "each" in st:
             st["each"][:, 1] += real.sum(1)
         y = (x if xa is None else x + xa) + self.passes[0]
@@ -6093,7 +6121,7 @@ class SLM(nn.Module):
             c_w = self.mem.each(code, lambda part: part[..., 0, :]) if self.mem.read_h > 1 else code
             pend.file_run(h, q_w, c_w, real, pos=st["pos"])
             x = y + pend.read_run(q, code, h=h)
-        st["passes"] = st["passes"] + real.sum()  # (pass 0 of every token: the halt gate's word is not asked, `fed_once` stops them)
+        _add_stat(st, "passes", real.sum())  # (pass 0 of every token: the halt gate's word is not asked, `fed_once` stops them)
         if "each" in st:
             st["each"][:, 0] += real.sum(1)
         P = min(c.top, D + 1)  # the passes of keys|values a loop block keeps for a token (`Window`)

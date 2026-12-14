@@ -119,3 +119,55 @@ def test_chat_main_logs_json_turns_automatically(tmp_path, monkeypatch):
     assert t2["type"] == "command" and t2["input"] == "/ngram 0" and t2["output"] == "no_repeat_ngram=0"
     assert t3["type"] == "command" and t3["input"] == "/reset" and t3["output"] == "session reset"
     assert t4["type"] == "command" and t4["input"] == "/quit" and t4["output"] == "quit"
+
+
+def test_pick_token_prior_ngram_cache_and_degenerate_fallback():
+    """Cached cross-turn n-gram index + single-sync greedy ban path match naive sequential guards identically."""
+    s = Stream(MemFS())
+    # Record a prior answer via next_token(EOT)
+    s.user("q1")
+    for _ in range(len(s.forced)):
+        s.next_token(0)
+    prior_seq = [272, 273, 274, 275, 276, 277, 278, 279]
+    for tok_id in prior_seq:
+        s.next_token(tok_id)
+    s.next_token(EOT)
+    assert s.prior_answers == [prior_seq]
+
+    # Turn 2: matching 5-gram prefix [272..276] must block 277 via cached prior-ngram guard
+    s.user("q2")
+    for _ in range(len(s.forced)):
+        s.next_token(0)
+    s.answer = [272, 273, 274, 275, 276]
+    logits = torch.full((VOCAB + 16,), -10.0)
+    logits[277] = 6.0
+    logits[280] = 3.0
+    assert _pick_token(logits, s, temp=0.0, top_p=1.0, min_p=0.0, rep_penalty=1.0, rep_window=64,
+                       no_repeat_ngram=4, no_repeat_prior_ngram=6) == 280
+    cache_obj = s._prior_ng_cache
+    assert cache_obj is not None
+    # Repeated call reuses exact cached dict without rebuilding
+    assert _pick_token(logits, s, temp=0.0, top_p=1.0, min_p=0.0, rep_penalty=1.0, rep_window=64,
+                       no_repeat_ngram=4, no_repeat_prior_ngram=6) == 280
+    assert s._prior_ng_cache is cache_obj
+
+    # Direct reassignment of prior_answers invalidates cache cleanly
+    s.prior_answers = [[272, 273, 274, 275, 276, 280]]
+    assert _pick_token(logits, s, temp=0.0, top_p=1.0, min_p=0.0, rep_penalty=1.0, rep_window=64,
+                       no_repeat_ngram=4, no_repeat_prior_ngram=6) == 277
+    assert s._prior_ng_cache is not cache_obj
+
+    # Degenerate all--inf fallback: banned={275} leaves only pbanned={280} finite -> banned applies, pbanned skipped!
+    s.answer = [272, 273, 274, 275, 272, 273, 274]
+    s.prior_answers = [[274, 275, 272, 273, 274, 280]]
+    deg = torch.full((VOCAB + 16,), float("-inf"))
+    deg[275] = 5.0
+    deg[280] = 2.0
+    assert _pick_token(deg, s, temp=0.0, top_p=1.0, min_p=0.0, rep_penalty=1.0, rep_window=64,
+                       no_repeat_ngram=4, no_repeat_prior_ngram=6) == 280
+    # Same degenerate fallback under temp > 0
+    torch.manual_seed(0)
+    assert _pick_token(deg, s, temp=0.8, top_p=0.9, min_p=0.0, rep_penalty=1.0, rep_window=64,
+                       no_repeat_ngram=4, no_repeat_prior_ngram=6) == 280
+    # Caller's tensor must never be mutated in place
+    assert deg[275].item() == 5.0 and deg[280].item() == 2.0

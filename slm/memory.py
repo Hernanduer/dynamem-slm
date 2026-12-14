@@ -1266,13 +1266,33 @@ class Pending:
             out["retro_pos"] = None
         return out
 
+    @staticmethod
+    def _set_key_inplace(mem, st, q_new, code_new):
+        """Update `st['key']` in-place when shapes/device match so CUDA-graph captured buffer pointers stay valid."""
+        cur = st.get("key")
+        if (cur is not None and torch.is_tensor(cur[0])
+                and cur[0].shape == q_new.shape and cur[0].device == q_new.device):
+            if isinstance(code_new, tuple) and isinstance(cur[1], tuple) and len(cur[1]) == len(code_new):
+                if all(torch.is_tensor(a) and torch.is_tensor(b) and a.shape == b.shape and a.device == b.device
+                       for a, b in zip(cur[1], code_new)):
+                    cur[0].copy_(q_new)
+                    for a, b in zip(cur[1], code_new):
+                        a.copy_(b)
+                    return
+            elif torch.is_tensor(cur[1]) and torch.is_tensor(code_new) and cur[1].shape == code_new.shape and cur[1].device == code_new.device:
+                cur[0].copy_(q_new)
+                cur[1].copy_(code_new)
+                return
+        st["key"] = (q_new.clone(), mem.each(code_new, lambda part: part.clone()))
+
     def file(self, h, q, code, real, pos=None):
         """Pass 0: what this token writes (from h, the normed state `Overlay.query` gave; a shut gate where not `real`),
         bound to the key of the token before it and kept for the chunk's end; its own query and code q, code are the key
         of the next token's write. With `inside`, what the chunk's tokens before it would write is taken first."""
         mem, st = self.mem, self.st
         v_f, g_f = mem.record(h, real)
-        new = (*st["key"], v_f, g_f)
+        kq0, kz0 = st["key"]
+        new = (kq0, kz0, v_f, g_f)
         if self.rag:
             b_all, c_b, C = self.b_all, self.c_b, self.C
             kq_p, kz_p = new[0], new[1]
@@ -1325,18 +1345,20 @@ class Pending:
                     rb[0][b_all, c_b] = h[:, 0]
                     rb[1][b_all, c_b] = v_f[:, 0]
                     rb[2][b_all, c_b] = real[:, 0]
-            st["key"] = (q, code)
+            self._set_key_inplace(mem, st, q, code)
             return
         if self.inside:  # what the chunk's tokens so far would write, for this token to read (`Overlay.inside`)
-            self.near = mem.near_now(st["near"]) if st.get("near") else None
+            kept_n = st.get("near")
+            self.near = mem.near_now(kept_n) if (kept_n is not None and kept_n[5]) else None
             err = (new[2] if (self.dm_zero and not mem.slow) else mem.miss(new[0], new[1], new[2], st["dM"]))
-            st["near"] = mem.near_add(st.get("near"), new[1], new[3], err, self.C)
-        st["buf"].append(new)
+            st["near"] = mem.near_add(kept_n, new[1], new[3], err, self.C)
+        # Clone prev key before in-place overwrite so `st['buf']` never aliases `st['key']`.
+        st["buf"].append((kq0.clone(), mem.each(kz0, lambda part: part.clone()), v_f, g_f))
         if mem.retro_d and self.overlay:
             if not st["retro_buf"]:
                 st["retro_pos"] = pos
             st["retro_buf"].append((h, v_f, real))
-        st["key"] = (q, code)  # a sparse code stays sparse: the chunk's write then touches its few rows only
+        self._set_key_inplace(mem, st, q, code)  # keep `st['key']` buffer pointers stable for CUDA Graphs
 
     def read(self, q, code, h=None):
         """A pass's read, every stream: the overlay, and with `inside` the chunk's earlier writes -> (B, 1, d)."""
@@ -1434,7 +1456,7 @@ class Pending:
             if not st["retro_buf"]:
                 st["retro_pos"] = pos
             st["retro_buf"].append((h, v_f, real))
-        st["key"] = (q[:, -1:].clone(), mem.each(code, lambda part: part[:, -1:].clone()))
+        self._set_key_inplace(mem, st, q[:, -1:], mem.each(code, lambda part: part[:, -1:]))
 
     def read_run(self, q, code, h=None):
         """`read` for `file_run`'s run: the overlay, and with `inside` each token's chunk's writes before it -> (B, L, d)."""
@@ -1489,10 +1511,25 @@ class Pending:
                 retro, st["retro_n"] = self.mem.retro_step(h_c, v_c, r_c, cis_r, st["retro_kv"], st["retro_n"])
                 kq, kz, v, g = self.mem.join_writes((kq, kz, v, g), retro, dim=1)
             if self.mem.chunk_gamma != 1.0:
-                st["dM"] = st["dM"] * self.mem.chunk_gamma
-            st["dM"] = self.mem.consolidate(st["dM"], kq, kz, v, g)
+                if not st["dM"].requires_grad:
+                    st["dM"].mul_(self.mem.chunk_gamma)
+                else:
+                    st["dM"] = st["dM"] * self.mem.chunk_gamma
+            new_dM = self.mem.consolidate(st["dM"], kq, kz, v, g)
+            if not st["dM"].requires_grad and new_dM.shape == st["dM"].shape and new_dM.device == st["dM"].device:
+                st["dM"].copy_(new_dM)
+            else:
+                st["dM"] = new_dM
             st.pop("_dM_zero_ref", None)
-        st["buf"], st["near"] = [], None
+        st["buf"] = []
+        near = st.get("near")
+        if near is not None:
+            if not any(t.requires_grad for t in near[:5]):
+                for j in range(5):
+                    near[j].zero_()
+                near[5] = 0
+            else:
+                st["near"] = None
         if self.mem.retro_d:
             st["retro_buf"] = []
             st["retro_pos"] = None
@@ -2135,7 +2172,10 @@ class LexEntOverlay(nn.Module):
         id0 = torch.cat(toks, dim=1)
         x_chunk = torch.cat(xs, dim=1)
         id1 = torch.cat((st["lex_prev"].unsqueeze(1), id0[:, :-1]), dim=1)
-        st["lex_prev"] = id0[:, -1].clone()
+        if not st["lex_prev"].requires_grad and st["lex_prev"].shape == id0[:, -1].shape:
+            st["lex_prev"].copy_(id0[:, -1])
+        else:
+            st["lex_prev"] = id0[:, -1].clone()
         cur = (id0, id1, x_chunk)
         pend = st["lex_pend"]
         if pend is not None:
@@ -2143,6 +2183,10 @@ class LexEntOverlay(nn.Module):
             acc = st["lex_dM"].dtype
             with torch.autocast("cuda", enabled=False):
                 v0, g0_raw, v1, g1_raw = self._project_writes(p_x, acc)
-                st["lex_dM"] = self._consolidate_chunk(st["lex_dM"], p_id0, p_id1, v0, g0_raw, v1, g1_raw)
+                new_lex = self._consolidate_chunk(st["lex_dM"], p_id0, p_id1, v0, g0_raw, v1, g1_raw)
+            if not st["lex_dM"].requires_grad and new_lex.shape == st["lex_dM"].shape and new_lex.device == st["lex_dM"].device:
+                st["lex_dM"].copy_(new_lex)
+            else:
+                st["lex_dM"] = new_lex
             st["lex_has"] = True
         st["lex_pend"] = cur

@@ -12,6 +12,7 @@ Commands:
     /reset, /quit
 """
 import argparse
+from contextlib import nullcontext
 import datetime
 import json
 import os
@@ -24,7 +25,7 @@ import torch
 from slm.cache import Window
 from slm.harness import DirFS, Session, SetDir, ToolError, WikiSetStore, ingest
 from slm.model import load
-from slm.tok import SPECIAL
+from slm.tok import ASST, BOS, SPECIAL, USER
 from slm.wiki import DEFAULT_WIKI_DB, LocalWikiIndex
 
 _SESSION_RE = re.compile(r"^session_(\d+)\.json$")
@@ -92,9 +93,24 @@ def main():
                     help="offline SQLite Wikipedia index for grounded <load> lookups ('' disables)")
     ap.add_argument("--wiki-live", action="store_true",
                     help="opt-in live Wikipedia REST API fallback on local <load> miss (caches into --sets)")
+    ap.add_argument("--bf16", action="store_true",
+                    help="opt-in bf16 autocast on CUDA (native fp32 + bf16 KV cache is faster at B=1 on desktop GPUs)")
     a = ap.parse_args()
     dev = "cuda" if torch.cuda.is_available() else "cpu"
+    use_bf16 = (dev == "cuda" and a.bf16 and torch.cuda.is_bf16_supported())
     model, fs, set_dir = load(a.ckpt, dev), DirFS(a.dir), SetDir(a.sets)
+    model.requires_grad_(False)
+    if dev == "cuda":
+        # Warm Triton decode kernels (1-pass + multi-pass) once at startup so Turn 1 runs at full speed.
+        _w_ac = torch.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else nullcontext()
+        with _w_ac:
+            _wst = model.init_state(1, torch.device(dev))
+            _wt = torch.tensor([[BOS, USER, 65]], dtype=torch.long, device=dev)
+            model.prefill(_wt, _wst, overlay=True)
+            _wasst = torch.tensor([ASST], dtype=torch.long, device=dev)
+            model.step(_wasst, _wst, overlay=True, thr=0.0, pad_thoughts=False)
+            model.step(_wt[:, -1], _wst, overlay=True, thr=0.99, pad_thoughts=False)
+            del _wst, _wt, _wasst
     wiki_idx = LocalWikiIndex(a.wiki_db) if (a.wiki_db and os.path.isfile(a.wiki_db)) else None
     sets = WikiSetStore(model, set_dir, wiki_index=wiki_idx, live=a.wiki_live) if (wiki_idx is not None or a.wiki_live) else set_dir
 
@@ -109,6 +125,7 @@ def main():
         "ckpt": str(a.ckpt),
         "params": model.n_params(),
         "device": dev,
+        "bf16": use_bf16,
         "thr": a.thr,
         "temp": a.temp,
         "rep_penalty": a.rep,
@@ -131,6 +148,10 @@ def main():
                  if wiki_idx is not None else ("live wiki fallback" if a.wiki_live else "local sets only"))
     print(f"{model.n_params():,} parameters. files in {fs.root}, memory sets in {sets.root} ({wiki_desc}). "
           f"logging to {transcript.path}. /quit to leave.")
+    # Keep a single outer autocast context open across the entire REPL so cached BF16 weight projections
+    # stay alive at fixed addresses across turns (safe with persistent per-state CUDA Graphs).
+    ac_ctx = torch.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else nullcontext()
+    ac_ctx.__enter__()
     try:
         while True:
             try:
@@ -158,7 +179,7 @@ def main():
                 except (ToolError, ValueError) as e:
                     log_cmd(text, f"error: {e}", print_out=True)
             elif cmd == "/save" and arg:
-                torch.save({**sess.state, "loaded": sorted(sess.stream.loaded)}, arg)
+                torch.save({**{k: v for k, v in sess.state.items() if k != "_cg"}, "loaded": sorted(sess.stream.loaded)}, arg)
                 log_cmd(text, f"saved state -> {arg}")
             elif cmd == "/load" and arg:
                 state = torch.load(arg, map_location=dev)
@@ -248,6 +269,7 @@ def main():
                     "overlay_norm": round(norm, 4),
                 })
     finally:
+        ac_ctx.__exit__(None, None, None)
         transcript.close()
 
 

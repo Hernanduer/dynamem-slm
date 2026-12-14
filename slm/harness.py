@@ -302,6 +302,8 @@ class Stream:
         self.think_blocks, self._think = [], None
         self.events = []  # chronological turn trace: ("thought", chain, phase) | ("think", toks) | ("call", call_tuple)
         self.prior_answers = []  # completed prior assistant answers (for cross-turn loop guard)
+        self._prior_ver = 0
+        self._prior_ng_cache = None
 
     @property
     def idle(self):
@@ -331,6 +333,8 @@ class Stream:
                 self.prior_answers.append(list(self.answer))
                 if len(self.prior_answers) > 8:
                     self.prior_answers.pop(0)
+                self._prior_ver += 1
+                self._prior_ng_cache = None
             self.turn_done = True
         elif self._think is not None:
             if guess == END or len(self._think) >= self.max_think:
@@ -369,6 +373,31 @@ def _is_word_tok(t, sym_ids=(), lex_min_id=VOCAB):
     return (t >= lex_min_id and t not in sym_ids) or 65 <= t <= 90 or 97 <= t <= 122
 
 
+def _prior_ngram_index(stream, pn, sym_ids):
+    """Build (and cache per `prior_answers` state) an O(1) prefix -> blocked-next-tokens map for cross-turn n-gram guards."""
+    prior = stream.prior_answers
+    sig = (pn, getattr(stream, "_prior_ver", 0), tuple(id(p) for p in prior), tuple(len(p) for p in prior))
+    cache = getattr(stream, "_prior_ng_cache", None)
+    if cache is not None and cache[0] == sig:
+        return cache[1]
+    idx_map = {}
+    for prev in prior:
+        lim = len(prev) - pn + 1
+        if lim <= 0:
+            continue
+        for j in range(lim):
+            nxt = prev[j + pn - 1]
+            if nxt not in (EOT, END, THINK) and nxt not in OPS and not (48 <= nxt <= 57) and nxt not in sym_ids:
+                key = tuple(prev[j:j + pn - 1])
+                s = idx_map.get(key)
+                if s is None:
+                    idx_map[key] = {nxt}
+                else:
+                    s.add(nxt)
+    stream._prior_ng_cache = (sig, idx_map)
+    return idx_map
+
+
 def _pick_token(row, stream, temp, top_p, min_p, rep_penalty, rep_window, no_repeat_ngram, no_repeat_prior_ngram=0):
     """Choose the next token for one stream with optional interactive decoding guards.
     With defaults (temp=0, rep_penalty=1.0, no_repeat_ngram=0, no_repeat_prior_ngram=0) this is exact argmax."""
@@ -389,38 +418,60 @@ def _pick_token(row, stream, temp, top_p, min_p, rep_penalty, rep_window, no_rep
                 idx = torch.tensor(sorted(seen), device=row.device, dtype=torch.long)
                 vals = row[idx]
                 row[idx] = torch.where(vals > 0, vals / rep_penalty, vals * rep_penalty)
+        banned = None
         if no_repeat_ngram >= 2 and len(gen) >= no_repeat_ngram - 1:
             n = no_repeat_ngram
-            prefix = gen[-(n - 1):]
+            k = n - 1
+            prefix = gen[-k:]
             # Block any word/letter n-gram (including short letter+punctuation loops like " D: D: D:"),
             # while leaving pure digit/symbol sequences ("2222", "1->7,2->14") and pure punctuation untouched.
             if any(_is_word_tok(t, sym_ids, lex_min_id) for t in prefix):
-                banned = {gen[j + n - 1] for j in range(len(gen) - n + 1) if gen[j:j + n - 1] == prefix}
-                banned = {t for t in banned if t not in (EOT, END, THINK) and t not in OPS}
-                if banned:
-                    b_idx = torch.tensor(sorted(banned), device=row.device, dtype=torch.long)
-                    cand = row.clone()
-                    cand[b_idx] = float("-inf")
-                    if torch.isfinite(cand).any():
-                        row = cand
+                p_last = prefix[-1]
+                b_set = set()
+                for j in range(len(gen) - k):
+                    if gen[j + k - 1] == p_last and gen[j:j + k] == prefix:
+                        t = gen[j + k]
+                        if t not in (EOT, END, THINK) and t not in OPS:
+                            b_set.add(t)
+                if b_set:
+                    banned = b_set
+        pbanned = None
         if has_prior:
             pn = no_repeat_prior_ngram
             pprefix = gen[-(pn - 1):]
             # Block verbatim multi-word sentence copying from prior assistant turns (breaks induction-head lock-in
             # across turns without ever blocking short answers, digits, protocol/symbol tokens, or quoting user prompts).
             if any(_is_word_tok(t, sym_ids) for t in pprefix):
-                pbanned = set()
-                for prev in stream.prior_answers:
-                    for j in range(len(prev) - pn + 1):
-                        if prev[j:j + pn - 1] == pprefix:
-                            pbanned.add(prev[j + pn - 1])
-                pbanned = {t for t in pbanned if t not in (EOT, END, THINK) and t not in OPS and not (48 <= t <= 57) and t not in sym_ids}
-                if pbanned:
-                    b_idx = torch.tensor(sorted(pbanned), device=row.device, dtype=torch.long)
-                    cand = row.clone()
-                    cand[b_idx] = float("-inf")
-                    if torch.isfinite(cand).any():
-                        row = cand
+                pbanned = _prior_ngram_index(stream, pn, sym_ids).get(tuple(pprefix))
+        if banned or pbanned:
+            all_ban = (banned | pbanned) if (banned and pbanned) else (banned or pbanned)
+            b_idx = torch.tensor(sorted(all_ban), device=row.device, dtype=torch.long)
+            saved = row[b_idx].clone()
+            row[b_idx] = float("-inf")
+            if temp <= 0:
+                mv, mi = row.max(-1)
+                pick = int(torch.where(torch.isfinite(mv), mi, -1).item())
+                if pick >= 0:
+                    return pick
+                # Degenerate fallback: all logits became -inf under combined ban; replay sequential guards exactly.
+                row[b_idx] = saved
+                for grp in (banned, pbanned):
+                    if grp:
+                        g_idx = torch.tensor(sorted(grp), device=row.device, dtype=torch.long)
+                        g_saved = row[g_idx].clone()
+                        row[g_idx] = float("-inf")
+                        if not torch.isfinite(row).any():
+                            row[g_idx] = g_saved
+                return int(row.argmax(-1).item())
+            if not torch.isfinite(row.max()):
+                row[b_idx] = saved
+                for grp in (banned, pbanned):
+                    if grp:
+                        g_idx = torch.tensor(sorted(grp), device=row.device, dtype=torch.long)
+                        g_saved = row[g_idx].clone()
+                        row[g_idx] = float("-inf")
+                        if not torch.isfinite(row).any():
+                            row[g_idx] = g_saved
     if temp > 0:
         probs = torch.softmax(row / temp, -1)
         if min_p > 0:
@@ -533,8 +584,8 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr
         if "each" in state:
             state["each"] = state["each"].index_select(0, torch.tensor(order, dtype=torch.long, device=dev))
     base_pos = int(state["pos"])
-    tot_passes = state["passes"]
-    tot_tokens = state["tokens"]
+    tot_passes = state["passes"].clone() if torch.is_tensor(state["passes"]) else state["passes"]
+    tot_tokens = state["tokens"].clone() if torch.is_tensor(state["tokens"]) else state["tokens"]
     was_zero_all = (state.get("_dM_zero_ref") is state["dM"] and state["dM"]._version == 0)
 
     # Group sorted streams by exact prompt length.
@@ -574,7 +625,8 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr
         if delta > 0:
             rows = [prefs[order[k]][done_toks:target_len] for k in range(act_off, B)]
             toks_t = torch.tensor(rows, dtype=torch.long, device=dev)
-            p0, t0 = st_act["passes"], st_act["tokens"]
+            p0 = st_act["passes"].clone() if torch.is_tensor(st_act["passes"]) else st_act["passes"]
+            t0 = st_act["tokens"].clone() if torch.is_tensor(st_act["tokens"]) else st_act["tokens"]
             dm_before = st_act["dM"]
             lex_dm_before = st_act.get("lex_dM")
             lex_prev_before = st_act.get("lex_prev")
@@ -729,7 +781,9 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr
         # Advance `st_act` to ZERO-COPY contiguous view `[hi : B]` of master `state`!
         if cnt < n_act:
             next_st = {
-                "pos": st_act["pos"], "passes": 0, "tokens": 0,
+                "pos": st_act["pos"],
+                "passes": torch.zeros((), dtype=torch.long, device=dev),
+                "tokens": torch.zeros((), dtype=torch.long, device=dev),
                 "kv": [None if kvi is None else kvi[cnt:] for kvi in st_act["kv"]],
                 "dM": st_act["dM"][cnt:],
                 "key": _view_slice(st_act["key"], cnt, n_act),
@@ -781,8 +835,14 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr
     pos_cpu = [base_pos + lens[oi] for oi in order]
     state["pos"] = torch.tensor(pos_cpu, dtype=torch.long, device=dev)
     state["_pos_cpu"] = pos_cpu
-    state["passes"] = tot_passes
-    state["tokens"] = tot_tokens
+    if torch.is_tensor(state["passes"]):
+        state["passes"].copy_(tot_passes)
+    else:
+        state["passes"] = tot_passes
+    if torch.is_tensor(state["tokens"]):
+        state["tokens"].copy_(tot_tokens)
+    else:
+        state["tokens"] = tot_tokens
     if was_zero_all:
         state["_dM_zero_ref"] = state["dM"]
     else:
@@ -941,7 +1001,8 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
         takers = [i for i, s in enumerate(streams) if not s.forced and not s.turn_done]  # the streams that take the model's next token: queued ones need no guess
         need = bool(takers)
         some = need and not temp and len(takers) < len(streams)  # scored for those alone (a stream's guess is read only when it takes one: 19 November, build/es1)
-        logits = model.step(torch.tensor(toks, device=dev), state, overlay, thr, said, aimed, head=torch.tensor(takers, device=dev) if some else need)
+        logits = model.step(torch.tensor(toks, device=dev), state, overlay, thr, said, aimed,
+                            head=torch.tensor(takers, device=dev) if some else need, pad_thoughts=False)
         spots = torch.stack(aimed)[:, :, 0].transpose(0, 1).tolist() if aimed else None
         for i, passes in enumerate(torch.stack(said)[:, :, 0].transpose(0, 1).tolist() if said else ()):
             chain = [[t for t in item if t >= 0] for item in passes]

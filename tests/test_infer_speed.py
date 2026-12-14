@@ -569,3 +569,181 @@ def test_cuda_kv_half_and_tensor_thr_cuda_graph():
             os.environ.pop("SLM_NO_CUDA_GRAPH", None)
         else:
             os.environ["SLM_NO_CUDA_GRAPH"] = prev_env
+
+
+@torch.no_grad()
+def test_state_buffer_ptrs_stable_across_turns_and_chunks():
+    """In-place state updates across `prefill()`, `step()`, `Pending.end()`, and `LexEntOverlay.end()` must keep
+    every CUDA-Graph-keyed buffer pointer stable across multi-turn prompts and chunk boundaries, while staying
+    bit-exact (`<1e-10`) to `SLM.forward()` in fp64."""
+    torch.manual_seed(303)
+    cfg = _full_cfg(chunk=8, max_loops=3, cap=6, lex_ent=32, near=True, pre_canon=True, fed_once=True)
+    m = SLM(cfg).double().eval()
+    m.halt.bias.data.fill_(-0.1)
+    m.says.bias.data.fill_(1.5)
+
+    # 3 turns spanning 5 chunks (40 tokens total)
+    turns = [
+        [BOS, USER, 65, 66, 67, 68, 69, ASST, 97, 98, 99, 100, EOT],          # 13 toks (crosses chunk 0->1)
+        [USER, 70, 71, 72, 73, 74, 75, 76, 77, ASST, 101, 102, 103, EOT],     # 14 toks (crosses chunk 1->2->3)
+        [USER, 78, 79, 80, 81, 82, 83, 84, ASST, 104, 105, 106, EOT],         # 13 toks (crosses chunk 3->4->5)
+    ]
+    full_seq = torch.tensor([[t for tr in turns for t in tr]], dtype=torch.long)  # (1, 40)
+    fwd_logits, fwd_info = m.forward(full_seq, overlay=True, thr=0.5)
+
+    def snapshot_ptrs(st):
+        return {
+            "dM": st["dM"].data_ptr(),
+            "key_q": st["key"][0].data_ptr(),
+            "key_i": st["key"][1][0].data_ptr(),
+            "key_v": st["key"][1][1].data_ptr(),
+            "near": tuple(t.data_ptr() for t in st["near"][:5]),
+            "lex_dM": st["lex_dM"].data_ptr(),
+            "lex_prev": st["lex_prev"].data_ptr(),
+            "turn": st["turn"].data_ptr(),
+            "res": st["res"].data_ptr(),
+            "tokens": st["tokens"].data_ptr(),
+            "passes": st["passes"].data_ptr(),
+            "kv": tuple(k.data_ptr() for k in st["kv"]),
+            "place": st["place"].data_ptr(),
+            "spot": st["spot"].data_ptr(),
+            "canon": tuple(cb.data_ptr() for cb in st["canon"]),
+        }
+
+    st = m.init_state(1, torch.device("cpu"))
+    assert torch.is_tensor(st["tokens"]) and torch.is_tensor(st["passes"])
+    ptrs0 = None
+    step_logits = []
+    pos = 0
+    for tr in turns:
+        asst_i = tr.index(ASST)
+        pref_t = torch.tensor([tr[:asst_i]], dtype=torch.long)
+        took = m.prefill(pref_t, st, overlay=True)
+        assert took == asst_i
+        if ptrs0 is None:
+            ptrs0 = snapshot_ptrs(st)
+        else:
+            assert snapshot_ptrs(st) == ptrs0, "Buffer pointers changed during prefill()"
+        for t in tr[asst_i:]:
+            lg = m.step(torch.tensor([t], dtype=torch.long), st, overlay=True, thr=0.5, head=True)
+            step_logits.append((pos + asst_i if False else st["pos"] - 1, lg[0]))
+            assert snapshot_ptrs(st) == ptrs0, f"Buffer pointers changed at step pos={st['pos']}"
+        pos += len(tr)
+
+    assert int(st["passes"]) == int(fwd_info["passes"])
+    assert int(st["tokens"]) == int(fwd_info["tokens"])
+    assert torch.allclose(st["dM"], fwd_info["dM"], atol=1e-10)
+    for idx_t, lg in step_logits:
+        assert torch.allclose(lg, fwd_logits[0, idx_t], atol=1e-10), f"Logit mismatch at pos={idx_t}"
+
+
+@torch.no_grad()
+def test_pad_thoughts_false_exact_parity():
+    """`SLM.step(..., pad_thoughts=False)` skips all dummy -1 allocations on 1-pass tokens (`n_go == 0`) and
+    trailing padding on multi-pass tokens while yielding identical filtered thoughts & logits."""
+    torch.manual_seed(304)
+    cfg = _full_cfg(chunk=8, max_loops=3, cap=6, feed=True, point=8, slots=2)
+    m = SLM(cfg).double().eval()
+    m.says.bias.data.fill_(1.0)
+
+    seq = torch.tensor([[BOS, USER, 65, 66, ASST, 97, 98, 99, 100, 101]], dtype=torch.long)
+    # 1. Forced 1-pass (thr=0.0): pad_thoughts=False allocates 0 thought tensors
+    st_t, st_f = m.init_state(1, torch.device("cpu")), m.init_state(1, torch.device("cpu"))
+    for k in range(seq.shape[1]):
+        s_t, a_t, s_f, a_f = [], [], [], []
+        lt = m.step(seq[:, k], st_t, thr=0.0, said=s_t, aimed=a_t, pad_thoughts=True)
+        lf = m.step(seq[:, k], st_f, thr=0.0, said=s_f, aimed=a_f, pad_thoughts=False)
+        assert torch.equal(lt, lf)
+        assert len(s_t) == cfg.top - 1 and len(a_t) == cfg.top - 1
+        assert len(s_f) == 0 and len(a_f) == 0
+
+    # 2. Mixed/deep multi-pass (thr=0.5 with biased halt): filtered thoughts match 100%
+    m.halt.bias.data.fill_(-1.0)
+    st_t, st_f = m.init_state(1, torch.device("cpu")), m.init_state(1, torch.device("cpu"))
+    saw_thought = False
+    for k in range(seq.shape[1]):
+        s_t, a_t, s_f, a_f = [], [], [], []
+        lt = m.step(seq[:, k], st_t, thr=0.5, said=s_t, aimed=a_t, pad_thoughts=True)
+        lf = m.step(seq[:, k], st_f, thr=0.5, said=s_f, aimed=a_f, pad_thoughts=False)
+        assert torch.equal(lt, lf)
+
+        def extract(s_list, a_list):
+            if not s_list:
+                return []
+            sp = torch.stack(a_list)[:, :, 0].transpose(0, 1).tolist() if a_list else None
+            passes = torch.stack(s_list)[:, :, 0].transpose(0, 1).tolist()[0]
+            out = []
+            for r, item in enumerate(passes):
+                if item[0] >= 0:
+                    out.append(([t for t in item if t >= 0], sp[0][r] if sp else None))
+            return out
+
+        et, ef = extract(s_t, a_t), extract(s_f, a_f)
+        assert et == ef
+        if ef:
+            saw_thought = True
+            assert len(s_f) <= len(s_t)
+    assert saw_thought, "Expected at least one multi-pass thought to test parity"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.no_grad()
+def test_cuda_graph_multiturn_zero_recapture():
+    """Multi-turn interactive decoding (`Session`-style `prefill` + `step`) across 5 chunks must reuse the
+    same persistent CUDA Graph (`_cg`) across user turns and chunk boundaries once `pos >= 2*chunk`,
+    under both fp32 and outer bf16 autocast, matching eager (`SLM_NO_CUDA_GRAPH=1`)."""
+    import os
+    from contextlib import nullcontext
+
+    dev = torch.device("cuda")
+    torch.manual_seed(305)
+    cfg = _full_cfg(
+        d=128, n_head=4, kv_heads=2, mlp=256,
+        lanes=8, lane_k=4, simple_hc=True,
+        pass_attn=16, pass_attn_heads=4, loopback=True,
+        step_gate=8, step_gate_dx=True, attn_gate=True,
+        point=16, chunk=16, max_loops=4, cap=6, lex_ent=32,
+    )
+    m = SLM(cfg).float().to(dev).eval()
+    m.requires_grad_(False)
+    prompts = [
+        [BOS, USER] + list(range(65, 76)) + [ASST],   # 14 toks
+        [USER] + list(range(76, 88)) + [ASST],        # 14 toks
+        [USER] + list(range(65, 80)) + [ASST],        # 17 toks (past chunk 2 -> steady state)
+        [USER] + list(range(70, 86)) + [ASST],        # 18 toks (crosses chunk 3/4)
+        [USER] + list(range(65, 78)) + [ASST],        # 15 toks (crosses chunk 4/5)
+    ]
+
+    prev_env = os.environ.get("SLM_NO_CUDA_GRAPH")
+    try:
+        for use_bf16 in (False, True):
+            ac = torch.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else nullcontext()
+            outs = {}
+            with ac:
+                for tag, val in (("ref", "1"), ("cg", "0")):
+                    os.environ["SLM_NO_CUDA_GRAPH"] = val
+                    st = m.init_state(1, dev)
+                    lgs = []
+                    cg_ids_steady = []
+                    for ti, pr in enumerate(prompts):
+                        m.prefill(torch.tensor([pr[:-1]], dtype=torch.long, device=dev), st, overlay=True)
+                        cur = torch.tensor([pr[-1]], dtype=torch.long, device=dev)
+                        for _ in range(10):
+                            lg = m.step(cur, st, overlay=True, thr=0.5, head=True, pad_thoughts=False)
+                            lgs.append(lg.float().clone())
+                            if tag == "cg" and st["pos"] > 2 * cfg.chunk + 2:
+                                assert "_cg" in st
+                                cg_ids_steady.append(id(st["_cg"]))
+                            cur = lg.argmax(-1)
+                    outs[tag] = (torch.stack(lgs), int(st["passes"].item()), int(st["tokens"].item()), cg_ids_steady)
+            assert len(outs["cg"][3]) >= 25
+            assert len(set(outs["cg"][3])) == 1, f"CUDA Graph recaptured in steady state (bf16={use_bf16}): {len(set(outs['cg'][3]))} graphs"
+            assert outs["ref"][1] == outs["cg"][1] and outs["ref"][2] == outs["cg"][2]
+            tol = 5e-3 if use_bf16 else 5e-4
+            max_d = float((outs["ref"][0] - outs["cg"][0]).abs().max().item())
+            assert max_d < tol, f"multiturn CG mismatch (bf16={use_bf16}): max_d={max_d}"
+    finally:
+        if prev_env is None:
+            os.environ.pop("SLM_NO_CUDA_GRAPH", None)
+        else:
+            os.environ["SLM_NO_CUDA_GRAPH"] = prev_env
