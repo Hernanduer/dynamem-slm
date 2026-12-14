@@ -666,11 +666,13 @@ TRAIN_SHARE_UPDATES = {
     "norobots-train.txt": 0.60,        # was 1.30 (-0.70)
     "openhermes-train.txt": 0.40,      # was 1.30 (-0.90)
     "eli5-train.txt": 1.00,            # was 2.00 (-1.00)
-    # Invest +13.00% into rich diverse conversational assistant <think>
-    "smoltalk2_think-train.txt": 8.00, # was 4.00 (+4.00)
+    # Trim small 756-doc chat_think_natural (avoid ~111-epoch repetition over 65k steps)
+    "chat_think_natural-train.txt": 0.15,  # was 0.80 (-0.65)
+    # Invest +13.65% into rich diverse conversational assistant <think>
+    "smoltalk2_think-train.txt": 8.40,     # was 4.00 (+4.40)
 }
 TRAIN_NEW_PARTS = [
-    ("dolci_wildchat_think-train.txt", "Dolci-Think organic WildChat assistant <think> (<=512 tok)", 5.50),
+    ("dolci_wildchat_think-train.txt", "Dolci-Think organic WildChat assistant <think> (<=512 tok)", 5.75),
     ("nemotron_chat_think-train.txt", "Llama-Nemotron assistant chat & science <think> (<=512 tok)", 3.50),
 ]
 
@@ -691,11 +693,13 @@ ANNEAL_SHARE_UPDATES = {
     "norobots-train.txt": 0.50,        # was 1.30 (-0.80)
     "openhermes-train.txt": 0.35,      # was 1.20 (-0.85)
     "eli5-train.txt": 0.90,            # was 2.00 (-1.10)
-    # Invest +13.50% into rich diverse conversational assistant <think>
-    "smoltalk2_think-train.txt": 8.50, # was 4.30 (+4.20)
+    # Trim small 756-doc chat_think_natural in anneal too
+    "chat_think_natural-train.txt": 0.25,  # was 1.20 (-0.95)
+    # Invest +14.45% into rich diverse conversational assistant <think>
+    "smoltalk2_think-train.txt": 9.05,     # was 4.30 (+4.75)
 }
 ANNEAL_NEW_PARTS = [
-    ("dolci_wildchat_think-train.txt", "Dolci-Think organic WildChat assistant <think> (<=512 tok)", 5.80),
+    ("dolci_wildchat_think-train.txt", "Dolci-Think organic WildChat assistant <think> (<=512 tok)", 6.20),
     ("nemotron_chat_think-train.txt", "Llama-Nemotron assistant chat & science <think> (<=512 tok)", 3.50),
 ]
 

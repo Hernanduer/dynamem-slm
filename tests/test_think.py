@@ -536,12 +536,13 @@ def test_tier4_thought_space_causal_budget_and_eval_invariance():
 
 
 def test_max_think_default_512_and_long_prompt_pointers_survive():
-    """D290 + E256: interactive `Stream` defaults to `max_think=512, max_gen=640` (`Session` `512/768`), and
+    """D290 + E256 + D306: interactive `Stream` defaults to `max_think=512, max_gen=1024` (`Session` `512/1280`)
+    so 350-512 tok assistant `<think>` blocks still leave 512-768 tok for the final reply, and
     `build_turn` preserves in-<think> pointers across prompts longer than legacy `ROOM=120` when `chunk=512`."""
     from slm.tok import SYMBOLS
 
     s = Stream(MemFS())
-    assert s.max_think == 512 and s.max_gen == 640
+    assert s.max_think == 512 and s.max_gen == 1024
 
     tok = Vocab(open("runs/diag/words/16384-mix10b.txt").read().split() + list(SYMBOLS))
     old_reach, old_varied = T.REACH, T.VARIED

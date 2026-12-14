@@ -86,6 +86,8 @@ def main():
     ap.add_argument("--ngram", "--no-repeat-ngram", dest="ngram", type=int, default=4, help="block repeated word n-grams in an answer (0 disables)")
     ap.add_argument("--prior-ngram", "--no-repeat-prior-ngram", dest="prior_ngram", type=int, default=6,
                     help="block verbatim n-grams copied from prior assistant turns (0 disables)")
+    ap.add_argument("--max-gen", type=int, default=1280, help="max generated tokens per turn including <think>")
+    ap.add_argument("--max-think", type=int, default=512, help="max tokens inside a <think> block before auto-closing")
     ap.add_argument("--wiki-db", default=str(DEFAULT_WIKI_DB),
                     help="offline SQLite Wikipedia index for grounded <load> lookups ('' disables)")
     ap.add_argument("--wiki-live", action="store_true",
@@ -98,6 +100,7 @@ def main():
 
     def make_sess(state=None):
         return Session(model, fs, sets, state=state, thr=a.thr, temp=a.temp,
+                       max_gen=a.max_gen, max_think=a.max_think,
                        top_p=a.top_p, min_p=a.min_p, rep_penalty=a.rep, no_repeat_ngram=a.ngram,
                        no_repeat_prior_ngram=a.prior_ngram)
 
