@@ -772,9 +772,11 @@ def main(argv=None, carried=None):
     ap.add_argument("--ponder-calm", type=float, metavar="BETA",
                     help="U1-H: PonderNet price (nats/pass) on calm/open-text tokens (task halt untouched); default 0.005 when --explore-ent > 0 on a new model, else 0 (off)")
     ap.add_argument("--explore-ent", type=float, metavar="SHARE",
-                    help="U1-H: on open-text batches, force the top SHARE highest pass-0 entropy H(p0) tokens through passes 1..2")
+                    help="U1-H: on open-text batches, force the top SHARE highest pass-0 entropy H(p0) tokens through passes 1..HARD_PASSES")
     ap.add_argument("--explore-rand", type=float, metavar="SHARE",
-                    help="U1-H: on open-text batches, also force SHARE of remaining tokens through passes 1..2 for easy-token gate calibration")
+                    help="U1-H: on open-text batches, also force SHARE of remaining tokens through passes 1..HARD_PASSES for easy-token gate calibration")
+    ap.add_argument("--hard-passes", type=int, default=SLM.HARD_PASSES, metavar="N",
+                    help="U1-H: forced extra passes (1..N) for uncertain/random open-text exploration tokens (default 1, D307; 2 = legacy)")
     ap.add_argument("--pass0-full", choices=("stories", "calm"),
                     help="U1-H: pass 0 keeps its full token loss weight on calm tokens when going past pass 0")
     ap.add_argument("--calm-later", type=float, metavar="W",
@@ -1023,6 +1025,7 @@ def main(argv=None, carried=None):
         assert 0.0 <= _dv < 1.0, f"--{_dn.replace('_', '-')} ({_dv}) must be in [0.0, 1.0)"
     assert a.story_max >= cfg.chunk, f"--story-max ({a.story_max}) must be >= --chunk ({cfg.chunk})"
     assert cfg.aim_mlp >= 0 and (not cfg.aim_mlp or cfg.point > 0), "--aim-mlp requires --point > 0 and R >= 0"
+    assert a.hard_passes >= 1, "--hard-passes must be >= 1"
     assert not cfg.point_pos or cfg.point > 0, "--point-pos requires --point > 0"
     assert not cfg.point_span or cfg.point > 0, "--point-span requires --point > 0"
     assert not cfg.point_span_mono or cfg.point_span, "--point-span-mono requires --point-span"
@@ -1225,6 +1228,7 @@ def main(argv=None, carried=None):
     model.mem.fast_near = True   # the read inside a chunk by matching keys, not from a table of the writes: the same numbers, less work and memory (the user, 18 November)
     model.alone, model.split, model.mem.one_back, model.alone_fed, model.thin_fed, model.thin_mlp = a.alone, a.split_rows, a.one_back, a.alone_fed, a.thin_fed, a.thin_mlp
     model.thin_once = a.thin_once
+    model.HARD_PASSES = int(a.hard_passes)
     model.mem.near_half, model.mem.near_reuse, model.back_reuse = a.near_half, a.near_reuse, a.back_reuse
     model.multi_sweep = a.multi_sweep
     memory.TRITON, model.thin_near_step = a.triton_overlap, a.thin_near_step
@@ -1269,6 +1273,8 @@ def main(argv=None, carried=None):
         elif cfg.pass_attn_heads > 1: res_tags.append(f"MHAR(H={cfg.pass_attn_heads})")
         r_str = (" [" + "+".join(res_tags) + "]") if res_tags else ""
         print(f"v6/v7/v8/arch: chunk={cfg.chunk} lanes={cfg.lanes} lane_k={cfg.lane_k} pass_attn={cfg.pass_attn} point_ctx={cfg.point_ctx} aim_mlp={cfg.aim_mlp}{r_str} (+{a_n:,} ares/res, +{c_n:,} ctx, +{m_n:,} aim_mlp weights)", flush=True)
+    if cfg.explore_ent > 0 or cfg.explore_rand > 0 or a.hard_passes != SLM.HARD_PASSES:
+        print(f"U1-H hard_passes={a.hard_passes} (open-text forced passes 1..{a.hard_passes}, +0 base weights)", flush=True)
     if cfg.point_pos or cfg.point_rope or cfg.point_span:
         pp_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("aim_pos.", "aim_span.")))
         print(f"v10/v11/v13/point: point={cfg.point} rope={cfg.point_rope} (nope={cfg.point - cfg.point_rope}) pos={cfg.point_pos} span={cfg.point_span} span_mono={cfg.point_span_mono} cap={cfg.point_pos_cap:g} pos_drop={a.point_pos_drop:g} rope_drop={a.point_rope_drop:g} (+{pp_n:,} pos/span weights)", flush=True)

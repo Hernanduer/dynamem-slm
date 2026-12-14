@@ -1179,7 +1179,7 @@ class SLM(nn.Module):
 
     silent_share = 1 / 256  # U2(c), training: max share of a batch's positions running silent passes past max_loops (min 64)
     silent_seen = None
-    HARD_PASSES = 2         # U1-H: passes 1..HARD_PASSES explored on high-entropy + random-calibration open-text tokens
+    HARD_PASSES = 1         # U1-H (D307/E292+E293): passes 1..HARD_PASSES explored on high-entropy + random-calibration open-text tokens
     u1_seen = None
     _u1_rand = None
 
