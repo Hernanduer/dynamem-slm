@@ -14,6 +14,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .shared_bwd import BucketRegistry
+
 _LOG2E = 1.4426950408889634
 
 
@@ -790,35 +792,27 @@ _rows_sdpa_idx_fwd_op.register_autograd(_idx_bwd, setup_context=_idx_setup)
 # Eliminates 51x 75 MB `aten::fill_` + `aten::copy_` + `aten::add_` per Stage-2 task micro-batch
 # by lazily allocating ONE head-major `(G, U, 2*HD)` fp32 buffer per unique `kv_u` on first backward
 # hit, atomic-adding every pass directly into it, and transposing+casting ONCE in `_SharedRowsKV.backward`.
-_ROWS_KV_BUCKETS = {}
-_ROWS_KV_NEXT_ID = [0]
+_ROWS_KV_REG = BucketRegistry("slm.rows_sdpa_kernel.shared")
+_ROWS_KV_BUCKETS = _ROWS_KV_REG.buckets
 
 
-class _DropRowsKVBucket:
-    __slots__ = ("bid",)
-
-    def __init__(self, bid):
-        self.bid = bid
-
-    def __del__(self):
-        _ROWS_KV_BUCKETS.pop(self.bid, None)
+def _reset_rows_kv_slot(slot):
+    slot[0] = None
 
 
 class _SharedRowsKV(torch.autograd.Function):
     @staticmethod
     def forward(ctx, kv_u):
-        bid = _ROWS_KV_NEXT_ID[0]
-        _ROWS_KV_NEXT_ID[0] += 1
-        _ROWS_KV_BUCKETS[bid] = [None]
+        bid, drop, bid_t = _ROWS_KV_REG.alloc([None])
         ctx.bid = bid
-        ctx._drop = _DropRowsKVBucket(bid)
+        ctx._drop = drop
         ctx.kv_dtype = kv_u.dtype
-        return kv_u.new_zeros(()), torch.tensor(bid, dtype=torch.int64, device="cpu")
+        return kv_u.new_zeros(()), bid_t
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, _, __):
-        slot = _ROWS_KV_BUCKETS.get(ctx.bid)
+        slot = _ROWS_KV_REG.get(ctx.bid)
         if slot is None or slot[0] is None:
             return None
         dkv_buf = slot[0]
@@ -864,16 +858,14 @@ def _rows_sdpa_idx_shared_bwd_op(
     if K == 0 or not (need_q or need_kv or need_new):
         return dq, (dnew_f32.to(new_kv.dtype) if need_new else new_kv.new_empty(1)), tok_g
     if need_kv:
-        slot = _ROWS_KV_BUCKETS.get(int(bid.item()))
-        if slot is not None:
-            dkv_buf = slot[0]
-            if dkv_buf is None:
-                dkv_buf = torch.zeros((G, U, 2 * HD), dtype=torch.float32, device=kv_u.device)
-                slot[0] = dkv_buf
-            dkv_f32 = dkv_buf.transpose(0, 1)
-        else:
-            need_kv = False
-            dkv_f32 = q.new_empty(1, dtype=torch.float32)
+        bid_i = int(bid.item())
+        slot = _ROWS_KV_REG.require(bid_i)
+        dkv_buf = slot[0]
+        if dkv_buf is None:
+            dkv_buf = torch.zeros((G, U, 2 * HD), dtype=torch.float32, device=kv_u.device)
+            slot[0] = dkv_buf
+        _ROWS_KV_REG.arm_cleanup(bid_i, _reset_rows_kv_slot)
+        dkv_f32 = dkv_buf.transpose(0, 1)
     else:
         dkv_f32 = q.new_empty(1, dtype=torch.float32)
     goc = go if go.stride(-1) == 1 else go.contiguous()

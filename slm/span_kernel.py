@@ -11,6 +11,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .shared_bwd import BucketRegistry
+
 
 @triton.jit
 def _span_mean_fwd_kernel(place_ptr, b_ptr, p0_ptr, p1_ptr, out_ptr, stride_b, stride_l, d: tl.constexpr, BLOCK_D: tl.constexpr):
@@ -217,25 +219,17 @@ _span_mean_op.register_autograd(_span_mean_bwd, setup_context=_span_mean_setup)
 
 
 # ---- Batched shared-bucket pointer reads (`slm::span_tri_shared`, mirrors `Overlay.one_back` / `_Shared`) ----
-_SPAN_BUCKETS = {}
-_SPAN_NEXT_ID = [0]
-
-
-class _DropSpanBucket:
-    __slots__ = ("bid",)
-
-    def __init__(self, bid):
-        self.bid = bid
-
-    def __del__(self):
-        _SPAN_BUCKETS.pop(self.bid, None)
+_SPAN_REG = BucketRegistry("slm.span_kernel.shared")
+_SPAN_BUCKETS = _SPAN_REG.buckets
 
 
 @torch.library.custom_op("slm::span_push", mutates_args=())
 def _span_push(b: torch.Tensor, p0: torch.Tensor, p1: torch.Tensor, g0: torch.Tensor, g1: torch.Tensor, gm: torch.Tensor, bid: torch.Tensor) -> torch.Tensor:
-    bucket = _SPAN_BUCKETS.get(int(bid.item()))
+    bid_i = int(bid.item())
+    bucket = _SPAN_REG.get(bid_i)
     if bucket is not None and b.shape[0] > 0:
         bucket.append((b, p0, p1, g0, g1, gm))
+        _SPAN_REG.arm_cleanup(bid_i, list.clear)
     return g0.new_zeros(())
 
 
@@ -286,9 +280,11 @@ def _span_pent_push(
     b: torch.Tensor, p0: torch.Tensor, p1: torch.Tensor, t: torch.Tensor, C: int,
     g0: torch.Tensor, g1: torch.Tensor, gm: torch.Tensor, gl: torch.Tensor, gr: torch.Tensor, bid: torch.Tensor,
 ) -> torch.Tensor:
-    bucket = _SPAN_BUCKETS.get(int(bid.item()))
+    bid_i = int(bid.item())
+    bucket = _SPAN_REG.get(bid_i)
     if bucket is not None and b.shape[0] > 0:
         bucket.append((b, p0, p1, t, C, g0, g1, gm, gl, gr))
+        _SPAN_REG.arm_cleanup(bid_i, list.clear)
     return g0.new_zeros(())
 
 
@@ -345,20 +341,18 @@ _span_pent_shared_op.register_autograd(_span_pent_bwd, setup_context=_span_pent_
 class _SpanShared(torch.autograd.Function):
     @staticmethod
     def forward(ctx, place):
-        bid = _SPAN_NEXT_ID[0]
-        _SPAN_NEXT_ID[0] += 1
-        _SPAN_BUCKETS[bid] = []
+        bid, drop, bid_t = _SPAN_REG.alloc([])
         ctx.bid = bid
-        ctx._drop = _DropSpanBucket(bid)
+        ctx._drop = drop
         ctx.shape = place.shape
         ctx.dtype = place.dtype
         ctx.device = place.device
-        return place.new_zeros(()), torch.tensor(bid, dtype=torch.int64, device="cpu")
+        return place.new_zeros(()), bid_t
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, _, __):
-        bucket = _SPAN_BUCKETS.get(ctx.bid)
+        bucket = _SPAN_REG.get(ctx.bid)
         if not bucket:
             return None
         items = list(bucket)

@@ -297,6 +297,8 @@ class BeyondCGPool:
         self.b_params = None
         self.all_params = None
         self.param_ptrs = None
+        self.model_param_sig = None
+        self.training_sig = None
         self.d_params = None
         self.a_pidx = None
         self.b_pidx = None
@@ -305,6 +307,7 @@ class BeyondCGPool:
         self._bag_meta = {}
         self.seg_counter = 0
         self.active_seg_id = -1
+        self.gen = 0
 
     def get_bag_meta(self, n_bags: int, A: int, idt, dev):
         key = (n_bags, A, idt, dev)
@@ -324,16 +327,23 @@ class BeyondCGPool:
                 return kb
         return None
 
+    def _cur_param_sig(self):
+        return tuple((id(p), p.data_ptr(), p.device, p.dtype, p.requires_grad) for p in self.m.parameters())
+
     def _check_params_valid(self):
         if self.all_params is not None:
-            if tuple(p.data_ptr() for p in self.all_params) != self.param_ptrs:
+            if (self.training_sig != self.m.training
+                    or self._cur_param_sig() != self.model_param_sig
+                    or tuple(p.data_ptr() for p in self.all_params) != self.param_ptrs):
                 self.reset()
 
     def reset(self):
+        self.gen += 1
         self.buckets.clear()
         self.shared_bufs = None
         self.buf_sig = None
         self.all_params = self.a_params = self.b_params = self.param_ptrs = self.d_params = None
+        self.model_param_sig = self.training_sig = None
         self._compiled_a = self._compiled_b = None
         self.active_seg_id = -1
 
@@ -538,6 +548,8 @@ class BeyondCGPool:
                     self.all_params.append(p)
             p_idx = {id(p): i for i, p in enumerate(self.all_params)}
             self.param_ptrs = tuple(p.data_ptr() for p in self.all_params)
+            self.model_param_sig = self._cur_param_sig()
+            self.training_sig = self.m.training
             self.d_params = [torch.zeros_like(p) for p in self.all_params]
             self.a_pidx = [p_idx[id(p)] for p in self.a_params]
             self.b_pidx = [p_idx[id(p)] for p in self.b_params]
@@ -806,7 +818,7 @@ class _BeyondCGFn(torch.autograd.Function):
             midk_final = tuple(sb["midk"][i][:K].clone() for i in range(n_mid))
             counts_sum = sb["counts_sum"].clone()
 
-        ctx.pool_obj = pool_obj; ctx.bkt = bkt; ctx.K = K; ctx.S = S
+        ctx.pool_obj = pool_obj; ctx.bkt = bkt; ctx.K = K; ctx.S = S; ctx.gen = pool_obj.gen
         ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_mid = n_mid
         ctx.seg_id = seg_id; ctx.bag_bid = bag_bid; ctx.sets_bag_bid = sets_bag_bid; ctx.has_pk = has_pk
         ctx.save_for_backward(
@@ -822,6 +834,8 @@ class _BeyondCGFn(torch.autograd.Function):
     def backward(ctx, g_xk_fin, g_hs, g_stops, g_xks, g_counts, g_sk_fin, g_phk_fin, *g_midk_fin):
         from . import memory as smem
         pool_obj, bkt, K, S = ctx.pool_obj, ctx.bkt, ctx.K, ctx.S
+        if ctx.gen != pool_obj.gen:
+            raise RuntimeError(f"Stale BeyondCGPool context in backward (ctx.gen={ctx.gen} != pool.gen={pool_obj.gen})")
         n_loop, n_mid, dv = ctx.n_loop, ctx.n_mid, ctx.dv
         kp = bkt["kp"]
         sb = pool_obj.shared_bufs
@@ -938,24 +952,26 @@ class _BeyondCGFn(torch.autograd.Function):
                 ga_bwd.replay()
 
             if ctx.bag_bid is not None:
-                bucket = smem._SHARED_BUCKETS.get(int(ctx.bag_bid.item()))
-                if bucket is not None:
-                    bucket.append((
-                        ckpt_rows.reshape(-1, A),
-                        ckpt_zv.reshape(-1, A),
-                        d_got_all.reshape(-1, dv),
-                    ))
+                bid_i = int(ctx.bag_bid.item())
+                bucket = smem._SHARED_REG.require(bid_i)
+                bucket.append((
+                    ckpt_rows.reshape(-1, A),
+                    ckpt_zv.reshape(-1, A),
+                    d_got_all.reshape(-1, dv),
+                ))
+                smem._SHARED_REG.arm_cleanup(bid_i, list.clear)
 
             d_compact = None
             g_sets_bag_tok = None
             if ctx.has_pk and ctx.sets_bag_bid is not None:
-                sbkt = smem._SHARED_BUCKETS.get(int(ctx.sets_bag_bid.item()))
-                if sbkt is not None:
-                    sbkt.append((
-                        set_rows_all.reshape(-1, A),
-                        set_zv_all.reshape(-1, A),
-                        set_dg_all.reshape(-1, dv),
-                    ))
+                sbid_i = int(ctx.sets_bag_bid.item())
+                sbkt = smem._SHARED_REG.require(sbid_i)
+                sbkt.append((
+                    set_rows_all.reshape(-1, A),
+                    set_zv_all.reshape(-1, A),
+                    set_dg_all.reshape(-1, dv),
+                ))
+                smem._SHARED_REG.arm_cleanup(sbid_i, list.clear)
                 g_sets_bag_tok = compact_flat.new_zeros(())
             elif ctx.has_pk and compact_flat.requires_grad:
                 with torch.enable_grad():
@@ -1097,7 +1113,7 @@ class _RowsTailCGFn(torch.autograd.Function):
 
             counts_sum = sb["counts_sum"].clone()
 
-        ctx.pool_obj = pool_obj; ctx.bkt = bkt; ctx.K = K; ctx.S = S
+        ctx.pool_obj = pool_obj; ctx.bkt = bkt; ctx.K = K; ctx.S = S; ctx.gen = pool_obj.gen
         ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_mid = n_mid
         ctx.seg_id = seg_id; ctx.bag_bid = bag_bid; ctx.sets_bag_bid = sets_bag_bid; ctx.has_pk = has_pk
         ctx.has_gd = gdk is not None
@@ -1116,6 +1132,8 @@ class _RowsTailCGFn(torch.autograd.Function):
     def backward(ctx, g_hs, g_stops, g_xks, g_on_all, g_counts):
         from . import memory as smem
         pool_obj, bkt, K, S = ctx.pool_obj, ctx.bkt, ctx.K, ctx.S
+        if ctx.gen != pool_obj.gen:
+            raise RuntimeError(f"Stale BeyondCGPool context in _RowsTailCGFn.backward (ctx.gen={ctx.gen} != pool.gen={pool_obj.gen})")
         n_loop, n_mid, dv = ctx.n_loop, ctx.n_mid, ctx.dv
         kp = bkt["kp"]
         sb = pool_obj.shared_bufs
@@ -1241,24 +1259,26 @@ class _RowsTailCGFn(torch.autograd.Function):
                 g_kv0_all[s].index_add_(0, back, sb["d_wins"][0][:K].reshape(-1, g_h, hd2).to(g_kv0_all.dtype))
 
             if ctx.bag_bid is not None:
-                bucket = smem._SHARED_BUCKETS.get(int(ctx.bag_bid.item()))
-                if bucket is not None:
-                    bucket.append((
-                        ckpt_rows.reshape(-1, A),
-                        ckpt_zv.reshape(-1, A),
-                        d_got_all.reshape(-1, dv),
-                    ))
+                bid_i = int(ctx.bag_bid.item())
+                bucket = smem._SHARED_REG.require(bid_i)
+                bucket.append((
+                    ckpt_rows.reshape(-1, A),
+                    ckpt_zv.reshape(-1, A),
+                    d_got_all.reshape(-1, dv),
+                ))
+                smem._SHARED_REG.arm_cleanup(bid_i, list.clear)
 
             d_compact = None
             g_sets_bag_tok = None
             if ctx.has_pk and ctx.sets_bag_bid is not None:
-                sbkt = smem._SHARED_BUCKETS.get(int(ctx.sets_bag_bid.item()))
-                if sbkt is not None:
-                    sbkt.append((
-                        set_rows_all.reshape(-1, A),
-                        set_zv_all.reshape(-1, A),
-                        set_dg_all.reshape(-1, dv),
-                    ))
+                sbid_i = int(ctx.sets_bag_bid.item())
+                sbkt = smem._SHARED_REG.require(sbid_i)
+                sbkt.append((
+                    set_rows_all.reshape(-1, A),
+                    set_zv_all.reshape(-1, A),
+                    set_dg_all.reshape(-1, dv),
+                ))
+                smem._SHARED_REG.arm_cleanup(sbid_i, list.clear)
                 g_sets_bag_tok = compact_flat.new_zeros(())
             elif ctx.has_pk and compact_flat.requires_grad:
                 with torch.enable_grad():
@@ -1476,6 +1496,8 @@ class PreLoopBeyondCGPool:
         self.b_params = None
         self.all_params = None
         self.param_ptrs = None
+        self.model_param_sig = None
+        self.training_sig = None
         self.d_params = None
         self.a_pidx = None
         self.b_pidx = None
@@ -1484,6 +1506,7 @@ class PreLoopBeyondCGPool:
         self._bag_meta = {}
         self.seg_counter = 0
         self.active_seg_id = -1
+        self.gen = 0
 
     def __del__(self):
         self._clear_kv_bids()
@@ -1493,7 +1516,7 @@ class PreLoopBeyondCGPool:
             try:
                 from . import rows_sdpa_kernel as rsk
                 for bid in self.kv_bids_int:
-                    rsk._ROWS_KV_BUCKETS.pop(bid, None)
+                    rsk._ROWS_KV_REG.release_persistent(bid)
             except Exception:
                 pass
             self.kv_bids_int = []
@@ -1510,18 +1533,25 @@ class PreLoopBeyondCGPool:
                 self._bag_meta[key] = val
         return val
 
+    def _cur_param_sig(self):
+        return tuple((id(p), p.data_ptr(), p.device, p.dtype, p.requires_grad) for p in self.m.parameters())
+
     def _check_params_valid(self):
         if self.all_params is not None:
-            if tuple(p.data_ptr() for p in self.all_params) != self.param_ptrs:
+            if (self.training_sig != self.m.training
+                    or self._cur_param_sig() != self.model_param_sig
+                    or tuple(p.data_ptr() for p in self.all_params) != self.param_ptrs):
                 self.reset()
 
     def reset(self):
+        self.gen += 1
         self._clear_kv_bids()
         self.buckets.clear()
         self.shared_bufs = None
         self.buf_sig = None
         self.u_cap = 0
         self.all_params = self.a_params = self.b_params = self.param_ptrs = self.d_params = None
+        self.model_param_sig = self.training_sig = None
         self._compiled_a = self._compiled_b = None
         self.active_seg_id = -1
 
@@ -1598,11 +1628,9 @@ class PreLoopBeyondCGPool:
         self._clear_kv_bids()
         bids = []
         for i in range(n_loop):
-            bid = rsk._ROWS_KV_NEXT_ID[0]
-            rsk._ROWS_KV_NEXT_ID[0] += 1
-            rsk._ROWS_KV_BUCKETS[bid] = [dkv_u[i]]
+            bid, bid_t = rsk._ROWS_KV_REG.register_persistent([dkv_u[i]])
             self.kv_bids_int.append(bid)
-            bids.append(torch.tensor(bid, dtype=torch.int64, device="cpu"))
+            bids.append(bid_t)
         self.kv_bids = tuple(bids)
 
         sb = dict(
@@ -1745,6 +1773,8 @@ class PreLoopBeyondCGPool:
                     self.all_params.append(p)
             p_idx = {id(p): i for i, p in enumerate(self.all_params)}
             self.param_ptrs = tuple(p.data_ptr() for p in self.all_params)
+            self.model_param_sig = self._cur_param_sig()
+            self.training_sig = self.m.training
             self.d_params = [torch.zeros_like(p) for p in self.all_params]
             self.a_pidx = [p_idx[id(p)] for p in self.a_params]
             self.b_pidx = [p_idx[id(p)] for p in self.b_params]
@@ -2002,7 +2032,7 @@ class _PreBeyondCGFn(torch.autograd.Function):
             midk_final = tuple(sb["midk"][i][:K].clone() for i in range(n_mid))
             counts_sum = sb["counts_sum"].clone()
 
-        ctx.pool_obj = pool_obj; ctx.bkt = bkt; ctx.K = K; ctx.S = S; ctx.U = U
+        ctx.pool_obj = pool_obj; ctx.bkt = bkt; ctx.K = K; ctx.S = S; ctx.U = U; ctx.gen = pool_obj.gen
         ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_mid = n_mid
         ctx.seg_id = seg_id; ctx.bag_bid = bag_bid; ctx.sets_bag_bid = sets_bag_bid; ctx.has_pk = has_pk
         ctx.kv_dt = kv_u_list[0].dtype
@@ -2019,6 +2049,8 @@ class _PreBeyondCGFn(torch.autograd.Function):
     def backward(ctx, g_xk_fin, g_hs, g_stops, g_xks, g_counts, g_sk_fin, g_phk_fin, *g_midk_fin):
         from . import memory as smem
         pool_obj, bkt, K, S, U = ctx.pool_obj, ctx.bkt, ctx.K, ctx.S, ctx.U
+        if ctx.gen != pool_obj.gen:
+            raise RuntimeError(f"Stale PreLoopBeyondCGPool context in backward (ctx.gen={ctx.gen} != pool.gen={pool_obj.gen})")
         n_loop, n_mid, dv = ctx.n_loop, ctx.n_mid, ctx.dv
         kp = bkt["kp"]
         sb = pool_obj.shared_bufs
@@ -2138,24 +2170,26 @@ class _PreBeyondCGFn(torch.autograd.Function):
                 ga_bwd.replay()
 
             if ctx.bag_bid is not None:
-                bucket = smem._SHARED_BUCKETS.get(int(ctx.bag_bid.item()))
-                if bucket is not None:
-                    bucket.append((
-                        ckpt_rows.reshape(-1, A),
-                        ckpt_zv.reshape(-1, A),
-                        d_got_all.reshape(-1, dv),
-                    ))
+                bid_i = int(ctx.bag_bid.item())
+                bucket = smem._SHARED_REG.require(bid_i)
+                bucket.append((
+                    ckpt_rows.reshape(-1, A),
+                    ckpt_zv.reshape(-1, A),
+                    d_got_all.reshape(-1, dv),
+                ))
+                smem._SHARED_REG.arm_cleanup(bid_i, list.clear)
 
             d_compact = None
             g_sets_bag_tok = None
             if ctx.has_pk and ctx.sets_bag_bid is not None:
-                sbkt = smem._SHARED_BUCKETS.get(int(ctx.sets_bag_bid.item()))
-                if sbkt is not None:
-                    sbkt.append((
-                        set_rows_all.reshape(-1, A),
-                        set_zv_all.reshape(-1, A),
-                        set_dg_all.reshape(-1, dv),
-                    ))
+                sbid_i = int(ctx.sets_bag_bid.item())
+                sbkt = smem._SHARED_REG.require(sbid_i)
+                sbkt.append((
+                    set_rows_all.reshape(-1, A),
+                    set_zv_all.reshape(-1, A),
+                    set_dg_all.reshape(-1, dv),
+                ))
+                smem._SHARED_REG.arm_cleanup(sbid_i, list.clear)
                 g_sets_bag_tok = compact_flat.new_zeros(())
             elif ctx.has_pk and compact_flat.requires_grad:
                 with torch.enable_grad():

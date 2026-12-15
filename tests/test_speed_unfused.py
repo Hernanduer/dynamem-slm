@@ -1,19 +1,22 @@
-"""Parity and regression tests for the 6 unfused-op & CG speedups (`wt-speed`):
-  1. `top_tiled_fp32` (`slm::top_tiled_fp32_i32`) & lifted `N <= 512` cap at `K >= 8192`.
-  2. `one_back` (`Loaded.with_shared` / `shared_sets`) for `Loaded.compact` (including `len(pk) == 1` guard).
+"""Parity, lifecycle, and execution-coverage tests for the unfused-op & CG speedups (`68f5836` + Astra review fixes):
+  1. `top_tiled_fp32` (`slm::top_tiled_fp32_i32`) across `N` below AND above `block=2048` (`64, 512, 2049, 4097`).
+  2. `one_back` (`Loaded.with_shared` / `shared_sets`) + `shared_feeds` with TRUE `(K, 3)` `fed_rows` / shifted `far`
+     metadata AND instrumentation asserting `_thin_go`, `_two_up` (1-pair), and `_fed_rows` actually execute.
   3. `rows_sdpa_shared` multi-pass FP32 `dkv` accumulator for `rows_sdpa_indexed`.
-  4. `shared_feeds` (`Overlay.shared` on `feeds[k]` in `fed_into` and `beyond`).
-  5. `PreLoopBeyondCGPool` indexed unique-spot split CUDA graphs for `mem_pre_loop=True, near=False`.
-  6. `thin_sdpa_frozen_shared` single-`kv_work` atomic-free `dkv_base` accumulator across thin passes.
+  4. `BucketRegistry` partial-`autograd.grad` isolation (zero double-counting across `_Shared`, `_SharedRowsKV`,
+     `_SharedThinKV`, `_SpanShared`) + abandoned-multipass GC leak test for `thin_sdpa_frozen_shared`.
+  5. `PreLoopBeyondCGPool` strict FP32 IEEE parity (exact loss + grads) with ONE model reused across batches AND
+     growing `u_cap` (`4096 -> 24576`), plus stale-generation rejection & parameter-replacement invalidation.
+  6. `thin_sdpa_frozen_shared` bit-exact FP32 parity across `use_ckpt × same_bt/shrink_bt`.
+  7. `SLM.forward` bounds safety for `points=None` with long thoughts + `fed_rows`, and `SLM.is_compiled()` D293 guard.
 """
 import copy
 import gc
-import math
 import pytest
 import torch
 
 from slm import memory as smem
-from slm.model import ASST, Config, SLM
+from slm.model import ASST, Config, SLM, USER
 
 
 def _pre_cfg(**over):
@@ -51,37 +54,84 @@ def _init_nontrivial(m):
         m.halt.bias.fill_(0.4)
 
 
-def _make_task_batch(B, T, slots, n_sheets, dev, dtype=torch.float32, chunk=8):
+def _make_sparse_task_batch(B, T, slots, n_sheets, dev, dtype=torch.float32, chunk=8, max_loops=4,
+                            active_positions=None, include_points=True, load_at_override=None):
+    """Build a realistic sparse task batch matching `slm.data.fed` / `slm.data.afar` contracts:
+    - Starts in `USER` turn (`fed_next(idx) == True` everywhere except the sparse `ASST` target positions),
+      so `thin_fed` density guard actually fires (`_thin_go` runs instead of dense fallback).
+    - `fed_rows` is `(K, 3)` on CPU (`(b, pass, t_says)` with `t_says = t_target - 1`).
+    - `far` is `(K, 2)` (`(b, t_says)`) for chains with `>= max_loops` steps.
+    """
     idx = torch.randint(10, 80, (B, T), device=dev)
-    idx[:, 0] = ASST
+    idx[:, 0] = USER
     w = torch.ones(B, T, device=dev, dtype=dtype)
     think = torch.zeros(B, T, device=dev, dtype=torch.bool)
-    think[:, 4:T - 2] = True
-    sheets = torch.randint(10, 80, (B, n_sheets, chunk), device=dev) if n_sheets > 0 else None
-    load_at = None
-    if n_sheets > 0:
-        load_at = torch.stack([torch.linspace(0, T // 2, n_sheets, device=dev).long() for _ in range(B)])
     thoughts = torch.full((B, 7, slots, T), -1, dtype=torch.long, device=dev)
-    for bi in range(B):
-        t0 = min(T - 2, 10 + bi * 2)
-        thoughts[bi, :6, 0, t0] = 15 + bi
-        thoughts[bi, :6, 1, t0] = 25 + bi
-        t1 = min(T - 2, T // 2 + bi)
-        thoughts[bi, :7, 0, t1] = 35 + bi
-        thoughts[bi, :7, 1, t1] = 45 + bi
-    far = (thoughts[:, 4:, 0] >= 0).any(1).nonzero()
-    fed_rows = (thoughts[:, :, 0] >= 0).any(1).nonzero()
+    points = torch.full((B, 7, 2, T), -1, dtype=torch.long, device=dev) if include_points else None
+
+    if active_positions is None:
+        active_positions = []
+        for bi in range(B):
+            t0 = min(T - 2, max(2, chunk + 2))
+            active_positions.append((bi, t0, 6))
+            if T >= 3 * chunk:
+                t1 = min(T - 2, 2 * chunk + 2)
+                active_positions.append((bi, t1, 7))
+
+    for bi, t_tgt, n_steps in active_positions:
+        # Mark single ASST token at t_tgt - 1 so `fed_next` is False at t_tgt - 1 and True elsewhere
+        idx[bi, t_tgt - 1] = ASST
+        if t_tgt < T:
+            idx[bi, t_tgt] = USER
+        think[bi, t_tgt - 1] = True
+        thoughts[bi, :n_steps, 0, t_tgt] = 15 + bi
+        if slots > 1:
+            thoughts[bi, :n_steps, 1, t_tgt] = 25 + bi
+        if points is not None:
+            p0 = max(0, t_tgt - 4)
+            p1 = max(p0, t_tgt - 2)
+            points[bi, :n_steps, 0, t_tgt] = p0
+            points[bi, :n_steps, 1, t_tgt] = p1
+
+    sheets = torch.randint(10, 80, (B, n_sheets, chunk), device=dev) if n_sheets > 0 else None
+    load_at = load_at_override
+    if n_sheets > 0 and load_at is None:
+        # Place sheets at the start of the chunks containing `active_positions` so `Loaded.pairs` is non-empty!
+        la = torch.full((B, n_sheets), -1, dtype=torch.long, device=dev)
+        per_b = [[] for _ in range(B)]
+        for bi, t_tgt, _ in active_positions:
+            c0 = ((t_tgt - 1) // chunk) * chunk
+            if c0 not in per_b[bi]:
+                per_b[bi].append(c0)
+        for bi in range(B):
+            cands = per_b[bi] or [0]
+            for s in range(n_sheets):
+                la[bi, s] = cands[s % len(cands)]
+        load_at = la
+
+    t_cpu = thoughts.cpu()
+    if points is not None:
+        p_cpu = points.cpu()
+        fed_rows = ((t_cpu[..., 1:] >= 0).any(2) | (p_cpu[:, :, 0, 1:] >= 0)).nonzero()
+        point_rows = (p_cpu[:, :, 0, 1:] != -1).nonzero().to(dev)
+    else:
+        fed_rows = (t_cpu[..., 1:] >= 0).any(2).nonzero()
+        point_rows = None
+    far_rows = (t_cpu[:, max_loops - 1, 0, 1:] >= 0).nonzero()
+    far = far_rows.to(dev) if len(far_rows) else None
+
     return dict(
         idx=idx, weight=w, think=think, sheets=sheets, load_at=load_at,
-        thoughts=thoughts, far=far, fed_rows=fed_rows, p_seq=1.0, p_think=1.0, p_chain=1.0,
+        thoughts=thoughts, points=points, point_rows=point_rows,
+        far=far, fed_rows=fed_rows, p_seq=1.0, p_think=1.0, p_chain=1.0,
     )
 
 
 # ---------------------------------------------------------------------------
-# Fix 1: Row-tiled FP32 Triton Top-K (`top_tiled_fp32`) & lifted N cap at K>=8192
+# Fix 1: Row-tiled FP32 Triton Top-K (`top_tiled_fp32`) across <= and > block=2048
 # ---------------------------------------------------------------------------
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("N", [64, 512, 1536])
+@pytest.mark.parametrize("N", [64, 512, 2049, 4097])
 def test_top_tiled_fp32_fwd_bwd_parity(N):
     from slm.topk_kernel import can_triton_top_tiled_fp32, can_triton_topk_fp32, top_tiled_fp32
 
@@ -103,8 +153,8 @@ def test_top_tiled_fp32_fwd_bwd_parity(N):
         g_w = torch.randn_like(wt_r)
         (wt_r * g_w).sum().backward()
 
-        # 1. Forward-only `top_tiled_fp32` op matches `(q @ R.T).topk` directly
-        val_f, idx_f = top_tiled_fp32(q0, R0, A)
+        # 1. Direct `top_tiled_fp32` op with explicit `block=2048` (N=2049, 4097 exercise multi-tile loop)
+        val_f, idx_f = top_tiled_fp32(q0, R0, A, block=2048)
         assert idx_f.dtype == torch.int32
         dense_r = torch.zeros(N, K, device="cuda", dtype=torch.float32).scatter(1, idx_r, val_r)
         dense_f = torch.zeros(N, K, device="cuda", dtype=torch.float32).scatter(1, idx_f.long(), val_f)
@@ -119,42 +169,61 @@ def test_top_tiled_fp32_fwd_bwd_parity(N):
         dense_k = torch.zeros(N, K, device="cuda", dtype=torch.float32).scatter(1, idx_k.long(), val_k)
         assert (dense_r - dense_k).abs().max().item() < 2e-6
 
-        # Match g_w per index so gradient check is order-invariant
         gw_dense = torch.zeros(N, K, device="cuda", dtype=torch.float32).scatter(1, idx_r, g_w)
         g_wk = gw_dense.gather(1, idx_k.long())
         wt_k = torch.softmax(val_k, dim=-1)
         (wt_k * g_wk).sum().backward()
 
         assert (q_ref.grad - q_k.grad).abs().max().item() < 5e-6
-        assert R_k.grad is None  # `R` is a frozen random projection buffer in `Overlay`
+        assert R_k.grad is None
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_tf32
 
 
 # ---------------------------------------------------------------------------
 # Fix 2 & Fix 4: `Loaded.compact` `one_back` (`shared_sets`) + `shared_feeds`
+# WITH branch-execution assertions proving `_thin_go`, `_two_up`, `_fed_rows` fire!
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("n_sheets", [1, 2])
 @pytest.mark.parametrize("read_h", [1, 2])
 def test_loaded_compact_and_shared_feeds_one_back_parity_cpu(n_sheets, read_h):
-    """Exact fp64 parity of `one_back=True` (shared `seen`, `sets.compact`, and `feeds`) vs `one_back=False`,
-    including the `n_sheets == 1` (`len(compact) == 1`) and `len(pk) == 1` `_two_up` guard."""
+    """Exact fp64 parity of `one_back=True` vs `one_back=False` with verified `_thin_go` & `_fed_rows` execution."""
     torch.manual_seed(303 + n_sheets * 7 + read_h)
     m_base = SLM(_pre_cfg(mem_read_heads=read_h, chunk=8)).double().train()
     _init_nontrivial(m_base)
-    batch = _make_task_batch(B=2, T=24, slots=m_base.c.slots, n_sheets=n_sheets, dev=torch.device("cpu"), dtype=torch.float64)
+    # 2 sparse active positions across 2x32=64 tokens (~3% active -> guaranteed `_thin_go`!)
+    batch = _make_sparse_task_batch(
+        B=2, T=32, slots=m_base.c.slots, n_sheets=n_sheets, dev=torch.device("cpu"),
+        dtype=torch.float64, chunk=8, max_loops=m_base.c.max_loops,
+        active_positions=[(0, 10, 6), (1, 18, 6)],
+    )
 
     outs = {}
     for one_back in (False, True):
         m = copy.deepcopy(m_base)
         m.mem.one_back = one_back
+        m.alone = 0.0
+        m.alone_fed = 0.0
         m.thin_fed = True
         m.thin_once = True
         m.thin_mlp = True
+        counts = {"thin_go": 0, "fed_rows": 0}
+        orig_thin_go = m._thin_go
+        orig_fed_rows = m._fed_rows
+        def _wrap_thin(*a, _orig=orig_thin_go, _c=counts, **kw):
+            _c["thin_go"] += 1
+            return _orig(*a, **kw)
+        def _wrap_fed(*a, _orig=orig_fed_rows, _c=counts, **kw):
+            _c["fed_rows"] += 1
+            return _orig(*a, **kw)
+        m._thin_go = _wrap_thin
+        m._fed_rows = _wrap_fed
         m.zero_grad(set_to_none=True)
         torch.manual_seed(999)
         loss, _ = m.loss(**batch)
         loss.backward()
+        assert counts["thin_go"] >= 3, f"expected _thin_go to fire >= 3 times, got {counts}"
+        assert counts["fed_rows"] >= 3, f"expected _fed_rows to fire >= 3 times, got {counts}"
         outs[one_back] = (loss.item(), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None})
         del loss, m
     gc.collect()
@@ -169,21 +238,17 @@ def test_loaded_compact_and_shared_feeds_one_back_parity_cpu(n_sheets, read_h):
 
 
 def test_loaded_single_pair_two_up_guard_cpu():
-    """Verify `len(pk) == 1` in `_thin_go` cleanly disables `shared_sets` for `_two_up` without leaking grads."""
+    """Verify `len(pk) == 1` in `_thin_go` ACTUALLY fires `_two_up` and cleanly disables `shared_sets`."""
     torch.manual_seed(404)
     m_base = SLM(_pre_cfg(mem_read_heads=2, chunk=8)).double().train()
     _init_nontrivial(m_base)
-    B, T = 2, 16
-    idx = torch.randint(10, 60, (B, T))
-    idx[:, 0] = ASST
-    w = torch.ones(B, T, dtype=torch.float64)
-    think = torch.zeros(B, T, dtype=torch.bool)
-    # Exactly ONE token active after pass 0 with ONE sheet loaded at position 0 of row 0
-    sheets = torch.randint(10, 60, (B, 1, 8))
-    load_at = torch.tensor([[0], [-1]])
-    thoughts = torch.full((B, 5, m_base.c.slots, T), -1, dtype=torch.long)
-    thoughts[0, :4, 0, 8] = 15
-    thoughts[0, :4, 1, 8] = 20
+    # Exactly ONE active token at (b=0, t_says=9, chunk 1) with ONE sheet loaded at pos 8 (same chunk!) -> len(pk) == 1!
+    batch = _make_sparse_task_batch(
+        B=2, T=32, slots=m_base.c.slots, n_sheets=1, dev=torch.device("cpu"),
+        dtype=torch.float64, chunk=8, max_loops=m_base.c.max_loops,
+        active_positions=[(0, 10, 5)],
+        load_at_override=torch.tensor([[8], [-1]]),
+    )
 
     res = {}
     for one_back in (False, True):
@@ -192,10 +257,25 @@ def test_loaded_single_pair_two_up_guard_cpu():
         m.alone = 0.0
         m.alone_fed = 0.0
         m.thin_fed = True
+        m.thin_once = True
         m.thin_mlp = True
+        counts = {"thin_go": 0, "two_up_1": 0}
+        orig_thin_go = m._thin_go
+        orig_two_up = m._two_up
+        def _wrap_thin(*a, _orig=orig_thin_go, _c=counts, **kw):
+            _c["thin_go"] += 1
+            return _orig(*a, **kw)
+        def _wrap_two(compact, pk, pl, _orig=orig_two_up, _c=counts):
+            if len(pk) == 1:
+                _c["two_up_1"] += 1
+            return _orig(compact, pk, pl)
+        m._thin_go = _wrap_thin
+        m._two_up = _wrap_two
         torch.manual_seed(77)
-        loss, _ = m.loss(idx, w, think, sheets=sheets, load_at=load_at, thoughts=thoughts, p_seq=1.0, p_think=1.0, p_chain=1.0)
+        loss, _ = m.loss(**batch)
         loss.backward()
+        assert counts["thin_go"] >= 3, f"expected _thin_go >= 3, got {counts}"
+        assert counts["two_up_1"] >= 3, f"expected _two_up(len(pk)==1) >= 3, got {counts}"
         res[one_back] = (loss.item(), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None})
         del loss, m
     gc.collect()
@@ -203,6 +283,174 @@ def test_loaded_single_pair_two_up_guard_cpu():
     assert abs(res[False][0] - res[True][0]) < 1e-12
     for k in res[False][1]:
         assert (res[False][1][k] - res[True][1][k]).abs().max().item() < 1e-11, f"mismatch @ {k}"
+
+
+def test_fed_rows_points_none_long_thoughts_no_index_error_cpu():
+    """Regression for `model.py:2905` IndexError when `fed_rows` has pass `r >= D-1` with `points=None`."""
+    torch.manual_seed(405)
+    m = SLM(_pre_cfg(mem_read_heads=2, chunk=8, max_loops=4, cap=8)).double().train()
+    _init_nontrivial(m)
+    m.mem.one_back = True
+    batch = _make_sparse_task_batch(
+        B=2, T=32, slots=m.c.slots, n_sheets=1, dev=torch.device("cpu"),
+        dtype=torch.float64, chunk=8, max_loops=4,
+        active_positions=[(0, 10, 6), (1, 18, 7)],
+        include_points=False,
+    )
+    loss, _ = m.loss(**batch)
+    loss.backward()
+    assert torch.isfinite(loss)
+    del loss, m
+    gc.collect()
+    assert len(smem._SHARED_BUCKETS) == 0
+
+
+def test_is_compiled_d293_guard_cpu():
+    """Verify `SLM.is_compiled(sig)` sees `quick_loop` under `mem_pre_loop=True` and invalidates on sig change."""
+    m = SLM(_pre_cfg(mem_pre_loop=True, near=False))
+    sig_a = (False, True, None, True, False, True)
+    sig_b = (False, True, True, True, False, True)
+    assert not m.is_compiled()
+    assert not m.is_compiled(sig_a)
+    m.quick_loop = object()
+    m._compile_sig = sig_a
+    assert m.quick is None and m.conv is None
+    assert m.is_compiled()
+    assert m.is_compiled(sig_a)
+    assert not m.is_compiled(sig_b)
+
+
+# ---------------------------------------------------------------------------
+# Finding 1: Partial `autograd.grad(..., retain_graph=True)` zero contamination
+# ---------------------------------------------------------------------------
+def test_partial_autograd_shared_bag_no_contamination_cpu():
+    """Repro of Astra Finding 1: partial `grad(out, val, retain_graph=True)` must NOT double-count into
+    a subsequent `grad(out, table, retain_graph=True)`."""
+    table = torch.tensor([[3.0], [5.0]], requires_grad=True)
+    rows = torch.tensor([[0]])
+    val = torch.tensor([[2.0]], requires_grad=True)
+    tok = smem._Shared.apply(table)
+    out = smem.Overlay.bag(rows, table, val, shared=tok).sum()
+
+    g_val = torch.autograd.grad(out, val, retain_graph=True)[0]
+    assert torch.allclose(g_val, torch.tensor([[3.0]]))
+    g_tbl1 = torch.autograd.grad(out, table, retain_graph=True)[0]
+    assert torch.allclose(g_tbl1, torch.tensor([[2.0], [0.0]])), f"contaminated table grad: {g_tbl1}"
+    g_tbl2 = torch.autograd.grad(out, table)[0]
+    assert torch.allclose(g_tbl2, torch.tensor([[2.0], [0.0]])), f"second table grad mismatch: {g_tbl2}"
+    del out, tok
+    gc.collect()
+    assert len(smem._SHARED_BUCKETS) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_partial_autograd_cuda_buckets_no_contamination():
+    """Verify partial `autograd.grad(..., retain_graph=True)` does NOT contaminate `_SharedRowsKV`,
+    `_SharedThinKV`, or `_SpanShared`."""
+    from slm import rows_sdpa_kernel as rsk, span_kernel as sk, thin_sdpa_kernel as tsk
+
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        dev = torch.device("cuda")
+        torch.manual_seed(808)
+
+        # 1. `_SharedRowsKV`
+        K, U, C2, H, G, HD = 16, 128, 64, 4, 4, 32
+        kv_u = torch.randn(U, G, 2 * HD, device=dev, dtype=torch.float32, requires_grad=True)
+        q = torch.randn(K, H, HD, device=dev, dtype=torch.float32, requires_grad=True)
+        nk = torch.randn(K, G, 2 * HD, device=dev, dtype=torch.float32, requires_grad=True)
+        back = (torch.randint(0, U - C2 + 1, (K,), device=dev, dtype=torch.int32)[:, None]
+                + torch.arange(C2, device=dev, dtype=torch.int32)[None, :]) % U
+        tlim = torch.full((K,), C2 - 1, device=dev, dtype=torch.int32)
+        bounds = torch.arange(K + 1, device=dev, dtype=torch.int32)
+        wj = torch.arange(K, device=dev, dtype=torch.int32)
+        ww = tlim.clone()
+        sh_r = rsk.rows_sdpa_shared(kv_u)
+        out_r = rsk.rows_sdpa_indexed(q, kv_u, back, nk, tlim, bounds, wj, ww, shared_kv=sh_r).square().sum()
+        torch.autograd.grad(out_r, q, retain_graph=True)
+        g_kv1 = torch.autograd.grad(out_r, kv_u, retain_graph=True)[0]
+        g_kv2 = torch.autograd.grad(out_r, kv_u)[0]
+        assert (g_kv1 - g_kv2).abs().max().item() < 1e-5
+        del out_r, sh_r
+
+        # 2. `_SharedThinKV`
+        B, T, C = 2, 128, 64
+        kv_base = torch.randn(B, G, T, 2 * HD, device=dev, dtype=torch.float32, requires_grad=True)
+        b, t = (torch.rand(B, T, device=dev) < 0.2).nonzero(as_tuple=True)
+        qt = torch.randn(len(b), H, HD, device=dev, dtype=torch.float32, requires_grad=True)
+        kk = torch.randn(len(b), G, 2 * HD, device=dev, dtype=torch.float32, requires_grad=True)
+        at, bnd = tsk.prepare_thin_sdpa_index(b, t, B, T, C)
+        sh_t = tsk.thin_sdpa_shared(kv_base)
+        out_t = tsk.thin_sdpa_frozen_shared(qt, kv_base, kk, b, t, C, at, bnd, sh_t).square().sum()
+        torch.autograd.grad(out_t, qt, retain_graph=True)
+        g_tb1 = torch.autograd.grad(out_t, kv_base, retain_graph=True)[0]
+        g_tb2 = torch.autograd.grad(out_t, kv_base)[0]
+        assert (g_tb1 - g_tb2).abs().max().item() == 0.0
+        del out_t, sh_t
+
+        # 3. `_SpanShared`
+        place = torch.randn(2, 32, 32, device=dev, dtype=torch.float32, requires_grad=True)
+        bs = torch.tensor([0, 1], device=dev)
+        p0 = torch.tensor([2, 4], device=dev)
+        p1 = torch.tensor([6, 9], device=dev)
+        scale = torch.tensor(2.0, device=dev, requires_grad=True)
+        sh_s = sk.shared(place)
+        o0, o1, om = sk.span_read_shared(place, bs, p0, p1, sh_s)
+        out_s = ((o0 + o1 + om) * scale).sum()
+        torch.autograd.grad(out_s, scale, retain_graph=True)
+        g_pl1 = torch.autograd.grad(out_s, place, retain_graph=True)[0]
+        g_pl2 = torch.autograd.grad(out_s, place)[0]
+        assert (g_pl1 - g_pl2).abs().max().item() < 1e-6
+        del out_s, o0, o1, om, sh_s
+
+        gc.collect()
+        assert len(rsk._ROWS_KV_BUCKETS) == 0
+        assert len(tsk._THIN_KV_BUCKETS) == 0
+        assert len(sk._SPAN_BUCKETS) == 0
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+
+# ---------------------------------------------------------------------------
+# Finding 2: Abandoned multipass thin-KV forward must NEVER leak buckets on GC
+# ---------------------------------------------------------------------------
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("use_ckpt", [False, True])
+def test_thin_sdpa_abandoned_multipass_no_leak(use_ckpt):
+    """Repro of Astra Finding 2: dependent multipass forwards where pass 2's `kv_k` depends on pass 1's output
+    must release `_THIN_KV_BUCKETS` on GC even when `.backward()` is never called."""
+    from torch.utils.checkpoint import checkpoint as grad_ckpt
+    from slm import thin_sdpa_kernel as tsk
+
+    dev = torch.device("cuda")
+    B, g, h, T, hd, C = 2, 2, 4, 128, 32, 64
+    b, t = (torch.rand(B, T, device=dev) < 0.25).nonzero(as_tuple=True)
+    at, bounds = tsk.prepare_thin_sdpa_index(b, t, B, T, C)
+    K = len(b)
+    proj = torch.randn(h * hd, g * 2 * hd, device=dev)
+
+    def _abandoned_run(n_passes):
+        kv_base = torch.randn(B, g, T, 2 * hd, device=dev, requires_grad=True)
+        sh = tsk.thin_sdpa_shared(kv_base)
+        kk = kv_base.transpose(1, 2)[b, t]
+        for _ in range(n_passes):
+            q = torch.randn(K, h, hd, device=dev, requires_grad=True)
+            if use_ckpt:
+                def _fn(q_, kb_, kk_, b_, t_, at_, bnd_, tok_, bid_):
+                    return tsk.thin_sdpa_frozen_shared(q_, kb_, kk_, b_, t_, C, at_, bnd_, (tok_, bid_))
+                out = grad_ckpt(_fn, q, kv_base, kk, b, t, at, bounds, sh[0], sh[1], use_reentrant=False)
+            else:
+                out = tsk.thin_sdpa_frozen_shared(q, kv_base, kk, b, t, C, at, bounds, sh)
+            # Dependent pass-2 kv_k carrying autograd dependency on pass-1 output -> shared token!
+            kk = (out.flatten(1) @ proj).view(K, g, 2 * hd)
+        return None
+
+    _abandoned_run(1)
+    _abandoned_run(2)
+    _abandoned_run(3)
+    gc.collect()
+    assert len(tsk._THIN_KV_BUCKETS) == 0, f"leaked thin KV buckets: {tsk._THIN_KV_BUCKETS}"
 
 
 # ---------------------------------------------------------------------------
@@ -238,14 +486,12 @@ def test_rows_sdpa_shared_multipass_parity(H, G, HD, dtype, head_major):
         nks = [torch.randn(K, G, 2 * HD, device=dev, dtype=dtype) for _ in range(S)]
         gos = [torch.randn(K, H, HD, device=dev, dtype=dtype) for _ in range(S)]
 
-        # Unshared reference
         kv_r = kv0.detach().clone().requires_grad_(True)
         qr = [q.detach().clone().requires_grad_(True) for q in qs]
         nkr = [nk.detach().clone().requires_grad_(True) for nk in nks]
         outs_r = [rsk.rows_sdpa_indexed(q, kv_r, back, nk, tlim, bounds, wj, ww) for q, nk in zip(qr, nkr)]
         sum((o.float() * go.float()).sum() for o, go in zip(outs_r, gos)).backward()
 
-        # Shared accumulator
         kv_s = kv0.detach().clone().requires_grad_(True)
         qs_s = [q.detach().clone().requires_grad_(True) for q in qs]
         nks_s = [nk.detach().clone().requires_grad_(True) for nk in nks]
@@ -271,12 +517,14 @@ def test_rows_sdpa_shared_multipass_parity(H, G, HD, dtype, head_major):
 
 
 # ---------------------------------------------------------------------------
-# Fix 5: `PreLoopBeyondCGPool` strict FP32 IEEE parity vs eager `beyond()`
+# Fix 5 + Finding 4: `PreLoopBeyondCGPool` FP32 parity (loss + grads),
+# pool reuse, `U` tier growth (4096 -> 24576), stale-gen & param-replace guards
 # ---------------------------------------------------------------------------
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_pre_loop_beyond_cg_fp32_parity():
+def test_pre_loop_beyond_cg_fp32_parity_reuse_growth_and_guards():
     """Strict FP32 IEEE (`allow_tf32=False`) full-step parity of `PreLoopBeyondCGPool` vs eager `beyond()`
-    with `mem_pre_loop=True, near=False`, loaded sheets, `far` chains, and `u_cap` reuse/growth."""
+    reusing ONE model across 3 batches: initial capture (U<=4096), pool reuse (same tier), and tier growth
+    (U>4096 -> u_cap=24576), plus stale-generation rejection and parameter-replacement invalidation."""
     prev_tf32 = torch.backends.cuda.matmul.allow_tf32
     prev_cudnn = torch.backends.cudnn.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -284,34 +532,48 @@ def test_pre_loop_beyond_cg_fp32_parity():
     try:
         torch.manual_seed(606)
         dev = torch.device("cuda")
-        cfg = _pre_cfg(chunk=32, max_loops=4, cap=10, d=64, n_head=4, head=16, kv_heads=4,
+        cfg = _pre_cfg(chunk=64, max_loops=4, cap=10, d=64, n_head=4, head=16, kv_heads=4,
                        coda_n_head=4, coda_kv_heads=4, mem_read_heads=2, gate_drop=0.0)
-        m_base = SLM(cfg).to(dev).float().train()
-        _init_nontrivial(m_base)
+        m_eager = SLM(cfg).to(dev).float().train()
+        _init_nontrivial(m_eager)
+        m_cg = copy.deepcopy(m_eager)
+        for m, use_cg in ((m_eager, False), (m_cg, True)):
+            m.mem.one_back = True
+            m.thin_fed = True
+            m.thin_once = True
+            m.thin_mlp = True
+            m.beyond_cg = use_cg
+            m._beyond_cg_dynamic = True
 
-        batch1 = _make_task_batch(B=4, T=64, slots=cfg.slots, n_sheets=2, dev=dev, dtype=torch.float32, chunk=cfg.chunk)
-        batch2 = _make_task_batch(B=6, T=96, slots=cfg.slots, n_sheets=1, dev=dev, dtype=torch.float32, chunk=cfg.chunk)
+        # Batch 1: U <= 4096 (initial capture)
+        b1 = _make_sparse_task_batch(B=4, T=128, slots=cfg.slots, n_sheets=2, dev=dev, chunk=64, max_loops=4)
+        # Batch 2: U <= 4096 (pool reuse on same model, different sheet count)
+        b2 = _make_sparse_task_batch(B=6, T=192, slots=cfg.slots, n_sheets=1, dev=dev, chunk=64, max_loops=4)
+        # Batch 3: U > 4096 -> triggers tier growth 4096 -> 24576 (40 rows x 128 window spots = 5120 unique spots)
+        pos3 = [(bi, 66, 6) for bi in range(40)]
+        b3 = _make_sparse_task_batch(B=40, T=128, slots=cfg.slots, n_sheets=1, dev=dev, chunk=64, max_loops=4,
+                                     active_positions=pos3)
 
-        for bi, batch in enumerate((batch1, batch2)):
-            m_eager = copy.deepcopy(m_base)
-            m_cg = copy.deepcopy(m_base)
-            for m, use_cg in ((m_eager, False), (m_cg, True)):
-                m.mem.one_back = True
-                m.thin_fed = True
-                m.thin_once = True
-                m.thin_mlp = True
-                m.beyond_cg = use_cg
-                m._beyond_cg_dynamic = True
-                m.zero_grad(set_to_none=True)
-                torch.manual_seed(1234 + bi)
-                loss, _ = m.loss(**batch)
-                loss.backward()
-                del loss, m
+        for bi, (batch, exp_ucap) in enumerate(((b1, 4096), (b2, 4096), (b3, 24576))):
+            m_eager.zero_grad(set_to_none=True)
+            torch.manual_seed(1234 + bi)
+            le, _ = m_eager.loss(**batch)
+            le_val = float(le.item())
+            le.backward()
+            del le
 
-            assert hasattr(m_cg, "_beyond_pre_cg_pool") and len(m_cg._beyond_pre_cg_pool.buckets) >= 1
+            m_cg.zero_grad(set_to_none=True)
+            torch.manual_seed(1234 + bi)
+            lc, _ = m_cg.loss(**batch)
+            lc_val = float(lc.item())
+            lc.backward()
+            del lc
+
+            pool = m_cg._beyond_pre_cg_pool
+            assert pool.u_cap == exp_ucap, f"batch {bi}: expected u_cap={exp_ucap}, got {pool.u_cap}"
             assert not hasattr(m_eager, "_beyond_pre_cg_pool")
+            assert abs(le_val - lc_val) < 1e-6, f"batch {bi}: loss mismatch {le_val} vs {lc_val}"
 
-            # Re-run forward to compare exact losses cleanly + check all grads
             g_e = {k: p.grad.double() for k, p in m_eager.named_parameters() if p.grad is not None}
             g_c = {k: p.grad.double() for k, p in m_cg.named_parameters() if p.grad is not None}
             assert set(g_e.keys()) == set(g_c.keys())
@@ -321,7 +583,31 @@ def test_pre_loop_beyond_cg_fp32_parity():
             cos = torch.nn.functional.cosine_similarity(v_e[None], v_c[None]).item()
             assert max_abs < 2e-5, f"batch {bi}: PreLoopBeyondCGPool grad max_abs={max_abs:.3e}"
             assert cos > 0.999999, f"batch {bi}: PreLoopBeyondCGPool grad_cos={cos:.8f}"
-            del m_eager, m_cg
+
+        # Stale generation check: forward -> pool.reset() -> backward MUST raise RuntimeError
+        pool = m_cg._beyond_pre_cg_pool
+        gen_before = pool.gen
+        m_cg.zero_grad(set_to_none=True)
+        torch.manual_seed(9999)
+        l_stale, _ = m_cg.loss(**b1)
+        pool.reset()
+        assert pool.gen == gen_before + 1
+        with pytest.raises(RuntimeError, match="Stale PreLoopBeyondCGPool"):
+            l_stale.backward()
+        del l_stale
+
+        # Parameter replacement invalidation check (`_check_params_valid` detects replaced nn.Parameter!)
+        m_cg.zero_grad(set_to_none=True)
+        torch.manual_seed(9998)
+        l_ok, _ = m_cg.loss(**b1)
+        l_ok.backward()
+        del l_ok
+        gen_cap = pool.gen
+        m_cg.anchor = torch.nn.Parameter(m_cg.anchor.detach().clone())
+        pool._check_params_valid()
+        assert pool.gen == gen_cap + 1 and pool.shared_bufs is None
+
+        del m_eager, m_cg, pool
         gc.collect()
         assert len(smem._SHARED_BUCKETS) == 0
     finally:

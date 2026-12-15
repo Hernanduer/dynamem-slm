@@ -1304,7 +1304,8 @@ def main(argv=None, carried=None):
     memory.TRITON, model.thin_near_step = a.triton_overlap, a.thin_near_step
     HEAD.update(block=a.head_block, fold=a.head_fold)
     assert not (cfg.mem_gate and dev == "cuda" and a.compile == "whole"), "a read gate (Config.mem_gate) counts its reads in Python: not in the whole pass compiled"
-    if a.compile != "off" and dev == "cuda" and model.quick is None and model.conv is None:  # (a carried model is compiled already)
+    compile_sig = (a.compile == "whole", a.compile_rows, True if a.compile_dynamic else None, a.compile_prelude, a.compile_graphs, a.compile_coda)
+    if a.compile != "off" and dev == "cuda" and not model.is_compiled(compile_sig):  # (a carried model is compiled already, incl. D293 quick_loop)
         model.compile_conv(workers=a.compile_workers, whole=a.compile == "whole", rows=a.compile_rows, dynamic=True if a.compile_dynamic else None, prelude=a.compile_prelude,
                            graphs=a.compile_graphs, coda=a.compile_coda)
     if a.mlp is None and a.loop_mlp is None and a.coda_mlp is None and a.n_pre is None and a.n_loop is None and a.coda is None and a.d is None and a.n_head is None and a.coda_n_head is None and a.coda_kv_heads is None:

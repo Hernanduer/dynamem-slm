@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from torch.nn.attention.bias import causal_lower_right
 
 from .layers import QK_TOP, RMSNorm, _flash_on, rope, wide
+from .shared_bwd import BucketRegistry
 from .tok import PAD, VOCAB
 
 # `Overlay.overlap` on the card by the Triton kernels of slm/overlap_kernel.py where Triton is there, which nothing waits for
@@ -159,26 +160,17 @@ class _Lay(torch.autograd.Function):
         return None if like is None else torch.stack([torch.zeros_like(like) if g is None else g for g in grads], 1)
 
 
-_SHARED_BUCKETS = {}
-_SHARED_NEXT_ID = [0]
-
-
-class _DropBucket:
-    """Pops `_SHARED_BUCKETS[bid]` on GC if `backward()` is never called after `forward(..., deep=True)`."""
-    __slots__ = ("bid",)
-
-    def __init__(self, bid):
-        self.bid = bid
-
-    def __del__(self):
-        _SHARED_BUCKETS.pop(self.bid, None)
+_SHARED_REG = BucketRegistry("slm.memory.shared")
+_SHARED_BUCKETS = _SHARED_REG.buckets
 
 
 @torch.library.custom_op("slm::bag_push", mutates_args=())
 def _bag_push(rows: torch.Tensor, val: torch.Tensor, grad: torch.Tensor, bid: torch.Tensor) -> torch.Tensor:
-    b = _SHARED_BUCKETS.get(int(bid.item()))
+    bid_i = int(bid.item())
+    b = _SHARED_REG.get(bid_i)
     if b is not None:
         b.append((rows, val, grad))
+        _SHARED_REG.arm_cleanup(bid_i, list.clear)
     return grad.new_zeros(())
 
 
@@ -223,19 +215,17 @@ class _Shared(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, flat):
-        bid = _SHARED_NEXT_ID[0]
-        _SHARED_NEXT_ID[0] += 1
-        _SHARED_BUCKETS[bid] = []
+        bid, drop, bid_t = _SHARED_REG.alloc([])
         ctx.bid = bid
-        ctx._drop = _DropBucket(bid)
+        ctx._drop = drop
         ctx.save_for_backward(flat)
-        return flat.new_zeros(()), torch.tensor(bid, dtype=torch.int64, device="cpu")
+        return flat.new_zeros(()), bid_t
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, _, __):
         (flat,) = ctx.saved_tensors
-        bucket = _SHARED_BUCKETS.get(ctx.bid)
+        bucket = _SHARED_REG.get(ctx.bid)
         if not bucket:
             return None
         items = list(bucket)

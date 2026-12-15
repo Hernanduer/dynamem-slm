@@ -2899,12 +2899,16 @@ class SLM(nn.Module):
             elif c.feed and r < top - 1 and not (own and deep and far is None) and fed is not None:  # training: the rows the data reads back
                 if r < len(fed) and len(fed[r]):
                     b, t = fed[r][:, 0].contiguous(), fed[r][:, 1].contiguous()
-                    if selfed is not None:
-                        x = self.fed_into(x, h, b, t, active, thoughts[b, r, :, t], None if points is None or not c.point else points[b, r, :, t], place, feeds, selfed[b, t], keys, place_cs, pts_all=points, pass_r=r, shared_feeds=shared_feeds)
+                    gr = thoughts[b, r, :, t] if (thoughts is not None and r < thoughts.shape[1]) else None
+                    pr = None if (points is None or not c.point or r >= points.shape[1]) else points[b, r, :, t]
+                    if gr is None:
+                        pass
+                    elif selfed is not None:
+                        x = self.fed_into(x, h, b, t, active, gr, pr, place, feeds, selfed[b, t], keys, place_cs, pts_all=points, pass_r=r, shared_feeds=shared_feeds)
                     elif place_cs is not None:
-                        x = fed_into(x, h, b, t, active, thoughts[b, r, :, t], None if points is None or not c.point else points[b, r, :, t], place, feeds, None, None, place_cs, shared_feeds=shared_feeds)
+                        x = fed_into(x, h, b, t, active, gr, pr, place, feeds, None, None, place_cs, shared_feeds=shared_feeds)
                     else:
-                        x = fed_into(x, h, b, t, active, thoughts[b, r, :, t], None if points is None or not c.point else points[b, r, :, t], place, feeds, shared_feeds=shared_feeds)
+                        x = fed_into(x, h, b, t, active, gr, pr, place, feeds, shared_feeds=shared_feeds)
             elif c.feed and r < top - 1 and not (own and deep and far is None):
                 back = self.reread(h, table, active, None if thoughts is None else has(thoughts, r).transpose(1, 2), said, feeds)
                 if c.point:
@@ -4795,6 +4799,15 @@ class SLM(nn.Module):
     quick_loop_sets = None  # ... without CUDA graphs, for shapes that change
     quick_loop_ckpt = None  # ... compiled checkpointed `loop_blocks` when `n_loop >= 3`
 
+    _compile_sig = None
+
+    def is_compiled(self, sig=None):
+        """True if `compile_conv` has already installed wrappers (and matches `sig` when given), covering `quick_loop` under `mem_pre_loop`."""
+        installed = (self.conv is not None) or (self.quick_loop is not None if self.c.mem_pre_loop else self.quick is not None)
+        if not installed:
+            return False
+        return True if sig is None else (self._compile_sig == sig)
+
     def compile_conv(self, workers=1, whole=False, rows=False, dynamic=None, prelude=False, graphs=False, coda=False):
         """Compile what training runs most (`torch.compile`).
 
@@ -4929,6 +4942,7 @@ class SLM(nn.Module):
             self.quick_coda_packed_eval = torch.compile(self._coda_rows_packed_eval, fullgraph=True, dynamic=True)
             if self.c.explore_ent:  # dedicated no_grad coda for `_ent_hard` so `quick_coda_kv` never recompiles on grad_mode
                 self.quick_coda_eval = torch.compile(self._coda, fullgraph=True, dynamic=dyn)
+        self._compile_sig = (whole, rows, dynamic, prelude, graphs, coda)
 
     def loss(self, idx, weight, think, sheets=None, load_at=None, p_seq=0.5, p_think=0.25, delta=0.1, halt_weight=0.5, write_cost=0.0,
              thoughts=None, p_chain=0.0, says_weight=0.5, slot_weight=1.0, block=None, sheets_used=None, regret=0.0, rest=False, loads=None,

@@ -10,9 +10,12 @@ Backward is completely `atomic_add`-free and deterministic.
 """
 
 import math
+import weakref
 import torch
 import triton
 import triton.language as tl
+
+from .shared_bwd import BucketRegistry
 
 _LOG2E = 1.4426950408889634
 
@@ -555,40 +558,32 @@ def thin_sdpa_packed(
 # passes (`r = 1..D-1`): eliminates 14x 48 MB `index_put_transpose_zeros` +
 # 14x 48 MB `aten::add_` per Stage-2 task step with 100% deterministic math.
 # ---------------------------------------------------------------------------
-_THIN_KV_BUCKETS = {}
-_THIN_KV_NEXT_ID = [0]
+_THIN_KV_REG = BucketRegistry("slm.thin_sdpa_kernel.shared")
+_THIN_KV_BUCKETS = _THIN_KV_REG.buckets
 
 
-class _DropThinKVBucket:
-    __slots__ = ("bid",)
-
-    def __init__(self, bid):
-        self.bid = bid
-
-    def __del__(self):
-        _THIN_KV_BUCKETS.pop(self.bid, None)
+def _reset_thin_slot(slot):
+    slot[0] = slot[1] = slot[2] = slot[3] = slot[5] = None
+    slot[4] = -1
 
 
 class _SharedThinKV(torch.autograd.Function):
     @staticmethod
     def forward(ctx, kv_base):
-        bid = _THIN_KV_NEXT_ID[0]
-        _THIN_KV_NEXT_ID[0] += 1
-        # slot = [dkv_acc, kv_work, work_bt, work_kvk, work_kvk_ver, acc_zero_bt]
-        _THIN_KV_BUCKETS[bid] = [None, None, None, None, -1, None]
+        # slot = [dkv_acc, kv_work, work_bt_ref, work_kvk_ref, work_kvk_ver, acc_zero_bt_ref]
+        bid, drop, bid_t = _THIN_KV_REG.alloc([None, None, None, None, -1, None])
         ctx.bid = bid
-        ctx._drop = _DropThinKVBucket(bid)
-        return kv_base.new_zeros(()), torch.tensor(bid, dtype=torch.int64, device="cpu")
+        ctx._drop = drop
+        return kv_base.new_zeros(()), bid_t
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, _, __):
-        slot = _THIN_KV_BUCKETS.get(ctx.bid)
+        slot = _THIN_KV_REG.get(ctx.bid)
         if slot is None:
             return None
         dkv = slot[0]
-        slot[0] = slot[1] = slot[2] = slot[3] = slot[5] = None
-        slot[4] = -1
+        _reset_thin_slot(slot)
         return dkv
 
 
@@ -600,29 +595,37 @@ def thin_sdpa_shared(kv_base: torch.Tensor):
 
 
 def _ensure_kv_work(slot, kv_base: torch.Tensor, kv_k: torch.Tensor, b: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-    """Return a single reused `(B, g, T, 2*hd)` working buffer overlaying `kv_k` at `(b, t)` on frozen `kv_base`."""
+    """Return a single reused detached `(B, g, T, 2*hd)` working buffer overlaying `kv_k` at `(b, t)` on frozen `kv_base`.
+    Uses weak references for `(b, t)` and `kv_k` so an abandoned multipass forward never forms a GC retention cycle."""
     if slot is None:
-        kv_full = kv_base.contiguous().clone()
+        kv_full = kv_base.detach().contiguous().clone()
         if b.numel() > 0:
-            kv_full.transpose(1, 2).index_put_((b, t), kv_k.to(kv_full.dtype))
+            kv_full.transpose(1, 2).index_put_((b, t), kv_k.detach().to(kv_full.dtype))
         return kv_full
     kv_work = slot[1]
     if kv_work is None:
-        kv_work = kv_base.contiguous().clone()
+        kv_work = kv_base.detach().contiguous().clone()
         slot[1] = kv_work
         slot[2] = None
         slot[3] = None
         slot[4] = -1
     w_bt = slot[2]
-    if w_bt is not None and (w_bt[0] is b and w_bt[1] is t) and slot[3] is kv_k and slot[4] == kv_k._version:
+    w_b = None if w_bt is None else w_bt[0]()
+    w_t = None if w_bt is None else w_bt[1]()
+    w_kvk = None if slot[3] is None else slot[3]()
+    if w_b is b and w_t is t and w_kvk is kv_k and slot[4] == kv_k._version:
         return kv_work
     kw_bt = kv_work.transpose(1, 2)
-    if w_bt is not None and not (w_bt[0] is b and w_bt[1] is t) and w_bt[0].numel() > 0:
-        kw_bt.index_put_(w_bt, kv_base.transpose(1, 2)[w_bt[0], w_bt[1]].to(kv_work.dtype))
+    if w_bt is not None and not (w_b is b and w_t is t):
+        if w_b is not None and w_t is not None:
+            if w_b.numel() > 0:
+                kw_bt.index_put_((w_b, w_t), kv_base.detach().transpose(1, 2)[w_b, w_t].to(kv_work.dtype))
+        else:
+            kv_work.copy_(kv_base.detach().contiguous())
     if b.numel() > 0:
-        kw_bt.index_put_((b, t), kv_k.to(kv_work.dtype))
-    slot[2] = (b, t)
-    slot[3] = kv_k
+        kw_bt.index_put_((b, t), kv_k.detach().to(kv_work.dtype))
+    slot[2] = (weakref.ref(b), weakref.ref(t))
+    slot[3] = weakref.ref(kv_k)
     slot[4] = kv_k._version
     return kv_work
 
@@ -640,7 +643,8 @@ def _thin_sdpa_frozen_fwd_op(
     lse = torch.empty((K, h), dtype=torch.float32, device=q.device)
     if K == 0 or N == 0:
         return out, lse
-    slot = _THIN_KV_BUCKETS.get(int(bid.item()))
+    bid_i = int(bid.item())
+    slot = _THIN_KV_REG.get(bid_i)
     kv_full = _ensure_kv_work(slot, kv_base, kv_k, b, t)
     if q.stride(-1) != 1:
         q = q.contiguous()
@@ -686,7 +690,8 @@ def _thin_sdpa_frozen_bwd_op(
     go = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
     if q.stride(-1) != 1:
         q = q.contiguous()
-    slot = _THIN_KV_BUCKETS.get(int(bid.item()))
+    bid_i = int(bid.item())
+    slot = _THIN_KV_REG.get(bid_i)
     kv_full = _ensure_kv_work(slot, kv_base, kv_k, b, t)
     use_bf16 = q.dtype == torch.bfloat16
     bm, bn, bd, warps, stages = _tile_cfg(C, hd, use_bf16)
@@ -714,7 +719,9 @@ def _thin_sdpa_frozen_bwd_op(
     if need_kv:
         bm_k = 32 if (C >= 32 and bd <= 64) else 16
         bn_k = 64 if (use_bf16 and C >= 64 and bd <= 64) else (32 if C >= 32 else 16)
-        if need_base and slot is not None:
+        if need_base:
+            slot = _THIN_KV_REG.require(bid_i)
+            _THIN_KV_REG.arm_cleanup(bid_i, _reset_thin_slot)
             dkv_acc = slot[0]
             if dkv_acc is None:
                 dkv_acc = torch.empty((B, g, T, 2 * hd), dtype=kv_full.dtype, device=kv_full.device)
@@ -736,11 +743,11 @@ def _thin_sdpa_frozen_bwd_op(
                 if need_k:
                     dkv_k = dkv_bt[b, t].clone()
                 dkv_bt.index_put_((b, t), dkv_bt.new_zeros(()).expand(K, g, 2 * hd))
-                slot[5] = (b, t)
+                slot[5] = (weakref.ref(b), weakref.ref(t))
             else:
                 dkv_bt = dkv_acc.transpose(1, 2)
                 z_bt = slot[5]
-                same_z = z_bt is not None and z_bt[0] is b and z_bt[1] is t
+                same_z = z_bt is not None and z_bt[0]() is b and z_bt[1]() is t
                 if not same_z:
                     old_k = dkv_bt[b, t].clone()
                     dkv_bt.index_put_((b, t), old_k.new_zeros(()).expand_as(old_k))
