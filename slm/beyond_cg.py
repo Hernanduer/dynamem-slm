@@ -1331,10 +1331,13 @@ def _get_or_capture_bucket(model, kb, xk, sk, phk, midk, lift, ck, weigh, err, w
 def try_rows_tail_cg(model, x, h, stop, active, b, t, start_r, D, tie, cis, seen, sets, near,
                      cut, xa, lanes, v0, mid, records, xs, count, shared, phist, kv_mid=None):
     """Run story `_rows_tail` (`start_r .. D - 1`) via shared `BeyondCGPool` CUDA graphs when all guards match."""
+    from . import fastpaths as _fp
     from .memory import Loaded
     c = model.c
     K = len(b)
     S = D - start_r
+    if c.mem_pre_loop and _fp._ACTIVE is not None:
+        _fp.note("rows_tail_cg", "pre_loop_excluded", K=K)
     if (not getattr(model, "rows_tail_cg", True) or not getattr(model, "beyond_cg", False)
             or not x.is_cuda or not torch.is_grad_enabled() or torch.compiler.is_compiling()
             or start_r < model.PASS_HIST - 1 or S <= 0
@@ -2246,6 +2249,7 @@ def try_beyond_pre_cg(model, x, rows, start, cis, seen, sets, feeds, place, thou
                       count, xa, free, own_fed, lanes, v0, mid, place_cs, phist, ran, pick, said, aimed, cap,
                       kv_mid=None, shared_feeds=None):
     """Run forced `SLM.beyond()` for `c.mem_pre_loop=True, near=None` via `PreLoopBeyondCGPool` indexed CUDA graphs."""
+    from . import fastpaths as _fp
     from .memory import Loaded
     c = model.c
     D = c.max_loops
@@ -2259,12 +2263,31 @@ def try_beyond_pre_cg(model, x, rows, start, cis, seen, sets, feeds, place, thou
             or shared is None or last < start or len(rows) == 0 or len(rows) > max(BUCKETS)
             or (sets is not None and not isinstance(sets, Loaded))
             or not model._use_rows_idx(x)):
+        if _fp._ACTIVE is not None and x.is_cuda and torch.is_grad_enabled() and c.mem_pre_loop:
+            if len(rows) == 0 or last < start:
+                _fp.note("beyond_pre_cg", "data_skip", reason="empty", K=len(rows))
+            elif len(rows) > max(BUCKETS):
+                _fp.note("beyond_pre_cg", "data_skip", reason="K_exceeds_max", K=len(rows), max_K=max(BUCKETS))
+            elif not forced or free is not None or own_fed is not None or ran is not None or pick is not None or said is not None or aimed is not None:
+                _fp.note("beyond_pre_cg", "data_skip", reason="unforced_or_eval", K=len(rows))
+            else:
+                reason = (
+                    "near_not_none" if near is not None else
+                    "no_shared" if shared is None else
+                    "no_rows_idx" if not model._use_rows_idx(x) else
+                    "sets_not_loaded" if (sets is not None and not isinstance(sets, Loaded)) else
+                    "arch_guard"
+                )
+                _fp.note("beyond_pre_cg", "fallback", reason=reason, K=len(rows))
         return None
     (B, T, _), (b, t), K, lift = x.shape, rows.unbind(1), len(rows), model.passes[D - 1]
     kv_u_list, sees, wi, wj, ww, back_2d = model._windows(x, lift, cis, b, t, v0, mid, xa=xa, kv_mid=kv_mid, indexed=True)
     U = len(kv_u_list[0])
     kb = BeyondCGPool.pick_bucket(K, len(wi))
     if kb is None or U == 0 or U > U_MAX:
+        if _fp._ACTIVE is not None:
+            reason = "E_exceeds_max" if kb is None else ("U_zero" if U == 0 else "U_exceeds_max")
+            _fp.note("beyond_pre_cg", "data_skip", reason=reason, K=K, E=len(wi), U=U, max_U=U_MAX)
         return None
     v0k = v0[b, :, t].transpose(0, 1)[None].contiguous()
     midk = model._mid_pick(mid, b, t, B, T)[0] if isinstance(mid, tuple) else [mm[b, t] for mm in mid]
@@ -2287,9 +2310,19 @@ def try_beyond_pre_cg(model, x, rows, start, cis, seen, sets, feeds, place, thou
     bag_tok, bag_bid = shared
     sets_bag_tok, sets_bag_bid = sets.shared if (has_pk and getattr(sets, "shared", None) is not None) else (None, None)
     compact_arg = compact_flat.detach() if sets_bag_bid is not None else compact_flat
+    prev_pool = getattr(model, "_beyond_pre_cg_pool", None)
+    prev_gen = prev_pool.gen if prev_pool is not None else -1
+    prev_ucap = prev_pool.u_cap if prev_pool is not None else 0
+    ac_en = torch.is_autocast_enabled("cuda")
+    ac_dt = torch.get_autocast_dtype("cuda") if ac_en else xk.dtype
+    had_bkt = prev_pool is not None and (kb, ac_en, ac_dt) in prev_pool.buckets and U <= prev_ucap
     pool_obj, bkt = _get_or_capture_pre_bucket(
         model, kb, U, xk, sk, phk, midk, lift, ck, v0k, kv_u_list, back_2d, laid_flat.dtype,
     )
+    if _fp._ACTIVE is not None:
+        cg_st = "grew" if (prev_ucap > 0 and pool_obj.u_cap > prev_ucap) else ("replay" if (had_bkt and pool_obj.gen == prev_gen) else "capture")
+        _fp.note("beyond_pre_cg", cg_st, K=K, E=len(wi), U=U, bucket=kb, u_cap=pool_obj.u_cap)
+        _fp.note("rows_shared", "captured", layers=len(kv_u_list), u_cap=pool_obj.u_cap)
     out = _PreBeyondCGFn.apply(
         pool_obj, bkt, K, S, U, on_all, ck, sees, wi, wj, ww, back_2d, own, laid_flat, keys_n, dv,
         pk, pl, bag_bid, sets_bag_bid,

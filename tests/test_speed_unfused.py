@@ -692,3 +692,55 @@ def test_thin_sdpa_frozen_shared_bit_exact_fp32(use_ckpt, mode):
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_tf32
         torch.backends.cudnn.allow_tf32 = prev_cudnn
+
+
+# ---------------------------------------------------------------------------
+# Fast-path dispatch telemetry & silent-fallback regression test (`slm.fastpaths`)
+# ---------------------------------------------------------------------------
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fastpaths_cuda_dispatch_and_no_fallback_warnings():
+    """Verify `fastpaths.capture()` observes every expected fast path firing on a `mem_pre_loop=True,
+    expand=4096, n_loop=3` CUDA TASK step (capture -> replay) with zero fallback warnings."""
+    from slm import fastpaths
+
+    dev = torch.device("cuda")
+    torch.manual_seed(909)
+    cfg = _pre_cfg(
+        chunk=64, max_loops=4, cap=10, d=64, n_head=4, head=16, kv_heads=4,
+        coda_n_head=4, coda_kv_heads=4, mem_read_heads=2, expand=8192, active=32, gate_drop=0.0,
+    )
+    m = SLM(cfg).to(dev).train()
+    _init_nontrivial(m)
+    m.mem.one_back = True
+    m.alone = 0.0
+    m.alone_fed = 0.0
+    m.thin_fed = True
+    m.thin_once = True
+    m.thin_mlp = True
+    m.beyond_cg = True
+    m._beyond_cg_dynamic = True
+    assert "PreLoopBeyondCGPool" in fastpaths.describe_config(m)
+    assert "frozen_shared" in fastpaths.describe_config(m)
+
+    batch = _make_sparse_task_batch(B=4, T=128, slots=cfg.slots, n_sheets=2, dev=dev, chunk=64, max_loops=4)
+
+    for step_idx, exp_cg in ((0, "capture"), (1, "replay")):
+        m.zero_grad(set_to_none=True)
+        torch.manual_seed(100 + step_idx)
+        with fastpaths.capture() as rep, torch.autocast("cuda", dtype=torch.bfloat16):
+            loss, _ = m.loss(**batch)
+        loss.backward()
+        del loss
+        assert rep.last("beyond_pre_cg")[0] == exp_cg, rep.format()
+        assert rep.last("thin_frozen")[0] == "active", rep.format()
+        assert rep.last("rows_shared")[0] == "captured", rep.format()
+        assert "tiled" in rep.statuses("top_fp32"), rep.format()
+        ob_st, ob_info = rep.last("one_back")
+        assert ob_st == "active" and ob_info["seen"] and ob_info["sets"] and ob_info["feeds"] == cfg.slots
+        assert rep.warnings(m) == [], f"unexpected warnings: {rep.warnings(m)}"
+        assert "beyond_pre_cg" in rep.format(f"step={step_idx}")
+
+    del m
+    gc.collect()
+    assert len(smem._SHARED_BUCKETS) == 0
+

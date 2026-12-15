@@ -1308,6 +1308,10 @@ def main(argv=None, carried=None):
     if a.compile != "off" and dev == "cuda" and not model.is_compiled(compile_sig):  # (a carried model is compiled already, incl. D293 quick_loop)
         model.compile_conv(workers=a.compile_workers, whole=a.compile == "whole", rows=a.compile_rows, dynamic=True if a.compile_dynamic else None, prelude=a.compile_prelude,
                            graphs=a.compile_graphs, coda=a.compile_coda)
+    from slm import fastpaths
+    if dev == "cuda":
+        print(fastpaths.describe_config(model), flush=True)
+    fp_logged = set()
     if a.mlp is None and a.loop_mlp is None and a.coda_mlp is None and a.n_pre is None and a.n_loop is None and a.coda is None and a.d is None and a.n_head is None and a.coda_n_head is None and a.coda_kv_heads is None:
         assert model.n_params() <= 1_500_000, model.n_params()  # default architecture guard (design-192: 1,400,104; explicit --mlp/--loop-mlp/--coda-mlp/--n-loop/--d may scale wider)
     print(f"{model.n_params():,} base weights, {len(tok):,} word tokens, on {dev}")
@@ -1731,7 +1735,10 @@ def main(argv=None, carried=None):
                                          plan.rows(model.vocab_in, _id_sc) if cfg.untied_vocab else None)
                 else:
                     _swap_ctx = nullcontext()
-                with _swap_ctx, torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
+                fp_key = (2 if second else 1, "STORY" if rest else "TASK")
+                want_fp = (dev == "cuda" and fp_key not in fp_logged and (rest or far is not None or step >= a.start_step + 10))
+                fp_ctx = fastpaths.capture() if want_fp else nullcontext()
+                with _swap_ctx, fp_ctx as _fp_rep, torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
                     loss, stats = model.loss(idx, weight, think, sheets.long(), load_at.long(), p_seq, a.p_think,
                                              write_cost=a.write_cost, thoughts=(None if ((rest or (got.get("sheet") and not got.get("thinks"))) and not a.story_says) else thoughts), p_chain=a.p_chain, slot_weight=a.slot_weight, sheets_used=used,
                                              points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
@@ -1740,6 +1747,11 @@ def main(argv=None, carried=None):
                                              point_pos_drop=a.point_pos_drop, point_rope_drop=a.point_rope_drop, no_says=no_says,
                                              **({"step_drop": model.c.step_drop, "whole_drop": model.c.whole_drop, "self_feed": model.c.self_feed}
                                                 if second and (model.c.step_drop or model.c.whole_drop or model.c.self_feed) else {}))
+                if want_fp and _fp_rep is not None:
+                    fp_logged.add(fp_key)
+                    print(_fp_rep.format(f"step={step} stage={fp_key[0]} kind={fp_key[1]}"), flush=True)
+                    for w_msg in _fp_rep.warnings(model):
+                        print(f"WARNING [fastpaths]: {w_msg}", flush=True)
                 (loss / grad_accum if grad_accum > 1 else loss).backward()
                 seen += idx.numel()
                 if step_stats is not None:

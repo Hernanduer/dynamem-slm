@@ -2767,6 +2767,16 @@ class SLM(nn.Module):
                     shared = self.mem.shared(seen)  # (`one_back`: every read of these overlays, one backward)
                     if isinstance(sets, Loaded):
                         sets = sets.with_shared(self.mem.shared(sets.compact))  # (`one_back`: every read of loaded sets, one backward)
+                    from . import fastpaths as _fp
+                    if _fp._ACTIVE is not None:
+                        _fp.note(
+                            "one_back", "active" if self.mem.one_back else "off",
+                            seen=shared is not None, seen_grad=bool(seen.requires_grad),
+                            has_sets=isinstance(sets, Loaded),
+                            sets=(isinstance(sets, Loaded) and sets.shared is not None),
+                            sets_grad=(isinstance(sets, Loaded) and bool(sets.compact.requires_grad)),
+                            feeds=0 if shared_feeds is None else len(shared_feeds),
+                        )
                     if c.near and overlay:  # ... and, inside the chunk, what its tokens so far would write (`Overlay.inside`)
                         if backs is not None:  # (the writes' own reads, `Overlay.written_back`)
                             back = self.mem.written_back(backs, last, kz, seen, sets, shared, zero_first=self._skip_zero_seen)
@@ -3361,6 +3371,22 @@ class SLM(nn.Module):
         q = F.normalize(self.mem.q(h), dim=-1)
         return h if self.c.mem_gate else None, q if self.mem.slow else None, self.mem.code(q)
 
+    def _prep_compact_sets(self, sets, pairs, pad_for_compile: bool):
+        """Extract `(compact, pk, pl, shared_sets, padded)` from `Loaded`, padding size-1 dims via `_two_up`
+        when `pad_for_compile` is True (invalidating `shared_sets` when `len(pk) == 1` because `_two_up` slices
+        `compact` into a fresh 2-sheet view)."""
+        if not (isinstance(sets, Loaded) and pairs is not None):
+            return None, None, None, None, False
+        compact, pk, pl = sets.compact, pairs[0], pairs[1]
+        shared_sets = sets.shared
+        padded = False
+        if pad_for_compile and min(len(compact), len(pk)) == 1:
+            if len(pk) == 1:
+                shared_sets = None
+            compact, pk, pl = self._two_up(compact, pk, pl)
+            padded = True
+        return compact, pk, pl, shared_sets, padded
+
     def _thin_go(self, x, h, stop, lift, cis, on, thin, spots, seen, shared, sets, load_at, pairs, near, deep, xa=None, lanes=None, v0=None, mid=None, phist=None, hm=None, kv_mid=None):
         """A pass after the first with `thin_fed`: the blocks over everything, and for its rows (b, t) (K,) alone the memory's
         query (`thin_pass`), its read (`_thin_read`, and their chunk's own writes, `Overlay.nearby_at`, before it), the norm
@@ -3368,12 +3394,7 @@ class SLM(nn.Module):
         (b, t), (own, at) = thin, spots
         laid = None if (self._skip_zero_seen and seen.shape[1] == 1 and not seen.requires_grad and shared is None and self.mem.read_h > 1) else seen.flatten(0, 1)
         quick = deep and (sets is None or isinstance(sets, Loaded))
-        compact, pk, pl = (sets.compact, *pairs) if isinstance(sets, Loaded) and pairs is not None else (None, None, None)
-        shared_sets = sets.shared if (isinstance(sets, Loaded) and pairs is not None) else None
-        if quick and pk is not None and min(len(compact), len(pk)) == 1:  # (one sheet or one pair: none of size 1 for the compiled read)
-            if len(pk) == 1:
-                shared_sets = None  # `_two_up` slices `compact` to 2 sheets with `pl=[0, 1]`
-            compact, pk, pl = self._two_up(compact, pk, pl)
+        compact, pk, pl, shared_sets, _ = self._prep_compact_sets(sets, pairs, quick)
         if quick and pk is not None:
             for td in (compact, pk, pl):
                 torch._dynamo.maybe_mark_dynamic(td, 0)
@@ -3403,6 +3424,13 @@ class SLM(nn.Module):
                 kw["kv_k"] = kv_k
                 if kv_sh is not None:
                     kw["kv_shared"] = kv_sh
+                from . import fastpaths as _fp
+                if _fp._ACTIVE is not None:
+                    if kv_sh is not None:
+                        _fp.note("thin_frozen", "active", layers=len(kv_sh), K=len(b))
+                    else:
+                        _fp.note("thin_frozen", "fallback" if (self.mem.one_back and deep and x.is_cuda) else "off",
+                                 reason="no_kv_sh", K=len(b))
             else:
                 kv_mid = self._kv_mid_dense(kv_mid)
                 kw["kv_mid"] = kv_mid
@@ -4010,13 +4038,8 @@ class SLM(nn.Module):
                         xak=None, sk=None, v0k=None, midk=None, gd=None, shared=None, phk=None, hm=None, indexed=False, win_shared=None):
         """Invoke `quick_rows_tail` with `K == 1` padding and dynamic-dim marks (zero recompiles across story tail sizes)."""
         K = len(xk)
-        compact, pk, pl = (sets.compact, *pairs) if isinstance(sets, Loaded) and pairs is not None else (None, None, None)
-        shared_sets = sets.shared if (isinstance(sets, Loaded) and pairs is not None) else None
         compiled = self.quick_rows_tail is not None and torch.is_grad_enabled() and len(x_s) > 1
-        if compiled and pk is not None and min(len(compact), len(pk)) == 1:
-            if len(pk) == 1:
-                shared_sets = None
-            compact, pk, pl = self._two_up(compact, pk, pl)
+        compact, pk, pl, shared_sets, _ = self._prep_compact_sets(sets, pairs, compiled)
         pad1 = compiled and K == 1
         if pad1:
             rep = lambda t: None if t is None else torch.cat((t, t), 0)
@@ -4085,15 +4108,8 @@ class SLM(nn.Module):
         and dynamic-dim marks on `xk/wi/wj/ww/compact/pk/pl/cut` so varying sizes share compiled graphs with zero recompiles.
         When `pk is None`, passes `None` directly to skip dummy `embedding_bag` allocation and backward."""
         K = len(xk)
-        compact, pk, pl = (sets.compact, *pairs) if isinstance(sets, Loaded) and pairs is not None else (None, None, None)
-        shared_sets = sets.shared if (isinstance(sets, Loaded) and pairs is not None) else None
         compiled = self.quick_rows_full is not None and torch.is_grad_enabled() and (back_2d is None or len(wins[0]) > 1)
-        fresh_pk = False
-        if compiled and pk is not None and min(len(compact), len(pk)) == 1:
-            if len(pk) == 1:
-                shared_sets = None
-            compact, pk, pl = self._two_up(compact, pk, pl)
-            fresh_pk = True
+        compact, pk, pl, shared_sets, fresh_pk = self._prep_compact_sets(sets, pairs, compiled)
         pad1 = compiled and K == 1
         if pad1:
             rep = lambda t: None if t is None else torch.cat((t, t), 0)
@@ -4390,10 +4406,17 @@ class SLM(nn.Module):
             win_shared = [rk.rows_sdpa_shared(w) for w in wins] if (rk is not None and torch.is_grad_enabled()) else None
             if win_shared is not None and not any(ws is not None for ws in win_shared):
                 win_shared = None
+            from . import fastpaths as _fp
+            if _fp._ACTIVE is not None:
+                _fp.note("rows_shared", "eager_shared" if win_shared is not None else "indexed_unshared",
+                         K=K, U=len(wins[0]), layers=len(wins))
         else:
             wins, sees, wi, wj, ww = self._windows(x, lift, cis, b, t, v0, mid, xa=xa, kv_mid=kv_mid)  # every pass from here on has the same vector: worked out once
             back_2d = None
             win_shared = None
+            from . import fastpaths as _fp
+            if _fp._ACTIVE is not None:
+                _fp.note("rows_shared", "dense", K=K)
         v0k = None if v0 is None else v0[b, :, t].transpose(0, 1)[None].contiguous()
         midk = None if mid is None else (self._mid_pick(mid, b, t, B, T)[0] if isinstance(mid, tuple) else [m[b, t] for m in mid])
         xk, on, ck = x[b, t], torch.ones(K, dtype=torch.bool, device=dev), cis[t]

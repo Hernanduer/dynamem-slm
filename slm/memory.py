@@ -116,15 +116,26 @@ class _Top(torch.autograd.Function):
         if tb > 0 and tk and tk.can_triton_top_tiled(q, R, k):
             top, idx = tk.top_tiled_bf16(q, R, k, tb)
         elif tb > 0 and tk and tk.can_triton_top_tiled_fp32(q, R, k):
-            top, idx = tk.top_tiled_fp32(q, R, k, min(tb, 2048))
+            blk = min(tb, 2048)
+            top, idx = tk.top_tiled_fp32(q, R, k, blk)
+            from . import fastpaths as _fp
+            if _fp._ACTIVE is not None and not torch.compiler.is_compiling():
+                _fp.note("top_fp32", "tiled", N=int(q.shape[0]), K=int(R.shape[0]), k=int(k), block=int(blk))
         else:
             scores = q @ R.T
             if tk and tk.can_triton_topk(scores, k):
                 top, idx = tk.topk_bf16(scores, k)
             elif tk and tk.can_triton_topk_fp32(scores, k):
                 top, idx = tk.topk_fp32(scores, k)
+                from . import fastpaths as _fp
+                if _fp._ACTIVE is not None and not torch.compiler.is_compiling():
+                    _fp.note("top_fp32", "triton_untiled", N=int(q.shape[0]), K=int(R.shape[0]), k=int(k))
             else:
                 top, idx = scores.topk(k, dim=-1)
+                if q.is_cuda and q.dtype == torch.float32:
+                    from . import fastpaths as _fp
+                    if _fp._ACTIVE is not None and not torch.compiler.is_compiling():
+                        _fp.note("top_fp32", "torch_fallback", N=int(q.shape[0]), K=int(R.shape[0]), k=int(k))
         ctx.save_for_backward(idx, R)
         ctx.dtype = q.dtype
         ctx.mark_non_differentiable(idx)
