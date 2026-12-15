@@ -656,8 +656,7 @@ def _bwd(ctx, grad_out, grad_lse):
 _rows_sdpa_fwd_op.register_autograd(_bwd, setup_context=_setup)
 
 
-@torch.library.custom_op("slm::rows_sdpa_idx_fwd", mutates_args=())
-def _rows_sdpa_idx_fwd_op(
+def _launch_rows_sdpa_idx_fwd(
     q: torch.Tensor, kv_u: torch.Tensor, back: torch.Tensor, new_kv: torch.Tensor,
     tlim: torch.Tensor, bounds: torch.Tensor, wj: torch.Tensor, ww: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -689,6 +688,14 @@ def _rows_sdpa_idx_fwd_op(
         C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_N=64, num_warps=4,
     )
     return out, lse
+
+
+@torch.library.custom_op("slm::rows_sdpa_idx_fwd", mutates_args=())
+def _rows_sdpa_idx_fwd_op(
+    q: torch.Tensor, kv_u: torch.Tensor, back: torch.Tensor, new_kv: torch.Tensor,
+    tlim: torch.Tensor, bounds: torch.Tensor, wj: torch.Tensor, ww: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _launch_rows_sdpa_idx_fwd(q, kv_u, back, new_kv, tlim, bounds, wj, ww)
 
 
 @_rows_sdpa_idx_fwd_op.register_fake
@@ -779,6 +786,153 @@ def _idx_bwd(ctx, grad_out, grad_lse):
 _rows_sdpa_idx_fwd_op.register_autograd(_idx_bwd, setup_context=_idx_setup)
 
 
+# ---- Shared FP32 `dkv_u` accumulator across multi-pass `beyond()` / `_rows_tail` reads ----
+# Eliminates 51x 75 MB `aten::fill_` + `aten::copy_` + `aten::add_` per Stage-2 task micro-batch
+# by lazily allocating ONE head-major `(G, U, 2*HD)` fp32 buffer per unique `kv_u` on first backward
+# hit, atomic-adding every pass directly into it, and transposing+casting ONCE in `_SharedRowsKV.backward`.
+_ROWS_KV_BUCKETS = {}
+_ROWS_KV_NEXT_ID = [0]
+
+
+class _DropRowsKVBucket:
+    __slots__ = ("bid",)
+
+    def __init__(self, bid):
+        self.bid = bid
+
+    def __del__(self):
+        _ROWS_KV_BUCKETS.pop(self.bid, None)
+
+
+class _SharedRowsKV(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, kv_u):
+        bid = _ROWS_KV_NEXT_ID[0]
+        _ROWS_KV_NEXT_ID[0] += 1
+        _ROWS_KV_BUCKETS[bid] = [None]
+        ctx.bid = bid
+        ctx._drop = _DropRowsKVBucket(bid)
+        ctx.kv_dtype = kv_u.dtype
+        return kv_u.new_zeros(()), torch.tensor(bid, dtype=torch.int64, device="cpu")
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, _, __):
+        slot = _ROWS_KV_BUCKETS.get(ctx.bid)
+        if slot is None or slot[0] is None:
+            return None
+        dkv_buf = slot[0]
+        slot[0] = None
+        return dkv_buf.transpose(0, 1).to(dtype=ctx.kv_dtype, memory_format=torch.contiguous_format)
+
+
+def rows_sdpa_shared(kv_u: torch.Tensor):
+    """Wrap a unique-spot `kv_u (U, G, 2*HD)` table for shared multi-pass fp32 backward accumulation -> `(token, bid)` or None."""
+    if not (torch.is_grad_enabled() and kv_u.requires_grad):
+        return None
+    return _SharedRowsKV.apply(kv_u)
+
+
+@torch.library.custom_op("slm::rows_sdpa_idx_shared_fwd", mutates_args=())
+def _rows_sdpa_idx_shared_fwd_op(
+    q: torch.Tensor, kv_u: torch.Tensor, back: torch.Tensor, new_kv: torch.Tensor,
+    tlim: torch.Tensor, bounds: torch.Tensor, wj: torch.Tensor, ww: torch.Tensor,
+    token: torch.Tensor, bid: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _launch_rows_sdpa_idx_fwd(q, kv_u, back, new_kv, tlim, bounds, wj, ww)
+
+
+@_rows_sdpa_idx_shared_fwd_op.register_fake
+def _(q, kv_u, back, new_kv, tlim, bounds, wj, ww, token, bid):
+    K, H, HD = q.shape
+    return kv_u.new_empty((K, H, HD)), q.new_empty((K, H), dtype=torch.float32)
+
+
+@torch.library.custom_op("slm::rows_sdpa_idx_shared_bwd", mutates_args=())
+def _rows_sdpa_idx_shared_bwd_op(
+    go: torch.Tensor, q: torch.Tensor, kv_u: torch.Tensor, back: torch.Tensor, new_kv: torch.Tensor,
+    out: torch.Tensor, lse: torch.Tensor,
+    tlim: torch.Tensor, bounds: torch.Tensor, wj: torch.Tensor, ww: torch.Tensor, bid: torch.Tensor,
+    need_q: bool, need_kv: bool, need_new: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    K, H, HD = q.shape
+    U, G, _ = kv_u.shape
+    _, C2 = back.shape
+    dq = torch.empty((K, H, HD), dtype=q.dtype, device=q.device) if need_q else q.new_empty(1)
+    dnew_f32 = torch.zeros((K, G, 2 * HD), dtype=torch.float32, device=new_kv.device) if need_new else q.new_empty(1, dtype=torch.float32)
+    tok_g = q.new_zeros(())
+    if K == 0 or not (need_q or need_kv or need_new):
+        return dq, (dnew_f32.to(new_kv.dtype) if need_new else new_kv.new_empty(1)), tok_g
+    if need_kv:
+        slot = _ROWS_KV_BUCKETS.get(int(bid.item()))
+        if slot is not None:
+            dkv_buf = slot[0]
+            if dkv_buf is None:
+                dkv_buf = torch.zeros((G, U, 2 * HD), dtype=torch.float32, device=kv_u.device)
+                slot[0] = dkv_buf
+            dkv_f32 = dkv_buf.transpose(0, 1)
+        else:
+            need_kv = False
+            dkv_f32 = q.new_empty(1, dtype=torch.float32)
+    else:
+        dkv_f32 = q.new_empty(1, dtype=torch.float32)
+    goc = go if go.stride(-1) == 1 else go.contiguous()
+    qc = q if q.stride(-1) == 1 else q.contiguous()
+    kvc = kv_u if kv_u.stride(-1) == 1 else kv_u.contiguous()
+    bc = back if (back.stride(-1) == 1 and back.dtype == torch.int32) else back.to(torch.int32).contiguous()
+    nc = new_kv if new_kv.stride(-1) == 1 else new_kv.contiguous()
+    oc = out if out.stride(-1) == 1 else out.contiguous()
+    lsec = lse if lse.stride(-1) == 1 else lse.contiguous()
+    tlim_c = tlim.contiguous()
+    bnd_c = bounds.contiguous()
+    wj_c = wj.contiguous()
+    ww_c = ww.contiguous()
+    sm_scale = 1.0 / math.sqrt(HD)
+    _rows_sdpa_idx_bwd_kernel[(K, G)](
+        qc, kvc, bc, nc, oc, goc, lsec, tlim_c, bnd_c, wj_c, ww_c,
+        dq, dkv_f32, dnew_f32,
+        qc.stride(0), qc.stride(1),
+        kvc.stride(0), kvc.stride(1),
+        bc.stride(0),
+        nc.stride(0), nc.stride(1),
+        oc.stride(0), oc.stride(1),
+        goc.stride(0), goc.stride(1),
+        lsec.stride(0), lsec.stride(1),
+        dq.stride(0) if need_q else 0, dq.stride(1) if need_q else 0,
+        dkv_f32.stride(0) if need_kv else 0, dkv_f32.stride(1) if need_kv else 0,
+        dnew_f32.stride(0) if need_new else 0, dnew_f32.stride(1) if need_new else 0,
+        sm_scale, sm_scale * _LOG2E,
+        C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_N=64,
+        NEED_Q=need_q, NEED_KV=need_kv, NEED_NEW=need_new, num_warps=4,
+    )
+    return dq, (dnew_f32.to(new_kv.dtype) if need_new else new_kv.new_empty(1)), tok_g
+
+
+@_rows_sdpa_idx_shared_bwd_op.register_fake
+def _(go, q, kv_u, back, new_kv, out, lse, tlim, bounds, wj, ww, bid, need_q, need_kv, need_new):
+    return (
+        q.new_empty(q.shape) if need_q else q.new_empty(1),
+        new_kv.new_empty(new_kv.shape) if need_new else new_kv.new_empty(1),
+        q.new_empty(()),
+    )
+
+
+def _idx_shared_setup(ctx, inputs, output):
+    q, kv_u, back, new_kv, tlim, bounds, wj, ww, token, bid = inputs
+    out, lse = output
+    ctx.save_for_backward(q, kv_u, back, new_kv, out, lse, tlim, bounds, wj, ww, bid)
+
+
+def _idx_shared_bwd(ctx, grad_out, grad_lse):
+    q, kv_u, back, new_kv, out, lse, tlim, bounds, wj, ww, bid = ctx.saved_tensors
+    nq, nn, nt = ctx.needs_input_grad[0], ctx.needs_input_grad[3], ctx.needs_input_grad[8]
+    dq, dnew, tok_g = _rows_sdpa_idx_shared_bwd_op(grad_out, q, kv_u, back, new_kv, out, lse, tlim, bounds, wj, ww, bid, nq, nt, nn)
+    return (dq if nq else None), None, None, (dnew if nn else None), None, None, None, None, (tok_g if nt else None), None
+
+
+_rows_sdpa_idx_shared_fwd_op.register_autograd(_idx_shared_bwd, setup_context=_idx_shared_setup)
+
+
 def can_rows_sdpa(q: torch.Tensor, win: torch.Tensor, new_kv: torch.Tensor) -> bool:
     if not (q.is_cuda and win.is_cuda and new_kv.is_cuda):
         return False
@@ -826,7 +980,12 @@ def rows_sdpa_overlay(
 def rows_sdpa_indexed(
     q: torch.Tensor, kv_u: torch.Tensor, back: torch.Tensor, new_kv: torch.Tensor,
     tlim: torch.Tensor, bounds: torch.Tensor, wj: torch.Tensor, ww: torch.Tensor,
+    shared_kv=None,
 ) -> torch.Tensor:
     """Zero-copy indexed GQA SDPA over unique-spot `kv_u (U, G, 2HD)` via `back (K, 2C)` int32 indices with sparse `new_kv (K, G, 2HD)` overrides -> `(K, H, HD)`."""
+    if shared_kv is not None:
+        token, bid = shared_kv
+        out, _ = _rows_sdpa_idx_shared_fwd_op(q, kv_u.detach(), back, new_kv, tlim, bounds, wj, ww, token, bid)
+        return out
     out, _ = _rows_sdpa_idx_fwd_op(q, kv_u, back, new_kv, tlim, bounds, wj, ww)
     return out

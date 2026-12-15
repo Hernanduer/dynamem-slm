@@ -250,15 +250,66 @@ def _(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
 
 def can_triton_topk_fp32(scores: torch.Tensor, k: int) -> bool:
     K = scores.shape[-1]
-    # Single-CTA 4-pass histogram beats PyTorch sbtopk on small-N decode (N <= 512);
-    # for large-N prefill (e.g. B=128, L=256 -> N=32,768), PyTorch gatherTopK is faster.
+    # Single-CTA 4-pass histogram beats PyTorch sbtopk on small-N decode (N <= 512) at K <= 4096,
+    # and beats PyTorch multi-block mbtopk by ~4.5x at ALL N when K >= 8192 (bit-exact fp32).
     return (scores.is_cuda and scores.dtype == torch.float32 and 0 < k <= 64
             and K in (1024, 2048, 4096, 8192) and scores.stride(-1) == 1
-            and (scores.numel() // K) <= 512)
+            and (K >= 8192 or (scores.numel() // K) <= 512))
 
 
 def topk_fp32(scores: torch.Tensor, k: int):
     lead = scores.shape[:-1]
     s2 = scores.reshape(-1, scores.shape[-1]).contiguous()
     v, i = _topk_fp32_op(s2, k)
+    return v.view(*lead, k), i.view(*lead, k)
+
+
+@torch.library.custom_op("slm::top_tiled_fp32_i32", mutates_args=())
+def _top_tiled_fp32_op(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Row-tiled FP32 `(q2 @ Rt).topk(k)` reusing one `(block, K)` L2-resident fp32 buffer (`block=2048` -> 64 MiB at K=8192).
+    Eliminates the full `(N, K)` fp32 HBM spike (~604 MiB at N=18,432, K=8192 in `@exact retro_record`) and replaces PyTorch
+    multi-block `mbtopk` with bit-exact 4-pass Triton histogram top-k (~4.5x faster, `fullgraph=True` compile-safe)."""
+    N = q2.shape[0]
+    K = Rt.shape[1]
+    top_v = torch.empty((N, k), dtype=q2.dtype, device=q2.device)
+    top_i = torch.empty((N, k), dtype=torch.int32, device=q2.device)
+    if N == 0:
+        return top_v, top_i
+    k_pad = 32 if k <= 32 else 64
+    warps = 8 if K >= 8192 else 4
+    if N <= block:
+        sc = torch.mm(q2, Rt)
+        _topk_4hist_fp32_kernel[(N,)](sc, top_v, top_i, sc.stride(0), K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, num_warps=warps)
+        return top_v, top_i
+    buf = torch.empty((block, K), dtype=q2.dtype, device=q2.device)
+    stride_n = buf.stride(0)
+    for s in range(0, N, block):
+        e = min(s + block, N)
+        m = e - s
+        torch.mm(q2[s:e], Rt, out=buf[:m])
+        _topk_4hist_fp32_kernel[(m,)](buf, top_v[s:e], top_i[s:e], stride_n, K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, num_warps=warps)
+    return top_v, top_i
+
+
+@_top_tiled_fp32_op.register_fake
+def _(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -> tuple[torch.Tensor, torch.Tensor]:
+    N = q2.shape[0]
+    return q2.new_empty((N, k)), q2.new_empty((N, k), dtype=torch.int32)
+
+
+def can_triton_top_tiled_fp32(q: torch.Tensor, R: torch.Tensor, k: int) -> bool:
+    K = R.shape[0]
+    if not (q.is_cuda and 0 < k <= 64 and K == 8192):
+        return False
+    if torch.is_autocast_enabled("cuda"):
+        return False
+    return q.dtype == torch.float32 and R.dtype == torch.float32
+
+
+def top_tiled_fp32(q: torch.Tensor, R: torch.Tensor, k: int, block: int = 2048):
+    """Exact row-tiled FP32 `(q @ R.T).topk(k)` for `K == 8192`; returns `(fp32 values, int32 indices)`."""
+    lead = q.shape[:-1]
+    q2 = q.reshape(-1, q.shape[-1]).contiguous()
+    Rt = R.t()
+    v, i = _top_tiled_fp32_op(q2, Rt, k, block)
     return v.view(*lead, k), i.view(*lead, k)

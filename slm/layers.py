@@ -338,7 +338,7 @@ class Block(nn.Module):
             att_k = att_k * torch.sigmoid(self.agate(xn[b, t]))[..., None]
         return x[b, t] + self.proj(att_k.flatten(1))
 
-    def attn_thin_frozen_kv(self, xk, kv_base, cis, C, b, t, keep=None, v0=None, thin_idx=None, kv_prev=None):
+    def attn_thin_frozen_kv(self, xk, kv_base, cis, C, b, t, keep=None, v0=None, thin_idx=None, kv_prev=None, shared_kv=None):
         """Exact `attn_thin_tail` for `loop[1:]` when stopped tokens' input (`mid[i-1]`) is frozen across passes:
         reuses `kv_base` (B, g, T, 2*hd), runs n1/qkv/qk_norm/RoPE/v_res ONLY on the K running tokens `(b, t)`,
         uses packed `slm::thin_sdpa_fwd` when `thin_idx` is supplied on CUDA (bf16/fp32), and returns `(out_k, kv_full)`
@@ -359,11 +359,15 @@ class Block(nn.Module):
             v0k = v0[b, :, t].to(vk.dtype)
             vk = vk + self.v_lam.view(1, g, 1).to(vk.dtype) * (v0k - vk)
         kv_k = torch.cat((kk, vk), -1).to(kv_base.dtype)
-        kv_bt = kv_base.transpose(1, 2)
         if keep is not None:
-            kv_k = torch.where(keep[:, None], kv_k, kv_bt[b, t] if kv_prev is None else kv_prev)
-        kv_full = kv_bt.index_put((b, t), kv_k).transpose(1, 2)
+            kv_k = torch.where(keep[:, None], kv_k, kv_base.transpose(1, 2)[b, t] if kv_prev is None else kv_prev)
         ts = _thin_sdpa_kernels() if thin_idx is not None else None
+        if shared_kv is not None and kv_prev is not None and ts is not None and ts.can_triton_thin_sdpa(qk_q, kv_base, C):
+            att_k = ts.thin_sdpa_frozen_shared(qk_q, kv_base, kv_k, b, t, C, thin_idx[0], thin_idx[1], shared_kv)
+            if self.agate is not None:
+                att_k = att_k * torch.sigmoid(self.agate(xn_k))[..., None]
+            return xk + self.proj(att_k.flatten(1)), kv_k
+        kv_full = kv_base.transpose(1, 2).index_put((b, t), kv_k).transpose(1, 2)
         if ts is not None and ts.can_triton_thin_sdpa(qk_q, kv_full, C):
             att_k = ts.thin_sdpa_packed(qk_q, kv_full, C, thin_idx[0], thin_idx[1])
         else:

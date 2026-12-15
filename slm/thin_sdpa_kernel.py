@@ -242,7 +242,7 @@ def _thin_sdpa_bwd_dkv_kernel(
     sm_scale, sm_scale_log2,
     C: tl.constexpr, HD: tl.constexpr, G_MUL: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr,
-    USE_BF16: tl.constexpr,
+    USE_BF16: tl.constexpr, ACCUM: tl.constexpr = False,
 ):
     gh = tl.program_id(0)
     tn = tl.program_id(1)
@@ -265,9 +265,10 @@ def _thin_sdpa_bwd_dkv_kernel(
 
     dkv_base = dkv_ptr + bi * stride_dkvb + gh * stride_dkvg
     if cs0 == ce1:
-        z = tl.zeros((BLOCK_N, BLOCK_D), dtype=dkv_ptr.dtype.element_ty)
-        tl.store(dkv_base + pos[:, None] * stride_dkvt + di[None, :], z, mask=sm[:, None] & dm[None, :])
-        tl.store(dkv_base + pos[:, None] * stride_dkvt + (HD + di)[None, :], z, mask=sm[:, None] & dm[None, :])
+        if not ACCUM:
+            z = tl.zeros((BLOCK_N, BLOCK_D), dtype=dkv_ptr.dtype.element_ty)
+            tl.store(dkv_base + pos[:, None] * stride_dkvt + di[None, :], z, mask=sm[:, None] & dm[None, :])
+            tl.store(dkv_base + pos[:, None] * stride_dkvt + (HD + di)[None, :], z, mask=sm[:, None] & dm[None, :])
         return
 
     kv_base = kv_ptr + bi * stride_kvb + gh * stride_kvg
@@ -337,6 +338,11 @@ def _thin_sdpa_bwd_dkv_kernel(
                 dk = tl.dot(tl.trans(ds), q, dk, input_precision="ieee")
 
     dk = dk * sm_scale
+    if ACCUM:
+        dk_prev = tl.load(dkv_base + pos[:, None] * stride_dkvt + di[None, :], mask=sm[:, None] & dm[None, :], other=0.0).to(tl.float32)
+        dv_prev = tl.load(dkv_base + pos[:, None] * stride_dkvt + (HD + di)[None, :], mask=sm[:, None] & dm[None, :], other=0.0).to(tl.float32)
+        dk = dk + dk_prev
+        dv = dv + dv_prev
     tl.store(
         dkv_base + pos[:, None] * stride_dkvt + di[None, :],
         dk.to(dkv_ptr.dtype.element_ty),
@@ -541,6 +547,281 @@ def thin_sdpa_packed(
     if kv.stride(-1) != 1:
         kv = kv.contiguous()
     out, _ = _thin_sdpa_fwd_op(q, kv, at, bounds, C)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Shared atomic-free `dkv_base` accumulator for frozen `kv_mid` across thin
+# passes (`r = 1..D-1`): eliminates 14x 48 MB `index_put_transpose_zeros` +
+# 14x 48 MB `aten::add_` per Stage-2 task step with 100% deterministic math.
+# ---------------------------------------------------------------------------
+_THIN_KV_BUCKETS = {}
+_THIN_KV_NEXT_ID = [0]
+
+
+class _DropThinKVBucket:
+    __slots__ = ("bid",)
+
+    def __init__(self, bid):
+        self.bid = bid
+
+    def __del__(self):
+        _THIN_KV_BUCKETS.pop(self.bid, None)
+
+
+class _SharedThinKV(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, kv_base):
+        bid = _THIN_KV_NEXT_ID[0]
+        _THIN_KV_NEXT_ID[0] += 1
+        # slot = [dkv_acc, kv_work, work_bt, work_kvk, work_kvk_ver, acc_zero_bt]
+        _THIN_KV_BUCKETS[bid] = [None, None, None, None, -1, None]
+        ctx.bid = bid
+        ctx._drop = _DropThinKVBucket(bid)
+        return kv_base.new_zeros(()), torch.tensor(bid, dtype=torch.int64, device="cpu")
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, _, __):
+        slot = _THIN_KV_BUCKETS.get(ctx.bid)
+        if slot is None:
+            return None
+        dkv = slot[0]
+        slot[0] = slot[1] = slot[2] = slot[3] = slot[5] = None
+        slot[4] = -1
+        return dkv
+
+
+def thin_sdpa_shared(kv_base: torch.Tensor):
+    """Wrap frozen `kv_base (B, g, T, 2*hd)` for shared multi-pass atomic-free backward accumulation -> `(token, bid)` or None."""
+    if not (torch.is_grad_enabled() and kv_base.requires_grad):
+        return None
+    return _SharedThinKV.apply(kv_base)
+
+
+def _ensure_kv_work(slot, kv_base: torch.Tensor, kv_k: torch.Tensor, b: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    """Return a single reused `(B, g, T, 2*hd)` working buffer overlaying `kv_k` at `(b, t)` on frozen `kv_base`."""
+    if slot is None:
+        kv_full = kv_base.contiguous().clone()
+        if b.numel() > 0:
+            kv_full.transpose(1, 2).index_put_((b, t), kv_k.to(kv_full.dtype))
+        return kv_full
+    kv_work = slot[1]
+    if kv_work is None:
+        kv_work = kv_base.contiguous().clone()
+        slot[1] = kv_work
+        slot[2] = None
+        slot[3] = None
+        slot[4] = -1
+    w_bt = slot[2]
+    if w_bt is not None and (w_bt[0] is b and w_bt[1] is t) and slot[3] is kv_k and slot[4] == kv_k._version:
+        return kv_work
+    kw_bt = kv_work.transpose(1, 2)
+    if w_bt is not None and not (w_bt[0] is b and w_bt[1] is t) and w_bt[0].numel() > 0:
+        kw_bt.index_put_(w_bt, kv_base.transpose(1, 2)[w_bt[0], w_bt[1]].to(kv_work.dtype))
+    if b.numel() > 0:
+        kw_bt.index_put_((b, t), kv_k.to(kv_work.dtype))
+    slot[2] = (b, t)
+    slot[3] = kv_k
+    slot[4] = kv_k._version
+    return kv_work
+
+
+@torch.library.custom_op("slm::thin_sdpa_frozen_fwd", mutates_args=())
+def _thin_sdpa_frozen_fwd_op(
+    q: torch.Tensor, kv_base: torch.Tensor, kv_k: torch.Tensor, b: torch.Tensor, t: torch.Tensor,
+    at: torch.Tensor, bounds: torch.Tensor, C: int, token: torch.Tensor, bid: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    K, h, hd = q.shape
+    B, g, T, _ = kv_base.shape
+    n = T // C
+    N = B * n
+    out = torch.empty((K, h, hd), dtype=q.dtype, device=q.device)
+    lse = torch.empty((K, h), dtype=torch.float32, device=q.device)
+    if K == 0 or N == 0:
+        return out, lse
+    slot = _THIN_KV_BUCKETS.get(int(bid.item()))
+    kv_full = _ensure_kv_work(slot, kv_base, kv_k, b, t)
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+    use_bf16 = q.dtype == torch.bfloat16
+    bm, bn, bd, warps, stages = _tile_cfg(C, hd, use_bf16)
+    sm_scale_log2 = (1.0 / math.sqrt(hd)) * _LOG2E
+    _thin_sdpa_fwd_kernel[(h, triton.cdiv(C, bm), N)](
+        q, kv_full, at, bounds, out, lse,
+        n,
+        q.stride(0), q.stride(1),
+        kv_full.stride(0), kv_full.stride(1), kv_full.stride(2),
+        out.stride(0), out.stride(1),
+        lse.stride(0), lse.stride(1),
+        sm_scale_log2,
+        C=C, HD=hd, G_MUL=h // g,
+        BLOCK_M=bm, BLOCK_N=bn, BLOCK_D=bd,
+        USE_BF16=use_bf16, num_warps=warps, num_stages=stages,
+    )
+    return out, lse
+
+
+@_thin_sdpa_frozen_fwd_op.register_fake
+def _(q, kv_base, kv_k, b, t, at, bounds, C, token, bid):
+    K, h, hd = q.shape
+    return q.new_empty((K, h, hd)), q.new_empty((K, h), dtype=torch.float32)
+
+
+@torch.library.custom_op("slm::thin_sdpa_frozen_bwd", mutates_args=())
+def _thin_sdpa_frozen_bwd_op(
+    grad_out: torch.Tensor, q: torch.Tensor, kv_base: torch.Tensor, kv_k: torch.Tensor, out: torch.Tensor, lse: torch.Tensor,
+    b: torch.Tensor, t: torch.Tensor, at: torch.Tensor, bounds: torch.Tensor, C: int, bid: torch.Tensor,
+    need_q: bool, need_k: bool, need_base: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    K, h, hd = q.shape
+    B, g, T, _ = kv_base.shape
+    n = T // C
+    N = B * n
+    dq = torch.empty((K, h, hd), dtype=q.dtype, device=q.device) if need_q else q.new_empty(1)
+    dkv_k = torch.zeros((K, g, 2 * hd), dtype=kv_base.dtype, device=kv_base.device) if need_k else kv_base.new_empty(1)
+    tok_g = q.new_zeros(())
+    if K == 0 or N == 0 or not (need_q or need_k or need_base):
+        return dq, dkv_k, tok_g
+    go = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+    slot = _THIN_KV_BUCKETS.get(int(bid.item()))
+    kv_full = _ensure_kv_work(slot, kv_base, kv_k, b, t)
+    use_bf16 = q.dtype == torch.bfloat16
+    bm, bn, bd, warps, stages = _tile_cfg(C, hd, use_bf16)
+    sm_scale = 1.0 / math.sqrt(hd)
+    sm_scale_log2 = sm_scale * _LOG2E
+    need_kv = need_k or need_base
+    if need_q:
+        delta = torch.empty((K, h), dtype=torch.float32, device=q.device) if need_kv else lse.new_empty(1)
+        _thin_sdpa_bwd_dq_kernel[(h, triton.cdiv(C, bm), N)](
+            q, kv_full, out, go, lse, at, bounds, dq, delta,
+            n,
+            q.stride(0), q.stride(1),
+            kv_full.stride(0), kv_full.stride(1), kv_full.stride(2),
+            out.stride(0), out.stride(1),
+            go.stride(0), go.stride(1),
+            lse.stride(0), lse.stride(1),
+            dq.stride(0), dq.stride(1),
+            sm_scale, sm_scale_log2,
+            C=C, HD=hd, G_MUL=h // g,
+            BLOCK_M=bm, BLOCK_N=bn, BLOCK_D=bd,
+            USE_BF16=use_bf16, WRITE_DELTA=need_kv, num_warps=warps, num_stages=stages,
+        )
+    else:
+        delta = (go.to(torch.float32) * out.to(torch.float32)).sum(dim=-1).contiguous()
+    if need_kv:
+        bm_k = 32 if (C >= 32 and bd <= 64) else 16
+        bn_k = 64 if (use_bf16 and C >= 64 and bd <= 64) else (32 if C >= 32 else 16)
+        if need_base and slot is not None:
+            dkv_acc = slot[0]
+            if dkv_acc is None:
+                dkv_acc = torch.empty((B, g, T, 2 * hd), dtype=kv_full.dtype, device=kv_full.device)
+                slot[0] = dkv_acc
+                _thin_sdpa_bwd_dkv_kernel[(g, triton.cdiv(C, bn_k), N)](
+                    q, kv_full, go, lse, delta, at, bounds, dkv_acc,
+                    n,
+                    q.stride(0), q.stride(1),
+                    kv_full.stride(0), kv_full.stride(1), kv_full.stride(2),
+                    go.stride(0), go.stride(1),
+                    lse.stride(0), lse.stride(1),
+                    dkv_acc.stride(0), dkv_acc.stride(1), dkv_acc.stride(2),
+                    sm_scale, sm_scale_log2,
+                    C=C, HD=hd, G_MUL=h // g,
+                    BLOCK_M=bm_k, BLOCK_N=bn_k, BLOCK_D=bd,
+                    USE_BF16=use_bf16, ACCUM=False, num_warps=warps, num_stages=stages,
+                )
+                dkv_bt = dkv_acc.transpose(1, 2)
+                if need_k:
+                    dkv_k = dkv_bt[b, t].clone()
+                dkv_bt.index_put_((b, t), dkv_bt.new_zeros(()).expand(K, g, 2 * hd))
+                slot[5] = (b, t)
+            else:
+                dkv_bt = dkv_acc.transpose(1, 2)
+                z_bt = slot[5]
+                same_z = z_bt is not None and z_bt[0] is b and z_bt[1] is t
+                if not same_z:
+                    old_k = dkv_bt[b, t].clone()
+                    dkv_bt.index_put_((b, t), old_k.new_zeros(()).expand_as(old_k))
+                _thin_sdpa_bwd_dkv_kernel[(g, triton.cdiv(C, bn_k), N)](
+                    q, kv_full, go, lse, delta, at, bounds, dkv_acc,
+                    n,
+                    q.stride(0), q.stride(1),
+                    kv_full.stride(0), kv_full.stride(1), kv_full.stride(2),
+                    go.stride(0), go.stride(1),
+                    lse.stride(0), lse.stride(1),
+                    dkv_acc.stride(0), dkv_acc.stride(1), dkv_acc.stride(2),
+                    sm_scale, sm_scale_log2,
+                    C=C, HD=hd, G_MUL=h // g,
+                    BLOCK_M=bm_k, BLOCK_N=bn_k, BLOCK_D=bd,
+                    USE_BF16=use_bf16, ACCUM=True, num_warps=warps, num_stages=stages,
+                )
+                if need_k:
+                    dkv_k = dkv_bt[b, t].clone()
+                if same_z:
+                    dkv_bt.index_put_((b, t), dkv_bt.new_zeros(()).expand(K, g, 2 * hd))
+                else:
+                    dkv_bt.index_put_((b, t), old_k)
+                    slot[5] = None
+        elif need_k:
+            dkv_tmp = torch.empty((B, g, T, 2 * hd), dtype=kv_full.dtype, device=kv_full.device)
+            _thin_sdpa_bwd_dkv_kernel[(g, triton.cdiv(C, bn_k), N)](
+                q, kv_full, go, lse, delta, at, bounds, dkv_tmp,
+                n,
+                q.stride(0), q.stride(1),
+                kv_full.stride(0), kv_full.stride(1), kv_full.stride(2),
+                go.stride(0), go.stride(1),
+                lse.stride(0), lse.stride(1),
+                dkv_tmp.stride(0), dkv_tmp.stride(1), dkv_tmp.stride(2),
+                sm_scale, sm_scale_log2,
+                C=C, HD=hd, G_MUL=h // g,
+                BLOCK_M=bm_k, BLOCK_N=bn_k, BLOCK_D=bd,
+                USE_BF16=use_bf16, ACCUM=False, num_warps=warps, num_stages=stages,
+            )
+            dkv_k = dkv_tmp.transpose(1, 2)[b, t].contiguous()
+    return dq, dkv_k, tok_g
+
+
+@_thin_sdpa_frozen_bwd_op.register_fake
+def _(grad_out, q, kv_base, kv_k, out, lse, b, t, at, bounds, C, bid, need_q, need_k, need_base):
+    K, _, hd = q.shape
+    g = kv_base.shape[1]
+    return (
+        q.new_empty(q.shape) if need_q else q.new_empty(1),
+        kv_base.new_empty((K, g, 2 * hd)) if need_k else kv_base.new_empty(1),
+        q.new_empty(()),
+    )
+
+
+def _thin_sdpa_frozen_setup(ctx, inputs, output):
+    q, kv_base, kv_k, b, t, at, bounds, C, token, bid = inputs
+    out, lse = output
+    ctx.save_for_backward(q, kv_base, kv_k, out, lse, b, t, at, bounds, bid)
+    ctx.C = C
+
+
+def _thin_sdpa_frozen_bwd(ctx, grad_out, grad_lse):
+    q, kv_base, kv_k, out, lse, b, t, at, bounds, bid = ctx.saved_tensors
+    nq, nk, nt = ctx.needs_input_grad[0], ctx.needs_input_grad[2], ctx.needs_input_grad[8]
+    dq, dkv_k, tok_g = _thin_sdpa_frozen_bwd_op(grad_out, q, kv_base, kv_k, out, lse, b, t, at, bounds, ctx.C, bid, nq, nk, nt)
+    return (dq if nq else None), None, (dkv_k if nk else None), None, None, None, None, None, (tok_g if nt else None), None
+
+
+_thin_sdpa_frozen_fwd_op.register_autograd(_thin_sdpa_frozen_bwd, setup_context=_thin_sdpa_frozen_setup)
+
+
+def thin_sdpa_frozen_shared(
+    q: torch.Tensor, kv_base: torch.Tensor, kv_k: torch.Tensor, b: torch.Tensor, t: torch.Tensor,
+    C: int, at: torch.Tensor, bounds: torch.Tensor, shared_kv,
+) -> torch.Tensor:
+    """Packed 2-chunk GQA SDPA overlaying `kv_k` at `(b, t)` on frozen `kv_base` with shared atomic-free `dkv_base`."""
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+    if kv_k.stride(-1) != 1:
+        kv_k = kv_k.contiguous()
+    token, bid = shared_kv
+    out, _ = _thin_sdpa_frozen_fwd_op(q, kv_base.detach(), kv_k, b, t, at, bounds, C, token, bid)
     return out
 
 

@@ -181,7 +181,7 @@ def _bag_dweights(grad: torch.Tensor, table: torch.Tensor, rows: torch.Tensor, o
     ).view_as(rows)
 
 
-def precompute_on_back(model, thoughts, points, start, last, top, b, t, place, place_cs, fd_all, x_dtype):
+def precompute_on_back(model, thoughts, points, start, last, top, b, t, place, place_cs, fd_all, x_dtype, shared_feeds=None):
     """Batch-compute `on_all`, `went_all` `(S, K)` and `back_all` `(S, K, d)` once before forced `beyond()` passes."""
     c, dev, K = model.c, b.device, len(b)
     S = last - start + 1
@@ -198,7 +198,18 @@ def precompute_on_back(model, thoughts, points, start, last, top, b, t, place, p
         gf = all_given[:S_feed]
         wf = went_all[:S_feed]
         hf = (gf >= 0) & wf[:, :, None]
-        bf_back = sum(F.embedding(gf[:, :, k].clamp(min=0), fd_all[k]) * hf[:, :, k, None] for k in range(c.slots)).to(x_dtype)
+        if shared_feeds is not None:
+            bf_back = sum(
+                model.mem.bag(
+                    gf[:, :, k].clamp(min=0).reshape(-1, 1),
+                    fd_all[k],
+                    hf[:, :, k].reshape(-1, 1).to(fd_all[k].dtype),
+                    shared_feeds[k],
+                ).view(S_feed, K, -1)
+                for k in range(c.slots)
+            ).to(x_dtype)
+        else:
+            bf_back = sum(F.embedding(gf[:, :, k].clamp(min=0), fd_all[k]) * hf[:, :, k, None] for k in range(c.slots)).to(x_dtype)
         if c.point and points is not None:
             if start < points.shape[1]:
                 avp = min(S_feed, points.shape[1] - start)
@@ -702,8 +713,8 @@ class BeyondCGPool:
 class _BeyondCGFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, pool_obj, bkt, K, S, on_all, ck, sees, wi, wj, ww, weigh, widx, own, laid_flat, keys, dv,
-                pk, pl, bag_bid,
-                xk, sk, phk, back_all, lift, err, wval, xak, v0k, compact_flat, bag_tok, *wins_mid_params):
+                pk, pl, bag_bid, sets_bag_bid,
+                xk, sk, phk, back_all, lift, err, wval, xak, v0k, compact_flat, bag_tok, sets_bag_tok, *wins_mid_params):
         n_loop = len(pool_obj.m.loop)
         n_mid = n_loop - 1
         wins = wins_mid_params[:n_loop]
@@ -797,7 +808,7 @@ class _BeyondCGFn(torch.autograd.Function):
 
         ctx.pool_obj = pool_obj; ctx.bkt = bkt; ctx.K = K; ctx.S = S
         ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_mid = n_mid
-        ctx.seg_id = seg_id; ctx.bag_bid = bag_bid; ctx.has_pk = has_pk
+        ctx.seg_id = seg_id; ctx.bag_bid = bag_bid; ctx.sets_bag_bid = sets_bag_bid; ctx.has_pk = has_pk
         ctx.save_for_backward(
             on_all, back_all, ckpt_xk, ckpt_sk, ckpt_phk, ckpt_rows, ckpt_zv, ckpt_got,
             laid_flat, ck, sees, wi, wj, ww, weigh, widx,
@@ -936,7 +947,17 @@ class _BeyondCGFn(torch.autograd.Function):
                     ))
 
             d_compact = None
-            if ctx.has_pk and compact_flat.requires_grad:
+            g_sets_bag_tok = None
+            if ctx.has_pk and ctx.sets_bag_bid is not None:
+                sbkt = smem._SHARED_BUCKETS.get(int(ctx.sets_bag_bid.item()))
+                if sbkt is not None:
+                    sbkt.append((
+                        set_rows_all.reshape(-1, A),
+                        set_zv_all.reshape(-1, A),
+                        set_dg_all.reshape(-1, dv),
+                    ))
+                g_sets_bag_tok = compact_flat.new_zeros(())
+            elif ctx.has_pk and compact_flat.requires_grad:
                 with torch.enable_grad():
                     ctbl = compact_flat.detach().requires_grad_()
                     got_c = F.embedding_bag(set_rows_all.reshape(-1, A), ctbl, per_sample_weights=set_zv_all.reshape(-1, A), mode="sum")
@@ -957,8 +978,8 @@ class _BeyondCGFn(torch.autograd.Function):
 
         return (
             None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-            None, None, None,
-            g_xk0, g_sk0, g_phk0, g_back_all, g_lift, g_err, g_wval, g_xak, g_v0k, d_compact, g_bag_tok,
+            None, None, None, None,
+            g_xk0, g_sk0, g_phk0, g_back_all, g_lift, g_err, g_wval, g_xak, g_v0k, d_compact, g_bag_tok, g_sets_bag_tok,
             *g_wins, *g_midk0, *g_params,
         )
 
@@ -971,8 +992,8 @@ class _RowsTailCGFn(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, pool_obj, bkt, K, S, back, cut_k, ck, sees, wi, wj, ww, weigh, widx, own, laid_flat, keys, dv,
-                pk, pl, bag_bid, gdk,
-                xk, hk_prev0, stop_prev0, sk, phk, lifts, kv0_all, err, wval, xak, v0k, compact_flat, bag_tok,
+                pk, pl, bag_bid, sets_bag_bid, gdk,
+                xk, hk_prev0, stop_prev0, sk, phk, lifts, kv0_all, err, wval, xak, v0k, compact_flat, bag_tok, sets_bag_tok,
                 *wins_rest_mid_params):
         n_loop = len(pool_obj.m.loop)
         n_mid = n_loop - 1
@@ -1078,7 +1099,7 @@ class _RowsTailCGFn(torch.autograd.Function):
 
         ctx.pool_obj = pool_obj; ctx.bkt = bkt; ctx.K = K; ctx.S = S
         ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_mid = n_mid
-        ctx.seg_id = seg_id; ctx.bag_bid = bag_bid; ctx.has_pk = has_pk
+        ctx.seg_id = seg_id; ctx.bag_bid = bag_bid; ctx.sets_bag_bid = sets_bag_bid; ctx.has_pk = has_pk
         ctx.has_gd = gdk is not None
         ctx.hk_dt = hk_prev0.dtype; ctx.stop_dt = stop_prev0.dtype
         ctx.save_for_backward(
@@ -1229,7 +1250,17 @@ class _RowsTailCGFn(torch.autograd.Function):
                     ))
 
             d_compact = None
-            if ctx.has_pk and compact_flat.requires_grad:
+            g_sets_bag_tok = None
+            if ctx.has_pk and ctx.sets_bag_bid is not None:
+                sbkt = smem._SHARED_BUCKETS.get(int(ctx.sets_bag_bid.item()))
+                if sbkt is not None:
+                    sbkt.append((
+                        set_rows_all.reshape(-1, A),
+                        set_zv_all.reshape(-1, A),
+                        set_dg_all.reshape(-1, dv),
+                    ))
+                g_sets_bag_tok = compact_flat.new_zeros(())
+            elif ctx.has_pk and compact_flat.requires_grad:
                 with torch.enable_grad():
                     ctbl = compact_flat.detach().requires_grad_()
                     got_c = F.embedding_bag(set_rows_all.reshape(-1, A), ctbl, per_sample_weights=set_zv_all.reshape(-1, A), mode="sum")
@@ -1249,9 +1280,9 @@ class _RowsTailCGFn(torch.autograd.Function):
 
         return (
             None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-            None, None, None, None,
+            None, None, None, None, None,
             g_xk0, carry_hk.to(ctx.hk_dt), carry_stop.to(ctx.stop_dt), g_sk0, g_phk0,
-            g_lifts, g_kv0_all, g_err, g_wval, g_xak, g_v0k, d_compact, g_bag_tok,
+            g_lifts, g_kv0_all, g_err, g_wval, g_xak, g_v0k, d_compact, g_bag_tok, g_sets_bag_tok,
             *g_wins_rest, *g_midk0, *g_params,
         )
 
@@ -1329,10 +1360,12 @@ def try_rows_tail_cg(model, x, h, stop, active, b, t, start_r, D, tie, cis, seen
         [win0_sample, *wins_rest], laid_flat.dtype,
     )
     bag_tok, bag_bid = shared
+    sets_bag_tok, sets_bag_bid = sets.shared if (has_pk and getattr(sets, "shared", None) is not None) else (None, None)
+    compact_arg = compact_flat.detach() if sets_bag_bid is not None else compact_flat
     hs_out, stops_out, xks_out, on_all, counts_sum = _RowsTailCGFn.apply(
         pool_obj, bkt, K, S, back, cut_k, ck, sees, wi, wj, ww, weigh, widx, own, laid_flat, keys_n, dv,
-        pk, pl, bag_bid, gdk,
-        xk, hk_prev, stop_prev, sk, phk, lifts, kv0_all, err, wval, xak, v0k, compact_flat, bag_tok,
+        pk, pl, bag_bid, sets_bag_bid, gdk,
+        xk, hk_prev, stop_prev, sk, phk, lifts, kv0_all, err, wval, xak, v0k, compact_arg, bag_tok, sets_bag_tok,
         *wins_rest, *midk, *pool_obj.all_params,
     )
     if model._reads is not None:
@@ -1351,17 +1384,23 @@ def try_rows_tail_cg(model, x, h, stop, active, b, t, start_r, D, tie, cis, seen
 
 
 def try_beyond_cg(model, x, rows, start, cis, seen, sets, feeds, place, thoughts, points, forced, near, shared,
-                  count, xa, free, own_fed, lanes, v0, mid, place_cs, phist, ran, pick, said, aimed, cap, kv_mid=None):
-    """Run forced `SLM.beyond()` via `BeyondCGPool` if all guards match; return `None` to fall back cleanly."""
+                  count, xa, free, own_fed, lanes, v0, mid, place_cs, phist, ran, pick, said, aimed, cap, kv_mid=None, shared_feeds=None):
+    """Run forced `SLM.beyond()` via `BeyondCGPool` (or `PreLoopBeyondCGPool` for `mem_pre_loop=True`) if all guards match; return `None` to fall back cleanly."""
     from .memory import Loaded
     c = model.c
+    if c.mem_pre_loop:
+        return try_beyond_pre_cg(
+            model, x, rows, start, cis, seen, sets, feeds, place, thoughts, points, forced, near, shared,
+            count, xa, free, own_fed, lanes, v0, mid, place_cs, phist, ran, pick, said, aimed, cap,
+            kv_mid=kv_mid, shared_feeds=shared_feeds,
+        )
     D = c.max_loops
     top = c.top if cap is None else min(c.top, max(D, int(cap)))
     last = thoughts.shape[1] if thoughts is not None else D - 1
     if (not forced or not x.is_cuda or not torch.is_grad_enabled() or torch.compiler.is_compiling()
             or pick is not None or said is not None or aimed is not None or free is not None
             or own_fed is not None or ran is not None or start < model.PASS_HIST - 1
-            or model.mem.slow or model.mem.read_h <= 1 or not c.mem_gate or not c.step_gate or c.mem_pre_loop
+            or model.mem.slow or model.mem.read_h <= 1 or not c.mem_gate or not c.step_gate
             or lanes is None or phist is None or xa is None or v0 is None or mid is None or near is None
             or shared is None or last < start or len(rows) == 0 or len(rows) > max(BUCKETS)
             or (sets is not None and not isinstance(sets, Loaded))):
@@ -1385,17 +1424,843 @@ def try_beyond_cg(model, x, rows, start, cis, seen, sets, feeds, place, thoughts
     compact_flat = sets.compact.reshape(-1, dv) if has_pk else None
     pk, pl = pairs if has_pk else (None, None)
     fd_all = (feeds or model.feeds()) if c.feed else None
-    on_all, _, back_all = precompute_on_back(model, thoughts, points, start, last, top, b, t, place, place_cs, fd_all, xk.dtype)
+    on_all, _, back_all = precompute_on_back(model, thoughts, points, start, last, top, b, t, place, place_cs, fd_all, xk.dtype, shared_feeds=shared_feeds if fd_all is feeds else None)
     S = last - start + 1
     bag_tok, bag_bid = shared
+    sets_bag_tok, sets_bag_bid = sets.shared if (has_pk and getattr(sets, "shared", None) is not None) else (None, None)
+    compact_arg = compact_flat.detach() if sets_bag_bid is not None else compact_flat
     pool_obj, bkt = _get_or_capture_bucket(
         model, kb, xk, sk, phk, midk, lift, ck, weigh, err, widx, wval, v0k, wins, laid_flat.dtype,
     )
     out = _BeyondCGFn.apply(
         pool_obj, bkt, K, S, on_all, ck, sees, wi, wj, ww, weigh, widx, own, laid_flat, keys_n, dv,
-        pk, pl, bag_bid,
-        xk, sk, phk, back_all, lift, err, wval, xak, v0k, compact_flat, bag_tok,
+        pk, pl, bag_bid, sets_bag_bid,
+        xk, sk, phk, back_all, lift, err, wval, xak, v0k, compact_arg, bag_tok, sets_bag_tok,
         *wins, *midk, *pool_obj.all_params,
+    )
+    xk_fin, hs_out, stops_out, xks_out, counts_sum = out[:5]
+    if model._reads is not None:
+        model._reads.append(counts_sum)
+    more = on_all.sum()
+    if count is not None:
+        count.index_put_((b, t), on_all.sum(0).to(count.dtype), accumulate=True)
+    late = (b, t, hs_out, stops_out, on_all) + ((xks_out,) if c.coda else ())
+    return x.index_put((b, t), xk_fin.to(x.dtype)), more, late
+
+
+# ---------------------------------------------------------------------------
+# D293 (`mem_pre_loop=True`, `near=None`) indexed unique-spot CUDA Graph pool.
+# Stores compact `(U_cap, g, 2*hd)` `kv_u` + `(g, U_cap, 2*hd)` fp32 `dkv_u`
+# (3.6x less VRAM than dense `(K_MAX, 2*C, g, 2*hd)` windows) and accumulates
+# `dkv_u` directly in-place via `slm::rows_sdpa_idx_shared_bwd` inside `gb_bwd`.
+# ---------------------------------------------------------------------------
+U_TIERS = (4096, 24576)
+U_MAX = max(U_TIERS)
+
+
+class PreLoopBeyondCGPool:
+    """Shared-pool bucketed split CUDA Graphs for `c.mem_pre_loop=True, near=None` forced `SLM.beyond()`."""
+
+    def __init__(self, model, compile_inner: bool = True, dynamic_compile: bool = True):
+        self.m = model
+        self.compile_inner = compile_inner
+        self.dynamic_compile = dynamic_compile
+        self.pool = torch.cuda.graph_pool_handle()
+        self.buckets = {}
+        self.shared_bufs = None
+        self.buf_sig = None
+        self.u_cap = 0
+        self.kv_bids = None
+        self.kv_bids_int = []
+        self.a_params = None
+        self.b_params = None
+        self.all_params = None
+        self.param_ptrs = None
+        self.d_params = None
+        self.a_pidx = None
+        self.b_pidx = None
+        self._compiled_a = None
+        self._compiled_b = None
+        self._bag_meta = {}
+        self.seg_counter = 0
+        self.active_seg_id = -1
+
+    def __del__(self):
+        self._clear_kv_bids()
+
+    def _clear_kv_bids(self):
+        if self.kv_bids_int:
+            try:
+                from . import rows_sdpa_kernel as rsk
+                for bid in self.kv_bids_int:
+                    rsk._ROWS_KV_BUCKETS.pop(bid, None)
+            except Exception:
+                pass
+            self.kv_bids_int = []
+        self.kv_bids = None
+
+    def get_bag_meta(self, n_bags: int, A: int, idt, dev):
+        key = (n_bags, A, idt, dev)
+        val = self._bag_meta.get(key)
+        if val is None:
+            offs = torch.arange(0, n_bags * A, A, device=dev, dtype=idt)
+            o2b = torch.arange(n_bags, device=dev, dtype=idt).repeat_interleave(A)
+            val = (offs, o2b)
+            if len(self._bag_meta) < 64:
+                self._bag_meta[key] = val
+        return val
+
+    def _check_params_valid(self):
+        if self.all_params is not None:
+            if tuple(p.data_ptr() for p in self.all_params) != self.param_ptrs:
+                self.reset()
+
+    def reset(self):
+        self._clear_kv_bids()
+        self.buckets.clear()
+        self.shared_bufs = None
+        self.buf_sig = None
+        self.u_cap = 0
+        self.all_params = self.a_params = self.b_params = self.param_ptrs = self.d_params = None
+        self._compiled_a = self._compiled_b = None
+        self.active_seg_id = -1
+
+    def _part_a(self, xk, sk, phk, on, lift, xak):
+        m = self.m
+        hnk = m.norm(xk)
+        xk_in = xk if xak is None else xk + xak
+        xk_in = xk_in + torch.where(on[:, None], m._mhc_read_2d(hnk, sk), 0).to(xk.dtype)
+        xk_in = xk_in + torch.where(on[:, None], m._ares_read_2d(hnk, phk, None), 0).to(xk.dtype)
+        y_in = xk_in + lift
+        h_m, _, z = m.mem.query_heads(y_in[None])
+        z_idx, z_val = z[0][0], z[1][0]
+        return y_in, h_m[0], z_idx, z_val, hnk, xk_in
+
+    def _part_b(self, xk, sk, phk, on, back, got_mem, gd, y_in, h_m, hnk, xk_in,
+                lift, ck, sees, wi, wj, ww, tlim, bounds, wj32, ww32, back_2d, v0k, *rest):
+        m = self.m
+        n_loop = len(m.loop)
+        kv_u_list = list(rest[:n_loop])
+        kv_toks = rest[n_loop:2 * n_loop]
+        kv_bids = rest[2 * n_loop:3 * n_loop]
+        midk = list(rest[3 * n_loop:]) if len(rest) > 3 * n_loop else None
+        win_shared = [(kv_toks[i], kv_bids[i]) for i in range(n_loop)]
+        got = m.mem.out_heads(None, [got_mem])
+        gate, counts = m._read_gate_parts(y_in, on[:, None], h_m)
+        got = got * gate
+        xk_mem = xk_in + torch.where(on[:, None], got, 0).to(xk.dtype)
+        out_b = m._rows_blocks(
+            xk_mem, lift, ck, kv_u_list, sees, wi, wj, ww, on, v0k, midk,
+            r_meta=(tlim, bounds, wj32, ww32), back_2d=back_2d, win_shared=win_shared,
+        )
+        cand, new_midk = out_b if midk is not None else (out_b, [])
+        dx = cand - xk
+        cand = xk + m._step_gate(hnk, dx, gd) * dx
+        new = torch.where(on[:, None], cand, xk).to(xk.dtype)
+        hk = m.norm(new)
+        sk_stop = m._halt(hk, new, xk)
+        sk_out = m._mhc_write_2d(hk, new - xk_in, sk, use_bmm=False, on=on)
+        phk_out = m._phist_push(phk, hk, on[:, None], delta=(new - xk_in) if m.c.loopback else None)
+        xn = new + back
+        return (new, hk, sk_stop, counts, sk_out, phk_out, xn, *new_midk)
+
+    def _init_shared(self, sample, u_need: int):
+        from . import rows_sdpa_kernel as rsk
+        u_cap = next((u for u in U_TIERS if u_need <= u), U_MAX)
+        sig = (
+            sample["xk"].device, sample["xk"].dtype, sample["got_dt"],
+            sample["hm_dt"], sample["zidx_dt"], sample["zval_dt"],
+            sample["kv_u"][0].dtype, sample["back_2d"].shape[1],
+        )
+        if self.shared_bufs is not None:
+            if self.buf_sig == sig and u_cap <= self.u_cap:
+                return
+            u_cap = max(u_cap, self.u_cap)
+            self.reset()
+        dev = sample["xk"].device
+        xdt = sample["xk"].dtype
+        mdt = sample["got_dt"]
+        kv_dt = sample["kv_u"][0].dtype
+        d = sample["xk"].shape[-1]
+        n_loop = len(sample["kv_u"])
+        n_mid = len(sample["midk"])
+        g, hd2 = sample["kv_u"][0].shape[1:]
+        C2 = sample["back_2d"].shape[1]
+        A = sample["z_a"]
+        H = self.m.mem.read_h
+        dv = self.m.c.dv
+        S_l = sample["sk"].shape[1]
+        P_h, P_d = sample["phk"].shape[1:]
+        ck_tail = sample["ck"].shape[1:]
+
+        kv_u = [torch.zeros((u_cap, g, hd2), dtype=kv_dt, device=dev) for _ in range(n_loop)]
+        dkv_u = [torch.zeros((g, u_cap, hd2), dtype=torch.float32, device=dev) for _ in range(n_loop)]
+        self._clear_kv_bids()
+        bids = []
+        for i in range(n_loop):
+            bid = rsk._ROWS_KV_NEXT_ID[0]
+            rsk._ROWS_KV_NEXT_ID[0] += 1
+            rsk._ROWS_KV_BUCKETS[bid] = [dkv_u[i]]
+            self.kv_bids_int.append(bid)
+            bids.append(torch.tensor(bid, dtype=torch.int64, device="cpu"))
+        self.kv_bids = tuple(bids)
+
+        sb = dict(
+            xk=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
+            sk=torch.zeros((K_MAX, S_l, d), dtype=xdt, device=dev),
+            phk=torch.zeros((K_MAX, P_h, P_d), dtype=xdt, device=dev),
+            midk=[torch.zeros((K_MAX, d), dtype=xdt, device=dev) for _ in range(n_mid)],
+            on=torch.zeros((K_MAX,), dtype=torch.bool, device=dev),
+            back=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
+            got_mem=torch.zeros((K_MAX, H, dv), dtype=mdt, device=dev),
+            gd=torch.zeros((K_MAX, 1), dtype=torch.bool, device=dev),
+            lift=torch.zeros_like(sample["lift"]),
+            ck=torch.zeros((K_MAX, *ck_tail), dtype=sample["ck"].dtype, device=dev),
+            sees=torch.zeros((K_MAX, 1, 1, C2), dtype=torch.bool, device=dev),
+            wi=torch.zeros((E_MAX,), dtype=torch.long, device=dev),
+            wj=torch.zeros((E_MAX,), dtype=torch.long, device=dev),
+            ww=torch.zeros((E_MAX,), dtype=torch.long, device=dev),
+            tlim=torch.zeros((K_MAX,), dtype=torch.int32, device=dev),
+            bounds=torch.zeros((K_MAX + 1,), dtype=torch.int32, device=dev),
+            wj32=torch.zeros((E_MAX,), dtype=torch.int32, device=dev),
+            ww32=torch.zeros((E_MAX,), dtype=torch.int32, device=dev),
+            back_2d=torch.zeros((K_MAX, C2), dtype=torch.int32, device=dev),
+            arange_kp=torch.arange(K_MAX + 1, dtype=torch.long, device=dev),
+            arange_e=torch.arange(E_MAX, dtype=torch.long, device=dev),
+            xak=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
+            v0k_meta=(g, hd2 // 2, sample["v0k"].dtype),
+            kv_u=kv_u,
+            dkv_u=dkv_u,
+            d_lift=torch.zeros_like(sample["lift"]),
+            d_xak=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
+            y_in=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
+            h_m=torch.zeros((K_MAX, d), dtype=sample["hm_dt"], device=dev),
+            z_idx=torch.zeros((K_MAX, H, A), dtype=sample["zidx_dt"], device=dev),
+            z_val=torch.zeros((K_MAX, H, A), dtype=sample["zval_dt"], device=dev),
+            hnk=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
+            xk_in=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
+            midk_out=[torch.zeros((K_MAX, d), dtype=xdt, device=dev) for _ in range(n_mid)],
+            new=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
+            hk=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
+            sk_stop=torch.zeros((K_MAX,), dtype=torch.float32, device=dev),
+            counts=torch.zeros((3,), dtype=torch.float32, device=dev),
+            counts_sum=torch.zeros((3,), dtype=torch.float32, device=dev),
+            sk_out=torch.zeros((K_MAX, S_l, d), dtype=xdt, device=dev),
+            phk_out=torch.zeros((K_MAX, P_h, P_d), dtype=xdt, device=dev),
+            xn=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
+            g_new=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
+            g_hk=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
+            g_stop=torch.zeros((K_MAX,), dtype=torch.float32, device=dev),
+            g_counts=torch.zeros((3,), dtype=torch.float32, device=dev),
+            g_sk_out=torch.zeros((K_MAX, S_l, d), dtype=xdt, device=dev),
+            g_phk_out=torch.zeros((K_MAX, P_h, P_d), dtype=xdt, device=dev),
+            g_xn=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
+            g_midk_out=[torch.zeros((K_MAX, d), dtype=xdt, device=dev) for _ in range(n_mid)],
+            d_got_mem=torch.zeros((K_MAX, H, dv), dtype=mdt, device=dev),
+            d_z_val=torch.zeros((K_MAX, H, A), dtype=sample["zval_dt"], device=dev),
+            g_y=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
+            g_hm=torch.zeros((K_MAX, d), dtype=sample["hm_dt"], device=dev),
+            g_hnk=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
+            g_xk_in=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
+            d_xk=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
+            d_sk=torch.zeros((K_MAX, S_l, d), dtype=xdt, device=dev),
+            d_phk=torch.zeros((K_MAX, P_h, P_d), dtype=xdt, device=dev),
+            d_midk=[torch.zeros((K_MAX, d), dtype=xdt, device=dev) for _ in range(n_mid)],
+        )
+        sb["sees"][:, :, :, 0] = True
+        self.shared_bufs = sb
+        self.buf_sig = sig
+        self.u_cap = u_cap
+
+    def get_bucket(self, kb: int, ac_enabled: bool, ac_dtype, sample, u_need: int):
+        self._check_params_valid()
+        if sample is not None:
+            self._init_shared(sample, u_need)
+        key = (kb, ac_enabled, ac_dtype)
+        bkt = self.buckets.get(key)
+        if bkt is not None:
+            return bkt
+        sb = self.shared_bufs
+        kp = kb + 1
+        eb = BUCKET_E[kb]
+        n_loop = len(sb["kv_u"])
+        n_mid = len(sb["midk"])
+        g_h, hd_h, vdt = sb["v0k_meta"]
+        dev = sb["xk"].device
+
+        if hasattr(torch.autograd.graph, "set_override_stale_capture_stream"):
+            torch.autograd.graph.set_override_stale_capture_stream(True)
+        if hasattr(torch.autograd.graph, "set_warn_on_accumulate_grad_stream_mismatch"):
+            torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False)
+
+        leaf = lambda t: t.detach().requires_grad_(True)
+        xk_l, sk_l, phk_l = leaf(sb["xk"][:kp]), leaf(sb["sk"][:kp]), leaf(sb["phk"][:kp])
+        lift_l, xak_l = leaf(sb["lift"]), leaf(sb["xak"][:kp])
+        on_s, gd_s = sb["on"][:kp], sb["gd"][:kp]
+
+        xk_bl, sk_bl, phk_bl = leaf(sb["xk"][:kp]), leaf(sb["sk"][:kp]), leaf(sb["phk"][:kp])
+        midk_l = [leaf(m_[:kp]) for m_ in sb["midk"]]
+        back_l, got_l = leaf(sb["back"][:kp]), leaf(sb["got_mem"][:kp])
+        y_l, hm_l = leaf(sb["y_in"][:kp]), leaf(sb["h_m"][:kp])
+        hnk_l, xkin_l = leaf(sb["hnk"][:kp]), leaf(sb["xk_in"][:kp])
+        lift_bl = leaf(sb["lift"])
+        ck_s, sees_s = sb["ck"][:kp], sb["sees"][:kp]
+        wi_s, wj_s, ww_s = sb["wi"][:eb], sb["wj"][:eb], sb["ww"][:eb]
+        tlim_s, bounds_s = sb["tlim"][:kp], sb["bounds"][:kp + 1]
+        wj32_s, ww32_s = sb["wj32"][:eb], sb["ww32"][:eb]
+        back2d_s = sb["back_2d"][:kp]
+        v0k_buf = torch.zeros((1, g_h, kp, hd_h), dtype=vdt, device=dev)
+        dv0k_buf = torch.zeros_like(v0k_buf)
+        v0k_l = leaf(v0k_buf)
+        kv_u_det = [kv.detach() for kv in sb["kv_u"]]
+        kv_toks = [torch.zeros((), dtype=sb["kv_u"][0].dtype, device=dev, requires_grad=True) for _ in range(n_loop)]
+        kv_bids = list(self.kv_bids)
+
+        wi_s.fill_(kb); wj_s.fill_(kb); ww_s.copy_(torch.arange(eb, device=dev))
+        tlim_s.zero_(); bounds_s.zero_(); wj32_s.zero_(); ww32_s.zero_()
+        back2d_s.zero_(); sees_s.zero_(); sees_s[:, :, :, 0] = True
+        on_s.zero_(); on_s[0] = True
+
+        ac = lambda: torch.autocast("cuda", dtype=ac_dtype, enabled=ac_enabled, cache_enabled=False)
+
+        if self.all_params is None:
+            cand_p = [p for p in self.m.parameters() if p.requires_grad]
+            with ac():
+                oa = self._part_a(xk_l, sk_l, phk_l, on_s, lift_l, xak_l)
+                a_diff = [oa[0], oa[1], oa[3], oa[4], oa[5]]
+                ga_all = torch.autograd.grad(a_diff, cand_p, [torch.ones_like(t) for t in a_diff], allow_unused=True)
+                self.a_params = [p for p, g in zip(cand_p, ga_all) if g is not None]
+                ob = self._part_b(
+                    xk_bl, sk_bl, phk_bl, on_s, back_l, got_l, gd_s, y_l, hm_l, hnk_l, xkin_l,
+                    lift_bl, ck_s, sees_s, wi_s, wj_s, ww_s, tlim_s, bounds_s, wj32_s, ww32_s, back2d_s, v0k_l,
+                    *kv_u_det, *kv_toks, *kv_bids, *midk_l,
+                )
+                gb_all = torch.autograd.grad(ob, cand_p, [torch.ones_like(t) for t in ob], allow_unused=True)
+                self.b_params = [p for p, g in zip(cand_p, gb_all) if g is not None]
+            seen_id = set()
+            self.all_params = []
+            for p in self.a_params + self.b_params:
+                if id(p) not in seen_id:
+                    seen_id.add(id(p))
+                    self.all_params.append(p)
+            p_idx = {id(p): i for i, p in enumerate(self.all_params)}
+            self.param_ptrs = tuple(p.data_ptr() for p in self.all_params)
+            self.d_params = [torch.zeros_like(p) for p in self.all_params]
+            self.a_pidx = [p_idx[id(p)] for p in self.a_params]
+            self.b_pidx = [p_idx[id(p)] for p in self.b_params]
+            del oa, a_diff, ga_all, ob, gb_all
+
+        if self.compile_inner:
+            if self.dynamic_compile:
+                if self._compiled_a is None:
+                    self._compiled_a = torch.compile(self._part_a, fullgraph=True, dynamic=True)
+                    self._compiled_b = torch.compile(self._part_b, fullgraph=True, dynamic=True)
+                fn_a, fn_b = self._compiled_a, self._compiled_b
+                for td in (xk_l, xk_bl, wi_s, wj_s, ww_s, tlim_s, bounds_s, wj32_s, ww32_s, back2d_s):
+                    torch._dynamo.maybe_mark_dynamic(td, 0)
+                torch._dynamo.mark_static(back2d_s, 1)
+                torch._dynamo.mark_static(sees_s, 3)
+            else:
+                fn_a = torch.compile(self._part_a, fullgraph=True, dynamic=False)
+                fn_b = torch.compile(self._part_b, fullgraph=True, dynamic=False)
+        else:
+            fn_a, fn_b = self._part_a, self._part_b
+
+        a_targets = [xk_l, sk_l, phk_l, lift_l, xak_l, *self.a_params]
+        b_targets = [xk_bl, sk_bl, phk_bl, *midk_l, got_l, y_l, hm_l, hnk_l, xkin_l, lift_bl, v0k_l, *kv_toks, *self.b_params]
+        a_gouts = [sb["g_y"][:kp], sb["g_hm"][:kp], sb["d_z_val"][:kp], sb["g_hnk"][:kp], sb["g_xk_in"][:kp]]
+        b_gouts = [
+            sb["g_new"][:kp], sb["g_hk"][:kp], sb["g_stop"][:kp], sb["g_counts"],
+            sb["g_sk_out"][:kp], sb["g_phk_out"][:kp], sb["g_xn"][:kp],
+            *(g[:kp] for g in sb["g_midk_out"]),
+        ]
+
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            for _ in range(3):
+                with ac():
+                    oa = fn_a(xk_l, sk_l, phk_l, on_s, lift_l, xak_l)
+                    ga = torch.autograd.grad([oa[0], oa[1], oa[3], oa[4], oa[5]], a_targets, a_gouts, allow_unused=True)
+                    ob = fn_b(
+                        xk_bl, sk_bl, phk_bl, on_s, back_l, got_l, gd_s, y_l, hm_l, hnk_l, xkin_l,
+                        lift_bl, ck_s, sees_s, wi_s, wj_s, ww_s, tlim_s, bounds_s, wj32_s, ww32_s, back2d_s, v0k_l,
+                        *kv_u_det, *kv_toks, *kv_bids, *midk_l,
+                    )
+                    gb = torch.autograd.grad(ob, b_targets, b_gouts, allow_unused=True)
+                del oa, ga, ob, gb
+            for d_ in sb["dkv_u"]:
+                d_.zero_()
+        torch.cuda.current_stream().wait_stream(s)
+        torch.cuda.synchronize()
+
+        ga_fwd = torch.cuda.CUDAGraph()
+        gb_fwd = torch.cuda.CUDAGraph()
+        gb_bwd = torch.cuda.CUDAGraph()
+        ga_bwd = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(ga_fwd, pool=self.pool, stream=s):
+            with ac():
+                oa = fn_a(xk_l, sk_l, phk_l, on_s, lift_l, xak_l)
+            with torch.no_grad():
+                sb["y_in"][:kp].copy_(oa[0]); sb["h_m"][:kp].copy_(oa[1])
+                sb["z_idx"][:kp].copy_(oa[2]); sb["z_val"][:kp].copy_(oa[3])
+                sb["hnk"][:kp].copy_(oa[4]); sb["xk_in"][:kp].copy_(oa[5])
+        with torch.cuda.graph(gb_fwd, pool=self.pool, stream=s):
+            with ac():
+                ob = fn_b(
+                    xk_bl, sk_bl, phk_bl, on_s, back_l, got_l, gd_s, y_l, hm_l, hnk_l, xkin_l,
+                    lift_bl, ck_s, sees_s, wi_s, wj_s, ww_s, tlim_s, bounds_s, wj32_s, ww32_s, back2d_s, v0k_l,
+                    *kv_u_det, *kv_toks, *kv_bids, *midk_l,
+                )
+            with torch.no_grad():
+                sb["new"][:kp].copy_(ob[0]); sb["hk"][:kp].copy_(ob[1]); sb["sk_stop"][:kp].copy_(ob[2])
+                sb["counts"].copy_(ob[3]); sb["counts_sum"].add_(ob[3])
+                sb["sk_out"][:kp].copy_(ob[4]); sb["phk_out"][:kp].copy_(ob[5]); sb["xn"][:kp].copy_(ob[6])
+                for i in range(n_mid):
+                    sb["midk_out"][i][:kp].copy_(ob[7 + i])
+        with torch.cuda.graph(gb_bwd, pool=self.pool, stream=s):
+            gb = torch.autograd.grad(ob, b_targets, b_gouts, allow_unused=True)
+            with torch.no_grad():
+                def _cp(dst, g):
+                    if g is not None: dst.copy_(g)
+                    else: dst.zero_()
+                _cp(sb["d_xk"][:kp], gb[0]); _cp(sb["d_sk"][:kp], gb[1]); _cp(sb["d_phk"][:kp], gb[2])
+                p = 3
+                for i in range(n_mid):
+                    _cp(sb["d_midk"][i][:kp], gb[p]); p += 1
+                _cp(sb["d_got_mem"][:kp], gb[p]); p += 1
+                _cp(sb["g_y"][:kp], gb[p]); _cp(sb["g_hm"][:kp], gb[p + 1])
+                _cp(sb["g_hnk"][:kp], gb[p + 2]); _cp(sb["g_xk_in"][:kp], gb[p + 3]); p += 4
+                if gb[p] is not None: sb["d_lift"].add_(gb[p])
+                p += 1
+                if gb[p] is not None: dv0k_buf.add_(gb[p])
+                p += 1
+                p += n_loop  # kv_toks: dkv_u already accumulated in-place via slm::rows_sdpa_idx_shared_bwd
+                if USE_FOREACH:
+                    _foreach_add_grouped([self.d_params[pi] for pi in self.b_pidx], gb[p:p + len(self.b_pidx)])
+                else:
+                    for pi in self.b_pidx:
+                        if gb[p] is not None: self.d_params[pi].add_(gb[p])
+                        p += 1
+        del ob, gb
+        with torch.cuda.graph(ga_bwd, pool=self.pool, stream=s):
+            ga = torch.autograd.grad([oa[0], oa[1], oa[3], oa[4], oa[5]], a_targets, a_gouts, allow_unused=True)
+            with torch.no_grad():
+                if ga[0] is not None: sb["d_xk"][:kp].add_(ga[0])
+                if ga[1] is not None: sb["d_sk"][:kp].add_(ga[1])
+                if ga[2] is not None: sb["d_phk"][:kp].add_(ga[2])
+                if ga[3] is not None: sb["d_lift"].add_(ga[3])
+                if ga[4] is not None: sb["d_xak"][:kp].add_(ga[4])
+                p = 5
+                if USE_FOREACH:
+                    _foreach_add_grouped([self.d_params[pi] for pi in self.a_pidx], ga[p:p + len(self.a_pidx)])
+                else:
+                    for pi in self.a_pidx:
+                        if ga[p] is not None: self.d_params[pi].add_(ga[p])
+                        p += 1
+        del oa, ga
+
+        bkt = dict(kb=kb, kp=kp, eb=eb, ga_fwd=ga_fwd, ga_bwd=ga_bwd, gb_fwd=gb_fwd, gb_bwd=gb_bwd,
+                   v0k_buf=v0k_buf, dv0k_buf=dv0k_buf, kv_toks=kv_toks)
+        self.buckets[key] = bkt
+        return bkt
+
+    def load_invariants(self, bkt, K, U, lift, ck, sees, wi, wj, ww, back_2d, xak, v0k, kv_u_list):
+        sb = self.shared_bufs
+        kp, kb, eb = bkt["kp"], bkt["kb"], bkt["eb"]
+        E = len(wi)
+        with torch.no_grad():
+            sb["lift"].copy_(lift)
+            sb["ck"][:K].copy_(ck); sb["ck"][K:kp].zero_()
+            sb["sees"][:K].copy_(sees)
+            sb["tlim"][:K].copy_(sees[:, 0, 0].sum(-1, dtype=torch.int32).clamp(min=1) - 1)
+            if K < kp:
+                sb["sees"][K:kp].zero_()
+                sb["sees"][K:kp, :, :, 0] = True
+                sb["tlim"][K:kp].zero_()
+            if E:
+                sb["wi"][:E].copy_(wi); sb["wj"][:E].copy_(wj); sb["ww"][:E].copy_(ww)
+                sb["bounds"][:K + 1].copy_(torch.searchsorted(wi, sb["arange_kp"][:K + 1]).to(torch.int32))
+                if K < kp:
+                    sb["bounds"][K + 1:kp + 1].fill_(E)
+                sb["wj32"][:E].copy_(wj.to(torch.int32))
+                sb["ww32"][:E].copy_(ww.to(torch.int32))
+            else:
+                sb["bounds"][:kp + 1].zero_()
+            if E < eb:
+                sb["wi"][E:eb].fill_(kb); sb["wj"][E:eb].fill_(kb)
+                sb["ww"][E:eb].copy_(sb["arange_e"][:eb - E])
+            sb["back_2d"][:K].copy_(back_2d)
+            if K < kp:
+                sb["back_2d"][K:kp].zero_()
+            sb["xak"][:K].copy_(xak); sb["xak"][K:kp].zero_()
+            bkt["v0k_buf"][:, :, :K].copy_(v0k); bkt["v0k_buf"][:, :, K:].zero_()
+            for i, kv in enumerate(kv_u_list):
+                sb["kv_u"][i][:U].copy_(kv)
+            sb["gd"][:kp].zero_()
+            sb["on"][K:kp].zero_()
+            sb["back"][K:kp].zero_()
+            sb["got_mem"][K:kp].zero_()
+            sb["xk"][K:kp].zero_(); sb["sk"][K:kp].zero_(); sb["phk"][K:kp].zero_()
+            for m_ in sb["midk"]:
+                m_[K:kp].zero_()
+
+
+class _PreBeyondCGFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, pool_obj, bkt, K, S, U, on_all, ck, sees, wi, wj, ww, back_2d, own, laid_flat, keys, dv,
+                pk, pl, bag_bid, sets_bag_bid,
+                xk, sk, phk, back_all, lift, xak, v0k, compact_flat, bag_tok, sets_bag_tok, *kv_mid_params):
+        n_loop = len(pool_obj.m.loop)
+        n_mid = n_loop - 1
+        kv_u_list = kv_mid_params[:n_loop]
+        midk = kv_mid_params[n_loop:n_loop + n_mid]
+        sb = pool_obj.shared_bufs
+        H = pool_obj.m.mem.read_h
+        dev = xk.device
+        pool_obj.seg_counter += 1
+        seg_id = pool_obj.seg_counter
+        pool_obj.load_invariants(bkt, K, U, lift, ck, sees, wi, wj, ww, back_2d, xak, v0k, kv_u_list)
+        pool_obj.active_seg_id = seg_id
+
+        has_pk = pk is not None and len(pk) > 0 and compact_flat is not None
+        idt = torch.int32 if (sb["z_idx"].dtype == torch.int32 and laid_flat.shape[0] < (1 << 30)) else torch.int64
+        if has_pk and compact_flat.shape[0] >= (1 << 30):
+            idt = torch.int64
+        own_col = own.to(idt)[:, None, None] * keys
+        pl_col = (pl.to(idt)[:, None, None] * keys) if has_pk else None
+        A = sb["z_idx"].shape[-1]
+
+        hs_out = torch.empty((S, K, xk.shape[-1]), dtype=xk.dtype, device=dev)
+        stops_out = torch.empty((S, K), dtype=torch.float32, device=dev)
+        xks_out = torch.empty((S, K, xk.shape[-1]), dtype=xk.dtype, device=dev)
+
+        ckpt_xk = torch.empty((S, K, xk.shape[-1]), dtype=xk.dtype, device=dev)
+        ckpt_sk = torch.empty((S, K, sk.shape[1], sk.shape[2]), dtype=sk.dtype, device=dev)
+        ckpt_phk = torch.empty((S, K, phk.shape[1], phk.shape[2]), dtype=phk.dtype, device=dev)
+        ckpt_midk = [torch.empty((S, K, xk.shape[-1]), dtype=xk.dtype, device=dev) for _ in range(n_mid)]
+        ckpt_rows = torch.empty((S, K * H, A), dtype=idt, device=dev)
+        ckpt_zv = torch.empty((S, K, H, A), dtype=sb["z_val"].dtype, device=dev)
+        ckpt_got = torch.empty((S, K, H, dv), dtype=laid_flat.dtype, device=dev)
+
+        with torch.no_grad():
+            sb["counts_sum"].zero_()
+            sb["xk"][:K].copy_(xk)
+            sb["sk"][:K].copy_(sk)
+            sb["phk"][:K].copy_(phk)
+            for i in range(n_mid):
+                sb["midk"][i][:K].copy_(midk[i])
+
+            ga_fwd, gb_fwd = bkt["ga_fwd"], bkt["gb_fwd"]
+            cdt = compact_flat.dtype if has_pk else laid_flat.dtype
+            st_cur = [sb["xk"][:K], sb["sk"][:K], sb["phk"][:K], *(m[:K] for m in sb["midk"])]
+            st_nxt = [sb["xn"][:K], sb["sk_out"][:K], sb["phk_out"][:K], *(m[:K] for m in sb["midk_out"])]
+            for s in range(S):
+                ck_s = [ckpt_xk[s], ckpt_sk[s], ckpt_phk[s], *(c[s] for c in ckpt_midk)]
+                if USE_FOREACH:
+                    torch._foreach_copy_(ck_s, st_cur)
+                else:
+                    for d_, s_ in zip(ck_s, st_cur):
+                        d_.copy_(s_)
+                sb["on"][:K].copy_(on_all[s])
+                sb["back"][:K].copy_(back_all[s])
+
+                ga_fwd.replay()
+
+                zi = sb["z_idx"][:K]
+                zv = sb["z_val"][:K]
+                ckpt_zv[s].copy_(zv)
+                zi_i = zi if zi.dtype == idt else zi.to(idt)
+                torch.add(zi_i, own_col, out=ckpt_rows[s].view(K, H, A))
+                rows_s = ckpt_rows[s]
+                gm = F.embedding_bag(rows_s, laid_flat, per_sample_weights=zv.flatten(0, 1).to(laid_flat.dtype), mode="sum").view(K, H, dv)
+                if has_pk:
+                    s_rows = (zi_i[pk] + pl_col).flatten(0, 1)
+                    ge = F.embedding_bag(s_rows, compact_flat, per_sample_weights=zv[pk].flatten(0, 1).to(cdt), mode="sum").view(len(pk), H, dv)
+                    gm = gm.index_add(0, pk, ge.to(gm.dtype))
+                ckpt_got[s].copy_(gm)
+                sb["got_mem"][:K].copy_(gm)
+
+                gb_fwd.replay()
+
+                if USE_FOREACH:
+                    torch._foreach_copy_(
+                        [xks_out[s], hs_out[s], *st_cur],
+                        [sb["new"][:K], sb["hk"][:K], *st_nxt],
+                    )
+                    stops_out[s].copy_(sb["sk_stop"][:K])
+                else:
+                    xks_out[s].copy_(sb["new"][:K])
+                    hs_out[s].copy_(sb["hk"][:K])
+                    stops_out[s].copy_(sb["sk_stop"][:K])
+                    for d_, s_ in zip(st_cur, st_nxt):
+                        d_.copy_(s_)
+
+            xk_final = sb["xk"][:K].clone()
+            sk_final = sb["sk"][:K].clone()
+            phk_final = sb["phk"][:K].clone()
+            midk_final = tuple(sb["midk"][i][:K].clone() for i in range(n_mid))
+            counts_sum = sb["counts_sum"].clone()
+
+        ctx.pool_obj = pool_obj; ctx.bkt = bkt; ctx.K = K; ctx.S = S; ctx.U = U
+        ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_mid = n_mid
+        ctx.seg_id = seg_id; ctx.bag_bid = bag_bid; ctx.sets_bag_bid = sets_bag_bid; ctx.has_pk = has_pk
+        ctx.kv_dt = kv_u_list[0].dtype
+        ctx.save_for_backward(
+            on_all, back_all, ckpt_xk, ckpt_sk, ckpt_phk, ckpt_rows, ckpt_zv, ckpt_got,
+            laid_flat, ck, sees, wi, wj, ww, back_2d,
+            lift, xak, v0k,
+            *ckpt_midk, *kv_u_list,
+            *([pk, pl_col, compact_flat] if has_pk else []),
+        )
+        return (xk_final, hs_out, stops_out, xks_out, counts_sum, sk_final, phk_final, *midk_final)
+
+    @staticmethod
+    def backward(ctx, g_xk_fin, g_hs, g_stops, g_xks, g_counts, g_sk_fin, g_phk_fin, *g_midk_fin):
+        from . import memory as smem
+        pool_obj, bkt, K, S, U = ctx.pool_obj, ctx.bkt, ctx.K, ctx.S, ctx.U
+        n_loop, n_mid, dv = ctx.n_loop, ctx.n_mid, ctx.dv
+        kp = bkt["kp"]
+        sb = pool_obj.shared_bufs
+        H = pool_obj.m.mem.read_h
+        saved = ctx.saved_tensors
+        (on_all, back_all, ckpt_xk, ckpt_sk, ckpt_phk, ckpt_rows, ckpt_zv, ckpt_got,
+         laid_flat, ck, sees, wi, wj, ww, back_2d,
+         lift, xak, v0k) = saved[:18]
+        p = 18
+        ckpt_midk = saved[p:p + n_mid]; p += n_mid
+        kv_u_list = saved[p:p + n_loop]; p += n_loop
+        if ctx.has_pk:
+            pk, pl_col, compact_flat = saved[p:p + 3]
+        else:
+            pk = pl_col = compact_flat = None
+
+        if pool_obj.active_seg_id != ctx.seg_id:
+            pool_obj.load_invariants(bkt, K, U, lift, ck, sees, wi, wj, ww, back_2d, xak, v0k, kv_u_list)
+            pool_obj.active_seg_id = ctx.seg_id
+
+        dev = laid_flat.device
+        idt = ckpt_rows.dtype
+        A = ckpt_rows.shape[-1]
+        offs_laid, o2b_laid = pool_obj.get_bag_meta(K * H, A, idt, dev)
+        if ctx.has_pk:
+            P = len(pk)
+            cdt = compact_flat.dtype
+            offs_pk, o2b_pk = pool_obj.get_bag_meta(P * H, A, idt, dev)
+            set_rows_all = torch.empty((S, P * H, A), dtype=idt, device=dev)
+            set_zv_all = torch.empty((S, P * H, A), dtype=cdt, device=dev)
+            set_dg_all = torch.empty((S, P * H, dv), dtype=cdt, device=dev)
+
+        with torch.no_grad():
+            z_list = [sb["d_lift"], sb["d_xak"][:kp], bkt["dv0k_buf"], *pool_obj.d_params]
+            if K < kp:
+                z_list += [
+                    sb["g_new"][K:kp], sb["g_hk"][K:kp], sb["g_stop"][K:kp],
+                    sb["g_sk_out"][K:kp], sb["g_phk_out"][K:kp], sb["g_xn"][K:kp],
+                    sb["d_z_val"][K:kp], *(gm_[K:kp] for gm_ in sb["g_midk_out"]),
+                ]
+            if USE_FOREACH:
+                _foreach_zero_grouped(z_list)
+            else:
+                for t_ in z_list:
+                    t_.zero_()
+            for d_ in sb["dkv_u"]:
+                d_[:, :U].zero_()
+            sb["g_counts"].copy_(g_counts) if g_counts is not None else sb["g_counts"].zero_()
+
+            sb["d_xk"][:K].copy_(g_xk_fin) if g_xk_fin is not None else sb["d_xk"][:K].zero_()
+            sb["d_sk"][:K].copy_(g_sk_fin) if g_sk_fin is not None else sb["d_sk"][:K].zero_()
+            sb["d_phk"][:K].copy_(g_phk_fin) if g_phk_fin is not None else sb["d_phk"][:K].zero_()
+            for i in range(n_mid):
+                if g_midk_fin[i] is not None: sb["d_midk"][i][:K].copy_(g_midk_fin[i])
+                else: sb["d_midk"][i][:K].zero_()
+
+            g_back_all = torch.empty_like(back_all)
+            d_got_all = torch.empty((S, K * H, dv), dtype=laid_flat.dtype, device=dev)
+            ga_fwd, ga_bwd, gb_fwd, gb_bwd = bkt["ga_fwd"], bkt["ga_bwd"], bkt["gb_fwd"], bkt["gb_bwd"]
+            laid_c = laid_flat.contiguous()
+            comp_c = compact_flat.detach().contiguous() if ctx.has_pk else None
+            g_out_dst = [sb["g_xn"][:K], sb["g_sk_out"][:K], sb["g_phk_out"][:K], *(g[:K] for g in sb["g_midk_out"])]
+            d_st_src = [sb["d_xk"][:K], sb["d_sk"][:K], sb["d_phk"][:K], *(d[:K] for d in sb["d_midk"])]
+            st_cur = [sb["xk"][:K], sb["sk"][:K], sb["phk"][:K], *(m[:K] for m in sb["midk"])]
+
+            for s in range(S - 1, -1, -1):
+                if USE_FOREACH:
+                    cp_d = [g_back_all[s], *g_out_dst, *st_cur, sb["back"][:K]]
+                    cp_s = [sb["d_xk"][:K], *d_st_src, ckpt_xk[s], ckpt_sk[s], ckpt_phk[s], *(c[s] for c in ckpt_midk), back_all[s]]
+                    if g_xks is not None:
+                        cp_d.append(sb["g_new"][:K]); cp_s.append(g_xks[s])
+                    else:
+                        sb["g_new"][:K].zero_()
+                    if g_hs is not None:
+                        cp_d.append(sb["g_hk"][:K]); cp_s.append(g_hs[s])
+                    else:
+                        sb["g_hk"][:K].zero_()
+                    torch._foreach_copy_(cp_d, cp_s)
+                    sb["g_stop"][:K].copy_(g_stops[s]) if g_stops is not None else sb["g_stop"][:K].zero_()
+                    sb["on"][:K].copy_(on_all[s])
+                    sb["got_mem"][:K].copy_(ckpt_got[s])
+                else:
+                    g_back_all[s].copy_(sb["d_xk"][:K])
+                    for d_, s_ in zip(g_out_dst, d_st_src):
+                        d_.copy_(s_)
+                    sb["g_new"][:K].copy_(g_xks[s]) if g_xks is not None else sb["g_new"][:K].zero_()
+                    sb["g_hk"][:K].copy_(g_hs[s]) if g_hs is not None else sb["g_hk"][:K].zero_()
+                    sb["g_stop"][:K].copy_(g_stops[s]) if g_stops is not None else sb["g_stop"][:K].zero_()
+                    sb["xk"][:K].copy_(ckpt_xk[s])
+                    sb["sk"][:K].copy_(ckpt_sk[s])
+                    sb["phk"][:K].copy_(ckpt_phk[s])
+                    for i in range(n_mid):
+                        sb["midk"][i][:K].copy_(ckpt_midk[i][s])
+                    sb["on"][:K].copy_(on_all[s])
+                    sb["back"][:K].copy_(back_all[s])
+                    sb["got_mem"][:K].copy_(ckpt_got[s])
+
+                ga_fwd.replay()
+                gb_fwd.replay()
+                gb_bwd.replay()
+
+                dg_s = sb["d_got_mem"][:K]
+                dg_flat = dg_s.reshape(-1, dv)
+                d_got_all[s].copy_(dg_flat)
+
+                d_zv = _bag_dweights(dg_flat, laid_c, ckpt_rows[s], offs_laid, o2b_laid).view(K, H, A)
+                if ctx.has_pk:
+                    s_rows = (sb["z_idx"][:K][pk].to(idt) + pl_col).flatten(0, 1).contiguous()
+                    dg_p = dg_s[pk].reshape(-1, dv).to(cdt)
+                    d_zvp = _bag_dweights(dg_p, comp_c, s_rows, offs_pk, o2b_pk).view(P, H, A)
+                    d_zv = d_zv.index_add(0, pk, d_zvp.to(d_zv.dtype))
+                    set_rows_all[s].copy_(s_rows)
+                    set_zv_all[s].copy_(ckpt_zv[s][pk].flatten(0, 1).to(cdt))
+                    set_dg_all[s].copy_(dg_p)
+                sb["d_z_val"][:K].copy_(d_zv.to(sb["d_z_val"].dtype))
+
+                ga_bwd.replay()
+
+            if ctx.bag_bid is not None:
+                bucket = smem._SHARED_BUCKETS.get(int(ctx.bag_bid.item()))
+                if bucket is not None:
+                    bucket.append((
+                        ckpt_rows.reshape(-1, A),
+                        ckpt_zv.reshape(-1, A),
+                        d_got_all.reshape(-1, dv),
+                    ))
+
+            d_compact = None
+            g_sets_bag_tok = None
+            if ctx.has_pk and ctx.sets_bag_bid is not None:
+                sbkt = smem._SHARED_BUCKETS.get(int(ctx.sets_bag_bid.item()))
+                if sbkt is not None:
+                    sbkt.append((
+                        set_rows_all.reshape(-1, A),
+                        set_zv_all.reshape(-1, A),
+                        set_dg_all.reshape(-1, dv),
+                    ))
+                g_sets_bag_tok = compact_flat.new_zeros(())
+            elif ctx.has_pk and compact_flat.requires_grad:
+                with torch.enable_grad():
+                    ctbl = compact_flat.detach().requires_grad_()
+                    got_c = F.embedding_bag(set_rows_all.reshape(-1, A), ctbl, per_sample_weights=set_zv_all.reshape(-1, A), mode="sum")
+                    d_compact = torch.autograd.grad(got_c, ctbl, set_dg_all.reshape(-1, dv))[0]
+
+            g_xk0 = sb["d_xk"][:K].clone()
+            g_sk0 = sb["d_sk"][:K].clone()
+            g_phk0 = sb["d_phk"][:K].clone()
+            g_midk0 = tuple(sb["d_midk"][i][:K].clone() for i in range(n_mid))
+            g_lift = sb["d_lift"].clone()
+            g_xak = sb["d_xak"][:K].clone()
+            g_v0k = bkt["dv0k_buf"][:, :, :K].clone()
+            g_kv_u = tuple(
+                d_[:, :U].transpose(0, 1).to(dtype=ctx.kv_dt, memory_format=torch.contiguous_format)
+                for d_ in sb["dkv_u"]
+            )
+            g_params = _foreach_clone_grouped(pool_obj.d_params) if USE_FOREACH else tuple(dp.clone() for dp in pool_obj.d_params)
+            g_bag_tok = laid_flat.new_zeros(()) if ctx.bag_bid is not None else None
+
+        return (
+            None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None,
+            g_xk0, g_sk0, g_phk0, g_back_all, g_lift, g_xak, g_v0k, d_compact, g_bag_tok, g_sets_bag_tok,
+            *g_kv_u, *g_midk0, *g_params,
+        )
+
+
+def _get_or_capture_pre_bucket(model, kb, U, xk, sk, phk, midk, lift, ck, v0k, kv_u_list, back_2d, got_dt):
+    pool_obj = getattr(model, "_beyond_pre_cg_pool", None)
+    if pool_obj is None:
+        pool_obj = PreLoopBeyondCGPool(model, compile_inner=True, dynamic_compile=getattr(model, "_beyond_cg_dynamic", True))
+        model._beyond_pre_cg_pool = pool_obj
+    ac_enabled = torch.is_autocast_enabled("cuda")
+    ac_dtype = torch.get_autocast_dtype("cuda") if ac_enabled else xk.dtype
+    key = (kb, ac_enabled, ac_dtype)
+    pool_obj._check_params_valid()
+    if key not in pool_obj.buckets or U > pool_obj.u_cap:
+        with torch.no_grad(), torch.autocast("cuda", dtype=ac_dtype, enabled=ac_enabled, cache_enabled=False):
+            hm0, _, z0 = model.mem.query_heads(xk[:1][None])
+        sample = dict(
+            xk=xk, sk=sk, phk=phk, midk=midk, lift=lift, ck=ck, v0k=v0k, kv_u=kv_u_list,
+            back_2d=back_2d, got_dt=got_dt, hm_dt=hm0.dtype, zidx_dt=z0[0].dtype, zval_dt=z0[1].dtype,
+            z_a=z0[0].shape[-1],
+        )
+        bkt = pool_obj.get_bucket(kb, ac_enabled, ac_dtype, sample, U)
+    else:
+        bkt = pool_obj.buckets[key]
+    return pool_obj, bkt
+
+
+def try_beyond_pre_cg(model, x, rows, start, cis, seen, sets, feeds, place, thoughts, points, forced, near, shared,
+                      count, xa, free, own_fed, lanes, v0, mid, place_cs, phist, ran, pick, said, aimed, cap,
+                      kv_mid=None, shared_feeds=None):
+    """Run forced `SLM.beyond()` for `c.mem_pre_loop=True, near=None` via `PreLoopBeyondCGPool` indexed CUDA graphs."""
+    from .memory import Loaded
+    c = model.c
+    D = c.max_loops
+    top = c.top if cap is None else min(c.top, max(D, int(cap)))
+    last = thoughts.shape[1] if thoughts is not None else D - 1
+    if (not forced or not x.is_cuda or not torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or pick is not None or said is not None or aimed is not None or free is not None
+            or own_fed is not None or ran is not None or start < model.PASS_HIST - 1
+            or model.mem.slow or model.mem.read_h <= 1 or not c.mem_gate or not c.step_gate or not c.mem_pre_loop
+            or near is not None or lanes is None or phist is None or xa is None or v0 is None or mid is None
+            or shared is None or last < start or len(rows) == 0 or len(rows) > max(BUCKETS)
+            or (sets is not None and not isinstance(sets, Loaded))
+            or not model._use_rows_idx(x)):
+        return None
+    (B, T, _), (b, t), K, lift = x.shape, rows.unbind(1), len(rows), model.passes[D - 1]
+    kv_u_list, sees, wi, wj, ww, back_2d = model._windows(x, lift, cis, b, t, v0, mid, xa=xa, kv_mid=kv_mid, indexed=True)
+    U = len(kv_u_list[0])
+    kb = BeyondCGPool.pick_bucket(K, len(wi))
+    if kb is None or U == 0 or U > U_MAX:
+        return None
+    v0k = v0[b, :, t].transpose(0, 1)[None].contiguous()
+    midk = model._mid_pick(mid, b, t, B, T)[0] if isinstance(mid, tuple) else [mm[b, t] for mm in mid]
+    xk, ck, xak = x[b, t], cis[t], xa[b, t]
+    sk = model._lanes_pick(lanes, b, t, B, T)[0] if isinstance(lanes, tuple) else lanes[b, t]
+    phk = model._phist_pick(phist, b, t, B, T)[0] if isinstance(phist, tuple) else phist[b, t]
+    own, pairs, _ = model._rows_ready(b, t, seen.shape[1], sets, None)
+    laid = seen.flatten(0, 1)
+    keys_n, dv = laid.shape[-2:]
+    laid_flat = laid.detach().reshape(-1, dv)
+    has_pk = isinstance(sets, Loaded) and pairs is not None and len(pairs[0]) > 0
+    compact_flat = sets.compact.reshape(-1, dv) if has_pk else None
+    pk, pl = pairs if has_pk else (None, None)
+    fd_all = (feeds or model.feeds()) if c.feed else None
+    on_all, _, back_all = precompute_on_back(
+        model, thoughts, points, start, last, top, b, t, place, place_cs, fd_all, xk.dtype,
+        shared_feeds=shared_feeds if fd_all is feeds else None,
+    )
+    S = last - start + 1
+    bag_tok, bag_bid = shared
+    sets_bag_tok, sets_bag_bid = sets.shared if (has_pk and getattr(sets, "shared", None) is not None) else (None, None)
+    compact_arg = compact_flat.detach() if sets_bag_bid is not None else compact_flat
+    pool_obj, bkt = _get_or_capture_pre_bucket(
+        model, kb, U, xk, sk, phk, midk, lift, ck, v0k, kv_u_list, back_2d, laid_flat.dtype,
+    )
+    out = _PreBeyondCGFn.apply(
+        pool_obj, bkt, K, S, U, on_all, ck, sees, wi, wj, ww, back_2d, own, laid_flat, keys_n, dv,
+        pk, pl, bag_bid, sets_bag_bid,
+        xk, sk, phk, back_all, lift, xak, v0k, compact_arg, bag_tok, sets_bag_tok,
+        *kv_u_list, *midk, *pool_obj.all_params,
     )
     xk_fin, hs_out, stops_out, xks_out, counts_sum = out[:5]
     if model._reads is not None:

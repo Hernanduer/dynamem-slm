@@ -114,6 +114,8 @@ class _Top(torch.autograd.Function):
         tb = TOP_BLOCK
         if tb > 0 and tk and tk.can_triton_top_tiled(q, R, k):
             top, idx = tk.top_tiled_bf16(q, R, k, tb)
+        elif tb > 0 and tk and tk.can_triton_top_tiled_fp32(q, R, k):
+            top, idx = tk.top_tiled_fp32(q, R, k, min(tb, 2048))
         else:
             scores = q @ R.T
             if tk and tk.can_triton_topk(scores, k):
@@ -1667,6 +1669,7 @@ class Loaded:
             self.at[s] = (self.at.get(s, (i,))[0], i + 1)
         self.multi_row = multi_row  # optional frozenset of chunks where >=1 row loads >=2 sets (avoids GPU->CPU sync)
         self.dup_waves = dup_waves  # optional precomputed `{s: (dup_rows, js0, [(js_t, us_t), ...])}` (empty dict = verified no dups)
+        self.shared = None          # optional `(token, bid)` from `Overlay.shared(compact)` (`one_back` for loaded sets)
 
     def with_compact(self, compact):
         """Shallow view swapping `compact` with effective telescoping deltas for `set_decay > 0`."""
@@ -1674,6 +1677,16 @@ class Loaded:
         out.compact, out.lb, out.lat, out.C, out.chunk, out.at, out.multi_row, out.dup_waves = (
             compact, self.lb, self.lat, self.C, self.chunk, self.at, self.multi_row, self.dup_waves
         )
+        out.shared = None
+        return out
+
+    def with_shared(self, shared):
+        """Shallow view attaching `Overlay.shared(compact)` bucket without mutating the caller's `Loaded`."""
+        out = Loaded.__new__(Loaded)
+        out.compact, out.lb, out.lat, out.C, out.chunk, out.at, out.multi_row, out.dup_waves = (
+            self.compact, self.lb, self.lat, self.C, self.chunk, self.at, self.multi_row, self.dup_waves
+        )
+        out.shared = shared
         return out
 
     def add_to(self, dM, s):
@@ -1725,7 +1738,7 @@ class Loaded:
     def loaded(self, mem, z, n):
         """`SLM._loaded`: what codes z (B, n, C, .) read from the sets loaded so far in their chunk -> (B, n, C, dv)."""
         B, C = z[0].shape[0], self.C
-        got = mem.recall(mem.each(z, lambda t: t[self.lb, self.chunk]), self.compact)  # (L, C, dv)
+        got = mem.recall(mem.each(z, lambda t: t[self.lb, self.chunk]), self.compact, shared=self.shared)  # (L, C, dv)
         live = torch.arange(C, device=self.lb.device) >= (self.lat % C)[:, None]
         out = got.new_zeros(B, n, C, got.shape[-1])
         return out.index_put((self.lb, self.chunk), got * live[..., None], accumulate=True)
@@ -1733,7 +1746,7 @@ class Loaded:
     def loaded_heads(self, mem, zs, n):
         """Fused multi-head `loaded`: zs (B, n, C, H, .) -> (B, n, C, H, dv) in 1 `embedding_bag`."""
         B, C, H = zs[0].shape[0], self.C, zs[0].shape[3]
-        got = mem.recall_heads(mem.each(zs, lambda t: t[self.lb, self.chunk]), self.compact)  # (L, C, H, dv)
+        got = mem.recall_heads(mem.each(zs, lambda t: t[self.lb, self.chunk]), self.compact, shared=self.shared)  # (L, C, H, dv)
         live = torch.arange(C, device=self.lb.device) >= (self.lat % C)[:, None]
         out = got.new_zeros(B, n, C, H, got.shape[-1])
         return out.index_put((self.lb, self.chunk), got * live[..., None, None], accumulate=True)
@@ -1748,6 +1761,7 @@ class Loaded:
         out.chunk = self.chunk.index_select(0, keep)
         out.multi_row = None
         out.dup_waves = None
+        out.shared = None
         return out
 
     def pairs(self, b, t):
@@ -1763,15 +1777,18 @@ class Loaded:
         every token read every set the batch loads and the sets not in its chunk were multiplied by zero: L * K lookups a
         pass, where a token reads none or one (build/es1: a review's T3)."""
         (idx, val), (keys, dv), (k, l) = z, self.compact.shape[-2:], pairs
-        got = F.embedding_bag(idx[k] + l[:, None] * keys, self.compact.reshape(-1, dv), per_sample_weights=val[k].to(self.compact.dtype), mode="sum")
+        idt = torch.int32 if (idx.dtype == torch.int32 and len(self.compact) * keys < (1 << 30)) else torch.int64
+        rows = idx[k].to(idt) + l.to(idt)[:, None] * keys
+        got = Overlay.bag(rows, self.compact.reshape(-1, dv), val[k].to(self.compact.dtype), self.shared)
         return got.new_zeros(K, dv).index_add(0, k, got)
 
     def loaded_pairs_heads(self, zs, pairs, K):
         """Fused multi-head `loaded_pairs`: zs (K, H, active) -> (K, H, dv) in 1 `embedding_bag`."""
         (idx, val), (keys, dv), (k, l) = zs, self.compact.shape[-2:], pairs
         H = idx.shape[1]
-        rows = (idx[k] + l[:, None, None] * keys).flatten(0, 1)
-        got = F.embedding_bag(rows, self.compact.reshape(-1, dv), per_sample_weights=val[k].flatten(0, 1).to(self.compact.dtype), mode="sum").view(len(k), H, dv)
+        idt = torch.int32 if (idx.dtype == torch.int32 and len(self.compact) * keys < (1 << 30)) else torch.int64
+        rows = (idx[k].to(idt) + l.to(idt)[:, None, None] * keys).flatten(0, 1)
+        got = Overlay.bag(rows, self.compact.reshape(-1, dv), val[k].flatten(0, 1).to(self.compact.dtype), self.shared).view(len(k), H, dv)
         return got.new_zeros(K, H, dv).index_add(0, k, got)
 
 
