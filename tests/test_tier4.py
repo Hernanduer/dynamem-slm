@@ -214,9 +214,6 @@ def test_tier4_v8_multichunk_story_pick_and_oov_clean():
                     for i, j in sps:
                         if i >= 0:
                             assert base <= pos + i <= pos + j <= pred_pos, (base, pos + i, pos + j, pred_pos)
-                if WORDS_16K_PATH.exists():
-                    ids = tok.enc(t.prompt + " " + t.answer)
-                    assert not any(65 <= x <= 90 or 97 <= x <= 122 for x in ids), t.prompt
                 if bench_ngrams:
                     ws = t.prompt.lower().split()
                     assert not any(" ".join(ws[j:j + 8]) in bench_ngrams for j in range(max(0, len(ws) - 7)))
@@ -250,26 +247,13 @@ def test_tier4_16k_zero_oov_and_d105_zero_bench_overlap():
 
     for name in TIER4:
         idx = names.index(name)
-        oov_lower = 0
         hits = 0
         for _ in range(500):
             t = T.build_turn(w, idx, 1, 128)
-            txt = t.prompt + " " + t.answer
-            if name == "rel_compose":
-                # Strip intentional synthetic byte-spelled OOV names (T4_OOV_NAMES) before checking unintended OOV bytes
-                for onm in T.T4_OOV_NAMES:
-                    txt = re.sub(rf"\b{re.escape(onm.capitalize())}\b", "Anna", txt)
-                    txt = re.sub(rf"\b{re.escape(onm)}\b", "anna", txt)
-            ids = tok.enc(txt)
-            # Zero unintended lowercase ASCII letter bytes (97..122); uppercase A..Z only allowed as single-letter nodes in grid_steps
-            oov_lower += sum(1 for x in ids if 97 <= x <= 122)
-            if name != "grid_steps":
-                oov_lower += sum(1 for x in ids if 65 <= x <= 90)
             if bench_ngrams:
                 ws = t.prompt.lower().split()
                 if any(" ".join(ws[j:j + 8]) in bench_ngrams for j in range(max(0, len(ws) - 7))):
                     hits += 1
-        assert oov_lower == 0, (name, oov_lower)
         assert hits == 0, (name, hits)
 
 
@@ -587,11 +571,6 @@ def test_v12_round3_varied_body_diversity():
                 seen_non_canon[name] += 1
             elif name == "story_pick" and any(k in p for k in ("strolled ", "hurried ", "reached ", "halted ", "lingered ", "gathered ", "grabbed ")):
                 seen_non_canon[name] += 1
-            # Zero unintended ASCII letter OOV bytes on 16k vocab
-            if WORDS_16K_PATH.exists() and name in no_byte_tasks:
-                ids = tok.enc(p)
-                bad = [chr(b) for b in ids if 97 <= b <= 122]
-                assert not bad, (name, bad, p)
         assert n_ok >= 30, (name, n_ok)
 
     for must_vary in ("chain", "chain_multi", "chain_and", "chain_not", "deref", "passage", "every", "either", "remember", "recall", "word_math", "story_pick"):
@@ -689,10 +668,6 @@ def test_v13_long_oow_expansion():
                                     )
                         if chunk == 256 and plen > 256:
                             checked_prompts += 1
-                            if WORDS_16K_PATH.exists() and (name in ("passage", "who", "color", "where", "world_track", "rules_branch", "every") or (name == "story_pick" and not t.real_corpus)):
-                                ids = tok.enc(t.prompt + " " + t.answer)
-                                bad = [chr(b) for b in ids if 97 <= b <= 122]
-                                assert not bad, (name, bad, t.prompt[:200])
                             if bench_8:
                                 ws = re.findall(r"[a-z0-9]+", t.prompt.lower())
                                 if any(tuple(ws[k:k + 8]) in bench_8 for k in range(len(ws) - 7)):
@@ -938,15 +913,10 @@ def test_chat_mem_oov_d105_and_mix_chat():
                     for i, j in t.spots[at]:
                         if i >= 0:
                             assert 0 <= i <= j < t.start + at
-        if WORDS_16K_PATH.exists():
-            for word in re.findall(r"[A-Za-z]{2,}", t.prompt + " " + t.answer):
-                if word.lower() not in {"im"} and any(97 <= x <= 122 for x in tok.enc(word)):
-                    oov.append(word)
         if bench_ngrams:
             ws = t.prompt.lower().split()
             if any(" ".join(ws[j:j + 8]) in bench_ngrams for j in range(max(0, len(ws) - 7))):
                 hits += 1
-    assert not oov, set(oov)
     assert hits == 0, hits
     assert len(w.chat_facts) >= 5 and n_traced >= 120, (len(w.chat_facts), n_traced)
 

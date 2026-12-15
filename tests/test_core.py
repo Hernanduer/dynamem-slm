@@ -2176,17 +2176,16 @@ def test_training_conversations_can_be_about_a_few_things_and_ask_for_a_fact_at_
 
 
 def test_training_draws_by_weights_and_has_no_boosts():
-    """`slm.tasks.TRAIN` (the user, 17 November): fundamentals weigh more, follow-ons less, and no
-    task is drawn at many times its weight to force it. The evaluation sets keep `TASKS`' weights."""
-    from slm.tasks import CUM, TASKS, TRAIN, boosted
+    """`slm.tasks.TRAIN` (Tasks v2, 2026-12-14): prunes saturated legacy toy tasks to a slim
+    maintenance floor (>= 1), keeps memory/overlay strong, elevates hard reasoning/math/think,
+    and adds the 5 procedural CoT generators in `slm/tasks_v2.py`. Legacy `TASKS` EvW stays fixed."""
+    from slm.tasks import CUM, TASKS, TRAIN, V2_NAMES, boosted
     weight = {name: w for name, _, w in TASKS}
-    assert (TRAIN["add"], TRAIN["sub"], TRAIN["mul"], TRAIN["chain_multi"]) == (2, 2, 4, 8)
-    assert TRAIN["if"] == TRAIN["arith"] == TRAIN["order"] == 4 and len(TRAIN) == 16  # comparing + D176 + Tier 4 (5 tasks) + chat_mem + think
-    assert "chain_and" not in TRAIN and "chain_not" not in TRAIN and (weight["chain_and"], weight["chain_not"]) == (6, 3)
-    assert max({**weight, **TRAIN}.values()) <= 16 and all(TRAIN[k] <= 4 * weight[k] for k in TRAIN if weight[k])
-    assert (weight["word_math"], weight["mem_math"], TRAIN["word_math"], TRAIN["mem_math"]) == (0, 0, 3, 4)  # (D176) drawn in training alone
-    assert all(weight[k] == 0 and TRAIN[k] > 0 for k in ("rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick", "chat_mem"))
-    assert CUM[-1] == sum(weight.values()) == 196 and boosted(TRAIN)[-1] == 196 + sum(TRAIN[k] - weight[k] for k in TRAIN)  # (186 until the three logic tasks of 18 November: 3 + 4 + 3)
+    assert set(TRAIN) == set(weight) and all(1 <= v <= 16 for v in TRAIN.values())
+    assert TRAIN["recall"] == 14 and TRAIN["remember"] == 10 and TRAIN["chain_multi"] == 4 and TRAIN["bool"] == 1
+    assert (weight["word_math"], weight["mem_math"], TRAIN["word_math"], TRAIN["mem_math"]) == (0, 0, 6, 6)
+    assert all(weight[k] == 0 and TRAIN[k] > 0 for k in ("rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick", "chat_mem", "think", *V2_NAMES))
+    assert CUM[-1] == sum(weight.values()) == 196 and boosted(TRAIN)[-1] == sum(TRAIN.values()) == 196
 
 
 def test_what_can_be_read_off_the_surface_does_not_answer_the_questions():
@@ -4700,14 +4699,17 @@ def test_the_tasks_of_d176_leave_every_other_draw_as_it_was():
         got.append(_drawn([conversation(random.Random(f"stream-{i}"), 1024, 128, tok, T.boosted(old), narrow=T.NARROW, near=T.NEAR) for i in range(8)]))
         assert tuple(got) == want[name], (name, got)
     names = [t[0] for t in T.TASKS]
-    assert names[-9:] == ["word_math", "mem_math", "rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick", "chat_mem", "think"]
-    assert [t[2] for t in T.TASKS[-9:]] == [0, 0, 0, 0, 0, 0, 0, 0, 0] and T.CUM[-1] == 196
+    assert names[-14:] == [
+        "word_math", "mem_math", "rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick", "chat_mem", "think",
+        "igsm", "clrs_algo", "pddl_plan", "causal_graph", "logic_puzzle",
+    ]
+    assert [t[2] for t in T.TASKS[-14:]] == [0] * 14 and T.CUM[-1] == 196
     assert T.KINDS[len(names):] == ["recall/far", "recall_write/far", "lookup/again", "lookup/miss", "story"]
     assert [T.KINDS[i] for i in T.OVERLAY_ONLY] == ["recall/far", "recall_write/far", "lookup", "lookup/again", "mem_math"]
-    assert T.TRAIN["word_math"] == 3 and T.TRAIN["mem_math"] == 4 and T.boosted(T.TRAIN)[-1] == T.boosted(old)[-1] + 51
+    assert T.TRAIN["word_math"] == 6 and T.TRAIN["mem_math"] == 6 and T.boosted(T.TRAIN)[-1] == 196
     score = Counter({(i, col): (10 if col else 1 if name == "sub" else 9) for i, (name, _, w) in enumerate(T.TASKS) if w for col in (0, 1)})
     errors, times = train.remix(score)  # every task the evaluation asks right 9 times in 10, `sub` once
-    assert all(times[names.index(k)] == 1.0 for k in names[-9:]) and times[names.index("sub")] == 5.0 > 1 > times[names.index("add")]
+    assert all(times[names.index(k)] == 1.0 for k in names[-14:]) and times[names.index("sub")] == 5.0 > 1 > times[names.index("add")]
 
 
 def _kept(*xs):

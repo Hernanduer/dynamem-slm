@@ -106,7 +106,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Closed-Loop Outcome-Level RLVR (GRPO) for Hybrid Thinking")
     ap.add_argument("--resume", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--pool", choices=("tier4", "all", "general", "grounded"), default="tier4")
+    ap.add_argument("--pool", choices=("tier4", "all", "general", "grounded", "v2"), default="tier4")
     ap.add_argument("--save-winners", action=argparse.BooleanOptionalAction, default=False,
                     help="log winning clean <think> rollouts to <out>/winners.jsonl for STaR self-distillation")
     ap.add_argument("--steps", type=int, default=240)

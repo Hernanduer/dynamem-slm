@@ -18,7 +18,9 @@ from collections import deque
 import torch
 
 from .cache import compact_sparse_entries
-from .tok import APPEND, ASST, BOS, BYTES, CAP, END, EOT, ERR, HARNESS_ONLY, LOAD, LS, OPS, PAD, READ, RES, SEP, THINK, USER, VOCAB
+from .tok import APPEND, ASST, BOS, BYTES, CAP, END, EOT, ERR, HARNESS_ONLY, LOAD, LS, OPS, PAD, READ, RES, SEP, SPECIAL, THINK, USER, VOCAB
+
+_PROTO_TAG_STRS = tuple(SPECIAL.values()) + ("</think>", "</end>")
 
 NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}\Z")
 MAX_FILE = 4096    # bytes a file may hold
@@ -297,7 +299,7 @@ class Stream:
         self.sets = {} if sets is None else sets  # name -> memory set, for <load>
         self.loaded, self.pending = set(), []     # names already loaded; sets waiting to be added
         self.forced = deque([BOS] if bos else [])
-        self.turn_done, self.truncated = True, False
+        self.turn_done, self.truncated, self.proto_bad = True, False, False
         self.answer, self.calls, self._call, self._n = [], [], None, 0
         self.think_blocks, self._think = [], None
         self.events = []  # chronological turn trace: ("thought", chain, phase) | ("think", toks) | ("call", call_tuple)
@@ -311,7 +313,7 @@ class Stream:
 
     def user(self, prompt):
         self.forced.extend([USER] + self.tok.enc(prompt) + [ASST])
-        self.turn_done, self.truncated = False, False
+        self.turn_done, self.truncated, self.proto_bad = False, False, False
         self.answer, self.calls, self._call, self._n = [], [], None, 0
         self.think_blocks, self._think = [], None
         self.events = []
@@ -326,6 +328,8 @@ class Stream:
         if self._n > self.max_gen or (self._think is None and guess in OPS and len(self.calls) >= self.max_calls):
             self.truncated, guess = True, EOT
         if guess == EOT:
+            if self._think is not None or self._call is not None:
+                self.proto_bad = True
             if self._think is not None:
                 self.think_blocks.append(self._think)
                 self._think = None
@@ -338,18 +342,27 @@ class Stream:
             self.turn_done = True
         elif self._think is not None:
             if guess == END or len(self._think) >= self.max_think:
+                th_dec = self.tok.dec(self._think)
+                if (guess == END and not th_dec.strip()) or any(tag in th_dec for tag in _PROTO_TAG_STRS):
+                    self.proto_bad = True
                 self.think_blocks.append(self._think)
                 self._think = None
                 guess = END
-            elif guess != THINK:
+            elif guess == THINK or guess in OPS or guess in HARNESS_ONLY or guess == SEP:
+                self.proto_bad = True
+            else:
                 self._think.append(guess)
         elif self._call is None:
             if guess == THINK:
+                if self.answer or (self.events and self.events[-1][0] == "think"):
+                    self.proto_bad = True
                 self._think = []
                 self.events.append(("think", self._think))
             elif guess in OPS:
                 self._call = [guess]
-            elif guess != END:
+            elif guess == END or guess in HARNESS_ONLY or guess == SEP:
+                self.proto_bad = True
+            else:
                 self.answer.append(guess)
         elif guess == END:
             op, args = self._call[0], self._call[1:]
@@ -365,6 +378,8 @@ class Stream:
             self.forced.extend([RES if ok else ERR] + self.tok.enc(text) + [END])
             self._call = None
         else:
+            if guess in HARNESS_ONLY or guess == THINK:
+                self.proto_bad = True
             self._call.append(guess)
         return guess
 

@@ -139,6 +139,11 @@ def fixed_convs(n, max_len, chunk, seed="eval", tok=BYTES):
     return [conversation(random.Random(f"{seed}-{i}"), max_len, chunk, tok) for i in range(n)]
 
 
+def fixed_convs_mix(n, max_len, chunk, cum, seed="eval", tok=BYTES):
+    """Fixed conversations drawn by custom cumulative task weights `cum` (used by active equalizer `adapt_extra`)."""
+    return [conversation(random.Random(f"{seed}-{i}"), max_len, chunk, tok, cum) for i in range(n)]
+
+
 def chunks_used(sheets, chunk):
     """How many chunks each fact sheet of a batch fills, as a list in the order `SLM.write_sets`
     flattens them. Read from the batch while it is still on the CPU, it saves the model asking

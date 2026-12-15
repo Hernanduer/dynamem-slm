@@ -12,14 +12,16 @@ closed-loop     the model drives the real harness: its own tool calls run, its o
 """
 import argparse
 from collections import Counter
+import math
 
 import torch
 
-from slm.data import as_tensor, fixed_convs
+from slm.data import as_tensor, fixed_convs, fixed_convs_mix
 from slm.harness import MemFS, Stream, run
 from slm.model import load
 import slm.tasks as tasks
-from slm.tasks import KINDS, TASKS, pack_sheets, task_name, unpack
+from slm.tasks import KINDS, TASKS, TRAIN, V2_NAMES, boosted, pack_sheets, task_name, unpack
+from slm.tok import END, THINK
 
 ONE_LOOP, ALL_LOOPS = 0.0, 1.0  # halt thresholds that always / never fire
 NAMES = [t[0] for t in TASKS]
@@ -27,10 +29,14 @@ GROUPS = {"logic": NAMES[:NAMES.index("passage")], "english": NAMES[NAMES.index(
           "tools": NAMES[NAMES.index("write"):NAMES.index("remember")],
           "memory": ["remember", "recall", "recall_write"], "memory/far": ["recall/far", "recall_write/far"],
           "lookup": ["lookup", "lookup/again", "lookup/miss"]}
+V2_GROUPS = {
+    "tier4": ["word_math", "mem_math", "rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick"],
+    "cot_v2": list(V2_NAMES),
+}
 
 
 @torch.no_grad()
-def teacher_forced(model, data, overlay=True, thr=0.5, sweeps=1, chains=False):
+def teacher_forced(model, data, overlay=True, thr=0.5, sweeps=1, chains=False, after_think=False):
     """-> ({task id: [correct turns, turns]}, loop passes per token). sweeps: see SLM.write_set.
 
     chains: a turn is correct only if the model also says every chain of thought the data has
@@ -40,25 +46,55 @@ def teacher_forced(model, data, overlay=True, thr=0.5, sweeps=1, chains=False):
     their chains, and the half it could not say (a second thing written before the first) it
     said 0.6% of the time after 10,000 steps, because by its answers the task looked learned.
     For a task that thinks, this is the score that tells whether it is. What counts as a chain
-    not said: `chain_misses`."""
-    return teacher_forced_many(model, data, [dict(overlay=overlay, thr=thr, chains=chains)], sweeps)[0]
+    not said: `chain_misses`.
+    after_think: for turns containing `<think>...<end>`, ignore token misses inside `<think>...<end>`
+    and grade only the final answer tokens after `<end>` (and any non-think turns normally)."""
+    return teacher_forced_many(model, data, [dict(overlay=overlay, thr=thr, chains=chains, after_think=after_think)], sweeps)[0]
+
+
+def _think_span_mask(idx, turn):
+    """Boolean (B, T-1) mask: True at positions predicting tokens inside `<think>...<end>` (inclusive)."""
+    out = torch.zeros((idx.shape[0], idx.shape[1] - 1), dtype=torch.bool, device=idx.device)
+    if not (idx == THINK).any():
+        return out
+    idx_cpu = idx.cpu().tolist()
+    turn_cpu = turn.cpu().tolist()
+    tm = [[False] * (idx.shape[1] - 1) for _ in range(len(idx_cpu))]
+    for bi, (row, trow) in enumerate(zip(idx_cpu, turn_cpu)):
+        in_th = False
+        prev_tr = -1
+        for j in range(1, len(row)):
+            if trow[j] != prev_tr:
+                in_th = False
+                prev_tr = trow[j]
+            tok_j = row[j]
+            if tok_j == THINK:
+                in_th = True
+                tm[bi][j - 1] = True
+            elif in_th:
+                tm[bi][j - 1] = True
+                if tok_j == END:
+                    in_th = False
+    return torch.tensor(tm, dtype=torch.bool, device=idx.device)
 
 
 @torch.no_grad()
 def teacher_forced_many(model, data, columns, sweeps=1):
-    """`teacher_forced` for several settings at once, columns: [{overlay, thr, chains}, ...] -> [(score, passes per token), ...]
+    """`teacher_forced` for several settings at once, columns: [{overlay, thr, chains, after_think}, ...] -> [(score, passes per token), ...]
     in their order. A batch's memory sets are written once for all the columns that read them (a column without the overlay
-    reads none), and the columns that differ in `chains` alone are scored from one pass: collecting what a pass says does not
+    reads none), and the columns that differ in `chains` / `after_think` alone are scored from one pass: collecting what a pass says does not
     change it. The same numbers as `teacher_forced` column by column (19 November, build/es1: a review's S3 and T11)."""
     dev = next(model.parameters()).device
     conv, sheets, load_at = data
-    columns = [dict(dict(overlay=True, thr=0.5, chains=False), **col) for col in columns]
+    columns = [dict(dict(overlay=True, thr=0.5, chains=False, after_think=False), **col) for col in columns]
     runs = list(dict.fromkeys((col["overlay"], col["thr"]) for col in columns))  # the passes to make, each scores its columns
     score, passes, tokens = [Counter() for _ in columns], [0] * len(columns), [0] * len(columns)
+    need_think_mask = any(col["after_think"] for col in columns)
     batch = max(1, 32768 // conv.shape[-1])
     for s in range(0, len(conv), batch):
         part = conv[s:s + batch].to(dev).long()
         idx, mask, tid, turn = part[:, :4].unbind(1)
+        th_mask = _think_span_mask(idx, turn) if need_think_mask else None
         sets = model.write_sets(sheets[s:s + batch].to(dev).long(), sweeps) if any(overlay for overlay, _ in runs) else None
         for overlay, thr in runs:
             mine = [k for k, col in enumerate(columns) if (col["overlay"], col["thr"]) == (overlay, thr)]
@@ -82,6 +118,8 @@ def teacher_forced_many(model, data, columns, sweeps=1):
             for k in mine:
                 passes[k], tokens[k] = passes[k] + info["passes"].item(), tokens[k] + info["tokens"].item()
                 w = missed if columns[k]["chains"] and missed is not None else wrong
+                if columns[k]["after_think"] and th_mask is not None:
+                    w = w & ~th_mask
                 bad = (torch.bincount(key[w], minlength=len(idx) * 32768) > 0).tolist()
                 for key_, t in turns:
                     score[k][t, 0] += not bad[key_]
@@ -179,7 +217,12 @@ def closed_loop(model, convs, overlay=True, thr=0.5, carry=False, sets=None, eac
         turns = convs[i].turns
         if scored[i] < at[i]:  # a turn just ended
             t = turns[at[i] - 1]
-            right = model.tok.dec(s.answer) == t.answer and s.fs.files == t.fs_after and not s.truncated
+            pred_s = model.tok.dec(s.answer)
+            ans_ok = (
+                (not s.proto_bad and tasks.verify_v2(task_name(t.tid), pred_s, t.answer, t.meta))
+                if t.meta else (pred_s == t.answer)
+            )
+            right = ans_ok and s.fs.files == t.fs_after and not s.truncated
             score[t.tid, 0] += right
             score[t.tid, 1] += 1
             if each is not None:
@@ -251,10 +294,11 @@ def by_name(score):
     return out
 
 
-def grouped(score):
+def grouped(score, extra=False):
     """-> {group: fraction of turns correct}, plus "all"."""
     s, out = by_name(score), {}
-    for g, names in {**GROUPS, "all": sorted({k[0] for k in s} - {"story"})}.items():
+    groups = {**GROUPS, **(V2_GROUPS if extra else {})}
+    for g, names in {**groups, "all": sorted({k[0] for k in s} - {"story"})}.items():
         total = sum(s[n, 1] for n in names)
         out[g] = sum(s[n, 0] for n in names) / total if total else float("nan")
     return out
@@ -267,17 +311,30 @@ def main():
     ap.add_argument("--len", type=int, default=1024)
     ap.add_argument("--thr", type=float, default=0.5, help="halt threshold; higher thinks longer")
     ap.add_argument("--seed", default="test")
+    ap.add_argument("--mix", default="eval", choices=("eval", "train", "v2"),
+                    help="task mix to score: legacy `eval` (default), full `train`, or `v2` (tier4 + cot_v2)")
+    ap.add_argument("--reach", type=int, default=0,
+                    help="if > 0, set slm.tasks.REACH (e.g. 36 for Stage-2 tasks_v2 & long chains)")
     ap.add_argument("--split", default="train", choices=("train", "short", "long", "held"),
                     help="the words the questions are asked with (slm.tasks.SPLIT): as in training, every task's short list, "
                          "the long lists, or `held`: the one word in eight that training left out until 19 November and the pairs of numbers "
                          "it still leaves out (slm.tasks.aside)")
     a = ap.parse_args()
     tasks.SPLIT = a.split
+    if a.reach > 0:
+        tasks.REACH = a.reach
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     if dev == "cuda":  # the card is shared: fail at 11 GB rather than fill it (on 17 November a scoring run took all 16)
         torch.cuda.set_per_process_memory_fraction(min(1.0, 11 * 2**30 / torch.cuda.get_device_properties(0).total_memory))
     model = load(a.ckpt, dev)
-    convs = fixed_convs(a.n, a.len, model.c.chunk, a.seed, model.tok)
+    if a.mix == "eval":
+        convs = fixed_convs(a.n, a.len, model.c.chunk, a.seed, model.tok)
+    elif a.mix == "train":
+        convs = fixed_convs_mix(a.n, a.len, model.c.chunk, boosted(TRAIN), a.seed, model.tok)
+    else:
+        v2_w = {name: (TRAIN.get(name, 0) if (w == 0 and name not in ("chat_mem", "think")) else (10 if name == "remember" else 0))
+                for name, _, w in TASKS}
+        convs = fixed_convs_mix(a.n, a.len, model.c.chunk, boosted(v2_w), a.seed, model.tok)
     data = as_tensor(convs, a.len, model.c.chunk)
     tf = teacher_forced_many(model, data, [dict(thr=a.thr), dict(thr=ONE_LOOP), dict(thr=ALL_LOOPS), dict(overlay=False, thr=a.thr)])
     sets, cl = memory_sets(model, convs), {}
@@ -293,8 +350,11 @@ def main():
         if n:
             print(f"{name:18s}" + "".join(f"{named[c][name, 0] / max(1, named[c][name, 1]):16.1%}" for c in cols) + f"{n:8d}")
     print()
-    for g in (*GROUPS, "all"):
-        print(f"{g:18s}" + "".join(f"{grouped(s)[g]:16.1%}" for s, _ in cols.values()))
+    show_groups = (*GROUPS, *(V2_GROUPS if a.mix != "eval" else ()), "all")
+    for g in show_groups:
+        vals = [grouped(s, extra=a.mix != "eval")[g] for s, _ in cols.values()]
+        if any(not math.isnan(v) for v in vals):
+            print(f"{g:18s}" + "".join(f"{'n/a':>16s}" if math.isnan(v) else f"{v:16.1%}" for v in vals))
     print(f"{'loops per token':18s}" + "".join(f"{p:16.2f}" for _, p in cols.values()) + f"   (max {model.c.top})")
 
 

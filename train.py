@@ -47,14 +47,16 @@ import torch.nn.functional as F
 from torch.optim._muon import _adjust_lr
 from torch.optim.optimizer import _to_scalar
 
-from evaluate import ALL_LOOPS, ONE_LOOP, grouped, teacher_forced, teacher_forced_many, text_loss
-from slm.data import Scan, as_tensor, fixed_convs, fixed_stories, loader
+from collections import Counter
+
+from evaluate import ALL_LOOPS, ONE_LOOP, by_name, grouped, teacher_forced, teacher_forced_many, text_loss
+from slm.data import Scan, as_tensor, fixed_convs, fixed_convs_mix, fixed_stories, loader
 from slm.model import HEAD, SLM, Config, Overlay, grow, load, save
 from slm.stories import Corpus, WikiSheets, pairs as story_pairs
 from slm.swap import draw, standing
 import slm.memory as memory
 import slm.tasks as tasks
-from slm.tasks import KINDS, OVERLAY_ONLY, SLOTS, STEPS, TASKS, TRAIN, unpack
+from slm.tasks import KINDS, OVERLAY_ONLY, SLOTS, STEPS, TASKS, TRAIN, V2_NAMES, boosted, unpack
 from slm.tok import END, LOAD, PAD, SYMBOLS, THINK, VOCAB, Vocab
 
 
@@ -91,17 +93,53 @@ def oow_loss_weights(conv, hard, ctx_weight, chunk, oow_weight, oow_ctx_norm, st
     return hard, ctx_w
 
 
-def remix(score, before=None, lo=0.3, hi=5.0):
+ADAPT_EXCLUDE = frozenset({"chat_mem", "think"})
+_EVW0_ADAPT_NAMES = frozenset(name for name, _, w in TASKS if w == 0 and name not in ADAPT_EXCLUDE)
+
+
+def _adapt_extra_cum(weights):
+    """Cumulative weights for evaluating verifiable `EvW == 0` tasks (Tier-4, word/mem math, Tasks v2 CoT)
+    that legacy `held_out` (`CUM`) does not draw. Returns None if no such tasks have positive weight."""
+    wmap = {}
+    has_any = False
+    for name, _, evw in TASKS:
+        if evw == 0 and name not in ADAPT_EXCLUDE and weights.get(name, 0) > 0:
+            wmap[name] = max(1, int(weights[name]))
+            has_any = True
+        else:
+            wmap[name] = 0
+    if not has_any:
+        return None
+    if wmap.get("mem_math", 0) > 0:
+        wmap["remember"] = max(wmap["mem_math"] * 2, 12)  # supply remembered facts so mem_math turns fire
+    return boosted(wmap)
+
+
+def _merge_adapt_score(base_score, extra_score):
+    """Merge verifiable `EvW == 0` scores from `extra_score` into `base_score` without touching legacy `EvW > 0`
+    counts or phrasing-variable `ADAPT_EXCLUDE` tasks (`chat_mem`, `think`)."""
+    out = Counter(base_score)
+    if not extra_score:
+        return out
+    for (tid, col), cnt in extra_score.items():
+        nm = KINDS[tid].split("/")[0]
+        if nm in _EVW0_ADAPT_NAMES:
+            out[tid, col] += cnt
+    return out
+
+
+def remix(score, before=None, lo=0.3, hi=5.0, base_weights=None):
     """How to shift the task mix after an evaluation. -> (each task's error rate, each task's
-    weight multiplier): its error over the mean error of the standard mix, within [lo, hi].
+    weight multiplier): its error over the mean error of the mix, within [lo, hi].
 
     Tasks the model has are shown a third as often and the ones it gets wrong up to five times
     as often, which is where the examples do something. While everything is still wrong the
     multipliers are all near one. `before`: the error rates from the last evaluation; the new
     ones are averaged with them, because a small task has only a hundred held-out turns.
-    A task the evaluation never asks (weight 0 in `TASKS`: `word_math`, `mem_math`, D176) has no
-    error rate to go by and keeps its weight: counted as all wrong, it would be drawn up to five
-    times as often (--adapt-max) from the first evaluation on."""
+    Any task absent from `score` (`n == 0`: e.g. `chat_mem`, `think`, or `EvW=0` tasks when not
+    supplied) keeps multiplier 1.0 so random phrasing variance cannot hijack `--adapt-max`.
+    When `base_weights` is provided, the mean error is weighted by the active training mix over
+    all scored tasks (`(n > 0) & (weight > 0)`); otherwise it uses legacy `TASKS` EvW weights."""
     right, n = torch.zeros(len(TASKS), dtype=torch.float64), torch.zeros(len(TASKS), dtype=torch.float64)
     names = [t[0] for t in TASKS]
     for (kind, col), count in score.items():
@@ -110,8 +148,13 @@ def remix(score, before=None, lo=0.3, hi=5.0):
     errors = 1 - right / n.clamp(min=1)
     if before is not None:
         errors = (errors + before) / 2
-    weight = torch.tensor([float(t[2]) for t in TASKS], dtype=torch.float64)
-    mean = (errors * weight).sum() / weight.sum()
+    if base_weights is not None:
+        weight = torch.as_tensor(base_weights, dtype=torch.float64, device="cpu")
+        w_act = torch.where((n > 0) & (weight > 0), weight, 0.0)
+        mean = (errors * w_act).sum() / w_act.sum().clamp(min=1e-9)
+    else:
+        weight = torch.tensor([float(t[2]) for t in TASKS], dtype=torch.float64)
+        mean = (errors * weight).sum() / weight.sum()
     return errors, torch.where(n > 0, ((errors + 0.01) / (mean + 0.01)).clamp(lo, hi), 1.0)
 
 
@@ -1120,9 +1163,10 @@ def main(argv=None, carried=None):
                 w_new = torch.zeros_like(v)
                 w_new[:S_old] = w_old[:S_old]
                 w_new[S_new:S_new + S_old] = w_old[S_old:2 * S_old]
-                h_old = w_old[2 * S_old:].view(S_old, S_old, -1)
-                h_new = w_new[2 * S_new:].view(S_new, S_new, -1)
-                h_new[:S_old, :S_old] = h_old
+                if w_old.shape[0] > 2 * S_old and v.shape[0] > 2 * S_new:
+                    h_old = w_old[2 * S_old:].view(S_old, S_old, -1)
+                    h_new = w_new[2 * S_new:].view(S_new, S_new, -1)
+                    h_new[:S_old, :S_old] = h_old
                 merged[k] = w_new
             elif k == "mhc_gate.bias" and k in state and S_old > 0 and S_new > S_old:
                 b_old = state[k]
@@ -1132,11 +1176,29 @@ def main(argv=None, carried=None):
                 if cfg.lane_k > 0:
                     # Non-destructive sparse xHC warm-start: keep trained old lanes in top-k at step 0 while new lanes wake smoothly
                     b_new[S_new + S_old:2 * S_new] = -2.0
-                hb_new = torch.full((S_new, S_new), -4.0, dtype=v.dtype, device=v.device)
-                hb_new[:S_old, :S_old] = b_old[2 * S_old:].view(S_old, S_old)
-                hb_new[S_old:, S_old:] = 2.0 * torch.eye(S_new - S_old, dtype=v.dtype, device=v.device)
-                b_new[2 * S_new:] = hb_new.flatten()
+                if b_old.shape[0] > 2 * S_old and v.shape[0] > 2 * S_new:
+                    hb_new = torch.full((S_new, S_new), -4.0, dtype=v.dtype, device=v.device)
+                    hb_new[:S_old, :S_old] = b_old[2 * S_old:].view(S_old, S_old)
+                    hb_new[S_old:, S_old:] = 2.0 * torch.eye(S_new - S_old, dtype=v.dtype, device=v.device)
+                    b_new[2 * S_new:] = hb_new.flatten()
                 merged[k] = b_new
+            elif k in ("ares_q.weight", "ares_k.weight") and k in state and state[k].ndim == 2 and state[k].shape[0] < v.shape[0] and state[k].shape[1] == v.shape[1]:
+                # N569: widen pass_attn per head with exact 0.0 logit parity ((hd_new/hd_old)**0.25 scale, zero-init new k dims)
+                nh = cfg.pass_attn_heads
+                hd_old, hd_new = state[k].shape[0] // nh, v.shape[0] // nh
+                w_new = torch.zeros_like(v) if k == "ares_k.weight" else v.clone()
+                scale = (hd_new / hd_old) ** 0.25
+                for hi in range(nh):
+                    w_new[hi * hd_new : hi * hd_new + hd_old] = state[k][hi * hd_old : (hi + 1) * hd_old] * scale
+                merged[k] = w_new
+            elif k in ("step_down.weight", "step_dx.weight") and k in state and state[k].ndim == 2 and state[k].shape[0] < v.shape[0] and state[k].shape[1] == v.shape[1]:
+                w_new = v.clone() if k == "step_down.weight" else torch.zeros_like(v)
+                w_new[:state[k].shape[0]] = state[k]
+                merged[k] = w_new
+            elif k == "step_up.weight" and k in state and state[k].ndim == 2 and state[k].shape[1] < v.shape[1] and state[k].shape[0] == v.shape[0]:
+                w_new = torch.zeros_like(v)
+                w_new[:, :state[k].shape[1]] = state[k]
+                merged[k] = w_new
             elif k == "none" and k in state and state[k].ndim == 1 and state[k].shape[0] < v.shape[0]:
                 w_new = torch.zeros_like(v)
                 w_new[:state[k].shape[0]] = state[k]
@@ -1456,6 +1518,21 @@ def main(argv=None, carried=None):
     out.mkdir(parents=True, exist_ok=True)
     t0, seen, lap = time.time(), 0, (time.time(), 0)
     boost = {**TRAIN, **{name: int(weight) for name, weight in (item.split("=") for item in a.boost)}}
+    # Active equalizer eval set for verifiable EvW=0 tasks (Tier-4, word/mem math, Tasks v2 CoT).
+    # Sized proportionally to `held_out` (64k tokens in full runs; 2 rows when unit tests shrink `fixed_convs`).
+    adapt_cum = _adapt_extra_cum(boost) if a.adapt else None
+    adapt_extra = adapt_extra_long = None
+    if adapt_cum is not None:
+        n_held = len(held_out[0]) if held_out is not None else len(held_long[0])
+        n_adapt = min(max(2, 65536 // max(a.lens)), max(2, n_held))
+        if has_first or not a.reach:
+            adapt_extra = as_tensor(fixed_convs_mix(n_adapt, max(a.lens), cfg.chunk, adapt_cum, "adapt-v2", tok), max(a.lens), cfg.chunk)
+        if a.reach and (second or last > second_at):
+            tasks.REACH = a.reach
+            adapt_extra_long = as_tensor(fixed_convs_mix(n_adapt, max(a.lens), cfg.chunk, adapt_cum, "adapt-v2", tok), max(a.lens), cfg.chunk)
+            tasks.REACH = STEPS
+        if second and adapt_extra_long is not None:
+            adapt_extra = adapt_extra_long
     keep = torch.ones(len(KINDS), device=dev)  # per task: the share of its forced passes it keeps
     for name, share in (item.split("=") for item in a.explore):
         keep[KINDS.index(name)] = float(share)
@@ -1533,6 +1610,8 @@ def main(argv=None, carried=None):
                 s2_min[i] = (5.0 / 4.0) * mix[i]
             elif nm in ("world_track", "rules_branch", "grid_steps", "rel_compose", "story_pick", "chat_mem"):
                 s2_min[i] = 1.15 * mix[i]
+            elif nm in V2_NAMES:
+                s2_min[i] = 1.00 * mix[i]
         data.stage2_min = s2_min
     if a.adapt and old:
         why_mix = mix_fits(saved, mix, a.adapt_by) if a.start_step and exact is None else None
@@ -1541,7 +1620,15 @@ def main(argv=None, carried=None):
             data.mix.copy_(saved["mix"])
         else:  # a trained model's mix is set before the first step, not at the first evaluation
             model.eval()
-            errors, times = remix(teacher_forced(model, held_out if held_out is not None else held_long, chains=a.adapt_by == "chains")[0], hi=a.adapt_max)
+            init_score = teacher_forced(model, held_out if held_out is not None else held_long, chains=a.adapt_by == "chains")[0]
+            init_adapt = adapt_extra if adapt_extra is not None else adapt_extra_long
+            if init_adapt is not None:
+                init_extra = teacher_forced_many(
+                    model, init_adapt,
+                    [dict(chains=a.adapt_by == "chains", after_think=a.adapt_by == "answers")],
+                )[0][0]
+                init_score = _merge_adapt_score(init_score, init_extra)
+            errors, times = remix(init_score, hi=a.adapt_max, base_weights=mix)
             model.train()
             data.mix.copy_(mix * times)
     swa_sum, swa_n = None, 0
@@ -1576,6 +1663,8 @@ def main(argv=None, carried=None):
                     model._lex_active = True
                 if a.reach:
                     held_out, errors = held_long, None  # the error rates so far are of the short chains' test
+                    if adapt_extra_long is not None:
+                        adapt_extra = adapt_extra_long
                 print(f"step {step}: the second stage." + f" Chains of thought of up to {a.reach} steps from here on, "
                       f"and the evaluation is of conversations that have them." * bool(a.reach)
                       + " A token reads what its own chunk has written from here on." * (model.c.near and not had)
@@ -1705,6 +1794,11 @@ def main(argv=None, carried=None):
                 got = teacher_forced_many(model, held_out, [dict(), dict(overlay=False), dict(thr=ONE_LOOP), dict(thr=ALL_LOOPS)] + [dict(chains=True)] * chains)
                 (score, loops), blind, one, full = got[0], *(grouped(r[0]) for r in got[1:4])
                 strict = got[4][0] if chains else score  # what the mix goes by
+                ex_strict = ex_ans = None
+                if adapt_extra is not None:
+                    ex_cols = [dict(chains=chains), dict(after_think=True)]
+                    ex_got = teacher_forced_many(model, adapt_extra, ex_cols)
+                    ex_strict, ex_ans = ex_got[0][0], ex_got[1][0]
                 new = grouped(teacher_forced(model, unseen)[0]) if unseen else None
                 if stories:
                     nats, n = text_loss(model, held_stories)
@@ -1718,10 +1812,20 @@ def main(argv=None, carried=None):
                       + f"  | loops/token {loops:.2f}  | far, no overlay {blind['memory/far']:.1%}\n"
                       + f"       logic/all with one loop {one['logic']:.1%}/{one['all']:.1%}, with every loop {full['logic']:.1%}/{full['all']:.1%}"
                       + (f", on the held split {new['logic']:.1%}/{new['all']:.1%}" if new else ""), flush=True)
+                if ex_strict is not None:
+                    ex_g = grouped(ex_strict, extra=True)
+                    ex_ga = grouped(ex_ans, extra=True)
+                    bn = by_name(ex_strict)
+                    fmt_p = lambda v: "n/a" if math.isnan(v) else f"{v:.1%}"
+                    v2_bits = " ".join(f"{nm}:{bn[nm, 0]/bn[nm, 1]:.0%}" for nm in V2_NAMES if bn[nm, 1])
+                    print(f"  eval v2: tier4 {fmt_p(ex_g['tier4'])}  | cot_v2 {fmt_p(ex_g['cot_v2'])} (ans {fmt_p(ex_ga['cot_v2'])})"
+                          + (f"  [{v2_bits}]" if v2_bits else ""), flush=True)
                 # The mix moves at the evaluations every --eval-every steps alone: one at a --stop-at between them leaves it, so that a
                 # run carried on from there is given what the run that did not stop had
                 if a.adapt and a.eval_every > 0 and step % a.eval_every == 0:
-                    errors, times = remix(strict, errors, hi=a.adapt_max)
+                    ex_for_mix = ex_strict if chains else ex_ans
+                    strict_all = _merge_adapt_score(strict, ex_for_mix) if ex_for_mix is not None else strict
+                    errors, times = remix(strict_all, errors, hi=a.adapt_max, base_weights=mix)
                     data.mix.copy_(mix * times)  # the workers read it from shared memory ...
                     data.mix_at.fill_(step * grad_accum)  # ... for the batches of the steps after this one, which wait for it
                     print("  mix: " + "  ".join(f"{TASKS[i][0]} x{times[i]:.1f}" for i in times.argsort(descending=True)[:8].tolist())

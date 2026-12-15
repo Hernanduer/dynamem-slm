@@ -33,7 +33,7 @@ from slm.harness import _compact_state, _prefill_aligned, _sel0
 from slm.layers import rope, wide
 from slm.objectives import Passes, _ponder
 from slm.rlvr import _mask_topk, make_ban
-from slm.tok import ASST, BOS, END, EOT, OPS, PAD, THINK, USER
+from slm.tok import ASST, BOS, END, EOT, HARNESS_ONLY, OPS, PAD, SEP, SPECIAL, THINK, USER
 
 _THINK_RLVR_FREEZE_PREFIXES = (
     "word_in.", "vocab",
@@ -142,7 +142,12 @@ def _named_labels(reply, choices):
     return keep
 
 
-_DSL_LEAK_RE = re.compile(r"->|=>|;\s*(?:q|check|opt|text)\s*:|\bq:\s|\btext:\s|init\[|dx=|dy=|==")
+_DSL_LEAK_RE = re.compile(
+    r"->|=>|==|\binit\[|\b(?:dx|dy)\s*=|;\s*(?:q|check|opt|text)\s*:|\b(?:text|opt)\s*:|(?:^|[\n;])\s*q\s*:",
+    re.IGNORECASE,
+)
+
+_PROTO_TAG_STRS = tuple(SPECIAL.values()) + ("</think>", "</end>")
 
 _STUTTER_OK = frozenset({
     "the", "and", "not", "for", "from", "into", "that", "this", "with", "are", "was", "were",
@@ -190,7 +195,10 @@ def _as_th_blocks(th_blocks):
     return th_blocks
 
 
-def _has_think_repetition(th_blocks):
+_STRUCTURED_V2_KINDS = frozenset({"igsm", "clrs_algo", "pddl_plan", "causal_graph", "logic_puzzle"})
+
+
+def _has_think_repetition(th_blocks, kind=""):
     """Detect degenerate parrot/ping-pong loops, word stutter, visited-entity cycles, or trivial tautologies inside `<think>`."""
     blocks = _as_th_blocks(th_blocks)
     if not blocks:
@@ -198,30 +206,74 @@ def _has_think_repetition(th_blocks):
     txt = " ".join(blocks).strip()
     if not txt:
         return False
-    # 1. Exact repeated sentence or semicolon-delimited clause (len >= 10 chars after normalization; catches CLUTRR `; X is Y, so Z;` loops!)
-    sents = [_norm_txt(s) for s in re.split(r"[.!?\n;]+", txt)]
-    sents = [s for s in sents if len(s) >= 10]
+    is_v2 = kind in _STRUCTURED_V2_KINDS
+    # 1. Exact repeated sentence or semicolon-delimited clause (catches CLUTRR `; X is Y, so Z;` loops & stuck steps!)
+    if is_v2:
+        raw_clauses = [" ".join(re.findall(r"[a-z0-9+\-*/=]+", s.lower())) for s in re.split(r"[.!?\n;]+", txt)]
+        sents = [s for s in raw_clauses if len(s) >= 8]
+        short_sents = [s for s in raw_clauses if 3 <= len(s) < 8]
+        if len(short_sents) >= 3 and max(Counter(short_sents).values()) >= 3:
+            return True
+    else:
+        sents = [_norm_txt(s) for s in re.split(r"[.!?\n;]+", txt)]
+        sents = [s for s in sents if len(s) >= 10]
     if len(sents) >= 2:
         sc = Counter(sents)
         if max(sc.values()) >= 2:
             return True
-    # 2. Repeated 5-word n-gram >= 3 times (catches oscillating multi-hop loops)
-    words = _norm_txt(txt).split()
-    if len(words) >= 15:
-        ng = Counter(tuple(words[i:i + 5]) for i in range(len(words) - 4))
-        if max(ng.values()) >= 3:
+    # 2. Repeated n-gram >= 3 times (on structured v2 traces use 7-token alnum n-grams so short
+    #    truth-table/modulo step fragments don't collide while oscillating multi-step loops are caught)
+    words = re.findall(r"[a-z0-9]+", txt.lower()) if is_v2 else _norm_txt(txt).split()
+    ng_k = 7 if is_v2 else 5
+    ng_min = 4 if is_v2 else 3
+    if len(words) >= ng_k * 3:
+        ng = Counter(tuple(words[i:i + ng_k]) for i in range(len(words) - ng_k + 1))
+        if max(ng.values()) >= ng_min:
             return True
-    # 3. Short word stutter: same non-stopword alpha word (len >= 3) appearing >= 3 times in a 6-word window
-    #    (skip legitimate 1-hop `"Path from X to Y: Y ... Reached Y"` header/footer echo; Check #4 guards graph ping-pong!)
-    stutter_txt = re.sub(r"^(?:Path\s+from\s+\S+\s+to\s+\S+\s*:|Goal\s*:\s*\S+\s+to\s+\S+\s*[.])", "", txt)
-    stutter_txt = re.sub(r"Reached\s+\S+.*$", "", stutter_txt)
-    s_words = _norm_txt(stutter_txt).split()
-    if len(s_words) >= 5:
-        win = min(6, len(s_words))
-        for i in range(len(s_words) - win + 1):
-            wc = Counter(w for w in s_words[i:i + win] if len(w) >= 3 and w.isalpha() and w not in _STUTTER_OK)
-            if wc and max(wc.values()) >= 3:
+    # 3. Short word stutter & periodic token-sequence loops (periods 1-4 incl. short words & numbers):
+    if is_v2:
+        alnum = words
+        # Keep math operators attached so legitimate equations like `Y=2*(-2)+2=-2` never collapse to `2 2 2 2`,
+        # while whitespace/comma-separated loops (`1 1 1 1`, `go go go go`, `Oak Pine` x4, `A B` x4) are caught!
+        ws_toks = re.findall(r"[a-z0-9+\-*/=]+", re.sub(r"\[[^\]]{1,40}\]", " ", txt.lower()))
+        ws_raw = re.findall(r"[a-z0-9+\-*/=]+", txt.lower())
+        # Back-to-back 3x alpha stutter (len >= 3)
+        for i in range(len(alnum) - 2):
+            if alnum[i].isalpha() and len(alnum[i]) >= 3 and alnum[i] == alnum[i + 1] == alnum[i + 2]:
                 return True
+        # Period-1 loops (`go go go go`, `1 1 1 1` outside bracketed arrays/stacks, or >= 5 anywhere)
+        for i in range(len(ws_toks) - 3):
+            if ws_toks[i] == ws_toks[i + 1] == ws_toks[i + 2] == ws_toks[i + 3]:
+                return True
+        for i in range(len(ws_raw) - 4):
+            if ws_raw[i] == ws_raw[i + 1] == ws_raw[i + 2] == ws_raw[i + 3] == ws_raw[i + 4]:
+                return True
+        # Period-2..4 consecutive loops (`Oak Pine` x4, `A B` x4, `x=1` x4, etc.)
+        for p in (2, 3, 4):
+            lim = len(ws_toks) - 4 * p + 1
+            for i in range(max(0, lim)):
+                pat = ws_toks[i:i + p]
+                if (
+                    ws_toks[i + p:i + 2 * p] == pat
+                    and ws_toks[i + 2 * p:i + 3 * p] == pat
+                    and ws_toks[i + 3 * p:i + 4 * p] == pat
+                ):
+                    return True
+        if len(alnum) >= 5:
+            for i in range(len(alnum) - 4):
+                wc = Counter(w for w in alnum[i:i + 5] if len(w) >= 3 and w.isalpha() and w not in _STUTTER_OK)
+                if wc and max(wc.values()) >= 4:
+                    return True
+    else:
+        stutter_txt = re.sub(r"^(?:Path\s+from\s+\S+\s+to\s+\S+\s*:|Goal\s*:\s*\S+\s+to\s+\S+\s*[.])", "", txt)
+        stutter_txt = re.sub(r"Reached\s+\S+.*$", "", stutter_txt)
+        s_words = _norm_txt(stutter_txt).split()
+        if len(s_words) >= 5:
+            win = min(6, len(s_words))
+            for i in range(len(s_words) - win + 1):
+                wc = Counter(w for w in s_words[i:i + win] if len(w) >= 3 and w.isalpha() and w not in _STUTTER_OK)
+                if wc and max(wc.values()) >= 3:
+                    return True
     # 4. Visited-entity ping-pong inside `Path from ...` / `Goal: ...` graph walks (same name visited >= 4 times)
     if txt.startswith(("Path from ", "Goal:")):
         ent_hits = [w for w in re.findall(r"\b[A-Z][a-z]{2,}\b", txt) if w not in _PINGPONG_SKIP_CAPS]
@@ -338,7 +390,7 @@ def audit_think_quality(th_blocks, prompt, ans_str, kind=""):
     """Run all general plain-English thought-quality checks (DSL leak, repetition/stutter/tautology,
     thought-answer contradiction, ungrounded hallucination)."""
     dsl = _has_dsl_leak(th_blocks)
-    rep = _has_think_repetition(th_blocks)
+    rep = _has_think_repetition(th_blocks, kind=kind)
     contra = _has_think_answer_contradiction(th_blocks, ans_str, kind=kind)
     ungrounded = _is_ungrounded_think(th_blocks, prompt, kind=kind)
     return {
@@ -732,7 +784,7 @@ class ThinkTaskPool:
         )
         self.gsm8k = self._load_gsm8k(_pick("mix18/train/math_reasoning-train.txt", "mix17/train/math_reasoning-train.txt", "mix10b-src/math_reasoning-train.txt")) if mode != "tier4" else ()
         self.esnli = self._load_esnli(_pick("mix18/train/e_snli-train.txt", "mix17/train/e_snli-train.txt", "mix10b-src/clean-e_snli-train.txt")) if mode != "tier4" else ()
-        if mode in ("general", "grounded"):
+        if mode in ("general", "grounded", "v2"):
             self.read_mc = (
                 self._load_mc(_pick("mix18/train/quail-train.txt", "mix17/train/quail-train.txt", "mix10b-src/quail-train.txt"), limit=5000, max_chars=1550)
                 + self._load_mc(_pick("mix18/train/cosmosqa-train.txt", "mix17/train/cosmosqa-train.txt", "mix10b-src/cosmosqa-train.txt"), limit=6000, max_chars=1350)
@@ -1031,7 +1083,33 @@ class ThinkTaskPool:
         return u
 
     def sample_one(self, r):
-        if self.mode == "grounded":
+        if self.mode == "v2":
+            kinds, weights = [], []
+            def _add(k, w, ok=True):
+                if ok and w > 0:
+                    kinds.append(k)
+                    weights.append(w)
+            # ~50% Tasks v2 exact-verifier procedural CoT (igsm, clrs_algo, pddl_plan, causal_graph, logic_puzzle)
+            _add("igsm", 12)
+            _add("clrs_algo", 11)
+            _add("pddl_plan", 9)
+            _add("causal_graph", 9)
+            _add("logic_puzzle", 9)
+            # ~35% grounded real-English & Tier-4 reasoning
+            _add("read_mc", 7, bool(self.read_mc))
+            _add("hotpot_qa", 6, bool(self.hotpot_qa))
+            _add("logic_mc", 6, bool(self.logic_mc))
+            _add("folio_tr", 5, bool(self.folio_tr))
+            _add("rel_compose", 4)
+            _add("grid_steps", 4)
+            _add("rules_branch", 4)
+            _add("world_track", 4)
+            # ~15% conversational memory / concise / fast-path retention
+            _add("chat_recall", 5)
+            _add("chat_concise", 4)
+            _add("fast_path", 4)
+            _add("meta_reset", 2)
+        elif self.mode == "grounded":
             kinds, weights = [], []
             def _add(k, w, ok=True):
                 if ok and w > 0:
@@ -1124,6 +1202,10 @@ class ThinkTaskPool:
             }[kind]
             min_t = _TIER4_HARD_MIN_TOKS[kind] if (self.hard_p > 0 and r.random() < self.hard_p) else 0
             return self._draw_tier4(r, kind, fn, min_toks=min_t)
+        if kind in T.V2_NAMES:
+            prob = T.sample_v2_problem(r, kind, stage2=True, held=False, training=False, tok=self.tok)
+            chk = lambda a, th, k=kind, g=prob["answer"], m=prob["meta"]: T.verify_v2(k, a, g, m)
+            return ThinkProblem((), prob["prompt"], kind, True, chk, f"{kind}={prob['answer'][:24]}")
         if kind == "folio_tr":
             u, gold = r.choice(self.folio_tr)
             return ThinkProblem((), u, "folio_tr", True, lambda a, th, g=gold: _check_rules_branch(a, g), f"folio={gold}")
@@ -1509,26 +1591,58 @@ class ThinkTaskPool:
 # Fast Aligned Closed-Loop Rollout & Exact One-Pass Differentiable Replay
 # ---------------------------------------------------------------------------
 
-def _split_think_answer(gen_toks, tok):
-    """Split raw generated reply tokens (without trailing EOT) into `(think_blocks, answer_str, unclosed, n_think_toks)`."""
+def _parse_reply_tokens(gen_toks, tok):
+    """Strict protocol state machine for raw generated assistant reply tokens (before EOT).
+    Returns `(think_blocks, answer_str, unclosed, n_think_toks, proto_bad)`.
+    Valid framing is strictly `[THINK <non-empty non-proto tokens> END]? <non-proto answer tokens> [EOT]`."""
     blocks, cur, ans = [], None, []
+    state = 0  # 0=start, 1=in_think, 2=in_answer
+    proto_bad = False
     for t in gen_toks:
         if t == EOT:
             break
-        if cur is not None:
+        if state == 1:
             if t == END:
+                if not tok.dec(cur).strip():
+                    proto_bad = True
                 blocks.append(cur)
                 cur = None
-            elif t != THINK:
+                state = 2
+            elif t == THINK or t == SEP or t in OPS or t in HARNESS_ONLY:
+                proto_bad = True
+            else:
                 cur.append(t)
-        elif t == THINK:
-            cur = []
-        elif t != END and t not in OPS:
-            ans.append(t)
+        elif state == 0:
+            if t == THINK:
+                cur = []
+                state = 1
+            elif t == END or t == SEP or t in OPS or t in HARNESS_ONLY:
+                proto_bad = True
+            else:
+                ans.append(t)
+                state = 2
+        else:  # state == 2 (answer started or post-think)
+            if t == THINK or t == END or t == SEP or t in OPS or t in HARNESS_ONLY:
+                proto_bad = True
+                if t == THINK and cur is None:
+                    cur = []
+                    state = 1
+            else:
+                ans.append(t)
     unclosed = cur is not None
     if unclosed:
         blocks.append(cur)
-    return [tok.dec(b).strip() for b in blocks], tok.dec(ans).strip(), unclosed, sum(len(b) for b in blocks)
+    th_strs = [tok.dec(b).strip() for b in blocks]
+    ans_str = tok.dec(ans).strip()
+    if any(tag in s for s in th_strs for tag in _PROTO_TAG_STRS) or any(tag in ans_str for tag in _PROTO_TAG_STRS):
+        proto_bad = True
+    return th_strs, ans_str, unclosed, sum(len(b) for b in blocks), proto_bad
+
+
+def _split_think_answer(gen_toks, tok):
+    """Split raw generated reply tokens (without trailing EOT) into `(think_blocks, answer_str, unclosed, n_think_toks)`."""
+    th_strs, ans_str, unclosed, n_th, _ = _parse_reply_tokens(gen_toks, tok)
+    return th_strs, ans_str, unclosed, n_th
 
 
 def _expand_state_indices(state, idx_list, dev, consume=False):
@@ -2059,11 +2173,13 @@ def rollout_closed_loop(
         for k in range(K):
             i = s0 + k
             gen_toks = seqs[i][pref_len:]
-            th_blocks, ans_str, unclosed, th_toks = _split_think_answer(gen_toks, tok)
+            th_blocks, ans_str, unclosed, th_toks, proto_bad = _parse_reply_tokens(gen_toks, tok)
             used_th = bool(th_blocks)
-            ok = bool(prob.check_fn(ans_str, th_blocks))
+            ok = (not proto_bad) and (not unclosed) and bool(prob.check_fn(ans_str, th_blocks))
             qa = audit_think_quality(th_blocks, prob.prompt, ans_str, kind=prob.kind) if used_th else {"dsl": False, "rep": False, "contra": False, "ungrounded": False, "clean": True}
             rep, dsl, contra, ungr = qa["rep"], qa["dsl"], qa["contra"], qa["ungrounded"]
+            if proto_bad:
+                st["proto_bad"] += 1
             if used_th:
                 st["dsl_leaks"] += int(dsl)
                 st["rep_hits"] += int(rep)
@@ -2082,12 +2198,12 @@ def rollout_closed_loop(
                 )
                 bonus = (latent_bonus if (not used_th and latent_bonus > 0.0) else 0.0)
                 r_grp[k] = max(0.05, 1.0 - pen + bonus)
-            elif mc_format_bonus > 0.0 and prob.format_fn is not None and qa["clean"] and not unclosed and prob.format_fn(ans_str):
+            elif mc_format_bonus > 0.0 and prob.format_fn is not None and qa["clean"] and not unclosed and not proto_bad and prob.format_fn(ans_str):
                 r_grp[k] = min(0.20, float(mc_format_bonus))
             else:
                 r_grp[k] = 0.0
             if collect_winners:
-                grp_meta.append((ok, used_th, unclosed, th_toks, th_blocks, ans_str, qa["clean"]))
+                grp_meta.append((ok, used_th, unclosed or proto_bad, th_toks, th_blocks, ans_str, qa["clean"]))
             pk[0] += int(ok)
             pk[1] += 1
             pk[4] += int(used_th)

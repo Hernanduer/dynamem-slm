@@ -503,6 +503,79 @@ class World:
             if self.tok.bare(s) and ok(s):  # (with endings, "cats" is no listed word and still no bytes: cat -s)
                 return s
 
+    def bytes_plain(self, lo, hi, ok=lambda s: True, rev=False, upper=False, allow_none=False):
+        """A random string encoded strictly as 1 token per character (letter-level `t_str` under Unigram too)."""
+        if not getattr(self.tok, "is_unigram", False):
+            return self.plain(lo, hi, ok)
+        cache = getattr(self.tok, "_u_bytes_safe", None)
+        if cache is None:
+            alpha = "abcdefghijklmnopqrstuvwxyz"
+            mid = {a: tuple(b for b in alpha if len(self.tok.enc("q" + a + b)) == 3 and len(self.tok.enc(a + b)) == 2) for a in alpha}
+            both = {a: tuple(b for b in mid[a] if a in mid[b]) for a in alpha}
+            mid_up = {a: tuple(b for b in mid[a] if len(self.tok.enc("Q" + (a + b).upper())) == 3 and len(self.tok.enc((a + b).upper())) == 2) for a in alpha}
+            starts_m = tuple(a for a in alpha if mid[a])
+            starts_b = tuple(a for a in alpha if both[a])
+            starts_u = tuple(a for a in alpha if mid_up[a])
+            # Prevalidated pairwise-non-merging fallback alphabet (every char and every pair stays 1 tok/char in lower & upper)
+            safe_pool = []
+            for ch in "qxzjvwkpfhbgyd":
+                if (
+                    len(self.tok.enc(ch)) == 1 and len(self.tok.enc("z " + ch)) == 2
+                    and len(self.tok.enc(ch.upper())) == 1 and len(self.tok.enc("z " + ch.upper())) == 2
+                    and all(
+                        len(self.tok.enc(p + ch)) == 2 and len(self.tok.enc(ch + p)) == 2
+                        and len(self.tok.enc("z " + p + ch)) == 3 and len(self.tok.enc("z " + ch + p)) == 3
+                        and len(self.tok.enc((p + ch).upper())) == 2 and len(self.tok.enc((ch + p).upper())) == 2
+                        for p in safe_pool + [ch]
+                    )
+                ):
+                    safe_pool.append(ch)
+            safe_alpha = "".join(safe_pool) or "qx"
+            cache = (mid, both, mid_up, starts_m, starts_b, starts_u, safe_alpha)
+            self.tok._u_bytes_safe = cache
+        if upper:
+            trans, starts = cache[2], cache[5]
+        elif rev:
+            trans, starts = cache[1], cache[4]
+        else:
+            trans, starts = cache[0], cache[3]
+        safe_chars = cache[6]
+
+        def _valid(s):
+            L = len(s)
+            if len(self.tok.enc(s)) != L or len(self.tok.enc("z " + s)) != L + 1:
+                return False
+            if rev and (len(self.tok.enc(s[::-1])) != L or len(self.tok.enc("z " + s[::-1])) != L + 1):
+                return False
+            if upper and (len(self.tok.enc(s.upper())) != L or len(self.tok.enc("z " + s.upper())) != L + 1):
+                return False
+            return bool(ok(s))
+
+        for _ in range(96):
+            L = self.r.randint(lo, hi)
+            s = self.r.choice(starts)
+            for _ in range(L - 1):
+                cands = trans[s[-1]]
+                if not cands:
+                    break
+                s += self.r.choice(cands)
+            if len(s) == L and _valid(s):
+                return s
+        # Validated fallback using pairwise-safe alphabet (always checks `_valid` including `ok`, `rev`, `upper`)
+        for _ in range(128):
+            s = "".join(self.r.choice(safe_chars) for _ in range(self.r.randint(lo, hi)))
+            if _valid(s):
+                return s
+        for L in range(lo, hi + 1):
+            for c0 in safe_chars:
+                for c1 in safe_chars:
+                    s = (c0 + c1) * (L // 2) + (c0 if L % 2 else "")
+                    if _valid(s):
+                        return s
+        if allow_none:
+            return None
+        raise RuntimeError(f"bytes_plain could not satisfy validator for len in [{lo}, {hi}]")
+
     def word(self):
         """Mostly a pool word; sometimes any word of the vocabulary, or a string that is no word."""
         k = self.r.random()
@@ -1967,13 +2040,15 @@ def t_str(w):
     r = w.r
     k = r.choices(range(6), (2, 2, 2, 5, 2, 2))[0] if (w.training and w.varied_body > 0.0) else r.randrange(6)  # give `count` (the only multi-pass sub-kind) 33% of training str turns without shifting frozen eval digests
     if k == 0:
-        s = w.plain(3, 8, lambda s: s[::-1] not in w.tok)
+        is_u = getattr(w.tok, "is_unigram", False)
+        s = w.bytes_plain(3, 8, lambda s: True if is_u else (s[::-1] not in w.tok), rev=is_u)
         return ask(w, None, f"reverse {s}"), say(s[::-1])
     if k == 1:
-        s = w.plain(3, 8)
+        is_u = getattr(w.tok, "is_unigram", False)
+        s = w.bytes_plain(3, 8, upper=is_u)
         return ask(w, None, f"upper {s}"), say(s.upper())
     if k == 2:
-        s = w.plain(3, 8)
+        s = w.bytes_plain(3, 8)
         return ask(w, None, f"length of {s}"), say(str(len(s)))
     if k == 3:
         s, c = "".join(r.choice("123") for _ in range(r.randint(3, 9))), r.choice("123")
@@ -1983,8 +2058,52 @@ def t_str(w):
     if k == 4:
         ws, end = [w.word() for _ in range(r.randint(3, 5))], r.choice(("first", "last"))
         return ask(w, None, f"{end} of {' '.join(ws)}"), say(ws[0] if end == "first" else ws[-1])
-    a = w.plain(2, 5)
-    b = w.plain(2, 5, lambda b: a + b not in w.tok)
+    is_u = getattr(w.tok, "is_unigram", False)
+    if is_u:
+        def _join_ok(a, b):
+            ab = a + b
+            return (
+                len(w.tok.enc(a)) == len(a) and len(w.tok.enc("z " + a)) == len(a) + 1
+                and len(w.tok.enc(b)) == len(b) and len(w.tok.enc("z " + b)) == len(b) + 1
+                and len(w.tok.enc(ab)) == len(ab) and len(w.tok.enc("z " + ab)) == len(ab) + 1
+            )
+        for _ in range(48):
+            a = w.bytes_plain(2, 5)
+            b = w.bytes_plain(2, 5, lambda b, a=a: _join_ok(a, b), allow_none=True)
+            if b is not None and _join_ok(a, b):
+                return ask(w, None, f"join {a} and {b}"), say(a + b)
+        safe = getattr(w.tok, "_u_bytes_safe", None)[6]
+        for _ in range(128):
+            a = "".join(r.choice(safe) for _ in range(r.randint(2, 4)))
+            b = "".join(r.choice(safe) for _ in range(r.randint(2, 4)))
+            if _join_ok(a, b):
+                return ask(w, None, f"join {a} and {b}"), say(a + b)
+        bank = getattr(w.tok, "_u_join_bank", None)
+        if bank is None:
+            bank = []
+            for c0 in safe:
+                for c1 in safe:
+                    a0 = c0 + c1
+                    for c2 in safe:
+                        for c3 in safe:
+                            b0 = c2 + c3
+                            if _join_ok(a0, b0):
+                                bank.append((a0, b0))
+                                if len(bank) >= 64:
+                                    break
+                        if len(bank) >= 64:
+                            break
+                    if len(bank) >= 64:
+                        break
+                if len(bank) >= 64:
+                    break
+            w.tok._u_join_bank = tuple(bank)
+        if w.tok._u_join_bank:
+            a, b = r.choice(w.tok._u_join_bank)
+            return ask(w, None, f"join {a} and {b}"), say(a + b)
+        raise RuntimeError("t_str join could not find a validated 1-tok/char pair under Unigram")
+    a = w.bytes_plain(2, 5)
+    b = w.bytes_plain(2, 5, lambda b: a + b not in w.tok)
     return ask(w, None, f"join {a} and {b}"), say(a + b)
 
 
@@ -2917,6 +3036,27 @@ def one_of(w):
     found and the answer was one of the names at random (55% of two, 39% of three, 25% of four; 56% where the
     answer was the first name): whether a sentence rules a name out was not something a pass's state knew."""
     r, people, things = w.r, w.open("name", PEOPLE), w.open("thing", THINGS)
+    if getattr(w.tok, "is_unigram", False):
+        from . import lexicon as _lex
+        lex_people = _lex.PEOPLE_HE if SPLIT == "held" else _lex.PEOPLE_TR
+        lex_things = tuple(sg for sg, _ in (_lex.SMALL_OBJECTS_HE if SPLIT == "held" else _lex.SMALL_OBJECTS_TR))
+        one_tok_p = tuple(
+            p.lower() for p in lex_people
+            if len(w.tok.enc(p)) == 1 and len(w.tok.enc(f"not {p}")) <= SLOTS
+        )
+        one_tok_th = tuple(sg for sg in lex_things if len(w.tok.enc(sg)) <= SLOTS)
+        if len(w.tok) >= 4000:
+            if len(one_tok_p) < 6 or len(one_tok_th) < 6:
+                raise RuntimeError(
+                    f"Unigram t_either lexicon pool too small for SPLIT={SPLIT!r}: "
+                    f"people={len(one_tok_p)}, things={len(one_tok_th)}"
+                )
+            people, things = one_tok_p, one_tok_th
+        else:
+            if len(one_tok_p) >= 6:
+                people = one_tok_p
+            if len(one_tok_th) >= 6:
+                things = one_tok_th
     listed = lambda xs: "either " * (len(xs) == 2 and r.random() < EITHER) + ", ".join(map(cap, xs[:-1])) + " or " + cap(xs[-1])
     while True:
         m = r.randint(2, 4)
@@ -2926,22 +3066,18 @@ def one_of(w):
             continue
         first = listed(cands)  # "Tom, Ann or Joe"; of two, as often "either Tom or Ann"
         use_v = bool(w.varied_body and VARIED and r.random() < w.varied_body)
-        def _disj(th, lst):
-            return r.choice((
-                f"The {th} is with {lst}.",
-                f"The {th} belongs to {lst}.",
-                f"The {th} is held by {lst}.",
-                f"The {th} was given to {lst}.",
-                f"The {th} could be with {lst}.",
-            )) if use_v else f"The {th} is with {lst}."
-        def _excl(th, nm):
-            return r.choice((
-                f"The {th} is not with {nm}.",
-                f"The {th} does not belong to {nm}.",
-                f"The {th} is not held by {nm}.",
-                f"The {th} was not given to {nm}.",
-                f"The {th} cannot be with {nm}.",
-            )) if use_v else f"The {th} is not with {nm}."
+        # Keep ONE logically aligned predicate + question family per problem (never mix "held by" with "owner"
+        # or weak modals like "could be with"!). Default family 0 keeps non-varied D176 golden digests identical.
+        _pred_families = (
+            ("The {th} is with {lst}.", "The {th} is not with {nm}.", ("who is the {th} with?", "who has the {th}?")),
+            ("The {th} belongs to {lst}.", "The {th} does not belong to {nm}.", ("who owns the {th}?", "who does the {th} belong to?", "tell me the owner of the {th}.")),
+            ("The {th} is held by {lst}.", "The {th} is not held by {nm}.", ("who holds the {th}?", "who is holding the {th}?")),
+            ("The {th} was given to {lst}.", "The {th} was not given to {nm}.", ("who was the {th} given to?", "who received the {th}?")),
+            ("The {th} is kept by {lst}.", "The {th} is not kept by {nm}.", ("who keeps the {th}?", "who is keeping the {th}?")),
+        )
+        disj_f, excl_f, q_forms = r.choice(_pred_families) if use_v else _pred_families[0]
+        _disj = lambda th, lst: disj_f.format(th=th, lst=lst)
+        _excl = lambda th, nm: excl_f.format(th=th, nm=nm)
         mine_disj = _disj(thing, first)
         mine_excl = {c: _excl(thing, cap(c)) for i, c in enumerate(cands) if i != k}
         said = [mine_disj] + list(mine_excl.values())
@@ -2954,25 +3090,43 @@ def one_of(w):
             said += [_disj(other, listed(theirs))] + [_excl(other, cap(c)) for c in out]
         r.shuffle(said)
         body = " ".join(said) + " "
-        if len(w.tok.enc(body + WORDED["has"][0].format(thing))) <= ROOM:
+        q_plain = q_forms[0].format(th=thing) if use_v else WORDED["has"][0].format(thing)
+        if len(w.tok.enc(body + q_plain)) <= ROOM:
             at = {x: sum(len(y) + 1 for y in said[:said.index(x)]) for x in mine}  # where each sentence about the thing starts
             head_len = len(mine_disj) - 1 - len(first) + (len("either ") if first.startswith("either ") else 0)
             items = first.removeprefix("either ").replace(" or ", ", ").split(", ")
             listed_at = [at[mine_disj] + head_len + sum(len(y) + 2 + 2 * (i == len(items) - 1) for i, y in enumerate(items[:j], 1)) for j in range(len(items))]
             out_at = {c: at[s] + len(s) - 1 - len(cap(c)) for c, s in mine_excl.items()}
-            return ask(w, "has", thing, body=body, capital=0.5), cap(cands[k]), cands, k, (listed_at, out_at)
+            if use_v:
+                q_txt = r.choice(q_forms).format(th=thing)
+                if r.random() < STYLE[0]:
+                    q_txt = r.choice(LEADS + ASKS * q_txt.endswith("?")) + q_txt
+                if r.random() < STYLE[1] and q_txt.endswith("?") and q_txt[-2].isalnum():
+                    q_txt = q_txt[:-1]
+                if r.random() < 0.5 and q_txt[0].islower():
+                    q_txt = cap(q_txt)
+                if len(w.tok.enc(body + q_txt)) > max(ROOM, len(w.tok.enc(body + q_plain))):
+                    q_txt = q_plain
+                w.q = ("has", (thing,), q_txt)
+                prompt = body + q_txt
+            else:
+                prompt = ask(w, "has", thing, body=body, capital=0.5)
+            return prompt, cap(cands[k]), cands, k, (listed_at, out_at)
 
 
 def t_either(w):
     prompt, answer, cands, k, (listed_at, out_at) = one_of(w)
+    is_u = getattr(w.tok, "is_unigram", False)
     steps, spots = [w.q[1][0]], [place(w, prompt, listed_at[0], cap(cands[0]))]  # the thing asked about, and where its list starts
     for j, c in enumerate(cands[:k]):
-        steps += [c, f"not {c}"]
+        nm = cap(c) if is_u else c
+        steps += [nm, f"not {nm}"]
         spots += [place(w, prompt, out_at[c], cap(c)), place(w, prompt, listed_at[j + 1], cap(cands[j + 1]))]
-    # The chain leads up to the name, the answer's second token after <cap> (every answer here is a name): what its last
-    # pass says is the token. On the first token, as a passage's `who` has it, the chain was said whole and the name
-    # after <cap> followed it 60% of the time (`exp-lg2`): that token has to find the name again from the state before it.
-    think(w, steps + [cands[k]], 1 if len(w.tok) else 0, spots + [NOWHERE])
+    # Under legacy word vocab, answer = [<cap>, name], so the chain leads up to token 1 (name).
+    # Under native UTF-8 Unigram, there is NO <cap> prefix token: answer starts directly at token 0 (`cap(cands[k])`).
+    at = 0 if (is_u or not len(w.tok)) else 1
+    fin = cap(cands[k]) if is_u else cands[k]
+    think(w, steps + [fin], at, spots + [NOWHERE])
     return prompt, say(answer)
 
 
@@ -9103,7 +9257,13 @@ def t_rel_compose(w):
     ext_edges = ("grandson", "granddaughter", "grandfather", "grandmother", "uncle", "aunt", "nephew", "niece")
 
     def name_key(low, single=False):
-        if not len(w.tok) or len(w.tok.enc(low)) == 1:
+        if not len(w.tok):
+            return low
+        if getattr(w.tok, "is_unigram", False):
+            cname = cap(low)
+            if len(w.tok.enc(cname)) == 1:
+                return cname
+        if len(w.tok.enc(low)) == 1:
             return low
         if single:
             return low[0]
@@ -13847,37 +14007,49 @@ TASKS = [  # (name, generator, sampling weight of the evaluation sets: fixed, so
     ("solve", t_solve, 3), ("evalto", t_evalto, 3),
     ("remember", t_remember, 8), ("recall", t_recall, 16), ("recall_write", t_recall_write, 5),
     ("lookup", t_lookup, 14),
-    # weight 0 (D176, Tier 4 + chat_mem): the evaluation sets, CUM and every conversation drawn by them are what they were; training draws these by TRAIN
+    # weight 0 (D176, Tier 4 + chat_mem + think + Tasks v2 CoT): CUM (196) and the D176 legacy
+    # golden digests (`bytes`, `words`, `endings`) stay bit-for-bit identical; Unigram-24k uses the
+    # `t_either`/`t_str`/`t_rel_compose` fixes above. Adding 5 v2 tasks shifts trailing `KINDS` IDs
+    # (`recall/far` 54->59, `story` 58->63). Training draws by `TRAIN` and the upgraded equalizer
+    # scores verifiable EvW=0 tasks via `adapt_extra`.
     ("word_math", t_word_math, 0), ("mem_math", t_mem_math, 0),
     ("rules_branch", t_rules_branch, 0), ("world_track", t_world_track, 0), ("grid_steps", t_grid_steps, 0),
     ("rel_compose", t_rel_compose, 0), ("story_pick", t_story_pick, 0),
     ("chat_mem", t_chat_mem, 0),
     ("think", t_think, 0),
 ]
+from .tasks_v2 import V2_NAMES, V2_TASKS, sample_v2_problem, verify_v2  # noqa: E402
+TASKS.extend((name, fn, 0) for name, fn in V2_TASKS)
 CUM = list(accumulate(t[2] for t in TASKS))
-# The weights training draws by, where they are not the ones above (`train.py`; the evaluation sets keep the weights above).
-#
-# The rule (the user, 17 November): a task that teaches a skill of its own, a fundamental, is weighted higher; a task that
-# is a variation of one already there, a follow-on, is weighted lower and is picked up from it. "Simpler math items like
-# add/sub can move up to 2 while multi/divide move up to 4. chain_multi moves up to 8, chain_and and chain_not do not since
-# they are just modifications on existing chain logic." And, to the proposal that comparing is such a skill (`var_if`,
-# `numq` and `cond` build on it; at 1 turn in 100 `if`, `arith` and `order` were at chance after 14,000 steps, twice) and
-# should go from 2 to 4, 2% of the turns: "Sure increase those to 2".
-#
-# There are no standing boosts any more. Until that day chain_multi, deref_multi, chain_and, gives and with were drawn at
-# 12, 9, 24, 6 and 6, and for some hours chain_not, add, sub, if, arith and order at 12 and var_if at 6: the twelve held
-# 47% of the turns and every other task kept 65% of its share. A boost (`train.py --boost`) shows that a task can be
-# learned (a column of a sum: 88% where 1 turn in 220 gave 66%; `if` 83% and `order` 91% where they were at chance); it is
-# not kept to force it: "if we already know something can be learned then there's no reason to play a balancing act
-# forcing it to be", and of runs of 14,000 steps: "it's inconclusive what the real effect is. It just takes steps away
-# from the other trainings."
-# word_math and mem_math (D176) + Tier 4 (`rules_branch`, `world_track`, `grid_steps`, `rel_compose`, `story_pick`): weight 0 in TASKS,
-# so training alone draws them. Tier 4 adds 24/242 (~9.9% of task turns) across the five orthogonal reasoning families.
+# Tasks v2 training mix (2026-12-14, post 54-task saturation audit on E296_2k / E290_50k / E294_65k):
+# - Prunes the ~29 legacy November toy tasks that hit 98-100% (many 85-99% by step 2k) to a slim maintenance floor (1-4),
+#   cutting legacy saturated token share from 54.8% -> 24.0% without dropping any skill (`--adapt` boosts any slip up to 5x).
+# - Strengthens memory/overlay (remember 10, recall 14, recall_write 4, lookup 10 = 38/196, lifting recall/far ~3.4x).
+# - Lifts hard existing reasoning + math (`word_math`, `mem_math`, Tier-4, `chat_mem`, `think` = 60/196, ~45.7% of tokens).
+# - Allocates 25/196 (12.8% turn sampling weight; ~21.2% measured task token share on 40x2048 convs, actively
+#   equalized by `--adapt`) to the 5 procedural CoT generators in `slm/tasks_v2.py` (`igsm`, `clrs_algo`, `pddl_plan`,
+#   `causal_graph`, `logic_puzzle`). Total weight = 196.
 TRAIN = {
-    "add": 2, "sub": 2, "mul": 4, "chain_multi": 8, "if": 4, "arith": 4, "order": 4,
-    "word_math": 3, "mem_math": 4,
-    "rules_branch": 6, "world_track": 6, "grid_steps": 7, "rel_compose": 7, "story_pick": 5,
+    # Legacy Logic maintenance (43 vs old 89)
+    "bool": 1, "chain": 3, "order": 2, "bigger": 1, "arith": 2,
+    "add": 2, "sub": 2, "mul": 3, "str": 2, "sort": 1,
+    "deref": 2, "if": 2, "chain_multi": 4, "deref_multi": 2, "deref_alike": 1,
+    "chain_and": 3, "gives": 1, "with": 1, "chain_not": 2, "var_if": 2,
+    "bool_var": 1, "every": 1, "either": 2,
+    # Legacy English / OOW maintenance (11 vs old 30)
+    "passage": 4, "who": 3, "color": 2, "where": 2,
+    # Legacy File Tools maintenance (19 vs old 49)
+    "write": 2, "read": 2, "append": 2, "ls": 1, "exists": 1,
+    "copy": 1, "xform": 1, "fileq": 2, "numq": 1, "sum": 1,
+    "cond": 1, "concat": 1, "solve": 2, "evalto": 1,
+    # Memory & Lookup overlay core (38 vs old 43)
+    "remember": 10, "recall": 14, "recall_write": 4, "lookup": 10,
+    # Existing hard reasoning, math, chat & hybrid-think (60 vs old 51)
+    "word_math": 6, "mem_math": 6,
+    "rules_branch": 7, "world_track": 7, "grid_steps": 8, "rel_compose": 8, "story_pick": 5,
     "chat_mem": 5, "think": 8,
+    # Tasks v2 procedural CoT generators (25 -> ~21.2% of task tokens at base)
+    "igsm": 6, "clrs_algo": 5, "pddl_plan": 5, "causal_graph": 5, "logic_puzzle": 4,
 }
 
 
@@ -13915,6 +14087,7 @@ class Turn:
     start: int = 0    # where the answer starts in toks: after the prompt and, in a turn with tool calls, after the last result
     plain: str = ""   # the prompt with its question in its first wording and nothing added (`first`)
     real_corpus: bool = False  # True for real-prose corpus passages (RACE/QUAIL/CosmosQA in story_pick)
+    meta: dict = field(default_factory=dict)  # optional verifier metadata (Tasks v2 closed-loop optimal-plan grading)
 
 
 @dataclass
@@ -13928,6 +14101,7 @@ class Conv:
 def build_turn(w, i, pos, chunk):
     name, fn, _ = TASKS[i]
     w.touch = w.kind = w.q = None
+    w.meta = None
     w.trace, w.spots = {}, {}
     w.long_followups = []
     w._used_long = False
@@ -13972,7 +14146,8 @@ def build_turn(w, i, pos, chunk):
     return Turn(KINDS.index(w.kind or name), prompt, answer, head + env.toks + tail,
                 [0] * len(head) + env.mask + [1] * len(tail), before, dict(w.fs.files),
                 [(entry, len(head) + at) for entry, at in env.loads], w.trace, spots, start,
-                first(w, prompt) if w.q else prompt, real_corpus=bool(w._used_race))
+                first(w, prompt) if w.q else prompt, real_corpus=bool(w._used_race),
+                meta=dict(w.meta) if w.meta else {})
 
 
 NARROW = 0.15  # the share of TRAINING conversations that are about a few things (`conversation`); scoring has none
@@ -13986,6 +14161,7 @@ FOLLOW_TASKS = frozenset({
     "bool", "chain", "order", "bigger", "arith", "add", "sub", "mul", "if",
     "chain_multi", "chain_and", "chain_not", "var_if", "bool_var", "every", "either",
     "word_math", "mem_math", "rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick",
+    "igsm", "clrs_algo", "pddl_plan", "causal_graph", "logic_puzzle",
 })
 _WHY_TASKS = frozenset({
     "chain", "order", "bigger", "chain_multi", "chain_and", "chain_not",
@@ -14077,9 +14253,12 @@ def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, fo
         keep = set(r.choices(range(len(TASKS)), cum_weights=cum, k=r.randint(1, 4)))
         cum = list(accumulate(b - a if i in keep else 0 for i, (a, b) in enumerate(zip([0] + list(cum), cum))))
     syn_count = 0
+    empty_streak = 0
     while misses < 3:
         if dead >= 40:  # the few need what none of them makes (a file to read, a fact to recall): the rest is drawn from every task
             cum, few, dead = every, False, 0
+        if empty_streak >= 200:  # unsatisfiable custom mix (e.g. mem_math alone with no library/remember): terminate cleanly
+            break
         if mid_chat_at > 0 and syn_count == mid_chat_at:
             mid_chat_at = -1
             mid_ts = chat_turns(r, stories, min(max_len // 5, 200, max_len - n - 96), tok, max_turns=2, think_story=think_story)
@@ -14106,7 +14285,9 @@ def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, fo
             w.chat_recall_only = False
             misses += turn is not None
             dead += few and turn is None  # a task that needs what none of the few makes (a file to read) ends the conversation
+            empty_streak = empty_streak + 1 if turn is None else 0
             continue
+        empty_streak = 0
         turns.append(turn)
         syn_count += 1
         loads.update((entry, n + at) for entry, at in turn.loads)
