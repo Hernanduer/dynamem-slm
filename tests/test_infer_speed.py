@@ -988,3 +988,71 @@ def test_harness_single_sync_pick_and_ngram_cache_parity():
     assert torch.allclose(lg_tri[torch.isfinite(lg_ref)], lg_ref[torch.isfinite(lg_ref)], atol=1e-6)
     assert torch.equal(torch.isfinite(lg_tri), torch.isfinite(lg_ref))
     assert abs(saved[0].item() - post_rep_66) < 1e-6 and abs(saved[1].item() - post_rep_70) < 1e-6
+
+
+@torch.no_grad()
+def test_partial_batch_multipass_and_mixed_thr_tuple_cg_parity():
+    """Partial-batch multi-pass (`1 <= n_go < B`) runs in `pr[1..D-1]` + `fin_r` CUDA Graphs, and
+    mixed-`thr` tuples with `max(thr) >= 0.85` engage single-launch `p0_all` with exact parity."""
+    import os
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    dev = torch.device("cuda")
+    torch.manual_seed(309)
+    cfg = _full_cfg(
+        d=128, n_head=4, kv_heads=2, mlp=256, n_loop=2,
+        lanes=4, lane_k=2, simple_hc=True,
+        pass_attn=16, pass_attn_heads=2, loopback=True,
+        step_gate=8, step_gate_dx=True, attn_gate=True,
+        point=16, chunk=16, max_loops=4, cap=0, mem_pre_loop=True, near=False,
+        lex_ent=32, retro_bind=16,
+    )
+    m = SLM(cfg).float().to(dev).eval()
+    m.kv_half = False  # fp32 KV for strict fp32 parity check
+    m.requires_grad_(False)
+    B = 4
+    toks = torch.randint(40, 100, (10, B), device=dev)
+    mixed_list = (0.0, 0.5, 0.5, 0.9999)
+    prev_env = os.environ.get("SLM_NO_CUDA_GRAPH")
+    try:
+        # Test 1: says biased low -> mixed tuple engages p0_all (1 launch), tensor engages partial-batch pr[1..D-1]
+        m.says.bias.data.fill_(-8.0)
+        for mode in ("tensor", "tuple"):
+            runs = {}
+            for tag, env_val in (("ref", "1"), ("cg", "0")):
+                os.environ["SLM_NO_CUDA_GRAPH"] = env_val
+                st = m.init_state(B, dev)
+                st["each"] = torch.zeros((B, 2), dtype=torch.long, device=dev)
+                m.step(torch.full((B,), ASST, dtype=torch.long, device=dev), st, overlay=True, thr=0.5, head=True)
+                thr_arg = torch.tensor(mixed_list, dtype=torch.float32, device=dev) if mode == "tensor" else mixed_list
+                lgs = torch.stack([m.step(toks[t], st, overlay=True, thr=thr_arg, head=True).clone() for t in range(10)])
+                runs[tag] = (lgs, st["each"].clone(), int(st["passes"].item()), st.get("_cg"))
+            cg = runs["cg"][3]
+            assert cg is not None
+            if mode == "tensor":
+                assert cg["pr_st"][1] == 2 and cg["pr_st"][3] == 2 and cg["fin_r_st"][3] == 2
+            else:
+                assert cg["p0_all_st"] == 2
+            assert torch.equal(runs["cg"][1], runs["ref"][1]) and runs["cg"][2] == runs["ref"][2]
+            assert float((runs["cg"][0] - runs["ref"][0]).abs().max().item()) < 5e-4
+
+        # Test 2: says biased high -> p0_all falls back cleanly to partial-batch pr[1..D-1] + thoughts!
+        m.says.bias.data.fill_(4.0)
+        runs = {}
+        for tag, env_val in (("ref", "1"), ("cg", "0")):
+            os.environ["SLM_NO_CUDA_GRAPH"] = env_val
+            st = m.init_state(B, dev)
+            st["each"] = torch.zeros((B, 2), dtype=torch.long, device=dev)
+            m.step(torch.full((B,), ASST, dtype=torch.long, device=dev), st, overlay=True, thr=0.5, head=True)
+            lgs = torch.stack([m.step(toks[t], st, overlay=True, thr=mixed_list, head=True).clone() for t in range(10)])
+            runs[tag] = (lgs, st["each"].clone(), int(st["passes"].item()), st.get("_cg"))
+        cg = runs["cg"][3]
+        assert cg is not None and cg["p0_all_st"] == 2 and cg["pr_st"][1] == 2 and cg["fin_r_st"][3] == 2
+        assert torch.equal(runs["cg"][1], runs["ref"][1]) and runs["cg"][2] == runs["ref"][2]
+        assert float((runs["cg"][0] - runs["ref"][0]).abs().max().item()) < 5e-4
+    finally:
+        if prev_env is None:
+            os.environ.pop("SLM_NO_CUDA_GRAPH", None)
+        else:
+            os.environ["SLM_NO_CUDA_GRAPH"] = prev_env
+

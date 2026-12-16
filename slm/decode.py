@@ -358,6 +358,7 @@ class DecodeMixin:
             pick_gmeta = pick_rep_ids = pick_bf_ids = pick_bd_ids = pick_rep_pen = pick_saved = None
         has_pr = bool(D > 1 and not win.sparse_mid)
         pr_x_t = torch.empty((B, 1, c.d), dtype=table.dtype, device=dev) if has_pr else None
+        pr_active_t = torch.empty((B, 1), dtype=torch.bool, device=dev) if has_pr else None
         pr_lanes_t = torch.empty((B, 1, c.lanes - 1, c.d), dtype=table.dtype, device=dev) if (has_pr and c.lanes > 1) else None
         if has_pr and (c.pass_attn or c.infiloop):
             ph_h = 1 if c.infiloop else self.PASS_HIST
@@ -396,6 +397,7 @@ class DecodeMixin:
             "x_coda": None,
             "has_pr": has_pr,
             "pr_x": pr_x_t,
+            "pr_active": pr_active_t,
             "pr_lanes": pr_lanes_t,
             "pr_phist": pr_phist_t,
             "pr_ymid": pr_ymid_t,
@@ -782,9 +784,10 @@ class DecodeMixin:
                 x = pr_x_t
                 x_prev = x
                 xa_f, v0_f, cis_g = p0["xa"], p0["v0"], p0["cis"]
-                real_g, real_sum = p0["real"], p0["real_sum"]
+                real_g = p0["real"]
                 n_g, cut_g = cg_d["n"], cg_d["cut"]
                 if r_idx == 1:
+                    active_in = p0["active"]
                     lanes_cur = self._mhc_write(p0["h"], p0["x"] - p0["begin"], None, first=True) if c.lanes > 1 else None
                     phist_cur = (
                         self._phist_init(p0["x_pre"], p0["h"], delta0=(p0["x"] - p0["begin"]) if c.loopback else None)
@@ -792,45 +795,54 @@ class DecodeMixin:
                         else None
                     )
                 else:
+                    active_in = pr_active_t
                     lanes_cur = pr_lanes_t
                     phist_cur = pr_phist_t
+                on = active_in[..., None]
                 begin = x if xa_f is None else x + xa_f
                 hn_in = self.norm(x) if (lanes_cur is not None or phist_cur is not None or c.step_gate) else None
                 if lanes_cur is not None:
-                    begin = begin + self._mhc_read(hn_in, lanes_cur)
+                    begin = begin + torch.where(on, self._mhc_read(hn_in, lanes_cur), 0)
                 if phist_cur is not None:
-                    begin = begin + self._ares_read(hn_in, phist_cur, hm_r)
+                    begin = begin + torch.where(on, self._ares_read(hn_in, phist_cur, hm_r), 0)
                 y = begin + self.passes[r_idx]
                 if c.mem_pre_loop and not bare:
-                    y = _pr_mem_read(y, p0)
+                    y = torch.where(on, _pr_mem_read(y, p0), y)
                 for i, blk in enumerate(self.loop):
                     kv_pass = kv[first + i][:, r_idx]
                     def skv_loop_r(new, _kv=kv_pass):
                         sk_step.kv_write_step(_kv, new, n_g)
                         return _kv, n_g, None, W_static
-                    y = blk.step(y, cis_g, None, v0=v0_f, step_kv=skv_loop_r)
-                    if pr_ymid_t is not None and i < len(self.loop) - 1:
+                    out = blk.step(y, cis_g, None, v0=v0_f, step_kv=skv_loop_r)
+                    if pr_ymid_t is not None and i < len(pr_ymid_t):
+                        prev_ym = p0["y_mid"][i] if r_idx == 1 else pr_ymid_t[i]
+                        y = torch.where(on, out, prev_ym)
                         pr_ymid_t[i].copy_(y)
+                    else:
+                        y = torch.where(on, out, y)
                 x_new = y if (c.mem_pre_loop or bare) else _pr_mem_read(y, p0)
                 if c.step_gate:
                     x_new = self._step_gate_apply(hn_in, x_new, x_prev)
-                h = self.norm(x_new)
-                stop = self._halt(h, x_new, x_prev)
+                x_out = torch.where(on, x_new, x_prev)
+                h = self.norm(x_out)
+                stop = self._halt(h, x_out, x_prev)
                 gate = self.says(h) if (c.feed and ((r_idx >= D - 1 and top > D) or need_say_chk_r)) else None
-                pass_cnt.add_(real_sum)
+                act_real = active_in & real_g
+                pass_cnt.add_(act_real.sum())
                 if has_each:
-                    each_t[:, 0].add_(real_g[:, 0])
+                    each_t[:, 0].add_(act_real[:, 0])
                 if r_idx >= D - 1 and top > D:
-                    active = self.onward(h, stop, cut_g, r=r_idx, gate=gate) & real_g
+                    active = active_in & self.onward(h, stop, cut_g, r=r_idx, gate=gate) & real_g
                 else:
-                    active = ~(stop > cut_g)
+                    active = active_in & ~(stop > cut_g)
                 flags = torch.cat((active[:, 0], ((gate[..., 0] > 0) & active).any().view(1))) if need_say_chk_r else active[:, 0]
                 if r_idx < top - 1:
                     if lanes_cur is not None:
-                        pr_lanes_t.copy_(self._mhc_write(h, x_new - begin, lanes_cur))
+                        pr_lanes_t.copy_(self._mhc_write(h, x_new - begin, lanes_cur, on=on[..., 0]))
                     if phist_cur is not None:
-                        pr_phist_t.copy_(self._phist_push(phist_cur, h, delta=(x_new - begin) if c.loopback else None))
-                pr_x_t.copy_(x_new)
+                        pr_phist_t.copy_(self._phist_push(phist_cur, h, on, delta=(x_new - begin) if c.loopback else None))
+                pr_active_t.copy_(active)
+                pr_x_t.copy_(x_out)
                 return {"h": h, "gate": gate, "active": active, "flags": flags}
 
             return run_pr, must_say_r, need_say_chk_r
@@ -1012,11 +1024,20 @@ class DecodeMixin:
 
             if isinstance(thr, (int, float)):
                 thr_f = float(thr)
+                thr_max = thr_f
                 if cg["last_thr"] != thr_f:
                     cg["cut"].copy_(_m().stop_cut(thr_f, tok.device).reshape(1, 1).expand(B, 1))
                     cg["last_thr"] = thr_f
+            elif isinstance(thr, (list, tuple)):
+                thr_t = tuple(float(v) for v in thr)
+                thr_f = None
+                thr_max = max(thr_t) if thr_t else 0.0
+                if cg["last_thr"] != thr_t:
+                    cg["cut"].copy_(_m().stop_cut(thr_t, tok.device).reshape(-1, 1).expand(B, 1))
+                    cg["last_thr"] = thr_t
             else:
                 thr_f = None
+                thr_max = None
                 cg["last_thr"] = None
                 cg["cut"].copy_(_m().stop_cut(thr, tok.device).reshape(-1, 1).expand(B, 1))
 
@@ -1024,9 +1045,9 @@ class DecodeMixin:
             # - `thr == 0.0`: 1 launch (`p0_fin`), 0 D2H syncs (1 sync if `pick` reads token ID).
             # - `0 < thr < 0.85` with `has_pick` (`Session.send()`): 1 launch (`p0_fin`) + 1 combined D2H sync!
             # - `0 < thr < 0.85` without `has_pick` (raw `step()`): `p0` -> sync -> async `fin` so `fin` overlaps next step!
-            # - `thr >= 0.85` (with `has_pr`): 1 launch (`p0_all` runs all D passes + coda + head), 1 D2H guard+pick sync!
+            # - `thr_max >= 0.85` (scalar or mixed per-row list/tuple with any deep row): 1 launch (`p0_all`), 1 guard sync!
             use_p0_fin = (thr_f is not None and (thr_f == 0.0 or (thr_f < 0.85 and cg["has_pick"])))
-            use_p0_all = (thr_f is not None and thr_f >= 0.85 and cg["has_pr"] and top > 1)
+            use_p0_all = (thr_max is not None and thr_max >= 0.85 and cg["has_pr"] and top > 1)
             if use_p0_fin:
                 p0 = self._cg_run_stage(cg, "p0_fin", cg["run_p0_fin"])
                 if not win.rag and not bare and c.near and overlay:
@@ -1221,8 +1242,8 @@ class DecodeMixin:
                     if aimed is not None:
                         aimed.append(torch.where(own[0] >= 0, own[0] + origin, -1))
 
-            # Fast per-pass CUDA Graph loop for `r = 1..min(D, top)-1` when all B streams remain active (`n_go == B`).
-            if n_go == B and cg["has_pr"] and top > 1:
+            # Fast per-pass CUDA Graph loop for `r = 1..min(D, top)-1` for ANY active count `1 <= n_go <= B`!
+            if cg["has_pr"] and top > 1:
                 must_say0 = (0 >= D - 1 and top > D and (not c.silent_on or 0 >= D - 1 + c.silent_on))
                 if c.feed and 0 < top - 1:
                     _apply_cg_thoughts(p0["h"], p0["gate"], p0["active"], must_say0, any_say, cg["pr_x"])
@@ -1261,9 +1282,7 @@ class DecodeMixin:
                         return logits_cg if reuse_logits else logits_cg.clone()
                     if c.feed and r_cg < top - 1:
                         _apply_cg_thoughts(pr_last["h"], pr_last["gate"], pr_last["active"], cg["pr_must_say"][r_cg], any_say, cg["pr_x"])
-                    if n_go < B:
-                        break
-                # Hand off to eager loop from `r_done + 1` (either `n_go < B` partial stop or `r_done == D - 1` going deep `r >= D`)
+                # Hand off to eager loop from `r_done + 1` (only when `r_done == D - 1` goes deep `r >= D`)
                 x = cg["pr_x"].clone()
                 x_pre = p0["x_pre"]
                 xa = p0["xa"]

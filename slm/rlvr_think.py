@@ -1952,7 +1952,7 @@ def rollout_closed_loop(
             M_modes = len(modes)
             st_m = _expand_state_indices(st_q, [rank_of[q] for _ in range(M_modes) for q in range(B_q)], dev, consume=True)
             del st_q
-            thr_m = torch.tensor([tv for _, tv in modes for _ in range(B_q)], dtype=torch.float32, device=dev)
+            thr_m = tuple(tv for _, tv in modes for _ in range(B_q))
             st_m["each"] = torch.zeros((M_modes * B_q, 2), dtype=torch.long, device=dev)
             logits_m = model.step(
                 torch.full((M_modes * B_q,), ASST, dtype=torch.long, device=dev),
@@ -2102,7 +2102,7 @@ def rollout_closed_loop(
             if all(t == active_thrs[0] for t in active_thrs):
                 step_thr = active_thrs[0]
             else:
-                step_thr = torch.tensor(active_thrs, dtype=torch.float32, device=dev)
+                step_thr = tuple(active_thrs)
             logits = model.step(torch.tensor(step_toks, dtype=torch.long, device=dev), state, overlay=True, thr=step_thr, head=head_arg)
             rows_lg = logits.to(lg_dtype) + ban_lg
             if temp <= 0.0:
