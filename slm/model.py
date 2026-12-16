@@ -686,7 +686,7 @@ class SLM(DecodeMixin, nn.Module):
         proj = self.word_in if read else self.word
         def build():
             if self.c.small_emb:  # bytes and protocol tokens are `dw` wide like the words, and one product projects them all.
-                return wide(proj(self._vectors(read=read)))  # 32-bit, as the table with full-width byte vectors is: the states stay 32-bit where training runs its products in 16
+                return proj(self._vectors(read=read)).to(self.emb.weight.dtype)  # matches `emb.weight.dtype` (fp32 under fp32+autocast training; bf16 under native `model.bfloat16()`)
             return torch.cat((self.emb.weight, proj(self.listed(read=read))))
         if self._held is not None:  # inside one training step (`loss`): built once, read by every part of the step
             if read not in self._held:
@@ -1041,7 +1041,8 @@ class SLM(DecodeMixin, nn.Module):
                 (fold_r(kq_r), self.mem.each(kz_r, fold_r), fold_r(v_r), fold_r(g_r)),
                 dim=2,
             )
-        dM = q.new_zeros(len(idx), self.c.expand or self.c.dk, self.c.dv)
+        dM_dt = q.dtype if self.mem.half else torch.promote_types(q.dtype, torch.float32)
+        dM = q.new_zeros(len(idx), self.c.expand or self.c.dk, self.c.dv, dtype=dM_dt)
         if self.c.expand and (compiled and self.quick_write is not None or not allow_compile):
             plan, zero = self.mem.plan(kq, kz, v, g, quick=self.quick_plan if compiled else None), dM
             wfn0 = (self.quick_write_first if self.quick_write_first is not None else self.mem.write_first) if compiled else self.mem.write_first
@@ -1642,6 +1643,15 @@ class SLM(DecodeMixin, nn.Module):
 
     def _step_gate_apply(self, h_in, x_new, x_old):
         """`x_old + _step_gate(h_in, x_new - x_old) * (x_new - x_old)`."""
+        if (not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+                and x_old.is_cuda and x_old.shape[-1] <= 512):
+            sk = _step_kernels()
+            if sk is not None and sk.can_triton_step(x_old, 32):
+                dx, dxn = sk.sub_rms_norm_step(x_new, x_old)
+                z = self.step_down(h_in)
+                if self.c.step_gate_dx:
+                    z = z + self.step_dx(dxn)
+                return sk.gated_add_step(x_old, dx, self.step_up(F.silu(z)))
         dx = x_new - x_old
         return (x_old + self._step_gate(h_in, dx) * dx).to(x_old.dtype)
 

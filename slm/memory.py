@@ -406,8 +406,11 @@ class Overlay(nn.Module):
         vals = []
         for q_i, parts_i in zip(q_list, parts_list):
             g_i = sum(parts_i[1:], parts_i[0])
-            vals.append(q_i @ self.M.T + g_i if self.slow else g_i)
-        return self.o_extra(torch.cat(vals, dim=-1))
+            if self.slow:
+                slow = q_i.to(self.M.dtype) @ self.M.T
+                g_i = slow.to(g_i.dtype) + g_i
+            vals.append(g_i)
+        return self.o_extra(torch.cat(vals, dim=-1).to(self.o_extra.weight.dtype))
 
     @exact
     def _w_q_all(self):
@@ -446,14 +449,16 @@ class Overlay(nn.Module):
         """Fused multi-head output projection (`mem_read_heads > 1`): sums parts (..., H, dv) and runs ONE GEMM `[o, o_extra]`."""
         got = sum(parts[1:], parts[0])
         if self.slow:
-            got = qs @ self.M.T + got
-        return F.linear(got.flatten(-2), self._w_o_all())
+            slow = qs.to(self.M.dtype) @ self.M.T
+            got = slow.to(got.dtype) + got
+        w_o = self._w_o_all()
+        return F.linear(got.flatten(-2).to(w_o.dtype), w_o)
 
     def recall_heads(self, zs, dM, shared=None, skip_first=False):
         """Fused multi-head `recall`: zs (..., C, H, .), dM (..., keys, dv) -> (..., C, H, dv) in 1 `embedding_bag`.
         When `skip_first=True` and `dM` is 4D `(B, n, keys, dv)` with exact-zero chunk 0 (`seen[:, 0]`), skips chunk 0."""
         if not isinstance(zs, tuple):
-            return (zs.flatten(-3, -2) @ dM).view(*zs.shape[:-1], dM.shape[-1])
+            return (zs.flatten(-3, -2).to(dM.dtype) @ dM).view(*zs.shape[:-1], dM.shape[-1])
         idx, val = zs
         keys, dv = dM.shape[-2:]
         if skip_first and dM.ndim == 4:
@@ -481,7 +486,7 @@ class Overlay(nn.Module):
             idt = torch.int32 if (idx.dtype == torch.int32 and dM.shape[0] * keys < (1 << 30)) else torch.int64
             rows = (idx.to(idt) + own.to(idt)[:, None, None] * keys).flatten(0, 1)
             return self.bag(rows, dM.reshape(-1, dv), val.flatten(0, 1), shared).view(K, H, dv)
-        return zs @ dM[own]
+        return zs.to(dM.dtype) @ dM[own]
 
     def code(self, q):
         """Key code of a query. With `expand`, q is projected through a fixed random matrix and only
@@ -517,7 +522,7 @@ class Overlay(nn.Module):
         shared: dM is the table of `shared` (`_Shared`): its gradient is made once, for all its reads.
         """
         if not isinstance(z, tuple):
-            return z @ dM
+            return z.to(dM.dtype) @ dM
         idx, val = z
         keys, dv = dM.shape[-2:]
         n_ov = dM.numel() // (keys * dv)
@@ -539,6 +544,7 @@ class Overlay(nn.Module):
     def bag(rows, table, val, shared=None):
         """embedding_bag(rows, table, val): the read every `recall` and `picked` is; with `shared` (`Overlay.shared`) the
         table's gradient is left to `_Shared` via `slm::bag_hook` (compatible with `torch.compile(fullgraph=True)`)."""
+        val = val if val.dtype == table.dtype else val.to(table.dtype)
         if shared is None:
             return F.embedding_bag(rows, table, per_sample_weights=val, mode="sum")
         token, bid = shared
@@ -547,13 +553,19 @@ class Overlay(nn.Module):
 
     @exact
     def read(self, q, z, dM):
-        return self.o(q @ self.M.T + self.recall(z, dM) if self.slow else self.recall(z, dM))
+        got = self.recall(z, dM)
+        if self.slow:
+            got = (q.to(self.M.dtype) @ self.M.T).to(got.dtype) + got
+        return self.o(got.to(self.o.weight.dtype))
 
     @exact
     def pick(self, q, z, dM, own):
         """`read` for single tokens, each with an overlay of its own among dM (N, keys, dv):
         q (K, dk), codes (K, .), own (K,) which overlay -> (K, d)."""
-        return self.o(q @ self.M.T + self.picked(z, dM, own) if self.slow else self.picked(z, dM, own))
+        got = self.picked(z, dM, own)
+        if self.slow:
+            got = (q.to(self.M.dtype) @ self.M.T).to(got.dtype) + got
+        return self.o(got.to(self.o.weight.dtype))
 
     def picked(self, z, dM, own, shared=None):
         """`pick`'s read of the overlays, before `o`: (K, dv). shared: as `recall` takes it."""
@@ -561,7 +573,7 @@ class Overlay(nn.Module):
             (idx, val), (keys, dv) = z, dM.shape[-2:]
             idt = torch.int32 if (idx.dtype == torch.int32 and dM.shape[0] * keys < (1 << 30)) else torch.int64
             return self.bag(idx.to(idt) + own.to(idt)[:, None] * keys, dM.reshape(-1, dv), val, shared)
-        return (z[:, None] @ dM[own])[:, 0]
+        return (z.to(dM.dtype)[:, None] @ dM[own])[:, 0]
 
     @exact
     def out(self, q, parts):
@@ -569,7 +581,9 @@ class Overlay(nn.Module):
         own writes, (..., dv) each, summed before the one output layer `o` (it has no bias: the same numbers to rounding as `o`
         of each, added). Until 19 November `o` was taken of each (19 November, build/es1: a review's T9)."""
         got = sum(parts[1:], parts[0])
-        return self.o(q @ self.M.T + got if self.slow else got)
+        if self.slow:
+            got = (q.to(self.M.dtype) @ self.M.T).to(got.dtype) + got
+        return self.o(got.to(self.o.weight.dtype))
 
     fast_crowd = False  # set by training (train.py): `crowding` as one sum a key
 
@@ -882,7 +896,8 @@ class Overlay(nn.Module):
     @exact
     def miss(self, kq, z, v, dM):
         """What a write adds along its key: its value less what the key returns already."""
-        return v - (kq @ self.M.T + self.recall(z, dM) if self.slow else self.recall(z, dM))
+        back = self.recall(z, dM)
+        return v - ((kq.to(self.M.dtype) @ self.M.T).to(back.dtype) + back if self.slow else back)
 
     @exact
     def nearby(self, z, table, weigh, err, chunks=None):
@@ -1055,10 +1070,11 @@ class Overlay(nn.Module):
         the overlaps between codes come from row lookups too. Same result as writing them out in
         full, about a third faster on long conversations.
         """
-        err = v - (q @ self.M.T + self.recall(z, dM) if self.slow else self.recall(z, dM))
+        back = self.recall(z, dM)
+        err = v - ((q.to(self.M.dtype) @ self.M.T).to(back.dtype) + back if self.slow else back)
         if not isinstance(z, tuple):  # (the step's sums in 32 bits or more, as `crowding` takes them, and the step in z's type)
             crowd = (wide(z @ z.transpose(1, 2)).abs() @ wide(g)).clamp(min=1.0)
-            return dM + z.transpose(1, 2) @ (2 * torch.sigmoid(wide(self.eta)) * wide(g) / crowd * err).to(z.dtype)
+            return dM + z.transpose(1, 2).to(dM.dtype) @ (2 * torch.sigmoid(wide(self.eta)) * wide(g) / crowd * err).to(dM.dtype)
         idx, val = z  # (B, C, active)
         (B, K, dv), C = dM.shape, idx.shape[1]
         crowd = self.crowding(idx, val, g)
@@ -1106,7 +1122,7 @@ class Overlay(nn.Module):
         what the chunk's keys read from dM (B, C, dv), `recall`'s numbers (the same embedding_bag a token: `written_back`)."""
         B, K, dv = dM.shape
         laid = dM.reshape(B * K, dv)
-        back = F.embedding_bag(rows.flatten(0, 1), laid, per_sample_weights=val.flatten(0, 1), mode="sum").view(B, -1, dv)
+        back = F.embedding_bag(rows.flatten(0, 1), laid, per_sample_weights=val.flatten(0, 1).to(laid.dtype), mode="sum").view(B, -1, dv)
         step = scale * (v - (back if slow is None else slow + back))
         add = (val.unsqueeze(-1) * step.unsqueeze(2)).flatten(0, 2).to(dM.dtype)
         new = laid.index_add(0, rows.flatten(), add).view(B, K, dv)
@@ -1250,12 +1266,13 @@ class Pending:
             self.max_c = 0
 
     @staticmethod
-    def fresh(c, B, device, dtype):
+    def fresh(c, B, device, dtype, dm_dtype=None):
         """The memory's entries of a new state of B streams (`SLM.init_state`), for a model of config c; "near" is added
         at the first token that reads inside its chunk."""
         kw = {"device": device, "dtype": dtype}
+        dm_dt = dtype if dm_dtype is None else dm_dtype
         code = (torch.zeros(B, 1, c.active, dtype=torch.long, device=device), torch.zeros(B, 1, c.active, **kw)) if c.expand else torch.zeros(B, 1, c.dk, **kw)
-        dM = torch.zeros(B, c.expand or c.dk, c.dv, **kw)
+        dM = torch.zeros(B, c.expand or c.dk, c.dv, device=device, dtype=dm_dt)
         out = {
             "dM": dM,  # the overlay
             "_dM_zero_ref": dM,  # exact object+version check (invalidates on ANY in-place write, rebind, or chunk end!)
@@ -1355,12 +1372,32 @@ class Pending:
             self.near = mem.near_now(kept_n) if (kept_n is not None and kept_n[5]) else None
             err = (new[2] if (self.dm_zero and not mem.slow) else mem.miss(new[0], new[1], new[2], st["dM"]))
             st["near"] = mem.near_add(kept_n, new[1], new[3], err, self.C)
-        # Clone prev key before in-place overwrite so `st['buf']` never aliases `st['key']`.
-        st["buf"].append((kq0.clone(), mem.each(kz0, lambda part: part.clone()), v_f, g_f))
-        if mem.retro_d and self.overlay:
-            if not st["retro_buf"]:
-                st["retro_pos"] = pos
-            st["retro_buf"].append((h, v_f, real))
+        # Write directly into static chunk ring buffer if already allocated (e.g. non-rag CUDA Graph state),
+        # else clone prev key before in-place overwrite so `st['buf']` never aliases `st['key']`.
+        br = st.get("buf_rag")
+        if br is not None and not st["buf"]:
+            c0 = int(st["pos"]) % self.C
+            if self.overlay:
+                br[0][:, c0] = kq0[:, 0]
+                if br[1] is not None:
+                    br[1][:, c0] = kz0[0][:, 0].to(br[1].dtype)
+                    br[2][:, c0] = kz0[1][:, 0]
+                else:
+                    br[2][:, c0] = kz0[:, 0]
+                br[3][:, c0] = v_f[:, 0]
+                br[4][:, c0] = g_f[:, 0]
+                if mem.retro_d:
+                    rb = st.get("retro_buf_rag")
+                    if rb is not None:
+                        rb[0][:, c0] = h[:, 0]
+                        rb[1][:, c0] = v_f[:, 0]
+                        rb[2][:, c0] = real[:, 0]
+        else:
+            st["buf"].append((kq0.clone(), mem.each(kz0, lambda part: part.clone()), v_f, g_f))
+            if mem.retro_d and self.overlay:
+                if not st["retro_buf"]:
+                    st["retro_pos"] = pos
+                st["retro_buf"].append((h, v_f, real))
         self._set_key_inplace(mem, st, q, code)  # keep `st['key']` buffer pointers stable for CUDA Graphs
 
     def read(self, q, code, h=None):
@@ -1454,11 +1491,31 @@ class Pending:
         if self.inside:  # the run's writes for its own tokens and the chunk's after it to read (`Overlay.near_run`)
             err = (new[2] if (self.dm_zero and not mem.slow) else mem.miss(new[0], new[1], new[2], st["dM"]))
             st["near"], self.near = mem.near_run(st.get("near"), new[1], new[3], err, self.C)
-        st["buf"].append(new)
-        if mem.retro_d and self.overlay:
-            if not st["retro_buf"]:
-                st["retro_pos"] = pos
-            st["retro_buf"].append((h, v_f, real))
+        br = st.get("buf_rag")
+        if br is not None and not st["buf"]:
+            c0 = int(st["pos"]) % self.C
+            L_run = v_f.shape[1]
+            if self.overlay:
+                br[0][:, c0:c0 + L_run] = new[0]
+                if br[1] is not None:
+                    br[1][:, c0:c0 + L_run] = new[1][0].to(br[1].dtype)
+                    br[2][:, c0:c0 + L_run] = new[1][1]
+                else:
+                    br[2][:, c0:c0 + L_run] = new[1]
+                br[3][:, c0:c0 + L_run] = v_f
+                br[4][:, c0:c0 + L_run] = g_f
+                if mem.retro_d:
+                    rb = st.get("retro_buf_rag")
+                    if rb is not None:
+                        rb[0][:, c0:c0 + L_run] = h
+                        rb[1][:, c0:c0 + L_run] = v_f
+                        rb[2][:, c0:c0 + L_run] = real
+        else:
+            st["buf"].append(new)
+            if mem.retro_d and self.overlay:
+                if not st["retro_buf"]:
+                    st["retro_pos"] = pos
+                st["retro_buf"].append((h, v_f, real))
         self._set_key_inplace(mem, st, q[:, -1:], mem.each(code, lambda part: part[:, -1:]))
 
     def read_run(self, q, code, h=None):
@@ -1501,18 +1558,30 @@ class Pending:
         """At a chunk's end: its writes folded into the overlay (one `Overlay.consolidate` step), and a new chunk begun."""
         st = self.st
         if self.overlay:
-            join = lambda parts: torch.cat(parts, 1)
-            kq, kz, v, g = zip(*st["buf"])
-            kz = tuple(map(join, zip(*kz))) if isinstance(kz[0], tuple) else join(kz)
-            kq, v, g = join(kq), join(v), join(g)
-            if self.mem.retro_d and st.get("retro_buf"):
-                hs, vs, rs = zip(*st["retro_buf"])
-                h_c = hs[0] if len(hs) == 1 else torch.cat(hs, 1)
-                v_c = vs[0] if len(vs) == 1 else torch.cat(vs, 1)
-                r_c = rs[0] if len(rs) == 1 else torch.cat(rs, 1)
-                cis_r = rope(st["retro_pos"], h_c.shape[1], self.mem.retro_d, h_c.device, grown=True)
-                retro, st["retro_n"] = self.mem.retro_step(h_c, v_c, r_c, cis_r, st["retro_kv"], st["retro_n"])
-                kq, kz, v, g = self.mem.join_writes((kq, kz, v, g), retro, dim=1)
+            br = st.get("buf_rag")
+            if br is not None and not st["buf"]:
+                kq = br[0]
+                kz = (br[1], br[2]) if br[1] is not None else br[2]
+                v, g = br[3], br[4]
+                if self.mem.retro_d and st.get("retro_buf_rag") is not None:
+                    rb = st["retro_buf_rag"]
+                    h_c, v_c, r_c = rb[0], rb[1], rb[2]
+                    cis_r = rope(int(st["pos"]) - self.C, h_c.shape[1], self.mem.retro_d, h_c.device, grown=True)
+                    retro, st["retro_n"] = self.mem.retro_step(h_c, v_c, r_c, cis_r, st["retro_kv"], st["retro_n"])
+                    kq, kz, v, g = self.mem.join_writes((kq, kz, v, g), retro, dim=1)
+            else:
+                join = lambda parts: torch.cat(parts, 1)
+                kq, kz, v, g = zip(*st["buf"])
+                kz = tuple(map(join, zip(*kz))) if isinstance(kz[0], tuple) else join(kz)
+                kq, v, g = join(kq), join(v), join(g)
+                if self.mem.retro_d and st.get("retro_buf"):
+                    hs, vs, rs = zip(*st["retro_buf"])
+                    h_c = hs[0] if len(hs) == 1 else torch.cat(hs, 1)
+                    v_c = vs[0] if len(vs) == 1 else torch.cat(vs, 1)
+                    r_c = rs[0] if len(rs) == 1 else torch.cat(rs, 1)
+                    cis_r = rope(st["retro_pos"], h_c.shape[1], self.mem.retro_d, h_c.device, grown=True)
+                    retro, st["retro_n"] = self.mem.retro_step(h_c, v_c, r_c, cis_r, st["retro_kv"], st["retro_n"])
+                    kq, kz, v, g = self.mem.join_writes((kq, kz, v, g), retro, dim=1)
             if self.mem.chunk_gamma != 1.0:
                 if not st["dM"].requires_grad:
                     st["dM"].mul_(self.mem.chunk_gamma)
@@ -2106,7 +2175,15 @@ class LexEntOverlay(nn.Module):
             if not st.get("_lex_has_any", False):
                 return x_pre
         else:
-            st["lex_buf"].append((id0, x_pre))
+            lb = st.get("lex_buf_rag")
+            if lb is not None and not st["lex_buf"]:
+                C_loc = lb[0].shape[1]
+                c0 = int(st["pos"]) % C_loc
+                L_cur = id0.shape[1]
+                lb[0][:, c0:c0 + L_cur] = id0
+                lb[1][:, c0:c0 + L_cur] = x_pre
+            else:
+                st["lex_buf"].append((id0, x_pre))
             if not st["lex_has"]:
                 return x_pre
         dM = st["lex_dM"]
@@ -2129,8 +2206,8 @@ class LexEntOverlay(nn.Module):
 
     def read_and_file_graph(self, tok_g, x_pre, lex_buf_rag, dM, lex_has_t, c_g, rag, lex_has_flag, sk_step):
         """CUDA-Graph-safe `read_and_file` for `n == 1` decode: writes `lex_buf_rag` in-place via `vec_write_step`
-        (non-rag list append happens after graph replay) and runs fixed-shape read when `lex_has_flag` is True."""
-        if rag:
+        (for both ragged and non-rag static chunk buffers) and runs fixed-shape read when `lex_has_flag` is True."""
+        if lex_buf_rag is not None:
             sk_step.vec_write_step(lex_buf_rag[0], tok_g, c_g)
             sk_step.vec_write_step(lex_buf_rag[1], x_pre[:, 0], c_g)
         if not lex_has_flag:
@@ -2185,10 +2262,15 @@ class LexEntOverlay(nn.Module):
     def end(self, st):
         """Chunk-end consolidation for streaming `step` / `prefill`: computes `id1` once per chunk, folds previous chunk
         `c-1` (strict `0..c-2` lag), and queues chunk `c` into `lex_pend`, matching `forward` to fp64 precision."""
-        toks, xs = zip(*st["lex_buf"])
-        st["lex_buf"] = []
-        id0 = torch.cat(toks, dim=1)
-        x_chunk = torch.cat(xs, dim=1)
+        lb = st.get("lex_buf_rag")
+        if lb is not None and not st["lex_buf"]:
+            id0 = lb[0].clone()
+            x_chunk = lb[1].clone()
+        else:
+            toks, xs = zip(*st["lex_buf"])
+            st["lex_buf"] = []
+            id0 = torch.cat(toks, dim=1)
+            x_chunk = torch.cat(xs, dim=1)
         id1 = torch.cat((st["lex_prev"].unsqueeze(1), id0[:, :-1]), dim=1)
         if not st["lex_prev"].requires_grad and st["lex_prev"].shape == id0[:, -1].shape:
             st["lex_prev"].copy_(id0[:, -1])

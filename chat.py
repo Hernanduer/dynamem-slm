@@ -12,7 +12,6 @@ Commands:
     /reset, /quit
 """
 import argparse
-from contextlib import nullcontext
 import datetime
 import json
 import os
@@ -93,24 +92,28 @@ def main():
                     help="offline SQLite Wikipedia index for grounded <load> lookups ('' disables)")
     ap.add_argument("--wiki-live", action="store_true",
                     help="opt-in live Wikipedia REST API fallback on local <load> miss (caches into --sets)")
-    ap.add_argument("--bf16", action="store_true",
-                    help="opt-in bf16 autocast on CUDA (native fp32 + bf16 KV cache is faster at B=1 on desktop GPUs)")
+    dtype_grp = ap.add_mutually_exclusive_group()
+    dtype_grp.add_argument("--bf16", action="store_true",
+                           help="run model weights in native bf16 on CUDA (default when CUDA supports bf16; overlay dM/lex_dM stays fp32)")
+    dtype_grp.add_argument("--fp32", action="store_true",
+                           help="run model weights in fp32 on CUDA instead of the default native bf16")
     a = ap.parse_args()
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    use_bf16 = (dev == "cuda" and a.bf16 and torch.cuda.is_bf16_supported())
+    use_bf16 = (dev == "cuda" and not a.fp32 and torch.cuda.is_bf16_supported())
     model, fs, set_dir = load(a.ckpt, dev), DirFS(a.dir), SetDir(a.sets)
     model.requires_grad_(False)
+    if use_bf16:
+        model.bfloat16()
     if dev == "cuda":
-        # Warm Triton decode kernels (1-pass + multi-pass) once at startup so Turn 1 runs at full speed.
-        _w_ac = torch.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else nullcontext()
-        with _w_ac:
-            _wst = model.init_state(1, torch.device(dev))
-            _wt = torch.tensor([[BOS, USER, 65]], dtype=torch.long, device=dev)
-            model.prefill(_wt, _wst, overlay=True)
-            _wasst = torch.tensor([ASST], dtype=torch.long, device=dev)
-            model.step(_wasst, _wst, overlay=True, thr=0.0, pad_thoughts=False)
-            model.step(_wt[:, -1], _wst, overlay=True, thr=0.99, pad_thoughts=False)
-            del _wst, _wt, _wasst
+        # Warm Triton decode kernels (1-pass + multi-pass + guarded greedy pick) once at startup so Turn 1 runs at full speed.
+        _wst = model.init_state(1, torch.device(dev))
+        _wt = torch.tensor([[BOS, USER, 65]], dtype=torch.long, device=dev)
+        model.prefill(_wt, _wst, overlay=True)
+        _wasst = torch.tensor([ASST], dtype=torch.long, device=dev)
+        model.step(_wasst, _wst, overlay=True, thr=0.0, pad_thoughts=False)
+        model.step(_wt[:, -1], _wst, overlay=True, thr=0.99, pad_thoughts=False)
+        model.step(_wt[:, -1], _wst, overlay=True, thr=0.5, pad_thoughts=False, pick=(65, (65,), (BOS,), (), 1.12))
+        del _wst, _wt, _wasst
     wiki_idx = LocalWikiIndex(a.wiki_db) if (a.wiki_db and os.path.isfile(a.wiki_db)) else None
     sets = WikiSetStore(model, set_dir, wiki_index=wiki_idx, live=a.wiki_live) if (wiki_idx is not None or a.wiki_live) else set_dir
 
@@ -146,12 +149,8 @@ def main():
 
     wiki_desc = (f"offline wiki ({len(wiki_idx):,} articles)" + (" + live fallback" if a.wiki_live else "")
                  if wiki_idx is not None else ("live wiki fallback" if a.wiki_live else "local sets only"))
-    print(f"{model.n_params():,} parameters. files in {fs.root}, memory sets in {sets.root} ({wiki_desc}). "
+    print(f"{model.n_params():,} parameters ({'bf16' if use_bf16 else 'fp32'} on {dev}). files in {fs.root}, memory sets in {sets.root} ({wiki_desc}). "
           f"logging to {transcript.path}. /quit to leave.")
-    # Keep a single outer autocast context open across the entire REPL so cached BF16 weight projections
-    # stay alive at fixed addresses across turns (safe with persistent per-state CUDA Graphs).
-    ac_ctx = torch.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else nullcontext()
-    ac_ctx.__enter__()
     try:
         while True:
             try:
@@ -269,7 +268,6 @@ def main():
                     "overlay_norm": round(norm, 4),
                 })
     finally:
-        ac_ctx.__exit__(None, None, None)
         transcript.close()
 
 

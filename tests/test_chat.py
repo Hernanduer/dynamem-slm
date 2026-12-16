@@ -171,3 +171,52 @@ def test_pick_token_prior_ngram_cache_and_degenerate_fallback():
                        no_repeat_ngram=4, no_repeat_prior_ngram=6) == 280
     # Caller's tensor must never be mutated in place
     assert deg[275].item() == 5.0 and deg[280].item() == 2.0
+
+
+def test_chat_defaults_to_native_bf16_on_cuda_with_fp32_opt_out(tmp_path, monkeypatch):
+    """chat.py runs native model.bfloat16() by default on bf16-capable CUDA, with --fp32 opt-out and --bf16 compat."""
+    import pytest
+    if not (torch.cuda.is_available() and torch.cuda.is_bf16_supported()):
+        pytest.skip("CUDA bf16 required")
+    from slm.harness import ingest
+    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir.mkdir()
+    m = SLM(Config(d=64, n_head=2, kv_heads=1, head=32, mlp=128, n_pre=1, n_loop=1, max_loops=2, chunk=8,
+                   dk=32, dv=16, expand=64, active=4, words=32, small_emb=True, retro_bind=16, retro_heads=2, lex_ent=32))
+    save(m, str(ckpt_dir))
+
+    seen = []
+    orig_send = chat.Session.send
+
+    def run_case(extra_args):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(sys, "argv", [
+            "chat.py", str(ckpt_dir / "model.pt"),
+            "--dir", str(tmp_path / "sb"), "--sets", str(tmp_path / "sets"),
+            "--wiki-db", "", "--max-gen", "4", *extra_args,
+        ])
+        inputs = iter(["hello", "/quit"])
+        monkeypatch.setattr("builtins.input", lambda _="": next(inputs))
+
+        def wrapped_send(self, prompt):
+            seen.append((next(self.model.parameters()).dtype, self.state["dM"].dtype, ingest(self.model, "The fox is red.").dtype))
+            return orig_send(self, prompt)
+
+        monkeypatch.setattr(chat.Session, "send", wrapped_send)
+        chat.main()
+
+    run_case([])
+    run_case(["--fp32"])
+    run_case(["--bf16"])
+
+    assert seen == [
+        (torch.bfloat16, torch.float32, torch.float32),
+        (torch.float32, torch.float32, torch.float32),
+        (torch.bfloat16, torch.float32, torch.float32),
+    ]
+    tr_dir = tmp_path / ".slm" / "transcript"
+    s1 = json.loads((tr_dir / "session_1.json").read_text(encoding="utf-8"))
+    s2 = json.loads((tr_dir / "session_2.json").read_text(encoding="utf-8"))
+    s3 = json.loads((tr_dir / "session_3.json").read_text(encoding="utf-8"))
+    assert s1["bf16"] is True and s2["bf16"] is False and s3["bf16"] is True
+

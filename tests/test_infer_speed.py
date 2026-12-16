@@ -739,11 +739,252 @@ def test_cuda_graph_multiturn_zero_recapture():
             assert len(outs["cg"][3]) >= 25
             assert len(set(outs["cg"][3])) == 1, f"CUDA Graph recaptured in steady state (bf16={use_bf16}): {len(set(outs['cg'][3]))} graphs"
             assert outs["ref"][1] == outs["cg"][1] and outs["ref"][2] == outs["cg"][2]
-            tol = 5e-3 if use_bf16 else 5e-4
+            tol = 1e-2 if use_bf16 else 5e-4
             max_d = float((outs["ref"][0] - outs["cg"][0]).abs().max().item())
-            assert max_d < tol, f"multiturn CG mismatch (bf16={use_bf16}): max_d={max_d}"
+            mean_d = float((outs["ref"][0] - outs["cg"][0]).abs().mean().item())
+            assert max_d < tol and mean_d < 1e-3, f"multiturn CG mismatch (bf16={use_bf16}): max_d={max_d} mean_d={mean_d}"
     finally:
         if prev_env is None:
             os.environ.pop("SLM_NO_CUDA_GRAPH", None)
         else:
             os.environ["SLM_NO_CUDA_GRAPH"] = prev_env
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.no_grad()
+def test_native_bf16_small_emb_prefill_step_and_cg_parity():
+    """Native `model.bfloat16()` (no autocast) with `small_emb + untied_vocab + mem_read_heads=2 + mem_pre_loop + near +
+    lex_ent + retro_bind + simple_hc + loopback` must run `prefill`, `step` (1p/natural/8p), and `write_set` cleanly and
+    match `SLM_NO_CUDA_GRAPH=1` across chunk boundaries."""
+    import os
+
+    dev = torch.device("cuda")
+    torch.manual_seed(306)
+    cfg = _full_cfg(
+        d=128, n_head=4, kv_heads=2, mlp=256, n_loop=3,
+        words=64, dw=64, small_emb=True, in_proj=True, untied_vocab=True,
+        mem_read_heads=2, mem_pre_loop=True, near=False,
+        lanes=8, lane_k=4, simple_hc=True,
+        pass_attn=16, pass_attn_heads=4, loopback=True,
+        step_gate=8, step_gate_dx=True, attn_gate=True,
+        point=16, chunk=16, max_loops=4, cap=6, lex_ent=32, retro_bind=16,
+    )
+    m = SLM(cfg).bfloat16().to(dev).eval()
+    m.requires_grad_(False)
+    for pname in ("aimed", "aimed_mid", "aimed_ctx", "mhc_in", "mhc_out", "ares_out", "lb_decay", "lb_pre"):
+        p = getattr(m, pname, None)
+        if p is not None:
+            p.data.normal_(0.0, 0.2)
+
+    assert m.table().dtype == torch.bfloat16
+    assert m.table(read=True).dtype == torch.bfloat16
+
+    # Verify write_set works in native bf16 and keeps fp32 dM by default (`mem.half=False`)
+    sheet = torch.randint(10, 120, (1, 2 * cfg.chunk), device=dev)
+    sheet[0, 0] = BOS
+    dM_sheet = m.write_set(sheet, sweeps=2)
+    assert dM_sheet.dtype == torch.float32 and torch.isfinite(dM_sheet).all()
+
+    seq = torch.randint(10, 120, (1, 44), device=dev)
+    seq[:, 0], seq[:, 1], seq[:, 6] = BOS, USER, ASST
+    prev_env = os.environ.get("SLM_NO_CUDA_GRAPH")
+    try:
+        for thr in (0.0, 0.5, 0.9999):
+            outs = {}
+            for tag, val in (("ref", "1"), ("cg", "0")):
+                os.environ["SLM_NO_CUDA_GRAPH"] = val
+                st = m.init_state(1, dev)
+                assert st["dM"].dtype == torch.float32
+                m.prefill(seq[:, :6], st, overlay=True)
+                lgs = [m.step(seq[:, t], st, overlay=True, thr=thr, pad_thoughts=False).float() for t in range(6, 44)]
+                outs[tag] = (torch.stack(lgs), int(st["passes"].item()), int(st["tokens"].item()), st["dM"].clone())
+            max_d = float((outs["ref"][0] - outs["cg"][0]).abs().max().item())
+            dm_d = float((outs["ref"][3] - outs["cg"][3]).abs().max().item())
+            assert outs["ref"][1] == outs["cg"][1] and outs["ref"][2] == outs["cg"][2], f"thr={thr} pass/tok mismatch"
+            assert max_d < 2e-2 and dm_d < 5e-3, f"native bf16 CG mismatch thr={thr}: logit={max_d} dM={dm_d}"
+        # Also verify native bf16 with `mem_pre_loop=False, near=True`
+        cfg_near = _full_cfg(
+            d=128, n_head=4, kv_heads=2, mlp=256, n_loop=2,
+            words=64, dw=64, small_emb=True, in_proj=True, untied_vocab=True,
+            mem_read_heads=2, mem_pre_loop=False, near=True,
+            lanes=4, lane_k=2, simple_hc=True, pass_attn=16, pass_attn_heads=2, loopback=True,
+            step_gate=8, step_gate_dx=True, attn_gate=True, point=16, chunk=16, max_loops=3, cap=5, lex_ent=32,
+        )
+        m_n = SLM(cfg_near).bfloat16().to(dev).eval()
+        m_n.requires_grad_(False)
+        os.environ["SLM_NO_CUDA_GRAPH"] = "0"
+        st_n = m_n.init_state(1, dev)
+        m_n.prefill(seq[:, :6], st_n, overlay=True)
+        for t in range(6, 28):
+            lg_n = m_n.step(seq[:, t], st_n, overlay=True, thr=0.5, pad_thoughts=False)
+            assert lg_n.dtype == torch.bfloat16 and torch.isfinite(lg_n.float()).all()
+    finally:
+        if prev_env is None:
+            os.environ.pop("SLM_NO_CUDA_GRAPH", None)
+        else:
+            os.environ["SLM_NO_CUDA_GRAPH"] = prev_env
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.no_grad()
+def test_multipass_cuda_graph_exact_parity_all_regimes():
+    """Verify fused `p0_fin`, `p0_all`, per-pass `pr[1..D-1]`, `fin_r[1..D-1]`, static chunk buffers (`buf_rag`),
+    dynamic `thr` switching on the same state, and fallback on thoughts + deep `r >= D` match `SLM_NO_CUDA_GRAPH=1`."""
+    import os
+
+    dev = torch.device("cuda")
+    torch.manual_seed(307)
+    cfg = _full_cfg(
+        d=128, n_head=4, kv_heads=2, mlp=256, n_loop=3,
+        mem_read_heads=2, mem_pre_loop=True, near=False,
+        lanes=8, lane_k=4, simple_hc=True,
+        pass_attn=16, pass_attn_heads=4, loopback=True,
+        step_gate=8, step_gate_dx=True, attn_gate=True,
+        point=16, chunk=16, max_loops=4, cap=7, lex_ent=32, retro_bind=16,
+    )
+    m = SLM(cfg).float().to(dev).eval()
+    m.requires_grad_(False)
+    for pname in ("aimed", "aimed_mid", "aimed_ctx", "mhc_in", "mhc_out", "ares_out", "lb_decay", "lb_pre"):
+        p = getattr(m, pname, None)
+        if p is not None:
+            p.data.normal_(0.0, 0.25)
+
+    # Regime 1: B=1 dynamic thr switches (0.0 -> 0.5 -> 0.9999 -> 0.5) across 2 chunk boundaries (44 tokens)
+    seq1 = torch.randint(10, 120, (1, 44), device=dev)
+    seq1[:, 0], seq1[:, 1], seq1[:, 5] = BOS, USER, ASST
+    thrs = [0.0] * 8 + [0.5] * 10 + [0.9999] * 12 + [0.0] * 4 + [0.5] * 5
+    prev_env = os.environ.get("SLM_NO_CUDA_GRAPH")
+    try:
+        outs = {}
+        for tag, val in (("ref", "1"), ("cg", "0")):
+            os.environ["SLM_NO_CUDA_GRAPH"] = val
+            st = m.init_state(1, dev)
+            m.prefill(seq1[:, :5], st, overlay=True)
+            lgs = [m.step(seq1[:, 5 + k], st, overlay=True, thr=thrs[k], pad_thoughts=False) for k in range(len(thrs))]
+            outs[tag] = (torch.stack(lgs), int(st["passes"].item()), int(st["tokens"].item()), st["dM"].clone(), st.get("_cg"))
+        assert (outs["cg"][4] is not None and outs["cg"][4]["p0_fin_st"] == 2
+                and outs["cg"][4]["p0_st"] == 2 and outs["cg"][4]["p0_all_st"] == 2)
+        assert outs["ref"][1] == outs["cg"][1] and outs["ref"][2] == outs["cg"][2]
+        assert float((outs["ref"][0] - outs["cg"][0]).abs().max().item()) < 5e-4
+        assert float((outs["ref"][3] - outs["cg"][3]).abs().max().item()) < 5e-4
+
+        # Regime 2: active thoughts (`says.bias = +3.0`) + deep `r >= D` (`halt.bias = -4.0`) forcing `p0_all` fallback
+        # into `pr[1..D-1]` + `reread`/`repoint` + eager `r >= D` on B=2!
+        m.halt.bias.data.fill_(-4.0)
+        m.says.bias.data.fill_(3.0)
+        seq2 = torch.randint(10, 120, (2, 22), device=dev)
+        seq2[:, 0], seq2[:, 1], seq2[:, 4] = BOS, USER, ASST
+        outs2 = {}
+        for tag, val in (("ref", "1"), ("cg", "0")):
+            os.environ["SLM_NO_CUDA_GRAPH"] = val
+            st = m.init_state(2, dev)
+            m.prefill(seq2[:, :4], st, overlay=True)
+            lgs, sd_all, am_all = [], [], []
+            for k in range(4, 22):
+                sd, am = [], []
+                thr_k = 0.99 if k % 2 == 0 else 0.5
+                lgs.append(m.step(seq2[:, k], st, overlay=True, thr=thr_k, said=sd, aimed=am, pad_thoughts=False))
+                sd_all.append([t.cpu() for t in sd])
+                am_all.append([t.cpu() for t in am])
+            outs2[tag] = (torch.stack(lgs), int(st["passes"].item()), int(st["tokens"].item()), sd_all, am_all)
+        assert outs2["ref"][1] == outs2["cg"][1] and outs2["ref"][2] == outs2["cg"][2]
+        assert float((outs2["ref"][0] - outs2["cg"][0]).abs().max().item()) < 5e-4
+        for sr, sc in zip(outs2["ref"][3], outs2["cg"][3]):
+            assert len(sr) == len(sc) and all(torch.equal(a, b) for a, b in zip(sr, sc))
+        for ar, ac in zip(outs2["ref"][4], outs2["cg"][4]):
+            assert len(ar) == len(ac) and all(torch.equal(a, b) for a, b in zip(ar, ac))
+    finally:
+        if prev_env is None:
+            os.environ.pop("SLM_NO_CUDA_GRAPH", None)
+        else:
+            os.environ["SLM_NO_CUDA_GRAPH"] = prev_env
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.no_grad()
+def test_harness_single_sync_pick_and_ngram_cache_parity():
+    """Single-sync in-graph Triton guarded greedy pick (`pick=...`) + incremental O(1) n-gram cache in `harness.run()`
+    must match `SLM_NO_CUDA_GRAPH=1` token-for-token across multi-turn `Session.send()` with all interactive guards on,
+    and handle the degenerate all-`-inf` fallback identically."""
+    import os
+    from slm.harness import Session, _cur_ngram_blocked, _pick_token
+    from slm.step_kernel import apply_guards_step
+    from slm.tok import VOCAB
+
+    # 1. Incremental `_cur_ngram_blocked` cache correctness across appends, repeats, shrinks, and reassignments
+    s = Stream(MemFS())
+    s.answer = []
+    for tok_id in [65, 66, 67, 68, 65, 66, 67]:
+        s.answer.append(tok_id)
+        got = _cur_ngram_blocked(s, s.answer, 4, (), VOCAB)
+    assert got == {68}
+    # Repeated call at same length hits cache
+    assert _cur_ngram_blocked(s, s.answer, 4, (), VOCAB) == {68}
+    # Direct reassignment invalidates cleanly
+    s.answer = [65, 66, 67, 69, 65, 66, 67]
+    assert _cur_ngram_blocked(s, s.answer, 4, (), VOCAB) == {69}
+    # Shrink in-place invalidates cleanly
+    s.answer.pop()
+    s.answer.pop()
+    assert _cur_ngram_blocked(s, s.answer, 4, (), VOCAB) is None
+
+    # 2. End-to-end multi-turn Session.send() parity (CG single-sync pick vs eager `_pick_token`)
+    dev = torch.device("cuda")
+    torch.manual_seed(308)
+    cfg = _full_cfg(
+        d=128, n_head=4, kv_heads=2, mlp=256, n_loop=2,
+        lanes=4, lane_k=2, simple_hc=True,
+        pass_attn=16, pass_attn_heads=2, loopback=True,
+        step_gate=8, step_gate_dx=True, attn_gate=True,
+        point=16, chunk=16, max_loops=4, cap=6, lex_ent=32, retro_bind=16,
+    )
+    m = SLM(cfg).float().to(dev).eval()
+    m.requires_grad_(False)
+    prev_env = os.environ.get("SLM_NO_CUDA_GRAPH")
+    try:
+        for thr in (0.5, 0.99):
+            runs = {}
+            for tag, val in (("ref", "1"), ("cg", "0")):
+                os.environ["SLM_NO_CUDA_GRAPH"] = val
+                sess = Session(m, MemFS(), thr=thr, temp=0.0, max_gen=40,
+                               rep_penalty=1.15, rep_window=32, no_repeat_ngram=4, no_repeat_prior_ngram=6)
+                r1, _ = sess.send("hello fox in the woods")
+                a1 = list(sess.stream.answer)
+                r2, _ = sess.send("tell me more about the fox")
+                a2 = list(sess.stream.answer)
+                runs[tag] = (a1, a2, int(sess.state["passes"].item()), sess.state.get("_cg"))
+            assert runs["cg"][3] is not None and runs["cg"][3]["has_pick"] is True
+            assert runs["ref"][0] == runs["cg"][0], f"Turn 1 answer mismatch at thr={thr}"
+            assert runs["ref"][1] == runs["cg"][1], f"Turn 2 answer mismatch at thr={thr}"
+            assert runs["ref"][2] == runs["cg"][2], f"Pass count mismatch at thr={thr}"
+    finally:
+        if prev_env is None:
+            os.environ.pop("SLM_NO_CUDA_GRAPH", None)
+        else:
+            os.environ["SLM_NO_CUDA_GRAPH"] = prev_env
+
+    # 3. Direct Triton `apply_guards_step` parity + saved_dyn restore check
+    V = VOCAB + 32
+    lg_ref = torch.randn(V, device=dev)
+    lg_tri = lg_ref.clone()
+    rep_ids = torch.zeros(256, dtype=torch.long, device=dev)
+    bf_ids = torch.zeros(32, dtype=torch.long, device=dev)
+    bd_ids = torch.zeros(128, dtype=torch.long, device=dev)
+    rep_ids[:3] = torch.tensor([65, 66, 67], device=dev)
+    bf_ids[:2] = torch.tensor([BOS, USER], device=dev)
+    bd_ids[:2] = torch.tensor([66, 70], device=dev)
+    meta = torch.tensor([3, 2, 2], dtype=torch.long, device=dev)
+    rep_pen = torch.tensor(1.25, dtype=torch.float32, device=dev)
+    saved = torch.empty(128, dtype=lg_tri.dtype, device=dev)
+    apply_guards_step(lg_tri, meta, rep_pen, rep_ids, bf_ids, bd_ids, saved)
+
+    for tid in (65, 66, 67):
+        lg_ref[tid] = lg_ref[tid] / 1.25 if lg_ref[tid] > 0 else lg_ref[tid] * 1.25
+    post_rep_66, post_rep_70 = lg_ref[66].item(), lg_ref[70].item()
+    lg_ref[BOS] = float("-inf")
+    lg_ref[USER] = float("-inf")
+    lg_ref[66] = float("-inf")
+    lg_ref[70] = float("-inf")
+    assert torch.allclose(lg_tri[torch.isfinite(lg_ref)], lg_ref[torch.isfinite(lg_ref)], atol=1e-6)
+    assert torch.equal(torch.isfinite(lg_tri), torch.isfinite(lg_ref))
+    assert abs(saved[0].item() - post_rep_66) < 1e-6 and abs(saved[1].item() - post_rep_70) < 1e-6

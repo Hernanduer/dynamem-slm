@@ -499,8 +499,8 @@ def _simple_hc_write_step_kernel(
             tl.store(out_ptr + row * stride_ob + l * stride_os + di, ov.to(out_ptr.dtype.element_ty), mask=mask_d)
     else:
         for l in tl.static_range(S):
-            sv = tl.load(s_ptr + row * stride_sb + l * stride_ss + di, mask=mask_d, other=0.0)
-            tl.store(out_ptr + row * stride_ob + l * stride_os + di, sv, mask=mask_d)
+            sv_old = tl.load(s_ptr + row * stride_sb + l * stride_ss + di, mask=mask_d, other=0.0)
+            tl.store(out_ptr + row * stride_ob + l * stride_os + di, sv_old, mask=mask_d)
 
 
 def simple_hc_write_step(raw_w: torch.Tensor, delta: torch.Tensor, s, mhc_out: torch.Tensor, lane_k: int, on=None, first: bool = False) -> torch.Tensor:
@@ -642,9 +642,9 @@ def _relu2_step_kernel(x_ptr, out_ptr, n_elem, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_elem
-    v = tl.load(x_ptr + offs, mask=mask, other=0.0)
+    v = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     v = tl.maximum(v, 0.0)
-    tl.store(out_ptr + offs, v * v, mask=mask)
+    tl.store(out_ptr + offs, (v * v).to(out_ptr.dtype.element_ty), mask=mask)
 
 
 def relu2_step(x: torch.Tensor) -> torch.Tensor:
@@ -999,7 +999,7 @@ def _kv_fill_1pass_step_kernel(
     kv_ptr, src_ptr, n_ptr,
     stride_kvb, stride_kvp, stride_kvg, stride_kvn,
     stride_sb, stride_sp, stride_sg,
-    N_FILL: tl.constexpr, D_LAST: tl.constexpr, COPY_D: tl.constexpr,
+    P_START: tl.constexpr, N_FILL: tl.constexpr, D_LAST: tl.constexpr, COPY_D: tl.constexpr,
     TWO_HD: tl.constexpr, BLOCK_2HD: tl.constexpr,
 ):
     bi = tl.program_id(0)
@@ -1012,16 +1012,16 @@ def _kv_fill_1pass_step_kernel(
     last_v = tl.zeros((BLOCK_2HD,), dtype=kv_ptr.dtype.element_ty)
     for pi in tl.static_range(N_FILL):
         v = tl.load(base_src + pi * stride_sp, mask=mask, other=0.0).to(kv_ptr.dtype.element_ty)
-        tl.store(base_dst + (pi + 1) * stride_kvp, v, mask=mask)
+        tl.store(base_dst + (P_START + pi) * stride_kvp, v, mask=mask)
         if pi == N_FILL - 1:
             last_v = v
     if COPY_D:
         tl.store(base_dst + D_LAST * stride_kvp, last_v, mask=mask)
 
 
-def kv_fill_1pass_step(kv_blk: torch.Tensor, kv_u: torch.Tensor, n_t: torch.Tensor, copy_d: bool = False):
-    """Graph-safe 1-pass KV fill for `loop[0]`: writes `kv_u (B, D-1, G, 1, 2*HD)` into `kv_blk[:, 1:D, :, n_t]`
-    and optionally copies pass `D-1` to pass `D` (`P > D`)."""
+def kv_fill_1pass_step(kv_blk: torch.Tensor, kv_u: torch.Tensor, n_t: torch.Tensor, copy_d: bool = False, p_start: int = 1):
+    """Graph-safe unfiled KV fill for `loop[0]`: writes `kv_u (B, n_fill, G, 1, 2*HD)` into `kv_blk[:, p_start:p_start+n_fill, :, n_t]`
+    and optionally copies pass `p_start + n_fill - 1` (`D-1`) to pass `D` (`P > D`)."""
     B, n_fill, G, _, TWO_HD = kv_u.shape
     if B == 0 or n_fill == 0:
         return
@@ -1033,7 +1033,7 @@ def kv_fill_1pass_step(kv_blk: torch.Tensor, kv_u: torch.Tensor, n_t: torch.Tens
         kv_blk, src, n_t,
         kv_blk.stride(0), kv_blk.stride(1), kv_blk.stride(2), kv_blk.stride(3),
         src.stride(0), src.stride(1), src.stride(2),
-        N_FILL=n_fill, D_LAST=n_fill + 1, COPY_D=copy_d,
+        P_START=int(p_start), N_FILL=n_fill, D_LAST=int(p_start) + n_fill, COPY_D=copy_d,
         TWO_HD=TWO_HD, BLOCK_2HD=block, num_warps=1,
     )
 
@@ -1042,7 +1042,7 @@ def kv_fill_1pass_step(kv_blk: torch.Tensor, kv_u: torch.Tensor, n_t: torch.Tens
 def _kv_copy_pass0_step_kernel(
     kv_ptr, n_ptr,
     stride_kvb, stride_kvp, stride_kvg, stride_kvn,
-    P: tl.constexpr, TWO_HD: tl.constexpr, BLOCK_2HD: tl.constexpr,
+    SRC_P: tl.constexpr, DST_START: tl.constexpr, P: tl.constexpr, TWO_HD: tl.constexpr, BLOCK_2HD: tl.constexpr,
 ):
     bi = tl.program_id(0)
     gi = tl.program_id(1)
@@ -1050,19 +1050,62 @@ def _kv_copy_pass0_step_kernel(
     offs = tl.arange(0, BLOCK_2HD)
     mask = offs < TWO_HD
     base = kv_ptr + bi * stride_kvb + gi * stride_kvg + slot * stride_kvn + offs
-    v0 = tl.load(base, mask=mask, other=0.0)
-    for pi in tl.static_range(1, P):
+    v0 = tl.load(base + SRC_P * stride_kvp, mask=mask, other=0.0)
+    for pi in tl.static_range(DST_START, P):
         tl.store(base + pi * stride_kvp, v0, mask=mask)
 
 
-def kv_copy_pass0_step(kv_blk: torch.Tensor, n_t: torch.Tensor):
-    """Graph-safe 1-pass KV copy for `loop[1:]` (`loop_mid_kv`): copies pass 0 into passes `1..P-1` at slot `n_t`."""
+def kv_copy_pass0_step(kv_blk: torch.Tensor, n_t: torch.Tensor, src_p: int = 0, dst_start: int = 1):
+    """Graph-safe KV pass copy: copies pass `src_p` into passes `dst_start..P-1` at slot `n_t`."""
     B, P, G, _, TWO_HD = kv_blk.shape
-    if B == 0 or P <= 1:
+    if B == 0 or P <= dst_start:
         return
     block = triton.next_power_of_2(max(TWO_HD, 16))
     _kv_copy_pass0_step_kernel[(B, G)](
         kv_blk, n_t,
         kv_blk.stride(0), kv_blk.stride(1), kv_blk.stride(2), kv_blk.stride(3),
-        P=P, TWO_HD=TWO_HD, BLOCK_2HD=block, num_warps=1,
+        SRC_P=int(src_p), DST_START=int(dst_start), P=P, TWO_HD=TWO_HD, BLOCK_2HD=block, num_warps=1,
+    )
+
+
+@triton.jit
+def _apply_guards_step_kernel(
+    logits_ptr, meta_ptr, rep_pen_ptr, rep_ids_ptr, ban_fixed_ptr, ban_dyn_ptr, saved_dyn_ptr,
+    MAX_REP: tl.constexpr, MAX_BF: tl.constexpr, MAX_BD: tl.constexpr,
+):
+    """Graph-safe single-block in-place decoding guards for `B == 1` greedy decode:
+    applies `rep_penalty` to `rep_ids[:n_rep]`, sets `ban_fixed[:n_bf]` to `-inf`, saves & sets `ban_dyn[:n_bd]` to `-inf`."""
+    n_rep = tl.load(meta_ptr + 0)
+    n_bf = tl.load(meta_ptr + 1)
+    n_bd = tl.load(meta_ptr + 2)
+    rep_pen = tl.load(rep_pen_ptr).to(tl.float32)
+
+    ri = tl.arange(0, MAX_REP)
+    m_r = ri < n_rep
+    r_tid = tl.load(rep_ids_ptr + ri, mask=m_r, other=0)
+    rv = tl.load(logits_ptr + r_tid, mask=m_r, other=0.0).to(tl.float32)
+    rv_adj = tl.where(rv > 0.0, rv / rep_pen, rv * rep_pen)
+    tl.store(logits_ptr + r_tid, rv_adj.to(logits_ptr.dtype.element_ty), mask=m_r)
+
+    bfi = tl.arange(0, MAX_BF)
+    m_bf = bfi < n_bf
+    bf_tid = tl.load(ban_fixed_ptr + bfi, mask=m_bf, other=0)
+    tl.store(logits_ptr + bf_tid, tl.full((MAX_BF,), float("-inf"), dtype=logits_ptr.dtype.element_ty), mask=m_bf)
+
+    bdi = tl.arange(0, MAX_BD)
+    m_bd = bdi < n_bd
+    bd_tid = tl.load(ban_dyn_ptr + bdi, mask=m_bd, other=0)
+    old_bd = tl.load(logits_ptr + bd_tid, mask=m_bd, other=0.0)
+    tl.store(saved_dyn_ptr + bdi, old_bd, mask=m_bd)
+    tl.store(logits_ptr + bd_tid, tl.full((MAX_BD,), float("-inf"), dtype=logits_ptr.dtype.element_ty), mask=m_bd)
+
+
+def apply_guards_step(logits_1d: torch.Tensor, meta: torch.Tensor, rep_pen: torch.Tensor,
+                      rep_ids: torch.Tensor, ban_fixed: torch.Tensor, ban_dyn: torch.Tensor,
+                      saved_dyn: torch.Tensor):
+    """Apply `rep_penalty` + fixed/dynamic `-inf` bans in-place on 1D `logits_1d (V,)` in 1 CUDA-Graph-safe launch."""
+    _apply_guards_step_kernel[(1,)](
+        logits_1d, meta, rep_pen, rep_ids, ban_fixed, ban_dyn, saved_dyn,
+        MAX_REP=rep_ids.shape[0], MAX_BF=ban_fixed.shape[0], MAX_BD=ban_dyn.shape[0],
+        num_warps=4,
     )

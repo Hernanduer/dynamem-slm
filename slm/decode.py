@@ -6,6 +6,7 @@ Extracted mechanically from `slm/model.py` as a stateless `DecodeMixin` (`class 
   `given_now`, `given_run`, `stop_cut`, `_opens`, `_arange`, `_add_stat`, `_TURN`, `_RESULT`) dynamically
   through `sys.modules["slm.model"]` so there is no import cycle and test patches on `slm.model` apply transparently.
 """
+import ctypes
 import os
 import sys
 
@@ -27,20 +28,34 @@ class DecodeMixin:
     """Stateless inference/decode methods mixed into `SLM` (`init_state`, `step`, `prefill`, CUDA-graph step)."""
 
     def init_state(self, B, device):
+        w_dt = self.emb.weight.dtype
+        dm_dt = w_dt if self.mem.half else torch.promote_types(w_dt, torch.float32)
         return {
             "pos": 0,                                   # tokens consumed
             **Window.fresh(len(self.pre) + len(self.loop) + self.c.coda),  # the window's entries (slm/cache.py)
-            **Pending.fresh(self.c, B, device, self.emb.weight.dtype),  # the memory's: the overlay, the key before, the chunk's writes (slm/memory.py)
-            **(self.lex_ent.fresh(B, device, self.emb.weight.dtype) if self.c.lex_ent else {}),
+            **Pending.fresh(self.c, B, device, w_dt, dm_dtype=dm_dt),  # the memory's: the overlay, the key before, the chunk's writes (slm/memory.py)
+            **(self.lex_ent.fresh(B, device, w_dt) if self.c.lex_ent else {}),
             "passes": torch.zeros((), dtype=torch.long, device=device),  # loop passes spent on real tokens, for reporting
             "tokens": torch.zeros((), dtype=torch.long, device=device),  # real (non-padding) tokens consumed
         }
 
     @staticmethod
+    def _set_p0_src(cg, src_name, p0_d):
+        cg["p0_cur"] = p0_d
+        cg["p0_src_st"] = cg[f"{src_name}_st"]
+        if cg["p0_src"] != src_name:
+            cg["p0_src"] = src_name
+            cg["fin_st"] = 0
+            cg["coda_st"] = 0
+            for i in range(len(cg["pr_st"])):
+                cg["pr_st"][i] = 0
+                cg["fin_r_st"][i] = 0
+
+    @staticmethod
     def _cg_run_stage(cg, name, fn):
         """3-stage non-destructive CUDA Graph lifecycle:
         0 -> side-stream warmup (executes real step, 0 rollback)
-        1 -> capture graph (no execution/mutation) + immediate replay
+        1 -> capture graph (no execution/mutation) + immediate replay (gated on `p0_src_st == 2` for downstream stages)
         2 -> direct graph replay"""
         st_key = f"{name}_st"
         g_key = f"{name}_g"
@@ -49,7 +64,7 @@ class DecodeMixin:
         if stage == 2:
             cg[g_key].replay()
             return cg[o_key]
-        if stage == 0:
+        if stage == 0 or (name not in ("p0", "p0_fin", "p0_all") and cg["p0_src_st"] < 2):
             s = cg["stream"]
             cur = torch.cuda.current_stream(cg["dev"])
             s.wait_stream(cur)
@@ -57,7 +72,8 @@ class DecodeMixin:
                 out = fn(cg)
             cur.wait_stream(s)
             cg[o_key] = out
-            cg[st_key] = 1
+            if stage == 0:
+                cg[st_key] = 1
             return out
         import gc
         gc_was = gc.isenabled()
@@ -76,7 +92,139 @@ class DecodeMixin:
         g.replay()
         return out
 
-    def _get_step_cg(self, tok, st, win, pend, overlay, bare, table, sk_step):
+    @staticmethod
+    def _cg_run_indexed(cg, prefix, idx, fn):
+        """3-stage CUDA Graph lifecycle for per-pass (`pr[r]`, `fin_r[r]`) stages sharing `cg['pool']`."""
+        sts, gs, outs = cg[f"{prefix}_st"], cg[f"{prefix}_g"], cg[f"{prefix}_out"]
+        stage = sts[idx]
+        if stage == 2:
+            gs[idx].replay()
+            return outs[idx]
+        if stage == 0 or cg["p0_src_st"] < 2:
+            s = cg["stream"]
+            cur = torch.cuda.current_stream(cg["dev"])
+            s.wait_stream(cur)
+            with torch.cuda.stream(s):
+                out = fn(cg)
+            cur.wait_stream(s)
+            outs[idx] = out
+            if stage == 0:
+                sts[idx] = 1
+            return out
+        import gc
+        gc_was = gc.isenabled()
+        if gc_was:
+            gc.disable()
+        try:
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=cg["pool"]):
+                out = fn(cg)
+        finally:
+            if gc_was:
+                gc.enable()
+        gs[idx] = g
+        outs[idx] = out
+        sts[idx] = 2
+        g.replay()
+        return out
+
+    def _ensure_static_chunk_bufs(self, st, B, C, dev, overlay, bare, table):
+        """Lazily allocate static `(B, C, ...)` chunk ring buffers for non-rag CUDA Graph states (flushing any
+        prior `prefill`/eager list entries once) so `run_p0` writes in-place with zero per-token `.clone()` calls."""
+        c = self.c
+        if overlay and not bare and st.get("buf_rag") is None:
+            kq_k, kz_k = st["key"][0], st["key"][1]
+            v_dt = self.mem.v.weight.dtype
+            g_dt = torch.promote_types(v_dt, torch.float32)
+            if isinstance(kz_k, tuple):
+                br = (
+                    kq_k.new_zeros(B, C, kq_k.shape[-1]),
+                    kz_k[0].new_zeros(B, C, kz_k[0].shape[-1]),
+                    kz_k[1].new_zeros(B, C, kz_k[1].shape[-1]),
+                    torch.zeros(B, C, self.mem.dv, dtype=v_dt, device=dev),
+                    torch.zeros(B, C, 1, dtype=g_dt, device=dev),
+                )
+            else:
+                br = (
+                    kq_k.new_zeros(B, C, kq_k.shape[-1]),
+                    None,
+                    kz_k.new_zeros(B, C, kz_k.shape[-1]),
+                    torch.zeros(B, C, self.mem.dv, dtype=v_dt, device=dev),
+                    torch.zeros(B, C, 1, dtype=g_dt, device=dev),
+                )
+            if st.get("buf"):
+                join = lambda parts: torch.cat(parts, 1)
+                kq_l, kz_l, v_l, g_l = zip(*st["buf"])
+                kq_c, v_c, g_c = join(kq_l), join(v_l), join(g_l)
+                cl = kq_c.shape[1]
+                br[0][:, :cl] = kq_c
+                if br[1] is not None:
+                    br[1][:, :cl] = join([z[0].to(br[1].dtype) for z in kz_l])
+                    br[2][:, :cl] = join([z[1] for z in kz_l])
+                else:
+                    br[2][:, :cl] = join(kz_l)
+                br[3][:, :cl] = v_c
+                br[4][:, :cl] = g_c
+                st["buf"] = []
+            st["buf_rag"] = br
+            if self.mem.retro_d and st.get("retro_buf_rag") is None:
+                rb = (
+                    torch.zeros(B, C, c.d, dtype=self.mem.q.weight.dtype, device=dev),
+                    torch.zeros(B, C, self.mem.dv, dtype=v_dt, device=dev),
+                    torch.zeros(B, C, dtype=torch.bool, device=dev),
+                )
+                if st.get("retro_buf"):
+                    hs, vs, rs = zip(*st["retro_buf"])
+                    hc = hs[0] if len(hs) == 1 else torch.cat(hs, 1)
+                    vc = vs[0] if len(vs) == 1 else torch.cat(vs, 1)
+                    rc = rs[0] if len(rs) == 1 else torch.cat(rs, 1)
+                    cl = hc.shape[1]
+                    rb[0][:, :cl] = hc
+                    rb[1][:, :cl] = vc
+                    rb[2][:, :cl] = rc
+                    st["retro_buf"] = []
+                    st["retro_pos"] = None
+                st["retro_buf_rag"] = rb
+        if c.lex_ent and overlay and st.get("lex_buf_rag") is None:
+            lb = (
+                torch.full((B, C), PAD, dtype=torch.long, device=dev),
+                torch.zeros(B, C, c.d, dtype=table.dtype, device=dev),
+            )
+            if st.get("lex_buf"):
+                ts_l, xs_l = zip(*st["lex_buf"])
+                tc = ts_l[0] if len(ts_l) == 1 else torch.cat(ts_l, 1)
+                xc = xs_l[0] if len(xs_l) == 1 else torch.cat(xs_l, 1)
+                cl = tc.shape[1]
+                lb[0][:, :cl] = tc
+                lb[1][:, :cl] = xc
+                st["lex_buf"] = []
+            st["lex_buf_rag"] = lb
+
+    @staticmethod
+    def _advance_pos(self_m, st, win, pend, pos_b, pos_cpu, overlay, dev):
+        C = self_m.c.chunk
+        if win.rag:
+            st["pos"] = pos_b + 1
+            pos_cpu = [p + 1 for p in pos_cpu]
+            st["_pos_cpu"] = pos_cpu
+            done_c = [i for i, p in enumerate(pos_cpu) if p % C == 0]
+            if done_c:
+                done_t = torch.tensor(done_c, dtype=torch.long, device=dev)
+                pend.end_rows(done_c, done_t)
+                if self_m.c.lex_ent and overlay:
+                    self_m.lex_ent.end_rows(st, done_t)
+                slide_c = [i for i in done_c if pos_cpu[i] >= 2 * C]
+                if slide_c:
+                    win.slide_rows(torch.tensor(slide_c, dtype=torch.long, device=dev))
+        else:
+            st["pos"] += 1
+            if st["pos"] % C == 0:
+                pend.end()
+                if self_m.c.lex_ent and overlay:
+                    self_m.lex_ent.end(st)
+                win.slide()
+
+    def _get_step_cg(self, tok, st, win, pend, overlay, bare, table, sk_step, has_pick=False):
         """Return (or lazily initialize) the per-state CUDA Graph bundle for `SLM.step()`, or None if ineligible."""
         if os.environ.get("SLM_NO_CUDA_GRAPH") == "1":
             return None
@@ -114,12 +262,14 @@ class DecodeMixin:
         B, C, D, top = len(tok), c.chunk, c.max_loops, c.top
         first = len(self.pre)
         dev = tok.device
+        if not win.rag:
+            self._ensure_static_chunk_bufs(st, B, C, dev, overlay, bare, table)
         max_pos = max(st["_pos_cpu"]) if win.rag else int(st["pos"])
         rope_tbl = rope(0, max(16384, max_pos + 1), c.hd, dev, grown=True)
         tbl_read = self.table(read=True)
         qkva_ptrs = tuple(
             blk._qkva_weight().data_ptr()
-            for grp in (self.pre, self.loop, self.coda)
+            for grp in (self.pre, self.loop, self.coda if c.coda else ())
             for blk in grp
             if blk.agate is not None
         )
@@ -133,9 +283,12 @@ class DecodeMixin:
         dm_zero_flag = bool(pend.dm_zero)
         near_on = bool(c.near and overlay)
         has_each = "each" in st
+        br_cur = st.get("buf_rag") if (overlay and not bare) else None
+        rb_cur = st.get("retro_buf_rag") if (overlay and not bare and self.mem.retro_d) else None
+        lb_cur = st.get("lex_buf_rag") if (c.lex_ent and overlay) else None
 
         key = (
-            B, win.rag, bool(win.sparse_mid), bool(overlay), bool(bare), dm_zero_flag, near_on, lex_has_flag,
+            B, win.rag, bool(win.sparse_mid), bool(overlay), bool(bare), dm_zero_flag, near_on, lex_has_flag, bool(has_pick),
             table.dtype, table.data_ptr(), tbl_read.data_ptr(), ac_on, ac_dt,
             rope_tbl.data_ptr(),
             tuple(k.data_ptr() for k in kv),
@@ -145,7 +298,9 @@ class DecodeMixin:
             st["spot"].data_ptr() if c.point else 0,
             tuple(cb.data_ptr() for cb in st["canon"]) if c.pre_canon else (),
             st["near"][0].data_ptr() if near_on else 0,
-            st["buf_rag"][0].data_ptr() if (win.rag and overlay and not bare) else 0,
+            br_cur[0].data_ptr() if br_cur is not None else 0,
+            rb_cur[0].data_ptr() if rb_cur is not None else 0,
+            lb_cur[0].data_ptr() if lb_cur is not None else 0,
             st["lex_dM"].data_ptr() if (c.lex_ent and overlay) else 0,
             st["turn"].data_ptr() if c.fed_once else 0,
             st["res"].data_ptr() if c.fed_once else 0,
@@ -170,20 +325,88 @@ class DecodeMixin:
                 _keep_t = torch.zeros(1, device=dev)
             cg_pools[pool_key] = (shared_pool, shared_stream, g_keep, _keep_t)
         shared_pool, shared_stream = cg_pools[pool_key][0], cg_pools[pool_key][1]
+        if win.rag:
+            meta_cpu = meta_gpu = meta_arr = meta_evs = meta_used = None
+            tok_t = torch.empty((B,), dtype=torch.long, device=dev)
+            pos_t = torch.empty((B,), dtype=torch.long, device=dev)
+            n_t = torch.empty((B,), dtype=torch.long, device=dev)
+            c_t = torch.empty((B,), dtype=torch.long, device=dev)
+            pick_gmeta = pick_rep_ids = pick_bf_ids = pick_bd_ids = pick_rep_pen = pick_saved = None
+        elif has_pick and B == 1:
+            # Pack [tok, pos, n, c, n_rep, n_bf, n_bd, rep_ids[256], ban_fixed[32], ban_dyn[128]] into ONE pinned H2D buffer
+            # (always synchronized on `pick_pack.tolist()` before `step()` returns -> race-free with 1 slot).
+            meta_cpu = torch.zeros((423,), dtype=torch.long, pin_memory=True)
+            meta_gpu = torch.zeros((423,), dtype=torch.long, device=dev)
+            meta_arr = (ctypes.c_int64 * 423).from_address(meta_cpu.data_ptr())
+            meta_evs = meta_used = None
+            tok_t, pos_t, n_t, c_t = meta_gpu[0:1], meta_gpu[1:2], meta_gpu[2:3], meta_gpu[3:4]
+            pick_gmeta = meta_gpu[4:7]
+            pick_rep_ids = meta_gpu[7:263]
+            pick_bf_ids = meta_gpu[263:295]
+            pick_bd_ids = meta_gpu[295:423]
+            pick_rep_pen = torch.ones((), dtype=torch.float32, device=dev)
+            pick_saved = torch.empty((128,), dtype=table.dtype, device=dev)
+        else:
+            # 16-slot pinned ring with per-slot CUDA Events: 0-stall & 100% race-free even when `thr == 0.0` runs async!
+            meta_cpu = torch.empty((16, 3, B), dtype=torch.long, pin_memory=True)
+            meta_gpu = torch.empty((3, B), dtype=torch.long, device=dev)
+            meta_arr = tuple((ctypes.c_int64 * 3).from_address(meta_cpu[s].data_ptr()) for s in range(16)) if B == 1 else None
+            meta_evs = [torch.cuda.Event() for _ in range(16)]
+            meta_used = [False] * 16
+            tok_t = torch.empty((B,), dtype=torch.long, device=dev)
+            pos_t, n_t, c_t = meta_gpu[0], meta_gpu[1], meta_gpu[2]
+            pick_gmeta = pick_rep_ids = pick_bf_ids = pick_bd_ids = pick_rep_pen = pick_saved = None
+        has_pr = bool(D > 1 and not win.sparse_mid)
+        pr_x_t = torch.empty((B, 1, c.d), dtype=table.dtype, device=dev) if has_pr else None
+        pr_lanes_t = torch.empty((B, 1, c.lanes - 1, c.d), dtype=table.dtype, device=dev) if (has_pr and c.lanes > 1) else None
+        if has_pr and (c.pass_attn or c.infiloop):
+            ph_h = 1 if c.infiloop else self.PASS_HIST
+            ph_w = (c.d + c.pass_attn_heads) if c.infiloop else (c.d + c.pass_attn)
+            pr_phist_t = torch.empty((B, 1, ph_h, ph_w), dtype=table.dtype, device=dev)
+        else:
+            pr_phist_t = None
+        pr_ymid_t = (
+            [torch.empty((B, 1, c.d), dtype=table.dtype, device=dev) for _ in range(max(0, len(self.loop) - 1))]
+            if (has_pr and c.loop_mid_kv and len(self.loop) > 1)
+            else None
+        )
         cg = {
             "key": key,
             "dev": dev,
             "pool": shared_pool,
             "stream": shared_stream,
-            "tok": torch.empty((B,), dtype=torch.long, device=dev),
-            "pos": torch.empty((B,), dtype=torch.long, device=dev),
-            "n": torch.empty((B,), dtype=torch.long, device=dev),
-            "c": torch.empty((B,), dtype=torch.long, device=dev),
+            "tok": tok_t,
+            "pos": pos_t,
+            "n": n_t,
+            "c": c_t,
+            "meta_cpu": meta_cpu,
+            "meta_gpu": meta_gpu,
+            "meta_arr": meta_arr,
+            "meta_evs": meta_evs,
+            "meta_used": meta_used,
+            "meta_slot": 0,
+            "has_pick": bool(pick_gmeta is not None),
+            "pick_rep_pen": pick_rep_pen,
+            "pick_last_rep": None,
+            "pick_last_bf": None,
+            "pick_bd_ids": pick_bd_ids,
+            "pick_saved": pick_saved,
             "cut": torch.empty((B, 1), dtype=torch.float32, device=dev),
+            "last_thr": None,
             "x_coda": None,
+            "has_pr": has_pr,
+            "pr_x": pr_x_t,
+            "pr_lanes": pr_lanes_t,
+            "pr_phist": pr_phist_t,
+            "pr_ymid": pr_ymid_t,
+            "p0_src": None, "p0_src_st": 0, "p0_cur": None,
             "p0_st": 0, "p0_g": None, "p0_out": None,
+            "p0_fin_st": 0, "p0_fin_g": None, "p0_fin_out": None,
+            "p0_all_st": 0, "p0_all_g": None, "p0_all_out": None,
             "fin_st": 0, "fin_g": None, "fin_out": None,
             "coda_st": 0, "coda_g": None, "coda_out": None,
+            "pr_st": [0] * D, "pr_g": [None] * D, "pr_out": [None] * D,
+            "fin_r_st": [0] * D, "fin_r_g": [None] * D, "fin_r_out": [None] * D,
             "need_say_chk": bool(c.feed and 0 < top - 1 and not (0 >= D - 1 and top > D and (not c.silent_on or 0 >= D - 1 + c.silent_on))),
         }
 
@@ -200,9 +423,9 @@ class DecodeMixin:
         dM_t = st["dM"]
         key_t = st["key"]
         near_t = st["near"] if near_on else None
-        br_t = st["buf_rag"] if (is_rag and overlay and not bare) else None
-        rb_t = st["retro_buf_rag"] if (is_rag and overlay and not bare and self.mem.retro_d) else None
-        lex_buf_rag_t = st["lex_buf_rag"] if (c.lex_ent and overlay and is_rag) else None
+        br_t = br_cur
+        rb_t = rb_cur
+        lex_buf_rag_t = lb_cur
         lex_dM_t = st["lex_dM"] if (c.lex_ent and overlay) else None
         lex_has_t = st["lex_has"] if (c.lex_ent and overlay and is_rag) else None
 
@@ -221,7 +444,6 @@ class DecodeMixin:
                     x, v0 = blk.step(x, cis_g, None, keep_v=True, canon_buf=cbuf, step_kv=skv_pre)
                 else:
                     x = blk.step(x, cis_g, None, v0=v0, canon_buf=cbuf, step_kv=skv_pre)
-            x_pre_raw = x
             if c.lex_ent and overlay:
                 x = self.lex_ent.read_and_file_graph(tok_g, x, lex_buf_rag_t, lex_dM_t, lex_has_t, c_g, is_rag, lex_has_flag, sk_step)
             x_pre = x
@@ -250,16 +472,13 @@ class DecodeMixin:
             begin = x if xa is None else x + xa
             y = begin + self.passes[0]
             weigh_out = None
-            prev_buf = None
             def _p0_mem(yin):
-                nonlocal weigh_out, prev_buf
+                nonlocal weigh_out
                 h_m, q_m, code_m = self.mem.query_heads(yin) if self.mem.read_h > 1 else self.mem.query(yin)
                 q_w = q_m[..., 0, :] if self.mem.read_h > 1 else q_m
                 c_w = self.mem.each(code_m, lambda part: part[..., 0, :]) if self.mem.read_h > 1 else code_m
                 v_f, g_f = self.mem.record(h_m, real)
                 kq_p, kz_p = key_t[0], key_t[1]
-                if not is_rag:
-                    prev_buf = (kq_p.clone(), kz_p[0].clone(), kz_p[1].clone(), v_f, g_f, h_m)
                 near_arg = None
                 if near_on:
                     idx_k, val_k, g_k, err_k, bins_k = near_t[0], near_t[1], near_t[2], near_t[3], near_t[4]
@@ -292,13 +511,16 @@ class DecodeMixin:
                     sk_step.vec_write_step(near_t[2], wide(g_f[:, 0]), c_g)
                     sk_step.vec_write_step(near_t[3], wide(err[:, 0]), c_g)
                     near_t[4].scatter_add_(1, idx_n[:, 0].long(), wide(val_n[:, 0]) * wide(g_f[:, 0]))
-                if is_rag and overlay:
+                if br_t is not None:
                     sk_step.vec_write_step(br_t[0], kq_p[:, 0], c_g)
-                    sk_step.vec_write_step(br_t[1], kz_p[0][:, 0].to(br_t[1].dtype), c_g)
-                    sk_step.vec_write_step(br_t[2], kz_p[1][:, 0], c_g)
+                    if br_t[1] is not None:
+                        sk_step.vec_write_step(br_t[1], kz_p[0][:, 0].to(br_t[1].dtype), c_g)
+                        sk_step.vec_write_step(br_t[2], kz_p[1][:, 0], c_g)
+                    else:
+                        sk_step.vec_write_step(br_t[2], kz_p[:, 0], c_g)
                     sk_step.vec_write_step(br_t[3], v_f[:, 0], c_g)
                     sk_step.vec_write_step(br_t[4], g_f[:, 0], c_g)
-                    if self.mem.retro_d:
+                    if rb_t is not None:
                         sk_step.vec_write_step(rb_t[0], h_m[:, 0], c_g)
                         sk_step.vec_write_step(rb_t[1], v_f[:, 0], c_g)
                         sk_step.vec_write_step(rb_t[2], real[:, 0], c_g)
@@ -318,12 +540,15 @@ class DecodeMixin:
                 y = blk.step(y, cis_g, None, v0=v0, step_kv=skv_loop)
                 if y_mid_list is not None and i < len(self.loop) - 1:
                     y_mid_list.append(y)
+                    if pr_ymid_t is not None:
+                        pr_ymid_t[i].copy_(y)
 
             x_new = y if (bare or c.mem_pre_loop) else _p0_mem(y)
+            if pr_x_t is not None:
+                pr_x_t.copy_(x_new)
 
             h = self.norm(x_new)
             stop = self._halt(h, x_new, x_pre)
-            must_say = (0 >= D - 1 and top > D and (not c.silent_on or 0 >= D - 1 + c.silent_on))
             need_say_chk = cg_d["need_say_chk"]
             gate = self.says(h) if (c.feed and ((0 >= D - 1 and top > D) or need_say_chk)) else None
             if 0 >= D - 1 and top > D:
@@ -334,15 +559,13 @@ class DecodeMixin:
                 active = active & ~once
             flags = torch.cat((active[:, 0], ((gate[..., 0] > 0) & active).any().view(1))) if need_say_chk else active[:, 0]
             return {
-                "x": x_new, "x_pre": x_pre, "x_pre_raw": x_pre_raw, "xa": xa, "v0": v0,
-                "cis": cis_g, "begin": begin, "h": h, "gate": gate, "real": real,
+                "x": x_new, "x_pre": x_pre, "xa": xa, "v0": v0,
+                "cis": cis_g, "begin": begin, "h": h, "gate": gate, "real": real, "real_sum": real_sum,
                 "active": active, "flags": flags, "y_mid": y_mid_list,
-                "weigh": weigh_out, "prev_buf": prev_buf,
+                "weigh": weigh_out,
             }
 
-        def run_fin(cg_d):
-            p0 = cg_d["p0_out"]
-            x_f, xa_f, v0_f, cis_g, n_g = p0["x"], p0["xa"], p0["v0"], p0["cis"], cg_d["n"]
+        def _fin_body(x_f, xa_f, v0_f, cis_g, n_g):
             P = kv[first].shape[1]
             if D > 1 and P > 1:
                 p_hi = min(P, D)
@@ -369,8 +592,146 @@ class DecodeMixin:
                     xc = blk.step(xc, cis_g, None, step_kv=skv_coda)
             return F.linear(self.norm(xc), table)[:, 0]
 
+        use_pick_g = bool(pick_gmeta is not None)
+
+        def _pick_on_logits(logits):
+            sk_step.apply_guards_step(logits[0], pick_gmeta, pick_rep_pen, pick_rep_ids, pick_bf_ids, pick_bd_ids, pick_saved)
+            mv, mi = logits[0].max(-1)
+            return mi.view(1), torch.isfinite(mv).to(torch.long).view(1)
+
+        def run_fin(cg_d):
+            p0 = cg_d["p0_cur"]
+            logits = _fin_body(p0["x"], p0["xa"], p0["v0"], p0["cis"], cg_d["n"])
+            if use_pick_g:
+                mi, ok = _pick_on_logits(logits)
+                return logits, torch.cat((mi, ok))
+            return logits
+
+        def run_p0_fin(cg_d):
+            """Single fused 1-pass CUDA Graph (`p0` + speculative `fin`): 1 graph launch & 0 mid-step sync bubble.
+            Speculative KV writes at slot `n_g` for passes `1..P-1` and `coda` are 100% overwritten on multi-pass fallback."""
+            p0 = run_p0(cg_d)
+            logits = _fin_body(p0["x"], p0["xa"], p0["v0"], p0["cis"], cg_d["n"])
+            p0["logits"] = logits
+            if use_pick_g:
+                mi, ok = _pick_on_logits(logits)
+                p0["pick_pack"] = torch.cat((p0["flags"].to(torch.long), mi, ok))
+            return p0
+
+        def run_p0_all(cg_d):
+            """Single fused all-D CUDA Graph (`p0` + masked passes `1..D-1` + pass-D fill + `coda` + LM head).
+            1 graph launch & 1 2-bool D2H guard check for all D passes; falls back cleanly to `pr[1..]` / `r>=D`
+            from untouched `p0` outputs if any thought fires or any stream continues past D."""
+            p0 = run_p0(cg_d)
+            x = p0["x"]
+            xa_f, v0_f, cis_g = p0["xa"], p0["v0"], p0["cis"]
+            real_g = p0["real"]
+            n_g, cut_g = cg_d["n"], cg_d["cut"]
+            active = p0["active"]
+            # Check pass-0 thought trigger (only active streams)
+            any_say_ever = ((p0["gate"][..., 0] > 0) & active).any() if (c.feed and p0["gate"] is not None) else torch.zeros((), dtype=torch.bool, device=dev)
+            if 0 >= D - 1 and top > D and (not c.silent_on or 0 >= D - 1 + c.silent_on):
+                any_say_ever = any_say_ever | active.any()
+            lanes_cur = self._mhc_write(p0["h"], x - p0["begin"], None, first=True) if c.lanes > 1 else None
+            phist_cur = (
+                self._phist_init(p0["x_pre"], p0["h"], delta0=(x - p0["begin"]) if c.loopback else None)
+                if (c.pass_attn or c.infiloop)
+                else None
+            )
+            y_mid_cur = list(p0["y_mid"]) if p0["y_mid"] is not None else None
+            extra_passes = torch.zeros((), dtype=torch.long, device=dev)
+            extra_each = torch.zeros((B,), dtype=torch.long, device=dev) if has_each else None
+            r_lim = min(D, top)
+            for r_idx in range(1, r_lim):
+                on = active[..., None]
+                x_prev = x
+                begin = x if xa_f is None else x + xa_f
+                hn_in = self.norm(x) if (lanes_cur is not None or phist_cur is not None or c.step_gate) else None
+                if lanes_cur is not None:
+                    begin = begin + torch.where(on, self._mhc_read(hn_in, lanes_cur), 0)
+                if phist_cur is not None:
+                    hm_r = None if r_idx >= self.PASS_HIST - 1 else self._phist_mask(r_idx, dev)
+                    begin = begin + torch.where(on, self._ares_read(hn_in, phist_cur, hm_r), 0)
+                y = begin + self.passes[r_idx]
+                if c.mem_pre_loop and not bare:
+                    y_m = _pr_mem_read(y, p0)
+                    y = torch.where(on, y_m, y)
+                for i, blk in enumerate(self.loop):
+                    kv_pass = kv[first + i][:, r_idx]
+                    def skv_loop_a(new, _kv=kv_pass):
+                        sk_step.kv_write_step(_kv, new, n_g)
+                        return _kv, n_g, None, W_static
+                    out = blk.step(y, cis_g, None, v0=v0_f, step_kv=skv_loop_a)
+                    if y_mid_cur is not None and i < len(y_mid_cur):
+                        y = torch.where(on, out, y_mid_cur[i])
+                        y_mid_cur[i] = y
+                    else:
+                        y = torch.where(on, out, y)
+                if c.mem_pre_loop or bare:
+                    x_new = y
+                else:
+                    x_new = _pr_mem_read(y, p0)
+                if c.step_gate:
+                    x_new = self._step_gate_apply(hn_in, x_new, x_prev)
+                x = torch.where(on, x_new, x_prev)
+                h = self.norm(x)
+                stop = self._halt(h, x, x_prev)
+                act_real = active & real_g
+                extra_passes = extra_passes + act_real.sum()
+                if has_each:
+                    extra_each = extra_each + act_real[:, 0]
+                must_say_r = (r_idx >= D - 1 and top > D and (not c.silent_on or r_idx >= D - 1 + c.silent_on))
+                need_say_r = bool(c.feed and r_idx < top - 1 and not must_say_r)
+                gate = self.says(h) if (c.feed and ((r_idx >= D - 1 and top > D) or need_say_r)) else None
+                if r_idx >= D - 1 and top > D:
+                    active = active & self.onward(h, stop, cut_g, r=r_idx, gate=gate) & real_g
+                else:
+                    active = active & ~(stop > cut_g)
+                if r_idx < r_lim - 1:
+                    if c.feed and gate is not None:
+                        any_say_ever = any_say_ever | ((gate[..., 0] > 0) & active).any()
+                    if lanes_cur is not None:
+                        lanes_cur = self._mhc_write(h, x_new - begin, lanes_cur, on=on[..., 0])
+                    if phist_cur is not None:
+                        phist_cur = self._phist_push(phist_cur, h, on, delta=(x_new - begin) if c.loopback else None)
+            still_deep = active.any() if (top > D) else torch.zeros((), dtype=torch.bool, device=dev)
+            ok = ~(any_say_ever | still_deep)
+            # Commit extra pass stats ONLY when fast path is accepted (0 rollback if fallback runs!)
+            pass_cnt.add_(torch.where(ok, extra_passes, 0))
+            if has_each:
+                each_t[:, 0].add_(torch.where(ok, extra_each, 0))
+            # Fill pass D (slot D) when P > D
+            P = kv[first].shape[1]
+            if P > D:
+                base_x = x if xa_f is None else x + xa_f
+                rest_d = base_x + self.passes[D - 1]
+                for i, blk in enumerate(self.loop):
+                    kv_blk = kv[first + i]
+                    if c.loop_mid_kv and i > 0:
+                        sk_step.kv_copy_pass0_step(kv_blk, n_g, src_p=D - 1, dst_start=D)
+                    else:
+                        kv_d = blk.kv(rest_d, cis_g, v0=v0_f)
+                        sk_step.kv_write_step(kv_blk[:, D], kv_d, n_g)
+            xc = x
+            if c.coda:
+                coda_base = first + len(self.loop)
+                for b, blk in enumerate(self.coda, coda_base):
+                    kv_pass = kv[b][:, 0]
+                    def skv_coda_a(new, _kv=kv_pass):
+                        sk_step.kv_write_step(_kv, new, n_g)
+                        return _kv, n_g, None, W_static
+                    xc = blk.step(xc, cis_g, None, step_kv=skv_coda_a)
+            logits_all = F.linear(self.norm(xc), table)[:, 0]
+            p0["logits"] = logits_all
+            all_fl = torch.stack((any_say_ever, still_deep))
+            p0["all_flags"] = all_fl
+            if use_pick_g:
+                mi, ok = _pick_on_logits(logits_all)
+                p0["all_pick_pack"] = torch.cat((all_fl.to(torch.long), mi, ok))
+            return p0
+
         def run_coda(cg_d):
-            p0 = cg_d["p0_out"]
+            p0 = cg_d["p0_cur"]
             xc, cis_g, n_g = cg_d["x_coda"], p0["cis"], cg_d["n"]
             if c.coda:
                 coda_base = first + len(self.loop)
@@ -382,14 +743,172 @@ class DecodeMixin:
                     xc = blk.step(xc, cis_g, None, step_kv=skv_coda)
             return F.linear(self.norm(xc), table)[:, 0]
 
+        def _pr_mem_read(yin, p0_d):
+            if bare or (dm_zero_flag and (not near_on) and (not self.mem.slow)):
+                return yin
+            shut = self._read_gate(yin) if c.mem_gate else None
+            h_m, q_m, code_m = self.mem.query_heads(yin) if self.mem.read_h > 1 else self.mem.query(yin)
+            near_arg = ((near_t[0], near_t[1]), p0_d["weigh"], near_t[3]) if near_on else None
+            if self.mem.read_h > 1 and code_m[0].ndim == 4:
+                if dm_zero_flag:
+                    parts = (
+                        [self.mem.nearby_now_heads(code_m, *near_arg)]
+                        if near_arg is not None
+                        else [q_m.new_zeros(*q_m.shape[:-1], dM_t.shape[-1], dtype=dM_t.dtype)]
+                    )
+                    got = self.mem.out_heads(q_m, parts)
+                else:
+                    parts = [self.mem.recall_heads(code_m, dM_t)]
+                    if near_arg is not None:
+                        parts.append(self.mem.nearby_now_heads(code_m, *near_arg))
+                    got = self.mem.out_heads(q_m, parts)
+            else:
+                if near_arg is None:
+                    got = self.mem.read(q_m, code_m, dM_t)
+                else:
+                    parts = ([] if dm_zero_flag else [self.mem.recall(code_m, dM_t)]) + [self.mem.nearby_now(code_m, *near_arg)]
+                    got = self.mem.out(q_m, parts)
+            if shut is not None:
+                got = got * shut
+            return yin + got.to(yin.dtype)
+
+        def _make_run_pr(r_idx):
+            hm_r = None if (not (c.pass_attn or c.infiloop) or r_idx >= self.PASS_HIST - 1) else self._phist_mask(r_idx, dev)
+            must_say_r = (r_idx >= D - 1 and top > D and (not c.silent_on or r_idx >= D - 1 + c.silent_on))
+            need_say_chk_r = bool(c.feed and r_idx < top - 1 and not must_say_r)
+
+            def run_pr(cg_d):
+                p0 = cg_d["p0_cur"]
+                x = pr_x_t
+                x_prev = x
+                xa_f, v0_f, cis_g = p0["xa"], p0["v0"], p0["cis"]
+                real_g, real_sum = p0["real"], p0["real_sum"]
+                n_g, cut_g = cg_d["n"], cg_d["cut"]
+                if r_idx == 1:
+                    lanes_cur = self._mhc_write(p0["h"], p0["x"] - p0["begin"], None, first=True) if c.lanes > 1 else None
+                    phist_cur = (
+                        self._phist_init(p0["x_pre"], p0["h"], delta0=(p0["x"] - p0["begin"]) if c.loopback else None)
+                        if (c.pass_attn or c.infiloop)
+                        else None
+                    )
+                else:
+                    lanes_cur = pr_lanes_t
+                    phist_cur = pr_phist_t
+                begin = x if xa_f is None else x + xa_f
+                hn_in = self.norm(x) if (lanes_cur is not None or phist_cur is not None or c.step_gate) else None
+                if lanes_cur is not None:
+                    begin = begin + self._mhc_read(hn_in, lanes_cur)
+                if phist_cur is not None:
+                    begin = begin + self._ares_read(hn_in, phist_cur, hm_r)
+                y = begin + self.passes[r_idx]
+                if c.mem_pre_loop and not bare:
+                    y = _pr_mem_read(y, p0)
+                for i, blk in enumerate(self.loop):
+                    kv_pass = kv[first + i][:, r_idx]
+                    def skv_loop_r(new, _kv=kv_pass):
+                        sk_step.kv_write_step(_kv, new, n_g)
+                        return _kv, n_g, None, W_static
+                    y = blk.step(y, cis_g, None, v0=v0_f, step_kv=skv_loop_r)
+                    if pr_ymid_t is not None and i < len(self.loop) - 1:
+                        pr_ymid_t[i].copy_(y)
+                x_new = y if (c.mem_pre_loop or bare) else _pr_mem_read(y, p0)
+                if c.step_gate:
+                    x_new = self._step_gate_apply(hn_in, x_new, x_prev)
+                h = self.norm(x_new)
+                stop = self._halt(h, x_new, x_prev)
+                gate = self.says(h) if (c.feed and ((r_idx >= D - 1 and top > D) or need_say_chk_r)) else None
+                pass_cnt.add_(real_sum)
+                if has_each:
+                    each_t[:, 0].add_(real_g[:, 0])
+                if r_idx >= D - 1 and top > D:
+                    active = self.onward(h, stop, cut_g, r=r_idx, gate=gate) & real_g
+                else:
+                    active = ~(stop > cut_g)
+                flags = torch.cat((active[:, 0], ((gate[..., 0] > 0) & active).any().view(1))) if need_say_chk_r else active[:, 0]
+                if r_idx < top - 1:
+                    if lanes_cur is not None:
+                        pr_lanes_t.copy_(self._mhc_write(h, x_new - begin, lanes_cur))
+                    if phist_cur is not None:
+                        pr_phist_t.copy_(self._phist_push(phist_cur, h, delta=(x_new - begin) if c.loopback else None))
+                pr_x_t.copy_(x_new)
+                return {"h": h, "gate": gate, "active": active, "flags": flags}
+
+            return run_pr, must_say_r, need_say_chk_r
+
+        def _make_run_fin_r(last_r):
+            def run_fin_r(cg_d):
+                p0 = cg_d["p0_cur"]
+                x_f, xa_f, v0_f, cis_g, n_g = pr_x_t, p0["xa"], p0["v0"], p0["cis"], cg_d["n"]
+                P = kv[first].shape[1]
+                p_start = last_r + 1
+                if P > p_start:
+                    p_hi = min(P, D)
+                    base_x = x_f if xa_f is None else x_f + xa_f
+                    if p_start < p_hi:
+                        left_u = _m()._arange(p_start, p_hi, dev)
+                        rest = (base_x[:, None] + self.passes[left_u][None, :, None]).flatten(0, 1)
+                        v0_r = None if v0_f is None else v0_f[:, None].expand(-1, len(left_u), -1, -1, -1).flatten(0, 1)
+                        cis_u = cis_g.repeat_interleave(len(left_u), dim=0)
+                        for i, blk in enumerate(self.loop):
+                            kv_blk = kv[first + i]
+                            if c.loop_mid_kv and i > 0:
+                                sk_step.kv_copy_pass0_step(kv_blk, n_g, src_p=last_r, dst_start=p_start)
+                            else:
+                                kv_u = blk.kv(rest, cis_u, v0=v0_r).unflatten(0, (B, len(left_u)))
+                                sk_step.kv_fill_1pass_step(kv_blk, kv_u, n_g, copy_d=(P > D), p_start=p_start)
+                    elif P > D:
+                        # All D passes ran (`last_r == D - 1`): pass D uses post-pass-(D-1) x for loop[0] (and non-mid loop[1:])
+                        # and copies pass D - 1 -> D for `loop_mid_kv` loop[1:], matching eager lines 948-972 identically!
+                        rest_d = base_x + self.passes[D - 1]
+                        for i, blk in enumerate(self.loop):
+                            kv_blk = kv[first + i]
+                            if c.loop_mid_kv and i > 0:
+                                sk_step.kv_copy_pass0_step(kv_blk, n_g, src_p=D - 1, dst_start=D)
+                            else:
+                                kv_d = blk.kv(rest_d, cis_g, v0=v0_f)
+                                sk_step.kv_write_step(kv_blk[:, D], kv_d, n_g)
+                xc = x_f
+                if c.coda:
+                    coda_base = first + len(self.loop)
+                    for b, blk in enumerate(self.coda, coda_base):
+                        kv_pass = kv[b][:, 0]
+                        def skv_coda(new, _kv=kv_pass):
+                            sk_step.kv_write_step(_kv, new, n_g)
+                            return _kv, n_g, None, W_static
+                        xc = blk.step(xc, cis_g, None, step_kv=skv_coda)
+                logits_r = F.linear(self.norm(xc), table)[:, 0]
+                if use_pick_g:
+                    mi, ok = _pick_on_logits(logits_r)
+                    return logits_r, torch.cat((mi, ok))
+                return logits_r
+
+            return run_fin_r
+
         cg["run_p0"] = run_p0
+        cg["run_p0_fin"] = run_p0_fin
+        cg["run_p0_all"] = run_p0_all
         cg["run_fin"] = run_fin
         cg["run_coda"] = run_coda
+        if has_pr:
+            run_pr_list = [None] * D
+            must_say_list = [False] * D
+            need_say_list = [False] * D
+            run_fin_r_list = [None] * D
+            for r_i in range(1, D):
+                fn_r, ms_r, ns_r = _make_run_pr(r_i)
+                run_pr_list[r_i] = fn_r
+                must_say_list[r_i] = ms_r
+                need_say_list[r_i] = ns_r
+                run_fin_r_list[r_i] = _make_run_fin_r(r_i)
+            cg["run_pr"] = run_pr_list
+            cg["pr_must_say"] = must_say_list
+            cg["pr_need_say"] = need_say_list
+            cg["run_fin_r"] = run_fin_r_list
         st["_cg"] = cg
         return cg
 
     @torch.no_grad()
-    def step(self, tok, st, overlay=True, thr=0.5, said=None, aimed=None, head=True, pad_thoughts=True):
+    def step(self, tok, st, overlay=True, thr=0.5, said=None, aimed=None, head=True, pad_thoughts=True, reuse_logits=False, pick=None):
         """Inference: feed one token per stream (B,), get next-token logits (B, V). thr: float or (B,).
         said: a list that collects, per pass, the thoughts read back, (B, 1, slots) with -1 for none.
         aimed: the same for the places pointed at: (B, 1, 2) first and last position in the conversation.
@@ -420,150 +939,395 @@ class DecodeMixin:
         bare = not overlay and not self.mem.slow  # no overlay and no trained M: every read of the memory is zero, and nothing is written
         heard, shown = len(said or ()), len(aimed or ())
         pos_b, pos_cpu = (st["pos"], st["_pos_cpu"]) if win.rag else (None, None)
+        use_pick = bool(pick is not None and B == 1 and not win.rag and head is True)
         cg = (
-            self._get_step_cg(tok, st, win, pend, overlay, bare, table, sk_step)
+            self._get_step_cg(tok, st, win, pend, overlay, bare, table, sk_step, has_pick=use_pick)
             if (use_fast_kv and head is not False)
             else None
         )
         cg_coda = None
         if cg is not None:
-            cg["tok"].copy_(tok)
-            if win.rag:
-                cg["pos"].copy_(pos_b)
-                cg["n"].copy_(win.n)
-                cg["c"].copy_(pend.c_b)
+            if cg["has_pick"]:
+                tok_i, rep_ids, ban_fixed, ban_dyn, rep_pen = pick
+                arr = cg["meta_arr"]
+                pos_i = st["pos"]
+                arr[0] = tok_i
+                arr[1] = pos_i
+                arr[2] = win.n
+                arr[3] = pos_i % C
+                n_rep = len(rep_ids)
+                n_bf = len(ban_fixed)
+                n_bd = len(ban_dyn)
+                arr[4] = n_rep
+                arr[5] = n_bf
+                arr[6] = n_bd
+                for idx_k, tid_k in enumerate(rep_ids):
+                    arr[7 + idx_k] = tid_k
+                if cg["pick_last_bf"] != ban_fixed:
+                    for idx_k, tid_k in enumerate(ban_fixed):
+                        arr[263 + idx_k] = tid_k
+                    cg["pick_last_bf"] = ban_fixed
+                for idx_k, tid_k in enumerate(ban_dyn):
+                    arr[295 + idx_k] = tid_k
+                cg["meta_gpu"].copy_(cg["meta_cpu"], non_blocking=True)
+                if cg["pick_last_rep"] != rep_pen:
+                    cg["pick_rep_pen"].fill_(float(rep_pen))
+                    cg["pick_last_rep"] = rep_pen
             else:
-                cg["pos"].fill_(st["pos"])
-                cg["n"].fill_(win.n)
-                cg["c"].fill_(st["pos"] % C)
-            cg["cut"].copy_(_m().stop_cut(thr, tok.device).reshape(-1, 1).expand(B, 1))
-            p0 = self._cg_run_stage(cg, "p0", cg["run_p0"])
-            fl = p0["flags"].tolist()
-            if cg["need_say_chk"]:
-                any_say = bool(fl[-1])
-                k_lst = fl[:-1]
-            else:
-                any_say = True
-                k_lst = fl
-            if not win.rag:
-                if c.lex_ent and overlay:
-                    st["lex_buf"].append((tok.unsqueeze(1), p0["x_pre_raw"].clone()))
-                if not bare:
-                    kq_p, kzi_p, kzv_p, v_f, g_f, h_m = p0["prev_buf"]
-                    st["buf"].append((kq_p.clone(), (kzi_p.clone(), kzv_p.clone()), v_f.clone(), g_f.clone()))
-                    if self.mem.retro_d and overlay:
-                        if not st["retro_buf"]:
-                            st["retro_pos"] = st["pos"]
-                        st["retro_buf"].append((h_m.clone(), v_f.clone(), p0["real"].clone()))
-                    if c.near and overlay:
-                        st["near"][5] += 1
-            n_go = sum(k_lst)
-            if n_go == 0:
-                if pad_thoughts:
-                    if c.feed and 0 < top - 1:
-                        if said is not None:
-                            said.append(torch.full((B, 1, c.slots), -1, device=tok.device))
-                        if c.point and aimed is not None:
-                            aimed.append(torch.full((B, 1, 2), -1, device=tok.device))
-                    for got, had in ((said, heard), (aimed, shown)):
-                        if got is not None and len(got) > had:
-                            got += [got[-1].new_full(got[-1].shape, -1)] * (top - 1 - (len(got) - had))
-                logits_cg = self._cg_run_stage(cg, "fin", cg["run_fin"])
+                if tok is not cg["tok"]:
+                    cg["tok"].copy_(tok)
                 if win.rag:
-                    st["pos"] = pos_b + 1
-                    pos_cpu = [p + 1 for p in pos_cpu]
-                    st["_pos_cpu"] = pos_cpu
-                    done_c = [i for i, p in enumerate(pos_cpu) if p % C == 0]
-                    if done_c:
-                        done_t = torch.tensor(done_c, dtype=torch.long, device=tok.device)
-                        pend.end_rows(done_c, done_t)
-                        if c.lex_ent and overlay:
-                            self.lex_ent.end_rows(st, done_t)
-                        slide_c = [i for i in done_c if pos_cpu[i] >= 2 * C]
-                        if slide_c:
-                            win.slide_rows(torch.tensor(slide_c, dtype=torch.long, device=tok.device))
+                    cg["pos"].copy_(pos_b)
+                    cg["n"].copy_(win.n)
+                    cg["c"].copy_(pend.c_b)
                 else:
-                    st["pos"] += 1
-                    if st["pos"] % C == 0:
-                        pend.end()
-                        if c.lex_ent and overlay:
-                            self.lex_ent.end(st)
-                        win.slide()
-                return logits_cg.index_select(0, head) if isinstance(head, torch.Tensor) else logits_cg.clone()
+                    slot = cg["meta_slot"]
+                    cg["meta_slot"] = (slot + 1) & 15
+                    if cg["meta_used"][slot]:
+                        cg["meta_evs"][slot].synchronize()
+                    pos_i = st["pos"]
+                    arrs = cg["meta_arr"]
+                    if arrs is not None:
+                        arr = arrs[slot]
+                        arr[0] = pos_i
+                        arr[1] = win.n
+                        arr[2] = pos_i % C
+                    else:
+                        mc = cg["meta_cpu"][slot]
+                        mc[0].fill_(pos_i)
+                        mc[1].fill_(win.n)
+                        mc[2].fill_(pos_i % C)
+                    cg["meta_gpu"].copy_(cg["meta_cpu"][slot], non_blocking=True)
+                    cg["meta_evs"][slot].record()
+                    cg["meta_used"][slot] = True
 
-            # Multi-pass handoff (n_go > 0): pass r = 0 already ran inside Graph A; continue from r = 1!
+            def _ret_pick(logits_t, mi_val, ok_val):
+                if ok_val:
+                    return None, int(mi_val)
+                # Degenerate all--inf fallback: restore dynamic bans in-place so harness can replay sequential guards
+                n_bd_r = len(pick[3])
+                if n_bd_r:
+                    logits_t[0].index_copy_(0, cg["pick_bd_ids"][:n_bd_r], cg["pick_saved"][:n_bd_r])
+                return logits_t, -2
+
+            if isinstance(thr, (int, float)):
+                thr_f = float(thr)
+                if cg["last_thr"] != thr_f:
+                    cg["cut"].copy_(_m().stop_cut(thr_f, tok.device).reshape(1, 1).expand(B, 1))
+                    cg["last_thr"] = thr_f
+            else:
+                thr_f = None
+                cg["last_thr"] = None
+                cg["cut"].copy_(_m().stop_cut(thr, tok.device).reshape(-1, 1).expand(B, 1))
+
+            # Single-launch fused graph dispatch:
+            # - `thr == 0.0`: 1 launch (`p0_fin`), 0 D2H syncs (1 sync if `pick` reads token ID).
+            # - `0 < thr < 0.85` with `has_pick` (`Session.send()`): 1 launch (`p0_fin`) + 1 combined D2H sync!
+            # - `0 < thr < 0.85` without `has_pick` (raw `step()`): `p0` -> sync -> async `fin` so `fin` overlaps next step!
+            # - `thr >= 0.85` (with `has_pr`): 1 launch (`p0_all` runs all D passes + coda + head), 1 D2H guard+pick sync!
+            use_p0_fin = (thr_f is not None and (thr_f == 0.0 or (thr_f < 0.85 and cg["has_pick"])))
+            use_p0_all = (thr_f is not None and thr_f >= 0.85 and cg["has_pr"] and top > 1)
+            if use_p0_fin:
+                p0 = self._cg_run_stage(cg, "p0_fin", cg["run_p0_fin"])
+                if not win.rag and not bare and c.near and overlay:
+                    st["near"][5] += 1
+                if thr_f == 0.0:
+                    if pad_thoughts:
+                        if c.feed and 0 < top - 1:
+                            if said is not None:
+                                said.append(torch.full((B, 1, c.slots), -1, device=tok.device))
+                            if c.point and aimed is not None:
+                                aimed.append(torch.full((B, 1, 2), -1, device=tok.device))
+                        for got, had in ((said, heard), (aimed, shown)):
+                            if got is not None and len(got) > had:
+                                got += [got[-1].new_full(got[-1].shape, -1)] * (top - 1 - (len(got) - had))
+                    logits_cg = p0["logits"]
+                    self._advance_pos(self, st, win, pend, pos_b, pos_cpu, overlay, tok.device)
+                    if cg["has_pick"]:
+                        pk = p0["pick_pack"].tolist()
+                        return _ret_pick(logits_cg, pk[-2], pk[-1])
+                    if isinstance(head, torch.Tensor):
+                        return logits_cg.index_select(0, head)
+                    return logits_cg if reuse_logits else logits_cg.clone()
+                if cg["has_pick"]:
+                    pk = p0["pick_pack"].tolist()
+                    fl = pk[:-2]
+                    pk_mi, pk_ok = pk[-2], pk[-1]
+                else:
+                    fl = p0["flags"].tolist()
+                if cg["need_say_chk"]:
+                    any_say = bool(fl[-1])
+                    k_lst = fl[:-1]
+                else:
+                    any_say = True
+                    k_lst = fl
+                n_go = sum(k_lst)
+                if n_go == 0:
+                    if pad_thoughts:
+                        if c.feed and 0 < top - 1:
+                            if said is not None:
+                                said.append(torch.full((B, 1, c.slots), -1, device=tok.device))
+                            if c.point and aimed is not None:
+                                aimed.append(torch.full((B, 1, 2), -1, device=tok.device))
+                        for got, had in ((said, heard), (aimed, shown)):
+                            if got is not None and len(got) > had:
+                                got += [got[-1].new_full(got[-1].shape, -1)] * (top - 1 - (len(got) - had))
+                    logits_cg = p0["logits"]
+                    self._advance_pos(self, st, win, pend, pos_b, pos_cpu, overlay, tok.device)
+                    if cg["has_pick"]:
+                        return _ret_pick(logits_cg, pk_mi, pk_ok)
+                    if isinstance(head, torch.Tensor):
+                        return logits_cg.index_select(0, head)
+                    return logits_cg if reuse_logits else logits_cg.clone()
+                # Rare multi-pass fallback from `p0_fin`: publish `p0` outputs so downstream `pr`/`coda` graphs read them!
+                self._set_p0_src(cg, "p0_fin", p0)
+            elif use_p0_all:
+                p0 = self._cg_run_stage(cg, "p0_all", cg["run_p0_all"])
+                if not win.rag and not bare and c.near and overlay:
+                    st["near"][5] += 1
+                if cg["has_pick"]:
+                    ap = p0["all_pick_pack"].tolist()
+                    af = ap[:2]
+                    ap_mi, ap_ok = ap[2], ap[3]
+                else:
+                    af = p0["all_flags"].tolist()
+                if not af[0] and not af[1]:
+                    if pad_thoughts:
+                        if c.feed and 0 < top - 1:
+                            if said is not None:
+                                said.append(torch.full((B, 1, c.slots), -1, device=tok.device))
+                            if c.point and aimed is not None:
+                                aimed.append(torch.full((B, 1, 2), -1, device=tok.device))
+                        for got, had in ((said, heard), (aimed, shown)):
+                            if got is not None and len(got) > had:
+                                got += [got[-1].new_full(got[-1].shape, -1)] * (top - 1 - (len(got) - had))
+                    logits_cg = p0["logits"]
+                    self._advance_pos(self, st, win, pend, pos_b, pos_cpu, overlay, tok.device)
+                    if cg["has_pick"]:
+                        return _ret_pick(logits_cg, ap_mi, ap_ok)
+                    if isinstance(head, torch.Tensor):
+                        return logits_cg.index_select(0, head)
+                    return logits_cg if reuse_logits else logits_cg.clone()
+                # Rare fallback (`any_say_ever` or `still_deep`): replay from untouched pass-0 outputs `p0`!
+                self._set_p0_src(cg, "p0_all", p0)
+                fl = p0["flags"].tolist()
+                if cg["need_say_chk"]:
+                    any_say = bool(fl[-1])
+                    k_lst = fl[:-1]
+                else:
+                    any_say = True
+                    k_lst = fl
+                n_go = sum(k_lst)
+                if n_go == 0:
+                    fin_res = self._cg_run_stage(cg, "fin", cg["run_fin"])
+                    self._advance_pos(self, st, win, pend, pos_b, pos_cpu, overlay, tok.device)
+                    if cg["has_pick"]:
+                        logits_cg, pk = fin_res[0], fin_res[1].tolist()
+                        return _ret_pick(logits_cg, pk[0], pk[1])
+                    logits_cg = fin_res
+                    if isinstance(head, torch.Tensor):
+                        return logits_cg.index_select(0, head)
+                    return logits_cg if reuse_logits else logits_cg.clone()
+            else:
+                p0 = self._cg_run_stage(cg, "p0", cg["run_p0"])
+                self._set_p0_src(cg, "p0", p0)
+                fl = p0["flags"].tolist()
+                if cg["need_say_chk"]:
+                    any_say = bool(fl[-1])
+                    k_lst = fl[:-1]
+                else:
+                    any_say = True
+                    k_lst = fl
+                if not win.rag and not bare and c.near and overlay:
+                    st["near"][5] += 1
+                n_go = sum(k_lst)
+                if n_go == 0:
+                    if pad_thoughts:
+                        if c.feed and 0 < top - 1:
+                            if said is not None:
+                                said.append(torch.full((B, 1, c.slots), -1, device=tok.device))
+                            if c.point and aimed is not None:
+                                aimed.append(torch.full((B, 1, 2), -1, device=tok.device))
+                        for got, had in ((said, heard), (aimed, shown)):
+                            if got is not None and len(got) > had:
+                                got += [got[-1].new_full(got[-1].shape, -1)] * (top - 1 - (len(got) - had))
+                    fin_res = self._cg_run_stage(cg, "fin", cg["run_fin"])
+                    self._advance_pos(self, st, win, pend, pos_b, pos_cpu, overlay, tok.device)
+                    if cg["has_pick"]:
+                        logits_cg, pk = fin_res[0], fin_res[1].tolist()
+                        return _ret_pick(logits_cg, pk[0], pk[1])
+                    logits_cg = fin_res
+                    if isinstance(head, torch.Tensor):
+                        return logits_cg.index_select(0, head)
+                    return logits_cg if reuse_logits else logits_cg.clone()
+
+            # Multi-pass handoff (n_go > 0): pass r = 0 already ran inside Graph A!
             cg_coda = cg
             attn_mask = None
-            x = p0["x"].clone()
-            x_pre = p0["x_pre"]
-            xa = p0["xa"]
-            v0 = p0["v0"]
-            cis = p0["cis"] if win.rag else p0["cis"][0]
-            begin = p0["begin"]
-            h = p0["h"]
-            gate = p0["gate"]
-            real = p0["real"]
-            active = p0["active"].clone()
-            cut = _m().stop_cut(thr, tok.device).reshape(-1, 1)
-            y_mid = [t.clone() for t in p0["y_mid"]] if p0["y_mid"] is not None else None
-            win.filed.fill_(1)
-            if c.near and overlay and not bare:
-                kept = st["near"]
-                pend.near = ((kept[0], kept[1]), p0["weigh"], kept[3])
-            if c.point:
-                place, keys = st["place"][:, :win.W], st["spot"][:, :win.W]
-                origin = ((pos_b - win.n)[:, None, None]) if win.rag else (st["pos"] - win.n)
-                place_cs = None
-                kn_full = None
-                kn_ready = False
-            feeds = self.feeds() if c.feed else None
+            place = keys = origin = place_cs = kn_full = None
+            kn_ready = False
+            feeds = None
             vis_prev = vis_cnt = None
-            w_idx_vis = _m()._arange(0, 2 * C, tok.device)[None, :] if (c.point and c.point_vis) else None
-            lanes = None
-            phist = None
-            going = k_lst if n_go == B else torch.tensor([idx_k for idx_k, v_k in enumerate(k_lst) if v_k], dtype=torch.long, device=tok.device)
-            if 0 < top - 1 and (c.lanes > 1 or c.pass_attn or c.infiloop):
-                if c.lanes > 1:
-                    lanes = self._mhc_write(h, x - begin, None, first=True)
-                if c.pass_attn or c.infiloop:
-                    phist = self._phist_init(x_pre, h, delta0=(x - begin) if c.loopback else None)
-            must_say0 = (0 >= D - 1 and top > D and (not c.silent_on or 0 >= D - 1 + c.silent_on))
-            if c.feed and 0 < top - 1:
-                if gate is None:
-                    gate = self.says(h)
-                if (not must_say0) and not any_say:
+            w_idx_vis = None
+
+            def _apply_cg_thoughts(h_cur, gate_cur, act_cur, must_say_cur, any_say_cur, x_dst):
+                nonlocal place, keys, origin, place_cs, kn_full, kn_ready, feeds, vis_prev, vis_cnt, w_idx_vis
+                if gate_cur is None:
+                    gate_cur = self.says(h_cur)
+                if (not must_say_cur) and not any_say_cur:
+                    if vis_prev is not None:
+                        vis_prev.zero_()
                     if said is not None:
                         said.append(torch.full((B, 1, c.slots), -1, device=tok.device))
                     if c.point and aimed is not None:
                         aimed.append(torch.full((B, 1, 2), -1, device=tok.device))
-                else:
-                    x = x + self.reread(h, table, active, said=said, feeds=feeds, gate=gate)
-                    if c.point:
-                        own = []
-                        if not kn_ready:
-                            kn_full = self._spots_kn_full(keys)
-                            kn_ready = True
-                        if c.point_mid and place_cs is None:
-                            place_cs = self._place_cs(place)
-                        x = x + self.repoint(h, place, keys, active, aimed=own, here=win.n, place_cs=place_cs, gate=gate, kn_full=kn_full, vis_step=None)
+                    return
+                if feeds is None:
+                    feeds = self.feeds()
+                x_dst.add_(self.reread(h_cur, table, act_cur, said=said, feeds=feeds, gate=gate_cur))
+                if c.point:
+                    if place is None:
+                        place, keys = st["place"][:, :win.W], st["spot"][:, :win.W]
+                        origin = ((pos_b - win.n)[:, None, None]) if win.rag else (st["pos"] - win.n)
                         if c.point_vis:
+                            w_idx_vis = _m()._arange(0, 2 * C, tok.device)[None, :]
+                    own = []
+                    if not kn_ready:
+                        kn_full = self._spots_kn_full(keys)
+                        kn_ready = True
+                    if c.point_mid and place_cs is None:
+                        place_cs = self._place_cs(place)
+                    vis_step = None
+                    if c.point_vis and vis_cnt is not None:
+                        if use_fast_kv and 2 * C <= 2048:
+                            vis_step = sk_step.vis_pack_step(vis_prev, vis_cnt, None)
+                        else:
+                            vis_step = torch.stack((vis_prev, (0.5 * vis_cnt).clamp(max=1.0)), 1)
+                    x_dst.add_(self.repoint(h_cur, place, keys, act_cur, aimed=own, here=win.n, place_cs=place_cs, gate=gate_cur, kn_full=kn_full, vis_step=vis_step))
+                    if c.point_vis:
+                        if vis_prev is None:
                             vis_prev = torch.zeros((B, 2 * C), dtype=torch.float32, device=tok.device)
                             vis_cnt = torch.zeros((B, 2 * C), dtype=torch.float32, device=tok.device)
-                            o0 = own[0][:, 0]
-                            if use_fast_kv and 2 * C <= 2048:
-                                sk_step.vis_update_step(vis_prev, vis_cnt, o0, None)
-                            else:
-                                pointed = o0[:, 0] >= 0
-                                p0_v = o0[:, 0:1]
-                                p1_v = torch.maximum(p0_v, o0[:, 1:2])
-                                cur = (pointed[:, None] & (w_idx_vis >= p0_v) & (w_idx_vis <= p1_v)).float()
-                                vis_prev = cur
-                                vis_cnt = vis_cnt + cur
-                        if aimed is not None:
-                            aimed.append(torch.where(own[0] >= 0, own[0] + origin, -1))
-            r_start = 1
-            last_r = 0
+                        o0 = own[0][:, 0]
+                        if use_fast_kv and 2 * C <= 2048:
+                            sk_step.vis_update_step(vis_prev, vis_cnt, o0, None)
+                        else:
+                            pointed = o0[:, 0] >= 0
+                            p0_v = o0[:, 0:1]
+                            p1_v = torch.maximum(p0_v, o0[:, 1:2])
+                            cur = (pointed[:, None] & (w_idx_vis >= p0_v) & (w_idx_vis <= p1_v)).float()
+                            vis_prev = cur
+                            vis_cnt = vis_cnt + cur
+                    if aimed is not None:
+                        aimed.append(torch.where(own[0] >= 0, own[0] + origin, -1))
+
+            # Fast per-pass CUDA Graph loop for `r = 1..min(D, top)-1` when all B streams remain active (`n_go == B`).
+            if n_go == B and cg["has_pr"] and top > 1:
+                must_say0 = (0 >= D - 1 and top > D and (not c.silent_on or 0 >= D - 1 + c.silent_on))
+                if c.feed and 0 < top - 1:
+                    _apply_cg_thoughts(p0["h"], p0["gate"], p0["active"], must_say0, any_say, cg["pr_x"])
+                r_lim = min(D, top)
+                r_done = 0
+                pr_last = None
+                for r_cg in range(1, r_lim):
+                    pr_last = self._cg_run_indexed(cg, "pr", r_cg, cg["run_pr"][r_cg])
+                    r_done = r_cg
+                    fl = pr_last["flags"].tolist()
+                    if cg["pr_need_say"][r_cg]:
+                        any_say = bool(fl[-1])
+                        k_lst = fl[:-1]
+                    else:
+                        any_say = True
+                        k_lst = fl
+                    n_go = sum(k_lst)
+                    if n_go == 0 or r_cg == top - 1:
+                        if pad_thoughts:
+                            if n_go == 0 and c.feed and r_cg < top - 1:
+                                if said is not None:
+                                    said.append(torch.full((B, 1, c.slots), -1, device=tok.device))
+                                if c.point and aimed is not None:
+                                    aimed.append(torch.full((B, 1, 2), -1, device=tok.device))
+                            for got, had in ((said, heard), (aimed, shown)):
+                                if got is not None and len(got) > had:
+                                    got += [got[-1].new_full(got[-1].shape, -1)] * (top - 1 - (len(got) - had))
+                        fin_res = self._cg_run_indexed(cg, "fin_r", r_cg, cg["run_fin_r"][r_cg])
+                        self._advance_pos(self, st, win, pend, pos_b, pos_cpu, overlay, tok.device)
+                        if cg["has_pick"]:
+                            logits_cg, pk = fin_res[0], fin_res[1].tolist()
+                            return _ret_pick(logits_cg, pk[0], pk[1])
+                        logits_cg = fin_res
+                        if isinstance(head, torch.Tensor):
+                            return logits_cg.index_select(0, head)
+                        return logits_cg if reuse_logits else logits_cg.clone()
+                    if c.feed and r_cg < top - 1:
+                        _apply_cg_thoughts(pr_last["h"], pr_last["gate"], pr_last["active"], cg["pr_must_say"][r_cg], any_say, cg["pr_x"])
+                    if n_go < B:
+                        break
+                # Hand off to eager loop from `r_done + 1` (either `n_go < B` partial stop or `r_done == D - 1` going deep `r >= D`)
+                x = cg["pr_x"].clone()
+                x_pre = p0["x_pre"]
+                xa = p0["xa"]
+                v0 = p0["v0"]
+                cis = p0["cis"] if win.rag else p0["cis"][0]
+                active = pr_last["active"].clone()
+                cut = _m().stop_cut(thr, tok.device).reshape(-1, 1)
+                real = p0["real"]
+                y_mid = [t.clone() for t in cg["pr_ymid"]] if cg["pr_ymid"] is not None else None
+                win.filed.fill_(r_done + 1)
+                if c.near and overlay and not bare:
+                    kept = st["near"]
+                    pend.near = ((kept[0], kept[1]), p0["weigh"], kept[3])
+                if c.point and place is None:
+                    place, keys = st["place"][:, :win.W], st["spot"][:, :win.W]
+                    origin = ((pos_b - win.n)[:, None, None]) if win.rag else (st["pos"] - win.n)
+                    if c.point_vis and w_idx_vis is None:
+                        w_idx_vis = _m()._arange(0, 2 * C, tok.device)[None, :]
+                if c.feed and feeds is None:
+                    feeds = self.feeds()
+                lanes = cg["pr_lanes"].clone() if cg["pr_lanes"] is not None else None
+                phist = cg["pr_phist"].clone() if cg["pr_phist"] is not None else None
+                going = k_lst if n_go == B else torch.tensor([idx_k for idx_k, v_k in enumerate(k_lst) if v_k], dtype=torch.long, device=tok.device)
+                r_start = r_done + 1
+                last_r = r_done
+            else:
+                x = p0["x"].clone()
+                x_pre = p0["x_pre"]
+                xa = p0["xa"]
+                v0 = p0["v0"]
+                cis = p0["cis"] if win.rag else p0["cis"][0]
+                begin = p0["begin"]
+                h = p0["h"]
+                gate = p0["gate"]
+                real = p0["real"]
+                active = p0["active"].clone()
+                cut = _m().stop_cut(thr, tok.device).reshape(-1, 1)
+                y_mid = [t.clone() for t in p0["y_mid"]] if p0["y_mid"] is not None else None
+                win.filed.fill_(1)
+                if c.near and overlay and not bare:
+                    kept = st["near"]
+                    pend.near = ((kept[0], kept[1]), p0["weigh"], kept[3])
+                if c.point:
+                    place, keys = st["place"][:, :win.W], st["spot"][:, :win.W]
+                    origin = ((pos_b - win.n)[:, None, None]) if win.rag else (st["pos"] - win.n)
+                    if c.point_vis:
+                        w_idx_vis = _m()._arange(0, 2 * C, tok.device)[None, :]
+                feeds = self.feeds() if c.feed else None
+                lanes = None
+                phist = None
+                going = k_lst if n_go == B else torch.tensor([idx_k for idx_k, v_k in enumerate(k_lst) if v_k], dtype=torch.long, device=tok.device)
+                if 0 < top - 1 and (c.lanes > 1 or c.pass_attn or c.infiloop):
+                    if c.lanes > 1:
+                        lanes = self._mhc_write(h, x - begin, None, first=True)
+                    if c.pass_attn or c.infiloop:
+                        phist = self._phist_init(x_pre, h, delta0=(x - begin) if c.loopback else None)
+                must_say0 = (0 >= D - 1 and top > D and (not c.silent_on or 0 >= D - 1 + c.silent_on))
+                if c.feed and 0 < top - 1:
+                    _apply_cg_thoughts(h, gate, active, must_say0, any_say, x)
+                r_start = 1
+                last_r = 0
         else:
+            if pick is not None:
+                tok = torch.tensor([pick[0]], dtype=torch.long, device=tok.device)
             if win.rag:
                 cis = rope(0, max(pos_cpu) + 1, c.hd, tok.device, grown=True)[pos_b][:, None]
             else:
@@ -1001,31 +1765,15 @@ class DecodeMixin:
             for got, had in ((said, heard), (aimed, shown)):  # passes skipped because every stream had stopped said nothing: top - 1 a token
                 if got is not None and len(got) > had:
                     got += [got[-1].new_full(got[-1].shape, -1)] * (top - 1 - (len(got) - had))
-        if win.rag:
-            st["pos"] = pos_b + 1
-            pos_cpu = [p + 1 for p in pos_cpu]
-            st["_pos_cpu"] = pos_cpu
-            done_c = [i for i, p in enumerate(pos_cpu) if p % C == 0]
-            if done_c:
-                done_t = torch.tensor(done_c, dtype=torch.long, device=tok.device)
-                pend.end_rows(done_c, done_t)
-                if c.lex_ent and overlay:
-                    self.lex_ent.end_rows(st, done_t)
-                slide_c = [i for i in done_c if pos_cpu[i] >= 2 * C]
-                if slide_c:
-                    win.slide_rows(torch.tensor(slide_c, dtype=torch.long, device=tok.device))
-        else:
-            st["pos"] += 1
-            if st["pos"] % C == 0:  # chunk full: fold it into the overlay and slide the windows
-                pend.end()
-                if c.lex_ent and overlay:
-                    self.lex_ent.end(st)
-                win.slide()  # with both halves full, the chunk just read is the chunk before from here on
+        self._advance_pos(self, st, win, pend, pos_b, pos_cpu, overlay, tok.device)
         if logits_coda is not None:
-            return logits_coda.index_select(0, head) if isinstance(head, torch.Tensor) else logits_coda.clone()
+            out_l = logits_coda.index_select(0, head) if isinstance(head, torch.Tensor) else (logits_coda if reuse_logits else logits_coda.clone())
+            return (out_l, -1) if pick is not None else out_l
         if isinstance(head, torch.Tensor):  # the streams that take the model's next token alone
-            return F.linear(self.norm(x.index_select(0, head)), table)[:, 0]
-        return F.linear(self.norm(x), table)[:, 0] if head else None
+            out_l = F.linear(self.norm(x.index_select(0, head)), table)[:, 0]
+            return (out_l, -1) if pick is not None else out_l
+        out_l = F.linear(self.norm(x), table)[:, 0] if head else None
+        return (out_l, -1) if pick is not None else out_l
 
     @torch.no_grad()
     def prefill(self, toks, st, overlay=True):

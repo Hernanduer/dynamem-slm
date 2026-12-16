@@ -194,7 +194,18 @@ class Window:
             self.W = self.n + L
             self.b_all = None
             self._attn_mask = None
-        self.filed = torch.zeros(B, dtype=torch.long, device=device)  # how many of a stream's passes have their keys|values in the window
+        self._filed = None  # lazily allocated only on eager multi-pass paths (0ms on 1-pass & CG decode)
+        self._dev = device
+
+    @property
+    def filed(self):
+        if self._filed is None:
+            self._filed = torch.zeros(self.B, dtype=torch.long, device=self._dev)
+        return self._filed
+
+    @filed.setter
+    def filed(self, val):
+        self._filed = val
 
     def _kv_dtype(self, new):
         if self.kv_half and new.is_cuda and new.dtype == torch.float32 and torch.cuda.is_bf16_supported():
