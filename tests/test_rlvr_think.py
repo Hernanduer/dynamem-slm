@@ -643,3 +643,185 @@ def test_fixed_cot_generators_invariants():
         assert pw_checked >= 15, f"Expected explicit match/contradict PW traces, got {pw_checked}"
     finally:
         T.REACH, T.FIT = old_reach, old_fit
+
+
+def test_length_bucket_trimming_defer_sync_and_rollout_pool_parity():
+    """Verify (1) length-bucketed trimmed micro-batches + `defer_sync=True` match full-batch `grpo_think_loss`
+    loss & gradients to fp64 precision, and (2) `RolloutPool` single-backing prefix views match unpooled
+    `rollout_closed_loop` bit-for-bit across compaction & weight syncs (with zero CUDA Graph recaptures on GPU)."""
+    from slm.rlvr_think import RolloutPool, pack_length_buckets
+
+    # 1. Exact fp64 parity for length-bucketed trimmed micro-batches + defer_sync=True
+    m64 = _tiny_model(double=True, seed=71, full=True)
+    ref64 = copy.deepcopy(m64).eval()
+    probs = [
+        ThinkProblem((), "a?", "word_math", False, lambda a, t: True),
+        ThinkProblem((), "a much longer prompt crossing chunk boundaries for mixed lengths?", "word_math", True, lambda a, t: False),
+    ]
+    tr, _ = rollout_closed_loop(
+        m64, probs, K=4, temp=0.9, temp_asst=1.1, top_k=0, max_gen=12, max_think=4,
+        seed=41, explore_think=1, explore_depth=2, depth_mode="direct",
+    )
+    assert tr.row_lens is not None and len(tr.row_lens) == 8
+    C = m64.c.chunk
+    # Ensure we actually exercise >= 2 distinct chunk-aligned length buckets
+    L_full = tr.idx.shape[1]
+    assert L_full >= 2 * C, f"Expected multi-chunk batch, got L={L_full}, C={C}"
+    plan = pack_length_buckets(tr, C, max_rows=3, max_tokens=2 * L_full, min_rows=2, split_deep=True, deep_max_tokens=2 * L_full)
+    assert any(l_mb < L_full for _, l_mb in plan), f"Expected trimmed bucket < {L_full}, got {plan}"
+    assert all(len(rows_mb) >= 2 for rows_mb, _ in plan), f"Expected min_rows>=2, got {plan}"
+
+    # Ref pass via trimmed buckets vs full batch
+    with torch.no_grad():
+        rpr_full = replay_tokens_per_pass(ref64, tr, thr=0.5, top_k=0, cap=m64.c.max_loops)
+        D_max = m64.c.max_loops
+        ref_lp = torch.zeros((len(tr.idx), L_full), dtype=rpr_full.cur.dtype)
+        ref_pp = torch.zeros((D_max, len(tr.idx), L_full), dtype=rpr_full.pass_logp.dtype)
+        ref_pm = torch.zeros((D_max, len(tr.idx), L_full), dtype=torch.bool)
+        for rows_mb, l_mb in plan:
+            sub = tr.slice_rows(rows_mb, max_len=l_mb)
+            rpr_mb = replay_tokens_per_pass(ref64, sub, thr=0.5, top_k=0, cap=D_max)
+            R_c = min(D_max, rpr_mb.pass_logp.shape[0])
+            rt = torch.tensor(rows_mb, dtype=torch.long)
+            ref_lp[rt, :l_mb] = rpr_mb.cur
+            ref_pp[:R_c, rt, :l_mb] = rpr_mb.pass_logp[:R_c]
+            ref_pm[:R_c, rt, :l_mb] = rpr_mb.pass_mask[:R_c]
+        assert (ref_lp - rpr_full.cur).abs().max().item() < 1e-12
+        R_f = rpr_full.pass_logp.shape[0]
+        assert (ref_pp[:R_f] - rpr_full.pass_logp).abs().max().item() < 1e-12
+        assert torch.equal(ref_pm[:R_f], rpr_full.pass_mask)
+
+    tr.ref_logp = rpr_full.cur
+    tr.ref_pass_logp = rpr_full.pass_logp
+    tr.ref_pass_mask = rpr_full.pass_mask
+    tr.adv = torch.tensor([0.5, -0.5, 0.25, -0.25, 0.4, -0.4, 0.0, 0.0], dtype=torch.float64)
+    tr.n_active = int((tr.sampled_mask & (tr.adv[:, None] != 0.0)).sum().item())
+    tr.n_sampled = int(tr.sampled_mask.sum().item())
+    ref_tp = rpr_full.pass_mask.sum(0)
+    mp_all = ref_tp >= 2
+    tr.n_mp_active = int((mp_all & (tr.adv[:, None] != 0.0)).sum().item())
+    tr.n_mid_kl = int((ref_tp - 1).clamp(min=0).sum().item())
+    tr.win_mp_adv_sum = float(torch.where(mp_all & (tr.adv[:, None] > 0.0), tr.adv[:, None].clamp(min=0.0).float(), 0.0).sum().item())
+
+    m64.zero_grad(set_to_none=True)
+    l_full, info_full = grpo_think_loss(
+        m64, tr, thr=0.5, top_k=0, kl_beta=0.04, on_policy=True, cap=m64.c.max_loops,
+        per_pass=True, pass_pg_weight=0.35, pass_kl_weight=1.0, halt_weight=0.15, halt_beta=0.02,
+    )
+    l_full.backward()
+    grads_full = {n: p.grad.clone() for n, p in m64.named_parameters() if p.grad is not None}
+
+    m64.zero_grad(set_to_none=True)
+    l_sum = 0.0
+    acc_t = torch.zeros(8, dtype=torch.float32)
+    for rows_mb, l_mb in plan:
+        w_mb = len(rows_mb) / len(tr.idx)
+        sub = tr.slice_rows(rows_mb, max_len=l_mb)
+        l_mb_t, info_mb = grpo_think_loss(
+            m64, sub, thr=0.5, top_k=0, kl_beta=0.04, on_policy=True, cap=m64.c.max_loops,
+            per_pass=True, pass_pg_weight=0.35, pass_kl_weight=1.0, halt_weight=0.15, halt_beta=0.02,
+            defer_sync=True,
+        )
+        l_mb_t.backward()
+        l_sum += float(l_mb_t.detach().item())
+        acc_t.add_(info_mb["_tensors"])
+    assert abs(l_sum - float(l_full.detach().item())) < 1e-11
+    for i, k in enumerate(("pg", "pg_pass", "kl", "kl_pass", "halt", "clip_frac", "multi_frac", "mean_passes")):
+        assert abs(acc_t[i].item() - info_full[k]) < 1e-5, f"defer_sync mismatch on {k}: {acc_t[i].item()} vs {info_full[k]}"
+    for n, gf in grads_full.items():
+        gm = dict(m64.named_parameters())[n].grad
+        assert (gm - gf).abs().max().item() < 1e-11, f"trimmed grad mismatch on {n}"
+
+    # 2. RolloutPool bit-exact parity on CPU (fp64) across compaction & multi-step reuse
+    rp64 = RolloutPool(m64, buckets=(8, 4, 2), bf16=False)
+    rp64.sync_from(m64)
+    for step_i in range(2):
+        if step_i == 1:
+            with torch.no_grad():
+                m64.halt.bias.add_(0.05)
+            rp64.sync_from(m64)
+        tr_ref, st_ref = rollout_closed_loop(
+            m64, probs, K=4, temp=0.0, temp_asst=0.0, top_k=0, max_gen=10, max_think=4,
+            seed=100 + step_i, explore_think=0, explore_depth=0,
+        )
+        tr_pool, st_pool = rollout_closed_loop(
+            m64, probs, K=4, temp=0.0, temp_asst=0.0, top_k=0, max_gen=10, max_think=4,
+            seed=100 + step_i, explore_think=0, explore_depth=0, roll_pool=rp64,
+        )
+        assert torch.equal(tr_ref.idx, tr_pool.idx)
+        assert torch.equal(tr_ref.sampled_mask, tr_pool.sampled_mask)
+        assert abs(st_ref["avg_passes"] - st_pool["avg_passes"]) < 1e-9
+
+    # 3. CUDA: verify fixed table/qkva/lb_bias pointers + zero CG recapture + Triton sample_logp_step + compile_rlvr parity
+    if torch.cuda.is_available():
+        from slm.step_kernel import sample_logp_step
+        dev = torch.device("cuda")
+        # 3a. Triton sample_logp_step exact log-prob & ban mask check
+        torch.manual_seed(0)
+        lg_t = torch.randn((8, 1024), device=dev, dtype=torch.bfloat16) * 2.0
+        bm_t = torch.zeros((1024,), dtype=torch.uint8, device=dev)
+        ban_ids = [0, 1, 2, 17, 511, 1023]
+        bm_t[ban_ids] = 1
+        out_p = sample_logp_step(lg_t, bm_t, temp=0.90, seed=42)
+        tk_t = out_p[:, 0].long()
+        assert not any(int(t) in ban_ids for t in tk_t.tolist())
+        ref_lg = lg_t.float().clone()
+        ref_lg[:, ban_ids] = float("-inf")
+        ref_lp = torch.nn.functional.log_softmax(ref_lg / 0.90, dim=-1).gather(1, tk_t[:, None])[:, 0]
+        assert (out_p[:, 1] - ref_lp).abs().max().item() < 1e-4
+
+        # 3b. RolloutPool pointer invariance (table, qkva, _lb_bias_cache fp32+bf16, _w_q_all/_w_o_all) + zero CG recapture
+        m_cu = SLM(Config(
+            d=128, n_head=4, kv_heads=2, mlp=256, n_pre=1, n_loop=2, coda=1,
+            chunk=16, max_loops=3, cap=0, dk=16, dv=16, expand=32, active=4,
+            words=32, small_emb=True, in_proj=True, untied_vocab=True,
+            mem_pre_loop=True, near=False, feed=True, point=16, mem_read_heads=2,
+            lanes=4, lane_k=2, simple_hc=True, pass_attn=16, pass_attn_heads=2,
+            loopback=True, step_gate=8, step_gate_dx=True, attn_gate=True,
+            v_res=True, pre_canon=True, loop_mid_kv=True, halt_delta=True,
+            lex_ent=32, retro_bind=16, retro_heads=1, fed_once=True,
+        )).float().to(dev).eval()
+        rp_cu = RolloutPool(m_cu, buckets=(8, 4), bf16=torch.cuda.is_bf16_supported())
+        rp_cu.sync_from(m_cu)
+        with torch.no_grad():
+            t_ptr0 = rp_cu.model.table(read=False).data_ptr()
+            tr_ptr0 = rp_cu.model.table(read=True).data_ptr()
+            q_ptrs0 = [b._qkva_weight().data_ptr() for grp in (rp_cu.model.pre, rp_cu.model.loop, rp_cu.model.coda) for b in grp if b.agate is not None]
+            lb_f32_0 = rp_cu.model._loopback_bias(torch.float32).data_ptr()
+            wq_ptr0 = rp_cu.model.mem._w_q_all().data_ptr()
+            wo_ptr0 = rp_cu.model.mem._w_o_all().data_ptr()
+        # Step 1 warms & captures bucket graphs
+        rollout_closed_loop(m_cu, probs, K=4, temp=0.8, temp_asst=1.0, max_gen=12, max_think=4, explore_depth=2, seed=1, roll_pool=rp_cu)
+        cg_b8_before = rp_cu._views[8].get("_cg")
+        assert cg_b8_before is not None
+        # Mutate training weights & sync -> all cache pointers must stay invariant and _cg must NOT be recaptured!
+        with torch.no_grad():
+            m_cu.word.weight.add_(1e-3)
+            m_cu.loop[0].qkv.weight.add_(1e-3)
+            m_cu.lb_decay.add_(1e-3)
+            m_cu.mem.q.weight.add_(1e-3)
+            m_cu.mem.o.weight.add_(1e-3)
+        rp_cu.sync_from(m_cu)
+        with torch.no_grad():
+            assert rp_cu.model.table(read=False).data_ptr() == t_ptr0
+            assert rp_cu.model.table(read=True).data_ptr() == tr_ptr0
+            q_ptrs1 = [b._qkva_weight().data_ptr() for grp in (rp_cu.model.pre, rp_cu.model.loop, rp_cu.model.coda) for b in grp if b.agate is not None]
+            assert q_ptrs1 == q_ptrs0
+            assert rp_cu.model._loopback_bias(torch.float32).data_ptr() == lb_f32_0
+            assert rp_cu.model.mem._w_q_all().data_ptr() == wq_ptr0
+            assert rp_cu.model.mem._w_o_all().data_ptr() == wo_ptr0
+        rollout_closed_loop(m_cu, probs, K=4, temp=0.8, temp_asst=1.0, max_gen=12, max_think=4, explore_depth=2, seed=2, roll_pool=rp_cu)
+        assert rp_cu._views[8].get("_cg") is cg_b8_before
+
+        # 3c. SLM.compile_rlvr() parity against eager replay_tokens_per_pass
+        m_cmp = copy.deepcopy(m_cu).train()
+        m_cu.train()
+        tr_cu, _ = rollout_closed_loop(m_cu.eval(), probs, K=4, temp=0.8, temp_asst=1.0, max_gen=8, max_think=4, explore_depth=2, seed=7)
+        m_cu.train()
+        m_cmp.compile_rlvr(workers=1)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=torch.cuda.is_bf16_supported()):
+            pr_e = replay_tokens_per_pass(m_cu, tr_cu, thr=0.5, top_k=0, cap=m_cu.c.max_loops)
+            pr_c = replay_tokens_per_pass(m_cmp, tr_cu, thr=0.5, top_k=0, cap=m_cmp.c.max_loops)
+        assert (pr_e.cur - pr_c.cur).abs().max().item() < 2e-2
+        assert (pr_e.stop - pr_c.stop).abs().max().item() < 2e-2
+

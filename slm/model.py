@@ -697,11 +697,19 @@ class SLM(DecodeMixin, nn.Module):
         vtab = self.vocab_in if (read and self.c.untied_vocab) else self.vocab
         stamp = [(p._version, p.data_ptr(), p.dtype) for p in (self.emb.weight, vtab, proj.weight) + ((self.id_scale, self.word_ids) if self.c.id_dim else ())]
         if self._table.get(read, (None,))[0] != stamp:
-            self._table[read] = stamp, build()
+            built = build()
+            prev = self._table.get(read)
+            if (getattr(self, "_table_inplace", False) and prev is not None
+                    and prev[1].shape == built.shape and prev[1].dtype == built.dtype and prev[1].device == built.device):
+                prev[1].copy_(built)
+                self._table[read] = stamp, prev[1]
+            else:
+                self._table[read] = stamp, built
         return self._table[read][1]
 
     def train(self, mode=True):
-        self._table = {}  # the weights are about to move, or just have
+        if not getattr(self, "_table_inplace", False):
+            self._table = {}  # the weights are about to move, or just have
         return super().train(mode)
 
     def _open(self, idx, cis=None, keep_v=False, x_emb=None, compiled=True):
@@ -1486,16 +1494,26 @@ class SLM(DecodeMixin, nn.Module):
     _lb_bias_cache = None
 
     def _loopback_bias(self, dtype):
-        """Cached `(H, nh)` Loopback age/pre bias for `no_grad` inference (stamped on weight versions)."""
+        """Cached `(H, nh)` Loopback age/pre bias for `no_grad` inference (per-(device, dtype) in-place cache)."""
         if not torch.is_grad_enabled() and not torch.compiler.is_compiling():
-            stamp = (self.lb_decay._version, self.lb_pre._version, self.lb_decay.device, dtype)
-            c = self._lb_bias_cache
+            dev = self.lb_decay.device
+            key = (dev, dtype)
+            stamp = (self.lb_decay._version, self.lb_pre._version, dev, dtype)
+            cache = self._lb_bias_cache
+            if not isinstance(cache, dict):
+                cache = {}
+                self._lb_bias_cache = cache
+            c = cache.get(key)
             if c is not None and c[0] == stamp:
                 return c[1]
             gamma = -F.softplus(wide(self.lb_decay))
             bias = (self._lb_ages[:, None].to(dtype) * gamma[None, :]
                     + self._lb_pre_mask[:, None].to(dtype) * wide(self.lb_pre)[None, :]).to(dtype)
-            self._lb_bias_cache = (stamp, bias)
+            if c is not None and c[1].shape == bias.shape and c[1].dtype == bias.dtype and c[1].device == bias.device:
+                c[1].copy_(bias)
+                cache[key] = (stamp, c[1])
+                return c[1]
+            cache[key] = (stamp, bias)
             return bias
         gamma = -F.softplus(wide(self.lb_decay))
         return self._lb_ages[:, None].to(dtype) * gamma[None, :] + self._lb_pre_mask[:, None].to(dtype) * wide(self.lb_pre)[None, :]
@@ -1596,6 +1614,7 @@ class SLM(DecodeMixin, nn.Module):
     quick_ent = None
     quick_pass0_halt = None
     quick_halt_only = None
+    quick_step_gate = None
     quick_rows_full = None
     quick_rows_tail = None
     quick_aim_post = None
@@ -1633,13 +1652,25 @@ class SLM(DecodeMixin, nn.Module):
         h = self.norm(x)
         return h, self._halt(h, x, x_prev)
 
-    def _step_gate(self, h_in, dx=None, gd=None):
-        """Per-channel fixed-point residual gate alpha in (0, 1) for passes r >= 1."""
+    def _step_gate_2d(self, h_in, dx=None, gd=None):
+        """Flat 2D `step_gate` kernel (single rank-2 dynamic graph shared across dense & `_rows_tail`)."""
         z = self.step_down(h_in)
         if self.c.step_gate_dx and dx is not None:
             z = z + self.step_dx(F.rms_norm(dx, (dx.shape[-1],), eps=1e-6))
         a = torch.sigmoid(wide(self.step_up(F.silu(z)))).to(h_in.dtype)
         return torch.where(gd, a.new_ones(()), a) if gd is not None else a
+
+    def _step_gate(self, h_in, dx=None, gd=None):
+        """Per-channel fixed-point residual gate alpha in (0, 1) for passes r >= 1."""
+        if (self.quick_step_gate is not None and self.training and torch.is_grad_enabled()
+                and not torch.compiler.is_compiling() and h_in.numel() > h_in.shape[-1]):
+            d = h_in.shape[-1]
+            return self.quick_step_gate(
+                h_in.reshape(-1, d),
+                None if dx is None else dx.reshape(-1, d),
+                None if gd is None else gd.reshape(-1, 1),
+            ).view_as(h_in)
+        return self._step_gate_2d(h_in, dx, gd)
 
     def _step_gate_apply(self, h_in, x_new, x_old):
         """`x_old + _step_gate(h_in, x_new - x_old) * (x_new - x_old)`."""
@@ -4068,9 +4099,12 @@ class SLM(DecodeMixin, nn.Module):
             midk = None if midk is None else [rep(m) for m in midk]
         fn = self.quick_rows_tail if compiled else self._rows_step_tail
         if compiled:
-            for td in (xk, x_s, back, wi, wj, ww, compact, pk, pl, *(cut or ())):
+            for td in (xk, hk_prev, stop_prev, ck, sees, own, thr_k, on, xak, sk, phk, gd,
+                       x_s, back, wi, wj, ww, compact, pk, pl, *(cut or ()), *(midk or ())):
                 if td is not None:
                     torch._dynamo.maybe_mark_dynamic(td, 0)
+            if v0k is not None:
+                torch._dynamo.maybe_mark_dynamic(v0k, 2)
             torch._dynamo.mark_static(laid, 1)
             if indexed:
                 torch._dynamo.mark_static(back, 1)
@@ -4977,6 +5011,61 @@ class SLM(DecodeMixin, nn.Module):
             if self.c.explore_ent:  # dedicated no_grad coda for `_ent_hard` so `quick_coda_kv` never recompiles on grad_mode
                 self.quick_coda_eval = torch.compile(self._coda, fullgraph=True, dynamic=dyn)
         self._compile_sig = (whole, rows, dynamic, prelude, graphs, coda)
+
+    def compile_rlvr(self, workers=1):
+        """Lightweight fast-startup leaf compilation for RLVR (~10-12s cold, ~1-2s warm, 0 flex_attention/ckpt stalls).
+
+        Compiles ONLY the small pure-elementwise hot leaves (QK-norm+RoPE, mHC read/write, Pass-AttnRes read,
+        step_gate, halt_delta, and chunked CE `SOFT`) while leaving whole-block `flex_attention` and `_rows_step_tail`
+        in eager+Triton mode so RLVR never spends minutes in `ptxas` or recompiles across variable rollout lengths."""
+        import os
+        os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", str(workers))
+        import torch._inductor.config as inductor
+        inductor.compile_threads = workers
+        if hasattr(inductor, "combo_kernels"):
+            inductor.combo_kernels = True
+            if hasattr(inductor, "benchmark_combo_kernel"):
+                inductor.benchmark_combo_kernel = False
+        if "TORCHINDUCTOR_AUTOGRAD_CACHE_ALLOW_CUSTOM_AUTOGRAD" not in os.environ:
+            try:
+                import torch._functorch.config as _fc
+                if hasattr(_fc, "autograd_cache_allow_custom_autograd_functions"):
+                    _fc.autograd_cache_allow_custom_autograd_functions = True
+            except ImportError:
+                pass
+        torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, 32)
+        torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 32)
+        kernels()
+        from .memory import _lex_kernels, _topk_kernels, _write_kernels
+        _topk_kernels()
+        _lex_kernels()
+        _write_kernels()
+        _span_kernels()
+        _mhc_kernels()
+        _aim_kernels()
+        _thin_sdpa_kernels()
+        _rows_sdpa_kernels()
+        _mlp_kernels()
+        SOFT["fn"] = torch.compile(_soft, dynamic=True)
+        SOFT["ce"] = torch.compile(_ce, dynamic=True)
+        if self.c.lanes > 1:
+            self.quick_mhc_read = torch.compile(self._mhc_read_2d, fullgraph=True, dynamic=True)
+            self.quick_mhc_first = torch.compile(self._mhc_first_2d, fullgraph=True, dynamic=True)
+            self.quick_mhc_write = torch.compile(self._mhc_write_2d, fullgraph=True, dynamic=True)
+        if self.c.pass_attn or self.c.infiloop:
+            self.quick_ares_read = torch.compile(self._ares_read_2d, fullgraph=True, dynamic=True)
+        if self.c.halt_delta:
+            self.quick_pass0_halt = torch.compile(self._pass0_halt, fullgraph=True, dynamic=True)
+            self.quick_halt_only = torch.compile(self._halt, fullgraph=True, dynamic=True)
+        if self.c.step_gate:
+            self.quick_step_gate = torch.compile(self._step_gate_2d, fullgraph=True, dynamic=True)
+        from .layers import enable_fast_qk_rope
+        enable_fast_qk_rope()
+        for grp in (self.pre, self.loop, self.coda if self.c.coda else ()):
+            for blk in grp:
+                if blk.qk:
+                    blk._fast_qk_rope = True
+        self._compile_sig = ("rlvr",)
 
     def loss(self, idx, weight, think, sheets=None, load_at=None, p_seq=0.5, p_think=0.25, delta=0.1, halt_weight=0.5, write_cost=0.0,
              thoughts=None, p_chain=0.0, says_weight=0.5, slot_weight=1.0, block=None, sheets_used=None, regret=0.0, rest=False, loads=None,

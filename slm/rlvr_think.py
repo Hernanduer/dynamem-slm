@@ -17,6 +17,8 @@ Differentiable replay uses ONE parallel `SLM.forward()` pass per micro-batch (`r
 verified to <1e-8 in fp64) with PPO/GRPO clipping and C1-linearized Schulman k3 KL against a frozen ref.
 """
 from collections import Counter, defaultdict, deque
+import copy
+import ctypes
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -30,7 +32,7 @@ import torch.nn.functional as F
 from slm import tasks as T
 from slm.cache import expand_sparse_entries
 from slm.harness import _compact_state, _prefill_aligned, _sel0
-from slm.layers import rope, wide
+from slm.layers import block_mask_2chunk, rope, wide
 from slm.objectives import Passes, _ponder
 from slm.rlvr import _mask_topk, make_ban
 from slm.tok import ASST, BOS, END, EOT, HARNESS_ONLY, OPS, PAD, SEP, SPECIAL, THINK, USER
@@ -1718,6 +1720,302 @@ def _expand_state_indices(state, idx_list, dev, consume=False):
     return out
 
 
+def _alloc_like0(val, B_cap):
+    if val is None:
+        return None
+    if torch.is_tensor(val):
+        return val.new_zeros((B_cap, *val.shape[1:]))
+    if isinstance(val, tuple):
+        return tuple(_alloc_like0(v, B_cap) for v in val)
+    if isinstance(val, list):
+        return [_alloc_like0(v, B_cap) for v in val]
+    return val
+
+
+def _view_prefix0(val, B_cap):
+    if val is None:
+        return None
+    if torch.is_tensor(val):
+        return val[:B_cap]
+    if isinstance(val, tuple):
+        return tuple(_view_prefix0(v, B_cap) for v in val)
+    if isinstance(val, list):
+        return [_view_prefix0(v, B_cap) for v in val]
+    return val
+
+
+def _copy_sel0_into(src, idx_t, dst, n_alive):
+    if src is None or dst is None:
+        return
+    if torch.is_tensor(src):
+        if src.data_ptr() == dst.data_ptr():
+            tmp = src.index_select(0, idx_t)
+            dst[:n_alive].copy_(tmp)
+            del tmp
+        else:
+            torch.index_select(src, 0, idx_t, out=dst[:n_alive])
+    elif isinstance(src, (tuple, list)):
+        for s_i, d_i in zip(src, dst):
+            _copy_sel0_into(s_i, idx_t, d_i, n_alive)
+
+
+class RolloutPool:
+    """Single-backing fixed-address ragged state pool + optional native BF16 shadow model for zero-recapture RLVR.
+
+    Allocates ONE shared contiguous `B_max` backing state (`+0` extra bucket VRAM!) and hands out contiguous
+    prefix views `master[:B_cap]` for each bucket (`64, 32, 24, 16, 8`), preserving every tensor `data_ptr()`
+    across all 480 RLVR steps and compactions (~1,920 CUDA Graph captures -> 5 total).
+    """
+
+    def __init__(self, model, buckets=(64, 32, 16, 8), bf16=True):
+        dev = next(model.parameters()).device
+        self.dev = dev
+        self.buckets = tuple(sorted(set(int(b) for b in buckets if b >= 1)))
+        self.max_bucket = max(self.buckets)
+        self.use_bf16 = bool(bf16 and dev.type == "cuda" and torch.cuda.is_bf16_supported())
+        if self.use_bf16:
+            shadow = copy.deepcopy(model).eval()
+            shadow.requires_grad_(False)
+            shadow.bfloat16()
+            shadow.mem.half = False  # keep overlay dM/lex_dM fp32 for lossless multi-chunk rollouts
+            shadow._table_inplace = True
+            self.model = shadow
+        else:
+            model._table_inplace = True
+            self.model = model
+        self._master = None
+        self._views = {}
+        self._asst_views = {}
+        self._tok_cpu = {}
+        self._tok_arr = {}
+        self._tok_gpu = {}
+        self._pair_gpu = {}
+
+    @torch.no_grad()
+    def sync_from(self, src_model):
+        """Sync updated training weights into the rollout model in-place (preserves every `data_ptr()`)."""
+        if self.use_bf16:
+            for dst_p, src_p in zip(self.model.parameters(), src_model.parameters()):
+                dst_p.copy_(src_p)
+            for dst_b, src_b in zip(self.model.buffers(), src_model.buffers()):
+                dst_b.copy_(src_b)
+        self.model.eval()
+        # Refresh all versioned inference weight caches IN-PLACE before graph replay.
+        self.model.table(read=True)
+        self.model.table(read=False)
+        for grp in (self.model.pre, self.model.loop, self.model.coda if self.model.c.coda else ()):
+            for blk in grp:
+                if blk.agate is not None:
+                    blk._qkva_weight()
+        if self.model.c.loopback:
+            self.model._loopback_bias(torch.float32)
+            if self.model.emb.weight.dtype != torch.float32:
+                self.model._loopback_bias(self.model.emb.weight.dtype)
+        if self.model.mem.read_h > 1:
+            self.model.mem._w_q_all()
+            self.model.mem._w_o_all()
+
+    def choose_bucket(self, n_alive):
+        for b in self.buckets:
+            if b >= n_alive:
+                return b
+        return int(n_alive)
+
+    def next_smaller_bucket(self, cur_cap, n_alive):
+        target = self.choose_bucket(n_alive)
+        return target if target < cur_cap else None
+
+    def tok_buffers(self, B_cap):
+        if B_cap not in self._tok_gpu:
+            is_cuda = self.dev.type == "cuda"
+            t_cpu = torch.empty((B_cap,), dtype=torch.long, pin_memory=is_cuda) if is_cuda else None
+            self._tok_cpu[B_cap] = t_cpu
+            self._tok_arr[B_cap] = (ctypes.c_int64 * B_cap).from_address(t_cpu.data_ptr()) if t_cpu is not None else None
+            self._tok_gpu[B_cap] = torch.empty((B_cap,), dtype=torch.long, device=self.dev)
+        return self._tok_cpu[B_cap], self._tok_gpu[B_cap]
+
+    def tok_arr(self, B_cap):
+        if B_cap not in self._tok_arr:
+            self.tok_buffers(B_cap)
+        return self._tok_arr[B_cap]
+
+    def pair_buffer(self, B_cap):
+        buf = self._pair_gpu.get(B_cap)
+        if buf is None:
+            buf = torch.empty((B_cap, 2), dtype=torch.float32, device=self.dev)
+            self._pair_gpu[B_cap] = buf
+        return buf
+
+    def can_use(self, src, B_need=None):
+        ok_b = True if B_need is None else (int(B_need) <= self.max_bucket)
+        if not (
+            ok_b
+            and isinstance(src.get("pos"), torch.Tensor)
+            and not src.get("deep")
+            and not src.get("mid")
+            and not src.get("mid_end")
+        ):
+            return False
+        if self._master is not None:
+            s_kv, m_kv = src.get("kv"), self._master.get("kv")
+            if s_kv is not None and m_kv is not None:
+                for sk, mk in zip(s_kv, m_kv):
+                    if sk is not None and mk is not None and sk.shape[1:] != mk.shape[1:]:
+                        return False
+        return True
+
+    def _ensure_master(self, template):
+        if self._master is not None:
+            return self._master
+        dev = self.dev
+        B_max = self.max_bucket
+        out = {
+            "passes": torch.zeros((), dtype=torch.long, device=dev),
+            "tokens": torch.zeros((), dtype=torch.long, device=dev),
+            "pos": torch.zeros((B_max,), dtype=torch.long, device=dev),
+            "each": torch.zeros((B_max, 2), dtype=torch.long, device=dev),
+        }
+        if "_retro_n_cpu" in template:
+            out["_retro_n_cpu"] = [0] * B_max
+        for k in ("retro_n", "retro_pos"):
+            if k in template:
+                out[k] = template[k]
+        if "kv" in template and template["kv"] is not None:
+            out["kv"] = [_alloc_like0(k_b, B_max) for k_b in template["kv"]]
+        else:
+            out["kv"] = None
+        for k in ("dM", "key", "buf", "buf_rag", "retro_kv", "retro_buf", "retro_buf_rag",
+                  "lex_dM", "lex_buf", "lex_buf_rag", "lex_prev", "lex_pend", "lex_pend_rag", "lex_has",
+                  "place", "spot", "canon", "turn", "res"):
+            if k in template and template[k] is not None:
+                if k == "lex_has" and not torch.is_tensor(template[k]):
+                    out[k] = template[k]
+                else:
+                    out[k] = _alloc_like0(template[k], B_max)
+            elif k in template:
+                out[k] = None
+        if "_lex_has_any" in template:
+            out["_lex_has_any"] = False
+        if template.get("near") is not None:
+            nr = template["near"]
+            out["near"] = [_alloc_like0(nr[i], B_max) for i in range(5)] + [nr[5]]
+        else:
+            out["near"] = None
+        if "mid" in template:
+            out["mid"] = {}
+        if "mid_end" in template:
+            out["mid_end"] = []
+        self._master = out
+        return out
+
+    def _get_view(self, template, B_cap, store):
+        dst = store.get(B_cap)
+        if dst is not None:
+            return dst
+        m = self._ensure_master(template)
+        dst = {
+            "passes": m["passes"],
+            "tokens": m["tokens"],
+            "pos": m["pos"][:B_cap],
+            "_pos_cpu": [0] * B_cap,
+            "each": m["each"][:B_cap],
+            "deep": {},
+        }
+        if "_retro_n_cpu" in m:
+            dst["_retro_n_cpu"] = [0] * B_cap
+        for k in ("retro_n", "retro_pos"):
+            if k in m:
+                dst[k] = m[k]
+        dst["kv"] = None if m["kv"] is None else [_view_prefix0(k_b, B_cap) for k_b in m["kv"]]
+        for k in ("dM", "key", "buf", "buf_rag", "retro_kv", "retro_buf", "retro_buf_rag",
+                  "lex_dM", "lex_buf", "lex_buf_rag", "lex_prev", "lex_pend", "lex_pend_rag", "lex_has",
+                  "place", "spot", "canon", "turn", "res"):
+            if k in m and m[k] is not None:
+                if k == "lex_has" and not torch.is_tensor(m[k]):
+                    dst[k] = m[k]
+                else:
+                    dst[k] = _view_prefix0(m[k], B_cap)
+            elif k in m:
+                dst[k] = None
+        if "_lex_has_any" in m:
+            dst["_lex_has_any"] = False
+        dst["near"] = None if m["near"] is None else ([_view_prefix0(m["near"][i], B_cap) for i in range(5)] + [m["near"][5]])
+        if "mid" in m:
+            dst["mid"] = {}
+        if "mid_end" in m:
+            dst["mid_end"] = []
+        store[B_cap] = dst
+        return dst
+
+    def load_into_bucket(self, src, idx_list, B_cap, store=None):
+        """Copy rows `idx_list` from ragged `src` IN-PLACE into shared-backing prefix view `master[:B_cap]`."""
+        n_alive = len(idx_list)
+        cache = self._views if store is None else store
+        dst = self._get_view(src, B_cap, cache)
+        idx_t = torch.tensor(idx_list, dtype=torch.long, device=self.dev)
+        dst["passes"].zero_()
+        dst["tokens"].zero_()
+        dst["each"].zero_()
+        _copy_sel0_into(src["pos"], idx_t, dst["pos"], n_alive)
+        if n_alive < B_cap:
+            dst["pos"][n_alive:].zero_()
+        pos_src = src["_pos_cpu"]
+        sel_pos = [pos_src[j] for j in idx_list]
+        max_pos_sel = max(sel_pos) if sel_pos else 0
+        dst["_pos_cpu"] = sel_pos + [0] * (B_cap - n_alive)
+        if "_retro_n_cpu" in dst and "_retro_n_cpu" in src:
+            r_src = src["_retro_n_cpu"]
+            dst["_retro_n_cpu"] = [r_src[j] for j in idx_list] + [0] * (B_cap - n_alive)
+        if dst.get("kv") is not None and src.get("kv") is not None:
+            for s_kv, d_kv in zip(src["kv"], dst["kv"]):
+                if s_kv is None or d_kv is None:
+                    continue
+                W_kv = s_kv.shape[3]
+                if max_pos_sel == 0:
+                    continue
+                if max_pos_sel < W_kv:
+                    # Before window slide (`pos < 2*C`), only slots `[0, max_pos_sel)` are populated (bit-exact).
+                    d_kv[:n_alive, :, :, :max_pos_sel].copy_(s_kv[:, :, :, :max_pos_sel].index_select(0, idx_t))
+                else:
+                    _copy_sel0_into(s_kv, idx_t, d_kv, n_alive)
+        for k in ("dM", "key", "buf", "buf_rag", "retro_kv", "retro_buf", "retro_buf_rag",
+                  "lex_dM", "lex_buf", "lex_buf_rag", "lex_prev", "lex_pend", "lex_pend_rag", "lex_has",
+                  "place", "spot", "canon", "turn", "res"):
+            if k in dst and dst[k] is not None and src.get(k) is not None:
+                if k == "lex_has" and not torch.is_tensor(dst[k]):
+                    dst[k] = src[k]
+                elif k in ("place", "spot") and torch.is_tensor(dst[k]):
+                    W_ps = src[k].shape[1]
+                    if max_pos_sel == 0:
+                        continue
+                    if max_pos_sel < W_ps:
+                        dst[k][:n_alive, :max_pos_sel].copy_(src[k][:, :max_pos_sel].index_select(0, idx_t))
+                    else:
+                        _copy_sel0_into(src[k], idx_t, dst[k], n_alive)
+                else:
+                    _copy_sel0_into(src[k], idx_t, dst[k], n_alive)
+        if n_alive < B_cap:
+            dst["dM"][n_alive:].zero_()
+            if dst.get("turn") is not None:
+                dst["turn"][n_alive:].zero_()
+            if dst.get("res") is not None:
+                dst["res"][n_alive:].zero_()
+            if torch.is_tensor(dst.get("lex_has")):
+                dst["lex_has"][n_alive:] = False
+            if dst.get("lex_dM") is not None:
+                dst["lex_dM"][n_alive:].zero_()
+            if dst.get("lex_pend_rag") is not None:
+                dst["lex_pend_rag"][0][n_alive:] = False
+        if "_lex_has_any" in dst:
+            dst["_lex_has_any"] = bool(dst["lex_has"][:n_alive].any().item()) if torch.is_tensor(dst.get("lex_has")) else bool(src.get("_lex_has_any", False))
+        dst.pop("_dM_zero_ref", None)
+        if dst.get("near") is not None and src.get("near") is not None:
+            for i in range(5):
+                _copy_sel0_into(src["near"][i], idx_t, dst["near"][i], n_alive)
+            dst["near"][5] = src["near"][5]
+        return dst
+
+
 class _PrefStub:
     __slots__ = ("forced",)
 
@@ -1745,29 +2043,101 @@ class ClosedTraj:
     n_mp_active: int = 0
     n_mid_kl: int = 0
     win_mp_adv_sum: float = 0.0
+    row_lens: tuple = None
 
-    def slice_rows(self, rows):
-        rows = torch.as_tensor(rows, dtype=torch.long, device=self.idx.device)
+    def slice_rows(self, rows, max_len=None):
+        rows_l = list(rows)
+        rows_t = torch.as_tensor(rows_l, dtype=torch.long, device=self.idx.device)
+        L_full = self.idx.shape[1]
+        trim = max_len is not None and int(max_len) < L_full
+        L_sl = int(max_len) if trim else L_full
+        sl = slice(None, L_sl)
         return ClosedTraj(
-            idx=self.idx[rows],
-            sampled_mask=self.sampled_mask[rows],
-            temp_map=self.temp_map[rows],
-            old_logp=self.old_logp[rows],
-            adv=self.adv[rows],
-            rewards=self.rewards[rows],
-            ref_logp=None if self.ref_logp is None else self.ref_logp[rows],
-            thr_map=None if self.thr_map is None else self.thr_map[rows],
-            ref_pass_logp=None if self.ref_pass_logp is None else self.ref_pass_logp[:, rows],
-            ref_pass_mask=None if self.ref_pass_mask is None else self.ref_pass_mask[:, rows],
-            old_pass_logp=None if self.old_pass_logp is None else self.old_pass_logp[:, rows],
-            depth_mode=None if self.depth_mode is None else self.depth_mode[rows],
+            idx=self.idx[rows_t, sl],
+            sampled_mask=self.sampled_mask[rows_t, sl],
+            temp_map=self.temp_map[rows_t, sl],
+            old_logp=self.old_logp[rows_t, sl],
+            adv=self.adv[rows_t],
+            rewards=self.rewards[rows_t],
+            ref_logp=None if self.ref_logp is None else self.ref_logp[rows_t, sl],
+            thr_map=None if self.thr_map is None else self.thr_map[rows_t, sl],
+            ref_pass_logp=None if self.ref_pass_logp is None else self.ref_pass_logp[:, rows_t, sl],
+            ref_pass_mask=None if self.ref_pass_mask is None else self.ref_pass_mask[:, rows_t, sl],
+            old_pass_logp=None if self.old_pass_logp is None else self.old_pass_logp[:, rows_t, sl],
+            depth_mode=None if self.depth_mode is None else self.depth_mode[rows_t],
             K=self.K,
             n_active=self.n_active,
             n_sampled=self.n_sampled,
             n_mp_active=self.n_mp_active,
             n_mid_kl=self.n_mid_kl,
             win_mp_adv_sum=self.win_mp_adv_sum,
+            row_lens=None if self.row_lens is None else tuple(min(self.row_lens[i], L_sl) for i in rows_l),
         )
+
+
+def pack_length_buckets(tr, chunk, max_rows, max_tokens, min_rows=1, split_deep=False, deep_max_tokens=None):
+    """Group rollout rows by chunk-aligned sequence length `L_mb` so short rollouts never pay padding
+    for a single long straggler (100% bit-exact, chunk-aligned, minimal dynamic shapes).
+    When `split_deep=True` and `tr.depth_mode` is set, isolates `depth_mode > 0` (`thr=1.0`, 8-pass) rows
+    into their own bucket capped at `deep_max_tokens` and sorts non-deep rows by `(depth_mode, len)` so
+    1-pass `thr=0.0` rows skip `_rows_tail` and deep rows never push large micro-batches into dense mHC.
+    When `min_rows >= 2`, avoids `B == 1` micro-batches by merging/borrowing rows into the longer bucket
+    (100% bit-exact since PAD tokens are causal-invisible and `sampled_mask=False`).
+    Returns `[(row_indices, L_mb), ...]`."""
+    B, L_max = tr.idx.shape
+    C = int(chunk)
+    if tr.row_lens is not None and len(tr.row_lens) == B:
+        lens = tr.row_lens
+    else:
+        lens = (tr.idx != PAD).sum(dim=1).tolist()
+    dmodes = tr.depth_mode.tolist() if (split_deep and tr.depth_mode is not None) else None
+    buckets = defaultdict(list)
+    dp_rows = []
+    for i, ln in enumerate(lens):
+        if dmodes is not None and dmodes[i] > 0:
+            dp_rows.append(i)
+        else:
+            l_mb = min(L_max, max(C, ((max(1, int(ln)) + C - 1) // C) * C))
+            buckets[l_mb].append(i)
+    plan = []
+    for l_mb in sorted(buckets):
+        rows = buckets[l_mb]
+        if dmodes is not None:
+            rows = sorted(rows, key=lambda i: (dmodes[i], lens[i]))
+        mb_sz = max(1, min(int(max_rows), int(max_tokens) // max(1, l_mb)))
+        for s0 in range(0, len(rows), mb_sz):
+            plan.append([rows[s0:s0 + mb_sz], l_mb])
+    if dp_rows:
+        dp_l = min(L_max, max(C, ((max(max(1, int(lens[i])) for i in dp_rows) + C - 1) // C) * C))
+        dp_cap = int(deep_max_tokens) if deep_max_tokens is not None else int(max_tokens)
+        mb_sz = max(1, min(int(max_rows), dp_cap // max(1, dp_l)))
+        for s0 in range(0, len(dp_rows), mb_sz):
+            plan.append([dp_rows[s0:s0 + mb_sz], dp_l])
+    min_r = max(1, int(min_rows))
+    if min_r > 1 and len(plan) >= 2:
+        k = len(plan) - 1
+        while k >= 0:
+            if len(plan[k][0]) < min_r:
+                need = min_r - len(plan[k][0])
+                merged = False
+                if k + 1 < len(plan) and plan[k + 1][1] >= plan[k][1]:
+                    l_next = plan[k + 1][1]
+                    cap_next = max(1, min(int(max_rows), int(max_tokens) // max(1, l_next)))
+                    if len(plan[k + 1][0]) + len(plan[k][0]) <= cap_next:
+                        plan[k + 1][0] = plan[k][0] + plan[k + 1][0]
+                        plan.pop(k)
+                        merged = True
+                if not merged:
+                    cap_cur = max(1, min(int(max_rows), int(max_tokens) // max(1, plan[k][1])))
+                    if cap_cur >= min_r:
+                        for j in range(k - 1, -1, -1):
+                            if plan[j][1] <= plan[k][1] and len(plan[j][0]) >= min_r + need:
+                                take = plan[j][0][-need:]
+                                del plan[j][0][-need:]
+                                plan[k][0] = take + plan[k][0]
+                                break
+            k -= 1
+    return [(rows, l_mb) for rows, l_mb in plan]
 
 
 @dataclass
@@ -1789,14 +2159,14 @@ def _encode_prefix(problem, tok):
     return pref
 
 
-def _prefill_unique_prompts(model, prefs_q, thr, dev):
+def _prefill_unique_prompts(model, prefs_q, thr, dev, force_rag=False):
     """Prefill `B_q` unique prefixes (each ending in `[ASST]`) leaving ONLY `[ASST]` unstepped.
-    Uses zero-copy `_prefill_aligned` whenever prompt lengths differ (exact for any `thr`), returning
+    Uses zero-copy `_prefill_aligned` whenever prompt lengths differ (or `force_rag=True`), returning
     `(state, ord_q)` where state row `rank` corresponds to original prompt `ord_q[rank]`."""
     B_q = len(prefs_q)
     st_q = model.init_state(B_q, dev)
     uniq_lens = {len(p) for p in prefs_q}
-    if B_q > 1 and len(uniq_lens) > 1:
+    if (force_rag and min(uniq_lens) >= 2) or (B_q > 1 and len(uniq_lens) > 1):
         stubs = [_PrefStub(p) for p in prefs_q]
         ord_q = _prefill_aligned(model, stubs, st_q, overlay=True, dev=dev, want_recent=False, thr=thr)
         return st_q, ord_q
@@ -1818,7 +2188,7 @@ def rollout_closed_loop(
     rep_pen=0.0, dsl_pen=0.45, contra_pen=0.45, ungrounded_pen=0.30,
     latent_bonus=0.0, mc_format_bonus=0.0, scale=False, seed=0, cast=None,
     explore_think=0, explore_depth=0, depth_mode="direct", beta_pass=0.0,
-    cap_loops=None, collect_winners=False,
+    cap_loops=None, collect_winners=False, roll_pool=None,
 ):
     """Run K closed-loop rollouts per problem via aligned ragged `SLM.step()` (fp32/fp64 native, no bf16
     autocast overhead on eager `step()`), shared-prefix `[ASST]` expansion, vectorized GPU sampling, and
@@ -1834,16 +2204,18 @@ def rollout_closed_loop(
       - `cap_loops`: caps `model.c.cap` during rollout (defaults to `c.max_loops` whenever `explore_depth > 0`
         so `SLM.step()` and `replay_tokens_per_pass(..., deep=True)` match bit-for-bit with zero `beyond` drift).
     """
-    del cast  # Eager `SLM.step()` runs faster and cleaner in native dtype (fp32 on CUDA, fp64 in parity tests)
+    del cast  # Eager `SLM.step()` runs faster and cleaner in native dtype (fp32/bf16 on CUDA, fp64 in parity tests)
     assert depth_mode in ("direct", "free"), f"unknown depth_mode {depth_mode!r}"
     t0 = time.time()
-    c, tok = model.c, model.tok
-    dev = next(model.parameters()).device
+    rm = roll_pool.model if roll_pool is not None else model
+    c, tok = rm.c, rm.tok
+    dev = next(rm.parameters()).device
     temp_asst = temp if temp_asst is None else float(temp_asst)
     B_q = len(problems)
     B = B_q * K
-    ban = make_ban(model, dev)
+    ban = make_ban(rm, dev)
     ban[list(OPS)] = float("-inf")
+    ban_idx = torch.nonzero(ban < 0, as_tuple=False).view(-1)
 
     n_depth = min(max(0, int(explore_depth)), max(0, K - 2)) if temp_asst > 0.0 else 0
     n_shallow = n_depth // 2
@@ -1863,7 +2235,7 @@ def rollout_closed_loop(
         prefs_q = [_encode_prefix(p, tok) for p in problems]
 
         # Stage 1: Prefill the `B_q` unique prompts ONCE in aligned lockstep, leaving only final `[ASST]`.
-        st_q, ord_q = _prefill_unique_prompts(model, prefs_q, thr, dev)
+        st_q, ord_q = _prefill_unique_prompts(rm, prefs_q, thr, dev, force_rag=(roll_pool is not None))
         rank_of = [0] * B_q
         for rank, orig_q in enumerate(ord_q):
             rank_of[orig_q] = rank
@@ -1885,14 +2257,26 @@ def rollout_closed_loop(
         next_sampled = [False] * B
         next_temp = [0.0] * B
         next_lp = [0.0] * B
+        use_pool = bool(roll_pool is not None and roll_pool.can_use(st_q, B_need=max(B, B_q * (1 + int(n_shallow > 0) + int(n_deep > 0)))))
+        cur_cap = None
 
         if n_depth == 0:
-            st_q["each"] = torch.zeros((B_q, 2), dtype=torch.long, device=dev)
-            logits0 = model.step(torch.full((B_q,), ASST, dtype=torch.long, device=dev), st_q, overlay=True, thr=thr, head=True)
-            asst_passes_rank = st_q.pop("each")[:, 0].tolist()
+            if use_pool:
+                asst_cap = B_q
+                st_a = roll_pool.load_into_bucket(st_q, list(range(B_q)), asst_cap, store=roll_pool._asst_views)
+                del st_q
+                logits0 = rm.step(torch.full((asst_cap,), ASST, dtype=torch.long, device=dev), st_a, overlay=True, thr=thr, head=True, reuse_logits=True)
+                asst_passes_rank = st_a["each"][:B_q, 0].tolist()
+            else:
+                st_a = st_q
+                st_a["each"] = torch.zeros((B_q, 2), dtype=torch.long, device=dev)
+                logits0 = rm.step(torch.full((B_q,), ASST, dtype=torch.long, device=dev), st_a, overlay=True, thr=thr, head=True)
+                asst_passes_rank = st_a.pop("each")[:, 0].tolist()
             lg_dtype = torch.float64 if logits0.dtype == torch.float64 else torch.float32
-            ban_lg = ban.to(lg_dtype)
-            rows_lg0 = logits0.to(lg_dtype) + ban_lg
+            rows_lg0 = logits0.to(lg_dtype)
+            if rows_lg0 is logits0:
+                rows_lg0 = rows_lg0.clone()
+            rows_lg0.index_fill_(-1, ban_idx, float("-inf"))
             rank_t = torch.tensor(rank_of, dtype=torch.long, device=dev)
             rows_lg0_q = rows_lg0.index_select(0, rank_t)  # canonical prompt order 0..B_q-1
 
@@ -1932,13 +2316,23 @@ def rollout_closed_loop(
                         next_lp[i] = float(lp0_list[q][k])
 
             if K == 1:
-                state = st_q
+                if use_pool and roll_pool.can_use(st_a):
+                    cur_cap = roll_pool.choose_bucket(B_q)
+                    state = roll_pool.load_into_bucket(st_a, list(range(B_q)), cur_cap)
+                else:
+                    use_pool = False
+                    state = st_a
                 active = list(ord_q)
                 roll_passes = [asst_passes_rank[rank_of[q]] for q in range(B_q)]
             else:
                 expand_idx = [rank_of[q] for q in range(B_q) for _ in range(K)]
-                state = _expand_state_indices(st_q, expand_idx, dev, consume=True)
-                del st_q
+                if use_pool and roll_pool.can_use(st_a):
+                    cur_cap = roll_pool.choose_bucket(B)
+                    state = roll_pool.load_into_bucket(st_a, expand_idx, cur_cap)
+                else:
+                    use_pool = False
+                    state = _expand_state_indices(st_a, expand_idx, dev, consume=True)
+                    del st_a
                 active = list(range(B))
                 roll_passes = [asst_passes_rank[e] for e in expand_idx]
         else:
@@ -1950,18 +2344,30 @@ def rollout_closed_loop(
                 modes.append((1, 1.0))
             mode_to_slot = {m_id: idx_m for idx_m, (m_id, _) in enumerate(modes)}
             M_modes = len(modes)
-            st_m = _expand_state_indices(st_q, [rank_of[q] for _ in range(M_modes) for q in range(B_q)], dev, consume=True)
-            del st_q
+            m_idx = [rank_of[q] for _ in range(M_modes) for q in range(B_q)]
             thr_m = tuple(tv for _, tv in modes for _ in range(B_q))
-            st_m["each"] = torch.zeros((M_modes * B_q, 2), dtype=torch.long, device=dev)
-            logits_m = model.step(
-                torch.full((M_modes * B_q,), ASST, dtype=torch.long, device=dev),
-                st_m, overlay=True, thr=thr_m, head=True,
-            )
-            asst_passes_m = st_m.pop("each")[:, 0].tolist()
+            if use_pool:
+                st_m = roll_pool.load_into_bucket(st_q, m_idx, M_modes * B_q, store=roll_pool._asst_views)
+                del st_q
+                logits_m = rm.step(
+                    torch.full((M_modes * B_q,), ASST, dtype=torch.long, device=dev),
+                    st_m, overlay=True, thr=thr_m, head=True, reuse_logits=True,
+                )
+                asst_passes_m = st_m["each"][:, 0].tolist()
+            else:
+                st_m = _expand_state_indices(st_q, m_idx, dev, consume=True)
+                del st_q
+                st_m["each"] = torch.zeros((M_modes * B_q, 2), dtype=torch.long, device=dev)
+                logits_m = rm.step(
+                    torch.full((M_modes * B_q,), ASST, dtype=torch.long, device=dev),
+                    st_m, overlay=True, thr=thr_m, head=True,
+                )
+                asst_passes_m = st_m.pop("each")[:, 0].tolist()
             lg_dtype = torch.float64 if logits_m.dtype == torch.float64 else torch.float32
-            ban_lg = ban.to(lg_dtype)
-            rows_lg_m = logits_m.to(lg_dtype) + ban_lg  # (M_modes * B_q, V)
+            rows_lg_m = logits_m.to(lg_dtype)
+            if rows_lg_m is logits_m:
+                rows_lg_m = rows_lg_m.clone()
+            rows_lg_m.index_fill_(-1, ban_idx, float("-inf"))  # (M_modes * B_q, V)
 
             def _sample_asst_slice(rows_lg_slice, n_cols, force_direct=False, n_think_sub=0):
                 z_s = _mask_topk(rows_lg_slice / temp_asst, top_k)
@@ -2016,13 +2422,19 @@ def rollout_closed_loop(
                     next_tok[i], next_sampled[i], next_temp[i], next_lp[i] = tok_dp[q][j], True, float(temp_asst), float(lp_dp[q][j])
                     expand_idx.append(mode_to_slot[1] * B_q + q)
 
-            state = _expand_state_indices(st_m, expand_idx, dev, consume=True)
-            del st_m
+            if use_pool and roll_pool.can_use(st_m):
+                cur_cap = roll_pool.choose_bucket(B)
+                state = roll_pool.load_into_bucket(st_m, expand_idx, cur_cap)
+            else:
+                use_pool = False
+                state = _expand_state_indices(st_m, expand_idx, dev, consume=True)
+                del st_m
             active = list(range(B))
             roll_passes = [asst_passes_m[e] for e in expand_idx]
 
         roll_toks = [1] * B
-        state["each"] = torch.zeros((len(active), 2), dtype=torch.long, device=dev)
+        if not use_pool:
+            state["each"] = torch.zeros((len(active), 2), dtype=torch.long, device=dev)
 
         seqs = [list(prefs_q[i // K]) for i in range(B)]
         sampled_flags = [[False] * len(seqs[i]) for i in range(B)]
@@ -2032,30 +2444,54 @@ def rollout_closed_loop(
         in_think = [False] * B
         think_n = [0] * B
         gen_n = [0] * B
+        is_cuda = dev.type == "cuda"
+        tok_cpu_local = None if use_pool else (torch.empty((B,), dtype=torch.long, pin_memory=True) if is_cuda else None)
+        tok_gpu_local = None if use_pool else torch.empty((B,), dtype=torch.long, device=dev)
+        from slm.model import _step_kernels, on_triton
+        sk_step = _step_kernels() if is_cuda else None
+        use_triton_sample = bool(
+            temp > 0.0 and top_k <= 0 and is_cuda and lg_dtype == torch.float32
+            and sk_step is not None and on_triton(ban)
+        )
+        ban_mask_u8 = (ban < 0).to(torch.uint8) if use_triton_sample else None
 
         # Stage 3: Vectorized autoregressive decoding with automatic compaction of finished rollouts.
-        for _ in range(max_gen + 1):
+        for step_iter in range(max_gen + 1):
             alive_pos = [pos_a for pos_a, i in enumerate(active) if not done[i]]
             if not alive_pos:
                 break
-            n_dead = len(active) - len(alive_pos)
-            do_compact = (
-                (len(alive_pos) <= len(active) // 2 and len(active) >= 8)
-                if dev.type == "cuda"
-                else (n_dead >= 4 or (n_dead > 0 and len(alive_pos) <= len(active) // 2))
-            )
-            if do_compact and alive_pos:
-                each_now = state.pop("each")
-                ep_l = each_now[:, 0].tolist()
-                et_l = each_now[:, 1].tolist()
-                for pos_a, i in enumerate(active):
-                    roll_passes[i] += ep_l[pos_a]
-                    roll_toks[i] += et_l[pos_a]
-                _compact_state(state, alive_pos, dev)
-                active = [active[p] for p in alive_pos]
-                state["each"] = torch.zeros((len(active), 2), dtype=torch.long, device=dev)
+            if use_pool:
+                next_cap = roll_pool.next_smaller_bucket(cur_cap, len(alive_pos))
+                if next_cap is not None and roll_pool.can_use(state):
+                    each_now = state["each"]
+                    ep_l = each_now[:len(active), 0].tolist()
+                    et_l = each_now[:len(active), 1].tolist()
+                    for pos_a, i in enumerate(active):
+                        roll_passes[i] += ep_l[pos_a]
+                        roll_toks[i] += et_l[pos_a]
+                    state = roll_pool.load_into_bucket(state, alive_pos, next_cap)
+                    cur_cap = next_cap
+                    active = [active[p] for p in alive_pos]
+            else:
+                n_dead = len(active) - len(alive_pos)
+                do_compact = (
+                    (len(alive_pos) <= len(active) // 2 and len(active) >= 8)
+                    if is_cuda
+                    else (n_dead >= 4 or (n_dead > 0 and len(alive_pos) <= len(active) // 2))
+                )
+                if do_compact and alive_pos:
+                    each_now = state.pop("each")
+                    ep_l = each_now[:, 0].tolist()
+                    et_l = each_now[:, 1].tolist()
+                    for pos_a, i in enumerate(active):
+                        roll_passes[i] += ep_l[pos_a]
+                        roll_toks[i] += et_l[pos_a]
+                    _compact_state(state, alive_pos, dev)
+                    active = [active[p] for p in alive_pos]
+                    state["each"] = torch.zeros((len(active), 2), dtype=torch.long, device=dev)
 
-            step_toks = [PAD] * len(active)
+            B_step = cur_cap if use_pool else len(active)
+            step_toks = [PAD] * B_step
             takers_pos = []
             for pos_a, i in enumerate(active):
                 if done[i]:
@@ -2096,43 +2532,93 @@ def rollout_closed_loop(
             if not takers_pos:
                 break
 
-            head_arg = torch.tensor(takers_pos, dtype=torch.long, device=dev) if len(takers_pos) < len(active) else True
+            head_arg = True if (use_triton_sample or len(takers_pos) == B_step) else torch.tensor(takers_pos, dtype=torch.long, device=dev)
             # Use scalar `thr` whenever all surviving streams share one threshold (re-engages CUDA Graph fast path!).
-            active_thrs = [thr_roll[i] for i in active]
+            pad_thr = thr_roll[active[0]] if (c.fed_once and active) else 0.0
+            active_thrs = [thr_roll[i] for i in active] + ([pad_thr] * (B_step - len(active)) if B_step > len(active) else [])
             if all(t == active_thrs[0] for t in active_thrs):
                 step_thr = active_thrs[0]
             else:
                 step_thr = tuple(active_thrs)
-            logits = model.step(torch.tensor(step_toks, dtype=torch.long, device=dev), state, overlay=True, thr=step_thr, head=head_arg)
-            rows_lg = logits.to(lg_dtype) + ban_lg
-            if temp <= 0.0:
-                tok_outs = rows_lg.argmax(-1).tolist()
-                for ri, pos_a in enumerate(takers_pos):
-                    i = active[pos_a]
-                    next_tok[i], next_sampled[i], next_temp[i], next_lp[i] = tok_outs[ri], False, 0.0, 0.0
+            if use_pool:
+                t_cpu, t_gpu = roll_pool.tok_buffers(B_step)
+                t_arr = roll_pool.tok_arr(B_step)
+                if t_arr is not None:
+                    for bi_t, tv in enumerate(step_toks):
+                        t_arr[bi_t] = tv
+                    t_gpu.copy_(t_cpu, non_blocking=True)
+                elif t_cpu is not None:
+                    t_cpu.copy_(torch.tensor(step_toks, dtype=torch.long))
+                    t_gpu.copy_(t_cpu, non_blocking=True)
+                else:
+                    t_gpu.copy_(torch.tensor(step_toks, dtype=torch.long, device=dev))
+                tok_in = t_gpu
+            elif tok_cpu_local is not None:
+                tok_cpu_local[:B_step].copy_(torch.tensor(step_toks, dtype=torch.long))
+                tok_gpu_local[:B_step].copy_(tok_cpu_local[:B_step], non_blocking=True)
+                tok_in = tok_gpu_local[:B_step]
             else:
-                z = _mask_topk(rows_lg / temp, top_k)
-                lsm = F.log_softmax(z, -1)
-                probs_s = lsm.exp() if lsm.dtype == torch.float32 else lsm.exp().float()
-                tok_t = torch.multinomial(probs_s, 1, generator=gen)[:, 0]
-                lp_t = lsm.gather(1, tok_t[:, None])[:, 0]
-                tok_cpu = tok_t.to("cpu", non_blocking=True)
-                lp_outs = lp_t.tolist()
-                tok_outs = tok_cpu.tolist()
-                for ri, pos_a in enumerate(takers_pos):
+                tok_in = torch.tensor(step_toks, dtype=torch.long, device=dev)
+            logits = rm.step(tok_in, state, overlay=True, thr=step_thr, head=head_arg, reuse_logits=True)
+            if use_triton_sample and logits.dtype in (torch.bfloat16, torch.float16, torch.float32):
+                pair_buf = roll_pool.pair_buffer(B_step) if use_pool else torch.empty((B_step, 2), dtype=torch.float32, device=dev)
+                step_seed = (int(seed) * 1000003 + (step_iter + 1) * 9176 + 17) & 0x7FFFFFFF
+                sk_step.sample_logp_step(logits, ban_mask_u8, float(temp), step_seed, out_pair=pair_buf)
+                packed = pair_buf.tolist()
+                temp_f = float(temp)
+                for pos_a in takers_pos:
                     i = active[pos_a]
-                    next_tok[i] = tok_outs[ri]
+                    tk_f, lp_f = packed[pos_a]
+                    next_tok[i] = int(tk_f)
                     next_sampled[i] = True
-                    next_temp[i] = float(temp)
-                    next_lp[i] = float(lp_outs[ri])
+                    next_temp[i] = temp_f
+                    next_lp[i] = float(lp_f)
+            else:
+                rows_lg = logits if logits.dtype == lg_dtype else logits.to(lg_dtype)
+                if rows_lg is logits:
+                    rows_lg = rows_lg.clone()
+                rows_lg.index_fill_(-1, ban_idx, float("-inf"))
+                if temp <= 0.0:
+                    tok_outs = rows_lg.argmax(-1).tolist()
+                    for ri, pos_a in enumerate(takers_pos):
+                        i = active[pos_a]
+                        next_tok[i], next_sampled[i], next_temp[i], next_lp[i] = tok_outs[ri], False, 0.0, 0.0
+                else:
+                    z = _mask_topk(rows_lg / temp, top_k)
+                    lsm = F.log_softmax(z, -1)
+                    probs_s = lsm.exp() if lsm.dtype == torch.float32 else lsm.exp().float()
+                    tok_t = torch.multinomial(probs_s, 1, generator=gen)[:, 0]
+                    lp_t = lsm.gather(1, tok_t[:, None])[:, 0]
+                    if is_cuda and lg_dtype == torch.float32:
+                        # Single D2H sync for both token IDs (exact in fp32 up to 2^24) and log-probs.
+                        packed = torch.stack((tok_t.float(), lp_t), dim=1).tolist()
+                        for ri, pos_a in enumerate(takers_pos):
+                            i = active[pos_a]
+                            tk_f, lp_f = packed[ri]
+                            next_tok[i] = int(tk_f)
+                            next_sampled[i] = True
+                            next_temp[i] = float(temp)
+                            next_lp[i] = float(lp_f)
+                    else:
+                        tok_cpu = tok_t.to("cpu", non_blocking=True)
+                        lp_outs = lp_t.tolist()
+                        tok_outs = tok_cpu.tolist()
+                        for ri, pos_a in enumerate(takers_pos):
+                            i = active[pos_a]
+                            next_tok[i] = tok_outs[ri]
+                            next_sampled[i] = True
+                            next_temp[i] = float(temp)
+                            next_lp[i] = float(lp_outs[ri])
 
         if "each" in state:
-            each_now = state.pop("each")
-            ep_l = each_now[:, 0].tolist()
-            et_l = each_now[:, 1].tolist()
+            each_now = state["each"] if use_pool else state.pop("each")
+            ep_l = each_now[:len(active), 0].tolist()
+            et_l = each_now[:len(active), 1].tolist()
             for pos_a, i in enumerate(active):
                 roll_passes[i] += ep_l[pos_a]
                 roll_toks[i] += et_l[pos_a]
+            if use_pool:
+                each_now.zero_()
     finally:
         c.cap = orig_cap
 
@@ -2147,15 +2633,16 @@ def rollout_closed_loop(
 
     for i in range(B):
         s = seqs[i]
-        idx[i, :len(s)] = torch.tensor(s, dtype=torch.long)
+        ln_s = len(s)
+        idx[i, :ln_s] = torch.tensor(s, dtype=torch.long)
         if thr_map is not None:
             pref_len = len(prefs_q[i // K])
             thr_map[i, pref_len - 1:] = thr_roll[i]
-        for pos_y in range(1, len(s)):
-            if sampled_flags[i][pos_y]:
-                sampled_mask[i, pos_y - 1] = True
-                temp_map[i, pos_y - 1] = sampled_temps[i][pos_y]
-                old_logp[i, pos_y - 1] = sampled_lps[i][pos_y]
+        if ln_s > 1:
+            sf_t = torch.tensor(sampled_flags[i][1:ln_s], dtype=torch.bool)
+            sampled_mask[i, :ln_s - 1] = sf_t
+            temp_map[i, :ln_s - 1] = torch.where(sf_t, torch.tensor(sampled_temps[i][1:ln_s], dtype=torch.float64), 1.0)
+            old_logp[i, :ln_s - 1] = torch.where(sf_t, torch.tensor(sampled_lps[i][1:ln_s], dtype=torch.float64), 0.0)
 
     # Grade outcomes strictly on decoded final `answer` (NEVER on `<think>`)
     rewards = torch.zeros(B, dtype=torch.float32)
@@ -2286,6 +2773,7 @@ def rollout_closed_loop(
         K=K,
         n_active=n_active,
         n_sampled=n_sampled,
+        row_lens=tuple(len(s) for s in seqs),
     )
     return tr, {
         "prompts": int(st["prompts"]),
@@ -2413,13 +2901,25 @@ def replay_tokens_per_pass(model, tr, thr=0.5, top_k=0, cap=None, explore_mask=N
     if c.coda:
         xs = coda[0]
         if has_mid:
-            out_held, kvs = model._coda_kv(held, cis)
+            do_ck = torch.is_grad_enabled() and getattr(model, "coda_ckpt", False) and len(model.coda) >= 2 and not torch.compiler.is_compiling()
+            if do_ck:
+                use_qck = model.quick_coda_kv_ckpt is not None
+                bm_c = block_mask_2chunk(held.shape[1], c.chunk, dev) if use_qck else None
+                out_held, kvs = model.quick_coda_kv_ckpt(held, cis, bm_c) if use_qck else model._coda_kv_ckpt(held, cis)
+            else:
+                use_qck = torch.is_grad_enabled() and model.quick_coda_kv is not None
+                bm_c = block_mask_2chunk(held.shape[1], c.chunk, dev) if use_qck else None
+                out_held, kvs = model.quick_coda_kv(held, cis, bm_c) if use_qck else model._coda_kv(held, cis)
             h_final = model.norm(out_held)
             mr, m_b, m_t = mid_mask.nonzero(as_tuple=True)
             u_mid = xs[mr, m_b, m_t]
-            h_mid = model.norm(model._coda_rows(u_mid, kvs, cis, m_b, m_t, quick=False))
+            h_mid = model.norm(model._coda_rows(u_mid, kvs, cis, m_b, m_t, quick=True))
         else:
-            h_final = model.norm(model._coda(held, cis))
+            if not torch.is_grad_enabled() and model.quick_coda_eval is not None:
+                out_held = model.quick_coda_eval(held, cis)
+            else:
+                out_held = model._coda(held, cis)
+            h_final = model.norm(out_held)
             mr = m_b = m_t = h_mid = None
         h_fin_sel = h_final[mb, mt]
     else:
@@ -2458,7 +2958,7 @@ def _schulman_k3_kl(ref_lp, cur_lp, kl_clip=2.0):
 def grpo_think_loss(
     model, tr, thr=0.5, top_k=0, clip_eps=0.2, kl_beta=0.04, kl_clip=2.0, on_policy=True, cap=None,
     per_pass=False, pass_pg_weight=0.0, pass_kl_weight=0.0, halt_weight=0.0, halt_beta=0.02,
-    explore_mask=None,
+    explore_mask=None, defer_sync=False,
 ):
     """PPO/GRPO clipped surrogate + C1-linearized Schulman k3 KL over closed-loop rollouts.
 
@@ -2496,10 +2996,10 @@ def grpo_think_loss(
         surr1 = ratio * a_act
         surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * a_act
         pg = -torch.minimum(surr1, surr2).sum() / denom
-        clip_frac = float(((ratio - 1.0).abs() > clip_eps).float().mean().item())
+        clip_frac_t = ((ratio - 1.0).abs() > clip_eps).float().sum() / denom
     else:
         pg = cur.sum() * 0.0
-        clip_frac = 0.0
+        clip_frac_t = cur.new_zeros((), dtype=torch.float32)
 
     kl = cur.new_zeros(())
     if kl_beta > 0.0 and tr.ref_logp is not None and tr.sampled_mask.any():
@@ -2511,16 +3011,17 @@ def grpo_think_loss(
     pg_pass = cur.new_zeros(())
     kl_pass = cur.new_zeros(())
     halt_loss = cur.new_zeros(())
-    multi_frac = 0.0
-    mean_passes = 1.0
+    multi_frac_t = cur.new_zeros((), dtype=torch.float32)
+    mean_passes_t = cur.new_zeros((), dtype=torch.float32) if (defer_sync and tr.n_sampled) else cur.new_ones((), dtype=torch.float32)
 
     if use_pp:
         R = len(pr.pass_logp)
         r_grid = torch.arange(R, device=cur.device)[:, None, None]
         tok_passes = pr.pass_mask.sum(0)  # (B, L)
         if tr.sampled_mask.any():
-            mean_passes = float(tok_passes[tr.sampled_mask].float().mean().item())
-            multi_frac = float((tok_passes[tr.sampled_mask] >= 2).float().mean().item())
+            denom_s = max(1, tr.n_sampled or int(tr.sampled_mask.sum().item()))
+            mean_passes_t = tok_passes[tr.sampled_mask].float().sum() / denom_s
+            multi_frac_t = (tok_passes[tr.sampled_mask] >= 2).float().sum() / denom_s
         mid_mask = pr.pass_mask & (r_grid != pr.at[None])
 
         # 1. Per-pass auxiliary GRPO on intermediate passes (per-token normalized, global batch denominator)
@@ -2528,8 +3029,7 @@ def grpo_think_loss(
             mid_act = mid_mask & (adv_tok[None] != 0.0) & torch.isfinite(pr.pass_logp)
             if mid_act.any():
                 n_mid_per_tok = mid_act.sum(0).clamp(min=1)  # (B, L)
-                n_mp_toks = int((mid_act.any(0)).sum().item())
-                denom_mp = max(1, tr.n_mp_active or n_mp_toks)
+                denom_mp = tr.n_mp_active if tr.n_mp_active else max(1, int((mid_act.any(0)).sum().item()))
                 w_mid = (1.0 / n_mid_per_tok.to(cur.dtype))[None].expand_as(pr.pass_logp)[mid_act]
                 if on_policy or tr.old_pass_logp is None:
                     old_m = pr.pass_logp.detach()[mid_act]
@@ -2555,7 +3055,7 @@ def grpo_think_loss(
                 & torch.isfinite(tr.ref_pass_logp[:R_c])
             )
             if mid_kl.any():
-                denom_mkl = max(1, tr.n_mid_kl or int(mid_kl.sum().item()))
+                denom_mkl = tr.n_mid_kl if tr.n_mid_kl else max(1, int(mid_kl.sum().item()))
                 kl_pass = _schulman_k3_kl(tr.ref_pass_logp[:R_c][mid_kl], pr.pass_logp[:R_c][mid_kl], kl_clip=kl_clip).sum() / denom_mkl
 
         # 3. PonderNet halt supervision on winning multi-pass tokens (`adv > 0`, `passes >= 2`, global weight denom)
@@ -2575,15 +3075,30 @@ def grpo_think_loss(
         + kl_beta * (kl + pass_kl_weight * kl_pass)
         + halt_weight * halt_loss
     )
+    if defer_sync:
+        return total, {
+            "_tensors": torch.stack((
+                pg.detach().float(),
+                pg_pass.detach().float(),
+                kl.detach().float(),
+                kl_pass.detach().float(),
+                halt_loss.detach().float(),
+                clip_frac_t.detach().float(),
+                multi_frac_t.detach().float(),
+                mean_passes_t.detach().float(),
+            )),
+            "cur": cur.detach(),
+            "pass_logp": None if pr is None else pr.pass_logp.detach(),
+        }
     return total, {
         "pg": float(pg.detach().item()),
         "pg_pass": float(pg_pass.detach().item()),
         "kl": float(kl.detach().item()),
         "kl_pass": float(kl_pass.detach().item()),
         "halt": float(halt_loss.detach().item()),
-        "clip_frac": clip_frac,
-        "multi_frac": multi_frac,
-        "mean_passes": mean_passes,
+        "clip_frac": float(clip_frac_t.detach().item()),
+        "multi_frac": float(multi_frac_t.detach().item()),
+        "mean_passes": float(mean_passes_t.detach().item()),
         "cur": cur.detach(),
         "pass_logp": None if pr is None else pr.pass_logp.detach(),
     }

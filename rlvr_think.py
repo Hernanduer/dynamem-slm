@@ -12,11 +12,16 @@ Example (local RTX 4080, off E266):
 """
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 import os
 if __name__ == "__main__":
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+    os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
+    os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE_ALLOW_CUSTOM_AUTOGRAD", "1")
+    os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
 from pathlib import Path
 import random
 import time
@@ -28,10 +33,12 @@ from slm import tasks
 from slm.data import as_tensor, most_sheets
 from slm.model import load
 from slm.rlvr_think import (
+    RolloutPool,
     ThinkTaskPool,
     compound_mc_sft_conv,
     freeze_think_rlvr_base,
     grpo_think_loss,
+    pack_length_buckets,
     replay_tokens,
     replay_tokens_per_pass,
     rollout_closed_loop,
@@ -42,26 +49,53 @@ import train as T
 
 
 @torch.no_grad()
-def eval_greedy_think(model, val_problems, thr=0.5, max_gen=224, max_think=160, cast=None):
+def eval_greedy_think(model, val_problems, thr=0.5, max_gen=224, max_think=160, cast=None, roll_pool=None, cap_loops=None):
     """Evaluate greedy (temp=0) verifiable accuracy and `<asst>` routing selectivity on held-out problems."""
     was = model.training
     model.eval()
-    _, st = rollout_closed_loop(
-        model, val_problems, K=1, temp=0.0, temp_asst=0.0, top_k=0, thr=thr,
-        max_gen=max_gen, max_think=max_think, beta_think=0.0, seed=0, cast=cast,
-    )
+    eval_m = model
+    use_rp = None
+    if roll_pool is not None:
+        roll_pool.sync_from(model)
+        eval_m = roll_pool.model
+        if cap_loops is not None or eval_m.c.cap <= eval_m.c.max_loops:
+            use_rp = roll_pool
+    chunk_b = use_rp.max_bucket if (use_rp is not None and len(val_problems) > use_rp.max_bucket) else len(val_problems)
+    right = rollouts = hard_ok = hard_n = hard_th = easy_ok = easy_n = easy_th = 0
+    per_kind = {}
+    for s0 in range(0, len(val_problems), max(1, chunk_b)):
+        sub_p = val_problems[s0:s0 + chunk_b]
+        _, st = rollout_closed_loop(
+            eval_m, sub_p, K=1, temp=0.0, temp_asst=0.0, top_k=0, thr=thr,
+            max_gen=max_gen, max_think=max_think, beta_think=0.0, seed=0, cast=cast,
+            cap_loops=cap_loops, roll_pool=use_rp,
+        )
+        right += st["right"]
+        rollouts += st["rollouts"]
+        for k, v in st["per_kind"].items():
+            pk = per_kind.setdefault(k, [0] * 7)
+            for j in range(7):
+                pk[j] += v[j]
+        n_h = sum(1 for p in sub_p if p.want_think)
+        n_e = len(sub_p) - n_h
+        hard_n += n_h
+        easy_n += n_e
+        hard_ok += round(st["hard_acc"] * n_h)
+        hard_th += round(st["hard_th"] * n_h)
+        easy_ok += round(st["easy_acc"] * n_e)
+        easy_th += round(st["easy_th"] * n_e)
     if was:
         model.train()
-    acc = st["right"] / max(1, st["rollouts"])
+    acc = right / max(1, rollouts)
     detail = "  ".join(
         f"{k}:{v[0]/max(1,v[1]):.0%}(th{v[4]/max(1,v[1]):.0%})"
-        for k, v in sorted(st["per_kind"].items())
+        for k, v in sorted(per_kind.items())
     )
-    return acc, st["hard_acc"], st["easy_acc"], st["hard_th"], st["easy_th"], detail
+    return acc, hard_ok / max(1, hard_n), easy_ok / max(1, easy_n), hard_th / max(1, hard_n), easy_th / max(1, easy_n), detail
 
 
-def sft_anchor_step(model, tok, stories, step, seed, max_len, tokens, p_story, think_story, chunk, dev, cast, mix_compound_mc=False):
-    """Lightweight interleaved SFT anchor (mix15-english + Tier-4/OOW tasks at 1024 tok) keeping prose & OOW locked."""
+def _prep_sft_batch(tok, stories, step, seed, max_len, tokens, p_story, think_story, chunk, mix_compound_mc=False, pin=False):
+    """Build one SFT anchor batch on CPU (thread-safe for background prefetch during GPU rollout/ref)."""
     rng = random.Random(f"rlth-sft-{seed}-{step}")
     n_rows = max(2, tokens // max_len)
     is_story = (stories is not None) and (rng.random() < p_story)
@@ -84,7 +118,17 @@ def sft_anchor_step(model, tok, stories, step, seed, max_len, tokens, p_story, t
         if mix_compound_mc and n_rows >= 2:
             convs.append(compound_mc_sft_conv(rng, max_len, tok))
     conv, sheets, load_at = as_tensor(convs, max_len, chunk, most_sheets(max_len))
-    conv, sheets, load_at = conv.to(dev), sheets.long().to(dev), load_at.long().to(dev)
+    if pin:
+        conv, sheets, load_at = conv.pin_memory(), sheets.pin_memory(), load_at.pin_memory()
+    return is_story, conv, sheets, load_at
+
+
+def _run_sft_batch(model, batch, dev, cast):
+    is_story, conv, sheets, load_at = batch
+    nb = dev == "cuda"
+    conv = conv.to(dev, non_blocking=nb)
+    sheets = sheets.long().to(dev, non_blocking=nb)
+    load_at = load_at.long().to(dev, non_blocking=nb)
     thoughts, points = (t.long() for t in tasks.unpack(conv))
     idx, mask = conv[:, 0].long(), conv[:, 1].float()
     weight = (mask + 0.1 * (1.0 - mask)) * (idx != PAD)
@@ -100,6 +144,12 @@ def sft_anchor_step(model, tok, stories, step, seed, max_len, tokens, p_story, t
             rest=is_story,
         )
     return loss
+
+
+def sft_anchor_step(model, tok, stories, step, seed, max_len, tokens, p_story, think_story, chunk, dev, cast, mix_compound_mc=False):
+    """Lightweight interleaved SFT anchor (mix15-english + Tier-4/OOW tasks at 1024 tok) keeping prose & OOW locked."""
+    batch = _prep_sft_batch(tok, stories, step, seed, max_len, tokens, p_story, think_story, chunk, mix_compound_mc=mix_compound_mc)
+    return _run_sft_batch(model, batch, dev, cast)
 
 
 def main(argv=None):
@@ -165,6 +215,12 @@ def main(argv=None):
     ap.add_argument("--swa-from", type=int, default=None)
     ap.add_argument("--swa-every", type=int, default=15)
     ap.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True,
+                    help="compile hot elementwise leaves via SLM.compile_rlvr(workers=1) on CUDA (~10s cold, ~1-2s warm)")
+    ap.add_argument("--rollout-bf16", action=argparse.BooleanOptionalAction, default=True,
+                    help="run closed-loop rollouts on a native bf16 shadow copy (43 MB, synced in-place once/step)")
+    ap.add_argument("--rollout-pool", action=argparse.BooleanOptionalAction, default=True,
+                    help="reuse fixed-address ragged bucket states across steps/compactions (zero CG recapture)")
     ap.add_argument("--gpu-gb", type=float, default=10.5)
     ap.add_argument("--seed", type=int, default=267)
     a = ap.parse_args(argv)
@@ -203,11 +259,23 @@ def main(argv=None):
         ref_model = copy.deepcopy(model).eval()
         for p in ref_model.parameters():
             p.requires_grad_(False)
+        if dev == "cuda" and a.bf16 and torch.cuda.is_bf16_supported():
+            ref_model.bfloat16()
+
+    roll_pool = None
+    if dev == "cuda" and a.rollout_pool:
+        b_full = max(1, a.prompts * a.K)
+        b_list = sorted({b for b in (4, 8, 16, 32, 64, b_full) if 1 <= b <= b_full})
+        roll_pool = RolloutPool(model, buckets=b_list, bf16=(a.bf16 and a.rollout_bf16))
 
     freeze_msg = ""
     if a.freeze_base:
         n_tr, n_fr = freeze_think_rlvr_base(model)
         freeze_msg = f" | freeze_base ({n_tr:,} trainable / {n_fr:,} frozen)"
+
+    if dev == "cuda" and a.compile:
+        # Lightweight leaf compile (~10-12s cold, ~1-2s warm; native bf16 eager `ref_model` is ~0.18s/step with 0 compile).
+        model.compile_rlvr(workers=1)
 
     pool = ThinkTaskPool(tok, mode=a.pool, hard_p=a.hard_p)
     stories = Corpus(a.stories) if (a.sft_every > 0 and a.stories and Path(a.stories).exists()) else None
@@ -233,7 +301,9 @@ def main(argv=None):
     )
 
     val_problems = pool.sample(a.eval_n, seed=f"rlth-val-{a.seed}")
-    acc0, h0, e0, hth0, eth0, det0 = eval_greedy_think(model, val_problems, thr=a.thr, max_gen=a.max_gen, max_think=a.max_think, cast=cast)
+    acc0, h0, e0, hth0, eth0, det0 = eval_greedy_think(
+        model, val_problems, thr=a.thr, max_gen=a.max_gen, max_think=a.max_think, cast=cast, roll_pool=roll_pool,
+    )
     print(f"  eval step    0 (base): acc={acc0:.1%} (hard={h0:.1%} easy={e0:.1%}) <think> hard={hth0:.1%} easy={eth0:.1%} (gap={100*(hth0-eth0):+.1f}pt)\n    {det0}", flush=True)
     best_acc = acc0
 
@@ -244,17 +314,29 @@ def main(argv=None):
     winners_path = (out / "winners.jsonl") if a.save_winners else None
     n_winners_tot = 0
     t_start = time.time()
+    sft_exec = ThreadPoolExecutor(max_workers=1) if a.sft_every > 0 else None
 
-    for step in range(1, a.steps + 1):
+    try:
+      for step in range(1, a.steps + 1):
         ramp = min(1.0, step / max(1, a.warmup)) if a.warmup > 0 else 1.0
         lr = a.lr * min(ramp, T.wsd(step, a.steps, fall, a.floor))
         for g in opt.param_groups:
             g["lr"] = lr
 
+        sft_fut = None
+        if sft_exec is not None and step % a.sft_every == 0:
+            sft_fut = sft_exec.submit(
+                _prep_sft_batch, tok, stories, step, a.seed, a.sft_len, a.sft_tokens,
+                a.sft_p_story, a.think_story, model.c.chunk,
+                mix_compound_mc=(a.pool == "grounded"), pin=(dev == "cuda"),
+            )
+
         problems = pool.sample(a.prompts, seed=f"rlth-tr-{a.seed}-{step}")
 
-        # 1. Fast aligned closed-loop batched rollouts (fp32 eager step)
+        # 1. Fast aligned closed-loop batched rollouts (zero-recapture RolloutPool + native bf16 shadow on CUDA)
         model.eval()
+        if roll_pool is not None:
+            roll_pool.sync_from(model)
         tr, st = rollout_closed_loop(
             model, problems, K=a.K, temp=a.temp, temp_asst=a.temp_asst, top_k=a.top_k, thr=a.thr,
             max_gen=a.max_gen, max_think=a.max_think, beta_think=a.beta_think,
@@ -264,6 +346,7 @@ def main(argv=None):
             scale=a.scale, seed=1_000_003 * a.seed + step, cast=cast,
             explore_think=a.explore_think, explore_depth=eff_exp_depth, depth_mode=a.depth_mode,
             beta_pass=a.beta_pass, cap_loops=eff_cap, collect_winners=a.save_winners,
+            roll_pool=roll_pool,
         )
         if winners_path is not None and st.get("winners"):
             with winners_path.open("a", encoding="utf-8") as wf:
@@ -272,53 +355,72 @@ def main(argv=None):
                     wf.write(json.dumps(rec, ensure_ascii=True) + "\n")
                     n_winners_tot += 1
 
-        # Dynamic replay micro-batch capped by token budget so long L=1536/2048 batches never OOM
+        # Length-bucketed + depth-split micro-batches (100% bit-exact: short rollouts never pay straggler padding,
+        # 1-pass thr=0 rows skip `_rows_tail`, and deep thr=1 rows stay isolated in their own compact micro-batch).
         L_cur = tr.idx.shape[1]
-        tok_cap = a.micro_tokens if a.micro_tokens > 0 else (a.micro * (1024 if a.gpu_gb > 16 else 512))
-        eff_micro = max(1, min(a.micro, tok_cap // max(1, L_cur)))
+        C_chk = model.c.chunk
+        if a.micro_tokens > 0:
+            tok_cap = a.micro_tokens
+            dp_cap = max(C_chk, tok_cap // 2)
+        elif a.gpu_gb >= 10.5:
+            tok_cap = max(a.micro * 512, a.micro * 1024)
+            dp_cap = max(a.micro * 512, 8 * C_chk) if a.gpu_gb >= 10.8 else (8 * C_chk)
+        else:
+            tok_cap = a.micro * 512
+            dp_cap = 8 * C_chk
+        tr_max_rows = max(a.micro, tok_cap // max(1, C_chk))
+        ref_tok_cap = tok_cap * 2
+        ref_max_rows = max(a.micro * 2, ref_tok_cap // max(1, C_chk))
+        train_plan = pack_length_buckets(
+            tr, C_chk, tr_max_rows, tok_cap,
+            min_rows=(2 if (dev == "cuda" and a.compile) else 1),
+            split_deep=use_pp, deep_max_tokens=dp_cap,
+        )
+        ref_plan = pack_length_buckets(
+            tr, C_chk, ref_max_rows, ref_tok_cap,
+            split_deep=use_pp, deep_max_tokens=ref_tok_cap // 2,
+        )
 
         # 2. Frozen reference log-probs (final pass + per-pass when `--per-pass`) + global batch denominators
         t_ref0 = time.time()
         D_max = model.c.max_loops
-        if st["moved"] > 0 and (ref_model is not None or (use_pp and tr.idx.shape[0] > eff_micro)):
+        if st["moved"] > 0 and (ref_model is not None or (use_pp and len(train_plan) > 1)):
             B_tot = tr.idx.shape[0]
-            ref_parts = []
-            ref_pp_parts = []
-            ref_pm_parts = []
+            ref_lp_full = torch.zeros((B_tot, L_cur), dtype=torch.float32, device=dev) if ref_model is not None else None
+            ref_pp_full = torch.zeros((D_max, B_tot, L_cur), dtype=torch.float32, device=dev) if (use_pp and ref_model is not None) else None
+            ref_pm_full = torch.zeros((D_max, B_tot, L_cur), dtype=torch.bool, device=dev) if use_pp else None
             count_model = ref_model if ref_model is not None else model
-            with torch.no_grad(), cast():
-                for s0 in range(0, B_tot, eff_micro):
-                    sub = tr.slice_rows(range(s0, min(B_tot, s0 + eff_micro)))
+            ref_use_ac = not (ref_model is not None and next(ref_model.parameters()).dtype == torch.bfloat16)
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=(a.bf16 and dev == "cuda" and ref_use_ac)):
+                for rows_mb, l_mb in ref_plan:
+                    sub = tr.slice_rows(rows_mb, max_len=l_mb)
+                    rt = torch.as_tensor(rows_mb, dtype=torch.long, device=dev)
                     if use_pp:
                         rpr = replay_tokens_per_pass(count_model, sub, thr=a.thr, top_k=a.top_k, cap=eff_cap)
-                        R_cur = rpr.pass_logp.shape[0]
-                        if R_cur < D_max:
-                            pad_n = D_max - R_cur
-                            plp = F.pad(rpr.pass_logp, (0, 0, 0, 0, 0, pad_n), value=0.0)
-                            pmk = F.pad(rpr.pass_mask, (0, 0, 0, 0, 0, pad_n), value=False)
-                        else:
-                            plp, pmk = rpr.pass_logp[:D_max], rpr.pass_mask[:D_max]
-                        ref_pm_parts.append(pmk)
+                        R_cur = min(D_max, rpr.pass_logp.shape[0])
+                        ref_pm_full[:R_cur, rt, :l_mb] = rpr.pass_mask[:R_cur]
                         if ref_model is not None:
-                            ref_parts.append(rpr.cur)
-                            ref_pp_parts.append(plp)
+                            ref_lp_full[rt, :l_mb] = rpr.cur.to(torch.float32)
+                            ref_pp_full[:R_cur, rt, :l_mb] = rpr.pass_logp[:R_cur].to(torch.float32)
                     elif ref_model is not None:
-                        ref_parts.append(replay_tokens(ref_model, sub, thr=a.thr, top_k=a.top_k, cap=eff_cap))
-            if ref_model is not None and ref_parts:
-                tr.ref_logp = torch.cat(ref_parts, dim=0)
-            if use_pp and ref_pm_parts:
-                all_pm = torch.cat(ref_pm_parts, dim=1)
-                if ref_model is not None and ref_pp_parts:
-                    tr.ref_pass_logp = torch.cat(ref_pp_parts, dim=1)
-                    tr.ref_pass_mask = all_pm
+                        ref_lp_full[rt, :l_mb] = replay_tokens(ref_model, sub, thr=a.thr, top_k=a.top_k, cap=eff_cap).to(torch.float32)
+            if ref_model is not None:
+                tr.ref_logp = ref_lp_full
+            if use_pp:
+                if ref_model is not None:
+                    tr.ref_pass_logp = ref_pp_full
+                    tr.ref_pass_mask = ref_pm_full
                 # Exact global multi-pass denominators across full batch (micro-batch-size invariant!)
-                ref_tp = all_pm.sum(0)  # (B, L)
+                ref_tp = ref_pm_full.sum(0)  # (B, L)
                 mp_all = ref_tp >= 2
-                tr.n_mp_active = int((mp_all & (tr.adv[:, None] != 0.0)).sum().item())
-                tr.n_mid_kl = int((ref_tp - 1).clamp(min=0).sum().item())
-                tr.win_mp_adv_sum = float(
-                    torch.where(mp_all & (tr.adv[:, None] > 0.0), tr.adv[:, None].clamp(min=0.0).float(), 0.0).sum().item()
-                )
+                stats_ref = torch.stack((
+                    (mp_all & (tr.adv[:, None] != 0.0)).sum().float(),
+                    (ref_tp - 1).clamp(min=0).sum().float(),
+                    torch.where(mp_all & (tr.adv[:, None] > 0.0), tr.adv[:, None].clamp(min=0.0).float(), 0.0).sum(),
+                )).tolist()
+                tr.n_mp_active = int(stats_ref[0])
+                tr.n_mid_kl = int(stats_ref[1])
+                tr.win_mp_adv_sum = float(stats_ref[2])
         ref_s = time.time() - t_ref0
 
         # 3. Differentiable GRPO updates (+ per-pass supervision + optional SFT anchor)
@@ -330,11 +432,10 @@ def main(argv=None):
             B_tot = tr.idx.shape[0]
             for ep in range(a.epochs):
                 opt.zero_grad(set_to_none=True)
-                ep0_pp_parts = [] if (ep == 0 and a.epochs > 1 and use_pp) else None
-                for s0 in range(0, B_tot, eff_micro):
-                    s1 = min(B_tot, s0 + eff_micro)
-                    w_mb = float(s1 - s0) / float(B_tot)
-                    sub = tr.slice_rows(range(s0, s1))
+                old_pp_full = torch.zeros((D_max, B_tot, L_cur), dtype=torch.float32, device=dev) if (ep == 0 and a.epochs > 1 and use_pp) else None
+                acc_t = torch.zeros((8,), dtype=torch.float32, device=dev)
+                for rows_mb, l_mb in train_plan:
+                    sub = tr.slice_rows(rows_mb, max_len=l_mb)
                     with cast():
                         # Global batch denominators live on `tr`, so pass unscaled weights (micro-batch invariant!)
                         loss, info = grpo_think_loss(
@@ -345,48 +446,49 @@ def main(argv=None):
                             pass_kl_weight=eff_pass_kl,
                             halt_weight=eff_halt_w,
                             halt_beta=a.halt_beta,
+                            defer_sync=True,
                         )
                     if loss.requires_grad and torch.isfinite(loss):
                         loss.backward()
                     elif not torch.isfinite(loss):
                         continue
-                    if ep0_pp_parts is not None and info.get("pass_logp") is not None:
+                    if old_pp_full is not None and info.get("pass_logp") is not None:
                         plp_e = info["pass_logp"]
-                        R_e = plp_e.shape[0]
-                        ep0_pp_parts.append(F.pad(plp_e, (0, 0, 0, 0, 0, D_max - R_e), value=0.0) if R_e < D_max else plp_e[:D_max])
-                    pg_sum += info["pg"]
-                    pg_p_sum += info["pg_pass"]
-                    kl_sum += info["kl"]
-                    kl_p_sum += info["kl_pass"]
-                    halt_sum += info["halt"]
-                    clip_sum += info["clip_frac"] * w_mb
-                    mp_sum += info["multi_frac"] * w_mb
-                    passes_sum += info["mean_passes"] * w_mb
-                if ep0_pp_parts:
-                    tr.old_pass_logp = torch.cat(ep0_pp_parts, dim=1)
-                if ep == 0 and a.sft_every > 0 and step % a.sft_every == 0:
-                    s_loss = sft_anchor_step(
-                        model, tok, stories, step, a.seed, a.sft_len, a.sft_tokens,
-                        a.sft_p_story, a.think_story, model.c.chunk, dev, cast,
-                        mix_compound_mc=(a.pool == "grounded"),
-                    )
+                        R_e = min(D_max, plp_e.shape[0])
+                        rt = torch.as_tensor(rows_mb, dtype=torch.long, device=dev)
+                        old_pp_full[:R_e, rt, :l_mb] = plp_e[:R_e].to(torch.float32)
+                    acc_t.add_(info["_tensors"])
+                if old_pp_full is not None:
+                    tr.old_pass_logp = old_pp_full
+                sft_t = None
+                if ep == 0 and sft_fut is not None:
+                    s_loss = _run_sft_batch(model, sft_fut.result(), dev, cast)
                     (a.sft_weight * s_loss).backward()
-                    sft_val = float(s_loss.detach().item())
-                gnorm_sum += float(torch.nn.utils.clip_grad_norm_(model.parameters(), a.grad_clip))
+                    sft_t = s_loss.detach().float()
+                gnorm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), a.grad_clip)
                 opt.step()
                 n_upd += 1
-        elif a.sft_every > 0 and step % a.sft_every == 0:
+                # Single D2H sync for all epoch metrics + gnorm + sft_loss!
+                pack_out = torch.cat((acc_t, gnorm_t.detach().float().view(1), (sft_t if sft_t is not None else acc_t.new_zeros(())).view(1))).tolist()
+                pg_sum += pack_out[0]
+                pg_p_sum += pack_out[1]
+                kl_sum += pack_out[2]
+                kl_p_sum += pack_out[3]
+                halt_sum += pack_out[4]
+                clip_sum += pack_out[5]
+                mp_sum += pack_out[6]
+                passes_sum += pack_out[7]
+                gnorm_sum += pack_out[8]
+                if sft_t is not None:
+                    sft_val = pack_out[9]
+        elif sft_fut is not None:
             opt.zero_grad(set_to_none=True)
-            s_loss = sft_anchor_step(
-                model, tok, stories, step, a.seed, a.sft_len, a.sft_tokens,
-                a.sft_p_story, a.think_story, model.c.chunk, dev, cast,
-                mix_compound_mc=(a.pool == "grounded"),
-            )
+            s_loss = _run_sft_batch(model, sft_fut.result(), dev, cast)
             (a.sft_weight * s_loss).backward()
-            sft_val = float(s_loss.detach().item())
-            gnorm_sum += float(torch.nn.utils.clip_grad_norm_(model.parameters(), a.grad_clip))
+            gnorm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), a.grad_clip)
             opt.step()
             n_upd += 1
+            sft_val, gnorm_sum = torch.stack((s_loss.detach().float(), gnorm_t.detach().float())).tolist()
         rep_s = time.time() - t_rep0
 
         if step >= swa_from and ((step - swa_from) % a.swa_every == 0 or step == a.steps):
@@ -466,7 +568,9 @@ def main(argv=None):
             win_kinds.clear()
 
         if (a.eval_every > 0 and step % a.eval_every == 0) or step == a.steps:
-            acc_v, hv, ev, hth, eth, det_v = eval_greedy_think(model, val_problems, thr=a.thr, max_gen=a.max_gen, max_think=a.max_think, cast=cast)
+            acc_v, hv, ev, hth, eth, det_v = eval_greedy_think(
+                model, val_problems, thr=a.thr, max_gen=a.max_gen, max_think=a.max_think, cast=cast, roll_pool=roll_pool,
+            )
             print(
                 f"  eval step {step:4d}: acc={acc_v:.1%} ({acc_v-acc0:+.1%}) hard={hv:.1%} easy={ev:.1%} "
                 f"<think> hard={hth:.1%} easy={eth:.1%} (gap={100*(hth-eth):+.1f}pt)\n    {det_v}",
@@ -482,10 +586,15 @@ def main(argv=None):
                 T.save_swa(model, swa_sum, swa_n, out / "swa", step=step, tune=True)
             if dev == "cuda":
                 torch.cuda.empty_cache()
+    finally:
+        if sft_exec is not None:
+            sft_exec.shutdown(wait=False)
 
     if swa_n:
         swa_m = load(str(out / "swa" / "model.pt"), device=dev)
-        acc_s, hs, es, hths, eths, det_s = eval_greedy_think(swa_m, val_problems, thr=a.thr, max_gen=a.max_gen, max_think=a.max_think, cast=cast)
+        acc_s, hs, es, hths, eths, det_s = eval_greedy_think(
+            swa_m, val_problems, thr=a.thr, max_gen=a.max_gen, max_think=a.max_think, cast=cast, roll_pool=roll_pool,
+        )
         print(
             f"  eval SWA ({swa_n} snaps): acc={acc_s:.1%} ({acc_s-acc0:+.1%}) hard={hs:.1%} easy={es:.1%} "
             f"<think> hard={hths:.1%} easy={eths:.1%} (gap={100*(hths-eths):+.1f}pt)\n    {det_s}",

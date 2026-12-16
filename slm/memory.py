@@ -421,6 +421,10 @@ class Overlay(nn.Module):
             if c is not None and c[0] == sig:
                 return c[1]
             w_all = torch.cat((qw, qew), dim=0)
+            if c is not None and c[1].shape == w_all.shape and c[1].dtype == w_all.dtype and c[1].device == w_all.device:
+                c[1].copy_(w_all)
+                self._w_q_cache = (sig, c[1])
+                return c[1]
             self._w_q_cache = (sig, w_all)
             return w_all
         return torch.cat((self.q.weight, self.q_extra.weight), dim=0)
@@ -433,6 +437,10 @@ class Overlay(nn.Module):
             if c is not None and c[0] == sig:
                 return c[1]
             w_out = torch.cat((ow, oew), dim=1)
+            if c is not None and c[1].shape == w_out.shape and c[1].dtype == w_out.dtype and c[1].device == w_out.device:
+                c[1].copy_(w_out)
+                self._w_o_cache = (sig, c[1])
+                return c[1]
             self._w_o_cache = (sig, w_out)
             return w_out
         return torch.cat((self.o.weight, self.o_extra.weight), dim=1)

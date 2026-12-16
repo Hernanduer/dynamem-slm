@@ -43,13 +43,31 @@ class DecodeMixin:
     def _set_p0_src(cg, src_name, p0_d):
         cg["p0_cur"] = p0_d
         cg["p0_src_st"] = cg[f"{src_name}_st"]
-        if cg["p0_src"] != src_name:
+        old = cg["p0_src"]
+        if old != src_name:
+            sc = cg["src_cache"]
+            if old is not None:
+                sc[old] = (
+                    cg["fin_st"], cg["fin_g"], cg["fin_out"],
+                    cg["coda_st"], cg["coda_g"], cg["coda_out"],
+                    cg["pr_st"], cg["pr_g"], cg["pr_out"],
+                    cg["fin_r_st"], cg["fin_r_g"], cg["fin_r_out"],
+                )
             cg["p0_src"] = src_name
-            cg["fin_st"] = 0
-            cg["coda_st"] = 0
-            for i in range(len(cg["pr_st"])):
-                cg["pr_st"][i] = 0
-                cg["fin_r_st"][i] = 0
+            saved = sc.get(src_name)
+            if saved is not None:
+                (
+                    cg["fin_st"], cg["fin_g"], cg["fin_out"],
+                    cg["coda_st"], cg["coda_g"], cg["coda_out"],
+                    cg["pr_st"], cg["pr_g"], cg["pr_out"],
+                    cg["fin_r_st"], cg["fin_r_g"], cg["fin_r_out"],
+                ) = saved
+            else:
+                D = len(cg["pr_st"])
+                cg["fin_st"], cg["fin_g"], cg["fin_out"] = 0, None, None
+                cg["coda_st"], cg["coda_g"], cg["coda_out"] = 0, None, None
+                cg["pr_st"], cg["pr_g"], cg["pr_out"] = [0] * D, [None] * D, [None] * D
+                cg["fin_r_st"], cg["fin_r_g"], cg["fin_r_out"] = [0] * D, [None] * D, [None] * D
 
     @staticmethod
     def _cg_run_stage(cg, name, fn):
@@ -273,6 +291,8 @@ class DecodeMixin:
             for blk in grp
             if blk.agate is not None
         )
+        mem_ptrs = (self.mem._w_q_all().data_ptr(), self.mem._w_o_all().data_ptr()) if self.mem.read_h > 1 else ()
+        lb_ptr = self._loopback_bias(torch.float32).data_ptr() if c.loopback else 0
         lex_has_flag = (
             (bool(st.get("_lex_has_any", False)) if win.rag else bool(st.get("lex_has", False)))
             if (c.lex_ent and overlay)
@@ -306,10 +326,15 @@ class DecodeMixin:
             st["res"].data_ptr() if c.fed_once else 0,
             st["tokens"].data_ptr(), st["passes"].data_ptr(),
             st["each"].data_ptr() if has_each else 0,
-            qkva_ptrs,
+            qkva_ptrs, mem_ptrs, lb_ptr,
         )
         cg = st.get("_cg")
         if cg is not None and cg["key"] == key:
+            return cg
+        cg_cache = st.get("_cg_cache")
+        if cg_cache is not None and key in cg_cache:
+            cg = cg_cache[key]
+            st["_cg"] = cg
             return cg
 
         W_static = 2 * C
@@ -401,7 +426,7 @@ class DecodeMixin:
             "pr_lanes": pr_lanes_t,
             "pr_phist": pr_phist_t,
             "pr_ymid": pr_ymid_t,
-            "p0_src": None, "p0_src_st": 0, "p0_cur": None,
+            "p0_src": None, "p0_src_st": 0, "p0_cur": None, "src_cache": {},
             "p0_st": 0, "p0_g": None, "p0_out": None,
             "p0_fin_st": 0, "p0_fin_g": None, "p0_fin_out": None,
             "p0_all_st": 0, "p0_all_g": None, "p0_all_out": None,
@@ -917,6 +942,10 @@ class DecodeMixin:
             cg["pr_need_say"] = need_say_list
             cg["run_fin_r"] = run_fin_r_list
         st["_cg"] = cg
+        cg_cache = st.setdefault("_cg_cache", {})
+        if len(cg_cache) >= 4:
+            cg_cache.pop(next(iter(cg_cache)))
+        cg_cache[key] = cg
         return cg
 
     @torch.no_grad()
@@ -1043,10 +1072,10 @@ class DecodeMixin:
 
             # Single-launch fused graph dispatch:
             # - `thr == 0.0`: 1 launch (`p0_fin`), 0 D2H syncs (1 sync if `pick` reads token ID).
-            # - `0 < thr < 0.85` with `has_pick` (`Session.send()`): 1 launch (`p0_fin`) + 1 combined D2H sync!
-            # - `0 < thr < 0.85` without `has_pick` (raw `step()`): `p0` -> sync -> async `fin` so `fin` overlaps next step!
+            # - `0 < thr < 0.85` with `has_pick` (`Session.send()`) or `reuse_logits` (RLVR): 1 launch (`p0_fin`), 0 mid-step sync!
+            # - `0 < thr < 0.85` raw `step()`: `p0` -> sync -> async `fin` so `fin` overlaps next step.
             # - `thr_max >= 0.85` (scalar or mixed per-row list/tuple with any deep row): 1 launch (`p0_all`), 1 guard sync!
-            use_p0_fin = (thr_f is not None and (thr_f == 0.0 or (thr_f < 0.85 and cg["has_pick"])))
+            use_p0_fin = (thr_f is not None and (thr_f == 0.0 or (thr_f < 0.85 and (cg["has_pick"] or reuse_logits))))
             use_p0_all = (thr_max is not None and thr_max >= 0.85 and cg["has_pr"] and top > 1)
             if use_p0_fin:
                 p0 = self._cg_run_stage(cg, "p0_fin", cg["run_p0_fin"])

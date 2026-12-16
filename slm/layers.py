@@ -151,7 +151,32 @@ def rope(start, n, hd, device, grown=False):
 QK_TOP = 8.0  # `qk_norm`: the highest score two normed vectors start with
 
 
+_QK_ROPE_COMPILED = None
+
+
+def _qk_norm_rope_fn(q_raw, k_raw, gq, gk, cis_flat):
+    """Fused QK-RMSNorm + RoPE on flat `(N, h, hd)`, `(N, g, hd)` tensors (zero Python int args -> single dynamic graph)."""
+    hd = q_raw.shape[-1]
+    cos, sin = cis_flat.unbind(-1)
+    q = F.rms_norm(wide(q_raw), (hd,), eps=1e-6) * gq
+    qa, qb = q.unflatten(-1, (-1, 2)).unbind(-1)
+    q = torch.stack((qa * cos - qb * sin, qa * sin + qb * cos), -1).flatten(-2).to(q_raw.dtype)
+    k = F.rms_norm(wide(k_raw), (hd,), eps=1e-6) * gk
+    ka, kb = k.unflatten(-1, (-1, 2)).unbind(-1)
+    k = torch.stack((ka * cos - kb * sin, ka * sin + kb * cos), -1).flatten(-2).to(k_raw.dtype)
+    return q, k
+
+
+def enable_fast_qk_rope():
+    """Lazily compile the stateless `_qk_norm_rope_fn` elementwise leaf kernel (shared across all blocks)."""
+    global _QK_ROPE_COMPILED
+    if _QK_ROPE_COMPILED is None:
+        _QK_ROPE_COMPILED = torch.compile(_qk_norm_rope_fn, fullgraph=True, dynamic=True)
+    return _QK_ROPE_COMPILED
+
+
 class Block(nn.Module):
+    _fast_qk_rope = False
     def __init__(self, c, group="pre", v_res=False):  # group: "pre", "loop" or "coda" (each with a size of its own: `Config.loop_mlp`, ...)
         super().__init__()
         self.h, self.hd = (c.coda_n_head if group == "coda" else 0) or c.n_head, c.hd  # heads need not add up to d: attention has its own width
@@ -392,6 +417,20 @@ class Block(nn.Module):
         """Like `qkv_gate`, returning `(q, k, v, gate)` separately with zero `torch.cat((k, v), -1)` copy."""
         (B, n, d), h, g = x.shape, self.h, self.g
         xn = self.n1(x)
+        if (self._fast_qk_rope and self.qk and _QK_ROPE_COMPILED is not None
+                and torch.is_grad_enabled() and not torch.compiler.is_compiling() and x.is_cuda and B * n > 1):
+            qkv = self.qkv(xn).view(B, n, h + 2 * g, self.hd)
+            gate = None if self.agate is None else torch.sigmoid(self.agate(xn)).transpose(1, 2).unsqueeze(-1)
+            cis_b = cis[:, 0].unsqueeze(0).expand(B, n, 1, self.hd // 2, 2).reshape(B * n, 1, self.hd // 2, 2)
+            qf, kf = _QK_ROPE_COMPILED(
+                qkv[:, :, :h].reshape(B * n, h, self.hd),
+                qkv[:, :, h:h + g].reshape(B * n, g, self.hd),
+                self.gq, self.gk, cis_b,
+            )
+            q = qf.view(B, n, h, self.hd).transpose(1, 2)
+            k = kf.view(B, n, g, self.hd).transpose(1, 2)
+            v = self._val(qkv[:, :, h + g:].transpose(1, 2), v0)
+            return q, k, v, gate
         qkv = self.qkv(xn).view(B, n, 1, h + 2 * g, self.hd)
         gate = None if self.agate is None else torch.sigmoid(self.agate(xn)).transpose(1, 2).unsqueeze(-1)
         qk = wide(qkv[..., :h + g, :])
@@ -458,6 +497,10 @@ class Block(nn.Module):
         c = self._qkva_cache
         if c is None or c[0] != stamp:
             w = torch.cat((qw, aw), dim=0)
+            if c is not None and c[1].shape == w.shape and c[1].dtype == w.dtype and c[1].device == w.device:
+                c[1].copy_(w)
+                self._qkva_cache = (stamp, c[1])
+                return c[1]
             self._qkva_cache = (stamp, w)
             return w
         return c[1]

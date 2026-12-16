@@ -1109,3 +1109,70 @@ def apply_guards_step(logits_1d: torch.Tensor, meta: torch.Tensor, rep_pen: torc
         MAX_REP=rep_ids.shape[0], MAX_BF=ban_fixed.shape[0], MAX_BD=ban_dyn.shape[0],
         num_warps=4,
     )
+
+
+@triton.jit
+def _sample_logp_step_kernel(
+    logits_ptr, ban_ptr, out_ptr, stride_b, inv_temp, seed,
+    V: tl.constexpr, BLOCK_V: tl.constexpr,
+):
+    """Barrier-free 1-pass per-lane online logsumexp + exact Gumbel-max categorical sample over `(B, V)` logits.
+    Writes `[tok_id_float, exact_fp32_logp]` per row into `out_ptr (B, 2)` with zero full-vocab fp32 allocs."""
+    row = tl.program_id(0)
+    row_ptr = logits_ptr + row * stride_b
+    offs = tl.arange(0, BLOCK_V)
+    lm = tl.full([BLOCK_V], -float("inf"), dtype=tl.float32)
+    lacc = tl.zeros([BLOCK_V], dtype=tl.float32)
+    lbest_s = tl.full([BLOCK_V], -float("inf"), dtype=tl.float32)
+    lbest_z = tl.full([BLOCK_V], -float("inf"), dtype=tl.float32)
+    lbest_c = tl.zeros([BLOCK_V], dtype=tl.int32)
+    row_off = row * V
+
+    for v0 in range(0, V, BLOCK_V):
+        cols = v0 + offs
+        in_v = cols < V
+        banned = tl.load(ban_ptr + cols, mask=in_v, other=1)
+        valid = in_v & (banned == 0)
+        raw = tl.load(row_ptr + cols, mask=valid, other=0.0).to(tl.float32)
+        z = tl.where(valid, raw * inv_temp, -float("inf"))
+
+        nm = tl.maximum(lm, z)
+        lacc = tl.where(lm > -float("inf"), lacc * tl.exp(lm - nm), 0.0) + tl.where(valid, tl.exp(z - nm), 0.0)
+        lm = nm
+
+        u = tl.rand(seed, row_off + cols)
+        u = tl.minimum(tl.maximum(u, 1e-7), 0.9999999)
+        g = -tl.log(-tl.log(u))
+        score = tl.where(valid, z + g, -float("inf"))
+        better = valid & (score > lbest_s)
+        lbest_s = tl.where(better, score, lbest_s)
+        lbest_z = tl.where(better, z, lbest_z)
+        lbest_c = tl.where(better, cols, lbest_c)
+
+    m = tl.max(lm, axis=0)
+    acc = tl.sum(tl.where(lm > -float("inf"), lacc * tl.exp(lm - m), 0.0), axis=0)
+    lse = m + tl.log(acc)
+
+    best_s = tl.max(lbest_s, axis=0)
+    win_c = tl.max(tl.where(lbest_s == best_s, lbest_c, -1), axis=0)
+    win_z = tl.max(tl.where(lbest_c == win_c, lbest_z, -float("inf")), axis=0)
+    lp = win_z - lse
+    tl.store(out_ptr + row * 2 + 0, win_c.to(tl.float32))
+    tl.store(out_ptr + row * 2 + 1, lp)
+
+
+def sample_logp_step(logits: torch.Tensor, ban_mask: torch.Tensor, temp: float, seed: int, out_pair: torch.Tensor = None):
+    """Fused 1-pass Triton categorical sampler + exact fp32 log-prob for `(B, V)` bf16/fp16/fp32 logits (`top_k == 0`).
+    Returns `(B, 2)` fp32 tensor `[tok_id_float, logp]` (exact for `V < 2^24`)."""
+    assert logits.ndim == 2 and logits.is_cuda
+    B, V = logits.shape
+    if out_pair is None:
+        out_pair = torch.empty((B, 2), dtype=torch.float32, device=logits.device)
+    if B:
+        block_v = 1024 if V >= 1024 else triton.next_power_of_2(max(V, 16))
+        warps = 8 if block_v >= 1024 else 4
+        _sample_logp_step_kernel[(B,)](
+            logits, ban_mask, out_pair, logits.stride(0), float(1.0 / temp), int(seed) & 0x7FFFFFFF,
+            V=V, BLOCK_V=block_v, num_warps=warps,
+        )
+    return out_pair
