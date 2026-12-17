@@ -1102,3 +1102,40 @@ def test_head_mlp_tile0_mm_and_thin_sdpa_unsorted_skip_cuda():
     assert (q.grad - q_r.grad).abs().max().item() < 1e-5
     assert (kv.grad - kv_r.grad).abs().max().item() < 1e-5
 
+
+def test_beyond_cg_pool_reset_recapture():
+    """Regression: resetting `PreLoopBeyondCGPool` (e.g. on `u_cap` growth) must refresh `self.pool` so
+    re-capturing after `buckets.clear()` never hits PyTorch `CUDACachingAllocator` `use_count > 0` assert."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    dev = torch.device("cuda")
+    torch.manual_seed(911)
+    cfg = _pre_cfg(
+        chunk=64, max_loops=4, cap=10, d=64, n_head=4, head=16, kv_heads=4,
+        coda_n_head=4, coda_kv_heads=4, mem_read_heads=2, expand=256, active=16, gate_drop=0.0,
+    )
+    m = SLM(cfg).to(dev).train()
+    _init_nontrivial(m)
+    m.mem.one_back = True
+    m.alone = 0.0
+    m.alone_fed = 0.0
+    m.thin_fed = True
+    m.thin_once = True
+    m.thin_mlp = True
+    m.beyond_cg = True
+    m._beyond_cg_dynamic = True
+
+    batch = _make_sparse_task_batch(B=4, T=128, slots=cfg.slots, n_sheets=2, dev=dev, chunk=64, max_loops=4)
+    for step_idx in range(2):
+        m.zero_grad(set_to_none=True)
+        torch.manual_seed(200 + step_idx)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss, _ = m.loss(**batch)
+        loss.backward()
+        del loss
+        if step_idx == 0:
+            pool_before = m._beyond_pre_cg_pool.pool
+            m._beyond_pre_cg_pool.reset()
+            assert m._beyond_pre_cg_pool.pool != pool_before
+
+

@@ -340,6 +340,7 @@ class BeyondCGPool:
     def reset(self):
         self.gen += 1
         self.buckets.clear()
+        self.pool = torch.cuda.graph_pool_handle()
         self.shared_bufs = None
         self.buf_sig = None
         self.all_params = self.a_params = self.b_params = self.param_ptrs = self.d_params = None
@@ -1567,6 +1568,7 @@ class PreLoopBeyondCGPool:
         self.gen += 1
         self._clear_kv_bids()
         self.buckets.clear()
+        self.pool = torch.cuda.graph_pool_handle()
         self.shared_bufs = None
         self.buf_sig = None
         self.u_cap = 0
