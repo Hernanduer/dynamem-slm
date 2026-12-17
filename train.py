@@ -560,13 +560,11 @@ def mix_fits(saved, base_mix, adapt_by):
     return None
 
 
-def main(argv=None, carried=None):
-    """A run of training. argv: its options (None: the command line's). carried: the model the run before ended with, in this
-    process (`--then`): it takes the place of the model this run builds from --resume, as the same object, so that what was
-    compiled for it is not compiled again. Everything else is made as a fresh process makes it: the checkpoint is read and a
-    model built from it (the random numbers drawn on the way are those of a fresh process), then its weights, which are the
-    carried model's to the bit, are put into the carried one."""
+def build_parser():
+    """Build the training CLI parser (shared by `train.py`, benchmarks, and tests)."""
     ap = argparse.ArgumentParser()
+    ap.add_argument("--config", action="append", default=[], metavar="PATH",
+                    help="JSON file(s) of training defaults (applied in order before CLI flags; explicit CLI flags win; keys starting with '_' are ignored)")
     ap.add_argument("--out", default="runs/v0")
     ap.add_argument("--colab", action="store_true",
                     help="Colab GPU runtime preset (D218/D300): defaults --batch-tokens 40960, --grad-accum 1, --lr 2e-3, --swap 107 (with split table), "
@@ -952,8 +950,42 @@ def main(argv=None, carried=None):
                          "first, with no new process, compile or loader start; its --resume must be this run's checkpoint. The same numbers as "
                          "a second process (19 November, build/es1)")
     ap.add_argument("--then-log", metavar="FILE", help="with --then: where the second run's output goes (appended), as a second process's would")
-    a = ap.parse_args(argv)
+    return ap
+
+
+def parse_args(argv=None):
+    """Parse `train.py` CLI args with optional `--config PATH` JSON preset layering (explicit CLI flags always override)."""
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", action="append", default=[])
+    known, _ = pre.parse_known_args(argv)
+    ap = build_parser()
+    if known.config:
+        valid_dests = {act.dest for act in ap._actions if act.dest != "help"}
+        merged = {}
+        for cfg_path in known.config:
+            data = json.loads(Path(cfg_path).read_text())
+            if not isinstance(data, dict):
+                raise ValueError(f"--config {cfg_path} must contain a JSON object")
+            bad = sorted(k for k in data if not k.startswith("_") and k not in valid_dests)
+            if bad:
+                raise ValueError(f"unknown key(s) in --config {cfg_path}: {', '.join(bad)}")
+            for k, v in data.items():
+                if not k.startswith("_"):
+                    merged[k] = v
+        ap.set_defaults(**merged)
+    return ap.parse_args(argv)
+
+
+def main(argv=None, carried=None):
+    """A run of training. argv: its options (None: the command line's). carried: the model the run before ended with, in this
+    process (`--then`): it takes the place of the model this run builds from --resume, as the same object, so that what was
+    compiled for it is not compiled again. Everything else is made as a fresh process makes it: the checkpoint is read and a
+    model built from it (the random numbers drawn on the way are those of a fresh process), then its weights, which are the
+    carried model's to the bit, are put into the carried one."""
+    a = parse_args(argv)
     default_swap = resolve_runtime(a)
+    if a.config:
+        print(f"config: {', '.join(a.config)}", flush=True)
     # Set Inductor compile-thread env BEFORE any torch._inductor import (avoids 16x450MB compile_worker storm on 15 GB host!)
     os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", str(a.compile_workers))
 

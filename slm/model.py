@@ -1158,9 +1158,11 @@ class SLM(DecodeMixin, nn.Module):
         return dM, (sum(local_spent) if local_spent else dM.new_zeros(()))
 
     _SHEET_CKPT_TOKENS = 16384  # per-group token cap during checkpointed write_sets training (balances VRAM spikes vs launch overhead)
-    _SHEET_UNCKPT_TOKENS = 24576  # cumulative sheet-token budget run uncheckpointed when sweeps <= _SHEET_UNCKPT_SWEEPS (CUDA bf16)
+    _SHEET_UNCKPT_TOKENS = 8192   # cumulative sheet-token budget run uncheckpointed when sweeps <= _SHEET_UNCKPT_SWEEPS (CUDA bf16)
     _SHEET_UNCKPT_SWEEPS = 1
-    think_ckpt_p0 = None  # None = auto (skip pass-0 _think_ckpt under CUDA bf16 autocast where L2-tiled ReLU^2 MLP bounds VRAM)
+    think_ckpt_p0 = None  # None = auto (skip pass-0 _think_ckpt under CUDA bf16 autocast unless high-explore Stage-1 burst)
+    _burst_p0 = False       # internal per-step flag set by `_loss` during Stage-1 / fresh-init full-dense bursts
+    _story_dense_cool = 8   # consecutive non-dense open-text (`rest`) steps required before clearing burst pass-0 ckpt
     _skip_last_write = True  # skip unused last-chunk retro_record & plan when deep=True (loop breaks at s == n - 1)
     _skip_zero_seen = True   # skip exact-zero seen[:, 0] reads in recall_heads, written_back, and n==1 _thin_read
     _reuse_kv_mid = True     # reuse up-to-date kv_mid[1:] in _windows/_windows_prep (skip recomputing loop[1:].kv + _mid_dense)
@@ -2695,6 +2697,7 @@ class SLM(DecodeMixin, nn.Module):
         mid = None  # (`loop_mid_kv`) frozen loop[0..n_loop-2] outputs (B, T, d) so loop[1:] sees mid-loop space for stopped tokens
         kv_mid = None  # frozen loop[-1] KV (B, g, T, 2*hd) from pass 0 so thin_go skips stopped-token qkv/norm/RoPE in loop[-1]
         vis_pts = [] if (c.point and c.point_vis and points is None and pick is None) else None  # v23: per-pass (B, 2, T) spans for inference point_vis
+        hit_dense = False
         for r in range(top):
             few = None  # the real tokens still running, (b, t), where the pass is run for them alone
             thin = None  # (`thin_fed`) the tokens still running, (b, t), where only they work out the memory's key code and read it
@@ -2800,6 +2803,7 @@ class SLM(DecodeMixin, nn.Module):
                         thin_xh = None
                     x, h, stop, lanes, mid, phist, kv_mid = self._thin_go(x, h, stop, lift, cis, on, thin, spots, seen, shared, sets, load_at, thin_sets, near, deep, xa, lanes, v0, mid, phist, hm, kv_mid, v0_k=v0_k)
             elif r > 0 and deep and c.n_loop >= 3 and c.mem_pre_loop and near is None and torch.is_grad_enabled() and not torch.compiler.is_compiling():
+                hit_dense = True
                 mid = self._mid_dense(mid)
                 dl = self._lanes_dense(lanes, B, T) if lanes is not None else None
                 dp = self._phist_dense(phist, B, T) if phist is not None else None
@@ -2830,7 +2834,7 @@ class SLM(DecodeMixin, nn.Module):
                         or (
                             self.think_ckpt_p0
                             if self.think_ckpt_p0 is not None
-                            else not (begin.is_cuda and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16)
+                            else (self._burst_p0 or not (begin.is_cuda and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16))
                         )
                     )
                 )
@@ -3139,6 +3143,8 @@ class SLM(DecodeMixin, nn.Module):
                     if vis_pts is not None:
                         vis_pts.append(own_v[0])
                 x = x + back
+        if rest and deep and torch.is_grad_enabled() and not torch.compiler.is_compiling():
+            self._story_dense_cool = 8 if hit_dense else max(0, self._story_dense_cool - 1)
         if thin_xh is not None:
             x = thin_xh[0].index_put((thin_xh[7], thin_xh[8]), thin_xh[3])
             h = thin_xh[1].index_put((thin_xh[7], thin_xh[8]), thin_xh[4])
@@ -5704,12 +5710,16 @@ class SLM(DecodeMixin, nn.Module):
             bare = not len(fed_rows)
         keyed = not (c.point and point_rows is not None and not len(point_rows))  # some place is scored: the keys for being pointed at are made
         cis = rope(0, idx.shape[1], c.hd, dev)
-        run = Passes.read((self.conv if self.conv and far is None else self)(idx, explore=explore, deep=True, sets=sets, load_at=load_at, spent=mine, thoughts=heard,
-                                                         cis=cis, points=aimh, **({"rest": True} if rest and not self.conv else {}),
-                                                         **({} if far is None else {"far": far}),
-                                                         **({} if self.conv else {"head": not (c.words and c.small_emb), "fed": fed, "keyed": keyed, "once": once, "unstack": True}),
-                                                         **({} if selfed is None else {"selfed": selfed}), **({} if pushed is None else {"pushed": pushed}),
-                                                         **({} if ent_hard is None else {"ent_hard": ent_hard})), c, far)
+        self._burst_p0 = bool((not rest and p_seq > 0.6) or (rest and self._story_dense_cool > 0))
+        try:
+            run = Passes.read((self.conv if self.conv and far is None else self)(idx, explore=explore, deep=True, sets=sets, load_at=load_at, spent=mine, thoughts=heard,
+                                                             cis=cis, points=aimh, **({"rest": True} if rest and not self.conv else {}),
+                                                             **({} if far is None else {"far": far}),
+                                                             **({} if self.conv else {"head": not (c.words and c.small_emb), "fed": fed, "keyed": keyed, "once": once, "unstack": True}),
+                                                             **({} if selfed is None else {"selfed": selfed}), **({} if pushed is None else {"pushed": pushed}),
+                                                             **({} if ent_hard is None else {"ent_hard": ent_hard})), c, far)
+        finally:
+            self._burst_p0 = False
         idle = []  # weights that only parts not run here use: they get a gradient of zero, as when those parts ran on nothing (AdamW's)
         if not keyed:  # (the pointer's matrices spot, aim and after are Muon's: they get none, which Muon skips. Muon normalises its update,
             # so a gradient of zero moved them a full step along their old momentum, in every batch of stories: 20 November, a review's

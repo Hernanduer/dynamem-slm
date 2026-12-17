@@ -203,6 +203,8 @@ def said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, lstep, l
             elif len(l0_idx):
                 li = l0_idx.index_select(0, (i - len(rows)).clamp(0, len(l0_idx) - 1))
                 u = torch.where((i < len(rows))[:, None], u, lx.flatten(0, 1).index_select(0, li).to(u.dtype))
+        if u.dtype != hs.dtype:
+            u = u.to(hs.dtype)
         return model.norm(model._coda_rows(u, kvs, cis, ib.index_select(0, i), it.index_select(0, i), quick)).to(hs.dtype)
 
     def kept(i):  # what the rows i say through the coda over the held states
@@ -225,8 +227,10 @@ def said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, lstep, l
     elif n[0] + n[1]:  # (no row's pass is the one its token is held at, which is rare: the keys|values alone, the last block not run)
         with torch.set_grad_enabled(quick and bool(n[0])):
             kvs = model._coda_finals(held, cis)
-    if n[0] + n[2]:
-        hs = hs.index_put((torch.cat((i1, i3)),), torch.cat((own(i1), kept(i3))))
+    if n[2]:
+        hs = hs.index_put((i3,), kept(i3))
+    if n[0]:
+        hs = hs.index_put((i1,), own(i1))
     if bare:
         return hs, None, None
     with torch.no_grad():
@@ -440,12 +444,14 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
             cut = [pts[k * R] for k in range(1, c.slots)]
             part = list(hs.tensor_split(cut))
             hs = torch.cat([part[0]] + [p.index_select(1, model.order[k]) * model.flip[k] for k, p in enumerate(part[1:], 1)])
+    if hs.is_cuda and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16:
+        hs = hs.to(torch.bfloat16)
     used0 = rows[:n0], hs[:n0]  # (`says`: hs is replaced below, never written into, and its first slot's part stays the loop's states of those rows)
     for k in range(1, c.slots):
         ts = torch.where(slot == k, step[..., k].flatten().index_select(0, rows), ts)
         cs = torch.where(slot == k, slot_weight * cs, cs)
     if late is not None:  # compact late-pass packing: active slot-0 rows + nonzero-weight secondary slot rows only
-        lh_flat = lh.flatten(0, 1)
+        lh_flat = lh.flatten(0, 1).to(hs.dtype)
         ly_flat = y[lb, lt].expand(S, K).flatten()
         hs_parts = [hs, lh_flat.index_select(0, l0_idx)]
         ts_parts = [ts, ltgt.flatten().index_select(0, l0_idx)]

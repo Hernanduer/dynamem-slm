@@ -5083,4 +5083,4 @@ def test_alone_cap_scales_with_chunk_and_preserves_forced_rows():
     assert SLM._alone_cap(1 / 32, 24576, 512) == 192
     assert SLM._alone_cap(1 / 32, 16384, 512) == 128
     assert SLM._alone_cap(1 / 32, 4096, 512) == 64
-    assert SLM._SHEET_UNCKPT_TOKENS == 24576
+    assert SLM._SHEET_UNCKPT_TOKENS == 8192
