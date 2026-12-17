@@ -1,5 +1,6 @@
 """Unit tests for Closed-Loop Outcome-Level Hybrid Thinking RLVR (`slm/rlvr_think.py`)."""
 import copy
+import math
 import random
 
 import torch
@@ -824,4 +825,137 @@ def test_length_bucket_trimming_defer_sync_and_rollout_pool_parity():
             pr_c = replay_tokens_per_pass(m_cmp, tr_cu, thr=0.5, top_k=0, cap=m_cmp.c.max_loops)
         assert (pr_e.cur - pr_c.cur).abs().max().item() < 2e-2
         assert (pr_e.stop - pr_c.stop).abs().max().item() < 2e-2
+
+
+def test_rlvr_v3_seq_norm_dynamic_sampling_and_v3_pool():
+    """Verify RLVR v3 fixes:
+    1. `pg_norm="seq"` eliminates length bias (`pg == 0` on-policy when `sum(adv) == 0` across mixed lengths)
+       and matches full-batch loss & grads to fp64 precision across length-bucketed trimmed micro-batches.
+    2. `clip_eps_high` applies DAPO asymmetric upper clipping (`1 + clip_eps_high`) while keeping `1 - clip_eps`.
+    3. `pass_norm="global"` matches full-batch across trimmed micro-batches and scales down sparse `pg_pass`.
+    4. `filter_active_groups` + `concat_trajs` drop 0/K, K/K, and `< min_adv` jitter groups cleanly across rounds.
+    5. `easy_think_pen` penalizes `<think>` on `want_think=False` prompts without affecting `want_think=True`.
+    6. `ThinkTaskPool(mode="v3")` draws frontier kinds and excludes noisy `hotpot_qa`/`sci_cs_mc`.
+    """
+    from slm.rlvr_think import concat_trajs, filter_active_groups, pack_length_buckets
+
+    # 1 & 3. fp64 exact parity for pg_norm="seq" + clip_eps_high + pass_norm="global"
+    m64 = _tiny_model(double=True, seed=91, full=True)
+    ref64 = copy.deepcopy(m64).eval()
+    probs = [
+        ThinkProblem((), "short?", "fast_path", False, lambda a, t: True),
+        ThinkProblem((), "a much longer prompt crossing chunk boundaries for mixed lengths?", "word_math", True, lambda a, t: False),
+    ]
+    tr, _ = rollout_closed_loop(
+        m64, probs, K=4, temp=0.9, temp_asst=1.1, top_k=0, max_gen=14, max_think=5,
+        seed=53, explore_think=0, explore_depth=0,
+    )
+    # Zero-sum group advantages across unequal rollout lengths -> on-policy pg_norm="seq" MUST be identically 0!
+    tr.adv = torch.tensor([0.5, -0.5, 0.25, -0.25, 0.4, -0.4, 0.0, 0.0], dtype=torch.float64)
+    tr.n_active = int((tr.sampled_mask & (tr.adv[:, None] != 0.0)).sum().item())
+    tr.n_sampled = int(tr.sampled_mask.sum().item())
+    tr.n_active_rows = int((tr.sampled_mask.any(dim=1) & (tr.adv != 0.0)).sum().item())
+    with torch.no_grad():
+        rpr = replay_tokens_per_pass(ref64, tr, thr=0.5, top_k=0, cap=m64.c.max_loops)
+        tr.ref_logp = rpr.cur
+        tr.ref_pass_logp = rpr.pass_logp
+        tr.ref_pass_mask = rpr.pass_mask
+        ref_tp = rpr.pass_mask.sum(0)
+        mp_all = ref_tp >= 2
+        tr.n_mp_active = int((mp_all & (tr.adv[:, None] != 0.0)).sum().item())
+        tr.n_mid_kl = int((ref_tp - 1).clamp(min=0).sum().item())
+        tr.win_mp_adv_sum = float(torch.where(mp_all & (tr.adv[:, None] > 0.0), tr.adv[:, None].clamp(min=0.0).float(), 0.0).sum().item())
+
+    m64.zero_grad(set_to_none=True)
+    l_full, info_full = grpo_think_loss(
+        m64, tr, thr=0.5, top_k=0, clip_eps=0.2, clip_eps_high=0.28, kl_beta=0.02, on_policy=True,
+        cap=m64.c.max_loops, per_pass=True, pass_pg_weight=0.15, pass_kl_weight=0.25, halt_weight=0.10,
+        pg_norm="seq", pass_norm="global",
+    )
+    assert abs(info_full["pg"]) < 1e-12, f"on-policy zero-sum pg_norm='seq' must be 0, got {info_full['pg']}"
+    l_full.backward()
+    grads_full = {n: p.grad.clone() for n, p in m64.named_parameters() if p.grad is not None}
+
+    plan = pack_length_buckets(tr, m64.c.chunk, max_rows=3, max_tokens=2 * tr.idx.shape[1], min_rows=2)
+    m64.zero_grad(set_to_none=True)
+    l_sum = 0.0
+    for rows_mb, l_mb in plan:
+        sub = tr.slice_rows(rows_mb, max_len=l_mb)
+        l_mb_t, _ = grpo_think_loss(
+            m64, sub, thr=0.5, top_k=0, clip_eps=0.2, clip_eps_high=0.28, kl_beta=0.02, on_policy=True,
+            cap=m64.c.max_loops, per_pass=True, pass_pg_weight=0.15, pass_kl_weight=0.25, halt_weight=0.10,
+            pg_norm="seq", pass_norm="global", defer_sync=True,
+        )
+        l_mb_t.backward()
+        l_sum += float(l_mb_t.detach().item())
+    assert abs(l_sum - float(l_full.detach().item())) < 1e-11
+    for n, gf in grads_full.items():
+        gm = dict(m64.named_parameters())[n].grad
+        assert (gm - gf).abs().max().item() < 1e-11, f"pg_norm='seq' trimmed grad mismatch on {n}"
+
+    # 2. DAPO asymmetric Clip-Higher: ratio=1.25 should NOT clip at clip_eps_high=0.28, SHOULD clip at 0.20
+    with torch.no_grad():
+        cur_now = replay_tokens(m64, tr, thr=0.5, top_k=0, cap=m64.c.max_loops)
+        tr.old_logp = cur_now - math.log(1.25)  # makes exp(cur - old) == 1.25 on every sampled token
+    _, info_sym = grpo_think_loss(m64, tr, thr=0.5, top_k=0, clip_eps=0.20, clip_eps_high=0.20, kl_beta=0.0, on_policy=False, pg_norm="seq", cap=m64.c.max_loops)
+    _, info_hi = grpo_think_loss(m64, tr, thr=0.5, top_k=0, clip_eps=0.20, clip_eps_high=0.28, kl_beta=0.0, on_policy=False, pg_norm="seq", cap=m64.c.max_loops)
+    assert info_sym["clip_frac"] > 0.99 and info_hi["clip_frac"] < 1e-6
+
+    # 4. filter_active_groups + concat_trajs across multi-round dynamic sampling
+    tr1, _ = rollout_closed_loop(m64, probs, K=4, temp=0.9, top_k=0, max_gen=10, max_think=4, seed=11)
+    tr1.adv = torch.tensor([0.002, -0.002, 0.0, 0.0, 0.5, -0.5, 0.5, -0.5], dtype=torch.float32)  # group 0 = jitter, group 1 = real
+    sub1, n1 = filter_active_groups(tr1, min_adv=0.05)
+    assert n1 == 1 and sub1 is not None and sub1.idx.shape[0] == 4
+    tr2, _ = rollout_closed_loop(m64, probs, K=4, temp=0.9, top_k=0, max_gen=16, max_think=4, seed=12)
+    tr2.adv = torch.tensor([0.75, -0.25, -0.25, -0.25, 0.0, 0.0, 0.0, 0.0], dtype=torch.float32)  # group 0 = real, group 1 = 0
+    sub2, n2 = filter_active_groups(tr2, min_adv=0.05)
+    assert n2 == 1 and sub2 is not None and sub2.idx.shape[0] == 4
+    cat = concat_trajs([sub1, sub2], chunk=m64.c.chunk, max_groups=2)
+    assert cat.idx.shape[0] == 8 and cat.idx.shape[1] % m64.c.chunk == 0
+    assert cat.n_active_rows == 8 and cat.n_active == int((cat.sampled_mask & (cat.adv[:, None] != 0.0)).sum().item())
+    cat_cap = concat_trajs([sub1, sub2], chunk=m64.c.chunk, max_groups=1)
+    assert cat_cap.idx.shape[0] == 4
+
+    # 5. easy_think_pen penalizes <think> on want_think=False
+    with torch.no_grad():
+        m64.emb.weight[THINK].mul_(3.0)
+    p_easy = [ThinkProblem((), "hi", "fast_path", False, lambda a, t: True)]
+    tr_no, _ = rollout_closed_loop(m64, p_easy, K=4, temp=0.9, temp_asst=1.2, max_gen=10, max_think=4, seed=3, explore_think=2, easy_think_pen=0.0)
+    tr_pen, _ = rollout_closed_loop(m64, p_easy, K=4, temp=0.9, temp_asst=1.2, max_gen=10, max_think=4, seed=3, explore_think=2, easy_think_pen=0.25)
+    assert float((tr_no.rewards - tr_pen.rewards).max().item()) >= 0.24
+    assert float(tr_pen.rewards.max().item()) == float(tr_no.rewards.max().item())
+
+    # 6. ThinkTaskPool mode="v3"
+    tok = Vocab(open("runs/diag/words/16384-endings.txt").read().split())
+    v3_pool = ThinkTaskPool(tok, mode="v3", hard_p=0.5)
+    assert len(v3_pool.hotpot_qa) == 0 and len(v3_pool.sci_cs_mc) == 0
+    v3_probs = v3_pool.sample(300, seed=77)
+    v3_kinds = {p.kind for p in v3_probs}
+    assert "hotpot_qa" not in v3_kinds and "sci_cs_mc" not in v3_kinds
+    assert {"igsm", "logic_puzzle", "pddl_plan", "grid_steps", "rel_compose", "rules_branch", "world_track", "read_mc", "logic_mc", "folio_tr", "fast_path"} <= v3_kinds
+    assert all(not p.check_fn("", []) for p in v3_probs)
+
+    # 7. RolloutPool must never consume/corrupt `_asst_views` KV when `cap > max_loops` triggers `deep` fallback
+    from slm.rlvr_think import RolloutPool, audit_think_quality
+    qa_loop = audit_think_quality(["So key is in box (1+1+1+1+1+1+1+1)"], "box", "box")
+    assert qa_loop["rep"] and not qa_loop["clean"]
+    qa_bp = audit_think_quality(["Okay, the user is asking about math. Let me start by recalling what I know about history."], "1+1", "2")
+    assert qa_bp["boilerplate"] and not qa_bp["clean"]
+    qa_mth = audit_think_quality(["First thought.", "Second hallucinated thought."], "hi", "hi")
+    assert qa_mth["multi_think"] and not qa_mth["clean"]
+    # Class-balanced folio_by_label
+    assert len(v3_pool.folio_by_label) >= 3
+    m_deep = _tiny_model(double=True, seed=97, full=True)
+    with torch.no_grad():
+        m_deep.halt.bias.fill_(-10.0)  # force `[ASST]` beyond `max_loops=3` into `deep` (`cap=6`)
+    rp_d = RolloutPool(m_deep, buckets=(8, 4), bf16=False)
+    rp_d.sync_from(m_deep)
+    for r_i in range(2):
+        tr_u, _ = rollout_closed_loop(m_deep, probs, K=4, temp=0.0, temp_asst=0.0, top_k=0, max_gen=8, max_think=3, seed=5 + r_i, cap_loops=None)
+        tr_p, _ = rollout_closed_loop(m_deep, probs, K=4, temp=0.0, temp_asst=0.0, top_k=0, max_gen=8, max_think=3, seed=5 + r_i, cap_loops=None, roll_pool=rp_d)
+        assert torch.equal(tr_u.idx, tr_p.idx), f"RolloutPool corrupted round {r_i} under cap>max_loops deep fallback"
+        for av in rp_d._asst_views.values():
+            assert all(k is not None for k in av["kv"])
+
+
 

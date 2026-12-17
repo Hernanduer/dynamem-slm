@@ -36,6 +36,8 @@ from slm.rlvr_think import (
     RolloutPool,
     ThinkTaskPool,
     compound_mc_sft_conv,
+    concat_trajs,
+    filter_active_groups,
     freeze_think_rlvr_base,
     grpo_think_loss,
     pack_length_buckets,
@@ -60,7 +62,7 @@ def eval_greedy_think(model, val_problems, thr=0.5, max_gen=224, max_think=160, 
         eval_m = roll_pool.model
         if cap_loops is not None or eval_m.c.cap <= eval_m.c.max_loops:
             use_rp = roll_pool
-    chunk_b = use_rp.max_bucket if (use_rp is not None and len(val_problems) > use_rp.max_bucket) else len(val_problems)
+    chunk_b = use_rp.max_bucket if (use_rp is not None and len(val_problems) > use_rp.max_bucket) else min(len(val_problems), 32)
     right = rollouts = hard_ok = hard_n = hard_th = easy_ok = easy_n = easy_th = 0
     per_kind = {}
     for s0 in range(0, len(val_problems), max(1, chunk_b)):
@@ -156,46 +158,58 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Closed-Loop Outcome-Level RLVR (GRPO) for Hybrid Thinking")
     ap.add_argument("--resume", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--pool", choices=("tier4", "all", "general", "grounded", "v2"), default="tier4")
+    ap.add_argument("--pool", choices=("tier4", "all", "general", "grounded", "v2", "v3"), default="v3")
     ap.add_argument("--save-winners", action=argparse.BooleanOptionalAction, default=False,
                     help="log winning clean <think> rollouts to <out>/winners.jsonl for STaR self-distillation")
     ap.add_argument("--steps", type=int, default=240)
-    ap.add_argument("--prompts", type=int, default=8, help="verifiable prompts per GRPO step")
+    ap.add_argument("--prompts", type=int, default=8, help="verifiable prompts per GRPO step (target active groups when --dynamic-sampling)")
     ap.add_argument("--K", type=int, default=8, help="closed-loop rollouts per prompt (group size)")
     ap.add_argument("--micro", type=int, default=16, help="max rollouts per replay micro-batch (auto-scaled on long L)")
     ap.add_argument("--micro-tokens", type=int, default=0, help="max padded tokens per replay micro-batch (0 = auto: micro*512 on <=16GB, micro*1024 on >16GB)")
-    ap.add_argument("--epochs", type=int, default=1, help="GRPO epochs per rollout batch (1 = pure on-policy)")
+    ap.add_argument("--epochs", type=int, default=2, help="GRPO/PPO epochs per rollout batch (2 = multi-epoch clipped PPO)")
+    ap.add_argument("--dynamic-sampling", action=argparse.BooleanOptionalAction, default=True,
+                    help="DAPO-style dynamic sampling: drop 0/K and K/K groups and resample up to --max-resample-rounds to fill --prompts active groups")
+    ap.add_argument("--max-resample-rounds", type=int, default=3, help="max rollout rounds per step for --dynamic-sampling")
+    ap.add_argument("--min-adv", type=float, default=0.05, help="minimum group max(|adv|) required to keep a prompt under --dynamic-sampling")
     ap.add_argument("--max-gen", type=int, default=448)
     ap.add_argument("--max-think", type=int, default=384)
     ap.add_argument("--temp", type=float, default=0.90)
     ap.add_argument("--temp-asst", type=float, default=1.25, help="sampling temp right at <asst> routing token")
-    ap.add_argument("--explore-think", type=int, default=2, help="counterfactual opposite-mode [ASST] rollouts per prompt (0=off)")
-    ap.add_argument("--explore-depth", type=int, default=2, help="counterfactual latent-depth rollouts per prompt (half 1-pass thr=0, half max_loops thr=1; 0=off)")
+    ap.add_argument("--explore-think", type=int, default=0, help="counterfactual opposite-mode [ASST] rollouts per prompt (0=off, pure on-policy)")
+    ap.add_argument("--explore-depth", type=int, default=0, help="counterfactual latent-depth rollouts per prompt (0=off, pure on-policy)")
     ap.add_argument("--depth-mode", choices=("direct", "free"), default="direct", help="ASST mode for depth-probe rollouts: direct (no-<think>, fast) or free")
-    ap.add_argument("--per-pass", action=argparse.BooleanOptionalAction, default=True,
+    ap.add_argument("--per-pass", action=argparse.BooleanOptionalAction, default=False,
                     help="enable per-pass differentiable replay, per-pass GRPO, per-pass KL anchor, and PonderNet halt supervision")
-    ap.add_argument("--pass-pg-weight", type=float, default=0.35, help="weight of per-token-normalized GRPO surrogate on intermediate passes")
-    ap.add_argument("--pass-kl-weight", type=float, default=1.0, help="relative KL weight on intermediate passes vs ref_model (multiplied by --kl)")
-    ap.add_argument("--halt-weight", type=float, default=0.15, help="weight of PonderNet halt loss on winning multi-pass tokens")
+    ap.add_argument("--pass-norm", choices=("global", "local"), default="global",
+                    help="denominator for --per-pass losses (global=all active tokens, avoids 7x amplification on sparse multi-pass tokens)")
+    ap.add_argument("--pass-pg-weight", type=float, default=0.15, help="weight of GRPO surrogate on intermediate passes when --per-pass")
+    ap.add_argument("--pass-kl-weight", type=float, default=0.25, help="relative KL weight on intermediate passes vs ref_model when --per-pass")
+    ap.add_argument("--halt-weight", type=float, default=0.10, help="weight of PonderNet halt loss on winning multi-pass tokens when --per-pass")
     ap.add_argument("--halt-beta", type=float, default=0.02, help="per-pass compute cost (nats) inside PonderNet halt loss")
     ap.add_argument("--beta-pass", type=float, default=0.0, help="optional per-extra-pass reward penalty on winning rollouts")
-    ap.add_argument("--hard-p", type=float, default=0.80, help="share of Tier-4 prompts filtered to hard multi-hop/multi-op frontier")
+    ap.add_argument("--hard-p", type=float, default=0.85, help="share of Tier-4 prompts filtered to hard multi-hop/multi-op frontier")
     ap.add_argument("--top-k", type=int, default=0, help="top-k truncation (0 = exact full softmax, zero-NaN KL)")
     ap.add_argument("--thr", type=float, default=0.5)
-    ap.add_argument("--beta-think", type=float, default=0.0006, help="per-<think>-token cost on right rollouts")
+    ap.add_argument("--beta-think", type=float, default=0.0010, help="per-<think>-token cost on right rollouts")
     ap.add_argument("--max-think-pen", type=float, default=0.20)
     ap.add_argument("--unclosed-pen", type=float, default=0.25)
     ap.add_argument("--rep-pen", type=float, default=0.30, help="penalty on right rollouts with degenerate repeating/stutter/tautology <think>")
     ap.add_argument("--dsl-pen", type=float, default=0.45, help="penalty on right rollouts leaking synthetic DSL inside <think>")
     ap.add_argument("--contra-pen", type=float, default=0.45, help="penalty on right rollouts whose <think> conclusion contradicts the final answer")
     ap.add_argument("--ungrounded-pen", type=float, default=0.30, help="penalty on right rollouts whose <think> shares zero content with the prompt")
-    ap.add_argument("--latent-bonus", type=float, default=0.0, help="extra reward on correct direct latent-loop rollouts (explicit->latent CoT transfer)")
+    ap.add_argument("--easy-think-pen", type=float, default=0.25, help="penalty on right rollouts that emit <think> on easy/fast-path prompts")
+    ap.add_argument("--strict-qa", action=argparse.BooleanOptionalAction, default=True,
+                    help="hard-zero reward (r=0.0) on rollouts with repetition loops, boilerplate, multi-<think>, DSL leaks, or contradictions")
+    ap.add_argument("--latent-bonus", type=float, default=0.05, help="extra reward on correct direct latent-loop rollouts (explicit->latent CoT transfer)")
     ap.add_argument("--mc-format-bonus", type=float, default=0.15, help="gentle cold-start shaping reward on complete listed compound_mc options")
     ap.add_argument("--scale", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--pg-norm", choices=("seq", "token"), default="seq",
+                    help="PG normalization: seq=per-rollout length-normalized (unbiased between <think> and direct), token=raw token-mean")
     ap.add_argument("--clip-eps", type=float, default=0.2)
-    ap.add_argument("--kl", type=float, default=0.04)
+    ap.add_argument("--clip-eps-high", type=float, default=0.28, help="DAPO Clip-Higher upper clip bound (set equal to --clip-eps for symmetric)")
+    ap.add_argument("--kl", type=float, default=0.03)
     ap.add_argument("--kl-clip", type=float, default=2.0)
-    ap.add_argument("--lr", type=float, default=2e-5)
+    ap.add_argument("--lr", type=float, default=2.5e-5)
     ap.add_argument("--warmup", type=int, default=12)
     ap.add_argument("--fall", type=int, default=None)
     ap.add_argument("--floor", type=float, default=0.1)
@@ -203,12 +217,12 @@ def main(argv=None):
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--freeze-base", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--sft-every", type=int, default=2)
-    ap.add_argument("--sft-weight", type=float, default=0.25)
+    ap.add_argument("--sft-weight", type=float, default=0.16)
     ap.add_argument("--sft-tokens", type=int, default=4096)
     ap.add_argument("--sft-len", type=int, default=1024)
     ap.add_argument("--sft-p-story", type=float, default=0.35)
-    ap.add_argument("--think-story", type=float, default=0.85)
-    ap.add_argument("--stories", default="data/mix/mix18-anneal.json" if Path("data/mix/mix18-anneal.json").exists() else "data/mix/mix17-anneal.json")
+    ap.add_argument("--think-story", type=float, default=0.20)
+    ap.add_argument("--stories", default="data/mix/mix18b-anneal.json" if Path("data/mix/mix18b-anneal.json").exists() else ("data/mix/mix18-anneal.json" if Path("data/mix/mix18-anneal.json").exists() else "data/mix/mix17-anneal.json"))
     ap.add_argument("--eval-every", type=int, default=40)
     ap.add_argument("--eval-n", type=int, default=80)
     ap.add_argument("--log-every", type=int, default=5)
@@ -286,17 +300,18 @@ def main(argv=None):
     eff_pass_kl = a.pass_kl_weight if use_pp else 0.0
     eff_halt_w = a.halt_weight if use_pp else 0.0
     eff_exp_depth = a.explore_depth if use_pp else 0
-    eff_cap = model.c.max_loops if use_pp else None
+    # Match `SLM.forward()`'s exact `max_loops` ceiling during RLVR rollouts (zero `beyond` replay mismatch & 100% RolloutPool CG hit rate)
+    eff_cap = model.c.max_loops
 
     print(
-        f"RLVR-THINK (Closed-Loop GRPO, pool={a.pool}, hard_p={a.hard_p}, per_pass={use_pp}): resume={a.resume} ({model.n_params():,} base) -> {out} on {dev}{freeze_msg}\n"
+        f"RLVR-THINK (Closed-Loop GRPO, pool={a.pool}, hard_p={a.hard_p}, per_pass={use_pp}, dyn={a.dynamic_sampling}(max_r={a.max_resample_rounds},min_a={a.min_adv}), pg_norm={a.pg_norm}): resume={a.resume} ({model.n_params():,} base) -> {out} on {dev}{freeze_msg}\n"
         f"  real pool: folio={len(pool.folio_tr):,} read_mc={len(pool.read_mc):,} race={len(pool.race_mc):,} "
         f"logic_mc={len(pool.logic_mc):,} hotpot={len(pool.hotpot_qa):,} sci_cs={len(pool.sci_cs_mc):,} drop={len(pool.drop_num):,} gsm={len(pool.gsm8k):,} | "
-        f"prompts={a.prompts} K={a.K} micro={a.micro} steps={a.steps} max_gen={a.max_gen} max_think={a.max_think}\n"
+        f"prompts={a.prompts} K={a.K} epochs={a.epochs} micro={a.micro} steps={a.steps} max_gen={a.max_gen} max_think={a.max_think}\n"
         f"  temp={a.temp} temp_asst={a.temp_asst} explore_think={a.explore_think} explore_depth={eff_exp_depth}({a.depth_mode}) top_k={a.top_k} "
-        f"beta_think={a.beta_think} rep={a.rep_pen} dsl={a.dsl_pen} contra={a.contra_pen} ungr={a.ungrounded_pen} latent_bonus={a.latent_bonus} mc_fmt={a.mc_format_bonus} beta_pass={a.beta_pass}\n"
-        f"  kl={a.kl} pp_pg={eff_pass_pg} pp_kl={eff_pass_kl} halt={eff_halt_w}(b={a.halt_beta}) lr={a.lr:.1e} "
-        f"sft_every={a.sft_every}(w={a.sft_weight},p_st={a.sft_p_story},len={a.sft_len},stories={Path(a.stories).name if stories else 'none'}) save_winners={a.save_winners}",
+        f"beta_think={a.beta_think} easy_th={a.easy_think_pen} strict_qa={a.strict_qa} rep={a.rep_pen} dsl={a.dsl_pen} contra={a.contra_pen} ungr={a.ungrounded_pen} latent_bonus={a.latent_bonus} mc_fmt={a.mc_format_bonus} beta_pass={a.beta_pass}\n"
+        f"  kl={a.kl} clip={a.clip_eps}/{a.clip_eps_high} pp_pg={eff_pass_pg}({a.pass_norm}) pp_kl={eff_pass_kl} halt={eff_halt_w}(b={a.halt_beta}) lr={a.lr:.1e} "
+        f"sft_every={a.sft_every}(w={a.sft_weight},p_st={a.sft_p_story},th_st={a.think_story},len={a.sft_len},stories={Path(a.stories).name if stories else 'none'}) save_winners={a.save_winners}",
         flush=True,
     )
 
@@ -331,60 +346,104 @@ def main(argv=None):
                 mix_compound_mc=(a.pool == "grounded"), pin=(dev == "cuda"),
             )
 
-        problems = pool.sample(a.prompts, seed=f"rlth-tr-{a.seed}-{step}")
-
         # 1. Fast aligned closed-loop batched rollouts (zero-recapture RolloutPool + native bf16 shadow on CUDA)
+        #    When `--dynamic-sampling` is enabled, keep only frontier groups with genuine contrast (`max(|adv|) >= min_adv`)
+        #    and resample up to `--max-resample-rounds` so every step trains on ~`prompts` active groups (never wasting
+        #    ref/backward on 0/K or K/K groups), while logging unbiased population accuracy across all sampled prompts.
         model.eval()
         if roll_pool is not None:
             roll_pool.sync_from(model)
-        tr, st = rollout_closed_loop(
-            model, problems, K=a.K, temp=a.temp, temp_asst=a.temp_asst, top_k=a.top_k, thr=a.thr,
-            max_gen=a.max_gen, max_think=a.max_think, beta_think=a.beta_think,
-            max_think_pen=a.max_think_pen, unclosed_pen=a.unclosed_pen,
-            rep_pen=a.rep_pen, dsl_pen=a.dsl_pen, contra_pen=a.contra_pen, ungrounded_pen=a.ungrounded_pen,
-            latent_bonus=a.latent_bonus, mc_format_bonus=a.mc_format_bonus,
-            scale=a.scale, seed=1_000_003 * a.seed + step, cast=cast,
-            explore_think=a.explore_think, explore_depth=eff_exp_depth, depth_mode=a.depth_mode,
-            beta_pass=a.beta_pass, cap_loops=eff_cap, collect_winners=a.save_winners,
-            roll_pool=roll_pool,
-        )
-        if winners_path is not None and st.get("winners"):
-            with winners_path.open("a", encoding="utf-8") as wf:
-                for rec in st["winners"]:
-                    rec["step"] = step
-                    wf.write(json.dumps(rec, ensure_ascii=True) + "\n")
-                    n_winners_tot += 1
+        max_rounds = max(1, int(a.max_resample_rounds)) if a.dynamic_sampling else 1
+        kept_trajs = []
+        n_kept_groups = 0
+        n_rounds = 0
+        st = None
+        tr = None
+        for r_idx in range(max_rounds):
+            n_rounds += 1
+            p_seed = f"rlth-tr-{a.seed}-{step}" if r_idx == 0 else f"rlth-tr-{a.seed}-{step}-r{r_idx}"
+            problems = pool.sample(a.prompts, seed=p_seed)
+            tr_r, st_r = rollout_closed_loop(
+                model, problems, K=a.K, temp=a.temp, temp_asst=a.temp_asst, top_k=a.top_k, thr=a.thr,
+                max_gen=a.max_gen, max_think=a.max_think, beta_think=a.beta_think,
+                max_think_pen=a.max_think_pen, unclosed_pen=a.unclosed_pen,
+                rep_pen=a.rep_pen, dsl_pen=a.dsl_pen, contra_pen=a.contra_pen, ungrounded_pen=a.ungrounded_pen,
+                latent_bonus=a.latent_bonus, mc_format_bonus=a.mc_format_bonus,
+                scale=a.scale, seed=1_000_003 * a.seed + step * 31 + r_idx, cast=cast,
+                explore_think=a.explore_think, explore_depth=eff_exp_depth, depth_mode=a.depth_mode,
+                beta_pass=a.beta_pass, cap_loops=eff_cap, collect_winners=a.save_winners,
+                roll_pool=roll_pool, easy_think_pen=a.easy_think_pen, strict_qa=a.strict_qa,
+            )
+            if winners_path is not None and st_r.get("winners"):
+                with winners_path.open("a", encoding="utf-8") as wf:
+                    for rec in st_r["winners"]:
+                        rec["step"] = step
+                        wf.write(json.dumps(rec, ensure_ascii=True) + "\n")
+                        n_winners_tot += 1
+            if st is None:
+                st = dict(st_r)
+                st["per_kind"] = {k: list(v) for k, v in st_r["per_kind"].items()}
+            else:
+                for kk in ("prompts", "moved", "right", "rollouts", "used_think", "think_toks", "unclosed",
+                           "dsl_leaks", "rep_hits", "contra_hits", "ungrounded_hits", "sh_ok", "sh_n", "dp_ok", "dp_n"):
+                    st[kk] = st.get(kk, 0) + st_r.get(kk, 0)
+                st["seconds"] += st_r["seconds"]
+                for k, vals in st_r["per_kind"].items():
+                    pk = st["per_kind"].setdefault(k, [0] * 7)
+                    for j in range(7):
+                        pk[j] += vals[j]
+            if a.dynamic_sampling:
+                sub_act, n_act_g = filter_active_groups(tr_r, min_adv=a.min_adv)
+                if sub_act is not None:
+                    kept_trajs.append(sub_act)
+                    n_kept_groups += n_act_g
+                if n_kept_groups >= a.prompts:
+                    break
+            else:
+                tr = tr_r
+                n_kept_groups = st_r["moved"]
+        if a.dynamic_sampling:
+            if kept_trajs:
+                tr = concat_trajs(kept_trajs, chunk=model.c.chunk, max_groups=a.prompts)
+                n_kept_groups = min(n_kept_groups, a.prompts)
+            else:
+                tr = None
+                n_kept_groups = 0
+        has_active = (tr is not None) and (n_kept_groups > 0) and (tr.n_active > 0)
 
         # Length-bucketed + depth-split micro-batches (100% bit-exact: short rollouts never pay straggler padding,
         # 1-pass thr=0 rows skip `_rows_tail`, and deep thr=1 rows stay isolated in their own compact micro-batch).
-        L_cur = tr.idx.shape[1]
-        C_chk = model.c.chunk
-        if a.micro_tokens > 0:
-            tok_cap = a.micro_tokens
-            dp_cap = max(C_chk, tok_cap // 2)
-        elif a.gpu_gb >= 10.5:
-            tok_cap = max(a.micro * 512, a.micro * 1024)
-            dp_cap = max(a.micro * 512, 8 * C_chk) if a.gpu_gb >= 10.8 else (8 * C_chk)
-        else:
-            tok_cap = a.micro * 512
-            dp_cap = 8 * C_chk
-        tr_max_rows = max(a.micro, tok_cap // max(1, C_chk))
-        ref_tok_cap = tok_cap * 2
-        ref_max_rows = max(a.micro * 2, ref_tok_cap // max(1, C_chk))
-        train_plan = pack_length_buckets(
-            tr, C_chk, tr_max_rows, tok_cap,
-            min_rows=(2 if (dev == "cuda" and a.compile) else 1),
-            split_deep=use_pp, deep_max_tokens=dp_cap,
-        )
-        ref_plan = pack_length_buckets(
-            tr, C_chk, ref_max_rows, ref_tok_cap,
-            split_deep=use_pp, deep_max_tokens=ref_tok_cap // 2,
-        )
+        train_plan = ref_plan = []
+        L_cur = 0
+        if has_active:
+            L_cur = tr.idx.shape[1]
+            C_chk = model.c.chunk
+            if a.micro_tokens > 0:
+                tok_cap = a.micro_tokens
+                dp_cap = max(C_chk, tok_cap // 2)
+            elif a.gpu_gb >= 10.8:
+                tok_cap = max(a.micro * 512, a.micro * 1024)
+                dp_cap = max(a.micro * 512, 8 * C_chk)
+            else:
+                tok_cap = a.micro * 512
+                dp_cap = 8 * C_chk
+            tr_max_rows = max(a.micro, tok_cap // max(1, C_chk))
+            ref_tok_cap = tok_cap * 2
+            ref_max_rows = max(a.micro * 2, ref_tok_cap // max(1, C_chk))
+            train_plan = pack_length_buckets(
+                tr, C_chk, tr_max_rows, tok_cap,
+                min_rows=(2 if (dev == "cuda" and a.compile) else 1),
+                split_deep=use_pp, deep_max_tokens=dp_cap,
+            )
+            ref_plan = pack_length_buckets(
+                tr, C_chk, ref_max_rows, ref_tok_cap,
+                split_deep=use_pp, deep_max_tokens=ref_tok_cap // 2,
+            )
 
         # 2. Frozen reference log-probs (final pass + per-pass when `--per-pass`) + global batch denominators
         t_ref0 = time.time()
         D_max = model.c.max_loops
-        if st["moved"] > 0 and (ref_model is not None or (use_pp and len(train_plan) > 1)):
+        if has_active and (ref_model is not None or (use_pp and len(train_plan) > 1)):
             B_tot = tr.idx.shape[0]
             ref_lp_full = torch.zeros((B_tot, L_cur), dtype=torch.float32, device=dev) if ref_model is not None else None
             ref_pp_full = torch.zeros((D_max, B_tot, L_cur), dtype=torch.float32, device=dev) if (use_pp and ref_model is not None) else None
@@ -423,15 +482,16 @@ def main(argv=None):
                 tr.win_mp_adv_sum = float(stats_ref[2])
         ref_s = time.time() - t_ref0
 
-        # 3. Differentiable GRPO updates (+ per-pass supervision + optional SFT anchor)
+        # 3. Differentiable GRPO updates (+ optional per-pass supervision + optional SFT anchor)
         t_rep0 = time.time()
         model.train()
         pg_sum = pg_p_sum = kl_sum = kl_p_sum = halt_sum = clip_sum = mp_sum = passes_sum = gnorm_sum = sft_val = 0.0
         n_upd = 0
-        if st["moved"] > 0:
+        if has_active:
             B_tot = tr.idx.shape[0]
             for ep in range(a.epochs):
                 opt.zero_grad(set_to_none=True)
+                old_lp_full = torch.zeros((B_tot, L_cur), dtype=torch.float32, device=dev) if (ep == 0 and a.epochs > 1) else None
                 old_pp_full = torch.zeros((D_max, B_tot, L_cur), dtype=torch.float32, device=dev) if (ep == 0 and a.epochs > 1 and use_pp) else None
                 acc_t = torch.zeros((8,), dtype=torch.float32, device=dev)
                 for rows_mb, l_mb in train_plan:
@@ -440,6 +500,7 @@ def main(argv=None):
                         # Global batch denominators live on `tr`, so pass unscaled weights (micro-batch invariant!)
                         loss, info = grpo_think_loss(
                             model, sub, thr=a.thr, top_k=a.top_k, clip_eps=a.clip_eps,
+                            clip_eps_high=a.clip_eps_high, pg_norm=a.pg_norm, pass_norm=a.pass_norm,
                             kl_beta=a.kl, kl_clip=a.kl_clip, on_policy=(ep == 0), cap=eff_cap,
                             per_pass=use_pp,
                             pass_pg_weight=eff_pass_pg,
@@ -452,12 +513,17 @@ def main(argv=None):
                         loss.backward()
                     elif not torch.isfinite(loss):
                         continue
+                    if old_lp_full is not None and info.get("cur") is not None:
+                        rt = torch.as_tensor(rows_mb, dtype=torch.long, device=dev)
+                        old_lp_full[rt, :l_mb] = info["cur"].to(torch.float32)
                     if old_pp_full is not None and info.get("pass_logp") is not None:
                         plp_e = info["pass_logp"]
                         R_e = min(D_max, plp_e.shape[0])
                         rt = torch.as_tensor(rows_mb, dtype=torch.long, device=dev)
                         old_pp_full[:R_e, rt, :l_mb] = plp_e[:R_e].to(torch.float32)
                     acc_t.add_(info["_tensors"])
+                if old_lp_full is not None:
+                    tr.old_logp = old_lp_full
                 if old_pp_full is not None:
                     tr.old_pass_logp = old_pp_full
                 sft_t = None
@@ -504,6 +570,8 @@ def main(argv=None):
         win["steps"] += 1
         win["prompts"] += st["prompts"]
         win["moved"] += st["moved"]
+        win["kept_groups"] += n_kept_groups
+        win["rounds"] += n_rounds
         win["right"] += st["right"]
         win["rollouts"] += st["rollouts"]
         win["used_think"] += st["used_think"]
@@ -525,6 +593,7 @@ def main(argv=None):
         win["kl"] += kl_sum / max(1, n_upd)
         win["kl_p"] += kl_p_sum / max(1, n_upd)
         win["halt"] += halt_sum / max(1, n_upd)
+        win["clip"] += clip_sum / max(1, n_upd)
         win["mp"] += mp_sum / max(1, n_upd)
         win["passes"] += passes_sum / max(1, n_upd)
         win["gnorm"] += gnorm_sum / max(1, n_upd)
@@ -544,6 +613,8 @@ def main(argv=None):
             avg_t = win["think_toks"] / max(1, win["used_think"])
             peak = f" pk={torch.cuda.max_memory_allocated()/2**30:.1f}G" if dev == "cuda" else ""
             sft_s = f" sft={win['sft_sum']/win['sft_n']:.3f}" if win["sft_n"] else ""
+            act_s = f" act={win['kept_groups']/ns:.1f}({win['rounds']/ns:.1f}r)" if a.dynamic_sampling else ""
+            clp_s = f" clp={100*win['clip']/ns:.1f}%" if a.epochs > 1 else ""
             pp_s = (
                 f" pp={win['pg_p']/ns:+.3f}/{win['kl_p']/ns:.3f} hlt={win['halt']/ns:.3f} mp={100*win['mp']/ns:.0f}%({win['passes']/ns:.2f}p)"
                 if use_pp else ""
@@ -554,8 +625,8 @@ def main(argv=None):
             )
             qa_s = f" qa={win['dsl_leaks']}d/{win['rep_hits']}r/{win['contra_hits']}c/{win['ungrounded_hits']}u" if win["used_think"] else ""
             print(
-                f"step {step:4d}/{a.steps}  acc={acc:.1%}  mv={mv:.0%}  <think>={th_r:.0%}({avg_t:.1f}t,unc={win['unclosed']}){qa_s}{dp_s}  "
-                f"pg={win['pg']/ns:+.4f}  kl={win['kl']/ns:.4f}{pp_s}{sft_s}  g={win['gnorm']/ns:.2f}  lr={lr:.1e}  "
+                f"step {step:4d}/{a.steps}  acc={acc:.1%}  mv={mv:.0%}{act_s}  <think>={th_r:.0%}({avg_t:.1f}t,unc={win['unclosed']}){qa_s}{dp_s}  "
+                f"pg={win['pg']/ns:+.4f}  kl={win['kl']/ns:.4f}{clp_s}{pp_s}{sft_s}  g={win['gnorm']/ns:.2f}  lr={lr:.1e}  "
                 f"t={win['roll_s']/ns:.2f}+{win['ref_s']/ns:.2f}+{win['rep_s']/ns:.2f}s{peak}",
                 flush=True,
             )
@@ -568,6 +639,8 @@ def main(argv=None):
             win_kinds.clear()
 
         if (a.eval_every > 0 and step % a.eval_every == 0) or step == a.steps:
+            if dev == "cuda":
+                torch.cuda.empty_cache()
             acc_v, hv, ev, hth, eth, det_v = eval_greedy_think(
                 model, val_problems, thr=a.thr, max_gen=a.max_gen, max_think=a.max_think, cast=cast, roll_pool=roll_pool,
             )

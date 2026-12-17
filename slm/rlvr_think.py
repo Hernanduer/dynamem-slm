@@ -187,6 +187,21 @@ _PINGPONG_SKIP_CAPS = frozenset({
 })
 
 _NAME_MATH_STUTTER_RE = re.compile(r"\b([A-Za-z]{3,})\s*\+\s*\1\b", re.IGNORECASE)
+_COMPACT_LOOP_RE = re.compile(r"(.{1,6})\1{4,}")
+_BOILERPLATE_THINK_RE = re.compile(
+    r"(?:"
+    r"\bokay,?\s+the\s+user\s+(?:is\s+asking|wants|mentioned|just\s+asked)"
+    r"|\blet\s+me\s+start\s+by\s+(?:recalling|understanding|breaking)"
+    r"|\bavoid\s+(?:any\s+)?markdown\b|\bavoid\s+jargon\b|\bwithout\s+being\s+too\s+(?:technical|verbose)\b"
+    r"|\blet\s+me\s+structure\s+(?:this|each)\b|\balright,?\s+that\s+should\s+cover\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _has_boilerplate_think(th_blocks):
+    """Detect distilled open-chat meta-planning boilerplate (`Okay, the user... Let me start by recalling...`)."""
+    return any(_BOILERPLATE_THINK_RE.search(b) for b in _as_th_blocks(th_blocks))
 
 
 def _as_th_blocks(th_blocks):
@@ -281,8 +296,8 @@ def _has_think_repetition(th_blocks, kind=""):
         ent_hits = [w for w in re.findall(r"\b[A-Z][a-z]{2,}\b", txt) if w not in _PINGPONG_SKIP_CAPS]
         if ent_hits and max(Counter(ent_hits).values()) >= 4:
             return True
-    # 5. Name-arithmetic gibberish (`Guillermina + Guillermina = Guillermina`) or trivial tautology (`not all X are X`)
-    if _NAME_MATH_STUTTER_RE.search(txt):
+    # 5. Name-arithmetic gibberish (`Guillermina + Guillermina`), compact char/op loops (`1+1+1+1+1`, `000000`), or tautology
+    if _NAME_MATH_STUTTER_RE.search(txt) or _COMPACT_LOOP_RE.search(txt):
         return True
     norm_all = _norm_txt(txt)
     if _TAUTOLOGY_RE.search(norm_all):
@@ -389,18 +404,23 @@ def _is_ungrounded_think(th_blocks, prompt, kind=""):
 
 
 def audit_think_quality(th_blocks, prompt, ans_str, kind=""):
-    """Run all general plain-English thought-quality checks (DSL leak, repetition/stutter/tautology,
-    thought-answer contradiction, ungrounded hallucination)."""
-    dsl = _has_dsl_leak(th_blocks)
-    rep = _has_think_repetition(th_blocks, kind=kind)
-    contra = _has_think_answer_contradiction(th_blocks, ans_str, kind=kind)
-    ungrounded = _is_ungrounded_think(th_blocks, prompt, kind=kind)
+    """Run all general plain-English thought-quality checks (DSL leak, repetition/stutter/compact-loop/tautology,
+    thought-answer contradiction, ungrounded hallucination, distilled-chat boilerplate, multi-<think>)."""
+    blocks = _as_th_blocks(th_blocks)
+    dsl = _has_dsl_leak(blocks)
+    rep = _has_think_repetition(blocks, kind=kind)
+    contra = _has_think_answer_contradiction(blocks, ans_str, kind=kind)
+    ungrounded = _is_ungrounded_think(blocks, prompt, kind=kind)
+    boilerplate = _has_boilerplate_think(blocks)
+    multi_think = len(blocks) > 1
     return {
         "dsl": dsl,
         "rep": rep,
         "contra": contra,
         "ungrounded": ungrounded,
-        "clean": not (dsl or rep or contra or ungrounded),
+        "boilerplate": boilerplate,
+        "multi_think": multi_think,
+        "clean": not (dsl or rep or contra or ungrounded or boilerplate or multi_think),
     }
 
 
@@ -654,8 +674,8 @@ def _make_story_pick_checker(prompt, gold):
 # ---------------------------------------------------------------------------
 
 _TIER4_HARD_MIN_TOKS = {
-    "grid_steps": 155,
-    "rel_compose": 165,
+    "grid_steps": 185,
+    "rel_compose": 180,
     "rules_branch": 150,
     "world_track": 165,
     "story_pick": 180,
@@ -769,7 +789,12 @@ class ThinkTaskPool:
         self.tok = tok
         self.mode = mode
         self.hard_p = float(hard_p)
-        root = Path(data_root) if data_root else (Path(__file__).resolve().parents[1] / "data")
+        if data_root:
+            root = Path(data_root)
+        else:
+            root = Path(__file__).resolve().parents[1] / "data"
+            if not root.exists() and (Path.cwd() / "data").exists():
+                root = Path.cwd() / "data"
         def _pick(*rels):
             for rel in rels:
                 p = root / rel
@@ -779,6 +804,10 @@ class ThinkTaskPool:
         # Prefer self-contained mix18/train/ first, falling back to mix17/train/ and legacy mix10b/mix11/mix13 directories
         folio_p = _pick("mix18/train/folio-train.txt", "mix17/train/folio-train.txt", "mix11-src/folio-train-bal.txt", "mix11-src/folio-train.txt")
         self.folio_tr = self._load_folio(folio_p)
+        by_lbl = defaultdict(list)
+        for item in self.folio_tr:
+            by_lbl[item[1]].append(item)
+        self.folio_by_label = tuple((lbl, tuple(v)) for lbl, v in sorted(by_lbl.items()) if v)
         self.race_mc = self._load_mc(_pick("mix18/train/race-train.txt", "mix17/train/race-train.txt", "mix10b-src/clean-race_reading_comprehension-train.txt"), limit=8000)
         self.logic_mc = (
             self._load_mc(_pick("mix18/train/logiqa2-train.txt", "mix17/train/logiqa2-train.txt", "mix10b-src/logiqa2-train.txt"), limit=6000)
@@ -786,7 +815,7 @@ class ThinkTaskPool:
         )
         self.gsm8k = self._load_gsm8k(_pick("mix18/train/math_reasoning-train.txt", "mix17/train/math_reasoning-train.txt", "mix10b-src/math_reasoning-train.txt")) if mode != "tier4" else ()
         self.esnli = self._load_esnli(_pick("mix18/train/e_snli-train.txt", "mix17/train/e_snli-train.txt", "mix10b-src/clean-e_snli-train.txt")) if mode != "tier4" else ()
-        if mode in ("general", "grounded", "v2"):
+        if mode in ("general", "grounded", "v2", "v3"):
             self.read_mc = (
                 self._load_mc(_pick("mix18/train/quail-train.txt", "mix17/train/quail-train.txt", "mix10b-src/quail-train.txt"), limit=5000, max_chars=1550)
                 + self._load_mc(_pick("mix18/train/cosmosqa-train.txt", "mix17/train/cosmosqa-train.txt", "mix10b-src/cosmosqa-train.txt"), limit=6000, max_chars=1350)
@@ -801,14 +830,15 @@ class ThinkTaskPool:
                 )
             else:
                 self.sci_cs_mc = ()
-            self.hotpot_qa = self._load_hotpot(_pick("mix18/train/hotpot_clues_cot-train.txt", "mix17/train/hotpot_clues_cot-train.txt", "mix13-cot-src/hotpot_clues_cot-train.txt"), limit=12000)
-            self.anli_tr = self._load_anli(_pick("mix18/train/anli_reasons_cot-train.txt", "mix17/train/anli_reasons_cot-train.txt", "mix13-cot-src/anli_reasons_cot-train.txt"), limit_per_class=4000)
+            self.hotpot_qa = () if mode == "v3" else self._load_hotpot(_pick("mix18/train/hotpot_clues_cot-train.txt", "mix17/train/hotpot_clues_cot-train.txt", "mix13-cot-src/hotpot_clues_cot-train.txt"), limit=12000)
+            self.anli_tr = () if mode == "v3" else self._load_anli(_pick("mix18/train/anli_reasons_cot-train.txt", "mix17/train/anli_reasons_cot-train.txt", "mix13-cot-src/anli_reasons_cot-train.txt"), limit_per_class=4000)
             yn_paths = [_pick("mix18/train/boolq-train.txt", "mix17/train/boolq-train.txt", "mix10b-src/clean-boolq-train.txt")]
             if mode == "general":
                 yn_paths.append(_pick("mix18/train/strategyqa-train.txt", "mix17/train/strategyqa-train.txt", "mix10b-src/strategyqa-train.txt"))
-            self.strategy_boolq = self._load_yes_no_balanced(yn_paths, limit_per_class=3000)
-            self.drop_num = self._load_drop_int(_pick("mix18/train/drop-train.txt", "mix17/train/drop-train.txt", "mix10b-src/clean-drop_numerical_reading_qa-train.txt"), limit=4000)
-            self.gsm8k = self.gsm8k + self._load_cot_int(_pick("mix18/train/gsm8k_socratic_cot-train.txt", "mix17/train/gsm8k_socratic_cot-train.txt", "mix13-cot-src/gsm8k_socratic_cot-train.txt"), limit=5000)
+            self.strategy_boolq = () if mode == "v3" else self._load_yes_no_balanced(yn_paths, limit_per_class=3000)
+            self.drop_num = () if mode == "v3" else self._load_drop_int(_pick("mix18/train/drop-train.txt", "mix17/train/drop-train.txt", "mix10b-src/clean-drop_numerical_reading_qa-train.txt"), limit=4000)
+            if mode != "v3":
+                self.gsm8k = self.gsm8k + self._load_cot_int(_pick("mix18/train/gsm8k_socratic_cot-train.txt", "mix17/train/gsm8k_socratic_cot-train.txt", "mix13-cot-src/gsm8k_socratic_cot-train.txt"), limit=5000)
         else:
             self.read_mc = ()
             self.sci_cs_mc = ()
@@ -1085,7 +1115,31 @@ class ThinkTaskPool:
         return u
 
     def sample_one(self, r):
-        if self.mode == "v2":
+        if self.mode == "v3":
+            kinds, weights = [], []
+            def _add(k, w, ok=True):
+                if ok and w > 0:
+                    kinds.append(k)
+                    weights.append(w)
+            # ~42% Hard Tier-4 reasoning (highest headroom: StepGame k=5..10, CLUTRR, ProofWriter, Boxes)
+            _add("grid_steps", 12)
+            _add("rel_compose", 12)
+            _add("rules_branch", 10)
+            _add("world_track", 8)
+            # ~26% Grounded real-English MC & class-balanced FOLIO (zero noisy hotpot_qa / closed-book trivia)
+            _add("read_mc", 10, bool(self.read_mc))
+            _add("logic_mc", 8, bool(self.logic_mc))
+            _add("folio_tr", 8, bool(self.folio_tr))
+            # ~28% Tasks v2 exact-verifier procedural CoT (concentrated on frontier igsm/logic_puzzle/pddl_plan)
+            _add("igsm", 10)
+            _add("logic_puzzle", 8)
+            _add("pddl_plan", 6)
+            _add("clrs_algo", 2)
+            _add("causal_graph", 2)
+            # ~4% Fast-path / chat-memory retention (auto-skipped by dynamic sampling when mastered)
+            _add("fast_path", 2)
+            _add("chat_recall", 2)
+        elif self.mode == "v2":
             kinds, weights = [], []
             def _add(k, w, ok=True):
                 if ok and w > 0:
@@ -1209,7 +1263,11 @@ class ThinkTaskPool:
             chk = lambda a, th, k=kind, g=prob["answer"], m=prob["meta"]: T.verify_v2(k, a, g, m)
             return ThinkProblem((), prob["prompt"], kind, True, chk, f"{kind}={prob['answer'][:24]}")
         if kind == "folio_tr":
-            u, gold = r.choice(self.folio_tr)
+            if self.folio_by_label:
+                _, items_lbl = r.choice(self.folio_by_label)
+                u, gold = r.choice(items_lbl)
+            else:
+                u, gold = r.choice(self.folio_tr)
             return ThinkProblem((), u, "folio_tr", True, lambda a, th, g=gold: _check_rules_branch(a, g), f"folio={gold}")
         if kind == "anli_tr":
             _, items = r.choice(self.anli_tr)
@@ -1956,6 +2014,12 @@ class RolloutPool:
         dst["passes"].zero_()
         dst["tokens"].zero_()
         dst["each"].zero_()
+        if "deep" in dst:
+            dst["deep"].clear()
+        if "mid" in dst:
+            dst["mid"].clear()
+        if "mid_end" in dst:
+            dst["mid_end"].clear()
         _copy_sel0_into(src["pos"], idx_t, dst["pos"], n_alive)
         if n_alive < B_cap:
             dst["pos"][n_alive:].zero_()
@@ -2040,6 +2104,7 @@ class ClosedTraj:
     K: int = 1
     n_active: int = 0
     n_sampled: int = 0
+    n_active_rows: int = 0
     n_mp_active: int = 0
     n_mid_kl: int = 0
     win_mp_adv_sum: float = 0.0
@@ -2068,11 +2133,106 @@ class ClosedTraj:
             K=self.K,
             n_active=self.n_active,
             n_sampled=self.n_sampled,
+            n_active_rows=self.n_active_rows,
             n_mp_active=self.n_mp_active,
             n_mid_kl=self.n_mid_kl,
             win_mp_adv_sum=self.win_mp_adv_sum,
             row_lens=None if self.row_lens is None else tuple(min(self.row_lens[i], L_sl) for i in rows_l),
         )
+
+
+def filter_active_groups(tr, min_adv=0.05):
+    """Keep only prompt groups with genuine reward contrast (`max(|adv|) >= min_adv`, filtering out
+    0/K unsolvable, K/K mastered, and trivial token-jitter groups for DAPO dynamic sampling)."""
+    K = max(1, int(tr.K))
+    B = int(tr.idx.shape[0])
+    n_grp = B // K
+    if n_grp <= 0:
+        return None, 0
+    thresh = max(1e-6, float(min_adv))
+    adv_g = tr.adv[:n_grp * K].view(n_grp, K).abs().max(dim=1).values
+    keep_g = torch.nonzero(adv_g >= thresh, as_tuple=False).view(-1).tolist()
+    if not keep_g:
+        return None, 0
+    rows = [q * K + k for q in keep_g for k in range(K)]
+    sub = tr.slice_rows(rows)
+    sub.n_active = int((sub.sampled_mask & (sub.adv[:, None] != 0.0)).sum().item())
+    sub.n_sampled = int(sub.sampled_mask.sum().item())
+    sub.n_active_rows = int((sub.sampled_mask.any(dim=1) & (sub.adv != 0.0)).sum().item())
+    return sub, len(keep_g)
+
+
+def concat_trajs(trajs, chunk, max_groups=None):
+    """Concatenate active `ClosedTraj` slices from dynamic-sampling rounds into a single chunk-aligned
+    batch (recomputing exact global denominators `n_active`, `n_sampled`, `n_active_rows`)."""
+    assert trajs, "concat_trajs requires at least one non-empty ClosedTraj"
+    K = int(trajs[0].K)
+    dev = trajs[0].idx.device
+    pieces = []
+    if max_groups is not None:
+        rem = int(max_groups) * K
+        for t in trajs:
+            if rem <= 0:
+                break
+            b_t = int(t.idx.shape[0])
+            if b_t <= rem:
+                pieces.append(t)
+                rem -= b_t
+            else:
+                pieces.append(t.slice_rows(range(rem)))
+                rem = 0
+    else:
+        pieces = list(trajs)
+
+    C = max(1, int(chunk))
+    L_raw = max(int(t.idx.shape[1]) for t in pieces)
+    L_out = ((L_raw + C - 1) // C) * C
+
+    def _pad_r(x, pad_val):
+        pad = L_out - int(x.shape[1])
+        return x if pad == 0 else F.pad(x, (0, pad), value=pad_val)
+
+    idx = torch.cat([_pad_r(t.idx, PAD) for t in pieces], dim=0)
+    sampled_mask = torch.cat([_pad_r(t.sampled_mask, False) for t in pieces], dim=0)
+    temp_map = torch.cat([_pad_r(t.temp_map, 1.0) for t in pieces], dim=0)
+    old_logp = torch.cat([_pad_r(t.old_logp, 0.0) for t in pieces], dim=0)
+    adv = torch.cat([t.adv for t in pieces], dim=0)
+    rewards = torch.cat([t.rewards for t in pieces], dim=0)
+    if any(t.thr_map is not None for t in pieces):
+        thr_parts = []
+        for t in pieces:
+            if t.thr_map is None:
+                thr_parts.append(torch.full((t.idx.shape[0], L_out), 0.5, dtype=torch.float32, device=dev))
+            else:
+                pad = L_out - int(t.thr_map.shape[1])
+                if pad == 0:
+                    thr_parts.append(t.thr_map)
+                else:
+                    tail = t.thr_map[:, -1:].expand(t.thr_map.shape[0], pad)
+                    thr_parts.append(torch.cat((t.thr_map, tail), dim=1))
+        thr_map = torch.cat(thr_parts, dim=0)
+    else:
+        thr_map = None
+    depth_mode = torch.cat([t.depth_mode for t in pieces], dim=0) if all(t.depth_mode is not None for t in pieces) else None
+    row_lens = tuple(ln for t in pieces for ln in (t.row_lens if t.row_lens is not None else (t.idx != PAD).sum(dim=1).tolist()))
+    n_active = int((sampled_mask & (adv[:, None] != 0.0)).sum().item())
+    n_sampled = int(sampled_mask.sum().item())
+    n_active_rows = int((sampled_mask.any(dim=1) & (adv != 0.0)).sum().item())
+    return ClosedTraj(
+        idx=idx,
+        sampled_mask=sampled_mask,
+        temp_map=temp_map,
+        old_logp=old_logp,
+        adv=adv,
+        rewards=rewards,
+        thr_map=thr_map,
+        depth_mode=depth_mode,
+        K=K,
+        n_active=n_active,
+        n_sampled=n_sampled,
+        n_active_rows=n_active_rows,
+        row_lens=row_lens,
+    )
 
 
 def pack_length_buckets(tr, chunk, max_rows, max_tokens, min_rows=1, split_deep=False, deep_max_tokens=None):
@@ -2188,7 +2348,7 @@ def rollout_closed_loop(
     rep_pen=0.0, dsl_pen=0.45, contra_pen=0.45, ungrounded_pen=0.30,
     latent_bonus=0.0, mc_format_bonus=0.0, scale=False, seed=0, cast=None,
     explore_think=0, explore_depth=0, depth_mode="direct", beta_pass=0.0,
-    cap_loops=None, collect_winners=False, roll_pool=None,
+    cap_loops=None, collect_winners=False, roll_pool=None, easy_think_pen=0.0, strict_qa=False,
 ):
     """Run K closed-loop rollouts per problem via aligned ragged `SLM.step()` (fp32/fp64 native, no bf16
     autocast overhead on eager `step()`), shared-prefix `[ASST]` expansion, vectorized GPU sampling, and
@@ -2320,8 +2480,9 @@ def rollout_closed_loop(
                     cur_cap = roll_pool.choose_bucket(B_q)
                     state = roll_pool.load_into_bucket(st_a, list(range(B_q)), cur_cap)
                 else:
+                    was_pooled = use_pool
                     use_pool = False
-                    state = st_a
+                    state = _expand_state_indices(st_a, list(range(B_q)), dev, consume=False) if was_pooled else st_a
                 active = list(ord_q)
                 roll_passes = [asst_passes_rank[rank_of[q]] for q in range(B_q)]
             else:
@@ -2330,8 +2491,9 @@ def rollout_closed_loop(
                     cur_cap = roll_pool.choose_bucket(B)
                     state = roll_pool.load_into_bucket(st_a, expand_idx, cur_cap)
                 else:
+                    was_pooled = use_pool
                     use_pool = False
-                    state = _expand_state_indices(st_a, expand_idx, dev, consume=True)
+                    state = _expand_state_indices(st_a, expand_idx, dev, consume=(not was_pooled))
                     del st_a
                 active = list(range(B))
                 roll_passes = [asst_passes_rank[e] for e in expand_idx]
@@ -2426,8 +2588,9 @@ def rollout_closed_loop(
                 cur_cap = roll_pool.choose_bucket(B)
                 state = roll_pool.load_into_bucket(st_m, expand_idx, cur_cap)
             else:
+                was_pooled = use_pool
                 use_pool = False
-                state = _expand_state_indices(st_m, expand_idx, dev, consume=True)
+                state = _expand_state_indices(st_m, expand_idx, dev, consume=(not was_pooled))
                 del st_m
             active = list(range(B))
             roll_passes = [asst_passes_m[e] for e in expand_idx]
@@ -2663,8 +2826,13 @@ def rollout_closed_loop(
             th_blocks, ans_str, unclosed, th_toks, proto_bad = _parse_reply_tokens(gen_toks, tok)
             used_th = bool(th_blocks)
             ok = (not proto_bad) and (not unclosed) and bool(prob.check_fn(ans_str, th_blocks))
-            qa = audit_think_quality(th_blocks, prob.prompt, ans_str, kind=prob.kind) if used_th else {"dsl": False, "rep": False, "contra": False, "ungrounded": False, "clean": True}
+            qa = (
+                audit_think_quality(th_blocks, prob.prompt, ans_str, kind=prob.kind)
+                if used_th
+                else {"dsl": False, "rep": False, "contra": False, "ungrounded": False, "boilerplate": False, "multi_think": False, "clean": True}
+            )
             rep, dsl, contra, ungr = qa["rep"], qa["dsl"], qa["contra"], qa["ungrounded"]
+            bp, mth = qa["boilerplate"], qa["multi_think"]
             if proto_bad:
                 st["proto_bad"] += 1
             if used_th:
@@ -2672,8 +2840,13 @@ def rollout_closed_loop(
                 st["rep_hits"] += int(rep)
                 st["contra_hits"] += int(contra)
                 st["ungrounded_hits"] += int(ungr)
+                st["bp_hits"] += int(bp)
+                st["mth_hits"] += int(mth)
             avg_p_i = roll_passes[i] / max(1, roll_toks[i])
-            if ok:
+            if ok and strict_qa and (rep or dsl or contra or bp or mth):
+                # Hard-zero degenerate loops, boilerplate, DSL leaks, contradictions, or multi-<think> so GRPO never reinforces them
+                r_grp[k] = 0.0
+            elif ok:
                 pen = (
                     min(max_think_pen, beta_think * th_toks)
                     + (unclosed_pen if unclosed else 0.0)
@@ -2681,6 +2854,9 @@ def rollout_closed_loop(
                     + (dsl_pen if dsl else 0.0)
                     + (contra_pen if contra else 0.0)
                     + (ungrounded_pen if ungr else 0.0)
+                    + (0.45 if bp else 0.0)
+                    + (0.35 if mth else 0.0)
+                    + (easy_think_pen if (used_th and not prob.want_think and easy_think_pen > 0.0) else 0.0)
                     + (min(0.15, beta_pass * max(0.0, avg_p_i - 1.0)) if beta_pass > 0.0 else 0.0)
                 )
                 bonus = (latent_bonus if (not used_th and latent_bonus > 0.0) else 0.0)
@@ -2761,6 +2937,7 @@ def rollout_closed_loop(
 
     n_active = int((sampled_mask & (adv[:, None] != 0.0)).sum().item())
     n_sampled = int(sampled_mask.sum().item())
+    n_active_rows = int((sampled_mask.any(dim=1) & (adv != 0.0)).sum().item())
     tr = ClosedTraj(
         idx=idx.to(dev),
         sampled_mask=sampled_mask.to(dev),
@@ -2773,6 +2950,7 @@ def rollout_closed_loop(
         K=K,
         n_active=n_active,
         n_sampled=n_sampled,
+        n_active_rows=n_active_rows,
         row_lens=tuple(len(s) for s in seqs),
     )
     return tr, {
@@ -2958,24 +3136,24 @@ def _schulman_k3_kl(ref_lp, cur_lp, kl_clip=2.0):
 def grpo_think_loss(
     model, tr, thr=0.5, top_k=0, clip_eps=0.2, kl_beta=0.04, kl_clip=2.0, on_policy=True, cap=None,
     per_pass=False, pass_pg_weight=0.0, pass_kl_weight=0.0, halt_weight=0.0, halt_beta=0.02,
-    explore_mask=None, defer_sync=False,
+    explore_mask=None, defer_sync=False, pg_norm="token", clip_eps_high=None, pass_norm="local",
 ):
     """PPO/GRPO clipped surrogate + C1-linearized Schulman k3 KL over closed-loop rollouts.
 
     Every loss term normalizes by global batch denominators stored on `tr` (`n_active`, `n_sampled`,
-    `n_mp_active`, `n_mid_kl`, `win_mp_adv_sum`) when populated, falling back to local micro-batch
-    denominators when `0` — guaranteeing exact micro-batch-size invariance across any `eff_micro`.
+    `n_active_rows`, `n_mp_active`, `n_mid_kl`, `win_mp_adv_sum`) when populated, falling back to local
+    micro-batch denominators when `0` — guaranteeing exact micro-batch-size invariance across any `eff_micro`.
 
-    When `per_pass=True` (or any of `pass_pg_weight`, `pass_kl_weight`, `halt_weight` > 0):
-      - Runs `replay_tokens_per_pass` (`SLM.forward(deep=True)`) so EVERY pass `r` a sampled token ran
-        is scored through `coda` in ONE forward pass.
-      - `pass_pg_weight`: per-token-normalized GRPO surrogate on intermediate passes `r != at[b, t]`
-        (uses `tr.old_pass_logp` for PPO clipping when `not on_policy`).
-      - `pass_kl_weight`: per-pass Schulman k3 KL anchor against `tr.ref_pass_logp` (prevents pass-2+ drift).
-      - `halt_weight`: Rao-Blackwellized PonderNet halt loss (`slm.objectives._ponder`) on winning multi-pass
-        tokens (`adv > 0, passes >= 2`) using detached `-pass_logp + halt_beta * r`, training `halt` to stay
-        open when extra passes raise winning-token log-prob and stop early when pass 0 already suffices.
+    - `pg_norm="seq"`: per-rollout length-normalized GRPO (`1 / (n_active_rows * L_b)` per token), giving
+      every rollout equal total weight regardless of `<think>` length (eliminates 10-20x long-`<think>` bias).
+      `pg_norm="token"` (default for legacy callers): uniform per-token normalization (`1 / n_active`).
+    - `clip_eps_high`: optional DAPO Clip-Higher upper clip bound (defaults to `clip_eps`, symmetric).
+    - `pass_norm="global"`: normalizes `pg_pass` by `denom` (all active tokens) and `kl_pass` by `denom_kl`
+      (all sampled tokens) so sparse multi-pass intermediate tokens never amplify gradients over `pg`.
     """
+    assert pg_norm in ("token", "seq"), f"unknown pg_norm {pg_norm!r}"
+    assert pass_norm in ("local", "global"), f"unknown pass_norm {pass_norm!r}"
+    clip_hi = float(clip_eps) if clip_eps_high is None else float(clip_eps_high)
     use_pp = bool(per_pass or pass_pg_weight > 0.0 or pass_kl_weight > 0.0 or halt_weight > 0.0)
     if use_pp:
         pr = replay_tokens_per_pass(model, tr, thr=thr, top_k=top_k, cap=cap, explore_mask=explore_mask)
@@ -2994,14 +3172,23 @@ def grpo_think_loss(
         ratio = torch.exp(log_ratio)
         a_act = adv_tok[active].to(cur.dtype)
         surr1 = ratio * a_act
-        surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * a_act
-        pg = -torch.minimum(surr1, surr2).sum() / denom
-        clip_frac_t = ((ratio - 1.0).abs() > clip_eps).float().sum() / denom
+        surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_hi) * a_act
+        clipped = (ratio < 1.0 - clip_eps) | (ratio > 1.0 + clip_hi)
+        if pg_norm == "seq":
+            row_lens_act = active.sum(dim=1)  # exact per-row active length (invariant to chunk trim)
+            n_rows_g = max(1, tr.n_active_rows or int((row_lens_act > 0).sum().item()))
+            w_tok = (1.0 / (float(n_rows_g) * row_lens_act.clamp(min=1).to(cur.dtype)))[:, None].expand_as(cur)[active]
+            pg = -(torch.minimum(surr1, surr2) * w_tok).sum()
+            clip_frac_t = (clipped.float() * w_tok.float()).sum()
+        else:
+            pg = -torch.minimum(surr1, surr2).sum() / denom
+            clip_frac_t = clipped.float().sum() / denom
     else:
         pg = cur.sum() * 0.0
         clip_frac_t = cur.new_zeros((), dtype=torch.float32)
 
     kl = cur.new_zeros(())
+    denom_kl = max(1, tr.n_sampled or int(tr.sampled_mask.sum().item()))
     if kl_beta > 0.0 and tr.ref_logp is not None and tr.sampled_mask.any():
         sm = tr.sampled_mask & torch.isfinite(cur) & torch.isfinite(tr.ref_logp)
         if sm.any():
@@ -3029,7 +3216,7 @@ def grpo_think_loss(
             mid_act = mid_mask & (adv_tok[None] != 0.0) & torch.isfinite(pr.pass_logp)
             if mid_act.any():
                 n_mid_per_tok = mid_act.sum(0).clamp(min=1)  # (B, L)
-                denom_mp = tr.n_mp_active if tr.n_mp_active else max(1, int((mid_act.any(0)).sum().item()))
+                denom_mp = denom if pass_norm == "global" else (tr.n_mp_active if tr.n_mp_active else max(1, int((mid_act.any(0)).sum().item())))
                 w_mid = (1.0 / n_mid_per_tok.to(cur.dtype))[None].expand_as(pr.pass_logp)[mid_act]
                 if on_policy or tr.old_pass_logp is None:
                     old_m = pr.pass_logp.detach()[mid_act]
@@ -3042,7 +3229,7 @@ def grpo_think_loss(
                 rat_m = torch.exp(lr_m)
                 a_m = adv_tok[None].expand_as(pr.pass_logp)[mid_act].to(cur.dtype)
                 s1_m = rat_m * a_m
-                s2_m = rat_m.clamp(1.0 - clip_eps, 1.0 + clip_eps) * a_m
+                s2_m = rat_m.clamp(1.0 - clip_eps, 1.0 + clip_hi) * a_m
                 pg_pass = -(torch.minimum(s1_m, s2_m) * w_mid).sum() / denom_mp
 
         # 2. Per-pass KL anchor against frozen reference model's intermediate passes (global denominator)
@@ -3055,8 +3242,13 @@ def grpo_think_loss(
                 & torch.isfinite(tr.ref_pass_logp[:R_c])
             )
             if mid_kl.any():
-                denom_mkl = tr.n_mid_kl if tr.n_mid_kl else max(1, int(mid_kl.sum().item()))
-                kl_pass = _schulman_k3_kl(tr.ref_pass_logp[:R_c][mid_kl], pr.pass_logp[:R_c][mid_kl], kl_clip=kl_clip).sum() / denom_mkl
+                if pass_norm == "global":
+                    n_mkl_per_tok = mid_kl.sum(0).clamp(min=1).to(cur.dtype)
+                    w_mkl = (1.0 / n_mkl_per_tok)[None].expand_as(pr.pass_logp[:R_c])[mid_kl]
+                    kl_pass = (_schulman_k3_kl(tr.ref_pass_logp[:R_c][mid_kl], pr.pass_logp[:R_c][mid_kl], kl_clip=kl_clip) * w_mkl).sum() / denom_kl
+                else:
+                    denom_mkl = tr.n_mid_kl if tr.n_mid_kl else max(1, int(mid_kl.sum().item()))
+                    kl_pass = _schulman_k3_kl(tr.ref_pass_logp[:R_c][mid_kl], pr.pass_logp[:R_c][mid_kl], kl_clip=kl_clip).sum() / denom_mkl
 
         # 3. PonderNet halt supervision on winning multi-pass tokens (`adv > 0`, `passes >= 2`, global weight denom)
         if halt_weight > 0.0 and R >= 2:
