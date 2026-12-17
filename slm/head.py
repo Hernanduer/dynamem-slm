@@ -19,6 +19,7 @@ def _can_addmm_fp32() -> bool:
             a = torch.empty((16, 16), device="cuda", dtype=torch.bfloat16)
             b = torch.empty((16, 16), device="cuda", dtype=torch.bfloat16)
             c = torch.zeros((16, 16), device="cuda", dtype=torch.float32)
+            torch.mm(a, b, out=c, out_dtype=torch.float32)
             torch.addmm(c, a, b, out=c, out_dtype=torch.float32)
             _HAS_ADDMM_FP32 = True
         except Exception:
@@ -81,7 +82,7 @@ SOFT = {"fn": _soft, "ce": _ce}  # `compile_conv` puts the compiled functions he
 # review's T7). block: rows scored at a time (8192: a block's logits and their gradient are 145 MB at 4,432 words, more than the
 # RTX 4080's 64 MB L2 cache). fold: each row's coefficient is taken into the gradient inside `_soft` (one multiply, in 32 bits,
 # before the 16-bit cast) where it was taken three times after it on the products' sides: the same numbers to rounding.
-HEAD = {"block": 1536, "fold": True}
+HEAD = {"block": 768, "fold": True}
 
 
 class _Head(torch.autograd.Function):
@@ -135,8 +136,8 @@ class _Head(torch.autograd.Function):
                 total = tot_all.sum().to(kw["dtype"])
             ctx.mark_non_differentiable(total, ce)  # (both: nothing is saved for `backward`, which gives no gradient to the rest)
             return total, ce
-        gh, gt = torch.empty_like(h), torch.zeros(table.shape, **kw)
-        gp = None if proj is None else torch.zeros(proj.shape, **kw)
+        gh = torch.empty_like(h)
+        gt = gp = None
         tri_soft = use_triton
         soft, fold = (_head_kernels().soft_inplace if tri_soft else (SOFT["fn"] if h.is_cuda else _soft)), HEAD["fold"]
         buf = tot_all = None
@@ -171,30 +172,69 @@ class _Head(torch.autograd.Function):
                 ceb, tot, g = soft(logits, yb, tb, cb, fold, ls, zloss)  # g: softmax - target, d CE / d logits (with `fold`, times the rows' coefficients)
                 ce[s:e] = ceb
                 total += tot
-            gz = g @ low                            # d S / d z, less the rows' coefficients: those go on the small side
             if fold:
-                gh[s:e] = gz if proj is None else gz @ lowp.T
+                if proj is None and gh.dtype == g.dtype and gh.is_contiguous():
+                    torch.mm(g, low, out=gh[s:e])
+                else:
+                    gz = g @ low
+                    gh[s:e] = gz if proj is None else gz @ lowp.T
                 zg = z if z.dtype == g.dtype else z.to(g.dtype)
                 if use_addmm:
-                    torch.addmm(gt, g.T, zg, out=gt, out_dtype=torch.float32)
+                    if gt is None:
+                        gt = torch.empty(table.shape, **kw)
+                        torch.mm(g.T, zg, out=gt, out_dtype=torch.float32)
+                    else:
+                        torch.addmm(gt, g.T, zg, out=gt, out_dtype=torch.float32)
                     if proj is not None:
                         hbg = hb if hb.dtype == g.dtype else hb.to(g.dtype)
-                        torch.addmm(gp, hbg.T, gz, out=gp, out_dtype=torch.float32)
+                        if gp is None:
+                            gp = torch.empty(proj.shape, **kw)
+                            torch.mm(hbg.T, gz, out=gp, out_dtype=torch.float32)
+                        else:
+                            torch.addmm(gp, hbg.T, gz, out=gp, out_dtype=torch.float32)
                 else:
-                    gt.add_(g.T @ zg)
+                    if gt is None:
+                        gt = (g.T @ zg).to(kw["dtype"])
+                    else:
+                        gt.add_(g.T @ zg)
                     if proj is not None:
-                        gp.add_(hb.to(g.dtype).T @ gz)
+                        hbg = hb.to(g.dtype)
+                        if gp is None:
+                            gp = (hbg.T @ gz).to(kw["dtype"])
+                        else:
+                            gp.add_(hbg.T @ gz)
                 continue
+            gz = g @ low                            # d S / d z, less the rows' coefficients: those go on the small side
             gh[s:e] = cb * (gz if proj is None else gz @ lowp.T)
             zcb = (z * cb).to(g.dtype)
             if use_addmm:
-                torch.addmm(gt, g.T, zcb, out=gt, out_dtype=torch.float32)
+                if gt is None:
+                    gt = torch.empty(table.shape, **kw)
+                    torch.mm(g.T, zcb, out=gt, out_dtype=torch.float32)
+                else:
+                    torch.addmm(gt, g.T, zcb, out=gt, out_dtype=torch.float32)
                 if proj is not None:
-                    torch.addmm(gp, (hb * cb).to(g.dtype).T, gz, out=gp, out_dtype=torch.float32)
+                    hbc = (hb * cb).to(g.dtype)
+                    if gp is None:
+                        gp = torch.empty(proj.shape, **kw)
+                        torch.mm(hbc.T, gz, out=gp, out_dtype=torch.float32)
+                    else:
+                        torch.addmm(gp, hbc.T, gz, out=gp, out_dtype=torch.float32)
             else:
-                gt.add_(g.T @ zcb)
+                if gt is None:
+                    gt = (g.T @ zcb).to(kw["dtype"])
+                else:
+                    gt.add_(g.T @ zcb)
                 if proj is not None:
-                    gp.add_((hb * cb).to(g.dtype).T @ gz)
+                    hbc = (hb * cb).to(g.dtype)
+                    if gp is None:
+                        gp = (hbc.T @ gz).to(kw["dtype"])
+                    else:
+                        gp.add_(hbc.T @ gz)
+        if gt is None:
+            gt = torch.zeros(table.shape, **kw)
+            if proj is not None:
+                gp = torch.zeros(proj.shape, **kw)
         if tot_all is not None:
             total = tot_all.sum().to(kw["dtype"])
         ctx.save_for_backward(gh, gt.to(table.dtype), *(() if proj is None else (gp.to(proj.dtype),)))

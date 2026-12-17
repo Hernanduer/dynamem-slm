@@ -1329,19 +1329,23 @@ def _get_or_capture_bucket(model, kb, xk, sk, phk, midk, lift, ck, weigh, err, w
 
 
 def try_rows_tail_cg(model, x, h, stop, active, b, t, start_r, D, tie, cis, seen, sets, near,
-                     cut, xa, lanes, v0, mid, records, xs, count, shared, phist, kv_mid=None):
-    """Run story `_rows_tail` (`start_r .. D - 1`) via shared `BeyondCGPool` CUDA graphs when all guards match."""
+                     cut, xa, lanes, v0, mid, records, xs, count, shared, phist, kv_mid=None, unstack=False):
+    """Run story `_rows_tail` (`start_r .. D - 1`) via shared `BeyondCGPool` (or `PreLoopBeyondCGPool` for
+    `mem_pre_loop=True, near=None`) CUDA graphs when all guards match."""
     from . import fastpaths as _fp
     from .memory import Loaded
     c = model.c
+    if c.mem_pre_loop:
+        return try_pre_loop_rows_tail_cg(
+            model, x, h, stop, active, b, t, start_r, D, tie, cis, seen, sets, near,
+            cut, xa, lanes, v0, mid, records, xs, count, shared, phist, kv_mid=kv_mid, unstack=unstack,
+        )
     K = len(b)
     S = D - start_r
-    if c.mem_pre_loop and _fp._ACTIVE is not None:
-        _fp.note("rows_tail_cg", "pre_loop_excluded", K=K)
     if (not getattr(model, "rows_tail_cg", True) or not getattr(model, "beyond_cg", False)
             or not x.is_cuda or not torch.is_grad_enabled() or torch.compiler.is_compiling()
             or start_r < model.PASS_HIST - 1 or S <= 0
-            or model.mem.slow or model.mem.read_h <= 1 or not c.mem_gate or not c.step_gate or c.mem_pre_loop
+            or model.mem.slow or model.mem.read_h <= 1 or not c.mem_gate or not c.step_gate
             or lanes is None or phist is None or xa is None or v0 is None or mid is None or near is None
             or shared is None or K == 0 or K > max(BUCKETS)
             or (sets is not None and not isinstance(sets, Loaded))):
@@ -1395,14 +1399,27 @@ def try_rows_tail_cg(model, x, h, stop, active, b, t, start_r, D, tie, cis, seen
         model._reads.append(counts_sum)
     if count is not None:
         count.index_put_((b, t), on_all.sum(0).to(count.dtype), accumulate=True)
-    for s in range(S):
-        x = x.index_put((b, t), xks_out[s].to(x.dtype))
-        h = h.index_put((b, t), hs_out[s].to(h.dtype))
-        stop = stop.index_put((b, t), stops_out[s].to(stop.dtype))
-        act_s = active if s == 0 else active.index_put((b, t), on_all[s])
-        records.append((h, stop, act_s))
-        if xs is not None:
-            xs.append(x)
+    if unstack:
+        x_base, h_base = x, h
+        slot_map = torch.full((B, T), -1, dtype=torch.int32, device=x.device)
+        slot_map[b, t] = torch.arange(K, dtype=torch.int32, device=x.device)
+        for s in range(S):
+            stop = stop.index_put((b, t), stops_out[s].to(stop.dtype))
+            act_s = active if s == 0 else active.index_put((b, t), on_all[s])
+            records.append((("sparse", h_base, hs_out[s].to(h.dtype), b, t, slot_map), stop, act_s))
+            if xs is not None:
+                xs.append(("sparse", x_base, xks_out[s].to(x.dtype), b, t, slot_map))
+        x = x_base.index_put((b, t), xks_out[S - 1].to(x.dtype))
+        h = h_base.index_put((b, t), hs_out[S - 1].to(h.dtype))
+    else:
+        for s in range(S):
+            x = x.index_put((b, t), xks_out[s].to(x.dtype))
+            h = h.index_put((b, t), hs_out[s].to(h.dtype))
+            stop = stop.index_put((b, t), stops_out[s].to(stop.dtype))
+            act_s = active if s == 0 else active.index_put((b, t), on_all[s])
+            records.append((h, stop, act_s))
+            if xs is not None:
+                xs.append(x)
     return x, h, stop, on_all.sum()
 
 
@@ -1558,12 +1575,12 @@ class PreLoopBeyondCGPool:
         self._compiled_a = self._compiled_b = None
         self.active_seg_id = -1
 
-    def _part_a(self, xk, sk, phk, on, lift, xak):
+    def _part_a(self, xk, sk, phk, on, lift, xak, hm):
         m = self.m
         hnk = m.norm(xk)
         xk_in = xk if xak is None else xk + xak
         xk_in = xk_in + torch.where(on[:, None], m._mhc_read_2d(hnk, sk), 0).to(xk.dtype)
-        xk_in = xk_in + torch.where(on[:, None], m._ares_read_2d(hnk, phk, None), 0).to(xk.dtype)
+        xk_in = xk_in + torch.where(on[:, None], m._ares_read_2d(hnk, phk, None if m.c.infiloop else hm), 0).to(xk.dtype)
         y_in = xk_in + lift
         h_m, _, z = m.mem.query_heads(y_in[None])
         z_idx, z_val = z[0][0], z[1][0]
@@ -1645,6 +1662,7 @@ class PreLoopBeyondCGPool:
             back=torch.zeros((K_MAX, d), dtype=xdt, device=dev),
             got_mem=torch.zeros((K_MAX, H, dv), dtype=mdt, device=dev),
             gd=torch.zeros((K_MAX, 1), dtype=torch.bool, device=dev),
+            hm=torch.ones((P_h,), dtype=torch.bool, device=dev),
             lift=torch.zeros_like(sample["lift"]),
             ck=torch.zeros((K_MAX, *ck_tail), dtype=sample["ck"].dtype, device=dev),
             sees=torch.zeros((K_MAX, 1, 1, C2), dtype=torch.bool, device=dev),
@@ -1727,7 +1745,7 @@ class PreLoopBeyondCGPool:
         leaf = lambda t: t.detach().requires_grad_(True)
         xk_l, sk_l, phk_l = leaf(sb["xk"][:kp]), leaf(sb["sk"][:kp]), leaf(sb["phk"][:kp])
         lift_l, xak_l = leaf(sb["lift"]), leaf(sb["xak"][:kp])
-        on_s, gd_s = sb["on"][:kp], sb["gd"][:kp]
+        on_s, gd_s, hm_s = sb["on"][:kp], sb["gd"][:kp], sb["hm"]
 
         xk_bl, sk_bl, phk_bl = leaf(sb["xk"][:kp]), leaf(sb["sk"][:kp]), leaf(sb["phk"][:kp])
         midk_l = [leaf(m_[:kp]) for m_ in sb["midk"]]
@@ -1757,7 +1775,7 @@ class PreLoopBeyondCGPool:
         if self.all_params is None:
             cand_p = [p for p in self.m.parameters() if p.requires_grad]
             with ac():
-                oa = self._part_a(xk_l, sk_l, phk_l, on_s, lift_l, xak_l)
+                oa = self._part_a(xk_l, sk_l, phk_l, on_s, lift_l, xak_l, hm_s)
                 a_diff = [oa[0], oa[1], oa[3], oa[4], oa[5]]
                 ga_all = torch.autograd.grad(a_diff, cand_p, [torch.ones_like(t) for t in a_diff], allow_unused=True)
                 self.a_params = [p for p, g in zip(cand_p, ga_all) if g is not None]
@@ -1813,7 +1831,7 @@ class PreLoopBeyondCGPool:
         with torch.cuda.stream(s):
             for _ in range(3):
                 with ac():
-                    oa = fn_a(xk_l, sk_l, phk_l, on_s, lift_l, xak_l)
+                    oa = fn_a(xk_l, sk_l, phk_l, on_s, lift_l, xak_l, hm_s)
                     ga = torch.autograd.grad([oa[0], oa[1], oa[3], oa[4], oa[5]], a_targets, a_gouts, allow_unused=True)
                     ob = fn_b(
                         xk_bl, sk_bl, phk_bl, on_s, back_l, got_l, gd_s, y_l, hm_l, hnk_l, xkin_l,
@@ -1833,7 +1851,7 @@ class PreLoopBeyondCGPool:
         ga_bwd = torch.cuda.CUDAGraph()
         with torch.cuda.graph(ga_fwd, pool=self.pool, stream=s):
             with ac():
-                oa = fn_a(xk_l, sk_l, phk_l, on_s, lift_l, xak_l)
+                oa = fn_a(xk_l, sk_l, phk_l, on_s, lift_l, xak_l, hm_s)
             with torch.no_grad():
                 sb["y_in"][:kp].copy_(oa[0]); sb["h_m"][:kp].copy_(oa[1])
                 sb["z_idx"][:kp].copy_(oa[2]); sb["z_val"][:kp].copy_(oa[3])
@@ -1898,12 +1916,14 @@ class PreLoopBeyondCGPool:
         self.buckets[key] = bkt
         return bkt
 
-    def load_invariants(self, bkt, K, U, lift, ck, sees, wi, wj, ww, back_2d, xak, v0k, kv_u_list):
+    def load_invariants(self, bkt, K, U, lift, ck, sees, wi, wj, ww, back_2d, xak, v0k, kv_u_list, gd=None):
         sb = self.shared_bufs
         kp, kb, eb = bkt["kp"], bkt["kb"], bkt["eb"]
         E = len(wi)
         with torch.no_grad():
-            sb["lift"].copy_(lift)
+            if lift is not None:
+                sb["lift"].copy_(lift)
+            sb["hm"].fill_(True)
             sb["ck"][:K].copy_(ck); sb["ck"][K:kp].zero_()
             sb["sees"][:K].copy_(sees)
             sb["tlim"][:K].copy_(sees[:, 0, 0].sum(-1, dtype=torch.int32).clamp(min=1) - 1)
@@ -1929,8 +1949,14 @@ class PreLoopBeyondCGPool:
             sb["xak"][:K].copy_(xak); sb["xak"][K:kp].zero_()
             bkt["v0k_buf"][:, :, :K].copy_(v0k); bkt["v0k_buf"][:, :, K:].zero_()
             for i, kv in enumerate(kv_u_list):
-                sb["kv_u"][i][:U].copy_(kv)
-            sb["gd"][:kp].zero_()
+                if kv is not None:
+                    sb["kv_u"][i][:U].copy_(kv)
+            if gd is not None:
+                sb["gd"][:K].copy_(gd)
+                if K < kp:
+                    sb["gd"][K:kp].zero_()
+            else:
+                sb["gd"][:kp].zero_()
             sb["on"][K:kp].zero_()
             sb["back"][K:kp].zero_()
             sb["got_mem"][K:kp].zero_()
@@ -2337,3 +2363,431 @@ def try_beyond_pre_cg(model, x, rows, start, cis, seen, sets, feeds, place, thou
         count.index_put_((b, t), on_all.sum(0).to(count.dtype), accumulate=True)
     late = (b, t, hs_out, stops_out, on_all) + ((xks_out,) if c.coda else ())
     return x.index_put((b, t), xk_fin.to(x.dtype)), more, late
+
+
+class _PreRowsTailCGFn(torch.autograd.Function):
+    """Multi-pass story `_rows_tail` (`start_r .. D - 1`) replaying shared `PreLoopBeyondCGPool` indexed CUDA graphs.
+    Loads per-pass `lifts[s]`, `kv0_all[s]` (`loop[0]` unique-spot KV), and optional Pass-AttnRes mask `hm` while keeping
+    `loop[1:]` unique-spot KV and backward accumulators invariant across all `S` passes."""
+
+    @staticmethod
+    def forward(ctx, pool_obj, bkt, K, S, U, start_r, cut_k, ck, sees, wi, wj, ww, back_2d, own, laid_flat, keys, dv,
+                pk, pl, bag_bid, sets_bag_bid, gdk,
+                xk, hk_prev0, stop_prev0, sk, phk, lifts, kv0_all, xak, v0k, compact_flat, bag_tok, sets_bag_tok,
+                *wins_mid_params):
+        n_loop = len(pool_obj.m.loop)
+        n_mid = n_loop - 1
+        wins_rest = wins_mid_params[:n_mid]
+        midk = wins_mid_params[n_mid:2 * n_mid]
+        sb = pool_obj.shared_bufs
+        H = pool_obj.m.mem.read_h
+        dev = xk.device
+        pool_obj.seg_counter += 1
+        seg_id = pool_obj.seg_counter
+        pool_obj.load_invariants(bkt, K, U, None, ck, sees, wi, wj, ww, back_2d, xak, v0k, (None, *wins_rest), gd=gdk)
+        pool_obj.active_seg_id = seg_id
+
+        has_pk = pk is not None and len(pk) > 0 and compact_flat is not None
+        idt = torch.int32 if (sb["z_idx"].dtype == torch.int32 and laid_flat.shape[0] < (1 << 30)) else torch.int64
+        if has_pk and compact_flat.shape[0] >= (1 << 30):
+            idt = torch.int64
+        own_col = own.to(idt)[:, None, None] * keys
+        pl_col = (pl.to(idt)[:, None, None] * keys) if has_pk else None
+        A = sb["z_idx"].shape[-1]
+
+        hs_out = torch.empty((S, K, xk.shape[-1]), dtype=xk.dtype, device=dev)
+        stops_out = torch.empty((S, K), dtype=torch.float32, device=dev)
+        xks_out = torch.empty((S, K, xk.shape[-1]), dtype=xk.dtype, device=dev)
+        on_all = torch.empty((S, K), dtype=torch.bool, device=dev)
+
+        ckpt_xk = torch.empty((S, K, xk.shape[-1]), dtype=xk.dtype, device=dev)
+        ckpt_sk = torch.empty((S, K, sk.shape[1], sk.shape[2]), dtype=sk.dtype, device=dev)
+        ckpt_phk = torch.empty((S, K, phk.shape[1], phk.shape[2]), dtype=phk.dtype, device=dev)
+        ckpt_midk = [torch.empty((S, K, xk.shape[-1]), dtype=xk.dtype, device=dev) for _ in range(n_mid)]
+        ckpt_rows = torch.empty((S, K * H, A), dtype=idt, device=dev)
+        ckpt_zv = torch.empty((S, K, H, A), dtype=sb["z_val"].dtype, device=dev)
+        ckpt_got = torch.empty((S, K, H, dv), dtype=laid_flat.dtype, device=dev)
+
+        use_hm = not pool_obj.m.c.infiloop
+        hm_list = [pool_obj.m._phist_mask(start_r + s, dev) for s in range(S)] if use_hm else None
+
+        with torch.no_grad():
+            kp = bkt["kp"]
+            sb["counts_sum"].zero_()
+            sb["back"][:kp].zero_()
+            sb["xk"][:K].copy_(xk)
+            sb["sk"][:K].copy_(sk)
+            sb["phk"][:K].copy_(phk)
+            for i in range(n_mid):
+                sb["midk"][i][:K].copy_(midk[i])
+
+            ga_fwd, gb_fwd = bkt["ga_fwd"], bkt["gb_fwd"]
+            cdt = compact_flat.dtype if has_pk else laid_flat.dtype
+            st_cur = [sb["xk"][:K], sb["sk"][:K], sb["phk"][:K], *(m[:K] for m in sb["midk"])]
+            st_nxt = [sb["xn"][:K], sb["sk_out"][:K], sb["phk_out"][:K], *(m[:K] for m in sb["midk_out"])]
+            on_k = torch.ones((K,), dtype=torch.bool, device=dev)
+            hk_prev = hk_prev0.to(xk.dtype)
+            stop_prev = stop_prev0.to(torch.float32)
+
+            for s in range(S):
+                ck_s = [ckpt_xk[s], ckpt_sk[s], ckpt_phk[s], *(c[s] for c in ckpt_midk)]
+                if USE_FOREACH:
+                    torch._foreach_copy_(ck_s, st_cur)
+                else:
+                    for d_, s_ in zip(ck_s, st_cur):
+                        d_.copy_(s_)
+                on_all[s].copy_(on_k)
+                sb["on"][:K].copy_(on_k)
+                sb["lift"].copy_(lifts[s])
+                sb["kv_u"][0][:U].copy_(kv0_all[s])
+                if hm_list is not None:
+                    sb["hm"].copy_(hm_list[s])
+
+                ga_fwd.replay()
+
+                zi = sb["z_idx"][:K]
+                zv = sb["z_val"][:K]
+                ckpt_zv[s].copy_(zv)
+                zi_i = zi if zi.dtype == idt else zi.to(idt)
+                torch.add(zi_i, own_col, out=ckpt_rows[s].view(K, H, A))
+                rows_s = ckpt_rows[s]
+                gm = F.embedding_bag(rows_s, laid_flat, per_sample_weights=zv.flatten(0, 1).to(laid_flat.dtype), mode="sum").view(K, H, dv)
+                if has_pk:
+                    s_rows = (zi_i[pk] + pl_col).flatten(0, 1)
+                    ge = F.embedding_bag(s_rows, compact_flat, per_sample_weights=zv[pk].flatten(0, 1).to(cdt), mode="sum").view(len(pk), H, dv)
+                    gm = gm.index_add(0, pk, ge.to(gm.dtype))
+                ckpt_got[s].copy_(gm)
+                sb["got_mem"][:K].copy_(gm)
+
+                gb_fwd.replay()
+
+                hk_cur = torch.where(on_k[:, None], sb["hk"][:K], hk_prev)
+                stop_cur = torch.where(on_k, sb["sk_stop"][:K], stop_prev)
+                if USE_FOREACH:
+                    torch._foreach_copy_(
+                        [xks_out[s], hs_out[s], *st_cur],
+                        [sb["new"][:K], hk_cur, *st_nxt],
+                    )
+                else:
+                    xks_out[s].copy_(sb["new"][:K])
+                    hs_out[s].copy_(hk_cur)
+                    for d_, s_ in zip(st_cur, st_nxt):
+                        d_.copy_(s_)
+                stops_out[s].copy_(stop_cur)
+                hk_prev, stop_prev = hk_cur, stop_cur
+                if s < S - 1:
+                    on_k = on_k & ~(stop_cur > cut_k)
+
+            counts_sum = sb["counts_sum"].clone()
+
+        ctx.pool_obj = pool_obj; ctx.bkt = bkt; ctx.K = K; ctx.S = S; ctx.U = U; ctx.start_r = start_r
+        ctx.gen = pool_obj.gen; ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_mid = n_mid
+        ctx.seg_id = seg_id; ctx.bag_bid = bag_bid; ctx.sets_bag_bid = sets_bag_bid; ctx.has_pk = has_pk
+        ctx.has_gd = gdk is not None
+        ctx.kv_dt = kv0_all.dtype
+        ctx.hk_dt = hk_prev0.dtype; ctx.stop_dt = stop_prev0.dtype
+        ctx.save_for_backward(
+            on_all, ckpt_xk, ckpt_sk, ckpt_phk, ckpt_rows, ckpt_zv, ckpt_got,
+            laid_flat, ck, sees, wi, wj, ww, back_2d,
+            lifts, kv0_all, xak, v0k,
+            *ckpt_midk, *wins_rest,
+            *([gdk] if gdk is not None else []),
+            *([pk, pl_col, compact_flat] if has_pk else []),
+        )
+        return hs_out, stops_out, xks_out, on_all, counts_sum
+
+    @staticmethod
+    def backward(ctx, g_hs, g_stops, g_xks, g_on_all, g_counts):
+        from . import memory as smem
+        pool_obj, bkt, K, S, U = ctx.pool_obj, ctx.bkt, ctx.K, ctx.S, ctx.U
+        if ctx.gen != pool_obj.gen:
+            raise RuntimeError(f"Stale PreLoopBeyondCGPool context in _PreRowsTailCGFn.backward (ctx.gen={ctx.gen} != pool.gen={pool_obj.gen})")
+        n_loop, n_mid, dv = ctx.n_loop, ctx.n_mid, ctx.dv
+        kp = bkt["kp"]
+        sb = pool_obj.shared_bufs
+        H = pool_obj.m.mem.read_h
+        saved = ctx.saved_tensors
+        (on_all, ckpt_xk, ckpt_sk, ckpt_phk, ckpt_rows, ckpt_zv, ckpt_got,
+         laid_flat, ck, sees, wi, wj, ww, back_2d,
+         lifts, kv0_all, xak, v0k) = saved[:18]
+        p = 18
+        ckpt_midk = saved[p:p + n_mid]; p += n_mid
+        wins_rest = saved[p:p + n_mid]; p += n_mid
+        gdk = saved[p] if ctx.has_gd else None
+        if ctx.has_gd:
+            p += 1
+        if ctx.has_pk:
+            pk, pl_col, compact_flat = saved[p:p + 3]
+        else:
+            pk = pl_col = compact_flat = None
+
+        if pool_obj.active_seg_id != ctx.seg_id:
+            pool_obj.load_invariants(bkt, K, U, None, ck, sees, wi, wj, ww, back_2d, xak, v0k, (None, *wins_rest), gd=gdk)
+            pool_obj.active_seg_id = ctx.seg_id
+
+        dev = laid_flat.device
+        idt = ckpt_rows.dtype
+        A = ckpt_rows.shape[-1]
+        offs_laid, o2b_laid = pool_obj.get_bag_meta(K * H, A, idt, dev)
+        if ctx.has_pk:
+            P = len(pk)
+            cdt = compact_flat.dtype
+            offs_pk, o2b_pk = pool_obj.get_bag_meta(P * H, A, idt, dev)
+            set_rows_all = torch.empty((S, P * H, A), dtype=idt, device=dev)
+            set_zv_all = torch.empty((S, P * H, A), dtype=cdt, device=dev)
+            set_dg_all = torch.empty((S, P * H, dv), dtype=cdt, device=dev)
+
+        use_hm = not pool_obj.m.c.infiloop
+        hm_list = [pool_obj.m._phist_mask(ctx.start_r + s, dev) for s in range(S)] if use_hm else None
+
+        with torch.no_grad():
+            z_list = [sb["back"][:kp], sb["d_xk"][:K], sb["d_sk"][:K], sb["d_phk"][:K],
+                      *(d[:K] for d in sb["d_midk"]),
+                      sb["d_xak"][:kp], bkt["dv0k_buf"], *pool_obj.d_params]
+            if K < kp:
+                z_list += [
+                    sb["g_new"][K:kp], sb["g_hk"][K:kp], sb["g_stop"][K:kp],
+                    sb["g_sk_out"][K:kp], sb["g_phk_out"][K:kp], sb["g_xn"][K:kp],
+                    sb["d_z_val"][K:kp], *(gm_[K:kp] for gm_ in sb["g_midk_out"]),
+                ]
+            if USE_FOREACH:
+                _foreach_zero_grouped(z_list)
+            else:
+                for t_ in z_list:
+                    t_.zero_()
+            for d_ in sb["dkv_u"][1:]:
+                d_[:, :U].zero_()
+            sb["g_counts"].copy_(g_counts) if g_counts is not None else sb["g_counts"].zero_()
+
+            carry_hk = torch.zeros((K, sb["xk"].shape[-1]), dtype=sb["xk"].dtype, device=dev)
+            carry_stop = torch.zeros((K,), dtype=torch.float32, device=dev)
+            g_lifts = torch.empty_like(lifts)
+            g_kv0_all = torch.empty_like(kv0_all)
+            d_got_all = torch.empty((S, K * H, dv), dtype=laid_flat.dtype, device=dev)
+            ga_fwd, ga_bwd, gb_fwd, gb_bwd = bkt["ga_fwd"], bkt["ga_bwd"], bkt["gb_fwd"], bkt["gb_bwd"]
+            laid_c = laid_flat.contiguous()
+            comp_c = compact_flat.detach().contiguous() if ctx.has_pk else None
+            g_out_dst = [sb["g_xn"][:K], sb["g_sk_out"][:K], sb["g_phk_out"][:K], *(g[:K] for g in sb["g_midk_out"])]
+            d_st_src = [sb["d_xk"][:K], sb["d_sk"][:K], sb["d_phk"][:K], *(d[:K] for d in sb["d_midk"])]
+            st_cur = [sb["xk"][:K], sb["sk"][:K], sb["phk"][:K], *(m[:K] for m in sb["midk"])]
+
+            for s in range(S - 1, -1, -1):
+                on_s = on_all[s]
+                tot_hk = carry_hk if g_hs is None else (g_hs[s] + carry_hk)
+                ghk_s = torch.where(on_s[:, None], tot_hk, 0)
+                carry_hk = torch.where(on_s[:, None], 0, tot_hk)
+                tot_st = carry_stop if g_stops is None else (g_stops[s].to(torch.float32) + carry_stop)
+                gst_s = torch.where(on_s, tot_st, 0.0)
+                carry_stop = torch.where(on_s, 0.0, tot_st)
+
+                if USE_FOREACH:
+                    cp_d = [*g_out_dst, *st_cur, sb["g_hk"][:K]]
+                    cp_s = [*d_st_src, ckpt_xk[s], ckpt_sk[s], ckpt_phk[s], *(c[s] for c in ckpt_midk), ghk_s]
+                    if g_xks is not None:
+                        cp_d.append(sb["g_new"][:K]); cp_s.append(g_xks[s])
+                    else:
+                        sb["g_new"][:K].zero_()
+                    torch._foreach_copy_(cp_d, cp_s)
+                else:
+                    for d_, s_ in zip(g_out_dst, d_st_src):
+                        d_.copy_(s_)
+                    sb["g_new"][:K].copy_(g_xks[s]) if g_xks is not None else sb["g_new"][:K].zero_()
+                    sb["g_hk"][:K].copy_(ghk_s)
+                    sb["xk"][:K].copy_(ckpt_xk[s])
+                    sb["sk"][:K].copy_(ckpt_sk[s])
+                    sb["phk"][:K].copy_(ckpt_phk[s])
+                    for i in range(n_mid):
+                        sb["midk"][i][:K].copy_(ckpt_midk[i][s])
+                sb["g_stop"][:K].copy_(gst_s)
+                sb["on"][:K].copy_(on_s)
+                sb["got_mem"][:K].copy_(ckpt_got[s])
+                sb["lift"].copy_(lifts[s])
+                sb["kv_u"][0][:U].copy_(kv0_all[s])
+                if hm_list is not None:
+                    sb["hm"].copy_(hm_list[s])
+                sb["d_lift"].zero_()
+                sb["dkv_u"][0][:, :U].zero_()
+
+                ga_fwd.replay()
+                gb_fwd.replay()
+                gb_bwd.replay()
+
+                dg_s = sb["d_got_mem"][:K]
+                dg_flat = dg_s.reshape(-1, dv)
+                d_got_all[s].copy_(dg_flat)
+
+                d_zv = _bag_dweights(dg_flat, laid_c, ckpt_rows[s], offs_laid, o2b_laid).view(K, H, A)
+                if ctx.has_pk:
+                    s_rows = (sb["z_idx"][:K][pk].to(idt) + pl_col).flatten(0, 1).contiguous()
+                    dg_p = dg_s[pk].reshape(-1, dv).to(cdt)
+                    d_zvp = _bag_dweights(dg_p, comp_c, s_rows, offs_pk, o2b_pk).view(P, H, A)
+                    d_zv = d_zv.index_add(0, pk, d_zvp.to(d_zv.dtype))
+                    set_rows_all[s].copy_(s_rows)
+                    set_zv_all[s].copy_(ckpt_zv[s][pk].flatten(0, 1).to(cdt))
+                    set_dg_all[s].copy_(dg_p)
+                sb["d_z_val"][:K].copy_(d_zv.to(sb["d_z_val"].dtype))
+
+                ga_bwd.replay()
+                g_lifts[s].copy_(sb["d_lift"])
+                g_kv0_all[s].copy_(sb["dkv_u"][0][:, :U].transpose(0, 1))
+
+            if ctx.bag_bid is not None:
+                bid_i = int(ctx.bag_bid.item())
+                bucket = smem._SHARED_REG.require(bid_i)
+                bucket.append((
+                    ckpt_rows.reshape(-1, A),
+                    ckpt_zv.reshape(-1, A),
+                    d_got_all.reshape(-1, dv),
+                ))
+                smem._SHARED_REG.arm_cleanup(bid_i, list.clear)
+
+            d_compact = None
+            g_sets_bag_tok = None
+            if ctx.has_pk and ctx.sets_bag_bid is not None:
+                sbid_i = int(ctx.sets_bag_bid.item())
+                sbkt = smem._SHARED_REG.require(sbid_i)
+                sbkt.append((
+                    set_rows_all.reshape(-1, A),
+                    set_zv_all.reshape(-1, A),
+                    set_dg_all.reshape(-1, dv),
+                ))
+                smem._SHARED_REG.arm_cleanup(sbid_i, list.clear)
+                g_sets_bag_tok = compact_flat.new_zeros(())
+            elif ctx.has_pk and compact_flat.requires_grad:
+                with torch.enable_grad():
+                    ctbl = compact_flat.detach().requires_grad_()
+                    got_c = F.embedding_bag(set_rows_all.reshape(-1, A), ctbl, per_sample_weights=set_zv_all.reshape(-1, A), mode="sum")
+                    d_compact = torch.autograd.grad(got_c, ctbl, set_dg_all.reshape(-1, dv))[0]
+
+            g_xk0 = sb["d_xk"][:K].clone()
+            g_sk0 = sb["d_sk"][:K].clone()
+            g_phk0 = sb["d_phk"][:K].clone()
+            g_midk0 = tuple(sb["d_midk"][i][:K].clone() for i in range(n_mid))
+            g_xak = sb["d_xak"][:K].clone()
+            g_v0k = bkt["dv0k_buf"][:, :, :K].clone()
+            g_wins_rest = tuple(
+                d_[:, :U].transpose(0, 1).to(dtype=ctx.kv_dt, memory_format=torch.contiguous_format)
+                for d_ in sb["dkv_u"][1:]
+            )
+            g_params = _foreach_clone_grouped(pool_obj.d_params) if USE_FOREACH else tuple(dp.clone() for dp in pool_obj.d_params)
+            g_bag_tok = laid_flat.new_zeros(()) if ctx.bag_bid is not None else None
+
+        return (
+            None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None,
+            g_xk0, carry_hk.to(ctx.hk_dt), carry_stop.to(ctx.stop_dt), g_sk0, g_phk0,
+            g_lifts, g_kv0_all, g_xak, g_v0k, d_compact, g_bag_tok, g_sets_bag_tok,
+            *g_wins_rest, *g_midk0, *g_params,
+        )
+
+
+def try_pre_loop_rows_tail_cg(model, x, h, stop, active, b, t, start_r, D, tie, cis, seen, sets, near,
+                              cut, xa, lanes, v0, mid, records, xs, count, shared, phist, kv_mid=None, unstack=False):
+    """Run story `_rows_tail` (`start_r .. D - 1`) for `c.mem_pre_loop=True, near=None` via shared `PreLoopBeyondCGPool`."""
+    from . import fastpaths as _fp
+    from .memory import Loaded
+    c = model.c
+    K = len(b)
+    S = D - start_r
+    if (not getattr(model, "rows_tail_cg", True) or not getattr(model, "beyond_cg", False)
+            or not x.is_cuda or not torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or start_r < 1 or S <= 0
+            or model.mem.slow or model.mem.read_h <= 1 or not c.mem_gate or not c.step_gate or not c.mem_pre_loop
+            or near is not None or lanes is None or phist is None or xa is None or v0 is None or mid is None
+            or shared is None or K == 0 or K > max(BUCKETS)
+            or (sets is not None and not isinstance(sets, Loaded))
+            or not model._use_rows_idx(x)):
+        if _fp._ACTIVE is not None and x.is_cuda and torch.is_grad_enabled() and c.mem_pre_loop:
+            reason = (
+                "K_exceeds_max" if K > max(BUCKETS) else
+                "empty" if (K == 0 or S <= 0) else
+                "near_not_none" if near is not None else
+                "no_rows_idx" if not model._use_rows_idx(x) else
+                "arch_guard"
+            )
+            _fp.note("rows_tail_cg", "data_skip" if reason in ("K_exceeds_max", "empty") else "fallback", reason=reason, K=K)
+        return None
+    (B, T, _), n = x.shape, seen.shape[1]
+    x_s, cis_s, v0_s, back_2d, wins_rest, sees, wi, wj, ww = model._windows_prep(
+        x, xa, cis, b, t, v0, mid, kv_mid=kv_mid, indexed=True,
+    )
+    U = len(x_s)
+    kb = BeyondCGPool.pick_bucket(K, len(wi))
+    if kb is None or U == 0 or U > U_MAX:
+        if _fp._ACTIVE is not None:
+            reason = "E_exceeds_max" if kb is None else ("U_zero" if U == 0 else "U_exceeds_max")
+            _fp.note("rows_tail_cg", "data_skip", reason=reason, K=K, E=len(wi), U=U, max_U=U_MAX)
+        return None
+    lifts = model.passes[start_r:D] + tie  # (S, d)
+    kv_fn = getattr(model, "quick_win_kv0_batch", None)
+    if kv_fn is not None and U > 1 and S > 1:
+        torch._dynamo.maybe_mark_dynamic(x_s, 0)
+        torch._dynamo.maybe_mark_dynamic(lifts, 0)
+        kv0_all = kv_fn(x_s, lifts, cis_s, v0_s)
+    else:
+        kv0_all = model._win_kv0_batch(x_s, lifts, cis_s, v0_s)
+    own, pairs, _ = model._rows_ready(b, t, n, sets, None)
+    laid = seen.flatten(0, 1)
+    keys_n, dv = laid.shape[-2:]
+    laid_flat = laid.detach().reshape(-1, dv)
+    has_pk = isinstance(sets, Loaded) and pairs is not None and len(pairs[0]) > 0
+    compact_flat = sets.compact.reshape(-1, dv) if has_pk else None
+    pk, pl = pairs if has_pk else (None, None)
+    xk, hk_prev, stop_prev = x[b, t], h[b, t], stop[b, t]
+    ck, xak = cis[t], xa[b, t]
+    v0k = v0[b, :, t].transpose(0, 1)[None].contiguous()
+    midk = model._mid_pick(mid, b, t, B, T)[0] if isinstance(mid, tuple) else [mm[b, t] for mm in mid]
+    sk = model._lanes_pick(lanes, b, t, B, T)[0] if isinstance(lanes, tuple) else lanes[b, t]
+    phk = model._phist_pick(phist, b, t, B, T)[0] if isinstance(phist, tuple) else phist[b, t]
+    cut_k = cut.expand(K).clone() if cut.ndim == 0 else cut[b, t]
+    gdk = None
+    if c.gate_drop > 0 and c.step_gate:
+        gdk = model._u1_gdrop[b, t, None] if model._u1_gdrop is not None else b.new_zeros((K, 1), dtype=torch.bool)
+    prev_pool = getattr(model, "_beyond_pre_cg_pool", None)
+    prev_gen = prev_pool.gen if prev_pool is not None else -1
+    prev_ucap = prev_pool.u_cap if prev_pool is not None else 0
+    ac_en = torch.is_autocast_enabled("cuda")
+    ac_dt = torch.get_autocast_dtype("cuda") if ac_en else xk.dtype
+    had_bkt = prev_pool is not None and (kb, ac_en, ac_dt) in prev_pool.buckets and U <= prev_ucap
+    pool_obj, bkt = _get_or_capture_pre_bucket(
+        model, kb, U, xk, sk, phk, midk, lifts[0], ck, v0k, [kv0_all[0], *wins_rest], back_2d, laid_flat.dtype,
+    )
+    if _fp._ACTIVE is not None:
+        cg_st = "grew" if (prev_ucap > 0 and pool_obj.u_cap > prev_ucap) else ("replay" if (had_bkt and pool_obj.gen == prev_gen) else "capture")
+        _fp.note("rows_tail_cg", cg_st, K=K, E=len(wi), U=U, bucket=kb, u_cap=pool_obj.u_cap)
+        _fp.note("rows_shared", "captured", layers=1 + len(wins_rest), u_cap=pool_obj.u_cap)
+    bag_tok, bag_bid = shared
+    sets_bag_tok, sets_bag_bid = sets.shared if (has_pk and getattr(sets, "shared", None) is not None) else (None, None)
+    compact_arg = compact_flat.detach() if sets_bag_bid is not None else compact_flat
+    hs_out, stops_out, xks_out, on_all, counts_sum = _PreRowsTailCGFn.apply(
+        pool_obj, bkt, K, S, U, start_r, cut_k, ck, sees, wi, wj, ww, back_2d, own, laid_flat, keys_n, dv,
+        pk, pl, bag_bid, sets_bag_bid, gdk,
+        xk, hk_prev, stop_prev, sk, phk, lifts, kv0_all, xak, v0k, compact_arg, bag_tok, sets_bag_tok,
+        *wins_rest, *midk, *pool_obj.all_params,
+    )
+    if model._reads is not None:
+        model._reads.append(counts_sum)
+    if count is not None:
+        count.index_put_((b, t), on_all.sum(0).to(count.dtype), accumulate=True)
+    if unstack:
+        x_base, h_base = x, h
+        slot_map = torch.full((B, T), -1, dtype=torch.int32, device=x.device)
+        slot_map[b, t] = torch.arange(K, dtype=torch.int32, device=x.device)
+        for s in range(S):
+            stop = stop.index_put((b, t), stops_out[s].to(stop.dtype))
+            act_s = active if s == 0 else active.index_put((b, t), on_all[s])
+            records.append((("sparse", h_base, hs_out[s].to(h.dtype), b, t, slot_map), stop, act_s))
+            if xs is not None:
+                xs.append(("sparse", x_base, xks_out[s].to(x.dtype), b, t, slot_map))
+        x = x_base.index_put((b, t), xks_out[S - 1].to(x.dtype))
+        h = h_base.index_put((b, t), hs_out[S - 1].to(h.dtype))
+    else:
+        for s in range(S):
+            x = x.index_put((b, t), xks_out[s].to(x.dtype))
+            h = h.index_put((b, t), hs_out[s].to(h.dtype))
+            stop = stop.index_put((b, t), stops_out[s].to(stop.dtype))
+            act_s = active if s == 0 else active.index_put((b, t), on_all[s])
+            records.append((h, stop, act_s))
+            if xs is not None:
+                xs.append(x)
+    return x, h, stop, on_all.sum()

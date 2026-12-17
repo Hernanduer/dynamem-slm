@@ -678,6 +678,7 @@ def _launch_rows_sdpa_idx_fwd(
     wj_c = wj.contiguous()
     ww_c = ww.contiguous()
     sm_scale_log2 = (1.0 / math.sqrt(HD)) * _LOG2E
+    bn_f = 128 if (H == G and C2 >= 128) else 64
     _rows_sdpa_idx_fwd_kernel[(K, G)](
         qc, kvc, bc, nc, tlim_c, bnd_c, wj_c, ww_c, out, lse,
         qc.stride(0), qc.stride(1),
@@ -687,7 +688,7 @@ def _launch_rows_sdpa_idx_fwd(
         out.stride(0), out.stride(1),
         lse.stride(0), lse.stride(1),
         sm_scale_log2,
-        C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_N=64, num_warps=4,
+        C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_N=bn_f, num_warps=4,
     )
     return out, lse
 

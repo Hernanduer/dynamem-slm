@@ -267,7 +267,16 @@ def _thin_sdpa_bwd_dkv_kernel(
     ce1 = tl.load(bounds_ptr + c + 2, mask=has_next, other=ce0)
 
     dkv_base = dkv_ptr + bi * stride_dkvb + gh * stride_dkvg
-    if cs0 == ce1:
+    has_work = ce0 < ce1
+    if (not has_work) and (cs0 < ce0):
+        max_ti = -1
+        for m0 in range(cs0, ce0, BLOCK_M):
+            mi = m0 + tl.arange(0, BLOCK_M)
+            mm = mi < ce0
+            ti = tl.load(at_ptr + mi, mask=mm, other=-1)
+            max_ti = tl.maximum(max_ti, tl.max(ti, axis=0))
+        has_work = max_ti >= s0
+    if not has_work:
         if not ACCUM:
             z = tl.zeros((BLOCK_N, BLOCK_D), dtype=dkv_ptr.dtype.element_ty)
             tl.store(dkv_base + pos[:, None] * stride_dkvt + di[None, :], z, mask=sm[:, None] & dm[None, :])
@@ -399,6 +408,17 @@ def prepare_thin_sdpa_index(b: torch.Tensor, t: torch.Tensor, B: int, T: int, C:
     return at_i, bounds
 
 
+def _fwd_tile_cfg(C: int, hd: int, use_bf16: bool):
+    block_d = max(16, triton.next_power_of_2(hd))
+    if use_bf16 and block_d <= 32 and C >= 64:
+        return 32, 64, block_d, 2, 2
+    if use_bf16 and block_d <= 64 and C >= 64:
+        return 64, 64, block_d, 4, 2
+    if block_d <= 64 and C >= 32:
+        return 32, 32, block_d, 4, 2
+    return 16, 32 if C >= 32 else 16, block_d, 4, 2
+
+
 def _tile_cfg(C: int, hd: int, use_bf16: bool):
     block_d = max(16, triton.next_power_of_2(hd))
     if use_bf16 and block_d <= 32 and C >= 64:
@@ -427,7 +447,7 @@ def _thin_sdpa_fwd_op(
     if kv.stride(-1) != 1:
         kv = kv.contiguous()
     use_bf16 = q.dtype == torch.bfloat16
-    bm, bn, bd, warps, stages = _tile_cfg(C, hd, use_bf16)
+    bm, bn, bd, warps, stages = _fwd_tile_cfg(C, hd, use_bf16)
     sm_scale_log2 = (1.0 / math.sqrt(hd)) * _LOG2E
     _thin_sdpa_fwd_kernel[(h, triton.cdiv(C, bm), N)](
         q, kv, at, bounds, out, lse,
@@ -594,13 +614,92 @@ def thin_sdpa_shared(kv_base: torch.Tensor):
     return _SharedThinKV.apply(kv_base)
 
 
+@triton.jit
+def _scatter_kv_kernel(
+    dst_ptr, src_ptr, b_ptr, t_ptr,
+    s_db, s_dg, s_dt, s_sk, s_sg,
+    K, G: tl.constexpr, D2: tl.constexpr, BG: tl.constexpr, BD2: tl.constexpr,
+):
+    k = tl.program_id(0)
+    if k >= K:
+        return
+    bi = tl.load(b_ptr + k).to(tl.int64)
+    ti = tl.load(t_ptr + k).to(tl.int64)
+    gi = tl.arange(0, BG)[:, None]
+    di = tl.arange(0, BD2)[None, :]
+    m = (gi < G) & (di < D2)
+    v = tl.load(src_ptr + k.to(tl.int64) * s_sk + gi * s_sg + di, mask=m, other=0.0)
+    tl.store(dst_ptr + bi * s_db + gi * s_dg + ti * s_dt + di, v.to(dst_ptr.dtype.element_ty), mask=m)
+
+
+@triton.jit
+def _extract_zero_kv_kernel(
+    acc_ptr, out_ptr, b_ptr, t_ptr,
+    s_ab, s_ag, s_at, s_ok, s_og,
+    K, G: tl.constexpr, D2: tl.constexpr, BG: tl.constexpr, BD2: tl.constexpr,
+    WRITE_OUT: tl.constexpr,
+):
+    k = tl.program_id(0)
+    if k >= K:
+        return
+    bi = tl.load(b_ptr + k).to(tl.int64)
+    ti = tl.load(t_ptr + k).to(tl.int64)
+    gi = tl.arange(0, BG)[:, None]
+    di = tl.arange(0, BD2)[None, :]
+    m = (gi < G) & (di < D2)
+    ptr = acc_ptr + bi * s_ab + gi * s_ag + ti * s_at + di
+    if WRITE_OUT:
+        v = tl.load(ptr, mask=m, other=0.0)
+        tl.store(out_ptr + k.to(tl.int64) * s_ok + gi * s_og + di, v.to(out_ptr.dtype.element_ty), mask=m)
+    tl.store(ptr, tl.zeros((BG, BD2), dtype=acc_ptr.dtype.element_ty), mask=m)
+
+
+def _scatter_kv_into(dst: torch.Tensor, src: torch.Tensor, b: torch.Tensor, t: torch.Tensor):
+    K = b.numel()
+    if K == 0:
+        return
+    _, g, _, d2 = dst.shape
+    if dst.is_cuda and dst.stride(-1) == 1 and src.stride(-1) == 1 and g <= 16 and d2 <= 256:
+        bg = triton.next_power_of_2(g)
+        bd2 = triton.next_power_of_2(d2)
+        _scatter_kv_kernel[(K,)](
+            dst, src, b.contiguous(), t.contiguous(),
+            dst.stride(0), dst.stride(1), dst.stride(2), src.stride(0), src.stride(1),
+            K, G=g, D2=d2, BG=bg, BD2=bd2, num_warps=4,
+        )
+        return
+    dst.transpose(1, 2).index_put_((b, t), src.to(dst.dtype))
+
+
+def _extract_and_zero_kv(acc: torch.Tensor, b: torch.Tensor, t: torch.Tensor, need_k: bool, out_dtype):
+    K = b.numel()
+    _, g, _, d2 = acc.shape
+    out = torch.empty((K, g, d2), dtype=out_dtype, device=acc.device) if need_k else acc.new_empty(1)
+    if K == 0:
+        return out
+    if acc.is_cuda and acc.stride(-1) == 1 and g <= 16 and d2 <= 256:
+        bg = triton.next_power_of_2(g)
+        bd2 = triton.next_power_of_2(d2)
+        _extract_zero_kv_kernel[(K,)](
+            acc, out if need_k else acc, b.contiguous(), t.contiguous(),
+            acc.stride(0), acc.stride(1), acc.stride(2),
+            out.stride(0) if need_k else 0, out.stride(1) if need_k else 0,
+            K, G=g, D2=d2, BG=bg, BD2=bd2, WRITE_OUT=need_k, num_warps=4,
+        )
+        return out
+    dkv_bt = acc.transpose(1, 2)
+    if need_k:
+        out = dkv_bt[b, t].to(out_dtype)
+    dkv_bt.index_put_((b, t), dkv_bt.new_zeros(()).expand(K, g, d2))
+    return out
+
+
 def _ensure_kv_work(slot, kv_base: torch.Tensor, kv_k: torch.Tensor, b: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
     """Return a single reused detached `(B, g, T, 2*hd)` working buffer overlaying `kv_k` at `(b, t)` on frozen `kv_base`.
     Uses weak references for `(b, t)` and `kv_k` so an abandoned multipass forward never forms a GC retention cycle."""
     if slot is None:
         kv_full = kv_base.detach().contiguous().clone()
-        if b.numel() > 0:
-            kv_full.transpose(1, 2).index_put_((b, t), kv_k.detach().to(kv_full.dtype))
+        _scatter_kv_into(kv_full, kv_k.detach(), b, t)
         return kv_full
     kv_work = slot[1]
     if kv_work is None:
@@ -615,15 +714,13 @@ def _ensure_kv_work(slot, kv_base: torch.Tensor, kv_k: torch.Tensor, b: torch.Te
     w_kvk = None if slot[3] is None else slot[3]()
     if w_b is b and w_t is t and w_kvk is kv_k and slot[4] == kv_k._version:
         return kv_work
-    kw_bt = kv_work.transpose(1, 2)
     if w_bt is not None and not (w_b is b and w_t is t):
         if w_b is not None and w_t is not None:
             if w_b.numel() > 0:
-                kw_bt.index_put_((w_b, w_t), kv_base.detach().transpose(1, 2)[w_b, w_t].to(kv_work.dtype))
+                kv_work.transpose(1, 2).index_put_((w_b, w_t), kv_base.detach().transpose(1, 2)[w_b, w_t].to(kv_work.dtype))
         else:
             kv_work.copy_(kv_base.detach().contiguous())
-    if b.numel() > 0:
-        kw_bt.index_put_((b, t), kv_k.detach().to(kv_work.dtype))
+    _scatter_kv_into(kv_work, kv_k.detach(), b, t)
     slot[2] = (weakref.ref(b), weakref.ref(t))
     slot[3] = weakref.ref(kv_k)
     slot[4] = kv_k._version
@@ -649,7 +746,7 @@ def _thin_sdpa_frozen_fwd_op(
     if q.stride(-1) != 1:
         q = q.contiguous()
     use_bf16 = q.dtype == torch.bfloat16
-    bm, bn, bd, warps, stages = _tile_cfg(C, hd, use_bf16)
+    bm, bn, bd, warps, stages = _fwd_tile_cfg(C, hd, use_bf16)
     sm_scale_log2 = (1.0 / math.sqrt(hd)) * _LOG2E
     _thin_sdpa_fwd_kernel[(h, triton.cdiv(C, bm), N)](
         q, kv_full, at, bounds, out, lse,
@@ -739,17 +836,14 @@ def _thin_sdpa_frozen_bwd_op(
                     BLOCK_M=bm_k, BLOCK_N=bn_k, BLOCK_D=bd,
                     USE_BF16=use_bf16, ACCUM=False, num_warps=warps, num_stages=stages,
                 )
-                dkv_bt = dkv_acc.transpose(1, 2)
-                if need_k:
-                    dkv_k = dkv_bt[b, t].clone()
-                dkv_bt.index_put_((b, t), dkv_bt.new_zeros(()).expand(K, g, 2 * hd))
+                dkv_k = _extract_and_zero_kv(dkv_acc, b, t, need_k, kv_base.dtype)
                 slot[5] = (weakref.ref(b), weakref.ref(t))
             else:
-                dkv_bt = dkv_acc.transpose(1, 2)
                 z_bt = slot[5]
                 same_z = z_bt is not None and z_bt[0]() is b and z_bt[1]() is t
                 if not same_z:
-                    old_k = dkv_bt[b, t].clone()
+                    dkv_bt = dkv_acc.transpose(1, 2)
+                    old_k = dkv_bt[b, t]
                     dkv_bt.index_put_((b, t), old_k.new_zeros(()).expand_as(old_k))
                 _thin_sdpa_bwd_dkv_kernel[(g, triton.cdiv(C, bn_k), N)](
                     q, kv_full, go, lse, delta, at, bounds, dkv_acc,
@@ -764,11 +858,11 @@ def _thin_sdpa_frozen_bwd_op(
                     BLOCK_M=bm_k, BLOCK_N=bn_k, BLOCK_D=bd,
                     USE_BF16=use_bf16, ACCUM=True, num_warps=warps, num_stages=stages,
                 )
-                if need_k:
-                    dkv_k = dkv_bt[b, t].clone()
                 if same_z:
-                    dkv_bt.index_put_((b, t), dkv_bt.new_zeros(()).expand(K, g, 2 * hd))
+                    dkv_k = _extract_and_zero_kv(dkv_acc, b, t, need_k, kv_base.dtype)
                 else:
+                    if need_k:
+                        dkv_k = dkv_bt[b, t]
                     dkv_bt.index_put_((b, t), old_k)
                     slot[5] = None
         elif need_k:

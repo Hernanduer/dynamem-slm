@@ -22,6 +22,7 @@ def _can_addmm_fp32() -> bool:
             a = torch.empty((16, 16), device="cuda", dtype=torch.bfloat16)
             b = torch.empty((16, 16), device="cuda", dtype=torch.bfloat16)
             c = torch.zeros((16, 16), device="cuda", dtype=torch.float32)
+            torch.mm(a, b, out=c, out_dtype=torch.float32)
             torch.addmm(c, a, b, out=c, out_dtype=torch.float32)
             _HAS_ADDMM_OUT_DTYPE = True
         except Exception:
@@ -116,11 +117,11 @@ def _relu2_mlp_bwd_op(
         wout_b = wout_b.contiguous()
 
     dx = torch.empty((N, D), dtype=dt, device=x.device) if need_x else x.new_empty(1)
-    dw_fc_acc = torch.zeros((M, D), dtype=torch.float32, device=x.device) if need_fc else None
-    dw_out_acc = torch.zeros((D, M), dtype=torch.float32, device=x.device) if need_out else None
+    use_addmm = (dt == torch.bfloat16) and _can_addmm_fp32()
     if N > 0 and (need_x or need_fc or need_out):
+        dw_fc_acc = (torch.empty if use_addmm else torch.zeros)((M, D), dtype=torch.float32, device=x.device) if need_fc else None
+        dw_out_acc = (torch.empty if use_addmm else torch.zeros)((D, M), dtype=torch.float32, device=x.device) if need_out else None
         cs = min(N, chunk)
-        use_addmm = (dt == torch.bfloat16) and _can_addmm_fp32()
         b_da = torch.empty((cs, M), dtype=dt, device=x.device)
         b_hp = torch.empty((cs, M), dtype=dt, device=x.device)
         tf = None if (use_addmm or not need_fc) else torch.empty((M, D), dtype=dt, device=x.device)
@@ -140,16 +141,25 @@ def _relu2_mlp_bwd_op(
                 torch.mm(da, wfc_b, out=dx[s:e])
             if need_fc:
                 if use_addmm:
-                    torch.addmm(dw_fc_acc, da.t(), xs, out=dw_fc_acc, out_dtype=torch.float32)
+                    if s == 0:
+                        torch.mm(da.t(), xs, out=dw_fc_acc, out_dtype=torch.float32)
+                    else:
+                        torch.addmm(dw_fc_acc, da.t(), xs, out=dw_fc_acc, out_dtype=torch.float32)
                 else:
                     torch.mm(da.t(), xs, out=tf)
                     dw_fc_acc.add_(tf)
             if need_out:
                 if use_addmm:
-                    torch.addmm(dw_out_acc, gs.t(), hp, out=dw_out_acc, out_dtype=torch.float32)
+                    if s == 0:
+                        torch.mm(gs.t(), hp, out=dw_out_acc, out_dtype=torch.float32)
+                    else:
+                        torch.addmm(dw_out_acc, gs.t(), hp, out=dw_out_acc, out_dtype=torch.float32)
                 else:
                     torch.mm(gs.t(), hp, out=to_)
                     dw_out_acc.add_(to_)
+    else:
+        dw_fc_acc = torch.zeros((M, D), dtype=torch.float32, device=x.device) if need_fc else None
+        dw_out_acc = torch.zeros((D, M), dtype=torch.float32, device=x.device) if need_out else None
     dw_fc = dw_fc_acc.to(w_fc.dtype) if need_fc else w_fc.new_empty(1)
     dw_out = dw_out_acc.to(w_out.dtype) if need_out else w_out.new_empty(1)
     return dx, dw_fc, dw_out

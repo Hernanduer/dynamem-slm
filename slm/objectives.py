@@ -78,23 +78,63 @@ def targets(c, idx, think, thoughts, points, p_seq, p_think, p_chain, calm, once
     return explore, at, given, aim, far
 
 
-def _gather_pass_seq(seq, r_idx, b_idx, t_idx):
-    """Gather `seq[r_idx, b_idx, t_idx]` from stacked `(R, B, T, d)` tensor or unstacked tuple of `(B, T, d)` (`V-3`)."""
+def _gather_pass_entry(entry, b_idx, t_idx, detach=False):
+    """Gather `(len(b_idx), d)` from a dense `(B, T, d)` tensor or compact `("sparse", base, val_k, b, t, slot_map)`."""
+    if not isinstance(entry, tuple):
+        return entry.detach()[b_idx, t_idx] if detach else entry[b_idx, t_idx]
+    _, base, val_k, _, _, slot_map = entry
+    idx = slot_map[b_idx, t_idx]
+    if detach:
+        return torch.where((idx >= 0)[:, None], val_k.detach()[idx.clamp(min=0).long()].to(base.dtype), base.detach()[b_idx, t_idx])
+    from .sparse_gather import sparse_overlay_gather
+    return sparse_overlay_gather(base[b_idx, t_idx], val_k, idx, idx >= 0, unique_idx=False)
+
+
+def _gather_pass_seq(seq, r_idx, b_idx, t_idx, unique_rbt=False):
+    """Gather `seq[r_idx, b_idx, t_idx]` from stacked `(R, B, T, d)` tensor or unstacked tuple of dense/sparse passes (`V-3`).
+    When `r_idx` contains out-of-range late passes (`>= len(seq)`), dense tensors clamp to `len(seq) - 1`, whereas sparse
+    entries skip them naturally (`r_idx == ri` is False), keeping `(ri, b, t)` unique when `unique_rbt=True`."""
     if isinstance(seq, torch.Tensor):
-        return seq[r_idx, b_idx, t_idx]
+        return seq[r_idx.clamp(max=len(seq) - 1), b_idx, t_idx]
     if len(r_idx) == 0:
-        return seq[0].new_zeros(0, seq[0].shape[-1])
-    out = seq[0][b_idx, t_idx]
-    for ri in range(1, len(seq)):
-        out = torch.where((r_idx == ri)[:, None], seq[ri][b_idx, t_idx], out)
+        ref = seq[0][1] if isinstance(seq[0], tuple) else seq[0]
+        return ref.new_zeros(0, ref.shape[-1])
+    out = _gather_pass_entry(seq[0], b_idx, t_idx)
+    if len(seq) == 1:
+        return out
+    from .sparse_gather import sparse_multi_pass_gather, sparse_overlay_gather
+    cached_sm = None
+    cached_idx = None
+    ri = 1
+    n_seq = len(seq)
+    while ri < n_seq:
+        e = seq[ri]
+        if isinstance(e, tuple):
+            sm = e[5]
+            rj = ri + 1
+            while rj < n_seq and isinstance(seq[rj], tuple) and seq[rj][5] is sm:
+                rj += 1
+            if sm is not cached_sm:
+                cached_sm = sm
+                cached_idx = sm[b_idx, t_idx]
+            if rj - ri >= 2:
+                val_stack = torch.stack([seq[j][2].to(out.dtype) for j in range(ri, rj)], 0)
+                out = sparse_multi_pass_gather(out, val_stack, cached_idx, r_idx, ri, unique_idx=unique_rbt)
+            else:
+                mask = (r_idx == ri) & (cached_idx >= 0)
+                out = sparse_overlay_gather(out, e[2], cached_idx, mask, unique_idx=unique_rbt)
+            ri = rj
+        else:
+            out = torch.where((r_idx == ri)[:, None], e[b_idx, t_idx].to(out.dtype), out)
+            ri += 1
     return out
 
 
-def _gather_all_passes(seq, ob, ot):
-    """Gather `seq[:, ob, ot]` -> `(R, K, d)` from stacked tensor or unstacked tuple (`V-3`)."""
+def _gather_all_passes(seq, ob, ot, detach=False):
+    """Gather `seq[:, ob, ot]` -> `(R, K, d)` from stacked tensor or unstacked tuple of dense/sparse passes (`V-3`)."""
     if isinstance(seq, torch.Tensor):
-        return seq[:, ob, ot]
-    return torch.stack([s[ob, ot] for s in seq], 0)
+        return seq.detach()[:, ob, ot] if detach else seq[:, ob, ot]
+    return torch.stack([_gather_pass_entry(s, ob, ot, detach=detach) for s in seq], 0)
 
 
 def said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, lstep, l0_idx=None, precomp=None):
@@ -155,7 +195,7 @@ def said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, lstep, l
     def own(i):  # what the rows i say through the coda run by themselves
         if not len(i):
             return hs.new_zeros(0, hs.shape[1])
-        u = _gather_pass_seq(xs, r.index_select(0, i).clamp(max=R - 1), ib.index_select(0, i), it.index_select(0, i))
+        u = _gather_pass_seq(xs, r.index_select(0, i), ib.index_select(0, i), it.index_select(0, i), unique_rbt=True)
         if late is not None:  # (a row of a pass after the first R: its state there)
             if l0_idx is None:
                 if S * K > 0:
@@ -381,11 +421,19 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
             a, b_ = pts[sr], pts[sr + 1]
             if a < b_:
                 sl, ri = sr // R, sr % R
-                p = h[ri].flatten(0, 1).index_select(0, rows[a:b_] - ri * BT)
+                flat_bt = rows[a:b_] - ri * BT
+                hi = h[ri]
+                if isinstance(hi, tuple):
+                    _, base_h, val_k, _, _, slot_map = hi
+                    idx_s = slot_map.flatten().index_select(0, flat_bt)
+                    p = val_k.index_select(0, idx_s.long()).to(base_h.dtype)
+                else:
+                    p = hi.flatten(0, 1).index_select(0, flat_bt)
                 if sl > 0:
                     p = p.index_select(1, model.order[sl]) * model.flip[sl]
                 chunks_h.append(p)
-        hs = torch.cat(chunks_h, 0) if chunks_h else h[0].new_zeros(0, h[0].shape[-1])
+        ref_h = h[0][1] if isinstance(h[0], tuple) else h[0]
+        hs = torch.cat(chunks_h, 0) if chunks_h else ref_h.new_zeros(0, ref_h.shape[-1])
     else:
         hs = h.flatten(0, 2).index_select(0, rows)  # (with a coda: `said`, below)
         if c.slots > 1 and not bare:  # a later slot's rows stand last, slot by slot (`found`): those alone are reshuffled, by a gather (a review's C5)
@@ -432,7 +480,7 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
     ce = ce.new_zeros(c.slots * N).index_copy_(0, found, ce[:len(found)])[:N].view(R, B, T)  # for the halt targets: the first slot's rows
     if c.point and points is not None and keyed:  # few rows: the passes that point, each scored on the two ends of its stretch
         b, r, t = (point_rows if point_rows is not None else (aim[:, :, 0] != -1).nonzero()).unbind(1)
-        hp, cp = _gather_pass_seq(h, r.clamp(max=R - 1), b, t), coef[r.clamp(max=R - 1), b, t]
+        hp, cp = _gather_pass_seq(h, r, b, t, unique_rbt=True), coef[r.clamp(max=R - 1), b, t]
         if late is not None:  # ... those of the later passes among them
             k = torch.full((B, T), -1, device=dev).index_put((lb, lt), torch.arange(K, device=dev))[b, t].clamp(min=0)
             hp = torch.where((r >= R)[:, None], lh[(r - R).clamp(0, S - 1), k], hp)
@@ -495,9 +543,9 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
         hfn = model.quick_halt_only if model.training and model.quick_halt_only is not None else model._halt
 
         def _one(b_c, t_c):
-            hk = _gather_all_passes(h, b_c, t_c).detach()
+            hk = _gather_all_passes(h, b_c, t_c, detach=True)
             if c.halt_delta:
-                x_cur = _gather_all_passes(xs_src, b_c, t_c).detach()
+                x_cur = _gather_all_passes(xs_src, b_c, t_c, detach=True)
                 x_prev = torch.cat((x_pre[b_c, t_c][None], x_cur[:-1]), 0)
                 return wide(hfn(hk, x_cur, x_prev))
             return wide(model.halt(hk).squeeze(-1))
@@ -570,10 +618,10 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
                     went_r = ((left_r > 0) & own[r, wb, wt]).to(stop.dtype)
                     net_r = ce[r, wb, wt].detach() - ce_last_k - calm_cost * left_r
                     if c.halt_delta:
-                        x_prev_r = model._x_pre[wb, wt].detach() if r == 0 else xs_src[r - 1][wb, wt].detach()
-                        quiet_r = wide(model._halt(h[r][wb, wt].detach(), xs_src[r][wb, wt].detach(), x_prev_r))
+                        x_prev_r = model._x_pre[wb, wt].detach() if r == 0 else _gather_pass_entry(xs_src[r - 1], wb, wt, detach=True)
+                        quiet_r = wide(model._halt(_gather_pass_entry(h[r], wb, wt, detach=True), _gather_pass_entry(xs_src[r], wb, wt, detach=True), x_prev_r))
                     else:
-                        quiet_r = wide(model.halt(h[r][wb, wt].detach()).squeeze(-1))  # the gate's logit there, with no gradient into the layers
+                        quiet_r = wide(model.halt(_gather_pass_entry(h[r], wb, wt, detach=True)).squeeze(-1))  # the gate's logit there, with no gradient into the layers
                     each_r = F.binary_cross_entropy_with_logits(quiet_r, (net_r <= delta).to(stop.dtype), reduction="none")
                     if regret:
                         each_r, went_r = each_r * (1 + regret * wk * (net_r - delta).clamp(0, 4)), went_r * wk

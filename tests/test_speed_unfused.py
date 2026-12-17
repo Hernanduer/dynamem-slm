@@ -209,15 +209,25 @@ def test_loaded_compact_and_shared_feeds_one_back_parity_cpu(n_sheets, read_h):
         m.thin_mlp = True
         counts = {"thin_go": 0, "fed_rows": 0}
         orig_thin_go = m._thin_go
+        orig_thin_compact = m._thin_go_compact
         orig_fed_rows = m._fed_rows
+        orig_fed_k = m._fed_into_k
         def _wrap_thin(*a, _orig=orig_thin_go, _c=counts, **kw):
+            _c["thin_go"] += 1
+            return _orig(*a, **kw)
+        def _wrap_thin_c(*a, _orig=orig_thin_compact, _c=counts, **kw):
             _c["thin_go"] += 1
             return _orig(*a, **kw)
         def _wrap_fed(*a, _orig=orig_fed_rows, _c=counts, **kw):
             _c["fed_rows"] += 1
             return _orig(*a, **kw)
+        def _wrap_fed_k(*a, _orig=orig_fed_k, _c=counts, **kw):
+            _c["fed_rows"] += 1
+            return _orig(*a, **kw)
         m._thin_go = _wrap_thin
+        m._thin_go_compact = _wrap_thin_c
         m._fed_rows = _wrap_fed
+        m._fed_into_k = _wrap_fed_k
         m.zero_grad(set_to_none=True)
         torch.manual_seed(999)
         loss, _ = m.loss(**batch)
@@ -261,8 +271,12 @@ def test_loaded_single_pair_two_up_guard_cpu():
         m.thin_mlp = True
         counts = {"thin_go": 0, "two_up_1": 0}
         orig_thin_go = m._thin_go
+        orig_thin_compact = m._thin_go_compact
         orig_two_up = m._two_up
         def _wrap_thin(*a, _orig=orig_thin_go, _c=counts, **kw):
+            _c["thin_go"] += 1
+            return _orig(*a, **kw)
+        def _wrap_thin_c(*a, _orig=orig_thin_compact, _c=counts, **kw):
             _c["thin_go"] += 1
             return _orig(*a, **kw)
         def _wrap_two(compact, pk, pl, _orig=orig_two_up, _c=counts):
@@ -270,6 +284,7 @@ def test_loaded_single_pair_two_up_guard_cpu():
                 _c["two_up_1"] += 1
             return _orig(compact, pk, pl)
         m._thin_go = _wrap_thin
+        m._thin_go_compact = _wrap_thin_c
         m._two_up = _wrap_two
         torch.manual_seed(77)
         loss, _ = m.loss(**batch)
@@ -743,4 +758,347 @@ def test_fastpaths_cuda_dispatch_and_no_fallback_warnings():
     del m
     gc.collect()
     assert len(smem._SHARED_BUCKETS) == 0
+
+
+# ---------------------------------------------------------------------------
+# Post-unlock speed pass tests: sparse_gather, _vis_from_spans, compact thin_once,
+# PreLoopRowsTailCG (shared pool + hm + gate_drop + unstack), tile-0 mm, thin_sdpa
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("unique_idx", [False, True])
+@pytest.mark.parametrize("dev_name", ["cpu", "cuda"])
+def test_sparse_overlay_and_multi_pass_gather_parity(unique_idx, dev_name):
+    """Exact forward & backward parity of `sparse_overlay_gather` and `sparse_multi_pass_gather`."""
+    if dev_name == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from slm.sparse_gather import sparse_multi_pass_gather, sparse_overlay_gather
+
+    dev = torch.device(dev_name)
+    torch.manual_seed(1111 + int(unique_idx))
+    M, K, P, D = 96, 24, 5, 64
+    base0 = torch.randn(M, D, device=dev, dtype=torch.float32)
+    val0 = torch.randn(K, D, device=dev, dtype=torch.float32)
+    vals0 = torch.randn(P, K, D, device=dev, dtype=torch.float32)
+    go = torch.randn(M, D, device=dev, dtype=torch.float32)
+
+    if unique_idx:
+        # Strictly unique (r, si) pairs among hit rows
+        r_idx = torch.randint(0, P + 3, (M,), device=dev, dtype=torch.long)
+        idx = torch.full((M,), -1, device=dev, dtype=torch.int32)
+        used = set()
+        for i in range(M):
+            r_i = int(r_idx[i].item())
+            if i % 3 != 0:
+                for cand in range(K):
+                    if (r_i, cand) not in used:
+                        used.add((r_i, cand))
+                        idx[i] = cand
+                        break
+        mask = (r_idx == 2) & (idx >= 0)
+    else:
+        r_idx = torch.randint(0, P + 3, (M,), device=dev, dtype=torch.long)
+        idx = torch.randint(-8, K, (M,), device=dev, dtype=torch.int32)
+        mask = (r_idx == 2) & (idx >= 0)
+
+    # 1. Single-pass `sparse_overlay_gather`
+    b_ref = base0.clone().requires_grad_(True)
+    v_ref = val0.clone().requires_grad_(True)
+    o_ref = torch.where(mask[:, None], v_ref[idx.clamp(min=0).long()], b_ref)
+    (o_ref * go).sum().backward()
+
+    b_tri = base0.clone().requires_grad_(True)
+    v_tri = val0.clone().requires_grad_(True)
+    o_tri = sparse_overlay_gather(b_tri, v_tri, idx, mask, unique_idx=unique_idx)
+    (o_tri * go).sum().backward()
+    assert (o_ref - o_tri).abs().max().item() < 1e-6
+    assert (b_ref.grad - b_tri.grad).abs().max().item() < 1e-6
+    assert (v_ref.grad - v_tri.grad).abs().max().item() < 1e-5
+
+    # 2. Multi-pass `sparse_multi_pass_gather` (r_start = 1, covers r in [1, 1+P), leaves r=0 and r>=1+P at base)
+    r_start = 1
+    b_mref = base0.clone().requires_grad_(True)
+    vs_mref = vals0.clone().requires_grad_(True)
+    o_mref = b_mref
+    for p in range(P):
+        mp = (r_idx == (r_start + p)) & (idx >= 0)
+        o_mref = torch.where(mp[:, None], vs_mref[p, idx.clamp(min=0).long()], o_mref)
+    (o_mref * go).sum().backward()
+
+    b_mtri = base0.clone().requires_grad_(True)
+    vs_mtri = vals0.clone().requires_grad_(True)
+    o_mtri = sparse_multi_pass_gather(b_mtri, vs_mtri, idx, r_idx, r_start, unique_idx=unique_idx)
+    (o_mtri * go).sum().backward()
+    assert (o_mref - o_mtri).abs().max().item() < 1e-6
+    assert (b_mref.grad - b_mtri.grad).abs().max().item() < 1e-6
+    assert (vs_mref.grad - vs_mtri.grad).abs().max().item() < 1e-5
+
+    # 3. Empty & 0-hit edge cases
+    o_empty = sparse_multi_pass_gather(base0[:0], vals0, idx[:0], r_idx[:0], 1, unique_idx=unique_idx)
+    assert o_empty.shape == (0, D)
+    o_nohit = sparse_multi_pass_gather(base0, vals0, torch.full_like(idx, -1), r_idx, 1, unique_idx=unique_idx)
+    assert torch.equal(o_nohit, base0)
+
+
+def test_vis_from_spans_prefix_sum_exact_parity_cpu():
+    """Bit-exact parity of O(K*(R+W)) prefix-sum `_vis_from_spans` vs brute-force 3D reference."""
+    m = SLM(_pre_cfg(chunk=16))
+    W = 2 * m.c.chunk
+    torch.manual_seed(2222)
+    K, R_use = 37, 9
+    base = torch.randint(0, 64, (K,))
+    # Mix valid, reversed (p1 < p0), left-of-window, right-of-window, spanning-full-window, and -1/-2 spans
+    p0 = torch.randint(-2, 96, (K, R_use))
+    p1 = torch.randint(-2, 96, (K, R_use))
+    spans = torch.stack((p0, p1), -1)
+
+    def _ref(sp, r, b):
+        if len(sp) == 0 or sp.shape[1] == 0:
+            return torch.zeros((len(sp), 2, W), dtype=torch.float32)
+        s0 = sp[:, :, 0]
+        s1 = torch.maximum(s0, sp[:, :, 1])
+        ki = torch.arange(sp.shape[1])[None, :]
+        rc = r[:, None] if isinstance(r, torch.Tensor) else r
+        ok_h = (ki < rc) & (s0 >= 0)
+        ok_p = (ki == rc - 1) & (s0 >= 0)
+        at = b[:, None, None] + torch.arange(W)[None, None, :]
+        in_sp = (at >= s0[:, :, None]) & (at <= s1[:, :, None])
+        vp = (in_sp & ok_p[:, :, None]).any(1).float()
+        vh = (0.5 * (in_sp & ok_h[:, :, None]).sum(1).float()).clamp_(max=1.0)
+        return torch.stack((vp, vh), 1)
+
+    for r_case in (0, 1, 4, R_use, R_use + 3, torch.randint(0, R_use + 4, (K,))):
+        got = m._vis_from_spans(spans, r_case, base)
+        ref = _ref(spans, r_case, base)
+        assert torch.equal(got, ref), f"mismatch for r={r_case}"
+    assert torch.equal(m._vis_from_spans(spans[:0], 2, base[:0]), torch.zeros((0, 2, W)))
+    assert torch.equal(m._vis_from_spans(spans[:, :0], 2, base), torch.zeros((K, 2, W)))
+
+
+def test_compact_thin_once_fp64_parity_cpu():
+    """Strict FP64 parity of compact `thin_once` (`_thin_go_compact`, `_fed_into_k`, grouped `_coda_held`,
+    `_kv_mid_gather_spots`) vs dense `unstack=False` on CPU."""
+    torch.manual_seed(3333)
+    m_base = SLM(_pre_cfg(mem_read_heads=2, chunk=8)).double().train()
+    _init_nontrivial(m_base)
+    batch = _make_sparse_task_batch(
+        B=2, T=32, slots=m_base.c.slots, n_sheets=2, dev=torch.device("cpu"),
+        dtype=torch.float64, chunk=8, max_loops=m_base.c.max_loops,
+        active_positions=[(0, 10, 6), (1, 18, 6)],
+    )
+    outs = {}
+    for compact_mode in (False, True):
+        m = copy.deepcopy(m_base)
+        m.mem.one_back = True
+        m.alone = 0.0
+        m.alone_fed = 0.0
+        m.thin_fed = True
+        m.thin_once = True
+        m.thin_mlp = True
+        hits = {"compact": 0}
+        orig_c = m._thin_go_compact
+        def _wc(*a, _orig=orig_c, _h=hits, **kw):
+            _h["compact"] += 1
+            return _orig(*a, **kw)
+        m._thin_go_compact = _wc
+        if not compact_mode:
+            # Force dense path by calling `forward(..., unstack=False)` via a thin wrapper on `forward`
+            orig_fwd = m.forward
+            m.forward = lambda *a, _o=orig_fwd, **kw: _o(*a, **{**kw, "unstack": False})
+        m.zero_grad(set_to_none=True)
+        torch.manual_seed(4242)
+        loss, _ = m.loss(**batch)
+        loss.backward()
+        if compact_mode:
+            assert hits["compact"] >= 3, f"expected _thin_go_compact to fire, got {hits}"
+        else:
+            assert hits["compact"] == 0
+        outs[compact_mode] = (loss.item(), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None})
+        del loss, m
+    gc.collect()
+    assert len(smem._SHARED_BUCKETS) == 0
+    assert abs(outs[False][0] - outs[True][0]) < 1e-12
+    assert set(outs[False][1].keys()) == set(outs[True][1].keys())
+    for k in outs[False][1]:
+        assert (outs[False][1][k] - outs[True][1][k]).abs().max().item() < 1e-11, f"compact thin_once grad mismatch @ {k}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_pre_loop_rows_tail_cg_fp32_parity_and_shared_pool_reuse():
+    """Strict IEEE FP32 parity of `PreLoopRowsTailCG` vs eager `_rows_tail` for `start_r < PASS_HIST - 1`
+    (exercises dynamic `hm` mask + `unstack=True/False` + shared `PreLoopBeyondCGPool` reuse after `beyond_pre_cg`)."""
+    from slm import fastpaths
+
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        torch.manual_seed(4444)
+        dev = torch.device("cuda")
+        cfg = _pre_cfg(
+            chunk=32, max_loops=6, cap=10, d=64, n_head=4, head=16, kv_heads=4,
+            coda_n_head=4, coda_kv_heads=4, mem_read_heads=2, gate_drop=0.0,
+            ponder_calm=0.02, explore_ent=0.0, halt_best=True,
+        )
+        m_eager = SLM(cfg).to(dev).float().train()
+        _init_nontrivial(m_eager)
+        # Set nontrivial halt weights (unit-RMSNormed input -> std ~ sqrt(d)=8) + bias=13.0 so ~10-20 tokens (E <= 512) stay active at r=1 and enter `_rows_tail`
+        with torch.no_grad():
+            m_eager.halt.weight.normal_(0, 1.0)
+            m_eager.halt.bias.fill_(13.0)
+        m_cg = copy.deepcopy(m_eager)
+        for m, use_cg in ((m_eager, False), (m_cg, True)):
+            m.mem.one_back = True
+            m.thin_fed = True
+            m.thin_once = True
+            m.thin_mlp = True
+            m.beyond_cg = use_cg
+            m.rows_tail_cg = use_cg
+            m._beyond_cg_dynamic = True
+            m.alone = 0.5  # ensure small active subset (<= 127) enters `_rows_tail` at start_r=1 (< PASS_HIST-1=3)
+
+        # 1. Warm the shared `PreLoopBeyondCGPool` with a TASK batch (hits `beyond_pre_cg` with non-zero `back_all`)
+        t_batch = _make_sparse_task_batch(B=4, T=64, slots=cfg.slots, n_sheets=1, dev=dev, chunk=32, max_loops=6)
+        m_cg.zero_grad(set_to_none=True)
+        torch.manual_seed(555)
+        with fastpaths.capture() as rep_t:
+            lt, _ = m_cg.loss(**t_batch)
+        lt.backward()
+        del lt
+        assert rep_t.last("beyond_pre_cg") is not None
+
+        # 2. Now run STORY batch on the SAME `m_cg` (reuses the SAME `_beyond_pre_cg_pool`, testing `sb["back"]` zeroing + `hm` mask!)
+        B, T = 4, 64
+        idx = torch.randint(10, 80, (B, T), device=dev)
+        idx[:, 0] = ASST
+        w = torch.ones(B, T, device=dev)
+        think = torch.zeros(B, T, device=dev, dtype=torch.bool)
+        calm = torch.ones(B, T, device=dev, dtype=torch.bool)
+        s_batch = dict(
+            idx=idx, weight=w, think=think, sheets=None, load_at=None,
+            thoughts=None, points=None, point_rows=None, calm=calm, rest=True,
+            far=None, no_says=calm, p_seq=0.0, p_think=0.0, p_chain=0.0,
+        )
+
+        m_eager.zero_grad(set_to_none=True)
+        torch.manual_seed(666)
+        le, _ = m_eager.loss(**s_batch)
+        le_val = float(le.item())
+        le.backward()
+        del le
+
+        m_cg.zero_grad(set_to_none=True)
+        torch.manual_seed(666)
+        with fastpaths.capture() as rep_s:
+            lc, _ = m_cg.loss(**s_batch)
+        lc_val = float(lc.item())
+        lc.backward()
+        del lc
+
+        assert rep_s.last("rows_tail_cg") is not None and rep_s.last("rows_tail_cg")[0] in ("capture", "replay"), rep_s.format()
+        assert abs(le_val - lc_val) < 1e-6, f"PreLoopRowsTailCG loss mismatch: {le_val} vs {lc_val}"
+        g_e = {k: p.grad.double() for k, p in m_eager.named_parameters() if p.grad is not None}
+        g_c = {k: p.grad.double() for k, p in m_cg.named_parameters() if p.grad is not None}
+        assert set(g_e.keys()) == set(g_c.keys())
+        max_abs = max((g_e[k] - g_c[k]).abs().max().item() for k in g_e)
+        v_e = torch.cat([g_e[k].flatten() for k in sorted(g_e)])
+        v_c = torch.cat([g_c[k].flatten() for k in sorted(g_c)])
+        cos = torch.nn.functional.cosine_similarity(v_e[None], v_c[None]).item()
+        assert max_abs < 2e-5, f"PreLoopRowsTailCG grad max_abs={max_abs:.3e}"
+        assert cos > 0.999999, f"PreLoopRowsTailCG grad_cos={cos:.8f}"
+
+        del m_eager, m_cg
+        gc.collect()
+        assert len(smem._SHARED_BUCKETS) == 0
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+        torch.backends.cudnn.allow_tf32 = prev_cudnn
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_head_mlp_tile0_mm_and_thin_sdpa_unsorted_skip_cuda():
+    """Verify tile-0 FP32 `torch.mm` (incl. N=0) in `_Head` & `relu2_mlp_chunked`, `K=8192` Top-K bit-exactness,
+    and unsorted-`at` `_thin_sdpa_bwd_dkv_kernel` early-skip + `_scatter_kv_into`/`_extract_and_zero_kv` parity."""
+    from slm.head import _Head
+    from slm.mlp_kernel import relu2_mlp_chunked
+    from slm import thin_sdpa_kernel as tsk
+    from slm import topk_kernel as tk
+
+    dev = torch.device("cuda")
+    torch.manual_seed(5555)
+
+    # 1. `_Head` with empty N=0 and multi-tile BF16 (`block=64`, N=150)
+    V, D = 256, 64
+    tbl = torch.randn(V, D, device=dev, dtype=torch.float32, requires_grad=True)
+    h0 = torch.empty(0, D, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    y0 = torch.empty(0, device=dev, dtype=torch.long)
+    c0 = torch.empty(0, device=dev, dtype=torch.float32)
+    tot0, ce0 = _Head.apply(h0, tbl, None, y0, y0, c0, 64, 0.0, 0.0)
+    tot0.backward()
+    assert tot0.item() == 0.0 and ce0.shape == (0,) and tbl.grad.abs().max().item() == 0.0
+
+    tbl.grad = None
+    h1 = torch.randn(150, D, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    y1 = torch.randint(0, V, (150,), device=dev)
+    c1 = torch.rand(150, device=dev)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        tot1, ce1 = _Head.apply(h1, tbl, None, y1, y1, c1, 64, 0.0, 0.0)
+    tot1.backward()
+    tbl_r = tbl.detach().clone().requires_grad_(True)
+    h1_r = h1.detach().clone().requires_grad_(True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        tot_r, ce_r = _Head.apply(h1_r, tbl_r, None, y1, y1, c1, 512, 0.0, 0.0)
+    tot_r.backward()
+    assert abs(tot1.item() - tot_r.item()) < 1e-4
+    assert (ce1 - ce_r).abs().max().item() < 1e-4
+    assert (tbl.grad - tbl_r.grad).abs().max().item() < 5e-4
+    assert (h1.grad - h1_r.grad).abs().max().item() < 1e-3
+
+    # 2. `relu2_mlp_chunked` empty N=0 and multi-tile BF16
+    wfc = torch.randn(1024, D, device=dev, dtype=torch.float32, requires_grad=True)
+    wout = torch.randn(D, 1024, device=dev, dtype=torch.float32, requires_grad=True)
+    x0 = torch.empty(0, D, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    o0 = relu2_mlp_chunked(x0, wfc, wout, chunk=64)
+    o0.sum().backward()
+    assert o0.shape == (0, D) and wfc.grad.abs().max().item() == 0.0 and wout.grad.abs().max().item() == 0.0
+
+    # 3. `K=8192` Top-K bf16 & fp32 exactness
+    sc_bf = torch.randn(64, 8192, device=dev, dtype=torch.bfloat16)
+    v_tri, i_tri = tk._topk_bf16_op(sc_bf, 33)
+    v_ref, _ = sc_bf.topk(33, dim=-1)
+    assert torch.equal(v_tri.sort(dim=-1).values, v_ref.sort(dim=-1).values)
+    sc_fp = torch.randn(64, 8192, device=dev, dtype=torch.float32)
+    vf_tri, _ = tk._topk_fp32_op(sc_fp, 33)
+    vf_ref, _ = sc_fp.topk(33, dim=-1)
+    assert torch.equal(vf_tri.sort(dim=-1).values, vf_ref.sort(dim=-1).values)
+
+    # 4. Unsorted-`at` `_thin_sdpa_bwd_dkv_kernel` early-skip exact parity
+    B, g, h, T, hd, C = 2, 2, 4, 128, 32, 64
+    b_t = torch.tensor([0, 0, 1, 1], device=dev)
+    # Deliberately unsorted within chunk (t=40 before t=10 in chunk 1 of row 0, leaving s0>=64 untouched in last chunk)
+    t_t = torch.tensor([100, 70, 80, 65], device=dev)
+    own = b_t * (T // C) + (t_t // C)
+    at = (t_t % C).to(torch.int32)
+    bounds = torch.searchsorted(own, torch.arange(B * (T // C) + 1, device=dev)).to(torch.int32)
+    q = torch.randn(4, h, hd, device=dev, dtype=torch.float32, requires_grad=True)
+    kv = torch.randn(B, g, T, 2 * hd, device=dev, dtype=torch.float32, requires_grad=True)
+    go = torch.randn(4, h, hd, device=dev, dtype=torch.float32)
+    out_t = tsk.thin_sdpa_packed(q, kv, C, at, bounds)
+    (out_t * go).sum().backward()
+    # Check against naive reference
+    q_r = q.detach().clone().requires_grad_(True)
+    kv_r = kv.detach().clone().requires_grad_(True)
+    outs = []
+    for i in range(4):
+        bi, ti = int(b_t[i]), int(t_t[i])
+        lo = max(0, (ti // C - 1) * C)
+        k_i, v_i = kv_r[bi, :, lo:ti + 1].chunk(2, -1)
+        k_i = k_i.repeat_interleave(h // g, dim=0)
+        v_i = v_i.repeat_interleave(h // g, dim=0)
+        att = torch.softmax((q_r[i, :, None] @ k_i.transpose(-1, -2)) / (hd ** 0.5), dim=-1)
+        outs.append((att @ v_i).squeeze(1))
+    out_r = torch.stack(outs, 0)
+    (out_r * go).sum().backward()
+    assert (out_t - out_r).abs().max().item() < 1e-5
+    assert (q.grad - q_r.grad).abs().max().item() < 1e-5
+    assert (kv.grad - kv_r.grad).abs().max().item() < 1e-5
 

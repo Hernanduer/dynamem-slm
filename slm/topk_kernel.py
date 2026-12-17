@@ -81,7 +81,7 @@ def _topk_bf16_op(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Ten
     if N == 0:
         return top_v, top_i
     k_pad = 32 if k <= 32 else 64
-    kw = {"num_warps": 8} if K >= 8192 else ({"num_warps": 4, "maxnreg": 128} if K == 4096 else {"num_warps": 4})
+    kw = {"num_warps": 8, "maxnreg": 128} if K >= 8192 else ({"num_warps": 4, "maxnreg": 128} if K == 4096 else {"num_warps": 4})
     _topk_2hist_kernel[(N,)](scores, top_v, top_i, scores.stride(0), K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, **kw)
     return top_v, top_i
 
@@ -119,7 +119,7 @@ def _top_tiled_bf16_op(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -
     if N == 0:
         return top_v, top_i
     k_pad = 32 if k <= 32 else 64
-    kw = {"num_warps": 8} if K >= 8192 else ({"num_warps": 4, "maxnreg": 128} if K == 4096 else {"num_warps": 4})
+    kw = {"num_warps": 8, "maxnreg": 128} if K >= 8192 else ({"num_warps": 4, "maxnreg": 128} if K == 4096 else {"num_warps": 4})
     if N <= block:
         sc = torch.mm(q2, Rt)
         _topk_2hist_kernel[(N,)](sc, top_v, top_i, sc.stride(0), K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, **kw)
@@ -237,7 +237,7 @@ def _topk_fp32_op(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Ten
     if N == 0:
         return top_v, top_i
     k_pad = 32 if k <= 32 else 64
-    warps = 8 if K >= 8192 else 4
+    warps = 16 if K >= 8192 else 4
     _topk_4hist_fp32_kernel[(N,)](scores, top_v, top_i, scores.stride(0), K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, num_warps=warps)
     return top_v, top_i
 
@@ -276,7 +276,7 @@ def _top_tiled_fp32_op(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -
     if N == 0:
         return top_v, top_i
     k_pad = 32 if k <= 32 else 64
-    warps = 8 if K >= 8192 else 4
+    warps = 16 if K >= 8192 else 4
     if N <= block:
         sc = torch.mm(q2, Rt)
         _topk_4hist_fp32_kernel[(N,)](sc, top_v, top_i, sc.stride(0), K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, num_warps=warps)

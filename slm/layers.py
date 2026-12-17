@@ -381,7 +381,7 @@ class Block(nn.Module):
         qk_q, kk = qk[:, :h], qk[:, h:]
         vk = qkv[:, h + g:]
         if v0 is not None and self.v_lam is not None:
-            v0k = v0[b, :, t].to(vk.dtype)
+            v0k = (v0 if v0.ndim == 3 else v0[b, :, t]).to(vk.dtype)
             vk = vk + self.v_lam.view(1, g, 1).to(vk.dtype) * (v0k - vk)
         kv_k = torch.cat((kk, vk), -1).to(kv_base.dtype)
         if keep is not None:

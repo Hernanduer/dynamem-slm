@@ -114,7 +114,8 @@ class _Top(torch.autograd.Function):
         tk = _TOPK_KERNELS if (q.is_cuda and TRITON) else None
         tb = TOP_BLOCK
         if tb > 0 and tk and tk.can_triton_top_tiled(q, R, k):
-            top, idx = tk.top_tiled_bf16(q, R, k, tb)
+            blk = min(tb, 2048) if R.shape[0] >= 8192 else tb
+            top, idx = tk.top_tiled_bf16(q, R, k, blk)
         elif tb > 0 and tk and tk.can_triton_top_tiled_fp32(q, R, k):
             blk = min(tb, 2048)
             top, idx = tk.top_tiled_fp32(q, R, k, blk)
