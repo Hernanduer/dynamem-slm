@@ -297,6 +297,7 @@ class BeyondCGPool:
         self.seg_counter = 0
         self.active_seg_id = -1
         self.gen = 0
+        self._capture_stream = None
 
     def get_bag_meta(self, n_bags: int, A: int, idt, dev):
         key = (n_bags, A, idt, dev)
@@ -1517,6 +1518,7 @@ class PreLoopBeyondCGPool:
         self.seg_counter = 0
         self.active_seg_id = -1
         self.gen = 0
+        self._capture_stream = None
 
     def __del__(self):
         self._clear_kv_bids()
@@ -1817,93 +1819,111 @@ class PreLoopBeyondCGPool:
             *(g[:kp] for g in sb["g_midk_out"]),
         ]
 
-        s = torch.cuda.Stream()
-        s.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(s):
-            for _ in range(3):
+        if self._capture_stream is None:
+            self._capture_stream = torch.cuda.Stream()
+
+        def _warmup_and_capture(s):
+            s.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s):
+                for _ in range(3):
+                    with ac():
+                        oa_w = fn_a(xk_l, sk_l, phk_l, on_s, lift_l, xak_l, hm_s)
+                        ga_w = torch.autograd.grad([oa_w[0], oa_w[1], oa_w[3], oa_w[4], oa_w[5]], a_targets, a_gouts, allow_unused=True)
+                        ob_w = fn_b(
+                            xk_bl, sk_bl, phk_bl, on_s, back_l, got_l, gd_s, y_l, hm_l, hnk_l, xkin_l,
+                            lift_bl, ck_s, sees_s, wi_s, wj_s, ww_s, tlim_s, bounds_s, wj32_s, ww32_s, back2d_s, v0k_l,
+                            *kv_u_det, *kv_toks, *kv_bids, *midk_l,
+                        )
+                        gb_w = torch.autograd.grad(ob_w, b_targets, b_gouts, allow_unused=True)
+                    del oa_w, ga_w, ob_w, gb_w
+                for d_ in sb["dkv_u"]:
+                    d_.zero_()
+            torch.cuda.current_stream().wait_stream(s)
+            torch.cuda.synchronize()
+
+            ga_fwd = torch.cuda.CUDAGraph()
+            gb_fwd = torch.cuda.CUDAGraph()
+            gb_bwd = torch.cuda.CUDAGraph()
+            ga_bwd = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(ga_fwd, pool=self.pool, stream=s):
                 with ac():
                     oa = fn_a(xk_l, sk_l, phk_l, on_s, lift_l, xak_l, hm_s)
-                    ga = torch.autograd.grad([oa[0], oa[1], oa[3], oa[4], oa[5]], a_targets, a_gouts, allow_unused=True)
+                with torch.no_grad():
+                    sb["y_in"][:kp].copy_(oa[0]); sb["h_m"][:kp].copy_(oa[1])
+                    sb["z_idx"][:kp].copy_(oa[2]); sb["z_val"][:kp].copy_(oa[3])
+                    sb["hnk"][:kp].copy_(oa[4]); sb["xk_in"][:kp].copy_(oa[5])
+            with torch.cuda.graph(gb_fwd, pool=self.pool, stream=s):
+                with ac():
                     ob = fn_b(
                         xk_bl, sk_bl, phk_bl, on_s, back_l, got_l, gd_s, y_l, hm_l, hnk_l, xkin_l,
                         lift_bl, ck_s, sees_s, wi_s, wj_s, ww_s, tlim_s, bounds_s, wj32_s, ww32_s, back2d_s, v0k_l,
                         *kv_u_det, *kv_toks, *kv_bids, *midk_l,
                     )
-                    gb = torch.autograd.grad(ob, b_targets, b_gouts, allow_unused=True)
-                del oa, ga, ob, gb
-            for d_ in sb["dkv_u"]:
-                d_.zero_()
-        torch.cuda.current_stream().wait_stream(s)
-        torch.cuda.synchronize()
+                with torch.no_grad():
+                    sb["new"][:kp].copy_(ob[0]); sb["hk"][:kp].copy_(ob[1]); sb["sk_stop"][:kp].copy_(ob[2])
+                    sb["counts"].copy_(ob[3]); sb["counts_sum"].add_(ob[3])
+                    sb["sk_out"][:kp].copy_(ob[4]); sb["phk_out"][:kp].copy_(ob[5]); sb["xn"][:kp].copy_(ob[6])
+                    for i in range(n_mid):
+                        sb["midk_out"][i][:kp].copy_(ob[7 + i])
+            with torch.cuda.graph(gb_bwd, pool=self.pool, stream=s):
+                gb = torch.autograd.grad(ob, b_targets, b_gouts, allow_unused=True)
+                with torch.no_grad():
+                    def _cp(dst, g):
+                        if g is not None: dst.copy_(g)
+                        else: dst.zero_()
+                    _cp(sb["d_xk"][:kp], gb[0]); _cp(sb["d_sk"][:kp], gb[1]); _cp(sb["d_phk"][:kp], gb[2])
+                    p = 3
+                    for i in range(n_mid):
+                        _cp(sb["d_midk"][i][:kp], gb[p]); p += 1
+                    _cp(sb["d_got_mem"][:kp], gb[p]); p += 1
+                    _cp(sb["g_y"][:kp], gb[p]); _cp(sb["g_hm"][:kp], gb[p + 1])
+                    _cp(sb["g_hnk"][:kp], gb[p + 2]); _cp(sb["g_xk_in"][:kp], gb[p + 3]); p += 4
+                    if gb[p] is not None: sb["d_lift"].add_(gb[p])
+                    p += 1
+                    if gb[p] is not None: dv0k_buf.add_(gb[p])
+                    p += 1
+                    p += n_loop  # kv_toks: dkv_u already accumulated in-place via slm::rows_sdpa_idx_shared_bwd
+                    if USE_FOREACH:
+                        _foreach_add_grouped([self.d_params[pi] for pi in self.b_pidx], gb[p:p + len(self.b_pidx)])
+                    else:
+                        for pi in self.b_pidx:
+                            if gb[p] is not None: self.d_params[pi].add_(gb[p])
+                            p += 1
+            del ob, gb
+            with torch.cuda.graph(ga_bwd, pool=self.pool, stream=s):
+                ga = torch.autograd.grad([oa[0], oa[1], oa[3], oa[4], oa[5]], a_targets, a_gouts, allow_unused=True)
+                with torch.no_grad():
+                    if ga[0] is not None: sb["d_xk"][:kp].add_(ga[0])
+                    if ga[1] is not None: sb["d_sk"][:kp].add_(ga[1])
+                    if ga[2] is not None: sb["d_phk"][:kp].add_(ga[2])
+                    if ga[3] is not None: sb["d_lift"].add_(ga[3])
+                    if ga[4] is not None: sb["d_xak"][:kp].add_(ga[4])
+                    p = 5
+                    if USE_FOREACH:
+                        _foreach_add_grouped([self.d_params[pi] for pi in self.a_pidx], ga[p:p + len(self.a_pidx)])
+                    else:
+                        for pi in self.a_pidx:
+                            if ga[p] is not None: self.d_params[pi].add_(ga[p])
+                            p += 1
+            del oa, ga
+            return dict(kb=kb, kp=kp, eb=eb, ga_fwd=ga_fwd, ga_bwd=ga_bwd, gb_fwd=gb_fwd, gb_bwd=gb_bwd,
+                        v0k_buf=v0k_buf, dv0k_buf=dv0k_buf, kv_toks=kv_toks)
 
-        ga_fwd = torch.cuda.CUDAGraph()
-        gb_fwd = torch.cuda.CUDAGraph()
-        gb_bwd = torch.cuda.CUDAGraph()
-        ga_bwd = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(ga_fwd, pool=self.pool, stream=s):
-            with ac():
-                oa = fn_a(xk_l, sk_l, phk_l, on_s, lift_l, xak_l, hm_s)
-            with torch.no_grad():
-                sb["y_in"][:kp].copy_(oa[0]); sb["h_m"][:kp].copy_(oa[1])
-                sb["z_idx"][:kp].copy_(oa[2]); sb["z_val"][:kp].copy_(oa[3])
-                sb["hnk"][:kp].copy_(oa[4]); sb["xk_in"][:kp].copy_(oa[5])
-        with torch.cuda.graph(gb_fwd, pool=self.pool, stream=s):
-            with ac():
-                ob = fn_b(
-                    xk_bl, sk_bl, phk_bl, on_s, back_l, got_l, gd_s, y_l, hm_l, hnk_l, xkin_l,
-                    lift_bl, ck_s, sees_s, wi_s, wj_s, ww_s, tlim_s, bounds_s, wj32_s, ww32_s, back2d_s, v0k_l,
-                    *kv_u_det, *kv_toks, *kv_bids, *midk_l,
-                )
-            with torch.no_grad():
-                sb["new"][:kp].copy_(ob[0]); sb["hk"][:kp].copy_(ob[1]); sb["sk_stop"][:kp].copy_(ob[2])
-                sb["counts"].copy_(ob[3]); sb["counts_sum"].add_(ob[3])
-                sb["sk_out"][:kp].copy_(ob[4]); sb["phk_out"][:kp].copy_(ob[5]); sb["xn"][:kp].copy_(ob[6])
-                for i in range(n_mid):
-                    sb["midk_out"][i][:kp].copy_(ob[7 + i])
-        with torch.cuda.graph(gb_bwd, pool=self.pool, stream=s):
-            gb = torch.autograd.grad(ob, b_targets, b_gouts, allow_unused=True)
-            with torch.no_grad():
-                def _cp(dst, g):
-                    if g is not None: dst.copy_(g)
-                    else: dst.zero_()
-                _cp(sb["d_xk"][:kp], gb[0]); _cp(sb["d_sk"][:kp], gb[1]); _cp(sb["d_phk"][:kp], gb[2])
-                p = 3
-                for i in range(n_mid):
-                    _cp(sb["d_midk"][i][:kp], gb[p]); p += 1
-                _cp(sb["d_got_mem"][:kp], gb[p]); p += 1
-                _cp(sb["g_y"][:kp], gb[p]); _cp(sb["g_hm"][:kp], gb[p + 1])
-                _cp(sb["g_hnk"][:kp], gb[p + 2]); _cp(sb["g_xk_in"][:kp], gb[p + 3]); p += 4
-                if gb[p] is not None: sb["d_lift"].add_(gb[p])
-                p += 1
-                if gb[p] is not None: dv0k_buf.add_(gb[p])
-                p += 1
-                p += n_loop  # kv_toks: dkv_u already accumulated in-place via slm::rows_sdpa_idx_shared_bwd
-                if USE_FOREACH:
-                    _foreach_add_grouped([self.d_params[pi] for pi in self.b_pidx], gb[p:p + len(self.b_pidx)])
-                else:
-                    for pi in self.b_pidx:
-                        if gb[p] is not None: self.d_params[pi].add_(gb[p])
-                        p += 1
-        del ob, gb
-        with torch.cuda.graph(ga_bwd, pool=self.pool, stream=s):
-            ga = torch.autograd.grad([oa[0], oa[1], oa[3], oa[4], oa[5]], a_targets, a_gouts, allow_unused=True)
-            with torch.no_grad():
-                if ga[0] is not None: sb["d_xk"][:kp].add_(ga[0])
-                if ga[1] is not None: sb["d_sk"][:kp].add_(ga[1])
-                if ga[2] is not None: sb["d_phk"][:kp].add_(ga[2])
-                if ga[3] is not None: sb["d_lift"].add_(ga[3])
-                if ga[4] is not None: sb["d_xak"][:kp].add_(ga[4])
-                p = 5
-                if USE_FOREACH:
-                    _foreach_add_grouped([self.d_params[pi] for pi in self.a_pidx], ga[p:p + len(self.a_pidx)])
-                else:
-                    for pi in self.a_pidx:
-                        if ga[p] is not None: self.d_params[pi].add_(ga[p])
-                        p += 1
-        del oa, ga
-
-        bkt = dict(kb=kb, kp=kp, eb=eb, ga_fwd=ga_fwd, ga_bwd=ga_bwd, gb_fwd=gb_fwd, gb_bwd=gb_bwd,
-                   v0k_buf=v0k_buf, dv0k_buf=dv0k_buf, kv_toks=kv_toks)
+        bkt = None
+        for attempt in range(2):
+            try:
+                bkt = _warmup_and_capture(self._capture_stream)
+                break
+            except RuntimeError as exc:
+                msg = str(exc)
+                if not any(tok in msg for tok in ("CUBLAS", "cublas", "Capture", "capture")):
+                    raise
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                self._capture_stream = torch.cuda.Stream()
+                if attempt == 1:
+                    print(f"WARNING [beyond_cg]: capture failed for kb={kb} u_cap={self.u_cap} ({msg.splitlines()[0][:140]}); falling back to eager", flush=True)
+                    return None
         self.buckets[key] = bkt
         return bkt
 
@@ -2336,6 +2356,10 @@ def try_beyond_pre_cg(model, x, rows, start, cis, seen, sets, feeds, place, thou
     pool_obj, bkt = _get_or_capture_pre_bucket(
         model, kb, U, xk, sk, phk, midk, lift, ck, v0k, kv_u_list, back_2d, laid_flat.dtype,
     )
+    if bkt is None:
+        if _fp._ACTIVE is not None:
+            _fp.note("beyond_pre_cg", "fallback", reason="capture_error", K=K, U=U, bucket=kb)
+        return None
     if _fp._ACTIVE is not None:
         cg_st = "grew" if (prev_ucap > 0 and pool_obj.u_cap > prev_ucap) else ("replay" if (had_bkt and pool_obj.gen == prev_gen) else "capture")
         _fp.note("beyond_pre_cg", cg_st, K=K, E=len(wi), U=U, bucket=kb, u_cap=pool_obj.u_cap)
@@ -2743,6 +2767,10 @@ def try_pre_loop_rows_tail_cg(model, x, h, stop, active, b, t, start_r, D, tie, 
     pool_obj, bkt = _get_or_capture_pre_bucket(
         model, kb, U, xk, sk, phk, midk, lifts[0], ck, v0k, [kv0_all[0], *wins_rest], back_2d, laid_flat.dtype,
     )
+    if bkt is None:
+        if _fp._ACTIVE is not None:
+            _fp.note("rows_tail_cg", "fallback", reason="capture_error", K=K, U=U, bucket=kb)
+        return None
     if _fp._ACTIVE is not None:
         cg_st = "grew" if (prev_ucap > 0 and pool_obj.u_cap > prev_ucap) else ("replay" if (had_bkt and pool_obj.gen == prev_gen) else "capture")
         _fp.note("rows_tail_cg", cg_st, K=K, E=len(wi), U=U, bucket=kb, u_cap=pool_obj.u_cap)
