@@ -488,7 +488,12 @@ class Block(nn.Module):
 
     def mlp(self, x):
         """The MLP of `finish`, with its residual: x is the state after the attention's projection was added."""
-        return x + self.out(self.act(self.fc(self.n2(x))))
+        xn = self.n2(x)
+        if CHUNK_MLP and self.act is relu2:
+            mk = _mlp_kernels()
+            if mk is not None and mk.can_chunk_relu2_mlp(xn, self.fc.weight):
+                return x + mk.relu2_mlp_chunked(xn, self.fc.weight, self.out.weight)
+        return x + self.out(self.act(self.fc(xn)))
 
     def _qkva_weight(self):
         """Cached `[qkv.weight; agate.weight]` for single-GEMM `Block.step` decode (stamped on weight versions)."""

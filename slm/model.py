@@ -122,6 +122,13 @@ def _step_kernels():
     return _STEP_KERNELS or None
 
 
+def _low_dtype(t: torch.Tensor) -> torch.dtype:
+    """Return bfloat16 under CUDA bf16 autocast (storage-only; math stays fp32 via `wide()`), else `t.dtype`."""
+    if t.is_cuda and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16:
+        return torch.bfloat16
+    return t.dtype
+
+
 @dataclass
 class Config:
     vocab: int = VOCAB
@@ -447,6 +454,10 @@ class SLM(DecodeMixin, nn.Module):
             seeded = [torch.Generator().manual_seed(k) for k in range(c.slots)]  # a slot is the same however many there are
             self.register_buffer("order", torch.stack([torch.arange(c.d)] + [torch.randperm(c.d, generator=g) for g in seeded[1:]]))
             self.register_buffer("flip", torch.stack([torch.ones(c.d)] + [torch.randint(0, 2, (c.d,), generator=g) * 2.0 - 1 for g in seeded[1:]]))
+            inv_order = torch.stack([self.order[k].argsort() for k in range(c.slots)])
+            inv_flip = torch.stack([self.flip[k][inv_order[k]] for k in range(c.slots)])
+            self.register_buffer("_inv_order", inv_order, persistent=False)
+            self.register_buffer("_inv_flip", inv_flip, persistent=False)
         if c.feed:
             self.says = nn.Linear(c.d, c.slots + bool(c.point))  # does slot k of this pass hold a thought? and, last, does the pass point?
             self.fed = nn.Parameter(torch.zeros(c.slots, c.d))   # how strongly each unit takes a thought read back; starts at nothing
@@ -743,7 +754,7 @@ class SLM(DecodeMixin, nn.Module):
     quick_coda_packed = quick_coda_packed_ckpt = quick_coda_packed_eval = None
     coda_packed = True
     coda_ckpt = True        # activation-checkpoint `_coda_rows` (and multi-block `_coda_kv`) during training (+0 weights, exact parity)
-    coda_row_chunk = 24576  # max rows per `_coda_rows` slice (rows are independent given held `kvs`; caps fresh-init 8-pass bursts)
+    coda_row_chunk = 8192   # max rows per `_coda_rows` slice (rows are independent given held `kvs`; caps fresh-init 8-pass bursts)
     quiet_halt_chunk = 4096 # max tokens per `_quiet_halt` slice in `slm.objectives` (avoids (R, K, d) stack/fp32 temp spike)
 
     def _coda(self, x, cis, bm=None):
@@ -863,7 +874,7 @@ class SLM(DecodeMixin, nn.Module):
             k, v = torch.cat((before, fin, own.unflatten(2, (n, C)).to(fin.dtype)), 3).transpose(1, 2).flatten(0, 1).chunk(2, -1)  # (B * n, g, 3C, hd)
             att = F.scaled_dot_product_attention(q.unflatten(2, (n, C)).transpose(1, 2).flatten(0, 1), k.to(q.dtype), v.to(q.dtype), attn_mask=see,
                                                  enable_gqa=blk.g != blk.h)  # (B * n, h, C, hd)
-            u = blk.finish(u, att.unflatten(0, (B, n)).transpose(1, 2).flatten(2, 3), gate)
+            u = blk.finish(u, att.unflatten(0, (B, n)).transpose(1, 2).flatten(2, 3), gate, chunk_mlp=True)
         return u
 
     _sees = {}  # `_coda_see`'s masks, kept a shape each: (B, n, C, device) -> (B * n, 1, C, 3C). They depend on nothing else
@@ -972,7 +983,7 @@ class SLM(DecodeMixin, nn.Module):
             k, v = torch.cat((win, mine), 1).transpose(1, 2).chunk(2, -1)  # (G, g, 2C + M, hd)
             qq = q.new_zeros(G, M, *q.shape[1::2]).index_put((grp, slot), q[0].transpose(0, 1)).transpose(1, 2)  # (G, h, M, hd)
             att = F.scaled_dot_product_attention(qq, k, v, attn_mask=see, enable_gqa=blk.g != blk.h).transpose(1, 2)[grp, slot]  # (K, h, hd)
-            us = blk.finish(us[:, None], att[:, :, None], None if gate is None else gate[0].transpose(0, 1)[:, :, None])[:, 0]
+            us = blk.finish(us[:, None], att[:, :, None], None if gate is None else gate[0].transpose(0, 1)[:, :, None], chunk_mlp=True)[:, 0]
         return torch.empty_like(us).index_copy(0, order, us)
 
     def _coda_rows_run_eval(self, u, kvs, ci, order, grp, slot, gb, at, tq):
@@ -991,12 +1002,12 @@ class SLM(DecodeMixin, nn.Module):
         for blk, kv in zip(self.coda, kvs):
             q, new, gate = blk.qkv_gate(us[None], ci)
             att = ts_k.coda_sdpa_packed(q[0].transpose(0, 1), new[0].transpose(0, 1), kv, C, at, bounds)
-            us = blk.finish(us[:, None], att[:, :, None], None if gate is None else gate[0].transpose(0, 1)[:, :, None])[:, 0]
+            us = blk.finish(us[:, None], att[:, :, None], None if gate is None else gate[0].transpose(0, 1)[:, :, None], chunk_mlp=True)[:, 0]
         return torch.empty_like(us).index_copy(0, order, us)
 
     def _coda_rows_packed_ckpt(self, u, kvs, cis, b, t):
-        """Activation-checkpointed `_coda_rows_packed`: runs index prep once and checkpoints each coda block
-        (`use_reentrant=False`) so forward saves no MLP/QKV activations and backward materializes at most 1 coda block."""
+        """Activation-checkpointed `_coda_rows_packed`: runs index prep once and checkpoints the coda block stack
+        as one segment per `<= coda_row_chunk` slice (`use_reentrant=False`, `chunk_mlp=True`), saving `us` once instead of per block."""
         (B, _, T, _), C = kvs[0].shape, self.c.chunk
         ts_k = _thin_sdpa_kernels()
         order = (b * T + t).argsort()
@@ -1004,12 +1015,13 @@ class SLM(DecodeMixin, nn.Module):
         at, bounds = ts_k.prepare_thin_sdpa_index(bs, ts_pos, B, T, C)
         us = u[order]
         ci = cis[ts_pos]
-        for blk, kv in zip(self.coda, kvs):
-            def _one(us_, kv_, ci_, at_, bounds_, _blk=blk):
-                q, new, gate = _blk.qkv_gate(us_[None], ci_)
+        def _all(us_, ci_, at_, bounds_, *kvs_):
+            for blk, kv_ in zip(self.coda, kvs_):
+                q, new, gate = blk.qkv_gate(us_[None], ci_)
                 att = ts_k.coda_sdpa_packed(q[0].transpose(0, 1), new[0].transpose(0, 1), kv_, C, at_, bounds_)
-                return _blk.finish(us_[:, None], att[:, :, None], None if gate is None else gate[0].transpose(0, 1)[:, :, None])[:, 0]
-            us = _grad_ckpt(_one, us, kv, ci, at, bounds, use_reentrant=False)
+                us_ = blk.finish(us_[:, None], att[:, :, None], None if gate is None else gate[0].transpose(0, 1)[:, :, None], chunk_mlp=True)[:, 0]
+            return us_
+        us = _grad_ckpt(_all, us, ci, at, bounds, *kvs, use_reentrant=False)
         return torch.empty_like(us).index_copy(0, order, us)
 
     def _coda_rows_packed_eval(self, u, kvs, cis, b, t):
@@ -1291,7 +1303,7 @@ class SLM(DecodeMixin, nn.Module):
             if sk is not None:
                 return sk.simple_hc_write_step(raw_w, delta, None, self.mhc_out, self.c.lane_k, first=True).to(h_new.dtype)
         g_w = self._mhc_gw(wide(raw_w))
-        return (g_w[:, :, None] * wide(delta)[:, None, :] * wide(self.mhc_out)).to(h_new.dtype)
+        return (g_w[:, :, None] * wide(delta)[:, None, :] * wide(self.mhc_out)).to(_low_dtype(h_new))
 
     def _mhc_write_2d(self, h_new, delta, s, use_bmm=True, on=None):
         """N325 (mHC/xHC/SimpleHC): flat 2D norm-bounded update of private lanes s (N, S, d) from delta (N, d).
@@ -1481,7 +1493,8 @@ class SLM(DecodeMixin, nn.Module):
 
     def _phist_entry(self, h_norm):
         """Pack pre-normed state `h_norm` (..., d) with its cached key `ares_k(h_norm)` (..., R) -> (..., d + R)."""
-        return torch.cat((h_norm, self.ares_k(h_norm).to(h_norm.dtype)), dim=-1)
+        dt = _low_dtype(h_norm)
+        return torch.cat((h_norm.to(dt), self.ares_k(h_norm).to(dt)), dim=-1)
 
     def _infiloop_merge(self, prev_h, prev_l, h_new):
         """InfiLoop exact O(d) online-softmax merge of previous decayed summary `(prev_h, prev_l)` with new state `h_new`.
@@ -1497,7 +1510,8 @@ class SLM(DecodeMixin, nn.Module):
             (1.0 - w_new)[..., None] * wide(prev_h).unflatten(-1, (nh, dh))
             + w_new[..., None] * wide(h_new).unflatten(-1, (nh, dh))
         ).flatten(-2)
-        return torch.cat((h_mix.to(h_new.dtype), l_new.to(h_new.dtype)), dim=-1)[..., None, :]
+        dt = _low_dtype(h_new)
+        return torch.cat((h_mix.to(dt), l_new.to(dt)), dim=-1)[..., None, :]
 
     def _phist_init(self, x_pre, h0, delta0=None):
         """Build initial pass-history tensor from `x_pre` and pass-0 output `h0` (or `delta0` under `loopback`)."""
@@ -1807,6 +1821,47 @@ class SLM(DecodeMixin, nn.Module):
         """States (..., d) as slot k reads them: score the result against the token table."""
         return h if k == 0 else h[..., self.order[k]] * self.flip[k]
 
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
+        if self.c.slots > 1 and hasattr(self, "order") and hasattr(self, "_inv_order"):
+            inv_order = torch.stack([self.order[k].argsort() for k in range(self.c.slots)])
+            inv_flip = torch.stack([self.flip[k][inv_order[k]] for k in range(self.c.slots)])
+            self._inv_order.copy_(inv_order)
+            self._inv_flip.copy_(inv_flip)
+
+    def _feed_lookup(self, given, has, feeds, out_dtype, shared_feeds=None):
+        """Look up thought slot embeddings for `given (..., slots)` masked by `has (..., slots)` -> `(..., d)`.
+        When `feeds` is the raw input table `Tensor` (`table(read=True)`), permutes/flips/scales only the looked-up rows
+        instead of materializing `slots` full `(V, d)` tables (~182 MiB saved per task step, bit-exact)."""
+        c = self.c
+        if isinstance(feeds, torch.Tensor):
+            read = feeds
+            back = None
+            for k in range(c.slots):
+                tok_k = given[..., k].clamp(min=0)
+                w_k = has[..., k]
+                if shared_feeds is not None:
+                    e = self.mem.bag(tok_k.reshape(-1, 1), read, w_k.reshape(-1, 1).to(read.dtype), shared_feeds).view(*tok_k.shape, -1)
+                else:
+                    e = F.embedding(tok_k, read) * w_k[..., None]
+                if k == 0:
+                    term = e * self.fed[0]
+                else:
+                    term = e.index_select(-1, self._inv_order[k]) * (self._inv_flip[k] * self.fed[k])
+                back = term if back is None else back + term
+            return back.to(out_dtype)
+        if shared_feeds is not None:
+            return sum(
+                self.mem.bag(
+                    given[..., k].clamp(min=0).reshape(-1, 1),
+                    feeds[k],
+                    has[..., k].reshape(-1, 1).to(feeds[k].dtype),
+                    shared_feeds[k],
+                ).view(*given.shape[:-1], -1)
+                for k in range(c.slots)
+            ).to(out_dtype)
+        return sum(F.embedding(given[..., k].clamp(min=0), feeds[k]) * has[..., k, None] for k in range(c.slots)).to(out_dtype)
+
     def feeds(self):
         """A table per slot: each token as the next pass reads it back from that slot, which is its
         input vector laid where the slot reads and scaled by `fed`. Outside training it is kept, as
@@ -1841,7 +1896,7 @@ class SLM(DecodeMixin, nn.Module):
             has = (g[..., :c.slots] > 0).cumprod(-1).bool() & on[..., None]
             if not torch.is_grad_enabled() and h.shape[0] <= 256 and h.shape[1] == 1:
                 # Zero-sync batched fast path (eliminates up to 5 GPU->CPU syncs & runs all slots in ONE matmul!)
-                feeds = feeds or self.feeds()
+                feeds = feeds if feeds is not None else self.feeds()
                 if c.slots == 1:
                     toks_all = F.linear(h, table).argmax(-1).unsqueeze(0)
                 else:
@@ -1871,8 +1926,8 @@ class SLM(DecodeMixin, nn.Module):
         has = (given >= 0) & on[..., None]
         if said is not None:
             said.append(torch.where(has, given, -1))
-        feeds = feeds or self.feeds()  # given thoughts take no data-dependent step: training never waits for the GPU here
-        return sum(F.embedding(given[..., k].clamp(min=0), feeds[k]) * has[..., k, None] for k in range(c.slots)).to(h.dtype)
+        feeds = feeds if feeds is not None else self.feeds()  # given thoughts take no data-dependent step: training never waits for the GPU here
+        return self._feed_lookup(given, has, feeds, h.dtype)
 
     @staticmethod
     def _place_cs(place):
@@ -1925,13 +1980,7 @@ class SLM(DecodeMixin, nn.Module):
         own (K,) bool, U2(b): these rows read back the model's own argmax thought and place straight-through (`_own_rows`)."""
         c, o = self.c, on[b, t]
         has = (given >= 0) & o[:, None]
-        if shared_feeds is not None:
-            back = sum(
-                self.mem.bag(given[:, k].clamp(min=0)[:, None], feeds[k], has[:, k, None].to(feeds[k].dtype), shared_feeds[k])
-                for k in range(c.slots)
-            ).to(h.dtype)
-        else:
-            back = sum(F.embedding(given[:, k].clamp(min=0), feeds[k]) * has[:, k, None] for k in range(c.slots)).to(h.dtype)
+        back = self._feed_lookup(given, has, feeds, h.dtype, shared_feeds=shared_feeds)
         if aim is not None:
             got = self._span_read(place, b, aim[:, 0].clamp(min=0), aim[:, 1].clamp(min=0), place_cs, t=t)
             back = back + (got * ((aim[:, 0] >= 0) & o)[:, None]).to(h.dtype)
@@ -2605,12 +2654,20 @@ class SLM(DecodeMixin, nn.Module):
             once = fed_next(idx)
         cut, passes, records = stop_cut(thr, dev), 0, []
         xs = [] if deep and ran is None and (c.coda or c.halt_delta) else None  # with a coda or halt_delta, every pass's states before the norm
-        feeds = self.feeds() if c.feed and reads else None
-        shared_feeds = (
-            tuple(self.mem.shared(f) for f in feeds)
-            if (deep and feeds is not None and self.mem.one_back and torch.is_grad_enabled() and all(f.requires_grad for f in feeds))
-            else None
-        )
+        if c.feed and reads:
+            if deep and selfed is None and fed is not None:
+                feeds = self.table(read=True)
+                shared_feeds = self.mem.shared(feeds) if (self.mem.one_back and torch.is_grad_enabled() and feeds.requires_grad) else None
+            else:
+                feeds = self.feeds()
+                shared_feeds = (
+                    tuple(self.mem.shared(f) for f in feeds)
+                    if (deep and self.mem.one_back and torch.is_grad_enabled() and all(f.requires_grad for f in feeds))
+                    else None
+                )
+        else:
+            feeds = None
+            shared_feeds = None
         # With `fed`, what a pass reads back is added at the rows that have something; the weights that make it (`fed`, `aimed`)
         # get their gradient there. Read back everywhere, they got a gradient (of zero, where nothing was read back) as soon as
         # one pass after the first ran: that pass reads the states the reading back added to. A zero added to the later passes'
@@ -2742,6 +2799,17 @@ class SLM(DecodeMixin, nn.Module):
                         h = thin_xh[1].index_put((thin_xh[7], thin_xh[8]), thin_xh[4])
                         thin_xh = None
                     x, h, stop, lanes, mid, phist, kv_mid = self._thin_go(x, h, stop, lift, cis, on, thin, spots, seen, shared, sets, load_at, thin_sets, near, deep, xa, lanes, v0, mid, phist, hm, kv_mid, v0_k=v0_k)
+            elif r > 0 and deep and c.n_loop >= 3 and c.mem_pre_loop and near is None and torch.is_grad_enabled() and not torch.compiler.is_compiling():
+                mid = self._mid_dense(mid)
+                dl = self._lanes_dense(lanes, B, T) if lanes is not None else None
+                dp = self._phist_dense(phist, B, T) if phist is not None else None
+                x, h, stop, dl, dp, mid, kv_mid = self._dense_pass_pre_loop_ckpt(
+                    x, xa, dl, dp, mid, lift, on, cis, seen, shared, sets, load_at, v0, hm, stop, loop_fn, n, C, dev
+                )
+                if dl is not None:
+                    lanes = ("dense", dl)
+                if dp is not None:
+                    phist = ("dense", dp)
             else:
                 mid = self._mid_dense(mid)
                 x_prev = x
@@ -2902,7 +2970,7 @@ class SLM(DecodeMixin, nn.Module):
                             has_sets=isinstance(sets, Loaded),
                             sets=(isinstance(sets, Loaded) and sets.shared is not None),
                             sets_grad=(isinstance(sets, Loaded) and bool(sets.compact.requires_grad)),
-                            feeds=0 if shared_feeds is None else len(shared_feeds),
+                            feeds=0 if shared_feeds is None else (1 if isinstance(feeds, torch.Tensor) else len(shared_feeds)),
                         )
                     if c.near and overlay:  # ... and, inside the chunk, what its tokens so far would write (`Overlay.inside`)
                         if backs is not None:  # (the writes' own reads, `Overlay.written_back`)
@@ -3903,8 +3971,10 @@ class SLM(DecodeMixin, nn.Module):
     kv_half = True     # store inference `Window` KV cache in bf16 on CUDA (2x less VRAM & SDPA BW, exact fp64/CPU)
     sparse_mid = False # optional sparse `loop[1:]` KV overlay (another 2.1x less VRAM for huge B>=128 evals)
 
-    def _thin_blocks(self, x, lift, cis, on, b, t, v0=None, mid=None, kv_mid=None, kv_k=None, kv_shared=None, v0_k=None):
+    def _thin_blocks(self, x, lift, cis, on, b, t, v0=None, mid=None, kv_mid=None, kv_k=None, kv_shared=None, v0_k=None, bk_m=None):
         """Run `blocks_rows` (with `thin_mlp`) or `blocks` alone (no `_thin_query`), returning `yk` (or `(yk, ...)`)."""
+        if bk_m is not None:
+            x = x.index_put((b, t), bk_m.to(x.dtype))
         use_kvm = self.thin_mlp and kv_mid is not None and mid is not None
         out_b = self.blocks_rows(x, lift, cis, b, t, on, v0=v0, mid=mid, kv_mid=kv_mid if use_kvm else None, sorted_unique=True, kv_k=kv_k if use_kvm else None, kv_shared=kv_shared if use_kvm else None, v0_k=v0_k if use_kvm else None) if self.thin_mlp else self.blocks(x, lift, on, cis, v0=v0, mid=mid)
         if mid is not None:
@@ -3916,10 +3986,11 @@ class SLM(DecodeMixin, nn.Module):
             return yk, new_mid
         return out_b if self.thin_mlp else out_b[b, t]
 
-    def _thin_blocks_ckpt(self, x, lift, cis, on, b, t, v0=None, mid=None, kv_mid=None, kv_k=None, kv_shared=None, v0_k=None):
+    def _thin_blocks_ckpt(self, x, lift, cis, on, b, t, v0=None, mid=None, kv_mid=None, kv_k=None, kv_shared=None, v0_k=None, bk_m=None):
         """Compiled-safe activation-checkpointed `_thin_blocks` for `n_loop >= 3` thin passes (r >= 1)."""
         has_v0 = v0 is not None
         has_v0k = v0_k is not None
+        has_bkm = bk_m is not None
         n_mid = 0 if mid is None else len(mid)
         n_kv = 0 if kv_mid is None else len(kv_mid)
         has_kvk = kv_k is not None
@@ -3933,6 +4004,9 @@ class SLM(DecodeMixin, nn.Module):
                 p += 1
             if has_v0k:
                 ew["v0_k"] = extra[p]
+                p += 1
+            if has_bkm:
+                ew["bk_m"] = extra[p]
                 p += 1
             if n_mid:
                 ew["mid"] = list(extra[p:p + n_mid])
@@ -3950,6 +4024,7 @@ class SLM(DecodeMixin, nn.Module):
         extra = (
             ((v0,) if has_v0 else ())
             + ((v0_k,) if has_v0k else ())
+            + ((bk_m,) if has_bkm else ())
             + (tuple(mid) if n_mid else ())
             + (tuple(kv_mid) if n_kv else ())
             + (tuple(kv_k) if has_kvk else ())
@@ -3991,9 +4066,9 @@ class SLM(DecodeMixin, nn.Module):
         yk_in = bk + lift
         hk_m, q, z = self._thin_query(yk_in)
         got, counts = self._thin_mem_read(yk_in, hk_m, q, z, b, onk, own, laid, compact, pk, pl, (), shared, shared_sets=shared_sets)
-        begin_m = base_p0.index_put((b, t), (bk + torch.where(onk, got, 0).to(xk.dtype)).to(base_p0.dtype))
+        bk_m = (bk + torch.where(onk, got, 0).to(xk.dtype)).to(base_p0.dtype)
         bfn = self._thin_blocks_ckpt if _ckpt else self._thin_blocks
-        out_b = bfn(begin_m, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k)
+        out_b = bfn(base_p0, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k, bk_m=bk_m)
         yk = out_b[0] if mid is not None else out_b
         cand = yk
         if self.c.step_gate:
@@ -4024,9 +4099,9 @@ class SLM(DecodeMixin, nn.Module):
             yk_in = bk + lift
             hk_m, q, z = self._thin_query(yk_in)
             got, counts = self._thin_mem_read(yk_in, hk_m, q, z, b, onk, own, laid, compact, pk, pl, (), shared, shared_sets=shared_sets)
-            begin_m = begin.index_put((b, t), bk + torch.where(onk, got, 0).to(x.dtype))
+            bk_m = bk + torch.where(onk, got, 0).to(x.dtype)
             bfn = self._thin_blocks_ckpt if _ckpt else self._thin_blocks
-            out_b = bfn(begin_m, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k)
+            out_b = bfn(begin, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k, bk_m=bk_m)
             yk = out_b[0] if mid is not None else out_b
             out_r = self._thin_finish(x, h, stop, yk, counts, b, t, onk, bk=bk, lk=lk, hnk=hnk, gd=gd, ph=ph)
             return (*out_r, *out_b[1:]) if mid is not None else out_r
@@ -4058,9 +4133,9 @@ class SLM(DecodeMixin, nn.Module):
             yk_in = bk + lift
             hk_m, q, z = self._thin_query(yk_in)
             got, counts = self._thin_mem_read(yk_in, hk_m, q, z, b, onk, own, laid, compact, pk, pl, (), shared, shared_sets=shared_sets)
-            beg_m = beg.index_put((b, t), bk + torch.where(onk, got, 0).to(x.dtype))
+            bk_m = bk + torch.where(onk, got, 0).to(x.dtype)
             bfn = self._thin_blocks_ckpt if _ckpt else self._thin_blocks
-            out_b = bfn(beg_m, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k)
+            out_b = bfn(beg, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k, bk_m=bk_m)
             yk = out_b[0] if mid is not None else out_b
             out_r = self._thin_finish(x, h, stop, yk, counts, b, t, onk, gd=gd)
             return (*out_r, *out_b[1:]) if mid is not None else out_r
@@ -4218,12 +4293,12 @@ class SLM(DecodeMixin, nn.Module):
             self._reads.append(counts)
         return gate
 
-    def _read_gate_parts(self, y, on=None, h=None):
+    def _read_gate_parts(self, y, on=None, h=None, force_counts=False):
         """`_read_gate` with the loss's numbers returned, not recorded: for a compiled step (`_rows_step`, gated), which keeps
         no list. -> the gate (..., 1), and with gradients (sum of read probabilities, reads, tokens running), else None."""
         g = self.reads(self.mem.norm(y.to(self.mem.q.weight.dtype)) if h is None else h)
         shut = (g > 0).to(y.dtype)
-        if not torch.is_grad_enabled():
+        if not (torch.is_grad_enabled() or force_counts):
             return shut, None
         p = torch.sigmoid(wide(g))  # (in 32 bits, as `halt` and `says` take theirs: in 16 a logit of 6.5 was a probability of 1, with no gradient)
         w = torch.ones_like(p) if on is None else on.to(p.dtype)
@@ -4268,13 +4343,7 @@ class SLM(DecodeMixin, nn.Module):
             xn = new
             if feeds is not None:
                 has = (given >= 0) & went[:, None]
-                if shared_feeds is not None:
-                    back = sum(
-                        self.mem.bag(given[:, k].clamp(min=0)[:, None], feeds[k], has[:, k, None].to(feeds[k].dtype), shared_feeds[k])
-                        for k in range(self.c.slots)
-                    ).to(hk.dtype)
-                else:
-                    back = sum(F.embedding(given[:, k].clamp(min=0), feeds[k]) * has[:, k, None] for k in range(self.c.slots)).to(hk.dtype)
+                back = self._feed_lookup(given, has, feeds, hk.dtype, shared_feeds=shared_feeds)
                 if aim is not None:
                     at = aim.clamp(min=0)
                     got_a = self._span_read(place, b, at[:, 0], at[:, 1], place_cs, t=t)
@@ -4750,7 +4819,7 @@ class SLM(DecodeMixin, nn.Module):
                         and self.quick_rows_full is not None
                         and (sets is None or isinstance(sets, Loaded)) and isinstance(laid, torch.Tensor) and torch.is_grad_enabled())
         gdk_zero = b.new_zeros((K, 1), dtype=torch.bool) if (fused_beyond and c.gate_drop > 0 and c.step_gate) else None
-        fd_all = (feeds or self.feeds()) if (fused_beyond and c.feed) else None
+        fd_all = (feeds if feeds is not None else self.feeds()) if (fused_beyond and c.feed) else None
         if fused_beyond:
             _c0, _p0, _l0 = (sets.compact, *pairs) if isinstance(sets, Loaded) and pairs is not None else (None, None, None)
             self._mark_rows_invariant(laid, wins, sees, wi, wj, ww, inner, place, _c0, _p0, _l0, back_2d=back_2d)
@@ -4876,7 +4945,7 @@ class SLM(DecodeMixin, nn.Module):
             else:
                 xk_new = out_g
             if after is not None:  # (`_rows_after`: the same numbers to rounding)
-                fd = (feeds or self.feeds()) if c.feed and r < top - 1 else None
+                fd = (feeds if feeds is not None else self.feeds()) if c.feed and r < top - 1 else None
                 if (sk is not None or phk is not None) and self.quick_after_mhc is not None:
                     ma = (xk, xk_new, xk_in, on, sk, has(thoughts, r),
                           has(points, r) if c.point and fd is not None else None, place, b, fd)
@@ -5004,7 +5073,7 @@ class SLM(DecodeMixin, nn.Module):
         on = on & (given[:, 0] != -1)
         if feeds is not None:
             has = (given >= 0) & on[:, None]
-            back = sum(F.embedding(given[:, k].clamp(min=0), feeds[k]) * has[:, k, None] for k in range(self.c.slots)).to(h.dtype)
+            back = self._feed_lookup(given, has, feeds, h.dtype)
             if aim is not None:
                 at = aim.clamp(min=0)
                 got = self._span_read(place, b, at[:, 0], at[:, 1], place_cs, t=t)
@@ -5114,6 +5183,147 @@ class SLM(DecodeMixin, nn.Module):
             return self.loop_blocks(yx_, ox_, cx_, **ew)
         extra = ((v0,) if has_v0 else ()) + (tuple(mid) if has_mid else ())
         return _grad_ckpt(_inner, y, on, cis, *extra, use_reentrant=False)
+
+    def _dense_pass_pre_loop_ckpt(self, x, xa, dl, dp, mid, lift, on, cis, seen, shared, sets, load_at, v0, hm, stop, loop_fn, n, C, dev):
+        """Activation-checkpointed full dense pass `r >= 1` for `mem_pre_loop=True, near=None, n_loop >= 3`.
+        Only hit on high-active (>50%) burst passes (fresh-init steps ~1..50); checkpoints mHC/phist/mem/loop/step_gate
+        as one segment so burst VRAM drops from ~16 GB to ~8 GB with 0% steady-state overhead."""
+        c = self.c
+        B, T = x.shape[0], x.shape[1]
+        has_xa = xa is not None
+        has_dl = dl is not None
+        has_dp = dp is not None
+        n_mid = 0 if mid is None else len(mid)
+        has_v0 = v0 is not None
+        gd = None if (not c.step_gate or self._u1_gdrop is None) else self._u1_gdrop[..., None]
+        has_gd = gd is not None
+        has_shared = shared is not None
+        if sets is None:
+            sets_kind = None
+        elif isinstance(sets, Loaded):
+            sets_kind = "loaded_sh" if sets.shared is not None else "loaded"
+        else:
+            sets_kind = "dense"
+        want_counts = bool(c.mem_gate and self._reads is not None)
+        want_mid_out = bool(c.loop_mid_kv and len(self.loop) > 1)
+        bm_l = block_mask_2chunk(T, C, dev) if (loop_fn is self.quick_loop or loop_fn is self.quick_loop_sets) else None
+        fold = lambda t_: t_.unflatten(1, (n, C))
+
+        def _inner(x_, lift_, on_, cis_, stop_, *extra):
+            p = 0
+            xa_ = extra[p] if has_xa else None
+            if has_xa: p += 1
+            dl_ = extra[p] if has_dl else None
+            if has_dl: p += 1
+            dp_ = extra[p] if has_dp else None
+            if has_dp: p += 1
+            mid_ = list(extra[p:p + n_mid]) if n_mid else None
+            p += n_mid
+            v0_ = extra[p] if has_v0 else None
+            if has_v0: p += 1
+            gd_ = extra[p] if has_gd else None
+            if has_gd: p += 1
+            seen_arg_ = extra[p]
+            p += 1
+            sets_arg_ = extra[p] if sets_kind is not None else None
+
+            x_prev = x_
+            begin = x_ if xa_ is None else x_ + xa_
+            hn_in = self.norm(x_) if (dl_ is not None or dp_ is not None or c.step_gate) else None
+            if dl_ is not None:
+                begin = begin + torch.where(on_, self._mhc_read(hn_in, dl_), 0)
+            if dp_ is not None:
+                begin = begin + torch.where(on_, self._ares_read(hn_in, dp_, hm), 0)
+            y_in = begin + lift_
+            h_m, q, z = self.mem.query_heads(y_in) if self.mem.read_h > 1 else self.mem.query(y_in)
+            z = self.mem.each(z, fold)
+            sh_use = (seen_arg_, shared[1]) if has_shared else None
+            seen_use = seen if has_shared else seen_arg_
+            if sets_kind == "loaded_sh":
+                sets_use = sets.with_shared((sets_arg_, sets.shared[1]))
+            elif sets_kind == "loaded":
+                sets_use = sets.with_compact(sets_arg_)
+            else:
+                sets_use = sets_arg_
+            if self.mem.read_h > 1:
+                if self._skip_zero_seen and n == 1 and sets_use is not None:
+                    parts = []
+                else:
+                    parts = [self.mem.recall_heads(z, seen_use, sh_use, skip_first=self._skip_zero_seen)]
+                if sets_use is not None:
+                    if isinstance(sets_use, Loaded):
+                        parts.append(sets_use.loaded_heads(self.mem, z, n))
+                    else:
+                        parts.append(torch.stack([self._loaded(self.mem.each(z, lambda t_: t_[..., hi, :]), sets_use, load_at, n) for hi in range(self.mem.read_h)], -2))
+                got = self.mem.out_heads(fold(q), parts)
+            else:
+                parts = [self.mem.recall(z, seen_use, sh_use)]
+                if sets_use is not None:
+                    parts.append(sets_use.loaded(self.mem, z, n) if isinstance(sets_use, Loaded) else self._loaded(z, sets_use, load_at, n))
+                got = self.mem.out(fold(q), parts)
+            counts = None
+            if c.mem_gate:
+                g_r, counts = self._read_gate_parts(y_in, on_, h=h_m, force_counts=want_counts)
+                got = got * g_r.unflatten(1, (n, C))
+            y_mem = y_in + torch.where(on_, got.flatten(1, 2), 0).to(y_in.dtype)
+            lkw = {} if v0_ is None else {"v0": v0_}
+            if mid_ is not None:
+                lkw["mid"] = mid_
+            if bm_l is not None:
+                lkw["bm"] = bm_l
+            out_l = loop_fn(y_mem, on_, cis_, **lkw)
+            if want_mid_out:
+                x_new, new_mid, new_kv_mid = out_l
+            else:
+                x_new, new_mid, new_kv_mid = out_l, None, None
+            if c.step_gate:
+                dx = x_new - x_
+                x_new = x_ + self._step_gate(hn_in, dx, gd_) * dx
+            x_out = torch.where(on_, x_new, x_)
+            h_out = self.norm(x_out)
+            stop_new = self._halt(h_out, x_out, x_prev)
+            stop_out = torch.where(on_[..., 0], stop_new, stop_) if c.halt_delta else stop_new
+            res = [x_out, h_out, stop_out]
+            if want_counts:
+                res.append(counts)
+            if dl_ is not None:
+                res.append(torch.where(on_[..., None], self._mhc_write(h_out, x_new - begin, dl_), dl_))
+            if dp_ is not None:
+                res.append(self._phist_push(dp_, h_out, on_, delta=(x_new - begin) if c.loopback else None))
+            if want_mid_out:
+                res.extend(new_mid)
+                res.extend(new_kv_mid)
+            return tuple(res)
+
+        extra = (
+            ((xa,) if has_xa else ())
+            + ((dl,) if has_dl else ())
+            + ((dp,) if has_dp else ())
+            + (tuple(mid) if n_mid else ())
+            + ((v0,) if has_v0 else ())
+            + ((gd,) if has_gd else ())
+            + ((shared[0],) if has_shared else (seen,))
+            + (() if sets_kind is None else ((sets.shared[0],) if sets_kind == "loaded_sh" else ((sets.compact,) if sets_kind == "loaded" else (sets,))))
+        )
+        out = _grad_ckpt(_inner, x, lift, on, cis, stop, *extra, use_reentrant=False)
+        x_out, h_out, stop_out = out[0], out[1], out[2]
+        idx = 3
+        if want_counts:
+            self._reads.append(out[idx])
+            idx += 1
+        dl_out = out[idx] if has_dl else None
+        if has_dl:
+            idx += 1
+        dp_out = out[idx] if has_dp else None
+        if has_dp:
+            idx += 1
+        if want_mid_out:
+            k_m = len(self.loop) - 1
+            mid_out = list(out[idx:idx + k_m])
+            kv_mid_out = list(out[idx + k_m:idx + 2 * k_m])
+        else:
+            mid_out, kv_mid_out = mid, None
+        return x_out, h_out, stop_out, dl_out, dp_out, mid_out, kv_mid_out
 
     conv = None   # set by `compile_conv(whole=True)`: the conversation pass, compiled
     quick_sets = None  # set by `compile_conv(graphs=True)`: `think` compiled without CUDA graphs, for the shapes that change

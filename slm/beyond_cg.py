@@ -198,18 +198,7 @@ def precompute_on_back(model, thoughts, points, start, last, top, b, t, place, p
         gf = all_given[:S_feed]
         wf = went_all[:S_feed]
         hf = (gf >= 0) & wf[:, :, None]
-        if shared_feeds is not None:
-            bf_back = sum(
-                model.mem.bag(
-                    gf[:, :, k].clamp(min=0).reshape(-1, 1),
-                    fd_all[k],
-                    hf[:, :, k].reshape(-1, 1).to(fd_all[k].dtype),
-                    shared_feeds[k],
-                ).view(S_feed, K, -1)
-                for k in range(c.slots)
-            ).to(x_dtype)
-        else:
-            bf_back = sum(F.embedding(gf[:, :, k].clamp(min=0), fd_all[k]) * hf[:, :, k, None] for k in range(c.slots)).to(x_dtype)
+        bf_back = model._feed_lookup(gf, hf, fd_all, x_dtype, shared_feeds=shared_feeds)
         if c.point and points is not None:
             if start < points.shape[1]:
                 avp = min(S_feed, points.shape[1] - start)
@@ -1464,7 +1453,7 @@ def try_beyond_cg(model, x, rows, start, cis, seen, sets, feeds, place, thoughts
     has_pk = isinstance(sets, Loaded) and pairs is not None and len(pairs[0]) > 0
     compact_flat = sets.compact.reshape(-1, dv) if has_pk else None
     pk, pl = pairs if has_pk else (None, None)
-    fd_all = (feeds or model.feeds()) if c.feed else None
+    fd_all = (feeds if feeds is not None else model.feeds()) if c.feed else None
     on_all, _, back_all = precompute_on_back(model, thoughts, points, start, last, top, b, t, place, place_cs, fd_all, xk.dtype, shared_feeds=shared_feeds if fd_all is feeds else None)
     S = last - start + 1
     bag_tok, bag_bid = shared
@@ -2329,7 +2318,7 @@ def try_beyond_pre_cg(model, x, rows, start, cis, seen, sets, feeds, place, thou
     has_pk = isinstance(sets, Loaded) and pairs is not None and len(pairs[0]) > 0
     compact_flat = sets.compact.reshape(-1, dv) if has_pk else None
     pk, pl = pairs if has_pk else (None, None)
-    fd_all = (feeds or model.feeds()) if c.feed else None
+    fd_all = (feeds if feeds is not None else model.feeds()) if c.feed else None
     on_all, _, back_all = precompute_on_back(
         model, thoughts, points, start, last, top, b, t, place, place_cs, fd_all, xk.dtype,
         shared_feeds=shared_feeds if fd_all is feeds else None,

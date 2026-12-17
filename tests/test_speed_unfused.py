@@ -751,7 +751,7 @@ def test_fastpaths_cuda_dispatch_and_no_fallback_warnings():
         assert rep.last("rows_shared")[0] == "captured", rep.format()
         assert "tiled" in rep.statuses("top_fp32"), rep.format()
         ob_st, ob_info = rep.last("one_back")
-        assert ob_st == "active" and ob_info["seen"] and ob_info["sets"] and ob_info["feeds"] == cfg.slots
+        assert ob_st == "active" and ob_info["seen"] and ob_info["sets"] and ob_info["feeds"] == 1
         assert rep.warnings(m) == [], f"unexpected warnings: {rep.warnings(m)}"
         assert "beyond_pre_cg" in rep.format(f"step={step_idx}")
 
@@ -1137,5 +1137,146 @@ def test_beyond_cg_pool_reset_recapture():
             pool_before = m._beyond_pre_cg_pool.pool
             m._beyond_pre_cg_pool.reset()
             assert m._beyond_pre_cg_pool.pool != pool_before
+
+
+def test_vram_cleanup_lazy_feeds_and_dense_ckpt_cpu():
+    """Exact FP64 CPU parity for lazy `_feed_lookup` (plus `_load_from_state_dict` refreshing `_inv_order`/`_inv_flip`)
+    and `_dense_pass_pre_loop_ckpt` full-dense-pass checkpointing."""
+    import slm.model as M
+
+    torch.manual_seed(7771)
+    cfg = _pre_cfg(mem_read_heads=2, chunk=8, max_loops=4, cap=8, slots=3, gate_drop=0.0)
+    m = SLM(cfg).double().train()
+    _init_nontrivial(m)
+    with torch.no_grad():
+        m.fed.normal_(0.0, 0.25)
+
+    # 1. Exact FP64 `_feed_lookup` (lazy table tensor vs materialized `feeds()` list) + `one_back` shared
+    given = torch.randint(-1, cfg.vocab, (29, cfg.slots))
+    has = (given >= 0) & (torch.rand(29, 1) > 0.2)
+    g_out = torch.randn(29, cfg.d, dtype=torch.float64)
+    m.mem.one_back = True
+
+    m.zero_grad(set_to_none=True)
+    fl = m.feeds()
+    sh_l = tuple(m.mem.shared(f) for f in fl)
+    y_list = m._feed_lookup(given, has, fl, torch.float64, shared_feeds=sh_l)
+    (y_list * g_out).sum().backward()
+    g_fed_l = m.fed.grad.clone()
+    g_emb_l = m.emb.weight.grad.clone()
+
+    m.zero_grad(set_to_none=True)
+    read_t = m.table(read=True)
+    sh_t = m.mem.shared(read_t)
+    y_lazy = m._feed_lookup(given, has, read_t, torch.float64, shared_feeds=sh_t)
+    (y_lazy * g_out).sum().backward()
+    g_fed_t = m.fed.grad.clone()
+    g_emb_t = m.emb.weight.grad.clone()
+
+    assert (y_list - y_lazy).abs().max().item() < 1e-13
+    assert (g_fed_l - g_fed_t).abs().max().item() < 1e-12
+    assert (g_emb_l - g_emb_t).abs().max().item() < 1e-12
+    del fl, sh_l, y_list, read_t, sh_t, y_lazy
+
+    # `_load_from_state_dict` refreshes `_inv_order` / `_inv_flip`
+    sd = copy.deepcopy(m.state_dict())
+    sd["order"] = sd["order"].clone()
+    sd["order"][1] = torch.flip(sd["order"][1], [0])
+    m_re = SLM(cfg).double()
+    m_re.load_state_dict(sd)
+    assert torch.equal(m_re._inv_order[1], sd["order"][1].argsort())
+
+    # 2. Exact FP64 `_dense_pass_pre_loop_ckpt` parity vs uncheckpointed reference (all passes forced dense)
+    m_ck = copy.deepcopy(m)
+    m_ck.thin_fed = False
+    m_ck.alone = 0.0
+    m_ck.alone_fed = 0.0
+    with torch.no_grad():
+        m_ck.halt.bias.fill_(-5.0)
+    batch = _make_sparse_task_batch(
+        B=2, T=24, slots=cfg.slots, n_sheets=1, dev=torch.device("cpu"),
+        dtype=torch.float64, chunk=8, max_loops=cfg.max_loops,
+        active_positions=[(0, 9, 4), (1, 17, 4)],
+    )
+    batch["p_seq"] = 1.0
+    batch["p_think"] = 1.0
+
+    def _run(disable_ckpt):
+        m_ck.zero_grad(set_to_none=True)
+        torch.manual_seed(888)
+        orig_gc = M._grad_ckpt
+        if disable_ckpt:
+            M._grad_ckpt = lambda fn, *a, **kw: fn(*a)
+        try:
+            loss, _ = m_ck.loss(**batch)
+            loss.backward()
+        finally:
+            M._grad_ckpt = orig_gc
+        return loss.item(), {k: p.grad.clone() for k, p in m_ck.named_parameters() if p.grad is not None}
+
+    l_ref, g_ref = _run(True)
+    l_new, g_new = _run(False)
+    gc.collect()
+    assert len(smem._SHARED_BUCKETS) == 0
+    assert abs(l_ref - l_new) < 1e-12
+    assert set(g_ref.keys()) == set(g_new.keys())
+    for k in g_ref:
+        assert (g_ref[k] - g_new[k]).abs().max().item() < 1e-11, f"dense_pass_ckpt grad mismatch @ {k}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_vram_cleanup_bf16_lanes_phist_and_chunked_coda_cuda():
+    """CUDA check: mHC `lanes` & `phist` store bf16 under CUDA bf16 autocast (fp32 outside),
+    and `coda=2`/`coda=3` whole-chunk `_coda_rows_packed_ckpt` + `Block.mlp` chunk_mlp match unchunked BF16."""
+    import slm.layers as L
+
+    dev = torch.device("cuda")
+    torch.manual_seed(7772)
+    for coda_n in (2, 3):
+        cfg = _pre_cfg(
+            chunk=64, max_loops=4, cap=8, d=128, n_head=4, head=32, kv_heads=4,
+            coda=coda_n, coda_n_head=4, coda_kv_heads=4,
+            mlp=1024, loop_mlp=1024, coda_mlp=1024,
+            mem_read_heads=2, expand=256, active=16, gate_drop=0.0,
+        )
+        m = SLM(cfg).to(dev).train()
+        _init_nontrivial(m)
+        m.mem.one_back = True
+        m.thin_fed = True
+        m.thin_once = True
+        m.thin_mlp = True
+        m.alone = 0.0
+        m.alone_fed = 0.0
+
+        # Check storage dtype of `_mhc_first_2d` and `_phist_entry` under fp32 vs bf16 autocast
+        h_fp32 = torch.randn(8, cfg.d, device=dev, dtype=torch.float32)
+        d_fp32 = torch.randn(8, cfg.d, device=dev, dtype=torch.float32)
+        assert m._mhc_first_2d(h_fp32, d_fp32).dtype == torch.float32
+        assert m._phist_entry(h_fp32).dtype == torch.float32
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            assert m._mhc_first_2d(h_fp32, d_fp32).dtype == torch.bfloat16
+            assert m._phist_entry(h_fp32).dtype == torch.bfloat16
+
+        batch = _make_sparse_task_batch(B=2, T=128, slots=cfg.slots, n_sheets=1, dev=dev, chunk=64, max_loops=4)
+
+        def _run_bf(chunk_on, coda_ch):
+            L.CHUNK_MLP = chunk_on
+            m.coda_row_chunk = coda_ch
+            m.zero_grad(set_to_none=True)
+            torch.manual_seed(321)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                loss, _ = m.loss(**batch)
+            loss.backward()
+            return loss.item(), {k: p.grad.detach().clone() for k, p in m.named_parameters() if p.grad is not None}
+
+        try:
+            l0, g0 = _run_bf(False, 24576)
+            l1, g1 = _run_bf(True, 32)
+        finally:
+            L.CHUNK_MLP = True
+        assert abs(l0 - l1) < 2e-2, f"coda={coda_n} bf16 loss diff {abs(l0 - l1)}"
+        max_d = max((g0[k] - g1[k]).abs().max().item() for k in g0)
+        assert max_d < 5e-2, f"coda={coda_n} bf16 grad max diff {max_d}"
+
 
 
