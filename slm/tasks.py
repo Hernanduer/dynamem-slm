@@ -1824,11 +1824,26 @@ def t_bigger(w):
 
 
 DIGITS = (1, 2, 2, 3, 3, 3)  # small numbers are asked about too, but half the operands still have three digits
+ADD_SUB_DIGITS = (1, 2, 3, 4, 4, 5, 5, 5)  # widened 1..5 digit operands for add/sub (0..99999) when loop reach allows
+MUL_DIGITS = (1, 2, 2, 3, 3, 4, 4, 4)      # widened 1..4 digit multiplicand (2..9999) * 1-digit multiplier (2..9)
 
 
-def operands(r):
+def _rand_digits(r, table, lo=0):
+    d = r.choice(table)
+    return r.randint(lo if d == 1 else max(lo, 10 ** (d - 1)), 10 ** d - 1)
+
+
+def _wide_arith(w, need_passes=7):
+    """Enable widened multi-digit operands (5-digit add/sub, 4-digit mul) in real training
+    (`w.training and w.varied_body > 0`), Stage-2 (`REACH > STEPS`), and Data Studio (`REACH=36`),
+    while keeping legacy D176 golden digests and `FIT`-only invariance tests (`REACH=7, varied_body=0`) identical."""
+    return fits(need_passes) and ((w.training and w.varied_body > 0.0) or REACH > STEPS)
+
+
+def operands(r, table=DIGITS):
     while True:
-        a, b = r.randint(0, 10 ** r.choice(DIGITS) - 1), r.randint(0, 10 ** r.choice(DIGITS) - 1)
+        a = _rand_digits(r, table) if table is not DIGITS else r.randint(0, 10 ** r.choice(DIGITS) - 1)
+        b = _rand_digits(r, table) if table is not DIGITS else r.randint(0, 10 ** r.choice(DIGITS) - 1)
         if aside(a, b):  # one pair in eight is the held-out split's
             return a, b
 
@@ -1955,18 +1970,87 @@ def lesser(a, b, pa, pb):
     return says, aims + aims[-1:]
 
 
+def worked_div(a, b, here_a, here_b):
+    """Left-to-right silent-loop long division for exact integer quotients `a / b` (`a % b == 0`).
+    `here_a(i)`, `here_b(j)` locate the i-th / j-th digit from the LEFT of `a` and `b`.
+    - 1-digit divisor (`2..9`, dividend up to 4 digits): 1 pass per dividend digit, saying `f"{d}{rem}"`
+      (2 tokens = `SLOTS`, `rem` in `0..8`) and pointing at `(a[i], b[0])` — mirror image of `mul`, <= 5 passes.
+    - 2-digit divisor (`10..99`, dividend up to 4 digits, quotient `2..99`): loads `a[0]` as initial 2-digit
+      remainder `f"{rem:02d}"` then alternates quotient digit `str(d)` (1 token, pointing `(a[i], b[0])`) and
+      2-digit remainder `f"{rem:02d}"` (2 tokens = `SLOTS`, pointing `(a[i+1], b[1])`) — every chain <= 7 passes
+      (`<= STEPS`) and ends on the pass saying `answer[k]`."""
+    assert b >= 2 and a % b == 0
+    sa, sb = str(a), str(b)
+    answer = str(a // b)
+    lead = len(sa) - len(answer)
+    chains = []
+    if len(sb) == 1:
+        says, aims, rem = ["0"], [], 0
+        for i, ch in enumerate(sa):
+            t = 10 * rem + int(ch)
+            d, rem = divmod(t, b)
+            pa, pb = here_a(i), here_b(0)
+            aims.append(pa and pb and (pa[0], pb[1]))
+            says.append(f"{d}{rem}")
+        aims = aims + aims[-1:]
+        for k in range(len(answer)):
+            p = lead + k + 1
+            chains.append((says[:p + 1], k, aims[:p + 1]))
+        return answer, chains
+
+    # 2-digit divisor (len(sb) == 2): len(sa) >= 2 and lead >= 1 since int(sa[0]) < 10 <= b
+    assert len(sb) == 2 and len(sa) >= 2
+    pa0, pb0, pb1 = here_a(0), here_b(0), here_b(1)
+    rem = int(sa[0])
+    says = ["0", f"{rem:02d}"]
+    pa1 = here_a(1)
+    aims = [pa0 and pb0 and (pa0[0], pb0[1]), pa1 and pb1 and (pa1[0], pb1[1])]
+    for i in range(1, len(sa)):
+        t = 10 * rem + int(sa[i])
+        d, rem = divmod(t, b)
+        says.append(str(d))
+        pai = here_a(i)
+        if i < len(sa) - 1:
+            aims.append(pai and pb0 and (pai[0], pb0[1]))
+            says.append(f"{rem:02d}")
+            pan = here_a(i + 1)
+            aims.append(pan and pb1 and (pan[0], pb1[1]))
+        else:
+            aims.append(pai and pb1 and (pai[0], pb1[1]))
+    for k in range(len(answer)):
+        p = 2 * (lead + k)
+        chains.append((says[:p + 1], k, aims[:p + 1]))
+    return answer, chains
+
+
+def columns_div(w, prompt, a, b):
+    """Attach silent left-to-right long-division loop chains for `a / b` and return the quotient string."""
+    sa, sb = str(a), str(b)
+    spaced_pat = f"{a} / {b}"
+    if spaced_pat in prompt:
+        at, b_off = prompt.index(spaced_pat), len(sa) + 3
+    else:
+        at, b_off = prompt.index(f"{a}/{b}"), len(sa) + 1
+    here_a = lambda i: place(w, prompt, at + i, sa[i])
+    here_b = lambda j: place(w, prompt, at + b_off + j, sb[j])
+    answer, chains = worked_div(a, b, here_a, here_b)
+    for chain, k, where in chains:
+        think(w, chain, k, where)
+    return answer
+
+
 def t_add(w):
     """Sums, differences and products are tasks of their own (until 16 November they were three
     of the six kinds of `arith`): they are where arithmetic misses, and under one name with
     even / odd and comparisons the adaptive mix could not tell. All three think (`columns`)."""
-    a, b = operands(w.r)
+    a, b = operands(w.r, ADD_SUB_DIGITS if _wide_arith(w, 7) else DIGITS)
     expr = f"{a}+{b}" if (w.training and w.varied_body > 0.0 and w.r.random() < 0.25) else f"{a} + {b}"
     prompt = asked(w, expr)  # asked first: the columns' places are in the question
     return prompt, say(columns(w, prompt, a, b, "+"))
 
 
 def t_sub(w):
-    a, b = operands(w.r)
+    a, b = operands(w.r, ADD_SUB_DIGITS if _wide_arith(w, 10) else DIGITS)
     expr = f"{a}-{b}" if (w.training and w.varied_body > 0.0 and w.r.random() < 0.25) else f"{a} - {b}"
     prompt = asked(w, expr)
     return prompt, say(columns(w, prompt, a, b, "-"))
@@ -1975,15 +2059,36 @@ def t_sub(w):
 def t_mul(w):
     """A product by one digit, worked as a sum is (`columns`; 18 November): a pass a column, which says the
     digit of the column it has read and what it carries (0 to 8) and points at the next digit of the first
-    number and at the one digit of the second. Until then it was asked of one pass: 62% and 50% in exp-var-g0,
-    where `add`, with its chain, has every pass right 97% of the time (`runs/diag/chain_steps.py`). With the
-    chain: 99% after a fine-tune of 4,000 steps (exp-data-b), 100% and 98% from scratch (exp-long1-ref-g0)."""
+    number and at the one digit of the second. Widened to 1..4 digit multiplicands (`2..9999`) during training."""
+    wide = _wide_arith(w, 6)
     while True:
-        a, b = w.r.randint(2, 99), w.r.randint(2, 9)
+        a = _rand_digits(w.r, MUL_DIGITS, lo=2) if wide else w.r.randint(2, 99)
+        b = w.r.randint(2, 9)
         if aside(a, b):
             expr = f"{a}*{b}" if (w.training and w.varied_body > 0.0 and w.r.random() < 0.25) else f"{a} * {b}"
             prompt = asked(w, expr)
             return prompt, say(columns(w, prompt, a, b, "*"))
+
+
+def t_div(w):
+    """Exact integer division (`a / b`), worked silently left-to-right in the recurrent loop (`columns_div`,
+    no `<think>` tokens): 40% 1-digit divisors (`2..9`, quotient `2..999`, <= 5 passes) and 60% 2-digit
+    divisors (`10..99`, quotient `2..99`, dividend up to `9801`, <= 7 passes)."""
+    r = w.r
+    while True:
+        if r.random() < 0.40:
+            b = r.randint(2, 9)
+            qd = r.choice((1, 2, 2, 3, 3))
+            q = r.randint(2 if qd == 1 else 10 ** (qd - 1), 10 ** qd - 1)
+        else:
+            b = r.randint(10, 99)
+            qd = r.choice((1, 2, 2))
+            q = r.randint(2 if qd == 1 else 10, 9 if qd == 1 else 99)
+        a = b * q
+        if aside(a, b):
+            expr = f"{a}/{b}" if (w.training and w.varied_body > 0.0 and r.random() < 0.25) else f"{a} / {b}"
+            prompt = asked(w, expr)
+            return prompt, say(columns_div(w, prompt, a, b))
 
 
 def t_arith(w):
@@ -14017,6 +14122,7 @@ TASKS = [  # (name, generator, sampling weight of the evaluation sets: fixed, so
     ("rel_compose", t_rel_compose, 0), ("story_pick", t_story_pick, 0),
     ("chat_mem", t_chat_mem, 0),
     ("think", t_think, 0),
+    ("div", t_div, 0),
 ]
 from .tasks_v2 import V2_NAMES, V2_TASKS, sample_v2_problem, verify_v2  # noqa: E402
 TASKS.extend((name, fn, 0) for name, fn in V2_TASKS)
@@ -14030,17 +14136,17 @@ CUM = list(accumulate(t[2] for t in TASKS))
 #   equalized by `--adapt`) to the 5 procedural CoT generators in `slm/tasks_v2.py` (`igsm`, `clrs_algo`, `pddl_plan`,
 #   `causal_graph`, `logic_puzzle`). Total weight = 196.
 TRAIN = {
-    # Legacy Logic maintenance (43 vs old 89)
-    "bool": 1, "chain": 3, "order": 2, "bigger": 1, "arith": 2,
-    "add": 2, "sub": 2, "mul": 3, "str": 2, "sort": 1,
+    # Legacy Logic maintenance (45 vs old 89; includes silent-loop `div`)
+    "bool": 1, "chain": 2, "order": 2, "bigger": 1, "arith": 2,
+    "add": 2, "sub": 2, "mul": 3, "div": 3, "str": 2, "sort": 1,
     "deref": 2, "if": 2, "chain_multi": 4, "deref_multi": 2, "deref_alike": 1,
     "chain_and": 3, "gives": 1, "with": 1, "chain_not": 2, "var_if": 2,
     "bool_var": 1, "every": 1, "either": 2,
     # Legacy English / OOW maintenance (11 vs old 30)
     "passage": 4, "who": 3, "color": 2, "where": 2,
-    # Legacy File Tools maintenance (19 vs old 49)
-    "write": 2, "read": 2, "append": 2, "ls": 1, "exists": 1,
-    "copy": 1, "xform": 1, "fileq": 2, "numq": 1, "sum": 1,
+    # Legacy File Tools maintenance (17 vs old 49)
+    "write": 2, "read": 2, "append": 1, "ls": 1, "exists": 1,
+    "copy": 1, "xform": 1, "fileq": 1, "numq": 1, "sum": 1,
     "cond": 1, "concat": 1, "solve": 2, "evalto": 1,
     # Memory & Lookup overlay core (38 vs old 43)
     "remember": 10, "recall": 14, "recall_write": 4, "lookup": 10,
@@ -14158,7 +14264,7 @@ VARIED_BODY = 0.65  # in TRAINING (`slm.data`), share of over-trained core tasks
 LONG_OOW = 1.0      # in TRAINING (`slm.data`), v13 long-prompt & strictly-OOW dM retrieval expansion (0.0 on eval/default)
 FOLLOW_RATE = 0.08  # in TRAINING (`slm.data`), how often a reasoning turn gets a brief conversational follow-up ("are you sure?", "why?")
 FOLLOW_TASKS = frozenset({
-    "bool", "chain", "order", "bigger", "arith", "add", "sub", "mul", "if",
+    "bool", "chain", "order", "bigger", "arith", "add", "sub", "mul", "div", "if",
     "chain_multi", "chain_and", "chain_not", "var_if", "bool_var", "every", "either",
     "word_math", "mem_math", "rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick",
     "igsm", "clrs_algo", "pddl_plan", "causal_graph", "logic_puzzle",

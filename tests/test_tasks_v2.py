@@ -795,7 +795,7 @@ def test_active_equalizer_covers_v2_and_excludes_chat_think():
     cum = train._adapt_extra_cum(boost)
     assert cum is not None
     w_eff = [b - a for a, b in zip([0] + cum, cum)]
-    for nm in ("word_math", "mem_math", "rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick", *V2.V2_NAMES):
+    for nm in ("div", "word_math", "mem_math", "rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick", *V2.V2_NAMES):
         assert w_eff[names.index(nm)] > 0, nm
     for nm in train.ADAPT_EXCLUDE:
         assert w_eff[names.index(nm)] == 0, nm

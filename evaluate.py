@@ -30,7 +30,7 @@ GROUPS = {"logic": NAMES[:NAMES.index("passage")], "english": NAMES[NAMES.index(
           "memory": ["remember", "recall", "recall_write"], "memory/far": ["recall/far", "recall_write/far"],
           "lookup": ["lookup", "lookup/again", "lookup/miss"]}
 V2_GROUPS = {
-    "tier4": ["word_math", "mem_math", "rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick"],
+    "tier4": ["div", "word_math", "mem_math", "rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick"],
     "cot_v2": list(V2_NAMES),
 }
 

@@ -3250,6 +3250,8 @@ class SLM(DecodeMixin, nn.Module):
                 last = score[:, 1].masked_fill((w < first[:, None]) | (w >= first[:, None] + max(SPAN, 2 * c.chunk)), float("-inf")).argmax(-1)
                 given[i, 0], given[i, 1] = base + first, base + last
         has = (given[:, 0] >= 0) & on
+        if place is None:
+            return h.new_zeros(h.shape), torch.full((len(b), 2), -1, device=h.device, dtype=given.dtype)
         at = given.clamp(min=0)
         got = self._span_read(place, b, at[:, 0], at[:, 1], place_cs, t=t)
         return (got * has[:, None]).to(h.dtype), torch.where(has[:, None], given, -1)

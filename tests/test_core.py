@@ -10,7 +10,7 @@ import torch
 
 from slm.harness import DirFS, MemFS, SetDir, Stream, execute, ingest, run
 from slm.model import SLM, Config, Overlay, grow, load, rope, save
-from slm.tasks import NOWHERE, POINT, QUIET, SLOTS, STEPS, World, bigger, both, chain, conversation, first, pack, t_add, t_arith, t_color, t_deref, t_deref_alike, t_mul, t_passage, t_sort, t_str, t_sub, t_where, t_who, task_name
+from slm.tasks import NOWHERE, POINT, QUIET, SLOTS, STEPS, World, bigger, both, chain, conversation, first, pack, t_add, t_arith, t_color, t_deref, t_deref_alike, t_div, t_mul, t_passage, t_sort, t_str, t_sub, t_where, t_who, task_name
 from slm.tok import APPEND, BOS, CAP, EOT, LS, PAD, READ, SEP, VOCAB, WRITE, Vocab, enc
 
 
@@ -598,7 +598,7 @@ def test_token_table_is_kept_only_while_its_weights_stand_still():
         assert m.table() is not m.table()                 # and never kept while training
 
 
-WORKED = ("add", "sub", "mul", "sum", "solve", "evalto", "if", "arith", "numq", "var_if", "str")  # tasks with passes that point at digits (or characters) and say what they make of them
+WORKED = ("add", "sub", "mul", "div", "sum", "solve", "evalto", "if", "arith", "numq", "var_if", "str")  # tasks with passes that point at digits (or characters) and say what they make of them
 
 
 def test_thoughts_follow_the_links_and_sit_on_the_answer():
@@ -1522,6 +1522,98 @@ def test_a_product_is_worked_a_column_a_pass():
     assert seen["carried out"] > 50 and seen["two digits"] > 200, seen
 
 
+def test_division_and_widened_arithmetic_silent_loops():
+    """Silent-loop `t_div` (1-digit and 2-digit divisors, <= 7 passes, <= SLOTS tokens/pass, zero `<think>`),
+    plus widened 5-digit `t_add`/`t_sub` and 4-digit `t_mul` when loop reach allows (`FIT=36` / `REACH=36`)."""
+    import slm.tasks as T
+    from slm.tok import BYTES
+
+    r, seen = random.Random(0), Counter()
+    # 1. `t_div` across BYTES, WORDS, and Unigram-24k (if present)
+    toks_to_test = [BYTES, WORDS]
+    uni_p = Path(__file__).resolve().parent.parent / "runs/diag/words/unigram24k-mix18.json"
+    if uni_p.exists():
+        toks_to_test.append(Vocab.load_file(uni_p))
+    for tok in toks_to_test:
+        for _ in range(150):
+            w = World(r, tok=tok)
+            prompt, policy = t_div(w)
+            m = re.search(r"(\d+)\s*/\s*(\d+)", prompt)
+            assert m, prompt
+            a, b = int(m.group(1)), int(m.group(2))
+            answer = policy(None)
+            assert a % b == 0 and answer == str(a // b) and 2 <= b <= 99
+            assert set(w.trace) == set(w.spots) == set(range(len(answer)))
+            ptoks = tok.enc(prompt)
+            digit = lambda pos: int(tok.dec([ptoks[pos]]))
+            sa, sb = str(a), str(b)
+            lead = len(sa) - len(answer)
+            for at, chn in w.trace.items():
+                spots = w.spots[at]
+                assert 2 <= len(chn) == len(spots) <= STEPS
+                assert all(0 < len(step) <= SLOTS for step in chn)
+                assert all(0 <= i <= j < len(ptoks) for i, j in spots)
+                assert tok.dec(list(chn[0])) == "0"
+                if b < 10:
+                    seen["div_1d"] += 1
+                    rem = 0
+                    for k in range(1, len(chn)):
+                        d_got, rem_got = (int(tok.dec([t])) for t in chn[k])
+                        i, j = spots[k - 1]
+                        assert digit(i) == int(sa[k - 1]) and digit(j) == b
+                        t_val = 10 * rem + digit(i)
+                        assert (d_got, rem_got) == divmod(t_val, b)
+                        rem = rem_got
+                    assert str(d_got) == answer[at]
+                else:
+                    seen["div_2d"] += 1
+                    assert len(chn) == 2 * (lead + at) + 1
+                    i0, j0 = spots[0]
+                    assert digit(i0) == int(sa[0]) and digit(j0) == int(sb[0])
+                    assert tok.dec(list(chn[1])) == f"{int(sa[0]):02d}"
+                    rem = int(sa[0])
+                    for step_i in range(1, lead + at + 1):
+                        ip, jp = spots[2 * step_i - 1]
+                        assert digit(ip) == int(sa[step_i]) and digit(jp) == int(sb[1])
+                        d_exp, rem = divmod(10 * rem + digit(ip), b)
+                        assert tok.dec(list(chn[2 * step_i])) == str(d_exp)
+                        if 2 * step_i + 1 < len(chn):
+                            iq, jq = spots[2 * step_i]
+                            assert digit(iq) == int(sa[step_i]) and digit(jq) == int(sb[0])
+                            assert tok.dec(list(chn[2 * step_i + 1])) == f"{rem:02d}"
+                    assert tok.dec(list(chn[-1])) == answer[at]
+    assert seen["div_1d"] > 100 and seen["div_2d"] > 150, seen
+
+    # 2. Widened 5-digit `t_add`/`t_sub` and 4-digit `t_mul` when FIT=36 (Stage-1 --flex) / REACH=36 (Stage-2)
+    old_fit, old_reach = T.FIT, T.REACH
+    try:
+        T.FIT = 36
+        for _ in range(300):
+            w = World(r, tok=WORDS)
+            w.training, w.varied_body = True, 1.0
+            op, fn = r.choice((("+", t_add), ("-", t_sub)))
+            prompt, policy = fn(w)
+            a, b = map(int, re.search(rf"(\d+)\s*\{op}\s*(\d+)", prompt).groups())
+            ans = policy(None)
+            assert ans == str(a + b if op == "+" else a - b)
+            assert set(w.trace) == set(w.spots) == set(range(len(ans)))
+            seen["addsub_5d"] += max(len(str(a)), len(str(b))) == 5
+            seen["addsub_4d"] += max(len(str(a)), len(str(b))) == 4
+            w2 = World(r, tok=WORDS)
+            w2.training, w2.varied_body = True, 1.0
+            pm, polm = t_mul(w2)
+            am, bm = map(int, re.search(r"(\d+)\s*\*\s*(\d+)", pm).groups())
+            ansm = polm(None)
+            assert ansm == str(am * bm) and 2 <= bm <= 9
+            assert set(w2.trace) == set(w2.spots) == set(range(len(ansm)))
+            assert all(len(c) <= STEPS for c in w2.trace.values())
+            seen["mul_4d"] += len(str(am)) == 4
+            seen["mul_3d"] += len(str(am)) == 3
+    finally:
+        T.FIT, T.REACH = old_fit, old_reach
+    assert seen["addsub_5d"] > 80 and seen["addsub_4d"] > 30 and seen["mul_4d"] > 60 and seen["mul_3d"] > 30, seen
+
+
 def test_a_test_can_ask_with_one_part_of_the_word_list():
     """SPAN: for a model whose vocabulary has grown, questions with the words it had and with the
     ones it has taken since are asked apart."""
@@ -2184,7 +2276,7 @@ def test_training_draws_by_weights_and_has_no_boosts():
     assert set(TRAIN) == set(weight) and all(1 <= v <= 16 for v in TRAIN.values())
     assert TRAIN["recall"] == 14 and TRAIN["remember"] == 10 and TRAIN["chain_multi"] == 4 and TRAIN["bool"] == 1
     assert (weight["word_math"], weight["mem_math"], TRAIN["word_math"], TRAIN["mem_math"]) == (0, 0, 6, 6)
-    assert all(weight[k] == 0 and TRAIN[k] > 0 for k in ("rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick", "chat_mem", "think", *V2_NAMES))
+    assert all(weight[k] == 0 and TRAIN[k] > 0 for k in ("rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick", "chat_mem", "think", "div", *V2_NAMES))
     assert CUM[-1] == sum(weight.values()) == 196 and boosted(TRAIN)[-1] == sum(TRAIN.values()) == 196
 
 
@@ -4699,17 +4791,17 @@ def test_the_tasks_of_d176_leave_every_other_draw_as_it_was():
         got.append(_drawn([conversation(random.Random(f"stream-{i}"), 1024, 128, tok, T.boosted(old), narrow=T.NARROW, near=T.NEAR) for i in range(8)]))
         assert tuple(got) == want[name], (name, got)
     names = [t[0] for t in T.TASKS]
-    assert names[-14:] == [
-        "word_math", "mem_math", "rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick", "chat_mem", "think",
+    assert names[-15:] == [
+        "word_math", "mem_math", "rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick", "chat_mem", "think", "div",
         "igsm", "clrs_algo", "pddl_plan", "causal_graph", "logic_puzzle",
     ]
-    assert [t[2] for t in T.TASKS[-14:]] == [0] * 14 and T.CUM[-1] == 196
+    assert [t[2] for t in T.TASKS[-15:]] == [0] * 15 and T.CUM[-1] == 196
     assert T.KINDS[len(names):] == ["recall/far", "recall_write/far", "lookup/again", "lookup/miss", "story"]
     assert [T.KINDS[i] for i in T.OVERLAY_ONLY] == ["recall/far", "recall_write/far", "lookup", "lookup/again", "mem_math"]
-    assert T.TRAIN["word_math"] == 6 and T.TRAIN["mem_math"] == 6 and T.boosted(T.TRAIN)[-1] == 196
+    assert T.TRAIN["word_math"] == 6 and T.TRAIN["mem_math"] == 6 and T.TRAIN["div"] == 3 and T.boosted(T.TRAIN)[-1] == 196
     score = Counter({(i, col): (10 if col else 1 if name == "sub" else 9) for i, (name, _, w) in enumerate(T.TASKS) if w for col in (0, 1)})
     errors, times = train.remix(score)  # every task the evaluation asks right 9 times in 10, `sub` once
-    assert all(times[names.index(k)] == 1.0 for k in names[-14:]) and times[names.index("sub")] == 5.0 > 1 > times[names.index("add")]
+    assert all(times[names.index(k)] == 1.0 for k in names[-15:]) and times[names.index("sub")] == 5.0 > 1 > times[names.index("add")]
 
 
 def _kept(*xs):
