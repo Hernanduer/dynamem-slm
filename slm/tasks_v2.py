@@ -270,21 +270,34 @@ def _gen_igsm(r, stage2, held, training):
     if training and len(computed) >= 2 and r.random() < 0.15:
         retry_idx = r.choice(computed)
 
-    steps = [f"Need {chosen_places[target]} ({item_pl})."]
+    lead = r.choice((
+        f"User wants to know {item_pl} in the {chosen_places[target]} {site_sg}.",
+        f"Find how many {item_pl} the {chosen_places[target]} {site_sg} has.",
+        f"Need {chosen_places[target]} ({item_pl}).",
+    ))
+    steps = [lead]
+    first_root = True
     for u in topo:
         kind, args, _ = exprs[u]
         nm = chosen_places[u]
         v = vals[u]
         if kind == "const":
-            steps.append(f"{nm} = {v}.")
+            if first_root:
+                steps.append(f"Initially {nm} = {v}.")
+                first_root = False
+            else:
+                steps.append(f"{nm} = {v}.")
         elif kind == "add_k":
             p1, k = args
             eq = f"{vals[p1]} + {k}"
             if u == retry_idx:
                 wrong = v + r.choice((-1, 1, 2))
-                steps.append(f"{nm} = {eq} = {wrong}. Wait, {eq} is {v}, not {wrong}. {nm} = {v}.")
+                steps.append(r.choice((
+                    f"{nm} has {k} more than {chosen_places[p1]}, so {eq} = {wrong}. Maybe? Wait, no, {eq} = {v}, not {wrong}. {nm} = {v}.",
+                    f"{nm} = {eq} = {wrong}. Wait, {eq} is {v}, not {wrong}. {nm} = {v}.",
+                )))
             else:
-                steps.append(f"{nm} = {eq} = {v}.")
+                steps.append(f"{nm} has {k} more than {chosen_places[p1]}: {eq} = {v}.")
         elif kind == "sub_k":
             p1, k = args
             eq = f"{vals[p1]} - {k}"
@@ -292,25 +305,34 @@ def _gen_igsm(r, stage2, held, training):
                 wrong = max(0, v + r.choice((-1, 1)))
                 if wrong == v:
                     wrong = v + 2
-                steps.append(f"{nm} = {eq} = {wrong}. Wait, {eq} is {v}, not {wrong}. {nm} = {v}.")
+                steps.append(r.choice((
+                    f"{nm} has {k} fewer than {chosen_places[p1]}, so {eq} = {wrong}. Maybe? Wait, no, {eq} = {v}, not {wrong}. {nm} = {v}.",
+                    f"{nm} = {eq} = {wrong}. Wait, {eq} is {v}, not {wrong}. {nm} = {v}.",
+                )))
             else:
-                steps.append(f"{nm} = {eq} = {v}.")
+                steps.append(f"{nm} has {k} fewer than {chosen_places[p1]}: {eq} = {v}.")
         elif kind == "mul_k":
             p1, m = args
             eq = f"{vals[p1]} * {m}"
             if u == retry_idx:
                 wrong = v + vals[p1]
-                steps.append(f"{nm} = {eq} = {wrong}. Wait, {eq} is {v}, not {wrong}. {nm} = {v}.")
+                steps.append(r.choice((
+                    f"{nm} has {m} times {chosen_places[p1]}, so {eq} = {wrong}. Maybe? Wait, no, {eq} = {v}, not {wrong}. {nm} = {v}.",
+                    f"{nm} = {eq} = {wrong}. Wait, {eq} is {v}, not {wrong}. {nm} = {v}.",
+                )))
             else:
-                steps.append(f"{nm} = {eq} = {v}.")
+                steps.append(f"{nm} has {m} times {chosen_places[p1]}: {eq} = {v}.")
         elif kind == "add_two":
             p1, p2 = args
             eq = f"{vals[p1]} + {vals[p2]}"
             if u == retry_idx:
                 wrong = v + r.choice((-2, 2))
-                steps.append(f"{nm} = {eq} = {wrong}. Wait, {eq} is {v}, not {wrong}. {nm} = {v}.")
+                steps.append(r.choice((
+                    f"{nm} combines {chosen_places[p1]} and {chosen_places[p2]}, so {eq} = {wrong}. Maybe? Wait, no, {eq} = {v}, not {wrong}. {nm} = {v}.",
+                    f"{nm} = {eq} = {wrong}. Wait, {eq} is {v}, not {wrong}. {nm} = {v}.",
+                )))
             else:
-                steps.append(f"{nm} = {eq} = {v}.")
+                steps.append(f"{nm} combines {chosen_places[p1]} and {chosen_places[p2]}: {eq} = {v}.")
         else:  # diff_two
             p1, p2 = args
             eq = f"{vals[p1]} - {vals[p2]}"
@@ -318,10 +340,14 @@ def _gen_igsm(r, stage2, held, training):
                 wrong = max(0, v + r.choice((-1, 2)))
                 if wrong == v:
                     wrong = v + 1
-                steps.append(f"{nm} = {eq} = {wrong}. Wait, {eq} is {v}, not {wrong}. {nm} = {v}.")
+                steps.append(r.choice((
+                    f"{nm} is the difference of {chosen_places[p1]} and {chosen_places[p2]}, so {eq} = {wrong}. Maybe? Wait, no, {eq} = {v}, not {wrong}. {nm} = {v}.",
+                    f"{nm} = {eq} = {wrong}. Wait, {eq} is {v}, not {wrong}. {nm} = {v}.",
+                )))
             else:
-                steps.append(f"{nm} = {eq} = {v}.")
+                steps.append(f"{nm} is the difference of {chosen_places[p1]} and {chosen_places[p2]}: {eq} = {v}.")
 
+    steps.append(f"Answer: {vals[target]}.")
     plan = " ".join(steps)
     ans = str(vals[target])
     meta = {
@@ -352,6 +378,30 @@ def _join_and(items):
     return ", ".join(items[:-1]) + f", and {items[-1]}"
 
 
+def _fmt_term_dec(f, max_places=4):
+    """Exact terminating decimal string for `Fraction`, or None if non-terminating / >max_places."""
+    d = f.denominator
+    a = b = 0
+    while d % 2 == 0:
+        d //= 2
+        a += 1
+    while d % 5 == 0:
+        d //= 5
+        b += 1
+    if d != 1:
+        return None
+    k = max(a, b)
+    if k > max_places:
+        return None
+    if k == 0:
+        return str(f.numerator)
+    scale = 10 ** k
+    val = f.numerator * (scale // f.denominator)
+    whole, frac = divmod(val, scale)
+    s = f"{whole}.{frac:0{k}d}".rstrip("0").rstrip(".")
+    return s
+
+
 def _gen_transfer(r, stage2, held):
     """Domain-matched equal-capacity fractional liquid-transfer state tracking."""
     dom = r.choice(L.LIQUID_DOMAINS_HE if held else L.LIQUID_DOMAINS_TR)
@@ -375,27 +425,65 @@ def _gen_transfer(r, stage2, held):
         f"There are {n_v} equal-sized {vessel_kind}s ({all_s}), each large enough to hold 1 full unit of {liq}. "
         f"Initially, the {vessels[0]} holds 1 unit of {liq}, while {others_s} are empty."
     ]
-    steps = [f"Init ({vessel_kind}s): {colors[0]}=1, " + ", ".join(f"{c}=0" for c in colors[1:])]
-    for step_i in range(n_ops):
+    ops_log = []
+    for _ in range(n_ops):
         nonempty = [v for v in vessels if state[v] > 0]
-        src = nonempty[-1] if (step_i > 0 and len(nonempty) >= 2 and r.random() < 0.70) else r.choice(nonempty)
+        src = nonempty[-1] if (len(ops_log) > 0 and len(nonempty) >= 2 and r.random() < 0.70) else r.choice(nonempty)
         dst = r.choice([v for v in vessels if v != src])
         fr, fr_w = r.choice(frac_opts)
         before_src = state[src]
+        before_dst = state[dst]
         amt = before_src * fr
         state[src] -= amt
         state[dst] += amt
         stmts.append(f"Pour {fr_w} of the {liq} in the {src} into the {dst}.")
-        sc, dc = short[src], short[dst]
-        steps.append(
-            f"step {step_i + 1}: pour {_fmt_frac_factor(fr)}*{_fmt_frac_factor(before_src)}={_fmt_frac(amt)} "
-            f"{sc} to {dc} ({sc}={_fmt_frac(state[src])}, {dc}={_fmt_frac(state[dst])})"
-        )
+        ops_log.append((short[src], short[dst], fr, before_src, before_dst, amt, state[src], state[dst]))
 
     tgt = vessels[0] if r.random() < 0.40 else r.choice(vessels)
     ans = _fmt_frac(state[tgt])
     prompt = " ".join(stmts) + f" What fraction of the original {liq} is in the {tgt} now? (Reply as a reduced fraction like 1/2, or 0.)"
-    plan = "; ".join(steps) + f". Result: {short[tgt]}={ans}."
+
+    # Use decimal-bridge trace when every intermediate quantity terminates cleanly (<=4 decimal places),
+    # otherwise fall back to exact fractions (e.g., whenever thirds appear).
+    all_term = all(
+        _fmt_term_dec(x) is not None
+        for _, _, fr, bs, bd, amt, asrc, adst in ops_log
+        for x in (fr, bs, bd, amt, asrc, adst)
+    ) and _fmt_term_dec(state[tgt]) is not None
+    use_dec = all_term and r.random() < 0.60
+
+    empty_s = _join_and(colors[1:])
+    if use_dec:
+        steps = [
+            f"User is asking about {liq} in the {tgt}. Initially {colors[0]} is 1 and {empty_s} are 0."
+        ]
+        for idx, (sc, dc, fr, bs, bd, amt, asrc, adst) in enumerate(ops_log, 1):
+            d_fr, d_bs, d_amt = _fmt_term_dec(fr), _fmt_term_dec(bs), _fmt_term_dec(amt)
+            d_src, d_dst = _fmt_term_dec(asrc), _fmt_term_dec(adst)
+            if idx == 1 and bs == 1:
+                steps.append(f"Step {idx}: pour {d_fr} of {sc} into {dc}, leaving {sc}={d_src} and {dc}={d_dst}.")
+            else:
+                steps.append(f"Step {idx}: pour {d_fr}*{d_bs}={d_amt} from {sc} into {dc} ({sc}={d_src}, {dc}={d_dst}).")
+            if idx == len(ops_log) and bd > 0 and r.random() < 0.30:
+                steps.append(f"Check: {_fmt_term_dec(bd)}+{d_amt}={d_dst}.")
+        d_tgt = _fmt_term_dec(state[tgt])
+        if state[tgt].denominator > 1:
+            steps.append(f"Reduced fraction for {short[tgt]}: {d_tgt} = {ans}.")
+        else:
+            steps.append(f"Result for {short[tgt]}: {ans}.")
+        plan = " ".join(steps)
+    else:
+        steps = [
+            f"User is asking about {liq} in the {tgt}. Start: {colors[0]}=1, "
+            + ", ".join(f"{c}=0" for c in colors[1:]) + "."
+        ]
+        for idx, (sc, dc, fr, bs, _bd, amt, asrc, adst) in enumerate(ops_log, 1):
+            steps.append(
+                f"Step {idx}: pour {_fmt_frac_factor(fr)}*{_fmt_frac_factor(bs)}={_fmt_frac(amt)} "
+                f"from {sc} to {dc} ({sc}={_fmt_frac(asrc)}, {dc}={_fmt_frac(adst)})."
+            )
+        steps.append(f"Target {short[tgt]} = {ans}.")
+        plan = " ".join(steps)
     meta = {"type": "frac", "sub": "transfer", "domain": dom["name"]}
     return prompt, plan, ans, ("Pour", "fraction"), meta
 
@@ -431,27 +519,29 @@ def _gen_bsearch(r, stage2, held):
         return None
 
     lo, hi = 0, n - 1
-    trace = []
+    trace = [f"User wants the index of {tgt} in this sorted list of {n} items (or -1)."]
     found = -1
+    step_k = 0
     while lo <= hi:
+        step_k += 1
         mid = (lo + hi) // 2
         val = arr[mid]
         if val == tgt:
-            trace.append(f"lo={lo} hi={hi} mid={mid} a[{mid}]={val} matches {tgt}, found {mid}")
+            trace.append(f"Step {step_k}: lo={lo}, hi={hi}, mid={mid}, a[{mid}]={val} matches {tgt}, return {mid}.")
             found = mid
             break
         if val < tgt:
-            trace.append(f"lo={lo} hi={hi} mid={mid} a[{mid}]={val} < {tgt}, set lo={mid + 1}")
+            trace.append(f"Step {step_k}: lo={lo}, hi={hi}, mid={mid}, a[{mid}]={val} < {tgt}, set lo={mid + 1}.")
             lo = mid + 1
         else:
-            trace.append(f"lo={lo} hi={hi} mid={mid} a[{mid}]={val} > {tgt}, set hi={mid - 1}")
+            trace.append(f"Step {step_k}: lo={lo}, hi={hi}, mid={mid}, a[{mid}]={val} > {tgt}, set hi={mid - 1}.")
             hi = mid - 1
     if found == -1:
-        trace.append(f"lo={lo} > hi={hi}, not found (-1)")
+        trace.append(f"Now lo={lo} > hi={hi}, so {tgt} is absent; return -1.")
 
     arr_s = "[" + ", ".join(map(str, arr)) + "]"
     prompt = f"Binary search (0-indexed, mid=(lo+hi)//2) for {tgt} in {arr_s}. Give the index or -1."
-    plan = "; ".join(trace) + "."
+    plan = " ".join(trace)
     return prompt, plan, str(found), ("Binary", "search"), {"type": "int", "sub": "bsearch"}
 
 
@@ -522,7 +612,7 @@ def _gen_bfs(r, stage2, held):
     r.shuffle(edges)
     dist = {src: 0}
     frontier = [src]
-    levels = [f"L0: {src}"]
+    levels = [f"Find shortest BFS distance from {src} to {dst}. L0: {src}"]
     step = 0
     while frontier and dst not in dist:
         step += 1
@@ -561,23 +651,28 @@ def _gen_dp(r, stage2, held):
         dp = [0] * n
         dp[0] = arr[0]
         dp[1] = max(arr[0], arr[1])
-        steps = [f"a={arr_s}", f"dp[0]={dp[0]}", f"dp[1]=max({arr[0]},{arr[1]})={dp[1]}"]
+        steps = [f"User wants the max non-adjacent sum in {arr_s}. best[0]={dp[0]}", f"best[1]=max({arr[0]},{arr[1]})={dp[1]}"]
         for i in range(2, n):
             take = dp[i - 2] + arr[i]
             dp[i] = max(dp[i - 1], take)
-            steps.append(f"dp[{i}]=max({dp[i - 1]},{dp[i - 2]}+{arr[i]})={dp[i]}")
+            steps.append(f"best[{i}]=max({dp[i - 1]},{dp[i - 2]}+{arr[i]})={dp[i]}")
+        steps.append(f"answer {dp[-1]}")
         prompt = f"Find the maximum sum of non-adjacent elements in {arr_s}."
         return prompt, "; ".join(steps) + ".", str(dp[-1]), ("maximum", "non-adjacent"), {"type": "int", "sub": "dp_max"}
 
     dp = [0] * n
     dp[0], dp[1] = arr[0], arr[1]
-    steps = [f"c={arr_s}", f"dp[0]={dp[0]}", f"dp[1]={dp[1]}"]
+    steps = [
+        f"User wants the cheapest path past {n} stairs (last index {n - 1}). cost={arr_s}",
+        f"best[0]={dp[0]}",
+        f"best[1]={dp[1]}",
+    ]
     for i in range(2, n):
         m = min(dp[i - 1], dp[i - 2])
         dp[i] = arr[i] + m
-        steps.append(f"dp[{i}]={arr[i]}+min({dp[i - 1]},{dp[i - 2]})={dp[i]}")
+        steps.append(f"best[{i}]={arr[i]}+min({dp[i - 1]},{dp[i - 2]})={dp[i]}")
     ans = min(dp[-1], dp[-2])
-    steps.append(f"min({dp[-2]},{dp[-1]})={ans}")
+    steps.append(f"past step {n - 1}: min(best[{n - 2}]={dp[-2]}, best[{n - 1}]={dp[-1]}) = {ans}")
     prompt = (
         f"Stair step costs (0-indexed) are {arr_s}. Starting before step 0, you may step onto step 0 or step 1, "
         f"then climb 1 or 2 steps at a time, paying the cost of each step you land on. "

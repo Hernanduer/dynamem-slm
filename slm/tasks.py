@@ -2091,6 +2091,50 @@ def t_div(w):
             return prompt, say(columns_div(w, prompt, a, b))
 
 
+def _arith_pick_plan(r, xs, is_max, training):
+    """Build a compact pairwise-scan `<think>` trace for `arith` max/min (matching Studio exemplar)."""
+    adj = "largest" if is_max else "smallest"
+    op = ">" if is_max else "<"
+    arr_s = "[" + ",".join(map(str, xs)) + "]"
+    # Pre-scan to find strict-comparison indices eligible for a training self-correction
+    cand_retry = []
+    cur = xs[0]
+    for i, x in enumerate(xs[1:], 1):
+        if x != cur:
+            cand_retry.append(i)
+            if (x > cur) if is_max else (x < cur):
+                cur = x
+    retry_i = r.choice(cand_retry) if (training and len(xs) >= 4 and cand_retry and r.random() < 0.15) else -1
+
+    lead = r.choice((
+        f"User is asking to find the {adj} number in {arr_s}.",
+        f"Find the {adj} number in {arr_s}.",
+    ))
+    steps = [lead]
+    if len(set(xs)) == 1:
+        steps.append(f"All numbers equal {xs[0]}. Answer: {xs[0]}.")
+        return " ".join(steps)
+    best = xs[0]
+    for i, x in enumerate(xs[1:], 1):
+        if x == best:
+            steps.append(f"Item {i + 1} equals {best}, keep {best}.")
+            continue
+        keep = (best > x) if is_max else (best < x)
+        if i == retry_i:
+            if keep:
+                steps.append(f"{best}{op}{x}? No. Wait, yes, keep {best}.")
+            else:
+                steps.append(f"{best}{op}{x}? Yes. Wait, no, take {x}.")
+                best = x
+        elif keep:
+            steps.append(f"{best}{op}{x}? Yes.")
+        else:
+            steps.append(f"{best}{op}{x}? No, take {x}.")
+            best = x
+    steps.append(f"Answer: {best}.")
+    return " ".join(steps)
+
+
 def t_arith(w):
     """What is asked of numbers without working a sum out: the largest or smallest of a list,
     even or odd, which of two is bigger."""
@@ -2099,7 +2143,20 @@ def t_arith(w):
     if k == 0:
         xs, f = [r.randint(0, 99) for _ in range(r.randint(3, 5))], r.choice((max, min))
         name = f.__name__ if r.random() < 0.7 else {"max": "biggest", "min": "smallest"}[f.__name__]
-        return ask(w, "pick", name, " ".join(map(str, xs))), say(str(f(xs)))
+        prompt, ans = ask(w, "pick", name, " ".join(map(str, xs))), str(f(xs))
+        if (w.training and w.varied_body > 0.0) or REACH > STEPS:
+            # Conditional thinking: fast-path ~40% of short 3-number lists, think on longer lists
+            want_th = len(xs) >= 4 or r.random() < 0.60
+            if want_th:
+                plan = _arith_pick_plan(r, xs, f is max, w.training)
+                if w.left >= len(w.tok.enc(prompt)) + len(w.tok.enc(plan)) + len(w.tok.enc(ans)) + 16:
+                    def _pick_policy(env, _plan=plan, _ans=ans):
+                        if env is None or not hasattr(env, "emit_think"):
+                            return _ans
+                        env.emit_think(_plan)
+                        return _ans
+                    return prompt, _pick_policy
+        return prompt, say(ans)
     if k == 1:
         while not aside(a):  # a number in eight is the held-out split's
             a = operands(r)[0]
