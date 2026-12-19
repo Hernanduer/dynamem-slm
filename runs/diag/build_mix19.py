@@ -47,35 +47,35 @@ REPLACE_MAP = {
         "../mix19/train/r1_distill_cot_unified-train.txt",
         "R1-Distill Qwen4 unified plain-English <think> (gold-verified)",
         "Qwen4-35B-A3B/R1-Distill-SFT:unified-v1",
-        1.70,
+        0.90,
         1.90,
     ),
     "../mix18/train/smoltalk2_think-train.txt": (
         "../mix19/train/smoltalk2_think_unified-train.txt",
         "SmolTalk2-Think Qwen4 unified <think> (clean English)",
         "Qwen4-35B-A3B/smoltalk2-think:unified-v1",
-        2.10,
+        1.10,
         2.35,
     ),
     "../mix18/train/smoltalk2_chat-train.txt": (
         "../mix19/train/smoltalk2_chat_unified-train.txt",
         "SmolTalk2-Chat Qwen4 unified <think> (orphan-free)",
         "Qwen4-35B-A3B/smoltalk2-chat:unified-v1",
-        1.65,
+        0.95,
         1.80,
     ),
     "../mix18/train/smolchat-train.txt": (
         "../mix19/train/smolchat_unified-train.txt",
         "SmolChat multi-turn Qwen4 unified <think>",
         "Qwen4-35B-A3B/smol-smoltalk:unified-v1",
-        1.85,
+        1.10,
         2.00,
     ),
     "../mix18/train/alpaca_cleaned-train.txt": (
         "../mix19/train/alpaca_cleaned_unified-train.txt",
         "Alpaca-Cleaned Qwen4 unified <think> + 41% fast-path",
         "Qwen4-35B-A3B/alpaca-cleaned:unified-v1",
-        0.90,
+        0.45,
         1.00,
     ),
 }
@@ -98,11 +98,16 @@ NEW_PARTS = (
 )
 
 TRAIN_SHARE_BUMPS = {
-    "../mix18/train/climbmix-train.txt": 0.50,
+    "../mix18/train/climbmix-train.txt": 1.00,
     "../mix18/train/fineweb_edu-train.txt": 0.50,
-    "../mix18/train/wildchat-train.txt": 0.40,
+    "../mix18/train/wikipedia_en-train.txt": 0.80,
+    "../mix18/train/cosmopedia_stem-train.txt": 0.60,
+    "../mix18/train/finemath4-train.txt": 0.50,
+    "../mix18/train/cranemath-train.txt": 0.50,
+    "../mix18/train/wildchat-train.txt": 0.80,
     "../mix18/train/arena_pref-train.txt": 0.40,
     "../mix18/train/norobots-train.txt": 0.40,
+    "../mix18/train/ultrachat-train.txt": 0.40,
 }
 
 ANNEAL_SHARE_BUMPS = {
