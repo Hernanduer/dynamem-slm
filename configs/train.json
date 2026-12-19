@@ -1,6 +1,6 @@
 {
-  "_comment": "Canonical local training baseline for slm (mix18b + tasks-v2 + N569 + d=384, coda=3 @ 8/8, mlp=1536/1536/1536 [19,012,224 base] @ 2x24,576). Override per-experiment knobs on the CLI.",
-  "stories": "data/mix/mix18b-train.json",
+  "_comment": "Canonical local training baseline for slm (mix19 + tasks-v2 + N569 + d=384, coda=3 @ 8/8, mlp=1536/1536/1536 [19,012,224 base] @ 2x24,576). Override per-experiment knobs on the CLI.",
+  "stories": "data/mix/mix19-train.json",
   "stories_eval": "data/mix/mix17-valid.txt",
   "unigram": "runs/diag/words/unigram24k-mix18.json",
   "held": "",
