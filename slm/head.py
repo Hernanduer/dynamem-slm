@@ -177,7 +177,12 @@ class _Head(torch.autograd.Function):
                     torch.mm(g, low, out=gh[s:e])
                 else:
                     gz = g @ low
-                    gh[s:e] = gz if proj is None else gz @ lowp.T
+                    if proj is None:
+                        gh[s:e] = gz
+                    elif gh.dtype == gz.dtype and gh.is_contiguous():
+                        torch.mm(gz, lowp.T, out=gh[s:e])
+                    else:
+                        gh[s:e] = gz @ lowp.T
                 zg = z if z.dtype == g.dtype else z.to(g.dtype)
                 if use_addmm:
                     if gt is None:

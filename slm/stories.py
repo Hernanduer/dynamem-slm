@@ -87,7 +87,8 @@ REPLY, NEXT = "<|reply|>", "<|user|>"
 ASKED = {"story": (("tell a story", "write a story", "story"), ("tell a story about ",)),
          "page": (("write a page", "a page of a book", "page"), ("write a page about ",)),
          "lesson": (("teach me something", "give a lesson", "lesson"), ("explain ", "teach me about ")),
-         "lines": (("write some lines", "give some lines", "lines"), ("write some lines about ", "give some lines about "))}
+         "lines": (("write some lines", "give some lines", "lines"), ("write some lines about ", "give some lines about ")),
+         "code": (("write code", "write a program", "code"), ("write code for ", "write a program about "))}
 NAME = re.compile(r"^[^:]{1,30}:\s*")  # who says a line of a dialogue: "Mom: ", "Older Sibling: "
 ASIDE = re.compile(r"\*[^*]*\*|\([^)]*\)")  # what is done and not said: *giggles*, (Dad enters the room)
 ITEM = re.compile(r"\d+[.)]|[-*•] ")  # a line of a list
@@ -406,7 +407,7 @@ def story_conv(r, corpus, max_len, tok, think_story=0.0):
     truncation where room ends; scored QA/chat/code (`qa`, `ask`, `talk`, `code`) packs complete turns so
     prompts and gold replies are not silently clipped mid-turn once at least one turn fits."""
     turns, n = [], 1
-    misses, fallback = 0, None
+    misses, fallback, doc_idx = 0, None, 0
     while n < max_len - 8 and misses < 16:
         text = ""
         while not text:
@@ -433,10 +434,11 @@ def story_conv(r, corpus, max_len, tok, think_story=0.0):
                 if len(head) >= room or misses < 6:
                     break
             toks = full[:room]
-            turns.append(Turn(STORY, prompt, final_ans, toks, ([0] * len(head) + [1] * len(tail))[:len(toks)], {}, {}, []))
+            turns.append(Turn(STORY, prompt, final_ans, toks, ([0] * len(head) + [1] * len(tail))[:len(toks)], {}, {}, [], doc=doc_idx))
             n += len(toks)
             added = True
         if added:
+            doc_idx += 1
             misses = 0
         else:
             misses += 1
@@ -445,7 +447,7 @@ def story_conv(r, corpus, max_len, tok, think_story=0.0):
     if not turns and fallback is not None:
         prompt, ans, head, tail = fallback
         toks = (head + tail)[:max_len - 1]
-        turns.append(Turn(STORY, prompt, ans, toks, ([0] * len(head) + [1] * len(tail))[:len(toks)], {}, {}, []))
+        turns.append(Turn(STORY, prompt, ans, toks, ([0] * len(head) + [1] * len(tail))[:len(toks)], {}, {}, [], doc=0))
     return Conv(turns, {}, {}, tok)
 
 

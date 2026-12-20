@@ -14251,6 +14251,7 @@ class Turn:
     plain: str = ""   # the prompt with its question in its first wording and nothing added (`first`)
     real_corpus: bool = False  # True for real-prose corpus passages (RACE/QUAIL/CosmosQA in story_pick)
     meta: dict = field(default_factory=dict)  # optional verifier metadata (Tasks v2 closed-loop optimal-plan grading)
+    doc: int = 0      # document index within a packed story_conv (0 for single-conversation tasks)
 
 
 @dataclass

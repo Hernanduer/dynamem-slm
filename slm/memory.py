@@ -2116,8 +2116,9 @@ class LexEntOverlay(nn.Module):
             rows0_all[:, 2:], lv0_all[:, 2:],
         )
 
-    def forward(self, idx, x_pre, C_loc, keep_last=False, quick_prep=None, quick_step=None):
-        """Whole-conversation strictly-OOW (`0..c-2`) read + write. idx (B, n*C), x_pre (B, n*C, d) -> (x_out, dM)."""
+    def forward(self, idx, x_pre, C_loc, keep_last=False, quick_prep=None, quick_step=None, doc_id=None):
+        """Whole-conversation strictly-OOW (`0..c-2`) read + write. idx (B, n*C), x_pre (B, n*C, d) -> (x_out, dM).
+        With `doc_id` (B, T), isolates writes & reads strictly within each packed document (0 cross-doc leakage)."""
         B, T, _ = x_pre.shape
         n = T // C_loc
         if n <= 2 and not keep_last:
@@ -2130,6 +2131,14 @@ class LexEntOverlay(nn.Module):
             n_fold = (n - 1) if keep_last else (n - 2)
             prep = quick_prep if quick_prep is not None else self._prep_batch
             rows0, lv0, s0, v0, rows1, lv1, s1, v1, rows_r, lv_r = prep(idx, x_pre[:, :n_fold * C_loc], n_fold, C_loc)
+            doc_c = doc_end = None
+            if doc_id is not None:
+                doc_c = doc_id.view(B, n, C_loc)
+                doc_end = doc_c[:, :, -1]  # (B, n): document continuing past the end of each chunk
+                d_prev = F.pad(doc_id[:, :-1], (1, 0), value=-1)[:, :n_fold * C_loc].view(B, n_fold, C_loc)
+                keep_w = (doc_c[:, :n_fold] == doc_end[:, :n_fold, None])
+                s0 = s0 * keep_w[..., None].to(acc)
+                s1 = s1 * (keep_w & (d_prev == doc_c[:, :n_fold]))[..., None].to(acc)
             n_read = n - 2
             reads = []
             if n_read > 0:
@@ -2141,13 +2150,19 @@ class LexEntOverlay(nn.Module):
                     lay(rows1[:, :n_read]), lay(lv1[:, :n_read]), lay(s1[:, :n_read]), lay(v1[:, :n_read]),
                     lay(rows_r), lay(lv_r),
                 ))
-                for args in chunks:
+                for f_idx, args in enumerate(chunks):
+                    if doc_end is not None and f_idx > 0:
+                        dM = dM * (doc_end[:, f_idx] == doc_end[:, f_idx - 1])[:, None, None].to(acc)
                     if self.gamma != 1.0:
                         dM = dM * self.gamma
                     dM, got_s = step(dM, *args)
+                    if doc_c is not None:
+                        got_s = got_s * (doc_c[:, f_idx + 2] == doc_end[:, f_idx:f_idx + 1])[..., None].to(acc)
                     reads.append(got_s)
             if keep_last:
                 f = n - 2
+                if doc_end is not None and f > 0:
+                    dM = dM * (doc_end[:, f] == doc_end[:, f - 1])[:, None, None].to(acc)
                 if self.gamma != 1.0:
                     dM = dM * self.gamma
                 dM = self._fold_one(dM, rows0[:, f], lv0[:, f], s0[:, f], v0[:, f], rows1[:, f], lv1[:, f], s1[:, f], v1[:, f])

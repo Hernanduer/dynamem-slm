@@ -213,8 +213,16 @@ def said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, lstep, l
     out = kvs = None
     if n[2] + n[3]:  # the coda over the held states and each block's keys|values of them, one run
         with torch.set_grad_enabled(quick and bool(n[0] + n[2])):
+            bm_doc = getattr(model, "_bm_doc", None)
             do_ck = quick and bool(n[0] + n[2]) and getattr(model, "coda_ckpt", False) and len(model.coda) >= 2 and not torch.compiler.is_compiling()
-            if do_ck:
+            if bm_doc is not None:
+                if do_ck:
+                    use_qck = model.quick_coda_kv_ckpt_doc is not None
+                    out, kvs = model.quick_coda_kv_ckpt_doc(held, cis, bm_doc) if use_qck else model._coda_kv_ckpt(held, cis, bm=bm_doc)
+                else:
+                    use_qck = quick and model.quick_coda_kv_doc is not None
+                    out, kvs = model.quick_coda_kv_doc(held, cis, bm_doc) if use_qck else model._coda_kv(held, cis, bm=bm_doc)
+            elif do_ck:
                 use_qck = model.quick_coda_kv_ckpt is not None
                 bm_c = block_mask_2chunk(held.shape[1], model.c.chunk, held.device) if use_qck else None
                 out, kvs = model.quick_coda_kv_ckpt(held, cis, bm_c) if use_qck else model._coda_kv_ckpt(held, cis)

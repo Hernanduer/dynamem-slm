@@ -73,9 +73,15 @@ def classify_param(name):
         return "io.out"
     for blk in ("pre", "loop", "coda"):
         if name.startswith(f"{blk}."):
-            if any(k in name for k in (".fc.", ".out.")):
+            if ".sg." in name:
+                return "loop_ctrl"
+            if any(k in name for k in (".fc.", ".out.", ".moe.")):
                 return f"{blk}.mlp"
             return f"{blk}.attn"
+    if name == "pre_ar_q":
+        return "pre.attn"
+    if name == "coda_ar_q":
+        return "coda.attn"
     if name.startswith("mem."):
         return "mem"
     if name.startswith("lex_ent."):
@@ -88,8 +94,17 @@ def classify_param(name):
 
 
 def matrix_spectral_stats(t, center=False):
-    """SVD spectral capacity stats for a 2D weight matrix (or flattened >=2D matrix)."""
+    """SVD spectral capacity stats for a 2D weight matrix (or per-expert mean for 3D `(E, A, B)` MoE weights)."""
     w = t.detach().float().cpu()
+    if w.ndim == 3 and w.shape[1] >= 2 and w.shape[2] >= 2:
+        parts = [matrix_spectral_stats(w[e], center=center) for e in range(w.shape[0])]
+        parts = [p for p in parts if p is not None]
+        if not parts:
+            return None
+        return {
+            "k": parts[0]["k"],
+            **{key: sum(p[key] for p in parts) / len(parts) for key in ("erank_norm", "srank_norm", "top10_e", "rms", "near_zero")},
+        }
     if w.ndim > 2:
         w = w.reshape(w.shape[0], -1)
     if center:
@@ -194,11 +209,58 @@ def analyze_weights(model):
             qkv_groups[kname]["mats"].append(st)
     attn_qkv = {k: _summarize(qkv_groups[k]) for k in qkv_order}
 
+    # Per-expert MoE weight spectral breakdown (shared + each routed expert e=0..E-1)
+    moe_weights = {}
+    for grp in ("pre", "loop", "coda"):
+        seq = getattr(model, grp, None)
+        if seq is None:
+            continue
+        for bi, blk in enumerate(seq):
+            moe = getattr(blk, "moe", None)
+            if moe is None:
+                continue
+            bname = f"{grp}.{bi}"
+            sh_info = None
+            if getattr(moe, "sh_fc", None) is not None and getattr(moe, "sh_out", None) is not None:
+                sfc = matrix_spectral_stats(moe.sh_fc.weight)
+                sout = matrix_spectral_stats(moe.sh_out.weight)
+                sh_info = {
+                    "fc_erank_pct": round(100.0 * sfc["erank_norm"], 1),
+                    "out_erank_pct": round(100.0 * sout["erank_norm"], 1),
+                    "erank_pct": round(50.0 * (sfc["erank_norm"] + sout["erank_norm"]), 1),
+                    "srank_pct": round(50.0 * (sfc["srank_norm"] + sout["srank_norm"]), 1),
+                    "top10_energy_pct": round(50.0 * (sfc["top10_e"] + sout["top10_e"]), 1),
+                    "rms": round(0.5 * (sfc["rms"] + sout["rms"]), 4),
+                }
+            exps = []
+            for e in range(moe.n_experts):
+                efc = matrix_spectral_stats(moe.w_fc[e])
+                eout = matrix_spectral_stats(moe.w_out[e])
+                exps.append({
+                    "e": e,
+                    "fc_erank_pct": round(100.0 * efc["erank_norm"], 1),
+                    "out_erank_pct": round(100.0 * eout["erank_norm"], 1),
+                    "erank_pct": round(50.0 * (efc["erank_norm"] + eout["erank_norm"]), 1),
+                    "srank_pct": round(50.0 * (efc["srank_norm"] + eout["srank_norm"]), 1),
+                    "top10_energy_pct": round(50.0 * (efc["top10_e"] + eout["top10_e"]), 1),
+                    "rms": round(0.5 * (efc["rms"] + eout["rms"]), 4),
+                    "router_bias": round(float(moe.router_bias[e].detach().cpu()), 4),
+                })
+            moe_weights[bname] = {
+                "n_experts": moe.n_experts,
+                "top_k": moe.top_k,
+                "expert_dim": moe.expert_dim,
+                "shared_dim": moe.shared_dim,
+                "shared": sh_info,
+                "experts": exps,
+            }
+
     return {
         "base_params": base_total,
         "total_params": sum(p.numel() for p in model.parameters()),
         "subsystems": out,
         "attn_qkv": attn_qkv,
+        "moe_experts": moe_weights,
         "matrices": per_matrix,
     }
 
@@ -245,6 +307,7 @@ def analyze_activations(model, dev, prose_idx, reason_idx):
     for domain, idx_all in (("prose", prose_idx), ("reasoning", reason_idx)):
         mlp_stats = {}
         act_samples = defaultdict(list)
+        moe_stats = {}
         hooks = []
 
         def _make_fc_hook(bname):
@@ -268,6 +331,52 @@ def analyze_activations(model, dev, prose_idx, reason_idx):
                 st["calls"] += 1
             return _hook
 
+        def _make_moe_hook(bname, moe_mod):
+            def _hook(_mod, inp, _out):
+                x2 = inp[0].detach().reshape(-1, inp[0].shape[-1])
+                N = x2.shape[0]
+                if N == 0:
+                    return
+                E, K = moe_mod.n_experts, moe_mod.top_k
+                st = moe_stats.get(bname)
+                if st is None:
+                    st = {
+                        "total_slots": 0,
+                        "counts": [0] * E,
+                        "fired_per_unit": [torch.zeros(moe_mod.expert_dim, dtype=torch.long, device=x2.device) for _ in range(E)],
+                        "act_samples": [[] for _ in range(E)],
+                        "sh_count": 0,
+                        "sh_fired": torch.zeros(moe_mod.shared_dim, dtype=torch.long, device=x2.device) if moe_mod.shared_dim > 0 else None,
+                        "sh_samples": [],
+                    }
+                    moe_stats[bname] = st
+                xf = x2.to(moe_mod.w_fc.dtype)
+                sc = torch.sigmoid(moe_mod.router(xf).float()) + moe_mod.router_bias
+                top_idx = sc.topk(K, dim=-1).indices  # (N, K)
+                st["total_slots"] += N * K
+                if moe_mod.sh_fc is not None:
+                    sh_pre = moe_mod.sh_fc(xf)
+                    st["sh_count"] += N
+                    st["sh_fired"] += (sh_pre > 0).sum(dim=0)
+                    sh_y = moe_mod.sh_out(moe_mod.act(sh_pre))
+                    if len(st["sh_samples"]) < 8:
+                        sub = sh_y if sh_y.shape[0] <= 256 else sh_y[::max(1, sh_y.shape[0] // 256)][:256]
+                        st["sh_samples"].append(sub.float().cpu())
+                for e in range(E):
+                    tok_e = (top_idx == e).any(dim=-1).nonzero(as_tuple=True)[0]
+                    ne = int(tok_e.numel())
+                    if ne == 0:
+                        continue
+                    xe = xf.index_select(0, tok_e)
+                    pre_e = xe @ moe_mod.w_fc[e]
+                    st["counts"][e] += ne
+                    st["fired_per_unit"][e] += (pre_e > 0).sum(dim=0)
+                    if sum(t.shape[0] for t in st["act_samples"][e]) < 1536:
+                        ye = moe_mod.act(pre_e) @ moe_mod.w_out[e]
+                        sub = ye if ne <= 256 else ye[::max(1, ne // 256)][:256]
+                        st["act_samples"][e].append(sub.float().cpu())
+            return _hook
+
         def _make_blk_hook(bname):
             def _hook(_mod, _inp, out):
                 h = out[0] if isinstance(out, tuple) else out
@@ -284,8 +393,12 @@ def analyze_activations(model, dev, prose_idx, reason_idx):
                 continue
             for bi, blk in enumerate(seq):
                 bname = f"{grp}.{bi}"
-                if hasattr(blk, "fc"):
+                if getattr(blk, "fc", None) is not None:
                     hooks.append(blk.fc.register_forward_hook(_make_fc_hook(bname)))
+                elif getattr(blk, "moe", None) is not None:
+                    if getattr(blk.moe, "sh_fc", None) is not None:
+                        hooks.append(blk.moe.sh_fc.register_forward_hook(_make_fc_hook(bname)))
+                    hooks.append(blk.moe.register_forward_hook(_make_moe_hook(bname, blk.moe)))
                 hooks.append(blk.register_forward_hook(_make_blk_hook(bname)))
 
         try:
@@ -314,6 +427,43 @@ def analyze_activations(model, dev, prose_idx, reason_idx):
                 "calls": st["calls"],
             }
         results[domain] = dom_out
+
+        if moe_stats:
+            dom_moe = {}
+            for bname, st in moe_stats.items():
+                tot_s = max(st["total_slots"], 1)
+                sh_info = None
+                if st["sh_fired"] is not None and st["sh_count"] > 0:
+                    srate = st["sh_fired"].float().cpu() / st["sh_count"]
+                    sacts = torch.cat(st["sh_samples"], dim=0) if st["sh_samples"] else None
+                    sh_info = {
+                        "dead_pct": round(float((srate < 0.005).float().mean() * 100.0), 2),
+                        "active_pct": round(float(srate.mean() * 100.0), 1),
+                        "hyper_pct": round(float((srate > 0.50).float().mean() * 100.0), 1),
+                        "act_erank_pct": round(activation_erank_pct(sacts) if sacts is not None else 0.0, 1),
+                    }
+                exps = []
+                for e, cnt in enumerate(st["counts"]):
+                    if cnt > 0:
+                        erate = st["fired_per_unit"][e].float().cpu() / cnt
+                        dead_e = float((erate < 0.005).float().mean() * 100.0)
+                        act_e = float(erate.mean() * 100.0)
+                        hyp_e = float((erate > 0.50).float().mean() * 100.0)
+                        eacts = torch.cat(st["act_samples"][e], dim=0) if st["act_samples"][e] else None
+                        er_e = activation_erank_pct(eacts) if eacts is not None else 0.0
+                    else:
+                        dead_e, act_e, hyp_e, er_e = 100.0, 0.0, 0.0, 0.0
+                    exps.append({
+                        "e": e,
+                        "routed_tokens": cnt,
+                        "load_pct": round(100.0 * cnt / tot_s, 1),
+                        "dead_pct": round(dead_e, 2),
+                        "active_pct": round(act_e, 1),
+                        "hyper_pct": round(hyp_e, 1),
+                        "act_erank_pct": round(er_e, 1),
+                    })
+                dom_moe[bname] = {"shared": sh_info, "experts": exps}
+            results[f"{domain}_moe"] = dom_moe
     return results
 
 
@@ -414,6 +564,32 @@ def analyze_gradient_pressure(model, dev, prose_idx, prose_mask, reason_idx, rea
         ("prose", prose_idx, prose_mask, min(16, prose_idx.shape[0]), 2),
         ("reasoning", reason_idx, reason_mask, min(24, reason_idx.shape[0]), 4),
     ):
+        moe_grad_agg = {}
+        for grp in ("pre", "loop", "coda"):
+            seq = getattr(model, grp, None)
+            if seq is None:
+                continue
+            for bi, blk in enumerate(seq):
+                moe = getattr(blk, "moe", None)
+                if moe is None or moe.w_fc.grad is None or moe.w_out.grad is None:
+                    continue
+                bname = f"{grp}.{bi}"
+                gfc = moe.w_fc.grad.detach().float() / max(n_batches, 1)
+                gout = moe.w_out.grad.detach().float() / max(n_batches, 1)
+                wfc = moe.w_fc.detach().float()
+                wout = moe.w_out.detach().float()
+                sh_t = sh_n = 0
+                if getattr(moe, "sh_fc", None) is not None and moe.sh_fc.weight.grad is not None and moe.sh_out.weight.grad is not None:
+                    gsf = moe.sh_fc.weight.grad.detach().float() / max(n_batches, 1)
+                    gso = moe.sh_out.weight.grad.detach().float() / max(n_batches, 1)
+                    sh_t = float((gsf * moe.sh_fc.weight.detach().float()).abs().sum().item() + (gso * moe.sh_out.weight.detach().float()).abs().sum().item())
+                    sh_n = moe.sh_fc.weight.numel() + moe.sh_out.weight.numel()
+                e_rows = []
+                for e in range(moe.n_experts):
+                    et = float((gfc[e] * wfc[e]).abs().sum().item() + (gout[e] * wout[e]).abs().sum().item())
+                    en = wfc[e].numel() + wout[e].numel()
+                    e_rows.append((e, et, en))
+                moe_grad_agg[bname] = (sh_t, sh_n, e_rows)
         model.zero_grad(set_to_none=True)
         n_batches = 0
         # Accumulate mean loss gradient across held-out batches (read-only: never steps optimizer!)
@@ -454,6 +630,32 @@ def analyze_gradient_pressure(model, dev, prose_idx, prose_mask, reason_idx, rea
             qkv_agg[kname]["w2"] += float(wt.pow(2).sum().item())
             qkv_agg[kname]["taylor"] += float((gr * wt).abs().sum().item())
             qkv_agg[kname]["n"] += wt.numel()
+        moe_grad_agg = {}
+        for grp in ("pre", "loop", "coda"):
+            seq = getattr(model, grp, None)
+            if seq is None:
+                continue
+            for bi, blk in enumerate(seq):
+                moe = getattr(blk, "moe", None)
+                if moe is None or moe.w_fc.grad is None or moe.w_out.grad is None:
+                    continue
+                bname = f"{grp}.{bi}"
+                gfc = moe.w_fc.grad.detach().float() / max(n_batches, 1)
+                gout = moe.w_out.grad.detach().float() / max(n_batches, 1)
+                wfc = moe.w_fc.detach().float()
+                wout = moe.w_out.detach().float()
+                sh_t = sh_n = 0
+                if getattr(moe, "sh_fc", None) is not None and moe.sh_fc.weight.grad is not None and moe.sh_out.weight.grad is not None:
+                    gsf = moe.sh_fc.weight.grad.detach().float() / max(n_batches, 1)
+                    gso = moe.sh_out.weight.grad.detach().float() / max(n_batches, 1)
+                    sh_t = float((gsf * moe.sh_fc.weight.detach().float()).abs().sum().item() + (gso * moe.sh_out.weight.detach().float()).abs().sum().item())
+                    sh_n = moe.sh_fc.weight.numel() + moe.sh_out.weight.numel()
+                e_rows = []
+                for e in range(moe.n_experts):
+                    et = float((gfc[e] * wfc[e]).abs().sum().item() + (gout[e] * wout[e]).abs().sum().item())
+                    en = wfc[e].numel() + wout[e].numel()
+                    e_rows.append((e, et, en))
+                moe_grad_agg[bname] = (sh_t, sh_n, e_rows)
         model.zero_grad(set_to_none=True)
 
         base_taylor = sum(v["taylor"] for k, v in agg.items() if k not in ("vocab", "vocab_in", "norms")) or 1e-12
@@ -496,6 +698,21 @@ def analyze_gradient_pressure(model, dev, prose_idx, prose_mask, reason_idx, rea
             }
         results[domain] = dom_out
         results[f"{domain}_qkv"] = qkv_out
+        if moe_grad_agg:
+            moe_g_out = {}
+            for bname, (sh_t, sh_n, e_rows) in moe_grad_agg.items():
+                sh_st = ((100.0 * sh_t / base_taylor) / (100.0 * sh_n / base_n)) if sh_n > 0 else 0.0
+                moe_g_out[bname] = {
+                    "shared_starv": round(sh_st, 2),
+                    "experts": [
+                        {
+                            "e": e,
+                            "starvation_idx": round(((100.0 * et / base_taylor) / (100.0 * en / base_n)) if en > 0 else 0.0, 2),
+                        }
+                        for e, et, en in e_rows
+                    ],
+                }
+            results[f"{domain}_moe"] = moe_g_out
     return results
 
 
@@ -616,6 +833,47 @@ def print_report(rep):
         r_s = f"{r['dead_pct']:4.1f}/{r['active_pct']:4.1f}/{r['hyper_pct']:4.1f}%"
         print(f"  {b:8s} {p['width']:5d} | {p_s:>20s} {p['act_erank_pct']:5.1f}% | {r_s:>20s} {r['act_erank_pct']:5.1f}%")
 
+    wmoe = rep["weights"].get("moe_experts")
+    amoe_p = rep["activations"].get("prose_moe", {})
+    amoe_r = rep["activations"].get("reasoning_moe", {})
+    gmoe_p = rep["gradients"].get("prose_moe", {})
+    gmoe_r = rep["gradients"].get("reasoning_moe", {})
+    if wmoe:
+        print("\n--- [2b] Per-Expert MoE Spectral eRank%, Hyperactivity & Starvation ---")
+        for bname, wb in wmoe.items():
+            ap_b = amoe_p.get(bname, {})
+            ar_b = amoe_r.get(bname, {})
+            gp_b = gmoe_p.get(bname, {})
+            gr_b = gmoe_r.get(bname, {})
+            print(f"  [{bname}] sh={wb['shared_dim']} + {wb['n_experts']}x{wb['expert_dim']}@top{wb['top_k']}")
+            print(f"    {'Unit':6s} {'wER%':>5s} {'bias':>6s} | {'P:ld%':>5s} {'dead/act/hyp%':>17s} {'aER%':>5s} {'stP':>5s} | {'R:ld%':>5s} {'dead/act/hyp%':>17s} {'aER%':>5s} {'stR':>5s}")
+            if wb.get("shared") is not None:
+                ws = wb["shared"]
+                ps = ap_b.get("shared") or {}
+                rs = ar_b.get("shared") or {}
+                p_u = f"{ps.get('dead_pct', 0):4.1f}/{ps.get('active_pct', 0):4.1f}/{ps.get('hyper_pct', 0):4.1f}%"
+                r_u = f"{rs.get('dead_pct', 0):4.1f}/{rs.get('active_pct', 0):4.1f}/{rs.get('hyper_pct', 0):4.1f}%"
+                print(
+                    f"    {'shared':6s} {ws['erank_pct']:5.1f} {'   -  ':>6s} | "
+                    f"{'100.0':>5s} {p_u:>17s} {ps.get('act_erank_pct', 0):5.1f} {gp_b.get('shared_starv', 0):4.2f}x | "
+                    f"{'100.0':>5s} {r_u:>17s} {rs.get('act_erank_pct', 0):5.1f} {gr_b.get('shared_starv', 0):4.2f}x"
+                )
+            p_ex = {x["e"]: x for x in ap_b.get("experts", [])}
+            r_ex = {x["e"]: x for x in ar_b.get("experts", [])}
+            gp_ex = {x["e"]: x for x in gp_b.get("experts", [])}
+            gr_ex = {x["e"]: x for x in gr_b.get("experts", [])}
+            for we in wb["experts"]:
+                e = we["e"]
+                pe = p_ex.get(e, {})
+                re_ = r_ex.get(e, {})
+                p_u = f"{pe.get('dead_pct', 0):4.1f}/{pe.get('active_pct', 0):4.1f}/{pe.get('hyper_pct', 0):4.1f}%"
+                r_u = f"{re_.get('dead_pct', 0):4.1f}/{re_.get('active_pct', 0):4.1f}/{re_.get('hyper_pct', 0):4.1f}%"
+                print(
+                    f"    {'e' + str(e):6s} {we['erank_pct']:5.1f} {we['router_bias']:+6.3f} | "
+                    f"{pe.get('load_pct', 0):5.1f} {p_u:>17s} {pe.get('act_erank_pct', 0):5.1f} {gp_ex.get(e, {}).get('starvation_idx', 0):4.2f}x | "
+                    f"{re_.get('load_pct', 0):5.1f} {r_u:>17s} {re_.get('act_erank_pct', 0):5.1f} {gr_ex.get(e, {}).get('starvation_idx', 0):4.2f}x"
+                )
+
     print("\n--- [3] Depth (Loop Passes) & Memory Overlay Utility ---")
     ab = rep["ablations"]
     v5 = ab["valid_512"]
@@ -681,6 +939,18 @@ def print_compare(paths):
         f"{r['activations']['prose'].get('loop.0', {}).get('act_erank_pct', 0):.1f}/"
         f"{r['activations']['reasoning'].get('loop.0', {}).get('act_erank_pct', 0):.1f}%"
     ))
+    if any(r["weights"].get("moe_experts") for r in reps):
+        all_moe_blks = sorted({b for r in reps for b in r["weights"].get("moe_experts", {})})
+        for b in all_moe_blks:
+            def _moe_sum(r, b=b):
+                wb = r["weights"].get("moe_experts", {}).get(b)
+                if not wb:
+                    return "-"
+                ers = [x["erank_pct"] for x in wb["experts"]]
+                pe = r["activations"].get("prose_moe", {}).get(b, {}).get("experts", [])
+                hyps = [x["hyper_pct"] for x in pe] if pe else [0.0]
+                return f"eR {min(ers):.0f}-{max(ers):.0f}% h {max(hyps):.0f}%"
+            row(f"moe[{b}] eR / maxHyp", _moe_sum)
 
 
 def main():

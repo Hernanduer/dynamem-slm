@@ -45,3 +45,22 @@ def test_config_cli_override_layering_and_unknown_key_error(tmp_path):
     bad.write_text(json.dumps({"not_a_real_flag": 123}))
     with pytest.raises(ValueError, match="not_a_real_flag"):
         train.parse_args(["--config", str(bad)])
+
+
+def test_shared_train_builders_match_canonical_json():
+    from slm.model import SLM
+    from slm.tok import Vocab
+
+    a = train.parse_args(["--config", str(CFG_PATH), "--d", "64", "--n-head", "4", "--head", "16", "--kv-heads", "4",
+                          "--coda-n-head", "4", "--coda-kv-heads", "4", "--mlp", "128", "--loop-mlp", "128", "--coda-mlp", "128",
+                          "--moe-dim", "64", "--moe-shared", "64", "--loop-split-gates", "16",
+                          "--n-pre", "1", "--n-loop", "1", "--coda", "1", "--expand", "64", "--lex-ent", "64", "--dv", "32", "--retro-bind", "32"])
+    dswap = train.resolve_runtime(a)
+    tok = Vocab(["alpha", "beta", "gamma"])
+    cfg = train.build_config(a, tok, second=True, default_swap=dswap)
+    m = SLM(cfg)
+    train.configure_model(m, a, "cpu", compile_model=False)
+    opt, _, lr_adam, wd_muon = train.build_optimizer(m, a, "cpu")
+    assert m.mem.one_back is True and m.thin_mlp is True and m.thin_fed is True and m.mem.half is True
+    assert m.mem.fast_crowd is True and m.mem.fast_near is True and m.HARD_PASSES == a.hard_passes
+    assert lr_adam == pytest.approx(a.lr_adam) and wd_muon == pytest.approx(a.wd_muon) and opt is not None

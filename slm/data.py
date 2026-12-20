@@ -36,10 +36,11 @@ class Batches(IterableDataset):
     worker drew one stream seeded by the seed plus --start-step, so a run carried on saw other batches; --workers changed
     them; and a new mix or the second stage's reach began a few batches late, at whatever batch the workers had reached.)"""
 
-    def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0, p_oov_task=0.0, story_max=4096, think_story=0.0):
+    def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0, p_oov_task=0.0, story_max=4096, think_story=0.0, doc_mask=False):
         self.seed, self.tokens, self.lens, self.chunk, self.tok, self.scan, self.start = seed, tokens, lens, chunk, tok, scan, start
         self.story_max = int(story_max)
         self.think_story = float(think_story)
+        self.doc_mask = bool(doc_mask)
         cum = boosted(boost) if boost else CUM
         self.mix = torch.tensor([b - a for a, b in zip([0] + cum, cum)], dtype=torch.float64).share_memory_()
         self.stories, self.p_story = stories, p_story if stories is not None else 0.0
@@ -69,7 +70,9 @@ class Batches(IterableDataset):
             p_sh = self.p_sheet if (self.p_sheet > 0 and (self.stage2 is None or second)) else 0.0
             p_st = max(0.0, self.p_story - 0.5 * p_sh) if self.p_story > 0 else 0.0
             u = r.random()
+            is_story = False
             if u < p_st:
+                is_story = True
                 n = min(n, self.story_max)  # allow long multi-turn/article open-text sequences without clipping at 1024
                 convs = [story_conv(r, self.stories, n, self.tok, think_story=self.think_story) for _ in range(self.tokens // n)]
             elif u < p_st + p_sh:
@@ -88,7 +91,13 @@ class Batches(IterableDataset):
                                       long_oow=tasks.LONG_OOW, stories=self.stories if self.mix_chat > 0 else None,
                                       mix_chat=self.mix_chat, think_story=self.think_story) for _ in range(self.tokens // n)]  # some about a few things only
             batch = as_tensor(convs, n, self.chunk, most_sheets(n))
-            yield batch if self.scan is None else (*batch, {**self.scan(*batch), "step": step})  # (after the draws: none of them is changed)
+            if self.scan is None:
+                yield batch
+            else:
+                meta = {**self.scan(*batch), "step": step}
+                if self.doc_mask and is_story:
+                    meta["doc_id"] = pack_doc_ids(convs, n)
+                yield (*batch, meta)  # (after the draws: none of them is changed)
 
 
 class Scan:
@@ -126,11 +135,11 @@ def most_sheets(max_len):
     return max(2, max_len // 256)
 
 
-def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0, p_oov_task=0.0, story_max=4096, think_story=0.0):
+def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0, p_oov_task=0.0, story_max=4096, think_story=0.0, doc_mask=False):
     """Yields batches as `as_tensor` builds them, encoded in vocabulary `tok`, those of the steps from `start` + 1 on (`Batches`).
     `boost` replaces the sampling weight of some tasks for this stream, as in {"chain": 24}. With `scan` (a `Scan`), each
     batch comes with what it reads from it, a fourth entry, and its step."""
-    return DataLoader(Batches(seed, tokens, lens, chunk, tok, stories, p_story, boost, scan, start, mix_chat=mix_chat, wiki_sheets=wiki_sheets, p_sheet=p_sheet, p_oov_task=p_oov_task, story_max=story_max, think_story=think_story), batch_size=None, num_workers=workers,
+    return DataLoader(Batches(seed, tokens, lens, chunk, tok, stories, p_story, boost, scan, start, mix_chat=mix_chat, wiki_sheets=wiki_sheets, p_sheet=p_sheet, p_oov_task=p_oov_task, story_max=story_max, think_story=think_story, doc_mask=doc_mask), batch_size=None, num_workers=workers,
                       pin_memory=True, prefetch_factor=4, persistent_workers=True)
 
 
@@ -179,6 +188,28 @@ def afar(conv, passes):
     thoughts = unpack(conv)[0]
     rows = (thoughts[:, passes - 1, 0, 1:] >= 0).nonzero() if thoughts.shape[1] >= passes else ()
     return rows if len(rows) else None
+
+
+def pack_doc_ids(convs, max_len):
+    """Monotonic non-decreasing document IDs `(N, max_len)` int16 matching `pack(c, max_len)`:
+    position 0 (`BOS`) gets doc 0, each turn's tokens get `turn.doc`, and trailing `PAD` tokens get `last_doc + 1`
+    so every position attends at least to itself (zero NaNs) while never crossing document or padding boundaries."""
+    out = np.empty((len(convs), max_len), np.int16)
+    for b, c in enumerate(convs):
+        pos = 1
+        out[b, 0] = 0
+        last_doc = 0
+        for t in c.turns:
+            d = int(getattr(t, "doc", 0))
+            m = min(len(t.toks), max_len - pos)
+            if m <= 0:
+                break
+            out[b, pos:pos + m] = d
+            pos += m
+            last_doc = d
+        if pos < max_len:
+            out[b, pos:] = last_doc + 1
+    return torch.from_numpy(out)
 
 
 def as_tensor(convs, max_len, chunk, sheets=1):

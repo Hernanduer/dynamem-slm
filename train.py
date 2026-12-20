@@ -44,7 +44,7 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from torch.optim._muon import _adjust_lr
+from torch.optim._muon import DEFAULT_A, DEFAULT_B, DEFAULT_C, DEFAULT_NS_STEPS, EPS, _adjust_lr
 from torch.optim.optimizer import _to_scalar
 
 from collections import Counter
@@ -206,6 +206,136 @@ def resolve_runtime(a):
     return preset["swap"]
 
 
+def build_config(a, tok, old=None, second=False, default_swap=SWAP):
+    """Build and validate `Config` from parsed CLI/`configs/train.json` args `a` (shared by `train()` and benchmarks)."""
+    point = 0 if a.no_feed else a.point
+    cap = (old.c.cap if old else 100) if a.cap is None else a.cap
+    if a.reach is None:
+        a.reach = 24 if cap > STEPS + 1 else 0
+    think = dict(max_loops=STEPS + 1, cap=cap, slots=SLOTS, feed=not a.no_feed, point=point, ahead=bool(point), nowhere=bool(point))
+    assert not a.reach or STEPS < a.reach < cap, "--reach is the longest chain of the second stage: more than 7 steps, and the cap has to be above it (--cap)"
+    expand = 4096 if a.expand is None else a.expand
+    dw, id_dim, id_scale, a.swap = word_table(a.dw, a.id_dim, a.id_scale, a.swap, old, bool(len(tok)), default_swap=default_swap)
+    cfg = (replace(old.c, expand=old.c.expand if a.expand is None else a.expand, **think) if old else
+           Config(**BASE, small_emb=bool(len(tok)), expand=expand, words=len(tok), in_proj=bool(len(tok)),
+                  untied_vocab=bool(a.untied_vocab and len(tok)), head=a.head, kv_heads=a.kv_heads,
+                  mlp=384 if a.mlp is None else a.mlp,
+                  dw=dw, id_dim=id_dim, id_scale=id_scale,
+                  lex_min_id=(tok.lex_min_id if getattr(tok, "is_unigram", False) else 0), **think))
+    if old and a.untied_vocab:
+        assert old.c.untied_vocab, "--untied-vocab cannot be added on --resume to a tied checkpoint"
+    if a.d is not None:
+        assert not old or a.d == old.c.d, f"--d ({a.d}) cannot change on --resume (old {old.c.d})"
+        cfg.d = a.d
+    if a.n_head is not None:
+        assert not old or a.n_head == old.c.n_head, f"--n-head ({a.n_head}) cannot change on --resume (old {old.c.n_head})"
+        cfg.n_head = a.n_head
+    if a.coda_n_head is not None:
+        assert not old or a.coda_n_head == old.c.coda_n_head, f"--coda-n-head ({a.coda_n_head}) cannot change on --resume (old {old.c.coda_n_head})"
+        cfg.coda_n_head = a.coda_n_head
+    if a.coda_kv_heads is not None:
+        assert not old or a.coda_kv_heads == old.c.coda_kv_heads, f"--coda-kv-heads ({a.coda_kv_heads}) cannot change on --resume (old {old.c.coda_kv_heads})"
+        cfg.coda_kv_heads = a.coda_kv_heads
+    if a.n_pre is not None:
+        assert a.n_pre >= 0, f"--n-pre ({a.n_pre}) must be >= 0"
+        assert not old or a.n_pre == old.c.n_pre, f"--n-pre ({a.n_pre}) cannot change on --resume (old {old.c.n_pre})"
+        cfg.n_pre = a.n_pre
+    if a.coda is not None:
+        assert a.coda >= 0, f"--coda ({a.coda}) must be >= 0"
+        assert not old or a.coda == old.c.coda, f"--coda ({a.coda}) cannot change on --resume (old {old.c.coda})"
+        cfg.coda = a.coda
+    if a.n_loop is not None:
+        assert a.n_loop >= 0, f"--n-loop ({a.n_loop}) must be >= 0"
+        if old:
+            assert a.n_loop >= old.c.n_loop, f"--n-loop ({a.n_loop}) must be >= checkpoint's ({old.c.n_loop})"
+        cfg.n_loop = a.n_loop
+    for k_mlp in ("mlp", "loop_mlp", "coda_mlp"):
+        v_mlp = getattr(a, k_mlp)
+        if v_mlp is not None:
+            if old:
+                old_v = getattr(old.c, k_mlp) or old.c.mlp
+                assert v_mlp >= old_v, f"--{k_mlp.replace('_', '-')} ({v_mlp}) must be >= checkpoint's ({old_v})"
+            setattr(cfg, k_mlp, v_mlp)
+    cfg.near = reads_inside(a.near, cfg.expand, second, cfg.near)
+    for name in ("chunk", "anchor", "lanes", "lane_k", "simple_hc", "mem_pre_loop", "pass_attn", "pass_attn_heads", "infiloop", "loopback",
+                 "step_drop", "whole_drop", "self_feed", "silent_on", "silent_explore",
+                 "ponder_calm", "explore_ent", "explore_rand", "calm_later",
+                 "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
+                 "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx", "aim_mlp",
+                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono", "point_vis", "point_vis_cap", "lex_ent", "retro_bind", "retro_heads", "dv", "mem_read_heads",
+                 "set_decay", "mem_decay", "lex_decay",
+                 "block_attn_res", "moe_experts", "moe_top_k", "moe_dim", "moe_shared", "moe_pre0", "moe_loop", "loop_split_gates"):
+        if getattr(a, name) is not None:
+            setattr(cfg, name, getattr(a, name))
+    if old:
+        for k_s in ("block_attn_res", "moe_experts", "moe_top_k", "moe_dim", "moe_shared", "moe_pre0", "moe_loop", "loop_split_gates"):
+            if getattr(a, k_s) is not None:
+                assert getattr(cfg, k_s) == getattr(old.c, k_s), f"--{k_s.replace('_', '-')} cannot change on --resume (old {getattr(old.c, k_s)})"
+    if old and a.mem_pre_loop is not None:
+        assert a.mem_pre_loop == old.c.mem_pre_loop, f"--mem-pre-loop ({a.mem_pre_loop}) cannot change on --resume (old {old.c.mem_pre_loop})"
+    if cfg.mem_pre_loop:
+        a.near = False
+        cfg.near = False
+    if not old and a.ponder_calm is None and cfg.explore_ent > 0:
+        cfg.ponder_calm = 0.005
+    if a.pass0_full is not None:
+        cfg.pass0_full = {"stories": 1, "calm": 2}[a.pass0_full]
+    if cfg.infiloop and cfg.pass_attn:
+        cfg.pass_attn = 0
+    return cfg
+
+
+def configure_model(model, a, dev, compile_model=True):
+    """Apply `train.py` runtime fast-path flags and compilation from parsed args `a` (single source of truth)."""
+    model.mem.half = a.bf16
+    model.mem.fast_crowd = True
+    model.mem.fast_near = True
+    model.alone, model.split, model.mem.one_back, model.alone_fed, model.thin_fed, model.thin_mlp = (
+        a.alone, a.split_rows, a.one_back, a.alone_fed, a.thin_fed, a.thin_mlp,
+    )
+    model.thin_once = a.thin_once
+    model.HARD_PASSES = int(a.hard_passes)
+    model.mem.near_half, model.mem.near_reuse, model.back_reuse = a.near_half, a.near_reuse, a.back_reuse
+    model.multi_sweep = a.multi_sweep
+    memory.TRITON, model.thin_near_step = a.triton_overlap, a.thin_near_step
+    HEAD.update(block=a.head_block, fold=a.head_fold)
+    assert not (model.c.mem_gate and dev == "cuda" and a.compile == "whole"), "a read gate (Config.mem_gate) counts its reads in Python: not in the whole pass compiled"
+    compile_sig = (a.compile == "whole", a.compile_rows, True if a.compile_dynamic else None, a.compile_prelude, a.compile_graphs, a.compile_coda, a.doc_mask)
+    if compile_model and a.compile != "off" and dev == "cuda" and not model.is_compiled(compile_sig):
+        model.compile_conv(
+            workers=a.compile_workers, whole=a.compile == "whole", rows=a.compile_rows,
+            dynamic=True if a.compile_dynamic else None, prelude=a.compile_prelude,
+            graphs=a.compile_graphs, coda=a.compile_coda, doc_mask=a.doc_mask,
+        )
+    return model
+
+
+def build_optimizer(model, a, dev):
+    """Build `(opt, opt_names, lr_adam, wd_muon)` from parsed args `a` (shared by `train()` and benchmarks)."""
+    hidden = [(name, p) for name, p in model.named_parameters() if MUON.fullmatch(name)]
+    decay_np = [(name, p) for name, p in model.named_parameters() if p.ndim >= 2 and name not in ("vocab", "vocab_in") and not MUON.fullmatch(name)]
+    rest_np = [(name, p) for name, p in model.named_parameters() if p.ndim < 2 or name in ("vocab", "vocab_in")]
+    decay, rest = [p for _, p in decay_np], [p for _, p in rest_np]
+    opt_names = [[[n for n, _ in decay_np], [n for n, _ in rest_np]], [[n for n, _ in hidden]]]
+    lr_adam = a.lr if a.lr_adam is None else a.lr_adam
+    wd_muon = a.wd if a.wd_muon is None else a.wd_muon
+    opt = torch.optim.AdamW(
+        [{"params": decay, "weight_decay": a.wd, "lr_scale": lr_adam / a.lr if a.lr else 1.0},
+         {"params": rest, "weight_decay": 0.0, "lr_scale": lr_adam / a.lr if a.lr else 1.0}],
+        lr=lr_adam, betas=(0.9, 0.95), fused=dev == "cuda",
+    )
+    assert hidden and all(p.ndim in (2, 3) for _, p in hidden)
+    muon = dict(lr=a.lr, weight_decay=wd_muon, adjust_lr_fn="match_rms_adamw")
+    use_custom_muon = a.muon_fused or a.normuon or model.c.moe_experts > 0
+    opt = Both(
+        opt,
+        Muon([p for _, p in hidden], compiled=a.compile_muon and dev == "cuda" and a.compile != "off",
+             normuon=a.normuon, normuon_beta2=a.normuon_beta2, **muon) if use_custom_muon else
+        torch.optim.Muon([p for _, p in hidden], **muon),
+    )
+    return opt, opt_names, lr_adam, wd_muon
+
+
 def reads_inside(near, expand, second, has=False):
     """Whether the model reads inside a chunk (`Config.near`: a token also reads what its own chunk's earlier tokens
     wrote to the memory, which is otherwise read only from the next chunk on; no weights; the user, 18 November: "Yes
@@ -247,7 +377,7 @@ def word_table(dw=None, id_dim=None, id_scale=None, swap=None, old=None, words=T
 
 # The hidden matrices Muon trains (the user's design, 20 November): the blocks' four, the memory's three, the pointer's
 # three. NOT word, word_in, emb, vocab, the pass vectors or the gates, which have two dimensions too: AdamW trains those.
-MUON = re.compile(r"(pre|loop|coda)\.\d+\.(qkv|proj|fc|out)\.weight|mem\.(q|q_extra|v|o|o_extra|retro_qp|retro_kp|retro_k)\.weight|(spot|aim|after)\.weight|lex_ent\.(v_self|v_sh1|o_ent)\.weight")
+MUON = re.compile(r"(pre|loop|coda)\.\d+\.(qkv|proj|fc|out)\.weight|(pre|loop|coda)\.\d+\.moe\.(sh_fc\.weight|sh_out\.weight|w_fc|w_out)|mem\.(q|q_extra|v|o|o_extra|retro_qp|retro_kp|retro_k)\.weight|(spot|aim|after)\.weight|lex_ent\.(v_self|v_sh1|o_ent)\.weight")
 
 
 class Both:
@@ -294,24 +424,46 @@ def orthogonal(stacks, coefficients, steps, eps):
     return outs
 
 
+def normuon_bucket(ob, v_b, inv_in, inv_bc, reduce_dim: int, b2: float):
+    """Batched per-bucket NorMuon (arXiv:2510.05491): neuron-wise second-moment EMA + Frobenius norm preservation
+    on zero-padded `(N, A, B)` Newton-Schulz buckets (`reduce_dim` in {1, 2}). Zero padding stays exact 0."""
+    o_f = ob.float()
+    orig_n = o_f.square().sum(dim=(1, 2), keepdim=True).sqrt().clamp(min=1e-10)
+    sq_mean = o_f.square().sum(dim=reduce_dim, keepdim=True) * inv_in
+    v_new = v_b * b2 + sq_mean * (1.0 - b2)
+    o_n = o_f * (v_new * inv_bc).add(1e-10).rsqrt()
+    new_n = o_n.square().sum(dim=(1, 2), keepdim=True).sqrt().clamp(min=1e-10)
+    return o_n * (orig_n / new_n), v_new
+
+
 DEFAULT_COMPILE_MUON = True
 FAST_STEP_PREP = True
 
 
-class Muon(torch.optim.Muon):
-    """(--muon-fused) torch.optim.Muon with the same step in a few launches (20 November, a review's part 2, item 5: torch's step
-    loops over the matrices, about 22 launches each). Every matrix's momentum and nesterov in one call each, the decoupled
-    weight decay in one, Newton-Schulz on every matrix of a group as one batch (`orthogonal`; compiled with `compiled`): each
-    in bfloat16, a matrix with more rows than columns transposed as torch's, padded with zeros to the largest (until the
-    evening of 20 November a batch a shape, 12 batches for the design's 26 matrices: a second review's part 2, item 4), the
-    step at each matrix's own rate. The state is torch's (a momentum buffer a matrix): either optimizer loads the other's.
-    A matrix with no gradient is left exactly as it is, as torch's step leaves it: no momentum, no decay, no step. The same
-    numbers as torch's to rounding: a product of a batch is not always added up in the order of a product of one matrix."""
+class Muon(torch.optim.Optimizer):
+    """(--muon-fused) Batched Newton-Schulz Muon with optional NorMuon (arXiv:2510.05491, neuron-wise second-moment
+    normalization + norm preservation) and native 3D stacked MoE expert support `(E, in, out)` (each expert slice
+    orthogonalized & normalized independently). State dict is drop-in compatible with `torch.optim.Muon`."""
 
-    def __init__(self, params, compiled=False, **kw):
-        super().__init__(params, **kw)
+    def __init__(self, params, lr=1e-3, weight_decay=0.1, momentum=0.95, nesterov=True,
+                 ns_coefficients=(DEFAULT_A, DEFAULT_B, DEFAULT_C), eps=EPS, ns_steps=DEFAULT_NS_STEPS,
+                 adjust_lr_fn=None, compiled=False, normuon=False, normuon_beta2=0.95):
+        defaults = dict(lr=lr, weight_decay=weight_decay, momentum=momentum, nesterov=nesterov,
+                        ns_coefficients=ns_coefficients, eps=eps, ns_steps=ns_steps, adjust_lr_fn=adjust_lr_fn)
+        super().__init__(params, defaults)
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.ndim not in (2, 3):
+                    raise ValueError(f"Muon expects 2D or 3D (E, in, out) params, got {tuple(p.shape)}")
         self.orth = torch.compile(orthogonal, fullgraph=True, dynamic=False) if compiled else orthogonal
+        self._normuon_fn = torch.compile(normuon_bucket, fullgraph=True, dynamic=False) if (compiled and normuon) else normuon_bucket
+        self.normuon = bool(normuon)
+        self.normuon_beta2 = float(normuon_beta2)
         self._step_cache = {}
+
+    def load_state_dict(self, state_dict):
+        super().load_state_dict(state_dict)
+        self._step_cache.clear()
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -321,59 +473,133 @@ class Muon(torch.optim.Muon):
             if not ps:
                 continue
             for p in ps:
-                if "momentum_buffer" not in self.state[p]:
-                    self.state[p]["momentum_buffer"] = torch.zeros_like(p.grad, memory_format=torch.preserve_format)
+                st = self.state[p]
+                if "momentum_buffer" not in st:
+                    st["momentum_buffer"] = torch.zeros_like(p.grad, memory_format=torch.preserve_format)
+                if self.normuon and "normuon_v" not in st:
+                    v_shape = (p.size(0), 1) if p.ndim == 2 else (p.size(0), 1, p.size(2))
+                    st["normuon_v"] = torch.zeros(v_shape, device=p.device, dtype=torch.float32)
+                    st["normuon_step"] = 0
             bufs = [self.state[p]["momentum_buffer"] for p in ps]
-            key = (tuple(id(p) for p in ps), tuple(id(b) for b in bufs), group["adjust_lr_fn"])
+            key = (tuple(id(p) for p in ps), tuple(id(b) for b in bufs), group["adjust_lr_fn"], self.normuon)
             cached = self._step_cache.get(key)
             if cached is None:
-                tall = [p.size(0) > p.size(1) for p in ps]
-                sizes = [(p.size(1), p.size(0)) if t else tuple(p.shape) for p, t in zip(ps, tall)]  # as Newton-Schulz takes them
-                max_a = max(a for a, _ in sizes)
-                max_b = max(b for _, b in sizes)
-                actual_el = sum(a * b for a, b in sizes)
-                # Bucket wide heterogeneous sets (e.g. mlp150 256x2016 + 256x1536 + 128x256: 18.6M -> 7.0M padded)
-                # while keeping compact uniform/small groups in a single batch.
-                if max_b >= 512 and len(ps) * max_a * max_b > 2 * actual_el:
-                    grps = {}
-                    for i, (a, b) in enumerate(sizes):
-                        bk = (0, 0) if a <= 128 else ((1, 0) if b <= 512 else (2, b))
-                        grps.setdefault(bk, []).append(i)
-                    buckets = [grps[k] for k in sorted(grps)]
-                else:
-                    buckets = [list(range(len(ps)))]
-                batches, into_pairs, out_meta = [], [], []
-                for ix in buckets:
-                    ba = max(sizes[i][0] for i in ix)
-                    bb = max(sizes[i][1] for i in ix)
+                # Flatten 2D params and 3D `(E, A, B)` expert stacks into a flat list of 2D slices for Newton-Schulz
+                slices = []  # (p_idx, e_idx_or_None, a_orig, b_orig, tall, red_dim, in_dim)
+                for pi, p in enumerate(ps):
+                    if p.ndim == 2:
+                        a, b = p.shape
+                        t_flag = a > b
+                        # Linear (out=a, in=b): after optional .mT, in-axis is dim 2 if not tall else dim 1
+                        slices.append((pi, None, a, b, t_flag, 1 if t_flag else 2, b))
+                    else:
+                        E, a, b = p.shape
+                        t_flag = a > b
+                        # MoE (E, in=a, out=b): after optional .mT, in-axis is dim 1 if not tall else dim 2
+                        red = 2 if t_flag else 1
+                        for ei in range(E):
+                            slices.append((pi, ei, a, b, t_flag, red, a))
+                ns_sizes = [(b, a) if t else (a, b) for _, _, a, b, t, _, _ in slices]
+                max_a = max(a for a, _ in ns_sizes)
+                max_b = max(b for _, b in ns_sizes)
+                actual_el = sum(a * b for a, b in ns_sizes)
+                split_size = max_b >= 512 and len(slices) * max_a * max_b > 2 * actual_el
+                grps = {}
+                for si, (a, b) in enumerate(ns_sizes):
+                    sz_k = ((0, 0) if a <= 128 else ((1, 0) if b <= 512 else (2, b))) if split_size else (0, 0)
+                    bk = (sz_k, slices[si][5]) if self.normuon else sz_k
+                    grps.setdefault(bk, []).append(si)
+                buckets = [grps[k] for k in sorted(grps)]
+
+                dev0 = ps[0].device
+                batches, into_pairs, out_meta, nm_meta = [], [], [], []
+                v_buf_views, v_state_views = [], []
+                slice_loc = {}  # si -> (bi, j)
+                for bi, ix in enumerate(buckets):
+                    ba = max(ns_sizes[si][0] for si in ix)
+                    bb = max(ns_sizes[si][1] for si in ix)
                     bt = ps[0].new_zeros((len(ix), ba, bb), dtype=torch.bfloat16)
                     batches.append(bt)
-                    for j, i in enumerate(ix):
-                        a, b = sizes[i]
-                        into_pairs.append((i, bt[j, :a, :b]))
-                    out_meta.append((ix, [(sizes[i][0], sizes[i][1], tall[i]) for i in ix]))
+                    for j, si in enumerate(ix):
+                        a, b = ns_sizes[si]
+                        into_pairs.append((si, bt[j, :a, :b]))
+                        slice_loc[si] = (bi, j)
+                    out_meta.append((ix, [(ns_sizes[si][0], ns_sizes[si][1], slices[si][4]) for si in ix]))
+                    if self.normuon:
+                        red = slices[ix[0]][5]
+                        v_b = torch.zeros((len(ix), ba, 1) if red == 2 else (len(ix), 1, bb), device=dev0, dtype=torch.float32)
+                        inv_in = torch.tensor([1.0 / slices[si][6] for si in ix], device=dev0, dtype=torch.float32).view(-1, 1, 1)
+                        p_idxs = [slices[si][0] for si in ix]
+                        bc_cpu = torch.empty((len(ix), 1, 1), dtype=torch.float32, pin_memory=(dev0.type == "cuda"))
+                        bc_gpu = torch.empty((len(ix), 1, 1), device=dev0, dtype=torch.float32)
+                        for j, si in enumerate(ix):
+                            pi, ei, a_o, b_o, t_flag, _, _ = slices[si]
+                            out_n = a_o if ei is None else b_o
+                            v_st = self.state[ps[pi]]["normuon_v"]
+                            sv = v_st.view(out_n) if ei is None else v_st[ei].view(out_n)
+                            bv = v_b[j, :out_n, 0] if red == 2 else v_b[j, 0, :out_n]
+                            v_buf_views.append(bv)
+                            v_state_views.append(sv)
+                        nm_meta.append((red, v_b, inv_in, p_idxs, bc_cpu, bc_gpu))
                 into_pairs.sort(key=lambda x: x[0])
                 into = [v for _, v in into_pairs]
+                # Precompute fast zero-copy unpack recipe per parameter (supports contiguous 3D views!)
+                unpack = []  # per pi: (is_3d, bi, j0, count, a, b, tall)
+                si = 0
+                for pi, p in enumerate(ps):
+                    if p.ndim == 2:
+                        bi, j0 = slice_loc[si]
+                        a, b = ns_sizes[si]
+                        unpack.append((False, bi, j0, 1, a, b, slices[si][4]))
+                        si += 1
+                    else:
+                        E = p.size(0)
+                        bi, j0 = slice_loc[si]
+                        a, b = ns_sizes[si]
+                        # Guaranteed consecutive in same bucket because all E slices share shape/tall/red
+                        assert all(slice_loc[si + e] == (bi, j0 + e) for e in range(E))
+                        unpack.append((True, bi, j0, E, a, b, slices[si][4]))
+                        si += E
                 rgrp = {}
                 for i, p in enumerate(ps):
-                    rgrp.setdefault(_adjust_lr(1.0, group["adjust_lr_fn"], p.shape), []).append(i)
-                cached = (tall, batches, into, out_meta, list(rgrp.items()))
+                    rgrp.setdefault(_adjust_lr(1.0, group["adjust_lr_fn"], p.shape[-2:]), []).append(i)
+                cached = (slices, batches, into, out_meta, nm_meta, v_buf_views, v_state_views, unpack, list(rgrp.items()))
                 self._step_cache[key] = cached
-            tall, batches, into, out_meta, rgrp = cached
+            slices, batches, into, out_meta, nm_meta, v_buf_views, v_state_views, unpack, rgrp = cached
             grads = [p.grad for p in ps]
             lr, m = _to_scalar(group["lr"]), group["momentum"]
             torch._foreach_lerp_(bufs, grads, 1 - m)
             ups = torch._foreach_lerp(grads, bufs, m) if group["nesterov"] else bufs
             torch._foreach_mul_(ps, 1 - lr * group["weight_decay"])
-            torch._foreach_copy_(into, [u.mT if t else u for u, t in zip(ups, tall)])  # (padding stays exact 0 across steps)
+            src_slices = [
+                (ups[pi].mT if t else ups[pi]) if ei is None else (ups[pi][ei].mT if t else ups[pi][ei])
+                for pi, ei, _, _, t, _, _ in slices
+            ]
+            torch._foreach_copy_(into, src_slices)  # (padding stays exact 0 across steps)
             outs = self.orth(batches, group["ns_coefficients"], group["ns_steps"], group["eps"])
-            mine = [None] * len(ps)
             dt = ps[0].dtype
-            for ob, (ix, meta) in zip(outs, out_meta):
-                of = ob.to(dt)
-                for j, (i, (a, b, t)) in enumerate(zip(ix, meta)):
-                    sl = of[j, :a, :b]
-                    mine[i] = sl.mT if t else sl  # each its own, unpadded
+            if self.normuon:
+                b2 = self.normuon_beta2
+                for p in ps:
+                    st = self.state[p]
+                    st["normuon_step"] = int(st.get("normuon_step", 0)) + 1
+                inv_bc_by_p = [1.0 / (1.0 - (b2 ** self.state[p]["normuon_step"])) for p in ps]
+                torch._foreach_copy_(v_buf_views, v_state_views)
+                ofs = []
+                for ob, (red, v_b, inv_in, p_idxs, bc_cpu, bc_gpu) in zip(outs, nm_meta):
+                    bc_cpu.view(-1).copy_(torch.tensor([inv_bc_by_p[pi] for pi in p_idxs], dtype=torch.float32))
+                    bc_gpu.copy_(bc_cpu, non_blocking=True)
+                    o_scaled, v_new = self._normuon_fn(ob, v_b, inv_in, bc_gpu, red, b2)
+                    v_b.copy_(v_new)
+                    ofs.append(o_scaled.to(dt))
+                torch._foreach_copy_(v_state_views, v_buf_views)
+            else:
+                ofs = [ob.to(dt) for ob in outs]
+            # Zero-copy unpack for both 2D Linear and 3D stacked MoE expert params
+            mine = [None] * len(ps)
+            for pi, (is_3d, bi, j0, cnt, a, b, t) in enumerate(unpack):
+                sl = ofs[bi][j0:j0 + cnt, :a, :b] if is_3d else ofs[bi][j0, :a, :b]
+                mine[pi] = sl.mT if t else sl
             for mult, ix in rgrp:
                 torch._foreach_add_([ps[i] for i in ix], [mine[i] for i in ix], alpha=-(lr * mult))
 
@@ -393,8 +619,12 @@ def fits(opt, saved):
             return f"its {name} has groups of {held} weights, this run's of {sizes}"
         for p, i in zip([p for g in o.param_groups for p in g["params"]], [i for g in s["param_groups"] for i in g["params"]]):
             for k, v in s["state"].get(i, {}).items():
-                if torch.is_tensor(v) and v.ndim and v.shape != p.shape:
-                    return f"its {name}'s {k} is of shape {tuple(v.shape)} for a weight of shape {tuple(p.shape)}"
+                if torch.is_tensor(v) and v.ndim:
+                    if k == "normuon_v":
+                        if v.ndim != p.ndim or not all(vd in (1, pd) for vd, pd in zip(v.shape, p.shape)):
+                            return f"its {name}'s {k} is of shape {tuple(v.shape)} for a weight of shape {tuple(p.shape)}"
+                    elif v.shape != p.shape:
+                        return f"its {name}'s {k} is of shape {tuple(v.shape)} for a weight of shape {tuple(p.shape)}"
     return None
 
 
@@ -945,6 +1175,30 @@ def build_parser():
                     help="accumulate CPU weight average (SWA) from STEP to --steps into OUT/swa/ (overrides --swa-cooldown; 0 = off)")
     ap.add_argument("--swa-every", type=int, default=100, metavar="N",
                     help="with --swa-cooldown / --swa-from: sample weights into the SWA running sum every N steps (default: 100)")
+    ap.add_argument("--normuon", action=argparse.BooleanOptionalAction, default=False,
+                    help="NorMuon (arXiv:2510.05491): neuron-wise second-moment normalization + norm preservation after Muon Newton-Schulz (+0 base weights)")
+    ap.add_argument("--normuon-beta2", type=float, default=0.95, metavar="B",
+                    help="second-moment EMA decay beta2 for --normuon (default: 0.95)")
+    ap.add_argument("--doc-mask", action=argparse.BooleanOptionalAction, default=False,
+                    help="training-only document-boundary masking across packed story docs (FlexAttention + pre_canon + Overlay dM + LexEntOverlay; +0 base weights)")
+    ap.add_argument("--block-attn-res", action=argparse.BooleanOptionalAction, default=None,
+                    help="Moonshot Block Attention Residuals across pre blocks and coda blocks (+(n_pre+coda)*d base weights, zero-init)")
+    ap.add_argument("--moe-experts", type=int, default=None, metavar="E",
+                    help="Sparse ReLU^2 MoE routed experts in pre[1:] & coda[:] (0 = off; e.g. 8)")
+    ap.add_argument("--moe-top-k", type=int, default=None, metavar="K",
+                    help="routed MoE experts active per token (default: 2)")
+    ap.add_argument("--moe-dim", type=int, default=None, metavar="D",
+                    help="hidden width per routed MoE expert (default: 512)")
+    ap.add_argument("--moe-shared", type=int, default=None, metavar="D",
+                    help="always-on shared MoE expert hidden width (default: 512; 0 = none)")
+    ap.add_argument("--moe-pre0", action=argparse.BooleanOptionalAction, default=None,
+                    help="if set, also make pre[0] an MoE block (default False keeps pre[0] dense like Gemini 4 Neon)")
+    ap.add_argument("--moe-loop", action=argparse.BooleanOptionalAction, default=None,
+                    help="if set, also make loop[:] MoE blocks when --moe-experts > 0 (Inkling-style per-pass re-routing)")
+    ap.add_argument("--loop-split-gates", type=int, default=None, metavar="R",
+                    help="Inkling-style low-rank split cross-pass conditioning gates (Q, K, V, MLP) on loop passes r >= 1 (0 = off; e.g. 64)")
+    ap.add_argument("--moe-bias-rate", type=float, default=1e-3, metavar="G",
+                    help="auxiliary-loss-free router bias update rate per optimizer step (default: 1e-3)")
     ap.add_argument("--then", metavar="OPTIONS",
                     help="when this run ends, run train.py with these options (one string) in this process, on this model: the second stage after the "
                          "first, with no new process, compile or loader start; its --resume must be this run's checkpoint. The same numbers as "
@@ -1018,14 +1272,6 @@ def main(argv=None, carried=None):
         missing = [s for s in SYMBOLS if s not in tok]
         if missing:
             tok = Vocab(tok.words + missing)
-    point = 0 if a.no_feed else a.point
-    # How the data lays out a chain of thought. A pointer's keys hold what follows a place, and it has a place for "nowhere".
-    cap = (old.c.cap if old else 100) if a.cap is None else a.cap
-    if a.reach is None:
-        a.reach = 24 if cap > STEPS + 1 else 0  # the second stage's chains need the passes
-    think = dict(max_loops=STEPS + 1, cap=cap, slots=SLOTS, feed=not a.no_feed, point=point, ahead=bool(point), nowhere=bool(point))
-    assert not a.reach or STEPS < a.reach < cap, "--reach is the longest chain of the second stage: more than 7 steps, and the cap has to be above it (--cap)"
-    expand = 4096 if a.expand is None else a.expand
     # The second stage: longer chains, the read inside a chunk. A fine-tune is in it from the start, and so is a run carried on past
     # where it begins. Default Stage-1 length caps at 14,000 steps (D248) so 32k-40k runs spend extra budget in Stage 2.
     if a.second_at is not None:
@@ -1038,66 +1284,9 @@ def main(argv=None, carried=None):
     assert 0 <= fall <= a.steps and 0 < a.floor <= 1, "--fall: at most --steps; --floor: in (0, 1]"
     if a.warmup is None:
         a.warmup = 100 if tune else 500
-    dw, id_dim, id_scale, a.swap = word_table(a.dw, a.id_dim, a.id_scale, a.swap, old, bool(len(tok)), default_swap=default_swap)
+    cfg = build_config(a, tok, old=old, second=second, default_swap=default_swap)
     if a.colab:
         print(f"colab preset (D218): batch_tokens={a.batch_tokens} lr={a.lr:g} swap={a.swap} workers={a.workers} compile_workers={a.compile_workers} gpu_gb={a.gpu_gb:g}", flush=True)
-    cfg = (replace(old.c, expand=old.c.expand if a.expand is None else a.expand, **think) if old else
-           Config(**BASE, small_emb=bool(len(tok)), expand=expand, words=len(tok), in_proj=bool(len(tok)),
-                  untied_vocab=bool(a.untied_vocab and len(tok)), head=a.head, kv_heads=a.kv_heads,
-                  mlp=384 if a.mlp is None else a.mlp,
-                  dw=dw, id_dim=id_dim, id_scale=id_scale,
-                  lex_min_id=(tok.lex_min_id if getattr(tok, "is_unigram", False) else 0), **think))
-    if old and a.untied_vocab:
-        assert old.c.untied_vocab, "--untied-vocab cannot be added on --resume to a tied checkpoint"
-    if a.d is not None:
-        assert not old or a.d == old.c.d, f"--d ({a.d}) cannot change on --resume (old {old.c.d})"
-        cfg.d = a.d
-    if a.n_head is not None:
-        assert not old or a.n_head == old.c.n_head, f"--n-head ({a.n_head}) cannot change on --resume (old {old.c.n_head})"
-        cfg.n_head = a.n_head
-    if a.coda_n_head is not None:
-        assert not old or a.coda_n_head == old.c.coda_n_head, f"--coda-n-head ({a.coda_n_head}) cannot change on --resume (old {old.c.coda_n_head})"
-        cfg.coda_n_head = a.coda_n_head
-    if a.coda_kv_heads is not None:
-        assert not old or a.coda_kv_heads == old.c.coda_kv_heads, f"--coda-kv-heads ({a.coda_kv_heads}) cannot change on --resume (old {old.c.coda_kv_heads})"
-        cfg.coda_kv_heads = a.coda_kv_heads
-    if a.n_pre is not None:
-        assert a.n_pre >= 0, f"--n-pre ({a.n_pre}) must be >= 0"
-        assert not old or a.n_pre == old.c.n_pre, f"--n-pre ({a.n_pre}) cannot change on --resume (old {old.c.n_pre})"
-        cfg.n_pre = a.n_pre
-    if a.coda is not None:
-        assert a.coda >= 0, f"--coda ({a.coda}) must be >= 0"
-        assert not old or a.coda == old.c.coda, f"--coda ({a.coda}) cannot change on --resume (old {old.c.coda})"
-        cfg.coda = a.coda
-    if a.n_loop is not None:
-        assert a.n_loop >= 0, f"--n-loop ({a.n_loop}) must be >= 0"
-        if old:
-            assert a.n_loop >= old.c.n_loop, f"--n-loop ({a.n_loop}) must be >= checkpoint's ({old.c.n_loop})"
-        cfg.n_loop = a.n_loop
-    for k_mlp in ("mlp", "loop_mlp", "coda_mlp"):
-        v_mlp = getattr(a, k_mlp)
-        if v_mlp is not None:
-            if old:
-                old_v = getattr(old.c, k_mlp) or old.c.mlp
-                assert v_mlp >= old_v, f"--{k_mlp.replace('_', '-')} ({v_mlp}) must be >= checkpoint's ({old_v})"
-            setattr(cfg, k_mlp, v_mlp)
-    cfg.near = reads_inside(a.near, cfg.expand, second, cfg.near)
-    for name in ("chunk", "anchor", "lanes", "lane_k", "simple_hc", "mem_pre_loop", "pass_attn", "pass_attn_heads", "infiloop", "loopback",
-                 "step_drop", "whole_drop", "self_feed", "silent_on", "silent_explore",
-                 "ponder_calm", "explore_ent", "explore_rand", "calm_later",
-                 "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
-                 "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx", "aim_mlp",
-                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono", "point_vis", "point_vis_cap", "lex_ent", "retro_bind", "retro_heads", "dv", "mem_read_heads",
-                 "set_decay", "mem_decay", "lex_decay"):
-        if getattr(a, name) is not None:
-            setattr(cfg, name, getattr(a, name))
-    if old and a.mem_pre_loop is not None:
-        assert a.mem_pre_loop == old.c.mem_pre_loop, f"--mem-pre-loop ({a.mem_pre_loop}) cannot change on --resume (old {old.c.mem_pre_loop})"
-    if cfg.mem_pre_loop:
-        a.near = False
-        cfg.near = False
-    if not old and a.ponder_calm is None and cfg.explore_ent > 0:
-        cfg.ponder_calm = 0.005
     assert cfg.chunk >= 16 and all(L % cfg.chunk == 0 for L in a.lens), f"--chunk ({cfg.chunk}) must divide every length in --lens ({a.lens})"
     assert cfg.retro_bind == 0 or (cfg.retro_bind > 0 and cfg.retro_bind % 8 == 0 and cfg.retro_bind <= 128), \
         f"--retro-bind ({cfg.retro_bind}) must be 0 or a multiple of 8 in [8, 128]"
@@ -1118,18 +1307,16 @@ def main(argv=None, carried=None):
     assert cfg.point_rope >= 0 and cfg.point_rope % 2 == 0 and (not cfg.point_rope or cfg.point_rope < cfg.point), "--point-rope must be even and in [0, --point)"
     assert cfg.lex_ent == 0 or (cfg.lex_ent > 0 and cfg.lex_ent % 8 == 0 and ((cfg.lex_ent // 8) & ((cfg.lex_ent // 8) - 1)) == 0), \
         "--lex-ent must be 0 or a positive multiple of 8 with power-of-2 block size (e.g. 1024)"
-    if a.pass0_full is not None:
-        cfg.pass0_full = {"stories": 1, "calm": 2}[a.pass0_full]
     assert cfg.lanes >= 1, "--lanes: at least 1"
     assert cfg.lane_k == 0 or (cfg.lanes > 1 and 0 < cfg.lane_k < cfg.lanes - 1), "--lane-k: 0 or in 1..lanes-2"
     assert not cfg.simple_hc or cfg.lanes > 1, "--simple-hc requires --lanes > 1"
     assert cfg.pass_attn >= 0, "--pass-attn: >= 0"
     assert cfg.pass_attn_heads >= 1 and cfg.d % cfg.pass_attn_heads == 0, "--pass-attn-heads must be >= 1 and divide --d"
     assert not (cfg.infiloop and cfg.loopback), "--infiloop and --loopback are mutually exclusive"
-    if cfg.infiloop and cfg.pass_attn:
-        cfg.pass_attn = 0
     assert not cfg.loopback or cfg.pass_attn > 0, "--loopback requires --pass-attn > 0"
     assert not cfg.pass_attn or cfg.pass_attn % cfg.pass_attn_heads == 0, "--pass-attn must be divisible by --pass-attn-heads"
+    assert cfg.loop_split_gates >= 0, "--loop-split-gates must be >= 0"
+    assert not cfg.moe_loop or cfg.moe_experts > 0, "--moe-loop requires --moe-experts > 0"
     assert cfg.step_gate >= 0 and cfg.rand_is >= 0 and 0 <= cfg.gate_drop <= 1, "--step-gate, --rand-is: >= 0; --gate-drop in [0, 1]"
     assert not cfg.step_gate_dx or cfg.step_gate > 0, "--step-gate-dx requires --step-gate > 0"
     assert not cfg.point_mid or cfg.point > 0, "--point-mid requires --point > 0"
@@ -1325,21 +1512,7 @@ def main(argv=None, carried=None):
         assert old and all(torch.equal(v, carried.state_dict()[k]) for k, v in old.state_dict().items()), "--then: --resume must be the run's own last checkpoint"
         carried.load_state_dict(model.state_dict())
         carried.c, carried.tok, model = model.c, tok, carried
-    model.mem.half = a.bf16
-    model.mem.fast_crowd = True  # the write crowding as one sum a key: the same numbers, less work (the user, 18 November)
-    model.mem.fast_near = True   # the read inside a chunk by matching keys, not from a table of the writes: the same numbers, less work and memory (the user, 18 November)
-    model.alone, model.split, model.mem.one_back, model.alone_fed, model.thin_fed, model.thin_mlp = a.alone, a.split_rows, a.one_back, a.alone_fed, a.thin_fed, a.thin_mlp
-    model.thin_once = a.thin_once
-    model.HARD_PASSES = int(a.hard_passes)
-    model.mem.near_half, model.mem.near_reuse, model.back_reuse = a.near_half, a.near_reuse, a.back_reuse
-    model.multi_sweep = a.multi_sweep
-    memory.TRITON, model.thin_near_step = a.triton_overlap, a.thin_near_step
-    HEAD.update(block=a.head_block, fold=a.head_fold)
-    assert not (cfg.mem_gate and dev == "cuda" and a.compile == "whole"), "a read gate (Config.mem_gate) counts its reads in Python: not in the whole pass compiled"
-    compile_sig = (a.compile == "whole", a.compile_rows, True if a.compile_dynamic else None, a.compile_prelude, a.compile_graphs, a.compile_coda)
-    if a.compile != "off" and dev == "cuda" and not model.is_compiled(compile_sig):  # (a carried model is compiled already, incl. D293 quick_loop)
-        model.compile_conv(workers=a.compile_workers, whole=a.compile == "whole", rows=a.compile_rows, dynamic=True if a.compile_dynamic else None, prelude=a.compile_prelude,
-                           graphs=a.compile_graphs, coda=a.compile_coda)
+    configure_model(model, a, dev)
     from slm import fastpaths
     if dev == "cuda":
         print(fastpaths.describe_config(model), flush=True)
@@ -1429,20 +1602,26 @@ def main(argv=None, carried=None):
         tally = torch.zeros(2, 5, device=dev)  # task batches, story batches: batches, real swaps, eligible words, word tokens, swapped tokens
         print(f"swap training: {a.swap} fresh rows a batch, a in [{lo}, {hi}], " + ("the words asked for first" if a.swap_asked else "--no-swap-asked"), flush=True)
 
-    hidden = [(name, p) for name, p in model.named_parameters() if MUON.fullmatch(name)]  # Muon's matrices
-    decay_np = [(name, p) for name, p in model.named_parameters() if p.ndim >= 2 and name not in ("vocab", "vocab_in") and not MUON.fullmatch(name)]
-    rest_np = [(name, p) for name, p in model.named_parameters() if p.ndim < 2 or name in ("vocab", "vocab_in")]
-    decay, rest = [p for _, p in decay_np], [p for _, p in rest_np]
-    opt_names = [[[n for n, _ in decay_np], [n for n, _ in rest_np]], [[n for n, _ in hidden]]]
-    lr_adam = a.lr if a.lr_adam is None else a.lr_adam
-    wd_muon = a.wd if a.wd_muon is None else a.wd_muon
-    opt = torch.optim.AdamW([{"params": decay, "weight_decay": a.wd, "lr_scale": lr_adam / a.lr if a.lr else 1.0},
-                             {"params": rest, "weight_decay": 0.0, "lr_scale": lr_adam / a.lr if a.lr else 1.0}],
-                            lr=lr_adam, betas=(0.9, 0.95), fused=dev == "cuda")
-    assert hidden and all(p.ndim == 2 for _, p in hidden)
-    muon = dict(lr=a.lr, weight_decay=wd_muon, adjust_lr_fn="match_rms_adamw")
-    opt = Both(opt, Muon([p for _, p in hidden], compiled=a.compile_muon and dev == "cuda" and a.compile != "off", **muon) if a.muon_fused else
-               torch.optim.Muon([p for _, p in hidden], **muon))  # (--muon-fused: torch's step in few launches)
+    opt, opt_names, lr_adam, wd_muon = build_optimizer(model, a, dev)
+    if a.normuon or a.doc_mask or cfg.block_attn_res or cfg.moe_experts or cfg.loop_split_gates:
+        ptb = []
+        if a.normuon:
+            ptb.append(f"NorMuon(b2={a.normuon_beta2:g}, +0w)")
+        if a.doc_mask:
+            ptb.append("doc_mask(attn+canon+dM+lex, +0w)")
+        if cfg.block_attn_res:
+            ar_w = sum(p.numel() for n, p in model.named_parameters() if n in ("pre_ar_q", "coda_ar_q"))
+            ptb.append(f"BlockAttnRes(+{ar_w:,}w)")
+        if cfg.moe_experts:
+            moe_n = sum(1 for b in (*model.pre, *model.loop, *(model.coda if cfg.coda else ())) if b.moe is not None)
+            moe_w = sum(p.numel() for n, p in model.named_parameters() if ".moe." in n)
+            act_w = cfg.moe_shared + cfg.moe_top_k * cfg.moe_dim
+            tot_w = cfg.moe_shared + cfg.moe_experts * cfg.moe_dim
+            ptb.append(f"MoE({moe_n}blks{'+loop' if cfg.moe_loop else ''}, sh={cfg.moe_shared}+{cfg.moe_experts}x{cfg.moe_dim}@top{cfg.moe_top_k} [act={act_w}/tot={tot_w}], {moe_w:,}w, bias_r={a.moe_bias_rate:g})")
+        if cfg.loop_split_gates:
+            sg_w = sum(p.numel() for n, p in model.named_parameters() if ".sg." in n)
+            ptb.append(f"SplitGates(r={cfg.loop_split_gates}, +{sg_w:,}w)")
+        print("ptb upgrades: " + " | ".join(ptb), flush=True)
     if a.lr_adam is not None or a.wd_muon is not None or a.cosine_fall:
         print(f"decoupled opt: lr_muon={a.lr:g} lr_adam={lr_adam:g} wd_muon={wd_muon:g} wd_adam={a.wd:g} cosine={a.cosine_fall}", flush=True)
     # The optimizer's running averages, where the run that saved the checkpoint left them beside it: a run carried on (--start-step)
@@ -1485,8 +1664,10 @@ def main(argv=None, carried=None):
     # had none, so a run stopped inside its warm-up went on at the full rate); one without that state eases back in over 50 steps.
     ease = 50 if a.start_step and not restored else 0
     warm = 0 if ease else (saved or {}).get("warm", 0) if a.start_step else 0 if restored else a.warmup
-    print(f"Muon for {len(hidden)} hidden matrices ({sum(p.numel() for _, p in hidden):,} weights), AdamW for "
-          f"{sum(p.numel() for p in decay + rest):,} (with the word rows); the learning rate {a.lr:g} "
+    muon_ps = [p for g in opt.opts[1].param_groups for p in g["params"]]
+    adam_ps = [p for g in opt.opts[0].param_groups for p in g["params"]]
+    print(f"Muon for {len(muon_ps)} hidden matrices ({sum(p.numel() for p in muon_ps):,} weights), AdamW for "
+          f"{sum(p.numel() for p in adam_ps):,} (with the word rows); the learning rate {a.lr:g} "
           + (f"eased back in over {ease} steps" if ease else f"after a warm-up to step {warm}" if warm > a.start_step else
              "from the first step" + (" (the optimizer carried)" if restored else " (--warmup 0)"))
           + (f", falling in a line from step {a.steps - fall} to {a.floor:g} of it at step {a.steps}" if fall else f", flat to step {a.steps}")
@@ -1608,7 +1789,7 @@ def main(argv=None, carried=None):
     # The batches of the steps from --start-step + 1 on, each drawn by the seed and its micro-step (`Batches`, 21 November)
     batches = loader(a.seed, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost, scan, start=a.start_step * grad_accum,
                      mix_chat=a.mix_chat, wiki_sheets=wiki_sheets, p_sheet=a.p_sheet, p_oov_task=p_oov_task, story_max=a.story_max,
-                     think_story=a.think_story)
+                     think_story=a.think_story, doc_mask=a.doc_mask)
     data = batches.dataset  # (what the workers read: shared memory, or set here before they start)
     mix, errors = data.mix.clone(), None  # the mix the run was given, and each task's error rate so far
     if a.flex and a.reach and cfg.cap > cfg.max_loops and has_first:
@@ -1728,6 +1909,8 @@ def main(argv=None, carried=None):
                 quiet = got["quiet"]  # some token can be calm; where none can, the draw below is kept and its all-false result not passed
                 conv, sheets, load_at, rows = (t.to(dev, non_blocking=True) for t in (conv, sheets, load_at, rows))
                 far = None if far is None else far.to(dev, non_blocking=True)
+                doc_id = got.get("doc_id")
+                doc_id = None if doc_id is None else doc_id.to(dev, non_blocking=True)
                 thoughts, points = (t.long() for t in unpack(conv))
                 idx, mask, tid = conv[:, 0].long(), conv[:, 1].float(), conv[:, 2]
                 if a.swap:  # the words this batch shows before it asks for them get fresh ids, everywhere the batch holds token ids
@@ -1776,7 +1959,7 @@ def main(argv=None, carried=None):
                                              points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
                                              regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost, fed_rows=feeding, read_cost=a.read_cost,
                                              task_ls=a.task_ls, task_zloss=(a.task_zloss if (second or a.task_zloss_s1 is None) else a.task_zloss_s1), point_ls=a.point_ls, aim_drop=a.aim_drop,
-                                             point_pos_drop=a.point_pos_drop, point_rope_drop=a.point_rope_drop, no_says=no_says,
+                                             point_pos_drop=a.point_pos_drop, point_rope_drop=a.point_rope_drop, no_says=no_says, doc_id=doc_id,
                                              **({"step_drop": model.c.step_drop, "whole_drop": model.c.whole_drop, "self_feed": model.c.self_feed}
                                                 if second and (model.c.step_drop or model.c.whole_drop or model.c.self_feed) else {}))
                 if want_fp and _fp_rep is not None:
@@ -1803,6 +1986,8 @@ def main(argv=None, carried=None):
                 stats = merged
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
+            if cfg.moe_experts:
+                model.update_moe_biases(rate=a.moe_bias_rate)
             if swa_from and step >= swa_from and ((step - swa_from) % a.swa_every == 0 or step == a.steps):
                 with torch.no_grad():
                     if swa_sum is None:

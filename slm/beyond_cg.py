@@ -238,6 +238,27 @@ def _foreach_add_grouped(dsts, srcs):
             ds[0].add_(ss[0])
 
 
+def _foreach_copy_grouped(dsts, srcs):
+    """In-place multi-tensor `dst.copy_(src)` grouped by matching dtype (collapses N DtoD copies into 1 kernel/dtype)."""
+    by_dt = {}
+    for d, s in zip(dsts, srcs):
+        if s is None:
+            continue
+        if d.dtype == s.dtype:
+            g = by_dt.get(d.dtype)
+            if g is None:
+                by_dt[d.dtype] = ([d], [s])
+            else:
+                g[0].append(d); g[1].append(s)
+        else:
+            d.copy_(s)
+    for ds, ss in by_dt.values():
+        if len(ds) > 1:
+            torch._foreach_copy_(ds, ss)
+        else:
+            ds[0].copy_(ss[0])
+
+
 def _foreach_zero_grouped(tensors):
     """In-place multi-tensor zero grouped by dtype."""
     by_dt = {}
@@ -348,7 +369,8 @@ class BeyondCGPool:
         xk_in = xk if xak is None else xk + xak
         xk_in = xk_in + torch.where(on[:, None], m._mhc_read_2d(hnk, sk), 0).to(xk.dtype)
         xk_in = xk_in + torch.where(on[:, None], m._ares_read_2d(hnk, phk, None), 0).to(xk.dtype)
-        out_b = m._rows_blocks(xk_in, lift, ck, wins, sees, wi, wj, ww, on, v0k, midk, r_meta=(tlim, bounds, wj32, ww32))
+        sg_msg = m._sg_msg(hnk, xk_in, xk, lift, on[:, None]) if m.c.loop_split_gates else None
+        out_b = m._rows_blocks(xk_in, lift, ck, wins, sees, wi, wj, ww, on, v0k, midk, r_meta=(tlim, bounds, wj32, ww32), sg_msg=sg_msg)
         y, new_midk = out_b if midk is not None else (out_b, [])
         h_m, _, z = m.mem.query_heads(y[None])
         z_idx, z_val = z[0][0], z[1][0]
@@ -588,7 +610,7 @@ class BeyondCGPool:
         gb_fwd = torch.cuda.CUDAGraph()
         gb_bwd = torch.cuda.CUDAGraph()
         ga_bwd = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(ga_fwd, pool=self.pool, stream=s):
+        with torch.cuda.graph(ga_fwd, pool=self.pool, stream=s, capture_error_mode="thread_local"):
             with ac():
                 oa = fn_a(xk_l, sk_l, phk_l, on_s, lift_l, ck_s, sees_s, wi_s, wj_s, ww_s, tlim_s, bounds_s, wj32_s, ww32_s, weigh_s, err_l, widx_s, wval_l, xak_l, v0k_l, *wins_l, *midk_l)
             with torch.no_grad():
@@ -597,14 +619,14 @@ class BeyondCGPool:
                 sb["nb"][:kp].copy_(oa[4]); sb["hnk"][:kp].copy_(oa[5]); sb["xk_in"][:kp].copy_(oa[6])
                 for i in range(n_mid):
                     sb["midk_out"][i][:kp].copy_(oa[7 + i])
-        with torch.cuda.graph(gb_fwd, pool=self.pool, stream=s):
+        with torch.cuda.graph(gb_fwd, pool=self.pool, stream=s, capture_error_mode="thread_local"):
             with ac():
                 ob = fn_b(xk_bl, sk_bl, phk_bl, on_s, back_l, got_l, gd_s, y_l, hm_l, nb_l, hnk_l, xkin_l)
             with torch.no_grad():
                 sb["new"][:kp].copy_(ob[0]); sb["hk"][:kp].copy_(ob[1]); sb["sk_stop"][:kp].copy_(ob[2])
                 sb["counts"].copy_(ob[3]); sb["counts_sum"].add_(ob[3])
                 sb["sk_out"][:kp].copy_(ob[4]); sb["phk_out"][:kp].copy_(ob[5]); sb["xn"][:kp].copy_(ob[6])
-        with torch.cuda.graph(gb_bwd, pool=self.pool, stream=s):
+        with torch.cuda.graph(gb_bwd, pool=self.pool, stream=s, capture_error_mode="thread_local"):
             gb = torch.autograd.grad(ob, b_targets, b_gouts, allow_unused=True)
             with torch.no_grad():
                 def _cp(dst, g):
@@ -622,7 +644,7 @@ class BeyondCGPool:
                         if gb[p] is not None: self.d_params[pi].add_(gb[p])
                         p += 1
         del ob, gb
-        with torch.cuda.graph(ga_bwd, pool=self.pool, stream=s):
+        with torch.cuda.graph(ga_bwd, pool=self.pool, stream=s, capture_error_mode="thread_local"):
             ga = torch.autograd.grad([oa[0], oa[1], oa[3], oa[4], oa[5], oa[6], *oa[7:]], a_targets, a_gouts, allow_unused=True)
             with torch.no_grad():
                 p = 0
@@ -1503,6 +1525,10 @@ class PreLoopBeyondCGPool:
         self.u_cap = 0
         self.kv_bids = None
         self.kv_bids_int = []
+        self.moe_dw_bids = None
+        self.moe_dw_bids_int = []
+        self.moe_dw_layers = ()
+        self.moe_dw_pidx = ()
         self.a_params = None
         self.b_params = None
         self.all_params = None
@@ -1522,6 +1548,20 @@ class PreLoopBeyondCGPool:
 
     def __del__(self):
         self._clear_kv_bids()
+        self._clear_moe_bids()
+
+    def _clear_moe_bids(self):
+        if self.moe_dw_bids_int:
+            try:
+                from . import moe_kernel as mk
+                for bid in self.moe_dw_bids_int:
+                    mk._MOE_DW_REG.release_persistent(bid)
+            except Exception:
+                pass
+            self.moe_dw_bids_int = []
+        self.moe_dw_bids = None
+        self.moe_dw_layers = ()
+        self.moe_dw_pidx = ()
 
     def _clear_kv_bids(self):
         if self.kv_bids_int:
@@ -1558,6 +1598,7 @@ class PreLoopBeyondCGPool:
     def reset(self):
         self.gen += 1
         self._clear_kv_bids()
+        self._clear_moe_bids()
         self.buckets.clear()
         self.pool = torch.cuda.graph_pool_handle()
         self.shared_bufs = None
@@ -1586,15 +1627,27 @@ class PreLoopBeyondCGPool:
         kv_u_list = list(rest[:n_loop])
         kv_toks = rest[n_loop:2 * n_loop]
         kv_bids = rest[2 * n_loop:3 * n_loop]
-        midk = list(rest[3 * n_loop:]) if len(rest) > 3 * n_loop else None
+        p = 3 * n_loop
+        n_moe = len(self.moe_dw_layers) if self.moe_dw_bids else 0
+        if n_moe:
+            moe_toks = rest[p:p + n_moe]; p += n_moe
+            moe_bids = rest[p:p + n_moe]; p += n_moe
+            moe_shared = [None] * n_loop
+            for k_m, li in enumerate(self.moe_dw_layers):
+                moe_shared[li] = (moe_toks[k_m], moe_bids[k_m])
+        else:
+            moe_shared = None
+        midk = list(rest[p:]) if len(rest) > p else None
         win_shared = [(kv_toks[i], kv_bids[i]) for i in range(n_loop)]
         got = m.mem.out_heads(None, [got_mem])
         gate, counts = m._read_gate_parts(y_in, on[:, None], h_m)
         got = got * gate
         xk_mem = xk_in + torch.where(on[:, None], got, 0).to(xk.dtype)
+        sg_msg = m._sg_msg(hnk, xk_in, xk, lift, on[:, None]) if m.c.loop_split_gates else None
         out_b = m._rows_blocks(
             xk_mem, lift, ck, kv_u_list, sees, wi, wj, ww, on, v0k, midk,
-            r_meta=(tlim, bounds, wj32, ww32), back_2d=back_2d, win_shared=win_shared,
+            r_meta=(tlim, bounds, wj32, ww32), back_2d=back_2d, win_shared=win_shared, sg_msg=sg_msg,
+            moe_shared=moe_shared,
         )
         cand, new_midk = out_b if midk is not None else (out_b, [])
         dx = cand - xk
@@ -1792,7 +1845,39 @@ class PreLoopBeyondCGPool:
             self.d_params = [torch.zeros_like(p) for p in self.all_params]
             self.a_pidx = [p_idx[id(p)] for p in self.a_params]
             self.b_pidx = [p_idx[id(p)] for p in self.b_params]
+            self._clear_moe_bids()
+            if ac_dtype in (torch.bfloat16, torch.float16) and HAS_TRITON:
+                try:
+                    from . import moe_kernel as mk
+                    from .layers import relu2 as _relu2
+                except Exception:
+                    mk = None
+                if mk is not None:
+                    mlayers, mbids, mbids_int, mpidx = [], [], [], []
+                    skip_ids = set()
+                    for li, blk in enumerate(self.m.loop):
+                        if (blk.moe is not None and blk.moe.act is _relu2
+                                and blk.moe.w_fc.requires_grad and blk.moe.w_out.requires_grad
+                                and id(blk.moe.w_fc) in p_idx and id(blk.moe.w_out) in p_idx
+                                and mk.can_triton_moe_relu2(xk_bl.to(ac_dtype), blk.moe.w_fc)):
+                            pi_fc = p_idx[id(blk.moe.w_fc)]
+                            pi_out = p_idx[id(blk.moe.w_out)]
+                            bid_m, bid_mt = mk._MOE_DW_REG.register_persistent((self.d_params[pi_fc], self.d_params[pi_out]))
+                            mlayers.append(li); mbids.append(bid_mt); mbids_int.append(bid_m)
+                            mpidx.extend((pi_fc, pi_out))
+                            skip_ids.add(id(blk.moe.w_fc)); skip_ids.add(id(blk.moe.w_out))
+                    if mlayers:
+                        self.moe_dw_layers = tuple(mlayers)
+                        self.moe_dw_bids = tuple(mbids)
+                        self.moe_dw_bids_int = mbids_int
+                        self.moe_dw_pidx = tuple(mpidx)
+                        self.b_params = [p for p in self.b_params if id(p) not in skip_ids]
+                        self.b_pidx = [p_idx[id(p)] for p in self.b_params]
             del oa, a_diff, ga_all, ob, gb_all
+
+        n_moe = len(self.moe_dw_layers) if self.moe_dw_bids else 0
+        moe_toks = [torch.zeros((), dtype=ac_dtype, device=dev, requires_grad=True) for _ in range(n_moe)]
+        moe_bids = list(self.moe_dw_bids) if n_moe else []
 
         if self.compile_inner:
             if self.dynamic_compile:
@@ -1811,7 +1896,7 @@ class PreLoopBeyondCGPool:
             fn_a, fn_b = self._part_a, self._part_b
 
         a_targets = [xk_l, sk_l, phk_l, lift_l, xak_l, *self.a_params]
-        b_targets = [xk_bl, sk_bl, phk_bl, *midk_l, got_l, y_l, hm_l, hnk_l, xkin_l, lift_bl, v0k_l, *kv_toks, *self.b_params]
+        b_targets = [xk_bl, sk_bl, phk_bl, *midk_l, got_l, y_l, hm_l, hnk_l, xkin_l, lift_bl, v0k_l, *kv_toks, *moe_toks, *self.b_params]
         a_gouts = [sb["g_y"][:kp], sb["g_hm"][:kp], sb["d_z_val"][:kp], sb["g_hnk"][:kp], sb["g_xk_in"][:kp]]
         b_gouts = [
             sb["g_new"][:kp], sb["g_hk"][:kp], sb["g_stop"][:kp], sb["g_counts"],
@@ -1832,12 +1917,14 @@ class PreLoopBeyondCGPool:
                         ob_w = fn_b(
                             xk_bl, sk_bl, phk_bl, on_s, back_l, got_l, gd_s, y_l, hm_l, hnk_l, xkin_l,
                             lift_bl, ck_s, sees_s, wi_s, wj_s, ww_s, tlim_s, bounds_s, wj32_s, ww32_s, back2d_s, v0k_l,
-                            *kv_u_det, *kv_toks, *kv_bids, *midk_l,
+                            *kv_u_det, *kv_toks, *kv_bids, *moe_toks, *moe_bids, *midk_l,
                         )
                         gb_w = torch.autograd.grad(ob_w, b_targets, b_gouts, allow_unused=True)
                     del oa_w, ga_w, ob_w, gb_w
                 for d_ in sb["dkv_u"]:
                     d_.zero_()
+                for pi in self.moe_dw_pidx:
+                    self.d_params[pi].zero_()
             torch.cuda.current_stream().wait_stream(s)
             torch.cuda.synchronize()
 
@@ -1845,44 +1932,65 @@ class PreLoopBeyondCGPool:
             gb_fwd = torch.cuda.CUDAGraph()
             gb_bwd = torch.cuda.CUDAGraph()
             ga_bwd = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(ga_fwd, pool=self.pool, stream=s):
+            with torch.cuda.graph(ga_fwd, pool=self.pool, stream=s, capture_error_mode="thread_local"):
                 with ac():
                     oa = fn_a(xk_l, sk_l, phk_l, on_s, lift_l, xak_l, hm_s)
                 with torch.no_grad():
-                    sb["y_in"][:kp].copy_(oa[0]); sb["h_m"][:kp].copy_(oa[1])
-                    sb["z_idx"][:kp].copy_(oa[2]); sb["z_val"][:kp].copy_(oa[3])
-                    sb["hnk"][:kp].copy_(oa[4]); sb["xk_in"][:kp].copy_(oa[5])
-            with torch.cuda.graph(gb_fwd, pool=self.pool, stream=s):
+                    if USE_FOREACH:
+                        _foreach_copy_grouped(
+                            [sb["y_in"][:kp], sb["h_m"][:kp], sb["z_idx"][:kp], sb["z_val"][:kp], sb["hnk"][:kp], sb["xk_in"][:kp]],
+                            [oa[0], oa[1], oa[2], oa[3], oa[4], oa[5]],
+                        )
+                    else:
+                        sb["y_in"][:kp].copy_(oa[0]); sb["h_m"][:kp].copy_(oa[1])
+                        sb["z_idx"][:kp].copy_(oa[2]); sb["z_val"][:kp].copy_(oa[3])
+                        sb["hnk"][:kp].copy_(oa[4]); sb["xk_in"][:kp].copy_(oa[5])
+            with torch.cuda.graph(gb_fwd, pool=self.pool, stream=s, capture_error_mode="thread_local"):
                 with ac():
                     ob = fn_b(
                         xk_bl, sk_bl, phk_bl, on_s, back_l, got_l, gd_s, y_l, hm_l, hnk_l, xkin_l,
                         lift_bl, ck_s, sees_s, wi_s, wj_s, ww_s, tlim_s, bounds_s, wj32_s, ww32_s, back2d_s, v0k_l,
-                        *kv_u_det, *kv_toks, *kv_bids, *midk_l,
+                        *kv_u_det, *kv_toks, *kv_bids, *moe_toks, *moe_bids, *midk_l,
                     )
                 with torch.no_grad():
-                    sb["new"][:kp].copy_(ob[0]); sb["hk"][:kp].copy_(ob[1]); sb["sk_stop"][:kp].copy_(ob[2])
-                    sb["counts"].copy_(ob[3]); sb["counts_sum"].add_(ob[3])
-                    sb["sk_out"][:kp].copy_(ob[4]); sb["phk_out"][:kp].copy_(ob[5]); sb["xn"][:kp].copy_(ob[6])
-                    for i in range(n_mid):
-                        sb["midk_out"][i][:kp].copy_(ob[7 + i])
-            with torch.cuda.graph(gb_bwd, pool=self.pool, stream=s):
+                    if USE_FOREACH:
+                        _foreach_copy_grouped(
+                            [sb["new"][:kp], sb["hk"][:kp], sb["sk_stop"][:kp], sb["counts"],
+                             sb["sk_out"][:kp], sb["phk_out"][:kp], sb["xn"][:kp],
+                             *(sb["midk_out"][i][:kp] for i in range(n_mid))],
+                            [ob[0], ob[1], ob[2], ob[3], ob[4], ob[5], ob[6], *(ob[7 + i] for i in range(n_mid))],
+                        )
+                        sb["counts_sum"].add_(ob[3])
+                    else:
+                        sb["new"][:kp].copy_(ob[0]); sb["hk"][:kp].copy_(ob[1]); sb["sk_stop"][:kp].copy_(ob[2])
+                        sb["counts"].copy_(ob[3]); sb["counts_sum"].add_(ob[3])
+                        sb["sk_out"][:kp].copy_(ob[4]); sb["phk_out"][:kp].copy_(ob[5]); sb["xn"][:kp].copy_(ob[6])
+                        for i in range(n_mid):
+                            sb["midk_out"][i][:kp].copy_(ob[7 + i])
+            with torch.cuda.graph(gb_bwd, pool=self.pool, stream=s, capture_error_mode="thread_local"):
                 gb = torch.autograd.grad(ob, b_targets, b_gouts, allow_unused=True)
                 with torch.no_grad():
-                    def _cp(dst, g):
-                        if g is not None: dst.copy_(g)
-                        else: dst.zero_()
-                    _cp(sb["d_xk"][:kp], gb[0]); _cp(sb["d_sk"][:kp], gb[1]); _cp(sb["d_phk"][:kp], gb[2])
-                    p = 3
-                    for i in range(n_mid):
-                        _cp(sb["d_midk"][i][:kp], gb[p]); p += 1
-                    _cp(sb["d_got_mem"][:kp], gb[p]); p += 1
-                    _cp(sb["g_y"][:kp], gb[p]); _cp(sb["g_hm"][:kp], gb[p + 1])
-                    _cp(sb["g_hnk"][:kp], gb[p + 2]); _cp(sb["g_xk_in"][:kp], gb[p + 3]); p += 4
+                    cp_dsts = [sb["d_xk"][:kp], sb["d_sk"][:kp], sb["d_phk"][:kp],
+                               *(sb["d_midk"][i][:kp] for i in range(n_mid)),
+                               sb["d_got_mem"][:kp], sb["g_y"][:kp], sb["g_hm"][:kp],
+                               sb["g_hnk"][:kp], sb["g_xk_in"][:kp]]
+                    p = len(cp_dsts)
+                    cp_srcs = gb[:p]
+                    if USE_FOREACH:
+                        z_dsts = [d_ for d_, g_ in zip(cp_dsts, cp_srcs) if g_ is None]
+                        if z_dsts:
+                            _foreach_zero_grouped(z_dsts)
+                        _foreach_copy_grouped(cp_dsts, cp_srcs)
+                    else:
+                        for d_, g_ in zip(cp_dsts, cp_srcs):
+                            if g_ is not None: d_.copy_(g_)
+                            else: d_.zero_()
                     if gb[p] is not None: sb["d_lift"].add_(gb[p])
                     p += 1
                     if gb[p] is not None: dv0k_buf.add_(gb[p])
                     p += 1
                     p += n_loop  # kv_toks: dkv_u already accumulated in-place via slm::rows_sdpa_idx_shared_bwd
+                    p += n_moe   # moe_toks: w_fc/w_out grads already accumulated in-place via slm::moe_routed_bwd_shared
                     if USE_FOREACH:
                         _foreach_add_grouped([self.d_params[pi] for pi in self.b_pidx], gb[p:p + len(self.b_pidx)])
                     else:
@@ -1890,7 +1998,7 @@ class PreLoopBeyondCGPool:
                             if gb[p] is not None: self.d_params[pi].add_(gb[p])
                             p += 1
             del ob, gb
-            with torch.cuda.graph(ga_bwd, pool=self.pool, stream=s):
+            with torch.cuda.graph(ga_bwd, pool=self.pool, stream=s, capture_error_mode="thread_local"):
                 ga = torch.autograd.grad([oa[0], oa[1], oa[3], oa[4], oa[5]], a_targets, a_gouts, allow_unused=True)
                 with torch.no_grad():
                     if ga[0] is not None: sb["d_xk"][:kp].add_(ga[0])

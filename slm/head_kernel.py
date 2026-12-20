@@ -107,6 +107,8 @@ def _ce_only_kernel(
 
 
 def _block_cfg(V: int):
+    if V >= 8192:
+        return 4096, 8
     block_v = 2048 if V >= 2048 else triton.next_power_of_2(max(V, 16))
     warps = 4
     return block_v, warps

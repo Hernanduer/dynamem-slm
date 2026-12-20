@@ -222,10 +222,14 @@ def _halt_delta_step_kernel(
     wd = tl.load(wd_ptr + di, mask=mask, other=0.0).to(tl.float32)
     wm = tl.load(wm_ptr).to(tl.float32)
 
-    dx = xc - xp
-    x_inv = tl.rsqrt(tl.sum(xc * xc, axis=0) / D + 1e-6)
-    rel = (dx * x_inv).to(h_ptr.dtype.element_ty).to(tl.float32)
-    rms = (tl.sqrt(tl.sum(dx * dx, axis=0) / D + 1e-6) * x_inv).to(h_ptr.dtype.element_ty).to(tl.float32)
+    scale = tl.maximum(tl.maximum(tl.max(tl.abs(xc), axis=0), tl.max(tl.abs(xp), axis=0)), 1.0)
+    inv_s = 1.0 / scale
+    xc_s = xc * inv_s
+    dx_s = xc_s - xp * inv_s
+    eps_s = tl.maximum(1e-6 * inv_s * inv_s, 1e-12)
+    x_inv_s = tl.rsqrt(tl.sum(xc_s * xc_s, axis=0) / D + eps_s)
+    rel = (dx_s * x_inv_s).to(h_ptr.dtype.element_ty).to(tl.float32)
+    rms = (tl.sqrt(tl.sum(dx_s * dx_s, axis=0) / D + eps_s) * x_inv_s).to(h_ptr.dtype.element_ty).to(tl.float32)
     s = tl.sum(hi * wh, axis=0) + tl.sum(rel * wd, axis=0) + rms * wm
     if HAS_BH:
         s += tl.load(bh_ptr).to(tl.float32)
