@@ -115,9 +115,9 @@ def _mask_mod_2chunk(C: int):
 def block_mask_2chunk(T: int, C: int, device):
     """Cached dynamic-shape `flex_attention` 8-tensor tuple for exact 2-chunk causal attention
     `(kv_idx <= q_idx) & (kv_idx // C >= q_idx // C - 1)`. Marks the `T // 128` dims dynamic so
-    `torch.compile(dynamic=True)` compiles ONE graph across all `T in {1024, 2048, 4096, 8192}` with zero recompiles.
-    Returns None when `T <= C`, `C < 128`, `C % 128 != 0`, or on CPU."""
-    if not (torch.cuda.is_available() and str(device).startswith("cuda") and T > C and C >= 128 and C % 128 == 0):
+    `torch.compile(dynamic=True)` compiles ONE graph across all `T in {2048, 4096, 8192}` with zero recompiles.
+    Returns None when `T <= 2 * C` (pure causal FlashAttention-2 is exact and faster), `C < 128`, `C % 128 != 0`, or on CPU."""
+    if not (torch.cuda.is_available() and str(device).startswith("cuda") and T > 2 * C and C >= 128 and C % 128 == 0):
         return None
     key = (int(T), int(C), str(device))
     bm = _BLOCK_MASKS.get(key)
@@ -136,6 +136,80 @@ def block_mask_2chunk(T: int, C: int, device):
     return bm
 
 
+_DOC_MASK_KERNEL = None
+
+
+def _get_doc_mask_kernel():
+    global _DOC_MASK_KERNEL
+    if _DOC_MASK_KERNEL is None:
+        try:
+            import triton
+            import triton.language as tl
+
+            @triton.jit
+            def _doc_block_mask_kernel(
+                doc_ptr,
+                kv_num_ptr, kv_idx_ptr, fkv_num_ptr, fkv_idx_ptr,
+                q_num_ptr, q_idx_ptr, fq_num_ptr, fq_idx_ptr,
+                stride_db,
+                NB: tl.constexpr, CB: tl.constexpr, BS: tl.constexpr, NB_PAD: tl.constexpr,
+            ):
+                b = tl.program_id(0)
+                nb_offs = tl.arange(0, NB_PAD)
+                nb_m = nb_offs < NB
+                d_base = doc_ptr + b * stride_db
+                d_lo = tl.load(d_base + nb_offs * BS, mask=nb_m, other=0)
+                d_hi = tl.load(d_base + nb_offs * BS + (BS - 1), mask=nb_m, other=0)
+                single = (d_lo == d_hi)
+
+                qb = nb_offs[:, None]
+                kb = nb_offs[None, :]
+                valid_2d = nb_m[:, None] & nb_m[None, :]
+                win = valid_2d & (kb <= qb) & ((kb // CB) >= (qb // CB) - 1)
+                same_single = single[:, None] & single[None, :] & (d_lo[:, None] == d_lo[None, :])
+                full_m = (kb < qb) & win & same_single
+                overlap = (d_hi[None, :] >= d_lo[:, None]) & (d_lo[None, :] <= d_hi[:, None])
+                part_m = win & overlap & (~full_m)
+
+                row_base_num = b * NB
+                row_base_idx = b * NB * NB
+
+                p_i = part_m.to(tl.int32)
+                p_cnt = tl.sum(p_i, axis=1)
+                tl.store(kv_num_ptr + row_base_num + nb_offs, p_cnt, mask=nb_m)
+                p_cs = tl.cumsum(p_i, axis=1)
+                p_pos = tl.where(part_m, p_cs - 1, p_cnt[:, None] + (kb - p_cs))
+                tl.store(kv_idx_ptr + row_base_idx + qb * NB + p_pos, kb.to(tl.int32), mask=valid_2d)
+
+                f_i = full_m.to(tl.int32)
+                f_cnt = tl.sum(f_i, axis=1)
+                tl.store(fkv_num_ptr + row_base_num + nb_offs, f_cnt, mask=nb_m)
+                f_cs = tl.cumsum(f_i, axis=1)
+                f_pos = tl.where(full_m, f_cs - 1, f_cnt[:, None] + (kb - f_cs))
+                tl.store(fkv_idx_ptr + row_base_idx + qb * NB + f_pos, kb.to(tl.int32), mask=valid_2d)
+
+                part_t = tl.trans(part_m)
+                qt_i = part_t.to(tl.int32)
+                qt_cnt = tl.sum(qt_i, axis=1)
+                tl.store(q_num_ptr + row_base_num + nb_offs, qt_cnt, mask=nb_m)
+                qt_cs = tl.cumsum(qt_i, axis=1)
+                qt_pos = tl.where(part_t, qt_cs - 1, qt_cnt[:, None] + (kb - qt_cs))
+                tl.store(q_idx_ptr + row_base_idx + qb * NB + qt_pos, kb.to(tl.int32), mask=valid_2d)
+
+                full_t = tl.trans(full_m)
+                fqt_i = full_t.to(tl.int32)
+                fqt_cnt = tl.sum(fqt_i, axis=1)
+                tl.store(fq_num_ptr + row_base_num + nb_offs, fqt_cnt, mask=nb_m)
+                fqt_cs = tl.cumsum(fqt_i, axis=1)
+                fqt_pos = tl.where(full_t, fqt_cs - 1, fqt_cnt[:, None] + (kb - fqt_cs))
+                tl.store(fq_idx_ptr + row_base_idx + qb * NB + fqt_pos, kb.to(tl.int32), mask=valid_2d)
+
+            _DOC_MASK_KERNEL = (triton, _doc_block_mask_kernel)
+        except Exception:
+            _DOC_MASK_KERNEL = False
+    return _DOC_MASK_KERNEL or None
+
+
 def block_mask_2chunk_doc(doc_id: torch.Tensor, C: int):
     """Exact O(B * (T/128)^2) `flex_attention` 9-tuple `(bm..., doc_id)` for 2-chunk causal + document-boundary masking:
     `(kv_idx <= q_idx) & (kv_idx // C >= q_idx // C - 1) & (doc_id[b, q_idx] == doc_id[b, kv_idx])`.
@@ -149,34 +223,53 @@ def block_mask_2chunk_doc(doc_id: torch.Tensor, C: int):
     BS = 128
     NB = T // BS
     cb = C // BS
-    d_blk = doc_i32.view(B, NB, BS)
-    d_lo = d_blk.amin(dim=-1)  # (B, NB)
-    d_hi = d_blk.amax(dim=-1)  # (B, NB)
+    dk = _get_doc_mask_kernel() if (NB <= 64 and not torch.compiler.is_compiling()) else None
+    if dk is not None:
+        triton_mod, kern = dk
+        nb_pad = max(16, triton_mod.next_power_of_2(NB))
+        dev = doc_i32.device
+        kv_num = torch.empty((B, 1, NB), dtype=torch.int32, device=dev)
+        kv_idx = torch.empty((B, 1, NB, NB), dtype=torch.int32, device=dev)
+        fkv_num = torch.empty((B, 1, NB), dtype=torch.int32, device=dev)
+        fkv_idx = torch.empty((B, 1, NB, NB), dtype=torch.int32, device=dev)
+        q_num = torch.empty((B, 1, NB), dtype=torch.int32, device=dev)
+        q_idx = torch.empty((B, 1, NB, NB), dtype=torch.int32, device=dev)
+        fq_num = torch.empty((B, 1, NB), dtype=torch.int32, device=dev)
+        fq_idx = torch.empty((B, 1, NB, NB), dtype=torch.int32, device=dev)
+        kern[(B,)](
+            doc_i32, kv_num, kv_idx, fkv_num, fkv_idx, q_num, q_idx, fq_num, fq_idx,
+            doc_i32.stride(0), NB=NB, CB=cb, BS=BS, NB_PAD=nb_pad, num_warps=4,
+        )
+        bm = (kv_num, kv_idx, fkv_num, fkv_idx, q_num, q_idx, fq_num, fq_idx, doc_i32)
+    else:
+        d_blk = doc_i32.view(B, NB, BS)
+        d_lo = d_blk.amin(dim=-1)  # (B, NB)
+        d_hi = d_blk.amax(dim=-1)  # (B, NB)
 
-    idx = torch.arange(NB, device=doc_i32.device)
-    qb = idx[:, None]
-    kb = idx[None, :]
-    win = (kb <= qb) & ((kb // cb) >= (qb // cb) - 1)  # (NB, NB)
+        idx = torch.arange(NB, device=doc_i32.device)
+        qb = idx[:, None]
+        kb = idx[None, :]
+        win = (kb <= qb) & ((kb // cb) >= (qb // cb) - 1)  # (NB, NB)
 
-    same_single = (
-        (d_lo[:, :, None] == d_hi[:, :, None])
-        & (d_lo[:, None, :] == d_hi[:, None, :])
-        & (d_lo[:, :, None] == d_lo[:, None, :])
-    )
-    full_m = (kb < qb)[None] & win[None] & same_single  # (B, NB, NB)
-    overlap = (d_hi[:, None, :] >= d_lo[:, :, None]) & (d_lo[:, None, :] <= d_hi[:, :, None])
-    partial_m = win[None] & overlap & ~full_m           # (B, NB, NB)
+        same_single = (
+            (d_lo[:, :, None] == d_hi[:, :, None])
+            & (d_lo[:, None, :] == d_hi[:, None, :])
+            & (d_lo[:, :, None] == d_lo[:, None, :])
+        )
+        full_m = (kb < qb)[None] & win[None] & same_single  # (B, NB, NB)
+        overlap = (d_hi[:, None, :] >= d_lo[:, :, None]) & (d_lo[:, None, :] <= d_hi[:, :, None])
+        partial_m = win[None] & overlap & ~full_m           # (B, NB, NB)
 
-    def _pack(mask):
-        num = mask.sum(dim=-1, dtype=torch.int32).unsqueeze(1).contiguous()
-        order = mask.to(torch.int8).argsort(dim=-1, descending=True, stable=True).to(torch.int32).unsqueeze(1).contiguous()
-        return num, order
+        def _pack(mask):
+            num = mask.sum(dim=-1, dtype=torch.int32).unsqueeze(1).contiguous()
+            order = mask.to(torch.int8).argsort(dim=-1, descending=True, stable=True).to(torch.int32).unsqueeze(1).contiguous()
+            return num, order
 
-    kv_num, kv_idx = _pack(partial_m)
-    fkv_num, fkv_idx = _pack(full_m)
-    q_num, q_idx = _pack(partial_m.transpose(1, 2))
-    fq_num, fq_idx = _pack(full_m.transpose(1, 2))
-    bm = (kv_num, kv_idx, fkv_num, fkv_idx, q_num, q_idx, fq_num, fq_idx, doc_i32)
+        kv_num, kv_idx = _pack(partial_m)
+        fkv_num, fkv_idx = _pack(full_m)
+        q_num, q_idx = _pack(partial_m.transpose(1, 2))
+        fq_num, fq_idx = _pack(full_m.transpose(1, 2))
+        bm = (kv_num, kv_idx, fkv_num, fkv_idx, q_num, q_idx, fq_num, fq_idx, doc_i32)
     for t in bm[:8]:
         torch._dynamo.maybe_mark_dynamic(t, 0)
         torch._dynamo.maybe_mark_dynamic(t, 2)
@@ -316,6 +409,38 @@ class MoEMLP(nn.Module):
         E, K = self.n_experts, self.top_k
         mm_dt = torch.get_autocast_dtype("cuda") if (x2.is_cuda and torch.is_autocast_enabled("cuda")) else x2.dtype
 
+        mk_moe = _moe_kernels() if (x2.is_cuda and mm_dt in (torch.bfloat16, torch.float16) and self.act is relu2) else None
+        use_grouped = (
+            x2.is_cuda
+            and mm_dt in (torch.bfloat16, torch.float16)
+            and (mk_moe is not None or hasattr(torch, "_grouped_mm"))
+            and (torch.compiler.is_compiling() or dw_shared is not None or N > 64)
+        )
+        if (use_grouped and mk_moe is not None and K == 2 and E <= 16 and (E & (E - 1)) == 0
+                and mk_moe.can_triton_moe_relu2(x2.to(mm_dt) if x2.dtype != mm_dt else x2, self.w_fc)):
+            xm = x2 if x2.dtype == mm_dt else x2.to(mm_dt)
+            logits = self.router(x2)
+            y_sh = self.sh_out(self.act(self.sh_fc(x2))).to(mm_dt) if self.sh_fc is not None else None
+            if not torch.compiler.is_compiling() and self._w_fc_cast is not None:
+                if not torch.cuda.is_current_stream_capturing():
+                    self.sync_w_cast(mm_dt)
+            use_cast = (
+                self.w_fc.dtype != mm_dt
+                and self._w_fc_cast is not None
+                and self._w_fc_cast.dtype == mm_dt
+                and self._w_fc_cast.device == x2.device
+            )
+            y, counts = mk_moe.moe_routed_top2_relu2(
+                xm, logits, self.router_bias, y_sh, self.w_fc, self.w_out, E,
+                w_fc_cast=self._w_fc_cast if use_cast else None,
+                w_out_cast=self._w_out_cast if use_cast else None,
+                dw_shared=dw_shared,
+            )
+            if self.training:
+                with torch.no_grad():
+                    self._moe_load.add_(counts.float())
+            return y.view(orig_shape)
+
         scores = torch.sigmoid(wide(self.router(x2)))                    # (N, E) fp32
         sel = scores + self.router_bias                                  # (N, E) biased selection only
         if K == 2 and E <= 16:
@@ -329,13 +454,6 @@ class MoEMLP(nn.Module):
 
         y = self.sh_out(self.act(self.sh_fc(x2))).to(mm_dt) if self.sh_fc is not None else x2.new_zeros((N, d), dtype=mm_dt)
 
-        mk_moe = _moe_kernels() if (x2.is_cuda and mm_dt in (torch.bfloat16, torch.float16) and self.act is relu2) else None
-        use_grouped = (
-            x2.is_cuda
-            and mm_dt in (torch.bfloat16, torch.float16)
-            and (mk_moe is not None or hasattr(torch, "_grouped_mm"))
-            and (torch.compiler.is_compiling() or dw_shared is not None or N > 64)
-        )
         if use_grouped:
             xm = x2.to(mm_dt)
             if mk_moe is not None and mk_moe.can_triton_moe_relu2(xm, self.w_fc):
@@ -432,8 +550,13 @@ class SplitCondGates(nn.Module):
             self.m_up = nn.Linear(rank, d, bias=False)
             nn.init.zeros_(self.m_up.weight)
 
+    @torch.compiler.assume_constant_result
+    def _cap_consts(self) -> tuple[float, float]:
+        return (self.cap, 1.0 / self.cap) if self.cap > 0.0 else (0.0, 0.0)
+
     def _cap(self, y: torch.Tensor) -> torch.Tensor:
-        return y if self.cap <= 0.0 else (self.cap * torch.tanh(y * (1.0 / self.cap)))
+        cap, inv = self._cap_consts()
+        return y if cap <= 0.0 else (cap * torch.tanh(y * inv))
 
     def all_deltas(self, msg: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute `(dqkv, dm)` together in 2 GEMMs (`kv_dim == d`) or 3 GEMMs (`kv_dim != d`)."""
@@ -647,7 +770,11 @@ class Block(nn.Module):
 
     def _sdpa(self, q, kv, C):
         """Chunked causal-plus-previous-chunk SDPA: q (B, h, T, hd), kv (B, g, T, 2*hd) -> att (B, h, T, hd)."""
-        B, n, shared = q.shape[0], q.shape[2] // C, self.g != self.h
+        shared = self.g != self.h
+        if q.shape[2] <= 2 * C:
+            k, v = kv.chunk(2, -1)
+            return F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=shared)
+        B, n = q.shape[0], q.shape[2] // C
         q, kv = q.unflatten(2, (n, C)), kv.unflatten(2, (n, C))
         k, v = kv[:, :, 0].chunk(2, -1)
         att = F.scaled_dot_product_attention(q[:, :, 0], k, v, is_causal=True, enable_gqa=shared)[:, :, None]  # (B, h, 1, C, hd)
@@ -897,7 +1024,7 @@ class Block(nn.Module):
             return flex_attention(q, k, v, block_mask=bm, enable_gqa=shared)
         if doc_id is not None:
             return self._sdpa_doc(q, k, v, C, doc_id)
-        if q.shape[2] == C:
+        if q.shape[2] <= 2 * C:
             return F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=shared)
         return self._sdpa(q, torch.cat((k, v), -1), C)
 
@@ -925,7 +1052,7 @@ class Block(nn.Module):
             return x, v
         return (x, torch.cat((k, v), -1)) if keep else x
 
-    def mlp(self, x, sg_msg=None, sg_m=None):
+    def mlp(self, x, sg_msg=None, sg_m=None, moe_dw_shared=None):
         """The MLP of `finish`, with its residual: x is the state after the attention's projection was added."""
         xn = self.n2(x)
         if sg_m is not None:
@@ -933,7 +1060,7 @@ class Block(nn.Module):
         elif self.sg is not None and sg_msg is not None:
             xn = xn + self.sg.mlp_delta(sg_msg).to(xn.dtype)
         if self.moe is not None:
-            return x + self.moe(xn)
+            return x + self.moe(xn, dw_shared=moe_dw_shared)
         if CHUNK_MLP and self.act is relu2:
             mk = _mlp_kernels()
             if mk is not None and mk.can_chunk_relu2_mlp(xn, self.fc.weight):

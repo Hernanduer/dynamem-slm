@@ -298,6 +298,11 @@ def configure_model(model, a, dev, compile_model=True):
     model.mem.near_half, model.mem.near_reuse, model.back_reuse = a.near_half, a.near_reuse, a.back_reuse
     model.multi_sweep = a.multi_sweep
     memory.TRITON, model.thin_near_step = a.triton_overlap, a.thin_near_step
+    if dev == "cuda" and float(getattr(a, "gpu_gb", 0) or 0) >= 24.0:
+        # High-VRAM GPUs (e.g. 24-96 GB Colab G4/A100/H100): disable exact activation checkpointing while keeping compact KV
+        model.pre_ckpt = False
+        model.thin_ckpt = False
+        model.coda_ckpt = False
     HEAD.update(block=a.head_block, fold=a.head_fold)
     assert not (model.c.mem_gate and dev == "cuda" and a.compile == "whole"), "a read gate (Config.mem_gate) counts its reads in Python: not in the whole pass compiled"
     compile_sig = (a.compile == "whole", a.compile_rows, True if a.compile_dynamic else None, a.compile_prelude, a.compile_graphs, a.compile_coda, a.doc_mask)
@@ -326,11 +331,20 @@ def build_optimizer(model, a, dev):
     )
     assert hidden and all(p.ndim in (2, 3) for _, p in hidden)
     muon = dict(lr=a.lr, weight_decay=wd_muon, adjust_lr_fn="match_rms_adamw")
-    use_custom_muon = a.muon_fused or a.normuon or model.c.moe_experts > 0
+    muon_alg = getattr(a, "muon_alg", "ns5")
+    muon_aol = False
+    if muon_alg == "polar5":
+        from slm.muon_kernel import POLAR_EXPRESS_5
+        muon["ns_coefficients"] = POLAR_EXPRESS_5
+        muon["ns_steps"] = 5
+    elif muon_alg == "aol4":
+        muon["ns_steps"] = 4
+        muon_aol = True
+    use_custom_muon = a.muon_fused or a.normuon or model.c.moe_experts > 0 or muon_alg != "ns5"
     opt = Both(
         opt,
         Muon([p for _, p in hidden], compiled=a.compile_muon and dev == "cuda" and a.compile != "off",
-             normuon=a.normuon, normuon_beta2=a.normuon_beta2, **muon) if use_custom_muon else
+             normuon=a.normuon, normuon_beta2=a.normuon_beta2, aol=muon_aol, **muon) if use_custom_muon else
         torch.optim.Muon([p for _, p in hidden], **muon),
     )
     return opt, opt_names, lr_adam, wd_muon
@@ -438,6 +452,7 @@ def normuon_bucket(ob, v_b, inv_in, inv_bc, reduce_dim: int, b2: float):
 
 DEFAULT_COMPILE_MUON = True
 FAST_STEP_PREP = True
+USE_TRITON_MUON = True
 
 
 class Muon(torch.optim.Optimizer):
@@ -447,7 +462,8 @@ class Muon(torch.optim.Optimizer):
 
     def __init__(self, params, lr=1e-3, weight_decay=0.1, momentum=0.95, nesterov=True,
                  ns_coefficients=(DEFAULT_A, DEFAULT_B, DEFAULT_C), eps=EPS, ns_steps=DEFAULT_NS_STEPS,
-                 adjust_lr_fn=None, compiled=False, normuon=False, normuon_beta2=0.95):
+                 adjust_lr_fn=None, compiled=False, normuon=False, normuon_beta2=0.95,
+                 use_triton=None, aol=False):
         defaults = dict(lr=lr, weight_decay=weight_decay, momentum=momentum, nesterov=nesterov,
                         ns_coefficients=ns_coefficients, eps=eps, ns_steps=ns_steps, adjust_lr_fn=adjust_lr_fn)
         super().__init__(params, defaults)
@@ -455,15 +471,27 @@ class Muon(torch.optim.Optimizer):
             for p in group["params"]:
                 if p.ndim not in (2, 3):
                     raise ValueError(f"Muon expects 2D or 3D (E, in, out) params, got {tuple(p.shape)}")
+        self.use_triton = USE_TRITON_MUON if use_triton is None else bool(use_triton)
+        self.aol = bool(aol)
         self.orth = torch.compile(orthogonal, fullgraph=True, dynamic=False) if compiled else orthogonal
         self._normuon_fn = torch.compile(normuon_bucket, fullgraph=True, dynamic=False) if (compiled and normuon) else normuon_bucket
         self.normuon = bool(normuon)
         self.normuon_beta2 = float(normuon_beta2)
         self._step_cache = {}
+        self._triton_plans = {}
+
+    def state_dict(self):
+        sd = super().state_dict()
+        # Ensure aliased normuon_v views are saved as compact standalone contiguous tensors (drop-in checkpoint parity)
+        for st in sd["state"].values():
+            if "normuon_v" in st and torch.is_tensor(st["normuon_v"]):
+                st["normuon_v"] = st["normuon_v"].detach().contiguous().clone()
+        return sd
 
     def load_state_dict(self, state_dict):
         super().load_state_dict(state_dict)
         self._step_cache.clear()
+        self._triton_plans.clear()
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -481,6 +509,32 @@ class Muon(torch.optim.Optimizer):
                     st["normuon_v"] = torch.zeros(v_shape, device=p.device, dtype=torch.float32)
                     st["normuon_step"] = 0
             bufs = [self.state[p]["momentum_buffer"] for p in ps]
+            all_ps = group["params"]
+            if self.use_triton and all_ps[0].is_cuda:
+                from slm import muon_kernel as _mk
+                all_grads = [p.grad for p in all_ps]
+                if (_mk.can_triton_muon(all_ps[0].device, all_ps[0].dtype)
+                        and all(p.is_contiguous() and p.dtype == torch.float32 for p in all_ps)
+                        and all(g is None or (g.is_contiguous() and g.dtype == torch.float32) for g in all_grads)
+                        and all(b.is_contiguous() and b.dtype == torch.float32 for b in bufs)):
+                    pkey = (tuple(id(p) for p in all_ps), group["adjust_lr_fn"], self.normuon)
+                    plan = self._triton_plans.get(pkey)
+                    if plan is None:
+                        plan = _mk.FusedMuonPlan(all_ps, group["adjust_lr_fn"], _adjust_lr, self.normuon)
+                        self._triton_plans[pkey] = plan
+                    plan.step(
+                        all_grads, self.state,
+                        lr=_to_scalar(group["lr"]),
+                        wd=float(group["weight_decay"]),
+                        mom=float(group["momentum"]),
+                        nesterov=bool(group["nesterov"]),
+                        ns_coeffs=group["ns_coefficients"],
+                        ns_steps=int(group["ns_steps"]),
+                        eps=float(group["eps"]),
+                        normuon_beta2=self.normuon_beta2,
+                        aol=self.aol,
+                    )
+                    continue
             key = (tuple(id(p) for p in ps), tuple(id(b) for b in bufs), group["adjust_lr_fn"], self.normuon)
             cached = self._step_cache.get(key)
             if cached is None:
@@ -1022,6 +1076,10 @@ def build_parser():
                          "20 November). --no-muon-fused: torch.optim.Muon's own step")
     ap.add_argument("--compile-muon", action=argparse.BooleanOptionalAction, default=DEFAULT_COMPILE_MUON,
                     help="with --muon-fused, on a GPU: its Newton-Schulz compiled too (default True; --no-compile-muon to disable)")
+    ap.add_argument("--muon-alg", choices=("ns5", "polar5", "aol4"), default="ns5",
+                    help="Muon orthogonalization schedule: ns5=standard 5-step quintic NS (default, exact), "
+                         "polar5=Polar Express 5-step minimax polynomial (same speed, 2.1x tighter orthogonality), "
+                         "aol4=Turbo-Muon AOL preconditioner + 4-step NS (-0.59ms OPT)")
     ap.add_argument("--compile-workers", type=int, default=None,
                     help="processes that compile the kernels at a start (default: 1 locally, 8 with --colab). 1 is the home machine's limit "
                          "(each is a process of its own; one for every core ran 15 GB of memory out). Where memory is free, 8 take about a "
