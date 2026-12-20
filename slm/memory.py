@@ -2086,10 +2086,11 @@ class LexEntOverlay(nn.Module):
         got_r = (flat.index_select(0, rows_r.reshape(-1)).view(B, C_loc, A, self.dv) * lv_r.unsqueeze(-1)).sum(dim=2)
         return dM, got_r
 
-    def _prep_batch(self, idx, x_fold, n_fold, C_loc):
+    def _prep_batch(self, idx, x_pre, n_fold, C_loc):
         """Batched across-chunks preparation (project, hash, IDF, crowding scale) in one call; compiled as `quick_lex_prep`."""
         B, T = idx.shape
         n = T // C_loc
+        x_fold = x_pre[:, :n_fold * C_loc]
         acc = torch.float32 if x_fold.element_size() < 4 else x_fold.dtype
         v0, g0_raw, v1, g1_raw = self._project_writes(x_fold, acc)
         idx_prev = F.pad(idx[:, :-1], (1, 0), value=PAD)
@@ -2130,7 +2131,7 @@ class LexEntOverlay(nn.Module):
                 return x_pre, dM
             n_fold = (n - 1) if keep_last else (n - 2)
             prep = quick_prep if quick_prep is not None else self._prep_batch
-            rows0, lv0, s0, v0, rows1, lv1, s1, v1, rows_r, lv_r = prep(idx, x_pre[:, :n_fold * C_loc], n_fold, C_loc)
+            rows0, lv0, s0, v0, rows1, lv1, s1, v1, rows_r, lv_r = prep(idx, x_pre, n_fold, C_loc)
             doc_c = doc_end = None
             if doc_id is not None:
                 doc_c = doc_id.view(B, n, C_loc)

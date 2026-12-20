@@ -11,6 +11,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .triton_util import cur_stream, dev_idx, run_ck, s_sig
+
 
 @triton.jit
 def _topk_2hist_kernel(
@@ -82,7 +84,14 @@ def _topk_bf16_op(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Ten
         return top_v, top_i
     k_pad = 32 if k <= 32 else 64
     kw = {"num_warps": 8, "maxnreg": 128} if K >= 8192 else ({"num_warps": 4, "maxnreg": 128} if K == 4096 else {"num_warps": 4})
-    _topk_2hist_kernel[(N,)](scores, top_v, top_i, scores.stride(0), K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, **kw)
+    didx = dev_idx(scores.device)
+    al = ((scores.data_ptr() | top_v.data_ptr() | top_i.data_ptr()) & 15) == 0
+    sn = scores.stride(0)
+    run_ck(
+        ("tk2", didx, scores.dtype, al, s_sig(sn), K, k, k_pad),
+        _topk_2hist_kernel, N, 1, 1, cur_stream(didx),
+        (scores, top_v, top_i, sn), dict(K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, **kw),
+    )
     return top_v, top_i
 
 
@@ -120,9 +129,17 @@ def _top_tiled_bf16_op(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -
         return top_v, top_i
     k_pad = 32 if k <= 32 else 64
     kw = {"num_warps": 8, "maxnreg": 128} if K >= 8192 else ({"num_warps": 4, "maxnreg": 128} if K == 4096 else {"num_warps": 4})
+    didx = dev_idx(q2.device)
+    stream = cur_stream(didx)
     if N <= block:
         sc = torch.mm(q2, Rt)
-        _topk_2hist_kernel[(N,)](sc, top_v, top_i, sc.stride(0), K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, **kw)
+        al = ((sc.data_ptr() | top_v.data_ptr() | top_i.data_ptr()) & 15) == 0
+        sn = sc.stride(0)
+        run_ck(
+            ("tk2", didx, sc.dtype, al, s_sig(sn), K, k, k_pad),
+            _topk_2hist_kernel, N, 1, 1, stream,
+            (sc, top_v, top_i, sn), dict(K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, **kw),
+        )
         return top_v, top_i
     buf = torch.empty((block, K), dtype=q2.dtype, device=q2.device)
     stride_n = buf.stride(0)
@@ -130,7 +147,13 @@ def _top_tiled_bf16_op(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -
         e = min(s + block, N)
         m = e - s
         torch.mm(q2[s:e], Rt, out=buf[:m])
-        _topk_2hist_kernel[(m,)](buf, top_v[s:e], top_i[s:e], stride_n, K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, **kw)
+        tv_s, ti_s = top_v[s:e], top_i[s:e]
+        al = ((buf.data_ptr() | tv_s.data_ptr() | ti_s.data_ptr()) & 15) == 0
+        run_ck(
+            ("tk2", didx, buf.dtype, al, s_sig(stride_n), K, k, k_pad),
+            _topk_2hist_kernel, m, 1, 1, stream,
+            (buf, tv_s, ti_s, stride_n), dict(K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, **kw),
+        )
     return top_v, top_i
 
 
@@ -238,7 +261,14 @@ def _topk_fp32_op(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Ten
         return top_v, top_i
     k_pad = 32 if k <= 32 else 64
     warps = 16 if K >= 8192 else 4
-    _topk_4hist_fp32_kernel[(N,)](scores, top_v, top_i, scores.stride(0), K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, num_warps=warps)
+    didx = dev_idx(scores.device)
+    al = ((scores.data_ptr() | top_v.data_ptr() | top_i.data_ptr()) & 15) == 0
+    sn = scores.stride(0)
+    run_ck(
+        ("tk4", didx, scores.dtype, al, s_sig(sn), K, k, k_pad, warps),
+        _topk_4hist_fp32_kernel, N, 1, 1, cur_stream(didx),
+        (scores, top_v, top_i, sn), dict(K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, num_warps=warps),
+    )
     return top_v, top_i
 
 
@@ -277,9 +307,17 @@ def _top_tiled_fp32_op(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -
         return top_v, top_i
     k_pad = 32 if k <= 32 else 64
     warps = 16 if K >= 8192 else 4
+    didx = dev_idx(q2.device)
+    stream = cur_stream(didx)
     if N <= block:
         sc = torch.mm(q2, Rt)
-        _topk_4hist_fp32_kernel[(N,)](sc, top_v, top_i, sc.stride(0), K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, num_warps=warps)
+        al = ((sc.data_ptr() | top_v.data_ptr() | top_i.data_ptr()) & 15) == 0
+        sn = sc.stride(0)
+        run_ck(
+            ("tk4", didx, sc.dtype, al, s_sig(sn), K, k, k_pad, warps),
+            _topk_4hist_fp32_kernel, N, 1, 1, stream,
+            (sc, top_v, top_i, sn), dict(K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, num_warps=warps),
+        )
         return top_v, top_i
     buf = torch.empty((block, K), dtype=q2.dtype, device=q2.device)
     stride_n = buf.stride(0)
@@ -287,7 +325,13 @@ def _top_tiled_fp32_op(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -
         e = min(s + block, N)
         m = e - s
         torch.mm(q2[s:e], Rt, out=buf[:m])
-        _topk_4hist_fp32_kernel[(m,)](buf, top_v[s:e], top_i[s:e], stride_n, K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, num_warps=warps)
+        tv_s, ti_s = top_v[s:e], top_i[s:e]
+        al = ((buf.data_ptr() | tv_s.data_ptr() | ti_s.data_ptr()) & 15) == 0
+        run_ck(
+            ("tk4", didx, buf.dtype, al, s_sig(stride_n), K, k, k_pad, warps),
+            _topk_4hist_fp32_kernel, m, 1, 1, stream,
+            (buf, tv_s, ti_s, stride_n), dict(K_COLS=K, K_OUT=k, G=32, K_PAD=k_pad, num_warps=warps),
+        )
     return top_v, top_i
 
 

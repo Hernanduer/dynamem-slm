@@ -12,6 +12,7 @@ import triton
 import triton.language as tl
 
 from .shared_bwd import BucketRegistry
+from .triton_util import cur_stream, dev_idx, run_ck, s_sig
 
 
 @triton.jit
@@ -167,10 +168,15 @@ def _span_mean_op(place: torch.Tensor, b: torch.Tensor, p0: torch.Tensor, p1: to
     if K == 0:
         return out
     pl = place if place.stride(-1) == 1 else place.contiguous()
+    bc, p0c, p1c = b.contiguous(), p0.contiguous(), p1.contiguous()
     block_d = triton.next_power_of_2(max(d, 16))
-    _span_mean_fwd_kernel[(K,)](
-        pl, b.contiguous(), p0.contiguous(), p1.contiguous(), out,
-        pl.stride(0), pl.stride(1), d=d, BLOCK_D=block_d,
+    didx = dev_idx(pl.device)
+    al = ((pl.data_ptr() | bc.data_ptr() | p0c.data_ptr() | p1c.data_ptr() | out.data_ptr()) & 15) == 0
+    sb, sl = pl.stride(0), pl.stride(1)
+    run_ck(
+        ("sp_mf", didx, pl.dtype, bc.dtype, p0c.dtype, p1c.dtype, al, s_sig(sb, sl), d, block_d),
+        _span_mean_fwd_kernel, K, 1, 1, cur_stream(didx),
+        (pl, bc, p0c, p1c, out, sb, sl), dict(d=d, BLOCK_D=block_d),
     )
     return out
 
@@ -187,10 +193,15 @@ def _span_mean_bwd_op(grad_out: torch.Tensor, b: torch.Tensor, p0: torch.Tensor,
     dt = {0: torch.bfloat16, 1: torch.float16, 2: torch.float32}[dtype_code]
     dpl = torch.zeros((B, L, d), dtype=torch.float32, device=grad_out.device)
     if K > 0:
+        goc, bc, p0c, p1c = grad_out.contiguous(), b.contiguous(), p0.contiguous(), p1.contiguous()
         block_d = triton.next_power_of_2(max(d, 16))
-        _span_mean_bwd_kernel[(K,)](
-            grad_out.contiguous(), b.contiguous(), p0.contiguous(), p1.contiguous(), dpl,
-            dpl.stride(0), dpl.stride(1), d=d, BLOCK_D=block_d,
+        didx = dev_idx(dpl.device)
+        al = ((goc.data_ptr() | bc.data_ptr() | p0c.data_ptr() | p1c.data_ptr() | dpl.data_ptr()) & 15) == 0
+        sb, sl = dpl.stride(0), dpl.stride(1)
+        run_ck(
+            ("sp_mb", didx, goc.dtype, bc.dtype, p0c.dtype, p1c.dtype, al, s_sig(sb, sl), d, block_d),
+            _span_mean_bwd_kernel, K, 1, 1, cur_stream(didx),
+            (goc, bc, p0c, p1c, dpl, sb, sl), dict(d=d, BLOCK_D=block_d),
         )
     return dpl.to(dt)
 
@@ -247,10 +258,15 @@ def _span_tri_shared_op(place: torch.Tensor, b: torch.Tensor, p0: torch.Tensor, 
     outm = torch.empty((K, d), dtype=place.dtype, device=place.device)
     if K > 0:
         pl = place if place.stride(-1) == 1 else place.contiguous()
+        bc, p0c, p1c = b.contiguous(), p0.contiguous(), p1.contiguous()
         block_d = triton.next_power_of_2(max(d, 16))
-        _span_tri_fwd_kernel[(K,)](
-            pl, b.contiguous(), p0.contiguous(), p1.contiguous(), out0, out1, outm,
-            pl.stride(0), pl.stride(1), d=d, BLOCK_D=block_d,
+        didx = dev_idx(pl.device)
+        al = ((pl.data_ptr() | bc.data_ptr() | p0c.data_ptr() | p1c.data_ptr() | out0.data_ptr() | out1.data_ptr() | outm.data_ptr()) & 15) == 0
+        sb, sl = pl.stride(0), pl.stride(1)
+        run_ck(
+            ("sp_tf", didx, pl.dtype, bc.dtype, p0c.dtype, p1c.dtype, al, s_sig(sb, sl), d, block_d),
+            _span_tri_fwd_kernel, K, 1, 1, cur_stream(didx),
+            (pl, bc, p0c, p1c, out0, out1, outm, sb, sl), dict(d=d, BLOCK_D=block_d),
         )
     return out0, out1, outm
 
@@ -307,11 +323,15 @@ def _span_pent_shared_op(
     outr = torch.empty((K, d), dtype=place.dtype, device=place.device)
     if K > 0:
         pl = place if place.stride(-1) == 1 else place.contiguous()
+        bc, p0c, p1c, tc = b.contiguous(), p0.contiguous(), p1.contiguous(), t.contiguous()
         block_d = triton.next_power_of_2(max(d, 16))
-        _span_pent_fwd_kernel[(K,)](
-            pl, b.contiguous(), p0.contiguous(), p1.contiguous(), t.contiguous(),
-            out0, out1, outm, outl, outr,
-            pl.stride(0), pl.stride(1), C=C, d=d, BLOCK_D=block_d,
+        didx = dev_idx(pl.device)
+        al = ((pl.data_ptr() | bc.data_ptr() | p0c.data_ptr() | p1c.data_ptr() | tc.data_ptr() | out0.data_ptr() | out1.data_ptr() | outm.data_ptr() | outl.data_ptr() | outr.data_ptr()) & 15) == 0
+        sb, sl = pl.stride(0), pl.stride(1)
+        run_ck(
+            ("sp_pf", didx, pl.dtype, bc.dtype, p0c.dtype, p1c.dtype, tc.dtype, al, s_sig(sb, sl), C, d, block_d),
+            _span_pent_fwd_kernel, K, 1, 1, cur_stream(didx),
+            (pl, bc, p0c, p1c, tc, out0, out1, outm, outl, outr, sb, sl), dict(C=C, d=d, BLOCK_D=block_d),
         )
     return out0, out1, outm, outl, outr
 
@@ -370,9 +390,13 @@ class _SpanShared(torch.autograd.Function):
             gm = torch.cat([x[5] for x in tri]).contiguous()
             K = b.shape[0]
             if K > 0:
-                _span_tri_bwd_kernel[(K,)](
-                    g0, g1, gm, b, p0, p1, dpl,
-                    dpl.stride(0), dpl.stride(1), d=d, BLOCK_D=block_d,
+                didx = dev_idx(dpl.device)
+                al = ((g0.data_ptr() | g1.data_ptr() | gm.data_ptr() | b.data_ptr() | p0.data_ptr() | p1.data_ptr() | dpl.data_ptr()) & 15) == 0
+                sb, sl = dpl.stride(0), dpl.stride(1)
+                run_ck(
+                    ("sp_tb", didx, g0.dtype, g1.dtype, gm.dtype, b.dtype, p0.dtype, p1.dtype, al, s_sig(sb, sl), d, block_d),
+                    _span_tri_bwd_kernel, K, 1, 1, cur_stream(didx),
+                    (g0, g1, gm, b, p0, p1, dpl, sb, sl), dict(d=d, BLOCK_D=block_d),
                 )
         pent = [x for x in items if len(x) == 10]
         if pent:
@@ -388,9 +412,13 @@ class _SpanShared(torch.autograd.Function):
             gr = torch.cat([x[9] for x in pent]).contiguous()
             K = b.shape[0]
             if K > 0:
-                _span_pent_bwd_kernel[(K,)](
-                    g0, g1, gm, gl, gr, b, p0, p1, t, dpl,
-                    dpl.stride(0), dpl.stride(1), C=C, d=d, BLOCK_D=block_d,
+                didx = dev_idx(dpl.device)
+                al = ((g0.data_ptr() | g1.data_ptr() | gm.data_ptr() | gl.data_ptr() | gr.data_ptr() | b.data_ptr() | p0.data_ptr() | p1.data_ptr() | t.data_ptr() | dpl.data_ptr()) & 15) == 0
+                sb, sl = dpl.stride(0), dpl.stride(1)
+                run_ck(
+                    ("sp_pb", didx, g0.dtype, g1.dtype, gm.dtype, gl.dtype, gr.dtype, b.dtype, p0.dtype, p1.dtype, t.dtype, al, s_sig(sb, sl), C, d, block_d),
+                    _span_pent_bwd_kernel, K, 1, 1, cur_stream(didx),
+                    (g0, g1, gm, gl, gr, b, p0, p1, t, dpl, sb, sl), dict(C=C, d=d, BLOCK_D=block_d),
                 )
         return dpl.to(ctx.dtype)
 

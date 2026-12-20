@@ -8,9 +8,12 @@ import torch
 import triton
 import triton.language as tl
 
+from .triton_util import cur_stream, dev_idx, run_ck, s_sig
+
 
 @triton.jit
 def _p2_fwd(logits_ptr, out_ptr, stride_m, V: tl.constexpr, BLOCK_V: tl.constexpr):
+    LOG2E: tl.constexpr = 1.4426950408889634
     row = tl.program_id(0)
     row_ptr = logits_ptr + row * stride_m
     offs = tl.arange(0, BLOCK_V)
@@ -26,17 +29,17 @@ def _p2_fwd(logits_ptr, out_ptr, stride_m, V: tl.constexpr, BLOCK_V: tl.constexp
         gt = x > lm1
         lm2 = tl.where(gt, lm1, tl.maximum(lm2, x))
         nm1 = tl.where(gt, x, lm1)
-        lacc = lacc * tl.exp(lm1 - nm1) + tl.where(mask, tl.exp(x - nm1), 0.0)
+        lacc = lacc * tl.math.exp2((lm1 - nm1) * LOG2E) + tl.where(mask, tl.math.exp2((x - nm1) * LOG2E), 0.0)
         lm1 = nm1
     m1 = tl.max(lm1, axis=0)
     diff = tl.where(mask0, lm1 - m1, -float("inf"))
-    acc = tl.sum(tl.where(mask0, lacc * tl.exp(diff), 0.0), axis=0)
+    acc = tl.sum(tl.where(mask0, lacc * tl.math.exp2(diff * LOG2E), 0.0), axis=0)
     is_m1 = (lm1 == m1) & mask0
     n_m1 = tl.sum(is_m1.to(tl.int32), axis=0)
     other_m1 = tl.max(tl.where(is_m1, lm2, lm1), axis=0)
     m2 = tl.where(n_m1 > 1, m1, other_m1)
-    lse = m1 + tl.log(acc)
-    tl.store(out_ptr + row, tl.exp(m2 - lse))
+    lse2 = m1 * LOG2E + tl.math.log2(acc)
+    tl.store(out_ptr + row, tl.math.exp2(m2 * LOG2E - lse2))
 
 
 def p2_from_logits(logits: torch.Tensor) -> torch.Tensor:
@@ -47,5 +50,12 @@ def p2_from_logits(logits: torch.Tensor) -> torch.Tensor:
     if M:
         block_v = 1024 if V >= 1024 else triton.next_power_of_2(max(V, 16))
         warps = 8 if block_v >= 1024 else 4
-        _p2_fwd[(M,)](logits, out, logits.stride(0), V=V, BLOCK_V=block_v, num_warps=warps)
+        didx = dev_idx(logits.device)
+        al = ((logits.data_ptr() | out.data_ptr()) & 15) == 0
+        sm = logits.stride(0)
+        run_ck(
+            ("p2_f", didx, logits.dtype, al, s_sig(sm), V, block_v, warps),
+            _p2_fwd, M, 1, 1, cur_stream(didx),
+            (logits, out, sm), dict(V=V, BLOCK_V=block_v, num_warps=warps),
+        )
     return out

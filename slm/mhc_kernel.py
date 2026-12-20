@@ -10,6 +10,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .triton_util import cur_stream, dev_idx, run_ck, s_sig
+
 
 @triton.jit
 def _mhc_write_fwd_kernel(
@@ -234,11 +236,15 @@ def _mhc_write_fwd_op(raw: torch.Tensor, delta: torch.Tensor, s: torch.Tensor, m
     on_c = on.contiguous() if has_on else on
     block_s = triton.next_power_of_2(max(S, 2))
     block_d = min(64, triton.next_power_of_2(max(D, 16)))
-    _mhc_write_fwd_kernel[(N,)](
-        raw_c, del_c, s_c, mo_c, on_c, out,
-        raw_c.stride(0), del_c.stride(0), s_c.stride(0), s_c.stride(1), out.stride(0), out.stride(1), mo_c.stride(0),
-        S=S, BLOCK_S=block_s, D=D, BLOCK_D=block_d, K_TOP=k_top, HAS_ON=has_on,
-        num_warps=4,
+    didx = dev_idx(s.device)
+    al = ((raw_c.data_ptr() | del_c.data_ptr() | s_c.data_ptr() | mo_c.data_ptr() | on_c.data_ptr() | out.data_ptr()) & 15) == 0
+    sr, sd, s0, s1, o0, o1, m0 = raw_c.stride(0), del_c.stride(0), s_c.stride(0), s_c.stride(1), out.stride(0), out.stride(1), mo_c.stride(0)
+    run_ck(
+        ("mhc_f", didx, raw_c.dtype, del_c.dtype, s_c.dtype, mo_c.dtype, on_c.dtype, al,
+         s_sig(sr, sd, s0, s1, o0, o1, m0), S, block_s, D, block_d, k_top, has_on),
+        _mhc_write_fwd_kernel, N, 1, 1, cur_stream(didx),
+        (raw_c, del_c, s_c, mo_c, on_c, out, sr, sd, s0, s1, o0, o1, m0),
+        dict(S=S, BLOCK_S=block_s, D=D, BLOCK_D=block_d, K_TOP=k_top, HAS_ON=has_on, num_warps=4),
     )
     return out
 
@@ -269,14 +275,17 @@ def _mhc_write_bwd_op(
     on_c = on.contiguous() if has_on else on
     block_s = triton.next_power_of_2(max(S, 2))
     block_d = min(64, triton.next_power_of_2(max(D, 16)))
-    _mhc_write_bwd_kernel[(N,)](
-        go_c, raw_c, del_c, s_c, mo_c, on_c,
-        d_raw, d_delta, d_s, dmo_part,
-        go_c.stride(0), go_c.stride(1), raw_c.stride(0), del_c.stride(0),
-        s_c.stride(0), s_c.stride(1), d_s.stride(0), d_s.stride(1), mo_c.stride(0),
-        dmo_part.stride(0), dmo_part.stride(1),
-        S=S, BLOCK_S=block_s, D=D, BLOCK_D=block_d, K_TOP=k_top, HAS_ON=has_on, PART_MASK=n_parts - 1,
-        num_warps=4,
+    didx = dev_idx(s.device)
+    al = ((go_c.data_ptr() | raw_c.data_ptr() | del_c.data_ptr() | s_c.data_ptr() | mo_c.data_ptr() | on_c.data_ptr() | d_raw.data_ptr() | d_delta.data_ptr() | d_s.data_ptr() | dmo_part.data_ptr()) & 15) == 0
+    st = (go_c.stride(0), go_c.stride(1), raw_c.stride(0), del_c.stride(0),
+          s_c.stride(0), s_c.stride(1), d_s.stride(0), d_s.stride(1), mo_c.stride(0),
+          dmo_part.stride(0), dmo_part.stride(1))
+    run_ck(
+        ("mhc_b", didx, go_c.dtype, raw_c.dtype, del_c.dtype, s_c.dtype, mo_c.dtype, on_c.dtype, al,
+         s_sig(*st), S, block_s, D, block_d, k_top, has_on, n_parts - 1),
+        _mhc_write_bwd_kernel, N, 1, 1, cur_stream(didx),
+        (go_c, raw_c, del_c, s_c, mo_c, on_c, d_raw, d_delta, d_s, dmo_part, *st),
+        dict(S=S, BLOCK_S=block_s, D=D, BLOCK_D=block_d, K_TOP=k_top, HAS_ON=has_on, PART_MASK=n_parts - 1, num_warps=4),
     )
     return d_raw, d_delta, d_s, dmo_part.sum(0).to(mhc_out.dtype)
 

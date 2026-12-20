@@ -15,8 +15,12 @@ import triton
 import triton.language as tl
 
 from .shared_bwd import BucketRegistry
+from .triton_util import cur_stream, dev_idx, run_ck, s_sig
 
 _LOG2E = 1.4426950408889634
+_GRP_MAX_G = 128
+_GRP_BQ = 16
+_GRP_BN = 64
 
 
 @triton.jit
@@ -679,16 +683,22 @@ def _launch_rows_sdpa_idx_fwd(
     ww_c = ww.contiguous()
     sm_scale_log2 = (1.0 / math.sqrt(HD)) * _LOG2E
     bn_f = 128 if (H == G and C2 >= 128) else 64
-    _rows_sdpa_idx_fwd_kernel[(K, G)](
-        qc, kvc, bc, nc, tlim_c, bnd_c, wj_c, ww_c, out, lse,
-        qc.stride(0), qc.stride(1),
-        kvc.stride(0), kvc.stride(1),
-        bc.stride(0),
-        nc.stride(0), nc.stride(1),
-        out.stride(0), out.stride(1),
-        lse.stride(0), lse.stride(1),
-        sm_scale_log2,
-        C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_N=bn_f, num_warps=4,
+    didx = dev_idx(qc.device)
+    stream = cur_stream(didx)
+    al = ((qc.data_ptr() | kvc.data_ptr() | bc.data_ptr() | nc.data_ptr() | tlim_c.data_ptr() | bnd_c.data_ptr() | wj_c.data_ptr() | ww_c.data_ptr() | out.data_ptr() | lse.data_ptr()) & 15) == 0
+    s0, s1 = qc.stride(0), qc.stride(1)
+    k0, k1 = kvc.stride(0), kvc.stride(1)
+    b0 = bc.stride(0)
+    n0, n1 = nc.stride(0), nc.stride(1)
+    o0, o1 = out.stride(0), out.stride(1)
+    l0, l1 = lse.stride(0), lse.stride(1)
+    run_ck(
+        ("rs_if", didx, qc.dtype, kvc.dtype, bc.dtype, tlim_c.dtype, bnd_c.dtype, wj_c.dtype, ww_c.dtype,
+         al, s_sig(s0, s1, k0, k1, b0, n0, n1, o0, o1, l0, l1), C2, H, G, HD, bn_f),
+        _rows_sdpa_idx_fwd_kernel, K, G, 1, stream,
+        (qc, kvc, bc, nc, tlim_c, bnd_c, wj_c, ww_c, out, lse,
+         s0, s1, k0, k1, b0, n0, n1, o0, o1, l0, l1, sm_scale_log2),
+        dict(C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_N=bn_f, num_warps=4),
     )
     return out, lse
 
@@ -740,22 +750,24 @@ def _rows_sdpa_idx_bwd_op(
     wj_c = wj.contiguous()
     ww_c = ww.contiguous()
     sm_scale = 1.0 / math.sqrt(HD)
-    _rows_sdpa_idx_bwd_kernel[(K, G)](
-        qc, kvc, bc, nc, oc, goc, lsec, tlim_c, bnd_c, wj_c, ww_c,
-        dq, dkv_f32, dnew_f32,
-        qc.stride(0), qc.stride(1),
-        kvc.stride(0), kvc.stride(1),
-        bc.stride(0),
-        nc.stride(0), nc.stride(1),
-        oc.stride(0), oc.stride(1),
-        goc.stride(0), goc.stride(1),
-        lsec.stride(0), lsec.stride(1),
-        dq.stride(0) if need_q else 0, dq.stride(1) if need_q else 0,
-        dkv_f32.stride(0) if need_kv else 0, dkv_f32.stride(1) if need_kv else 0,
-        dnew_f32.stride(0) if need_new else 0, dnew_f32.stride(1) if need_new else 0,
-        sm_scale, sm_scale * _LOG2E,
-        C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_N=64,
-        NEED_Q=need_q, NEED_KV=need_kv, NEED_NEW=need_new, num_warps=4,
+    didx = dev_idx(qc.device)
+    stream = cur_stream(didx)
+    al = ((qc.data_ptr() | kvc.data_ptr() | bc.data_ptr() | nc.data_ptr() | oc.data_ptr() | goc.data_ptr() | lsec.data_ptr() | tlim_c.data_ptr() | bnd_c.data_ptr() | wj_c.data_ptr() | ww_c.data_ptr() | dq.data_ptr() | dkv_f32.data_ptr() | dnew_f32.data_ptr()) & 15) == 0
+    dq0, dq1 = (dq.stride(0), dq.stride(1)) if need_q else (0, 0)
+    dk0, dk1 = (dkv_f32.stride(0), dkv_f32.stride(1)) if need_kv else (0, 0)
+    dn0, dn1 = (dnew_f32.stride(0), dnew_f32.stride(1)) if need_new else (0, 0)
+    run_ck(
+        ("rs_ib", didx, qc.dtype, kvc.dtype, bc.dtype, tlim_c.dtype, bnd_c.dtype, wj_c.dtype, ww_c.dtype,
+         al, s_sig(qc.stride(0), qc.stride(1), kvc.stride(0), kvc.stride(1), bc.stride(0), nc.stride(0), nc.stride(1),
+                   oc.stride(0), oc.stride(1), goc.stride(0), goc.stride(1), lsec.stride(0), lsec.stride(1),
+                   dq0, dq1, dk0, dk1, dn0, dn1),
+         C2, H, G, HD, need_q, need_kv, need_new),
+        _rows_sdpa_idx_bwd_kernel, K, G, 1, stream,
+        (qc, kvc, bc, nc, oc, goc, lsec, tlim_c, bnd_c, wj_c, ww_c, dq, dkv_f32, dnew_f32,
+         qc.stride(0), qc.stride(1), kvc.stride(0), kvc.stride(1), bc.stride(0), nc.stride(0), nc.stride(1),
+         oc.stride(0), oc.stride(1), goc.stride(0), goc.stride(1), lsec.stride(0), lsec.stride(1),
+         dq0, dq1, dk0, dk1, dn0, dn1, sm_scale, sm_scale * _LOG2E),
+        dict(C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_N=64, NEED_Q=need_q, NEED_KV=need_kv, NEED_NEW=need_new, num_warps=4),
     )
     return (
         dq,
@@ -881,22 +893,24 @@ def _rows_sdpa_idx_shared_bwd_op(
     wj_c = wj.contiguous()
     ww_c = ww.contiguous()
     sm_scale = 1.0 / math.sqrt(HD)
-    _rows_sdpa_idx_bwd_kernel[(K, G)](
-        qc, kvc, bc, nc, oc, goc, lsec, tlim_c, bnd_c, wj_c, ww_c,
-        dq, dkv_f32, dnew_f32,
-        qc.stride(0), qc.stride(1),
-        kvc.stride(0), kvc.stride(1),
-        bc.stride(0),
-        nc.stride(0), nc.stride(1),
-        oc.stride(0), oc.stride(1),
-        goc.stride(0), goc.stride(1),
-        lsec.stride(0), lsec.stride(1),
-        dq.stride(0) if need_q else 0, dq.stride(1) if need_q else 0,
-        dkv_f32.stride(0) if need_kv else 0, dkv_f32.stride(1) if need_kv else 0,
-        dnew_f32.stride(0) if need_new else 0, dnew_f32.stride(1) if need_new else 0,
-        sm_scale, sm_scale * _LOG2E,
-        C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_N=64,
-        NEED_Q=need_q, NEED_KV=need_kv, NEED_NEW=need_new, num_warps=4,
+    didx = dev_idx(qc.device)
+    stream = cur_stream(didx)
+    al = ((qc.data_ptr() | kvc.data_ptr() | bc.data_ptr() | nc.data_ptr() | oc.data_ptr() | goc.data_ptr() | lsec.data_ptr() | tlim_c.data_ptr() | bnd_c.data_ptr() | wj_c.data_ptr() | ww_c.data_ptr() | dq.data_ptr() | dkv_f32.data_ptr() | dnew_f32.data_ptr()) & 15) == 0
+    dq0, dq1 = (dq.stride(0), dq.stride(1)) if need_q else (0, 0)
+    dk0, dk1 = (dkv_f32.stride(0), dkv_f32.stride(1)) if need_kv else (0, 0)
+    dn0, dn1 = (dnew_f32.stride(0), dnew_f32.stride(1)) if need_new else (0, 0)
+    run_ck(
+        ("rs_ib", didx, qc.dtype, kvc.dtype, bc.dtype, tlim_c.dtype, bnd_c.dtype, wj_c.dtype, ww_c.dtype,
+         al, s_sig(qc.stride(0), qc.stride(1), kvc.stride(0), kvc.stride(1), bc.stride(0), nc.stride(0), nc.stride(1),
+                   oc.stride(0), oc.stride(1), goc.stride(0), goc.stride(1), lsec.stride(0), lsec.stride(1),
+                   dq0, dq1, dk0, dk1, dn0, dn1),
+         C2, H, G, HD, need_q, need_kv, need_new),
+        _rows_sdpa_idx_bwd_kernel, K, G, 1, stream,
+        (qc, kvc, bc, nc, oc, goc, lsec, tlim_c, bnd_c, wj_c, ww_c, dq, dkv_f32, dnew_f32,
+         qc.stride(0), qc.stride(1), kvc.stride(0), kvc.stride(1), bc.stride(0), nc.stride(0), nc.stride(1),
+         oc.stride(0), oc.stride(1), goc.stride(0), goc.stride(1), lsec.stride(0), lsec.stride(1),
+         dq0, dq1, dk0, dk1, dn0, dn1, sm_scale, sm_scale * _LOG2E),
+        dict(C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_N=64, NEED_Q=need_q, NEED_KV=need_kv, NEED_NEW=need_new, num_warps=4),
     )
     return dq, (dnew_f32.to(new_kv.dtype) if need_new else new_kv.new_empty(1)), tok_g
 
@@ -970,12 +984,720 @@ def rows_sdpa_overlay(
     return out
 
 
+@triton.jit(do_not_specialize=["K"])
+def _rows_grp_prep_kernel(
+    back_ptr, tlim_ptr, bounds_ptr,
+    tile_qs_ptr, tile_qe_ptr, tile_grp_ptr,
+    grp_gs_ptr, grp_ge_ptr, grp_max_t_ptr, grp_rep_ptr, grp_sorted_ptr,
+    n_tiles_ptr, n_groups_ptr,
+    stride_bk, K, C2: tl.constexpr, BLOCK_Q: tl.constexpr, MAX_G: tl.constexpr,
+):
+    """1-CTA zero-sync chunk grouping & BLOCK_Q tile descriptor builder for chunk-consistent `rows_sdpa_idx`."""
+    n_g = 0
+    n_t = 0
+    k = 0
+    while k < K:
+        b0 = tl.load(back_ptr + k * stride_bk)
+        bm = tl.load(back_ptr + k * stride_bk + (C2 >> 1))
+        be = tl.load(back_ptr + k * stride_bk + (C2 - 1))
+        gs = k
+        max_t = tl.load(tlim_ptr + k)
+        prev_t = max_t
+        is_sorted = 1
+        rep_k = k
+        rep_cnt = tl.load(bounds_ptr + k + 1) - tl.load(bounds_ptr + k)
+        k += 1
+        same = 1
+        while (k < K) & (same == 1):
+            nb0 = tl.load(back_ptr + k * stride_bk)
+            nbm = tl.load(back_ptr + k * stride_bk + (C2 >> 1))
+            nbe = tl.load(back_ptr + k * stride_bk + (C2 - 1))
+            if (nb0 == b0) & (nbm == bm) & (nbe == be):
+                tk = tl.load(tlim_ptr + k)
+                if tk < prev_t:
+                    is_sorted = 0
+                prev_t = tk
+                if tk > max_t:
+                    max_t = tk
+                cnt = tl.load(bounds_ptr + k + 1) - tl.load(bounds_ptr + k)
+                if cnt >= rep_cnt:
+                    rep_cnt = cnt
+                    rep_k = k
+                k += 1
+            else:
+                same = 0
+        ge = k
+        if n_g < MAX_G:
+            tl.store(grp_gs_ptr + n_g, gs)
+            tl.store(grp_ge_ptr + n_g, ge)
+            tl.store(grp_max_t_ptr + n_g, max_t)
+            tl.store(grp_rep_ptr + n_g, rep_k)
+            tl.store(grp_sorted_ptr + n_g, is_sorted)
+            q0 = gs
+            while q0 < ge:
+                q1 = tl.minimum(q0 + BLOCK_Q, ge)
+                tl.store(tile_qs_ptr + n_t, q0)
+                tl.store(tile_qe_ptr + n_t, q1)
+                tl.store(tile_grp_ptr + n_t, n_g)
+                n_t += 1
+                q0 = q1
+            n_g += 1
+    tl.store(n_tiles_ptr, n_t)
+    tl.store(n_groups_ptr, n_g)
+
+
+@triton.jit
+def _rows_ov_map_kernel(
+    grp_gs_ptr, grp_ge_ptr, grp_rep_ptr, grp_sorted_ptr, n_groups_ptr,
+    bounds_ptr, wj_ptr, ww_ptr, ov_map_ptr,
+    C2: tl.constexpr,
+):
+    """Populate `ov_map[g, 0..C2-1]` = overlaid `wj` or `-1` in 1 vectorized pass + O(ov) scatter."""
+    g = tl.program_id(0)
+    if g >= tl.load(n_groups_ptr):
+        return
+    offs = tl.arange(0, C2)
+    base_ov = ov_map_ptr + g * C2
+    tl.store(base_ov + offs, tl.full((C2,), -1, dtype=tl.int32))
+    tl.debug_barrier()
+    is_sorted = tl.load(grp_sorted_ptr + g)
+    if is_sorted == 1:
+        rk = tl.load(grp_rep_ptr + g)
+        cs = tl.load(bounds_ptr + rk)
+        ce = tl.load(bounds_ptr + rk + 1)
+        for e in range(cs, ce):
+            wwe = tl.load(ww_ptr + e)
+            wje = tl.load(wj_ptr + e)
+            tl.store(base_ov + wwe, wje)
+    else:
+        gs = tl.load(grp_gs_ptr + g)
+        ge = tl.load(grp_ge_ptr + g)
+        for k in range(gs, ge):
+            cs = tl.load(bounds_ptr + k)
+            ce = tl.load(bounds_ptr + k + 1)
+            for e in range(cs, ce):
+                wwe = tl.load(ww_ptr + e)
+                wje = tl.load(wj_ptr + e)
+                tl.store(base_ov + wwe, wje)
+
+
+@triton.jit
+def _rows_sdpa_grp_fwd_kernel(
+    q_ptr, kv_ptr, back_ptr, new_ptr, tlim_ptr,
+    tile_qs_ptr, tile_qe_ptr, tile_grp_ptr, grp_gs_ptr, n_tiles_ptr, ov_map_ptr,
+    out_ptr, lse_ptr,
+    stride_qk, stride_qh,
+    stride_ku, stride_kg,
+    stride_bk,
+    stride_nk, stride_ng,
+    stride_ok, stride_oh,
+    stride_lk, stride_lh,
+    sm_scale_log2,
+    C2: tl.constexpr, H: tl.constexpr, G: tl.constexpr, G_MUL: tl.constexpr, HD: tl.constexpr,
+    BLOCK_Q: tl.constexpr, BLOCK_N: tl.constexpr, USE_BF16: tl.constexpr,
+):
+    tid = tl.program_id(0)
+    h = tl.program_id(1)
+    if tid >= tl.load(n_tiles_ptr):
+        return
+    qs = tl.load(tile_qs_ptr + tid)
+    qe = tl.load(tile_qe_ptr + tid)
+    g = tl.load(tile_grp_ptr + tid)
+    gs = tl.load(grp_gs_ptr + g)
+    gh = h // G_MUL
+
+    offs_m = qs + tl.arange(0, BLOCK_Q)
+    m_mask = offs_m < qe
+    tlim_q = tl.load(tlim_ptr + offs_m, mask=m_mask, other=-1)
+    max_t = tl.max(tlim_q, axis=0)
+    min_t = tl.min(tl.where(m_mask, tlim_q, C2), axis=0)
+
+    di = tl.arange(0, HD)
+    q = tl.load(q_ptr + offs_m[:, None].to(tl.int64) * stride_qk + h.to(tl.int64) * stride_qh + di[None, :], mask=m_mask[:, None], other=0.0)
+    if USE_BF16:
+        q = q.to(tl.bfloat16)
+
+    kv_base = kv_ptr + gh.to(tl.int64) * stride_kg
+    new_base = new_ptr + gh.to(tl.int64) * stride_ng
+    b_base = back_ptr + gs.to(tl.int64) * stride_bk
+    ov_base = ov_map_ptr + g.to(tl.int64) * C2
+    offs_n0 = tl.arange(0, BLOCK_N)
+
+    m_i = tl.full((BLOCK_Q,), -1e30, dtype=tl.float32)
+    l_i = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_Q, HD), dtype=tl.float32)
+
+    for start_n in range(0, max_t + 1, BLOCK_N):
+        offs_n = start_n + offs_n0
+        n_valid = offs_n <= max_t
+        u_idx = tl.load(b_base + offs_n, mask=n_valid, other=0).to(tl.int64)
+        ov_wj = tl.load(ov_base + offs_n, mask=n_valid, other=-1)
+        is_ov = ov_wj >= 0
+        k = tl.load(kv_base + u_idx[:, None] * stride_ku + di[None, :], mask=(n_valid & (~is_ov))[:, None], other=0.0)
+        v = tl.load(kv_base + u_idx[:, None] * stride_ku + HD + di[None, :], mask=(n_valid & (~is_ov))[:, None], other=0.0)
+        if tl.sum(is_ov.to(tl.int32)) > 0:
+            ov64 = tl.where(is_ov, ov_wj, 0).to(tl.int64)
+            kn = tl.load(new_base + ov64[:, None] * stride_nk + di[None, :], mask=is_ov[:, None], other=0.0)
+            vn = tl.load(new_base + ov64[:, None] * stride_nk + HD + di[None, :], mask=is_ov[:, None], other=0.0)
+            k = tl.where(is_ov[:, None], kn, k)
+            v = tl.where(is_ov[:, None], vn, v)
+        if USE_BF16:
+            qk = tl.dot(q, tl.trans(k.to(tl.bfloat16))) * sm_scale_log2
+        else:
+            qk = tl.dot(q, tl.trans(k), input_precision="ieee") * sm_scale_log2
+        if start_n + BLOCK_N - 1 > min_t:
+            qk = tl.where(offs_n[None, :] <= tlim_q[:, None], qk, -1e30)
+        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+        alpha = tl.math.exp2(m_i - m_ij)
+        p = tl.math.exp2(qk - m_ij[:, None])
+        if start_n + BLOCK_N - 1 > min_t:
+            p = tl.where(offs_n[None, :] <= tlim_q[:, None], p, 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha[:, None]
+        if USE_BF16:
+            acc = tl.dot(p.to(tl.bfloat16), v.to(tl.bfloat16), acc)
+        else:
+            acc = tl.dot(p, v, acc, input_precision="ieee")
+        m_i = m_ij
+
+    out = acc * (1.0 / l_i)[:, None]
+    lse = m_i + tl.math.log2(l_i)
+    tl.store(out_ptr + offs_m[:, None].to(tl.int64) * stride_ok + h.to(tl.int64) * stride_oh + di[None, :], out.to(out_ptr.dtype.element_ty), mask=m_mask[:, None])
+    tl.store(lse_ptr + offs_m.to(tl.int64) * stride_lk + h.to(tl.int64) * stride_lh, lse, mask=m_mask)
+
+
+@triton.jit
+def _rows_sdpa_grp_bwd_dq_kernel(
+    q_ptr, kv_ptr, back_ptr, new_ptr, o_ptr, do_ptr, lse_ptr, tlim_ptr,
+    tile_qs_ptr, tile_qe_ptr, tile_grp_ptr, grp_gs_ptr, n_tiles_ptr, ov_map_ptr,
+    dq_ptr, delta_ptr,
+    stride_qk, stride_qh,
+    stride_ku, stride_kg,
+    stride_bk,
+    stride_nk, stride_ng,
+    stride_ok, stride_oh,
+    stride_dok, stride_doh,
+    stride_lk, stride_lh,
+    stride_dqk, stride_dqh,
+    sm_scale, sm_scale_log2,
+    C2: tl.constexpr, H: tl.constexpr, G: tl.constexpr, G_MUL: tl.constexpr, HD: tl.constexpr,
+    BLOCK_Q: tl.constexpr, BLOCK_N: tl.constexpr, USE_BF16: tl.constexpr, NEED_Q: tl.constexpr,
+):
+    tid = tl.program_id(0)
+    h = tl.program_id(1)
+    if tid >= tl.load(n_tiles_ptr):
+        return
+    qs = tl.load(tile_qs_ptr + tid)
+    qe = tl.load(tile_qe_ptr + tid)
+    g = tl.load(tile_grp_ptr + tid)
+    gs = tl.load(grp_gs_ptr + g)
+    gh = h // G_MUL
+
+    offs_m = qs + tl.arange(0, BLOCK_Q)
+    m_mask = offs_m < qe
+    di = tl.arange(0, HD)
+
+    do = tl.load(do_ptr + offs_m[:, None].to(tl.int64) * stride_dok + h.to(tl.int64) * stride_doh + di[None, :], mask=m_mask[:, None], other=0.0)
+    o = tl.load(o_ptr + offs_m[:, None].to(tl.int64) * stride_ok + h.to(tl.int64) * stride_oh + di[None, :], mask=m_mask[:, None], other=0.0)
+    delta = tl.sum(do.to(tl.float32) * o.to(tl.float32), axis=1)
+    tl.store(delta_ptr + offs_m.to(tl.int64) * stride_lk + h.to(tl.int64) * stride_lh, delta, mask=m_mask)
+    if not NEED_Q:
+        return
+    if tl.sum((do != 0.0).to(tl.int32)) == 0:
+        tl.store(dq_ptr + offs_m[:, None].to(tl.int64) * stride_dqk + h.to(tl.int64) * stride_dqh + di[None, :], tl.zeros((BLOCK_Q, HD), dtype=dq_ptr.dtype.element_ty), mask=m_mask[:, None])
+        return
+
+    tlim_q = tl.load(tlim_ptr + offs_m, mask=m_mask, other=-1)
+    max_t = tl.max(tlim_q, axis=0)
+    min_t = tl.min(tl.where(m_mask, tlim_q, C2), axis=0)
+    q = tl.load(q_ptr + offs_m[:, None].to(tl.int64) * stride_qk + h.to(tl.int64) * stride_qh + di[None, :], mask=m_mask[:, None], other=0.0)
+    lse = tl.load(lse_ptr + offs_m.to(tl.int64) * stride_lk + h.to(tl.int64) * stride_lh, mask=m_mask, other=0.0)
+    if USE_BF16:
+        q = q.to(tl.bfloat16)
+        do = do.to(tl.bfloat16)
+
+    kv_base = kv_ptr + gh.to(tl.int64) * stride_kg
+    new_base = new_ptr + gh.to(tl.int64) * stride_ng
+    b_base = back_ptr + gs.to(tl.int64) * stride_bk
+    ov_base = ov_map_ptr + g.to(tl.int64) * C2
+    offs_n0 = tl.arange(0, BLOCK_N)
+    dq = tl.zeros((BLOCK_Q, HD), dtype=tl.float32)
+
+    for start_n in range(0, max_t + 1, BLOCK_N):
+        offs_n = start_n + offs_n0
+        n_valid = offs_n <= max_t
+        u_idx = tl.load(b_base + offs_n, mask=n_valid, other=0).to(tl.int64)
+        ov_wj = tl.load(ov_base + offs_n, mask=n_valid, other=-1)
+        is_ov = ov_wj >= 0
+        k = tl.load(kv_base + u_idx[:, None] * stride_ku + di[None, :], mask=(n_valid & (~is_ov))[:, None], other=0.0)
+        v = tl.load(kv_base + u_idx[:, None] * stride_ku + HD + di[None, :], mask=(n_valid & (~is_ov))[:, None], other=0.0)
+        if tl.sum(is_ov.to(tl.int32)) > 0:
+            ov64 = tl.where(is_ov, ov_wj, 0).to(tl.int64)
+            kn = tl.load(new_base + ov64[:, None] * stride_nk + di[None, :], mask=is_ov[:, None], other=0.0)
+            vn = tl.load(new_base + ov64[:, None] * stride_nk + HD + di[None, :], mask=is_ov[:, None], other=0.0)
+            k = tl.where(is_ov[:, None], kn, k)
+            v = tl.where(is_ov[:, None], vn, v)
+        if USE_BF16:
+            kb, vb = k.to(tl.bfloat16), v.to(tl.bfloat16)
+            qk = tl.dot(q, tl.trans(kb)) * sm_scale_log2
+            dp = tl.dot(do, tl.trans(vb))
+        else:
+            qk = tl.dot(q, tl.trans(k), input_precision="ieee") * sm_scale_log2
+            dp = tl.dot(do, tl.trans(v), input_precision="ieee")
+        if start_n + BLOCK_N - 1 > min_t:
+            p = tl.where(offs_n[None, :] <= tlim_q[:, None], tl.math.exp2(qk - lse[:, None]), 0.0)
+        else:
+            p = tl.math.exp2(qk - lse[:, None])
+        ds = p * (dp - delta[:, None])
+        if USE_BF16:
+            dq = tl.dot(ds.to(tl.bfloat16), kb, dq)
+        else:
+            dq = tl.dot(ds, k, dq, input_precision="ieee")
+    dq = dq * sm_scale
+    tl.store(dq_ptr + offs_m[:, None].to(tl.int64) * stride_dqk + h.to(tl.int64) * stride_dqh + di[None, :], dq.to(dq_ptr.dtype.element_ty), mask=m_mask[:, None])
+
+
+@triton.jit
+def _rows_sdpa_grp_bwd_dkv_kernel(
+    q_ptr, kv_ptr, back_ptr, new_ptr, do_ptr, lse_ptr, delta_ptr, tlim_ptr,
+    grp_gs_ptr, grp_ge_ptr, grp_max_t_ptr, n_groups_ptr, ov_map_ptr,
+    dkv_ptr, dnew_ptr,
+    stride_qk, stride_qh,
+    stride_ku, stride_kg,
+    stride_bk,
+    stride_nk, stride_ng,
+    stride_dok, stride_doh,
+    stride_lk, stride_lh,
+    stride_dku, stride_dkg,
+    stride_dnk, stride_dng,
+    sm_scale, sm_scale_log2,
+    C2: tl.constexpr, H: tl.constexpr, G: tl.constexpr, G_MUL: tl.constexpr, HD: tl.constexpr,
+    BLOCK_Q: tl.constexpr, BLOCK_N: tl.constexpr, USE_BF16: tl.constexpr,
+    NEED_KV: tl.constexpr, NEED_NEW: tl.constexpr,
+):
+    g = tl.program_id(0)
+    bn = tl.program_id(1)
+    gh = tl.program_id(2)
+    if g >= tl.load(n_groups_ptr):
+        return
+    start_n = bn * BLOCK_N
+    max_t = tl.load(grp_max_t_ptr + g)
+    if start_n > max_t:
+        return
+    gs = tl.load(grp_gs_ptr + g)
+    ge = tl.load(grp_ge_ptr + g)
+
+    offs_n = start_n + tl.arange(0, BLOCK_N)
+    n_valid = offs_n <= max_t
+    di = tl.arange(0, HD)
+    kv_base = kv_ptr + gh.to(tl.int64) * stride_kg
+    new_base = new_ptr + gh.to(tl.int64) * stride_ng
+    u_idx = tl.load(back_ptr + gs.to(tl.int64) * stride_bk + offs_n, mask=n_valid, other=0).to(tl.int64)
+    ov_wj = tl.load(ov_map_ptr + g.to(tl.int64) * C2 + offs_n, mask=n_valid, other=-1)
+    is_ov = ov_wj >= 0
+    has_ov = tl.sum(is_ov.to(tl.int32)) > 0
+
+    k = tl.load(kv_base + u_idx[:, None] * stride_ku + di[None, :], mask=(n_valid & (~is_ov))[:, None], other=0.0)
+    v = tl.load(kv_base + u_idx[:, None] * stride_ku + HD + di[None, :], mask=(n_valid & (~is_ov))[:, None], other=0.0)
+    if has_ov:
+        ov64 = tl.where(is_ov, ov_wj, 0).to(tl.int64)
+        kn = tl.load(new_base + ov64[:, None] * stride_nk + di[None, :], mask=is_ov[:, None], other=0.0)
+        vn = tl.load(new_base + ov64[:, None] * stride_nk + HD + di[None, :], mask=is_ov[:, None], other=0.0)
+        k = tl.where(is_ov[:, None], kn, k)
+        v = tl.where(is_ov[:, None], vn, v)
+    if USE_BF16:
+        k = k.to(tl.bfloat16)
+        v = v.to(tl.bfloat16)
+
+    dk = tl.zeros((BLOCK_N, HD), dtype=tl.float32)
+    dv = tl.zeros((BLOCK_N, HD), dtype=tl.float32)
+
+    for gm in tl.static_range(G_MUL):
+        h = gh * G_MUL + gm
+        for q0 in range(gs, ge, BLOCK_Q):
+            offs_m = q0 + tl.arange(0, BLOCK_Q)
+            m_mask = offs_m < ge
+            tlim_q = tl.load(tlim_ptr + offs_m, mask=m_mask, other=-1)
+            if tl.max(tlim_q, axis=0) >= start_n:
+                do = tl.load(do_ptr + offs_m[:, None].to(tl.int64) * stride_dok + h.to(tl.int64) * stride_doh + di[None, :], mask=m_mask[:, None], other=0.0)
+                if tl.sum((do != 0.0).to(tl.int32)) > 0:
+                    q = tl.load(q_ptr + offs_m[:, None].to(tl.int64) * stride_qk + h.to(tl.int64) * stride_qh + di[None, :], mask=m_mask[:, None], other=0.0)
+                    lse = tl.load(lse_ptr + offs_m.to(tl.int64) * stride_lk + h.to(tl.int64) * stride_lh, mask=m_mask, other=0.0)
+                    delta = tl.load(delta_ptr + offs_m.to(tl.int64) * stride_lk + h.to(tl.int64) * stride_lh, mask=m_mask, other=0.0)
+                    if USE_BF16:
+                        q = q.to(tl.bfloat16)
+                        do = do.to(tl.bfloat16)
+                        qk = tl.dot(q, tl.trans(k)) * sm_scale_log2
+                        dp = tl.dot(do, tl.trans(v))
+                    else:
+                        qk = tl.dot(q, tl.trans(k), input_precision="ieee") * sm_scale_log2
+                        dp = tl.dot(do, tl.trans(v), input_precision="ieee")
+                    mask_qm = m_mask[:, None] & (offs_n[None, :] <= tlim_q[:, None])
+                    p = tl.where(mask_qm, tl.math.exp2(qk - lse[:, None]), 0.0)
+                    ds = p * (dp - delta[:, None])
+                    if USE_BF16:
+                        dv = tl.dot(tl.trans(p.to(tl.bfloat16)), do, dv)
+                        dk = tl.dot(tl.trans(ds.to(tl.bfloat16)), q, dk)
+                    else:
+                        dv = tl.dot(tl.trans(p), do, dv, input_precision="ieee")
+                        dk = tl.dot(tl.trans(ds), q, dk, input_precision="ieee")
+    dk = dk * sm_scale
+    if NEED_KV:
+        dkv_base = dkv_ptr + gh.to(tl.int64) * stride_dkg
+        kv_m = (n_valid & (~is_ov))[:, None]
+        tl.atomic_add(dkv_base + u_idx[:, None] * stride_dku + di[None, :], dk, mask=kv_m, sem="relaxed")
+        tl.atomic_add(dkv_base + u_idx[:, None] * stride_dku + HD + di[None, :], dv, mask=kv_m, sem="relaxed")
+    if NEED_NEW and has_ov:
+        dnew_base = dnew_ptr + gh.to(tl.int64) * stride_dng
+        ov64 = tl.where(is_ov, ov_wj, 0).to(tl.int64)
+        ov_m = (n_valid & is_ov)[:, None]
+        tl.atomic_add(dnew_base + ov64[:, None] * stride_dnk + di[None, :], dk, mask=ov_m, sem="relaxed")
+        tl.atomic_add(dnew_base + ov64[:, None] * stride_dnk + HD + di[None, :], dv, mask=ov_m, sem="relaxed")
+
+
+def _launch_rows_sdpa_grp_fwd(
+    q: torch.Tensor, kv_u: torch.Tensor, back: torch.Tensor, new_kv: torch.Tensor,
+    tlim: torch.Tensor, bounds: torch.Tensor, wj: torch.Tensor, ww: torch.Tensor,
+):
+    K, H, HD = q.shape
+    _, G, _ = kv_u.shape
+    _, C2 = back.shape
+    dev = q.device
+    out = torch.empty((K, H, HD), dtype=kv_u.dtype, device=dev)
+    lse = torch.empty((K, H), dtype=torch.float32, device=dev)
+    tile_qs = torch.empty((K,), dtype=torch.int32, device=dev)
+    tile_qe = torch.empty((K,), dtype=torch.int32, device=dev)
+    tile_grp = torch.empty((K,), dtype=torch.int32, device=dev)
+    grp_gs = torch.empty((_GRP_MAX_G,), dtype=torch.int32, device=dev)
+    grp_ge = torch.empty((_GRP_MAX_G,), dtype=torch.int32, device=dev)
+    grp_max_t = torch.empty((_GRP_MAX_G,), dtype=torch.int32, device=dev)
+    n_tiles = torch.empty((1,), dtype=torch.int32, device=dev)
+    n_groups = torch.empty((1,), dtype=torch.int32, device=dev)
+    ov_map = torch.empty((_GRP_MAX_G, C2), dtype=torch.int32, device=dev)
+    if K == 0:
+        return out, lse, tile_qs, tile_qe, tile_grp, grp_gs, grp_ge, grp_max_t, n_tiles, n_groups, ov_map
+
+    qc = q if q.stride(-1) == 1 else q.contiguous()
+    kvc = kv_u if kv_u.stride(-1) == 1 else kv_u.contiguous()
+    bc = back if (back.stride(-1) == 1 and back.dtype == torch.int32) else back.to(torch.int32).contiguous()
+    nc = new_kv if new_kv.stride(-1) == 1 else new_kv.contiguous()
+    tlim_c = tlim.contiguous()
+    bnd_c = bounds.contiguous()
+    wj_c = wj.contiguous()
+    ww_c = ww.contiguous()
+
+    grp_rep = torch.empty((_GRP_MAX_G,), dtype=torch.int32, device=dev)
+    grp_sorted = torch.empty((_GRP_MAX_G,), dtype=torch.int32, device=dev)
+    didx = dev_idx(dev)
+    stream = cur_stream(didx)
+
+    s_bk = bc.stride(0)
+    al_p = ((bc.data_ptr() | tlim_c.data_ptr() | bnd_c.data_ptr() | tile_qs.data_ptr() | tile_qe.data_ptr() | tile_grp.data_ptr() | grp_gs.data_ptr() | grp_ge.data_ptr() | grp_max_t.data_ptr() | grp_rep.data_ptr() | grp_sorted.data_ptr() | n_tiles.data_ptr() | n_groups.data_ptr()) & 15) == 0
+    run_ck(
+        ("rgrp_prep", didx, al_p, s_sig(s_bk, K), C2, _GRP_BQ, _GRP_MAX_G),
+        _rows_grp_prep_kernel, 1, 1, 1, stream,
+        (bc, tlim_c, bnd_c, tile_qs, tile_qe, tile_grp,
+         grp_gs, grp_ge, grp_max_t, grp_rep, grp_sorted, n_tiles, n_groups, s_bk, K),
+        dict(C2=C2, BLOCK_Q=_GRP_BQ, MAX_G=_GRP_MAX_G, num_warps=1),
+    )
+    al_ov = ((bnd_c.data_ptr() | wj_c.data_ptr() | ww_c.data_ptr() | ov_map.data_ptr()) & 15) == 0
+    run_ck(
+        ("rgrp_ov", didx, al_ov, C2),
+        _rows_ov_map_kernel, _GRP_MAX_G, 1, 1, stream,
+        (grp_gs, grp_ge, grp_rep, grp_sorted, n_groups, bnd_c, wj_c, ww_c, ov_map),
+        dict(C2=C2, num_warps=4),
+    )
+    use_bf16 = (qc.dtype == torch.bfloat16 and kvc.dtype == torch.bfloat16)
+    max_tiles = min(K, triton.cdiv(K, _GRP_BQ) + _GRP_MAX_G)
+    sm_scale_log2 = (1.0 / math.sqrt(HD)) * _LOG2E
+    sq0, sq1 = qc.stride(0), qc.stride(1)
+    sk0, sk1 = kvc.stride(0), kvc.stride(1)
+    sn0, sn1 = nc.stride(0), nc.stride(1)
+    so0, so1 = out.stride(0), out.stride(1)
+    sl0, sl1 = lse.stride(0), lse.stride(1)
+    al_f = ((qc.data_ptr() | kvc.data_ptr() | bc.data_ptr() | nc.data_ptr() | ov_map.data_ptr()) & 15) == 0
+    ss_f = (s_sig(sq0), s_sig(sq1), s_sig(sk0), s_sig(sk1), s_sig(s_bk), s_sig(sn0), s_sig(sn1), s_sig(so0), s_sig(so1), s_sig(sl0), s_sig(sl1))
+    run_ck(
+        ("rgrp_fwd", didx, qc.dtype, kvc.dtype, al_f, ss_f, C2, H, G, HD, _GRP_BQ, _GRP_BN, use_bf16),
+        _rows_sdpa_grp_fwd_kernel, max_tiles, H, 1, stream,
+        (qc, kvc, bc, nc, tlim_c, tile_qs, tile_qe, tile_grp, grp_gs, n_tiles, ov_map, out, lse,
+         sq0, sq1, sk0, sk1, s_bk, sn0, sn1, so0, so1, sl0, sl1, sm_scale_log2),
+        dict(C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_Q=_GRP_BQ, BLOCK_N=_GRP_BN, USE_BF16=use_bf16, num_warps=4),
+    )
+    return out, lse, tile_qs, tile_qe, tile_grp, grp_gs, grp_ge, grp_max_t, n_tiles, n_groups, ov_map
+
+
+def _launch_rows_sdpa_grp_bwd(
+    go: torch.Tensor, q: torch.Tensor, kv_u: torch.Tensor, back: torch.Tensor, new_kv: torch.Tensor,
+    out: torch.Tensor, lse: torch.Tensor, tlim: torch.Tensor,
+    tile_qs: torch.Tensor, tile_qe: torch.Tensor, tile_grp: torch.Tensor,
+    grp_gs: torch.Tensor, grp_ge: torch.Tensor, grp_max_t: torch.Tensor,
+    n_tiles: torch.Tensor, n_groups: torch.Tensor, ov_map: torch.Tensor,
+    dq: torch.Tensor, dkv_f32: torch.Tensor, dnew_f32: torch.Tensor,
+    need_q: bool, need_kv: bool, need_new: bool,
+):
+    K, H, HD = q.shape
+    _, G, _ = kv_u.shape
+    _, C2 = back.shape
+    dev = q.device
+    didx = dev_idx(dev)
+    stream = cur_stream(didx)
+    goc = go if go.stride(-1) == 1 else go.contiguous()
+    qc = q if q.stride(-1) == 1 else q.contiguous()
+    kvc = kv_u if kv_u.stride(-1) == 1 else kv_u.contiguous()
+    bc = back if (back.stride(-1) == 1 and back.dtype == torch.int32) else back.to(torch.int32).contiguous()
+    nc = new_kv if new_kv.stride(-1) == 1 else new_kv.contiguous()
+    oc = out if out.stride(-1) == 1 else out.contiguous()
+    lsec = lse if lse.stride(-1) == 1 else lse.contiguous()
+    tlim_c = tlim.contiguous()
+    delta_buf = torch.empty((K, H), dtype=torch.float32, device=dev)
+
+    use_bf16 = (qc.dtype == torch.bfloat16 and kvc.dtype == torch.bfloat16)
+    max_tiles = min(K, triton.cdiv(K, _GRP_BQ) + _GRP_MAX_G)
+    sm_scale = 1.0 / math.sqrt(HD)
+    sm_scale_log2 = sm_scale * _LOG2E
+    sq0, sq1 = qc.stride(0), qc.stride(1)
+    sk0, sk1 = kvc.stride(0), kvc.stride(1)
+    s_bk = bc.stride(0)
+    sn0, sn1 = nc.stride(0), nc.stride(1)
+    so0, so1 = oc.stride(0), oc.stride(1)
+    sgo0, sgo1 = goc.stride(0), goc.stride(1)
+    sl0, sl1 = lsec.stride(0), lsec.stride(1)
+    sdq0, sdq1 = (dq.stride(0), dq.stride(1)) if need_q else (0, 0)
+
+    al_dq = ((qc.data_ptr() | kvc.data_ptr() | bc.data_ptr() | nc.data_ptr() | oc.data_ptr() | goc.data_ptr() | dq.data_ptr()) & 15) == 0
+    ss_dq = (s_sig(sq0), s_sig(sq1), s_sig(sk0), s_sig(sk1), s_sig(s_bk), s_sig(sn0), s_sig(sn1),
+             s_sig(so0), s_sig(so1), s_sig(sgo0), s_sig(sgo1), s_sig(sl0), s_sig(sl1), s_sig(sdq0), s_sig(sdq1))
+    run_ck(
+        ("rgrp_dq", didx, qc.dtype, kvc.dtype, goc.dtype, al_dq, ss_dq, C2, H, G, HD, _GRP_BQ, _GRP_BN, use_bf16, need_q),
+        _rows_sdpa_grp_bwd_dq_kernel, max_tiles, H, 1, stream,
+        (qc, kvc, bc, nc, oc, goc, lsec, tlim_c,
+         tile_qs, tile_qe, tile_grp, grp_gs, n_tiles, ov_map, dq, delta_buf,
+         sq0, sq1, sk0, sk1, s_bk, sn0, sn1, so0, so1, sgo0, sgo1, sl0, sl1, sdq0, sdq1,
+         sm_scale, sm_scale_log2),
+        dict(C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_Q=_GRP_BQ, BLOCK_N=_GRP_BN, USE_BF16=use_bf16, NEED_Q=need_q, num_warps=4),
+    )
+    if need_kv or need_new:
+        sdk0, sdk1 = (dkv_f32.stride(0), dkv_f32.stride(1)) if need_kv else (0, 0)
+        sdn0, sdn1 = (dnew_f32.stride(0), dnew_f32.stride(1)) if need_new else (0, 0)
+        al_kv = ((qc.data_ptr() | kvc.data_ptr() | bc.data_ptr() | nc.data_ptr() | goc.data_ptr() | dkv_f32.data_ptr() | dnew_f32.data_ptr()) & 15) == 0
+        ss_kv = (s_sig(sq0), s_sig(sq1), s_sig(sk0), s_sig(sk1), s_sig(s_bk), s_sig(sn0), s_sig(sn1),
+                 s_sig(sgo0), s_sig(sgo1), s_sig(sl0), s_sig(sl1), s_sig(sdk0), s_sig(sdk1), s_sig(sdn0), s_sig(sdn1))
+        run_ck(
+            ("rgrp_dkv", didx, qc.dtype, kvc.dtype, goc.dtype, al_kv, ss_kv, C2, H, G, HD, _GRP_BQ, _GRP_BN, use_bf16, need_kv, need_new),
+            _rows_sdpa_grp_bwd_dkv_kernel, _GRP_MAX_G, C2 // _GRP_BN, G, stream,
+            (qc, kvc, bc, nc, goc, lsec, delta_buf, tlim_c,
+             grp_gs, grp_ge, grp_max_t, n_groups, ov_map, dkv_f32, dnew_f32,
+             sq0, sq1, sk0, sk1, s_bk, sn0, sn1, sgo0, sgo1, sl0, sl1, sdk0, sdk1, sdn0, sdn1,
+             sm_scale, sm_scale_log2),
+            dict(C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_Q=_GRP_BQ, BLOCK_N=_GRP_BN, USE_BF16=use_bf16,
+                 NEED_KV=need_kv, NEED_NEW=need_new, num_warps=4),
+        )
+
+
+@torch.library.custom_op("slm::rows_sdpa_idx_grp_fwd", mutates_args=())
+def _rows_sdpa_idx_grp_fwd_op(
+    q: torch.Tensor, kv_u: torch.Tensor, back: torch.Tensor, new_kv: torch.Tensor,
+    tlim: torch.Tensor, bounds: torch.Tensor, wj: torch.Tensor, ww: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _launch_rows_sdpa_grp_fwd(q, kv_u, back, new_kv, tlim, bounds, wj, ww)
+
+
+@_rows_sdpa_idx_grp_fwd_op.register_fake
+def _(q, kv_u, back, new_kv, tlim, bounds, wj, ww):
+    K, H, HD = q.shape
+    C2 = back.shape[1]
+    dev = q.device
+    return (
+        kv_u.new_empty((K, H, HD)),
+        torch.empty((K, H), dtype=torch.float32, device=dev),
+        torch.empty((K,), dtype=torch.int32, device=dev),
+        torch.empty((K,), dtype=torch.int32, device=dev),
+        torch.empty((K,), dtype=torch.int32, device=dev),
+        torch.empty((_GRP_MAX_G,), dtype=torch.int32, device=dev),
+        torch.empty((_GRP_MAX_G,), dtype=torch.int32, device=dev),
+        torch.empty((_GRP_MAX_G,), dtype=torch.int32, device=dev),
+        torch.empty((1,), dtype=torch.int32, device=dev),
+        torch.empty((1,), dtype=torch.int32, device=dev),
+        torch.empty((_GRP_MAX_G, C2), dtype=torch.int32, device=dev),
+    )
+
+
+@torch.library.custom_op("slm::rows_sdpa_idx_grp_bwd", mutates_args=())
+def _rows_sdpa_idx_grp_bwd_op(
+    go: torch.Tensor, q: torch.Tensor, kv_u: torch.Tensor, back: torch.Tensor, new_kv: torch.Tensor,
+    out: torch.Tensor, lse: torch.Tensor, tlim: torch.Tensor,
+    tile_qs: torch.Tensor, tile_qe: torch.Tensor, tile_grp: torch.Tensor,
+    grp_gs: torch.Tensor, grp_ge: torch.Tensor, grp_max_t: torch.Tensor,
+    n_tiles: torch.Tensor, n_groups: torch.Tensor, ov_map: torch.Tensor,
+    need_q: bool, need_kv: bool, need_new: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    K, H, HD = q.shape
+    U, G, _ = kv_u.shape
+    dq = torch.empty((K, H, HD), dtype=q.dtype, device=q.device) if need_q else q.new_empty(1)
+    dkv_buf = torch.zeros((G, U, 2 * HD), dtype=torch.float32, device=kv_u.device) if need_kv else q.new_empty(1, dtype=torch.float32)
+    dkv_f32 = dkv_buf.transpose(0, 1) if need_kv else dkv_buf
+    dnew_f32 = torch.zeros((K, G, 2 * HD), dtype=torch.float32, device=new_kv.device) if need_new else q.new_empty(1, dtype=torch.float32)
+    if K == 0 or not (need_q or need_kv or need_new):
+        return (
+            dq,
+            dkv_f32.to(dtype=kv_u.dtype, memory_format=torch.contiguous_format) if need_kv else kv_u.new_empty(1),
+            dnew_f32.to(new_kv.dtype) if need_new else new_kv.new_empty(1),
+        )
+    _launch_rows_sdpa_grp_bwd(
+        go, q, kv_u, back, new_kv, out, lse, tlim,
+        tile_qs, tile_qe, tile_grp, grp_gs, grp_ge, grp_max_t, n_tiles, n_groups, ov_map,
+        dq, dkv_f32, dnew_f32, need_q, need_kv, need_new,
+    )
+    return (
+        dq,
+        dkv_f32.to(dtype=kv_u.dtype, memory_format=torch.contiguous_format) if need_kv else kv_u.new_empty(1),
+        dnew_f32.to(new_kv.dtype) if need_new else new_kv.new_empty(1),
+    )
+
+
+@_rows_sdpa_idx_grp_bwd_op.register_fake
+def _(go, q, kv_u, back, new_kv, out, lse, tlim, tile_qs, tile_qe, tile_grp, grp_gs, grp_ge, grp_max_t, n_tiles, n_groups, ov_map, need_q, need_kv, need_new):
+    return (
+        q.new_empty(q.shape) if need_q else q.new_empty(1),
+        kv_u.new_empty(kv_u.shape) if need_kv else kv_u.new_empty(1),
+        new_kv.new_empty(new_kv.shape) if need_new else new_kv.new_empty(1),
+    )
+
+
+def _idx_grp_setup(ctx, inputs, output):
+    q, kv_u, back, new_kv, tlim, _bounds, _wj, _ww = inputs
+    out, lse, tile_qs, tile_qe, tile_grp, grp_gs, grp_ge, grp_max_t, n_tiles, n_groups, ov_map = output
+    ctx.save_for_backward(q, kv_u, back, new_kv, out, lse, tlim, tile_qs, tile_qe, tile_grp, grp_gs, grp_ge, grp_max_t, n_tiles, n_groups, ov_map)
+
+
+def _idx_grp_bwd(ctx, grad_out, *_unused):
+    q, kv_u, back, new_kv, out, lse, tlim, tile_qs, tile_qe, tile_grp, grp_gs, grp_ge, grp_max_t, n_tiles, n_groups, ov_map = ctx.saved_tensors
+    nq, nk, nn = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[3]
+    dq, dkv, dnew = _rows_sdpa_idx_grp_bwd_op(
+        grad_out, q, kv_u, back, new_kv, out, lse, tlim,
+        tile_qs, tile_qe, tile_grp, grp_gs, grp_ge, grp_max_t, n_tiles, n_groups, ov_map, nq, nk, nn,
+    )
+    return (dq if nq else None), (dkv if nk else None), None, (dnew if nn else None), None, None, None, None
+
+
+_rows_sdpa_idx_grp_fwd_op.register_autograd(_idx_grp_bwd, setup_context=_idx_grp_setup)
+
+
+@torch.library.custom_op("slm::rows_sdpa_idx_grp_shared_fwd", mutates_args=())
+def _rows_sdpa_idx_grp_shared_fwd_op(
+    q: torch.Tensor, kv_u: torch.Tensor, back: torch.Tensor, new_kv: torch.Tensor,
+    tlim: torch.Tensor, bounds: torch.Tensor, wj: torch.Tensor, ww: torch.Tensor,
+    token: torch.Tensor, bid: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _launch_rows_sdpa_grp_fwd(q, kv_u, back, new_kv, tlim, bounds, wj, ww)
+
+
+@_rows_sdpa_idx_grp_shared_fwd_op.register_fake
+def _(q, kv_u, back, new_kv, tlim, bounds, wj, ww, token, bid):
+    K, H, HD = q.shape
+    C2 = back.shape[1]
+    dev = q.device
+    return (
+        kv_u.new_empty((K, H, HD)),
+        torch.empty((K, H), dtype=torch.float32, device=dev),
+        torch.empty((K,), dtype=torch.int32, device=dev),
+        torch.empty((K,), dtype=torch.int32, device=dev),
+        torch.empty((K,), dtype=torch.int32, device=dev),
+        torch.empty((_GRP_MAX_G,), dtype=torch.int32, device=dev),
+        torch.empty((_GRP_MAX_G,), dtype=torch.int32, device=dev),
+        torch.empty((_GRP_MAX_G,), dtype=torch.int32, device=dev),
+        torch.empty((1,), dtype=torch.int32, device=dev),
+        torch.empty((1,), dtype=torch.int32, device=dev),
+        torch.empty((_GRP_MAX_G, C2), dtype=torch.int32, device=dev),
+    )
+
+
+@torch.library.custom_op("slm::rows_sdpa_idx_grp_shared_bwd", mutates_args=())
+def _rows_sdpa_idx_grp_shared_bwd_op(
+    go: torch.Tensor, q: torch.Tensor, kv_u: torch.Tensor, back: torch.Tensor, new_kv: torch.Tensor,
+    out: torch.Tensor, lse: torch.Tensor, tlim: torch.Tensor,
+    tile_qs: torch.Tensor, tile_qe: torch.Tensor, tile_grp: torch.Tensor,
+    grp_gs: torch.Tensor, grp_ge: torch.Tensor, grp_max_t: torch.Tensor,
+    n_tiles: torch.Tensor, n_groups: torch.Tensor, ov_map: torch.Tensor,
+    bid: torch.Tensor, need_q: bool, need_kv: bool, need_new: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    K, H, HD = q.shape
+    U, G, _ = kv_u.shape
+    dq = torch.empty((K, H, HD), dtype=q.dtype, device=q.device) if need_q else q.new_empty(1)
+    dnew_f32 = torch.zeros((K, G, 2 * HD), dtype=torch.float32, device=new_kv.device) if need_new else q.new_empty(1, dtype=torch.float32)
+    tok_g = q.new_zeros(())
+    if K == 0 or not (need_q or need_kv or need_new):
+        return dq, (dnew_f32.to(new_kv.dtype) if need_new else new_kv.new_empty(1)), tok_g
+    if need_kv:
+        bid_i = int(bid.item())
+        slot = _ROWS_KV_REG.require(bid_i)
+        dkv_buf = slot[0]
+        if dkv_buf is None:
+            dkv_buf = torch.zeros((G, U, 2 * HD), dtype=torch.float32, device=kv_u.device)
+            slot[0] = dkv_buf
+        _ROWS_KV_REG.arm_cleanup(bid_i, _reset_rows_kv_slot)
+        dkv_f32 = dkv_buf.transpose(0, 1)
+    else:
+        dkv_f32 = q.new_empty(1, dtype=torch.float32)
+    _launch_rows_sdpa_grp_bwd(
+        go, q, kv_u, back, new_kv, out, lse, tlim,
+        tile_qs, tile_qe, tile_grp, grp_gs, grp_ge, grp_max_t, n_tiles, n_groups, ov_map,
+        dq, dkv_f32, dnew_f32, need_q, need_kv, need_new,
+    )
+    return dq, (dnew_f32.to(new_kv.dtype) if need_new else new_kv.new_empty(1)), tok_g
+
+
+@_rows_sdpa_idx_grp_shared_bwd_op.register_fake
+def _(go, q, kv_u, back, new_kv, out, lse, tlim, tile_qs, tile_qe, tile_grp, grp_gs, grp_ge, grp_max_t, n_tiles, n_groups, ov_map, bid, need_q, need_kv, need_new):
+    return (
+        q.new_empty(q.shape) if need_q else q.new_empty(1),
+        new_kv.new_empty(new_kv.shape) if need_new else new_kv.new_empty(1),
+        q.new_empty(()),
+    )
+
+
+def _idx_grp_shared_setup(ctx, inputs, output):
+    q, kv_u, back, new_kv, tlim, _bounds, _wj, _ww, _tok, bid = inputs
+    out, lse, tile_qs, tile_qe, tile_grp, grp_gs, grp_ge, grp_max_t, n_tiles, n_groups, ov_map = output
+    ctx.save_for_backward(q, kv_u, back, new_kv, out, lse, tlim, tile_qs, tile_qe, tile_grp, grp_gs, grp_ge, grp_max_t, n_tiles, n_groups, ov_map, bid)
+
+
+def _idx_grp_shared_bwd(ctx, grad_out, *_unused):
+    q, kv_u, back, new_kv, out, lse, tlim, tile_qs, tile_qe, tile_grp, grp_gs, grp_ge, grp_max_t, n_tiles, n_groups, ov_map, bid = ctx.saved_tensors
+    nq, nn, nt = ctx.needs_input_grad[0], ctx.needs_input_grad[3], ctx.needs_input_grad[8]
+    dq, dnew, tok_g = _rows_sdpa_idx_grp_shared_bwd_op(
+        grad_out, q, kv_u, back, new_kv, out, lse, tlim,
+        tile_qs, tile_qe, tile_grp, grp_gs, grp_ge, grp_max_t, n_tiles, n_groups, ov_map, bid, nq, nt, nn,
+    )
+    return (dq if nq else None), None, None, (dnew if nn else None), None, None, None, None, (tok_g if nt else None), None
+
+
+_rows_sdpa_idx_grp_shared_fwd_op.register_autograd(_idx_grp_shared_bwd, setup_context=_idx_grp_shared_setup)
+
+
 def rows_sdpa_indexed(
     q: torch.Tensor, kv_u: torch.Tensor, back: torch.Tensor, new_kv: torch.Tensor,
     tlim: torch.Tensor, bounds: torch.Tensor, wj: torch.Tensor, ww: torch.Tensor,
-    shared_kv=None,
+    shared_kv=None, chunk_grouped: bool = False,
 ) -> torch.Tensor:
-    """Zero-copy indexed GQA SDPA over unique-spot `kv_u (U, G, 2HD)` via `back (K, 2C)` int32 indices with sparse `new_kv (K, G, 2HD)` overrides -> `(K, H, HD)`."""
+    """Zero-copy indexed GQA SDPA over unique-spot `kv_u (U, G, 2HD)` via `back (K, 2C)` int32 indices with sparse `new_kv (K, G, 2HD)` overrides -> `(K, H, HD)`.
+    When `chunk_grouped=True` (guaranteed by `SLM._rows_blocks`), uses 4-10x faster Chunk-Grouped BF16 Tensor-Core kernels."""
+    C2 = back.shape[1]
+    use_grp = (
+        chunk_grouped
+        and q.dtype == torch.bfloat16
+        and kv_u.dtype == torch.bfloat16
+        and C2 <= 2048
+        and (C2 & (C2 - 1)) == 0
+        and (not torch.compiler.is_compiling())
+        and q.shape[0] >= 128
+    )
+    if use_grp:
+        if shared_kv is not None:
+            token, bid = shared_kv
+            return _rows_sdpa_idx_grp_shared_fwd_op(q, kv_u.detach(), back, new_kv, tlim, bounds, wj, ww, token, bid)[0]
+        return _rows_sdpa_idx_grp_fwd_op(q, kv_u, back, new_kv, tlim, bounds, wj, ww)[0]
     if shared_kv is not None:
         token, bid = shared_kv
         out, _ = _rows_sdpa_idx_shared_fwd_op(q, kv_u.detach(), back, new_kv, tlim, bounds, wj, ww, token, bid)

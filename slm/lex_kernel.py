@@ -10,6 +10,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .triton_util import cur_stream, dev_idx, run_ck, s_sig
+
 
 @triton.jit
 def _lex_ent_read_kernel(
@@ -56,15 +58,14 @@ def lex_ent_read_triton(id0, dM, mul1, mul2, add, off, blk, vocab_lo):
     dm_c = dM.contiguous()
     out = torch.empty((B, L, dv), device=dM.device, dtype=torch.float32)
     block_d = triton.next_power_of_2(dv)
-    _lex_ent_read_kernel[(B * L,)](
-        id_c, dm_c, mul1, mul2, add, off, out,
-        dm_c.stride(0), dm_c.stride(1),
-        L,
-        BLK_MASK=blk - 1,
-        VOCAB_LO=vocab_lo,
-        DV=dv,
-        BLOCK_D=block_d,
-        INV_SQRT_A=1.0 / math.sqrt(8.0),
-        num_warps=2 if block_d <= 64 else 4,
+    didx = dev_idx(dM.device)
+    al = ((id_c.data_ptr() | dm_c.data_ptr() | mul1.data_ptr() | mul2.data_ptr() | add.data_ptr() | off.data_ptr() | out.data_ptr()) & 15) == 0
+    s0, s1 = dm_c.stride(0), dm_c.stride(1)
+    nw = 2 if block_d <= 64 else 4
+    run_ck(
+        ("lex_r", didx, id_c.dtype, dm_c.dtype, al, s_sig(s0, s1, L), blk - 1, vocab_lo, dv, block_d, nw),
+        _lex_ent_read_kernel, B * L, 1, 1, cur_stream(didx),
+        (id_c, dm_c, mul1, mul2, add, off, out, s0, s1, L),
+        dict(BLK_MASK=blk - 1, VOCAB_LO=vocab_lo, DV=dv, BLOCK_D=block_d, INV_SQRT_A=1.0 / math.sqrt(8.0), num_warps=nw),
     )
     return out

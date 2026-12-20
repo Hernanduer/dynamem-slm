@@ -82,7 +82,30 @@ SOFT = {"fn": _soft, "ce": _ce}  # `compile_conv` puts the compiled functions he
 # review's T7). block: rows scored at a time (8192: a block's logits and their gradient are 145 MB at 4,432 words, more than the
 # RTX 4080's 64 MB L2 cache). fold: each row's coefficient is taken into the gradient inside `_soft` (one multiply, in 32 bits,
 # before the 16-bit cast) where it was taken three times after it on the products' sides: the same numbers to rounding.
-HEAD = {"block": 768, "fold": True}
+HEAD = {"block": 1536, "fold": True}
+_CAST_CACHE = [None]  # step-scoped `{}` set by `SLM.loss()` and cleared in `finally:` (0 MB persistent VRAM)
+
+
+def head_cast_target(h: torch.Tensor, table: torch.Tensor) -> torch.dtype:
+    if h.is_cuda and torch.is_autocast_enabled("cuda") and h.dtype != torch.float64 and table.dtype != torch.float64:
+        return torch.get_autocast_dtype("cuda")
+    return torch.promote_types(h.dtype, table.dtype)
+
+
+def cast_table_cached(t: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
+    if t.dtype == dt:
+        return t
+    c = _CAST_CACHE[0]
+    if c is not None and t.is_cuda:
+        key = (t.data_ptr(), t.shape, t.stride(), t.dtype, t._version, dt)
+        hit = c.get(key)
+        if hit is not None:
+            return hit
+        out = t.to(dt)
+        if len(c) < 16:
+            c[key] = out
+        return out
+    return t.to(dt)
 
 
 class _Head(torch.autograd.Function):
@@ -102,30 +125,28 @@ class _Head(torch.autograd.Function):
     @staticmethod
     def forward(ctx, h, table, proj, y, tgt, coef, block, ls=0.0, zloss=0.0):
         kw = {"dtype": torch.promote_types(h.dtype, torch.float32), "device": h.device}  # the softmax is not taken in 16 bits
-        ce, total, low = torch.empty(len(h), **kw), torch.zeros((), **kw), None
+        ce, total = torch.empty(len(h), **kw), torch.zeros((), **kw)
         use_triton = on_triton(h) and h.dtype in (torch.bfloat16, torch.float16, torch.float32) and _head_kernels() is not None
+        dt = head_cast_target(h, table)
+        low = cast_table_cached(table, dt)
+        lowp = None if proj is None else cast_table_cached(proj, dt)
         if not any(ctx.needs_input_grad[:3]):  # no gradient wanted (no_grad): the two losses alone, the same numbers
-            tri_ce = use_triton
+            tri_ce = use_triton and dt != torch.float64
             only = _head_kernels().ce_only if tri_ce else (SOFT["ce"] if h.is_cuda else _ce)
-            buf = tot_all = None
+            buf = None
+            tot_all = torch.empty(len(h), dtype=torch.float32, device=h.device) if tri_ce else None
             for s in range(0, len(h), block):
                 e = min(s + block, len(h))
                 m = e - s
-                z = h[s:e] if proj is None else F.linear(h[s:e], (proj if low is None else lowp).T)
-                if low is None:
-                    logits = F.linear(z, table)
-                    low, lowp = table.to(logits.dtype), None if proj is None else proj.to(logits.dtype)
-                    if tri_ce and logits.dtype == torch.float64:
-                        tri_ce = False
-                        only = SOFT["ce"] if h.is_cuda else _ce
-                    if tri_ce:
-                        tot_all = torch.empty(len(h), dtype=torch.float32, device=h.device)
-                        if len(h) > block:
-                            buf = logits
-                elif buf is not None:
-                    logits = torch.mm(z.to(low.dtype), low.T, out=buf[:m])
+                hb = h[s:e]
+                hbd = hb if hb.dtype == dt else hb.to(dt)
+                z = hbd if lowp is None else F.linear(hbd, lowp.T)
+                if buf is not None:
+                    logits = torch.mm(z, low.T, out=buf[:m])
                 else:
-                    logits = F.linear(z, low)
+                    logits = torch.mm(z, low.T)
+                    if tri_ce and len(h) > block and logits.is_contiguous():
+                        buf = logits
                 if tri_ce:
                     only(logits, y[s:e, None], tgt[s:e, None], wide(coef[s:e, None]),
                          ce_out=ce[s:e], tot_out=tot_all[s:e], return_sum=False)
@@ -138,34 +159,29 @@ class _Head(torch.autograd.Function):
             return total, ce
         gh = torch.empty_like(h)
         gt = gp = None
-        tri_soft = use_triton
+        tri_soft = use_triton and dt != torch.float64
         soft, fold = (_head_kernels().soft_inplace if tri_soft else (SOFT["fn"] if h.is_cuda else _soft)), HEAD["fold"]
-        buf = tot_all = None
-        use_addmm = False
+        if dt == torch.float16:  # fp16 exponent range cannot hold folded ~1e-5 * 1e-3 gradients
+            fold = False
+        use_addmm = (h.is_cuda and dt == torch.bfloat16 and kw["dtype"] == torch.float32 and _can_addmm_fp32())
+        buf = None
+        tot_all = torch.empty(len(h), dtype=torch.float32, device=h.device) if tri_soft else None
         for s in range(0, len(h), block):
             e = min(s + block, len(h))
             m = e - s
             hb, yb, tb, cb = h[s:e], y[s:e, None], tgt[s:e, None], wide(coef[s:e, None])
-            # the rows in the vectors' own dimensions, and their logits: the table and the projection cast to the products' type
-            # once (`low`), as autocast cast them at every block (the same numbers)
-            z = hb if proj is None else F.linear(hb, (proj if low is None else lowp).T)
-            if low is None:
-                logits = F.linear(z, table)
-                low, lowp = table.to(logits.dtype), None if proj is None else proj.to(logits.dtype)
-                use_addmm = (logits.is_cuda and logits.dtype == torch.bfloat16 and kw["dtype"] == torch.float32 and _can_addmm_fp32())
-                if tri_soft and (logits.dtype == torch.float64 or not logits.is_contiguous()):
+            hbd = hb if hb.dtype == dt else hb.to(dt)
+            z = hbd if lowp is None else F.linear(hbd, lowp.T)
+            if buf is not None:
+                logits = torch.mm(z, low.T, out=buf[:m])
+            else:
+                logits = torch.mm(z, low.T)
+                if tri_soft and not logits.is_contiguous():
                     tri_soft = False
                     soft = SOFT["fn"] if h.is_cuda else _soft
-                if logits.dtype == torch.float16:  # fp16 exponent range cannot hold folded ~1e-5 * 1e-3 gradients
-                    fold = False
-                if tri_soft:
-                    tot_all = torch.empty(len(h), dtype=torch.float32, device=h.device)
-                    if len(h) > block:
-                        buf = logits
-            elif buf is not None:
-                logits = torch.mm(z.to(low.dtype), low.T, out=buf[:m])
-            else:
-                logits = F.linear(z, low)
+                    tot_all = None
+                elif tri_soft and len(h) > block:
+                    buf = logits
             if tri_soft:
                 _, _, g = soft(logits, yb, tb, cb, fold, ce_out=ce[s:e], tot_out=tot_all[s:e], ls=ls, zloss=zloss, return_sum=False)
             else:
@@ -175,12 +191,16 @@ class _Head(torch.autograd.Function):
             if fold:
                 if proj is None and gh.dtype == g.dtype and gh.is_contiguous():
                     torch.mm(g, low, out=gh[s:e])
+                elif proj is None and use_addmm and gh.dtype == torch.float32 and gh.is_contiguous():
+                    torch.mm(g, low, out=gh[s:e], out_dtype=torch.float32)
                 else:
                     gz = g @ low
                     if proj is None:
                         gh[s:e] = gz
                     elif gh.dtype == gz.dtype and gh.is_contiguous():
                         torch.mm(gz, lowp.T, out=gh[s:e])
+                    elif use_addmm and gh.dtype == torch.float32 and gh.is_contiguous():
+                        torch.mm(gz, lowp.T, out=gh[s:e], out_dtype=torch.float32)
                     else:
                         gh[s:e] = gz @ lowp.T
                 zg = z if z.dtype == g.dtype else z.to(g.dtype)

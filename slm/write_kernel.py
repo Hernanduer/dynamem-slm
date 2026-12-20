@@ -10,6 +10,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .triton_util import cur_stream, dev_idx, run_ck, s_sig
+
 
 @triton.jit
 def _write_fwd_kernel(
@@ -247,11 +249,15 @@ def _write_delta_fwd_op(
     sl_2 = slow.contiguous().view(M, dv) if has_slow else v_2
     b_2 = back.view(M, dv) if save_back else v_2
     ba, bd, warps = _w_cfg(A, dv)
-    _write_fwd_kernel[(M,)](
-        dm_c, rows_2, val_2, sl_2, v_2, sc_1, new, b_2,
-        M, rows_2.stride(0), val_2.stride(0), sl_2.stride(0), v_2.stride(0), b_2.stride(0),
-        A=A, DV=dv, BLOCK_A=ba, BLOCK_D=bd, FIRST=first, HAS_SLOW=has_slow, SAVE_BACK=save_back,
-        num_warps=warps,
+    didx = dev_idx(dM.device)
+    al = ((dm_c.data_ptr() | rows_2.data_ptr() | val_2.data_ptr() | sl_2.data_ptr() | v_2.data_ptr() | sc_1.data_ptr() | new.data_ptr() | b_2.data_ptr()) & 15) == 0
+    sr, sv, ssl, sv2, sb = rows_2.stride(0), val_2.stride(0), sl_2.stride(0), v_2.stride(0), b_2.stride(0)
+    run_ck(
+        ("wr_f", didx, dm_c.dtype, rows_2.dtype, val_2.dtype, sl_2.dtype, v_2.dtype, sc_1.dtype, new.dtype, b_2.dtype,
+         al, s_sig(M, sr, sv, ssl, sv2, sb), A, dv, ba, bd, first, has_slow, save_back, warps),
+        _write_fwd_kernel, M, 1, 1, cur_stream(didx),
+        (dm_c, rows_2, val_2, sl_2, v_2, sc_1, new, b_2, M, sr, sv, ssl, sv2, sb),
+        dict(A=A, DV=dv, BLOCK_A=ba, BLOCK_D=bd, FIRST=first, HAS_SLOW=has_slow, SAVE_BACK=save_back, num_warps=warps),
     )
     return new, back
 
@@ -307,14 +313,22 @@ def _write_delta_bwd_op(
     dv_2 = dv_out.view(M, dv) if need_v else v_2
     dsc_1 = dscale.view(M) if need_scale else sc_1
     ba, bd, warps = _w_cfg(A, dv)
-    _write_bwd_kernel[(M,)](
-        gn_c, gb_2, dm_c, rows_2, val_2, sl_2, v_2, sc_1, b_2,
-        ddm, dval_2, dslow_2, dv_2, dsc_1,
-        M, rows_2.stride(0), val_2.stride(0), sl_2.stride(0), v_2.stride(0), b_2.stride(0), gb_2.stride(0),
-        A=A, DV=dv, BLOCK_A=ba, BLOCK_D=bd,
-        FIRST=first, HAS_SLOW=has_slow, HAS_GN=has_gn, HAS_GB=has_gb,
-        NEED_DM=need_dm, NEED_VAL=need_val, NEED_SLOW=(need_slow and has_slow), NEED_V=need_v, NEED_SCALE=need_scale,
-        num_warps=warps,
+    didx = dev_idx(dM.device)
+    al = ((gn_c.data_ptr() | gb_2.data_ptr() | dm_c.data_ptr() | rows_2.data_ptr() | val_2.data_ptr() | sl_2.data_ptr() | v_2.data_ptr() | sc_1.data_ptr() | b_2.data_ptr() | ddm.data_ptr() | dval_2.data_ptr() | dslow_2.data_ptr() | dv_2.data_ptr() | dsc_1.data_ptr()) & 15) == 0
+    sr, sv, ssl, sv2, sb, sgb = rows_2.stride(0), val_2.stride(0), sl_2.stride(0), v_2.stride(0), b_2.stride(0), gb_2.stride(0)
+    ns_eff = need_slow and has_slow
+    run_ck(
+        ("wr_b", didx, gn_c.dtype, gb_2.dtype, dm_c.dtype, rows_2.dtype, val_2.dtype, sl_2.dtype, v_2.dtype, sc_1.dtype, b_2.dtype,
+         ddm.dtype, dval_2.dtype, dslow_2.dtype, dv_2.dtype, dsc_1.dtype,
+         al, s_sig(M, sr, sv, ssl, sv2, sb, sgb), A, dv, ba, bd,
+         first, has_slow, has_gn, has_gb, need_dm, need_val, ns_eff, need_v, need_scale, warps),
+        _write_bwd_kernel, M, 1, 1, cur_stream(didx),
+        (gn_c, gb_2, dm_c, rows_2, val_2, sl_2, v_2, sc_1, b_2,
+         ddm, dval_2, dslow_2, dv_2, dsc_1, M, sr, sv, ssl, sv2, sb, sgb),
+        dict(A=A, DV=dv, BLOCK_A=ba, BLOCK_D=bd,
+             FIRST=first, HAS_SLOW=has_slow, HAS_GN=has_gn, HAS_GB=has_gb,
+             NEED_DM=need_dm, NEED_VAL=need_val, NEED_SLOW=ns_eff, NEED_V=need_v, NEED_SCALE=need_scale,
+             num_warps=warps),
     )
     return ddm, dval, dslow, dv_out, dscale
 
@@ -396,24 +410,35 @@ def _write_delta_inplace_ng_op(
     sc_1 = scale.contiguous().view(M)
     sl_2 = slow.contiguous().view(M, dv) if has_slow else v_2
     ba, bd, warps = _w_cfg(A, dv)
+    didx = dev_idx(dM.device)
+    stream = cur_stream(didx)
+    sr, sv, ssl, sv2 = rows_2.stride(0), val_2.stride(0), sl_2.stride(0), v_2.stride(0)
     if first:
-        _write_fwd_kernel[(M,)](
-            dM, rows_2, val_2, sl_2, v_2, sc_1, dM, v_2,
-            M, rows_2.stride(0), val_2.stride(0), sl_2.stride(0), v_2.stride(0), v_2.stride(0),
-            A=A, DV=dv, BLOCK_A=ba, BLOCK_D=bd, FIRST=True, HAS_SLOW=has_slow, SAVE_BACK=False,
-            num_warps=warps,
+        al = ((dM.data_ptr() | rows_2.data_ptr() | val_2.data_ptr() | sl_2.data_ptr() | v_2.data_ptr() | sc_1.data_ptr()) & 15) == 0
+        run_ck(
+            ("wr_f", didx, dM.dtype, rows_2.dtype, val_2.dtype, sl_2.dtype, v_2.dtype, sc_1.dtype, dM.dtype, v_2.dtype,
+             al, s_sig(M, sr, sv, ssl, sv2, sv2), A, dv, ba, bd, True, has_slow, False, warps),
+            _write_fwd_kernel, M, 1, 1, stream,
+            (dM, rows_2, val_2, sl_2, v_2, sc_1, dM, v_2, M, sr, sv, ssl, sv2, sv2),
+            dict(A=A, DV=dv, BLOCK_A=ba, BLOCK_D=bd, FIRST=True, HAS_SLOW=has_slow, SAVE_BACK=False, num_warps=warps),
         )
         return
     step = torch.empty((M, dv), dtype=torch.float32, device=dM.device)
-    _write_step_only_kernel[(M,)](
-        dM, rows_2, val_2, sl_2, v_2, sc_1, step,
-        M, rows_2.stride(0), val_2.stride(0), sl_2.stride(0), v_2.stride(0),
-        A=A, DV=dv, BLOCK_A=ba, BLOCK_D=bd, HAS_SLOW=has_slow, num_warps=warps,
+    al1 = ((dM.data_ptr() | rows_2.data_ptr() | val_2.data_ptr() | sl_2.data_ptr() | v_2.data_ptr() | sc_1.data_ptr() | step.data_ptr()) & 15) == 0
+    run_ck(
+        ("wr_st", didx, dM.dtype, rows_2.dtype, val_2.dtype, sl_2.dtype, v_2.dtype, sc_1.dtype,
+         al1, s_sig(M, sr, sv, ssl, sv2), A, dv, ba, bd, has_slow, warps),
+        _write_step_only_kernel, M, 1, 1, stream,
+        (dM, rows_2, val_2, sl_2, v_2, sc_1, step, M, sr, sv, ssl, sv2),
+        dict(A=A, DV=dv, BLOCK_A=ba, BLOCK_D=bd, HAS_SLOW=has_slow, num_warps=warps),
     )
-    _write_scatter_only_kernel[(M,)](
-        rows_2, val_2, sc_1, step, dM,
-        M, rows_2.stride(0), val_2.stride(0),
-        A=A, DV=dv, BLOCK_A=ba, BLOCK_D=bd, num_warps=warps,
+    al2 = ((rows_2.data_ptr() | val_2.data_ptr() | sc_1.data_ptr() | step.data_ptr() | dM.data_ptr()) & 15) == 0
+    run_ck(
+        ("wr_sc", didx, rows_2.dtype, val_2.dtype, sc_1.dtype, dM.dtype,
+         al2, s_sig(M, sr, sv), A, dv, ba, bd, warps),
+        _write_scatter_only_kernel, M, 1, 1, stream,
+        (rows_2, val_2, sc_1, step, dM, M, sr, sv),
+        dict(A=A, DV=dv, BLOCK_A=ba, BLOCK_D=bd, num_warps=warps),
     )
 
 
