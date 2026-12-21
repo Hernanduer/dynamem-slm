@@ -210,3 +210,185 @@ def test_harness_duplicate_load_and_miss_streak_blocks_ops():
     assert s._miss_streak == 2
     r_ok = feed_load("valid")
     assert r_ok[0] == RES and s._miss_streak == 0 and not s.block_ops
+
+
+def test_word_math_and_mem_math_closed_loop_graders():
+    from evaluate import _mem_math_ok, _word_math_ok
+
+    # word_math positives (legacy equation + all training <think> final-answer formats)
+    assert _word_math_ok("84 + 2 = 86", "84 + 2 = 86")
+    assert _word_math_ok("84+2=86", "84 + 2 = 86")
+    assert _word_math_ok("86", "84 + 2 = 86")
+    assert _word_math_ok("86.", "84 + 2 = 86")
+    assert _word_math_ok("86 bulbs.", "84 + 2 = 86")
+    assert _word_math_ok("Dennis has 86 bulbs.", "84 + 2 = 86")
+    assert _word_math_ok("There are 9 sandwiches.", "13 - 7 = 6, 6 + 3 = 9")
+    assert _word_math_ok("9.", "13 - 7 = 6, 6 + 3 = 9")
+    # word_math adversarial negatives
+    assert not _word_math_ok("", "84 + 2 = 86")
+    assert not _word_math_ok("85", "84 + 2 = 86")
+    assert not _word_math_ok("85 or 86", "84 + 2 = 86")
+    assert not _word_math_ok("Not 86.", "84 + 2 = 86")
+    assert not _word_math_ok("84 + 2 = 85", "84 + 2 = 86")
+    assert not _word_math_ok("13 - 7 = 5, 5 + 4 = 9", "13 - 7 = 6, 6 + 3 = 9")
+
+    # mem_math positives (sum, holds, if; legacy + <think> final answers)
+    assert _mem_math_ok("4 + 429 = 433", "4 + 429 = 433")
+    assert _mem_math_ok("433", "4 + 429 = 433")
+    assert _mem_math_ok("433.", "4 + 429 = 433")
+    assert _mem_math_ok("51 > 43, frequencies", "51 > 43, frequencies")
+    assert _mem_math_ok("frequencies", "51 > 43, frequencies")
+    assert _mem_math_ok("frequencies.", "51 > 43, frequencies")
+    assert _mem_math_ok("yes", "12 < 99, yes")
+    assert _mem_math_ok("no.", "99 < 12, no")
+    # mem_math adversarial negatives
+    assert not _mem_math_ok("", "4 + 429 = 433")
+    assert not _mem_math_ok("432", "4 + 429 = 433")
+    assert not _mem_math_ok("renewable", "51 > 43, frequencies")
+    assert not _mem_math_ok("frequencies or renewable", "51 > 43, frequencies")
+    assert not _mem_math_ok("yes or no", "12 < 99, yes")
+
+
+def test_adapt_excludes_training_only_think_tasks_and_keeps_v2():
+    from train import ADAPT_EXCLUDE, _EVW0_ADAPT_NAMES, _adapt_extra_cum, remix
+    from slm.tasks import TASKS, TRAIN, V2_NAMES
+
+    for nm in ("remember", "chat_mem", "think", "word_math", "mem_math",
+               "rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick"):
+        assert nm in ADAPT_EXCLUDE, f"{nm} must be excluded from TF adapt"
+        assert nm not in _EVW0_ADAPT_NAMES
+    for nm in tuple(V2_NAMES) + ("div",):
+        assert nm in _EVW0_ADAPT_NAMES, f"{nm} should remain actively adapted"
+
+    # Even if a caller feeds 0% TF for word_math/mem_math/world_track, remix pins them at 1.0x
+    names = [t[0] for t in TASKS]
+    score = {}
+    for nm in ("word_math", "mem_math", "world_track", "igsm", "div"):
+        tid = KINDS.index(nm)
+        score[tid, 0] = 0 if nm != "div" else 18
+        score[tid, 1] = 20
+    _, times = remix(score, hi=5.0, base_weights=[TRAIN.get(n, 0) for n in names])
+    for nm in ("word_math", "mem_math", "world_track"):
+        assert abs(float(times[names.index(nm)]) - 1.0) < 1e-6
+    assert float(times[names.index("igsm")]) > 1.3
+    assert _adapt_extra_cum(TRAIN) is not None
+
+
+def test_deref_and_chain_train_pointers_preserve_frozen_eval():
+    import slm.tasks as T
+
+    # Frozen eval (`training=False`, `varied_body=0.0`): single-var deref/chain keep spots empty (D176)
+    w_ev = T.World(random.Random(101), 0, BYTES)
+    w_ev.training = False
+    w_ev.varied_body = 0.0
+    p_ev, _ = T.t_deref(w_ev, multi=False)
+    assert p_ev and not w_ev.spots
+
+    # Training (`training=True`, `varied_body=1.0`): single-var deref/chain attach pointer spots
+    # so `deref_multi` never learns `aim=nowhere` on single-letter chains!
+    w_tr = T.World(random.Random(101), 0, BYTES)
+    w_tr.training = True
+    w_tr.varied_body = 1.0
+    traced_d = hits_d = 0
+    for _ in range(16):
+        w_tr.trace.clear()
+        w_tr.spots.clear()
+        T.t_deref(w_tr, multi=False)
+        if w_tr.trace:
+            traced_d += 1
+            if w_tr.spots:
+                hits_d += 1
+    assert traced_d >= 6 and hits_d == traced_d, f"expected every traced training t_deref to emit spots, got {hits_d}/{traced_d}"
+
+    traced_c = hits_c = 0
+    for _ in range(16):
+        w_tr.trace.clear()
+        w_tr.spots.clear()
+        T.t_chain(w_tr, multi=False)
+        if w_tr.trace:
+            traced_c += 1
+            if w_tr.spots:
+                hits_c += 1
+    assert traced_c >= 6 and hits_c == traced_c, f"expected every traced training t_chain to emit spots, got {hits_c}/{traced_c}"
+
+
+def test_v2_open_vocab_pddl_and_igsm_disjoint_and_verified():
+    import slm.lexicon as L
+    import slm.tasks_v2 as V2
+
+    held_stems = L.all_stems(held=True)
+    # Collect static train building/workshop/ferry/warehouse tokens to confirm dynamic words fire
+    static_wh = {w.lower() for w in L.WAREHOUSES_TR}
+    dyn_hits = {"igsm": 0, "courier": 0, "craft": 0, "ferry": 0}
+
+    r = random.Random(2026)
+    for i in range(60):
+        out = V2._gen_igsm(r, True, False, True, tok=BYTES)
+        prompt, plan, ans, _, meta = out
+        assert V2.verify_v2("igsm", f"<think>{plan}<end>{ans}", ans, meta)
+        # Every dynamically drawn word must be stem-disjoint from held pools
+        # (Check warehouse target name specifically)
+        tgt = meta["target"].lower()
+        assert L.stem_variants(tgt).isdisjoint(held_stems), f"igsm leaked held stem: {tgt}"
+        if tgt not in static_wh:
+            dyn_hits["igsm"] += 1
+
+    for sub, fn in (("courier", V2._gen_courier_pddl), ("craft", V2._gen_craft_pddl), ("ferry", V2._gen_ferry_pddl)):
+        ok_n = 0
+        for i in range(60):
+            out = fn(r, True, False, training=True, tok=BYTES)
+            if out is None:
+                continue
+            ok_n += 1
+            prompt, plan, ans, _, meta = out
+            assert V2.verify_v2("pddl_plan", f"<think>{plan}<end>{ans}", ans, meta), f"{sub} verify failed: {ans} / {meta}"
+            if sub == "courier" and any(w in prompt for w in (" depot,", " facility,", " hub,", " station,", " wing,")):
+                dyn_hits["courier"] += 1
+            elif sub == "craft" and " workshop) inventory:" in prompt:
+                dyn_hits["craft"] += 1
+            elif sub == "ferry" and any(v in prompt for v in ("will ruin", "will damage", "will spoil", "will chase")):
+                dyn_hits["ferry"] += 1
+        assert ok_n >= 40, f"{sub} yielded too few valid problems: {ok_n}"
+
+    for k, v in dyn_hits.items():
+        assert v >= 10, f"dynamic open-vocab training did not fire often enough for {k}: {v}/60"
+
+    # Verify held split is 100% deterministic & untouched regardless of training flag
+    for fn in (V2._gen_courier_pddl, V2._gen_craft_pddl, V2._gen_ferry_pddl):
+        o1 = fn(random.Random(77), True, True, training=False, tok=BYTES)
+        o2 = fn(random.Random(77), True, True, training=True, tok=BYTES)
+        assert o1 == o2
+
+
+def test_oow_probe_uses_out_bias():
+    import sys
+    from pathlib import Path
+    from slm.model import SLM, Config
+
+    diag_dir = str(Path(__file__).resolve().parents[1] / "runs" / "diag")
+    if diag_dir not in sys.path:
+        sys.path.insert(0, diag_dir)
+    import oow_probe as OP
+
+    c = Config(d=64, n_head=2, head=32, kv_heads=2, n_pre=1, n_loop=1, coda=1,
+               mlp=128, loop_mlp=128, coda_mlp=128, chunk=64, max_loops=2, cap=2,
+               out_bias=True)
+    m = SLM(c).eval()
+    ob = m._out_bias()
+    assert ob is not None
+    tok_a = m.tok.enc("a")[0]
+    from slm.tok import EOT
+    cases = [{"prompt": "hi", "answer": "a"}]
+    with torch.no_grad():
+        ob.zero_()
+        ob[tok_a] = 50.0
+        ob[EOT] = 50.0
+    res_hi = OP.score_exact(m, "cpu", cases, overlay=False, batch_size=1)
+    with torch.no_grad():
+        ob.zero_()
+        ob[tok_a] = -50.0
+        ob[EOT] = -50.0
+    res_lo = OP.score_exact(m, "cpu", cases, overlay=False, batch_size=1)
+    assert res_hi["exact"] == 100.0 or res_hi["gnll"] < 2.0
+    assert res_lo["gnll"] > res_hi["gnll"] + 40.0, f"oow_probe ignored out_bias: hi={res_hi['gnll']} lo={res_lo['gnll']}"
+

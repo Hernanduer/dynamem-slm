@@ -45,6 +45,120 @@ from .tok import END, THINK
 _DAYS = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
 _ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
+_HELD_STEMS_CACHE = None
+_OPEN_WORDS_CACHE = {}
+_DYN_STOP = frozenset({
+    "none", "empty", "impossible", "left", "right", "move", "take", "unlock", "charge",
+    "start", "finish", "target", "rule", "rules", "need", "have", "craft", "makes",
+    "step", "steps", "total", "answer", "from", "with", "that", "this", "then", "else",
+    "when", "what", "which", "where", "here", "there", "both", "each", "more", "less",
+    "many", "some", "only", "also", "into", "onto", "over", "under", "after", "before",
+    "without", "between", "other", "about", "their", "would", "could", "should", "being",
+    "while", "until", "since", "above", "below", "through", "during", "every", "first",
+    "second", "third", "final", "items", "item", "bank", "boat", "door", "room", "rooms",
+    "path", "paths", "workshop", "inventory", "assembly", "battery", "charger", "courier",
+    "robot", "ferryman", "river", "crossings", "crossing", "safely", "unattended",
+    "branch", "branches", "warehouse", "warehouses", "twice", "times", "fewer", "combined",
+    "difference", "count", "counts", "equal", "initially", "conflicts", "conflict",
+})
+_SYL_ON = (
+    "b", "c", "d", "f", "g", "h", "k", "l", "m", "n", "p", "r", "s", "t", "v", "w", "z",
+    "br", "cr", "dr", "fl", "gr", "kl", "pl", "pr", "tr", "vr", "st", "sp", "sk", "sh", "ch", "th",
+)
+_SYL_VW = ("a", "e", "i", "o", "u", "ea", "oa", "ai", "ou")
+_SYL_CO = ("b", "d", "g", "k", "l", "m", "n", "p", "r", "s", "t", "v", "x", "nd", "nt", "rk", "st", "lt", "rn")
+_DYN_FALLBACK = (
+    "alder", "anvil", "arbor", "aspen", "barge", "basalt", "beaker", "berth", "birch", "bison",
+    "boulder", "bramble", "brazier", "burlap", "cairn", "caliper", "camber", "canyon", "carafe", "caravel",
+    "cashew", "cedar", "chalice", "chisel", "cinder", "citron", "clasp", "clover", "cobble", "collet",
+    "compass", "condor", "copper", "corbel", "cormor", "cougar", "cradle", "crane", "creel", "crocus",
+    "crucible", "culvert", "curlew", "cutlass", "dahlia", "damask", "derrick", "diode", "dowel", "drake",
+    "egret", "elder", "ember", "ermine", "falcon", "fennel", "ferret", "fiddle", "flagon", "flange",
+    "flint", "fresco", "funnel", "gabled", "gannet", "garnet", "gasket", "gavel", "gecko", "gibbon",
+    "gimbal", "ginger", "glacier", "goblet", "gopher", "granite", "gravel", "griffin", "grouse", "gully",
+    "halberd", "harbor", "hawser", "hazel", "heather", "heron", "hickory", "hopper", "hornet", "hummock",
+    "ibex", "iguana", "indigo", "ingot", "inlet", "islet", "ivory", "jasper", "jerboa", "juniper",
+    "kestrel", "kettle", "kiln", "kiosk", "knoll", "kodiak", "labyrinth", "ladle", "lagoon", "larch",
+    "lariat", "latch", "laurel", "ledger", "lemur", "lentil", "lichen", "linden", "linnet", "lizard",
+    "locust", "locket", "lozenge", "lumber", "lynx", "mackerel", "magpie", "mallet", "mangrove", "mantle",
+    "marble", "marmot", "marrow", "marten", "mastiff", "medlar", "meerkat", "mica", "millet", "minnow",
+    "mortar", "mullet", "muskrat", "myrtle", "narwhal", "nectar", "newt", "nickel", "nozzle", "nutmeg",
+    "ocelot", "ochre", "okapi", "olive", "onyx", "opossum", "orchid", "oriole", "osprey", "otter",
+    "paddle", "pagoda", "pallet", "panther", "papaya", "parrot", "pebble", "pelican", "pendant", "pewter",
+    "pheasant", "picket", "pigeon", "pillar", "pinion", "piston", "plover", "plumb", "plunger", "podium",
+    "pollen", "pommel", "poplar", "porch", "possum", "potash", "prairie", "prism", "pulley", "puma",
+    "pumice", "pylon", "quartz", "quiver", "radish", "rafter", "ratchet", "raven", "reagent", "redwood",
+    "relic", "retort", "ribbon", "rivet", "robin", "rocker", "rosette", "rowan", "rudder", "russet",
+)
+
+
+def _held_stems():
+    global _HELD_STEMS_CACHE
+    if _HELD_STEMS_CACHE is None:
+        _HELD_STEMS_CACHE = L.all_stems(held=True)
+    return _HELD_STEMS_CACHE
+
+
+def _open_v2_pool(tok=None):
+    """Cached pool of lowercase alphabetic words strictly disjoint from `L.all_stems(held=True)`
+    for training-only open-vocab anti-memorization in `pddl_plan` and `igsm`."""
+    key = id(tok) if tok is not None else 0
+    pool = _OPEN_WORDS_CACHE.get(key)
+    if pool is not None:
+        return pool
+    hs = _held_stems()
+    raw = getattr(tok, "plain", None) if tok is not None else None
+    cands = raw if (raw and len(raw) >= 200) else _DYN_FALLBACK
+    out = []
+    for w in cands:
+        if not (isinstance(w, str) and w.isascii() and w.isalpha() and 4 <= len(w) <= 10 and w == w.lower()):
+            continue
+        if w in _DYN_STOP or not L.stem_variants(w).isdisjoint(hs):
+            continue
+        out.append(w)
+    if len(out) < 64:
+        for w in _DYN_FALLBACK:
+            if w not in _DYN_STOP and L.stem_variants(w).isdisjoint(hs):
+                out.append(w)
+    pool = tuple(dict.fromkeys(out))
+    _OPEN_WORDS_CACHE[key] = pool
+    return pool
+
+
+def _novel_word(r, avoid_stems):
+    """Generate a pronounceable 5..9-char novel word (often multi-subword/byte-spelled) strictly
+    disjoint from held-out v2 stems and `avoid_stems`."""
+    hs = _held_stems()
+    for _ in range(48):
+        if r.random() < 0.65:
+            w = r.choice(_SYL_ON) + r.choice(_SYL_VW) + r.choice(_SYL_CO) + r.choice(_SYL_VW) + r.choice(_SYL_CO)
+        else:
+            w = r.choice(_SYL_ON) + r.choice(_SYL_VW) + r.choice(_SYL_ON) + r.choice(_SYL_VW) + r.choice(_SYL_CO)
+        if not (5 <= len(w) <= 9 and w.isalpha() and w not in _DYN_STOP):
+            continue
+        st = L.stem_variants(w)
+        if st.isdisjoint(hs) and st.isdisjoint(avoid_stems):
+            return w
+    return "zeltor"
+
+
+def _draw_open_words(r, n, tok=None, avoid_stems=(), p_novel=0.30):
+    """Draw `n` distinct lowercase open-vocab / novel pronounceable words strictly disjoint from
+    `L.all_stems(held=True)` and `avoid_stems` (training-only anti-memorization)."""
+    pool = _open_v2_pool(tok)
+    avoid = set(avoid_stems)
+    out = []
+    for _ in range(n * 24):
+        if len(out) >= n:
+            break
+        w = _novel_word(r, avoid) if r.random() < p_novel else r.choice(pool)
+        st = L.stem_variants(w)
+        if w in _DYN_STOP or not st.isdisjoint(avoid):
+            continue
+        avoid |= st
+        out.append(w)
+    return out
+
 
 def _tasks():
     """Lazy import of `slm.tasks` so `import slm.tasks_v2` works standalone without circular import."""
@@ -129,7 +243,7 @@ def _make_think_policy(w, prompt, plan, answer, cues=(), meta=None):
 # 1. t_igsm — Dependency-DAG multi-step arithmetic + domain-matched transfers
 # ---------------------------------------------------------------------------
 
-def _gen_igsm(r, stage2, held, training):
+def _gen_igsm(r, stage2, held, training, tok=None):
     places_all = L.WAREHOUSES_HE if held else L.WAREHOUSES_TR
     merch_all = L.MERCHANDISE_HE if held else L.MERCHANDISE_TR
 
@@ -140,7 +254,11 @@ def _gen_igsm(r, stage2, held, training):
     n_core = r.randint(4, 6) if stage2 else r.randint(3, 4)
     n_dist = r.randint(1, 3) if stage2 else r.randint(0, 1)
     n_total = min(len(places), n_core + n_dist)
-    chosen_places = r.sample(places, n_total)
+    if training and not held and r.random() < 0.40:
+        dyn = _draw_open_words(r, n_total, tok=tok, avoid_stems=item_stems, p_novel=0.30)
+        chosen_places = [w.capitalize() for w in dyn] if len(dyn) == n_total else r.sample(places, n_total)
+    else:
+        chosen_places = r.sample(places, n_total)
     site_sg, site_pl = r.choice((("warehouse", "warehouses"), ("branch", "branches")))
 
     vals = {}
@@ -492,7 +610,7 @@ def t_igsm(w):
         if w.r.random() < 0.20:
             prompt, plan, ans, cues, meta = _gen_transfer(w.r, _is_stage2(), _is_held())
         else:
-            prompt, plan, ans, cues, meta = _gen_igsm(w.r, _is_stage2(), _is_held(), w.training)
+            prompt, plan, ans, cues, meta = _gen_igsm(w.r, _is_stage2(), _is_held(), w.training, tok=w.tok)
         if _fits_budget(w, prompt, plan, ans):
             return prompt, _make_think_policy(w, prompt, plan, ans, cues, meta=meta)
     return None
@@ -822,14 +940,27 @@ def t_clrs_algo(w):
 # 3. t_pddl_plan — reasoning-core PDDL symbolic planning with exact BFS solver
 # ---------------------------------------------------------------------------
 
-def _gen_courier_pddl(r, stage2, held):
-    btype, rooms_pool = r.choice(L.BUILDINGS_ROOMS_HE if held else L.BUILDINGS_ROOMS_TR)
-    key_id, key_lbl = r.choice(L.ACCESS_KEYS_HE if held else L.ACCESS_KEYS_TR)
-    cargo = r.choice(L.CARGO_ITEMS_HE if held else L.CARGO_ITEMS_TR)
-
+def _gen_courier_pddl(r, stage2, held, training=False, tok=None):
     # Allow 2..4 rooms in Stage 1 (so optimal lengths span 2..7!) and 4..5 in Stage 2
     n_rooms = r.randint(4, 5) if stage2 else r.choice((2, 3, 3, 4))
-    chosen = list(r.sample(rooms_pool, n_rooms))
+    if training and not held and r.random() < 0.45:
+        dyn = _draw_open_words(r, n_rooms + 3, tok=tok, p_novel=0.35)
+        if len(dyn) == n_rooms + 3:
+            btype = f"{dyn[0]} {r.choice(('depot', 'facility', 'hub', 'station', 'wing'))}"
+            key_id = dyn[1]
+            key_lbl = f"the {key_id} {r.choice(('key', 'badge', 'pass', 'token'))}"
+            cargo = dyn[2]
+            chosen = [(rm, f"the {rm} {r.choice(('room', 'bay', 'hall', 'alcove', 'chamber'))}") for rm in dyn[3:]]
+        else:
+            btype, rooms_pool = r.choice(L.BUILDINGS_ROOMS_TR)
+            key_id, key_lbl = r.choice(L.ACCESS_KEYS_TR)
+            cargo = r.choice(L.CARGO_ITEMS_TR)
+            chosen = list(r.sample(rooms_pool, n_rooms))
+    else:
+        btype, rooms_pool = r.choice(L.BUILDINGS_ROOMS_HE if held else L.BUILDINGS_ROOMS_TR)
+        key_id, key_lbl = r.choice(L.ACCESS_KEYS_HE if held else L.ACCESS_KEYS_TR)
+        cargo = r.choice(L.CARGO_ITEMS_HE if held else L.CARGO_ITEMS_TR)
+        chosen = list(r.sample(rooms_pool, n_rooms))
     rooms = [rid for rid, _ in chosen]
     lbl_of = {rid: rlbl for rid, rlbl in chosen}
     adj = {u: set() for u in rooms}
@@ -1153,10 +1284,32 @@ def _craft_explain_solvable(inv, best, target):
     return plan
 
 
-def _gen_craft_pddl(r, stage2, held):
+def _gen_craft_pddl(r, stage2, held, training=False, tok=None):
     """Inventory-state BFS crafting with pre-stocked intermediates & alternative paths
     (breaks target-name memorization shortcuts!)."""
-    domain_name, base_items, all_recipes = r.choice(L.CRAFT_DOMAINS_HE if held else L.CRAFT_DOMAINS_TR)
+    if training and not held and r.random() < 0.45:
+        dyn = _draw_open_words(r, 15, tok=tok, p_novel=0.35)
+        if len(dyn) == 15:
+            domain_name = f"{dyn[0]} workshop"
+            base_items = tuple(dyn[1:6])
+            t1 = tuple(f"{dyn[6 + i]} {r.choice(('core', 'frame', 'kit', 'pack', 'unit'))}" if r.random() < 0.5 else dyn[6 + i] for i in range(4))
+            t2 = tuple(f"{dyn[10 + i]} {r.choice(('pack', 'craft', 'seal', 'case', 'set'))}" if r.random() < 0.5 else dyn[10 + i] for i in range(3))
+            b0, b1, b2, b3, b4 = base_items
+            all_recipes = (
+                (b0, b1, t1[0]),
+                (b1, b2, t1[1]),
+                (b2, b3, t1[2]),
+                (b3, b4, t1[3]),
+                (b0, b4, t1[0]),  # alternative path to t1[0]
+                (t1[0], b2, t2[0]),
+                (t1[1], b3, t2[1]),
+                (t1[0], t1[2], t2[2]),
+                (t1[1], t1[3], t2[2]),  # alternative path to t2[2]
+            )
+        else:
+            domain_name, base_items, all_recipes = r.choice(L.CRAFT_DOMAINS_TR)
+    else:
+        domain_name, base_items, all_recipes = r.choice(L.CRAFT_DOMAINS_HE if held else L.CRAFT_DOMAINS_TR)
     base_set = set(base_items)
     recs_by_out = {}
     for a, b, o in all_recipes:
@@ -1251,13 +1404,34 @@ def _ferry_first_conflict(unatt_side, mask, conf_pairs):
     return None
 
 
-def _gen_ferry_pddl(r, stage2, held):
+def _gen_ferry_pddl(r, stage2, held, training=False, tok=None):
     """Exact BFS ferry puzzle balanced over non-isomorphic 3- & 4-item conflict topologies,
     varied boat capacity (1 or 2), varied initial bank placements, and impossible cases
     (breaks surface-count lookup shortcuts so solving requires reading the actual conflict graph!)."""
-    safe_pool = L.FERRY_SAFE_CARGO_HE if held else L.FERRY_SAFE_CARGO_TR
-    conf3_pool = L.FERRY_CONFLICTS_HE if held else L.FERRY_CONFLICTS_TR
-    conf4_pool = L.FERRY_4ITEM_HE if held else L.FERRY_4ITEM_TR
+    if training and not held and r.random() < 0.45:
+        dyn = _draw_open_words(r, 9, tok=tok, p_novel=0.35)
+        if len(dyn) == 9:
+            def _art(w):
+                return f"{'an' if w[0] in 'aeiou' else 'a'} {w}"
+            v1, v2, v3 = r.sample(("will eat", "will ruin", "will damage", "will spoil", "will chase"), 3)
+            items = tuple(_art(w) for w in dyn[:4])
+            safe_pool = (tuple(_art(w) for w in dyn[5:9]),)
+            conf3_pool = (
+                (items[:3], ((0, 1, f"the {dyn[0]} {v1} the {dyn[1]}"), (1, 2, f"the {dyn[1]} {v2} the {dyn[2]}"))),
+            )
+            conf4_pool = (
+                (items, ((0, 1, f"the {dyn[0]} {v1} the {dyn[1]}"), (2, 3, f"the {dyn[2]} {v2} the {dyn[3]}"))),
+                (items, ((0, 1, f"the {dyn[0]} {v1} the {dyn[1]}"), (0, 2, f"the {dyn[0]} {v2} the {dyn[2]}"), (0, 3, f"the {dyn[0]} {v3} the {dyn[3]}"))),
+                (items, ((0, 1, f"the {dyn[0]} {v1} the {dyn[1]}"), (1, 2, f"the {dyn[1]} {v2} the {dyn[2]}"), (2, 3, f"the {dyn[2]} {v3} the {dyn[3]}"))),
+            )
+        else:
+            safe_pool = L.FERRY_SAFE_CARGO_TR
+            conf3_pool = L.FERRY_CONFLICTS_TR
+            conf4_pool = L.FERRY_4ITEM_TR
+    else:
+        safe_pool = L.FERRY_SAFE_CARGO_HE if held else L.FERRY_SAFE_CARGO_TR
+        conf3_pool = L.FERRY_CONFLICTS_HE if held else L.FERRY_CONFLICTS_TR
+        conf4_pool = L.FERRY_4ITEM_HE if held else L.FERRY_4ITEM_TR
 
     disj4 = [x for x in conf4_pool if len(x[1]) == 2]
     star4 = [x for x in conf4_pool if len(x[1]) == 3 and all(i == 0 for i, _, _ in x[1])]
@@ -1511,7 +1685,7 @@ def t_pddl_plan(w):
     gens = (_gen_courier_pddl, _gen_craft_pddl, _gen_ferry_pddl)
     for _ in range(24):
         fn = w.r.choice(gens)
-        out = fn(w.r, _is_stage2(), _is_held())
+        out = fn(w.r, _is_stage2(), _is_held(), training=w.training, tok=w.tok)
         if out is None:
             continue
         prompt, plan, ans, cues, meta = out
@@ -2356,11 +2530,11 @@ def sample_v2_problem(r, task_name=None, stage2=True, held=False, training=False
     name = task_name or r.choice(V2_NAMES)
     for _ in range(96):
         if name == "igsm":
-            out = _gen_transfer(r, stage2, held) if r.random() < 0.20 else _gen_igsm(r, stage2, held, training)
+            out = _gen_transfer(r, stage2, held) if r.random() < 0.20 else _gen_igsm(r, stage2, held, training, tok=tok)
         elif name == "clrs_algo":
             out = r.choice((_gen_bsearch, _gen_bfs, _gen_dp, _gen_stack_eval))(r, stage2, held)
         elif name == "pddl_plan":
-            out = r.choice((_gen_courier_pddl, _gen_craft_pddl, _gen_ferry_pddl))(r, stage2, held)
+            out = r.choice((_gen_courier_pddl, _gen_craft_pddl, _gen_ferry_pddl))(r, stage2, held, training=training, tok=tok)
         elif name == "causal_graph":
             out = _gen_causal(r, stage2, held)
         elif name == "logic_puzzle":

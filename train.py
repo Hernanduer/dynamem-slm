@@ -93,7 +93,15 @@ def oow_loss_weights(conv, hard, ctx_weight, chunk, oow_weight, oow_ctx_norm, st
     return hard, ctx_w
 
 
-ADAPT_EXCLUDE = frozenset({"chat_mem", "think", "remember"})
+# Tasks excluded from teacher-forced `--adapt` error scaling (stay at clean 1.0x multiplier, subject to
+# `s2_min` floors): phrasing-variable ack tasks (`chat_mem`, `think`, `remember`) plus `w.training`-only
+# `<think>` tasks (`word_math`, `mem_math`, Tier-4) whose frozen `w.training=False` eval strips `<think>`,
+# causing token-0 `<think>` misses (90%+ of world_track misses, ~100% of word_math/mem_math) even at 94-100% CL.
+ADAPT_EXCLUDE = frozenset({
+    "chat_mem", "think", "remember",
+    "word_math", "mem_math",
+    "rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick",
+})
 _EVW0_ADAPT_NAMES = frozenset(name for name, _, w in TASKS if w == 0 and name not in ADAPT_EXCLUDE)
 
 
@@ -314,6 +322,9 @@ def configure_model(model, a, dev, compile_model=True):
         model.pre_ckpt = False
         model.thin_ckpt = False
         model.coda_ckpt = False
+        model._SHEET_UNCKPT_TOKENS = 131072
+        model._SHEET_CKPT_TOKENS = 65536
+        model._SHEET_UNCKPT_SWEEPS = 4
     HEAD.update(block=a.head_block, fold=a.head_fold)
     assert not (model.c.mem_gate and dev == "cuda" and a.compile == "whole"), "a read gate (Config.mem_gate) counts its reads in Python: not in the whole pass compiled"
     compile_sig = (a.compile == "whole", a.compile_rows, True if a.compile_dynamic else None, a.compile_prelude, a.compile_graphs, a.compile_coda, a.doc_mask)

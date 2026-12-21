@@ -728,11 +728,17 @@ class World:
                             if ext not in out:
                                 out[ext] = None
                 else:
-                    # Clean single word or word+suffix identifier (optionally extended for shared prefix)
-                    base = short() if r.random() < 0.65 else f"{r.choice(WORDS)}_{r.choice(('1', '2', 'a', 'b', 'in', 'out'))}"
+                    # Clean single word, readable 2-word/pronounceable non-underscore id, or word+suffix identifier
+                    u_v = r.random()
+                    if u_v < 0.45:
+                        base = short()
+                    elif u_v < 0.70:
+                        base = f"{r.choice(pool)} {r.choice(pool)}" if r.random() < 0.55 else self._ident_token()
+                    else:
+                        base = f"{r.choice(WORDS)}_{r.choice(('1', '2', 'a', 'b', 'in', 'out'))}"
                     if base not in out:
                         out[base] = None
-                    if len(out) < n and len(self.tok.enc(base)) > 1 and r.random() < 0.45:
+                    if len(out) < n and len(self.tok.enc(base)) > 1 and " " not in base and r.random() < 0.45:
                         ext = f"{base}_{r.choice(('1', '2', 'a', 'b', 'in', 'out'))}"
                         if ext not in out:
                             out[ext] = None
@@ -1284,7 +1290,7 @@ def t_chain(w, multi=False):
     leads to it, so a name of any length is one pass."""
     prompt, answer, _, path, a = chain(w, multi)
     rmap = getattr(w, "_rule_map", None) or {}
-    think(w, path, spots=links(w, prompt, a, path, lambda x, y: rmap.get((x, y), f"if {x} then {y}")) if multi else None)
+    think(w, path, spots=links(w, prompt, a, path, lambda x, y: rmap.get((x, y), f"if {x} then {y}")) if (multi or (w.training and w.varied_body > 0.0)) else None)
     return reword(w, prompt, ("true",)), say(answer)
 
 
@@ -2664,7 +2670,7 @@ def t_deref(w, multi=False, alike=False):
     varied = bool(w.varied_body and VARIED and w.r.random() < w.varied_body * 0.65)
     prompt, answer, _, path, q = deref(w, multi, alike, varied=varied, allow_long=True)
     dmap = getattr(w, "_deref_map", None) or {}
-    spots = links(w, prompt, q, path, lambda a, b: dmap.get((a, b), f"{a}={b}")) if multi else None  # with `multi` the chain points, as in `t_chain`
+    spots = links(w, prompt, q, path, lambda a, b: dmap.get((a, b), f"{a}={b}")) if (multi or (w.training and w.varied_body > 0.0)) else None  # train single-var chains to point too so deref_multi never aims nowhere on single-letter steps
     for at in range(2):  # the first digit, and the second or the <eot> in its place
         think(w, path, at, spots)
     return ask(w, "var", q, body=prompt[:len(prompt) - len(q) - 1]), say(answer)  # the statements, and the places in them, stay as they are

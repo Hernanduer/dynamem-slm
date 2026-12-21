@@ -308,7 +308,7 @@ def build_cases(tok, n_per=32, long_ctx=False, ctx32k=False):
 
 @torch.inference_mode()
 def score_exact(model, dev, cases, overlay=True, batch_size=16):
-    c, tok, table = model.c, model.tok, model.table()
+    c, tok, table, ob = model.c, model.tok, model.table(), model._out_bias()
     ok = 0
     gnll = 0.0
     plens = []
@@ -329,7 +329,7 @@ def score_exact(model, dev, cases, overlay=True, batch_size=16):
         for b, (plen, al) in enumerate(meta):
             pos = torch.arange(plen - 1, plen + al - 1, device=dev)
             tgt = idx[b, plen:plen + al]
-            lg = wide(F.linear(st[b, pos], table))
+            lg = wide(F.linear(st[b, pos], table, ob))
             gnll += F.cross_entropy(lg, tgt, reduction="mean").item()
             ok += int((lg.argmax(-1) == tgt).all().item())
     n = len(cases)
@@ -338,7 +338,7 @@ def score_exact(model, dev, cases, overlay=True, batch_size=16):
 
 @torch.inference_mode()
 def score_mc(model, dev, cases, overlay=True, batch_size=16):
-    c, tok, table = model.c, model.tok, model.table()
+    c, tok, table, ob = model.c, model.tok, model.table(), model._out_bias()
     seqs, meta = [], []
     plens = []
     for i_it, it in enumerate(cases):
@@ -359,7 +359,7 @@ def score_mc(model, dev, cases, overlay=True, batch_size=16):
         for b, (i_it, plen, al, is_gold) in enumerate(sub_m):
             pos = torch.arange(plen - 1, plen + al - 1, device=dev)
             tgt = idx[b, plen:plen + al]
-            lg = wide(F.linear(st[b, pos], table))
+            lg = wide(F.linear(st[b, pos], table, ob))
             ces = F.cross_entropy(lg, tgt, reduction="none")
             exact = int((lg.argmax(-1) == tgt).all().item())
             by_it.setdefault(i_it, []).append((ces.mean().item(), ces.sum().item(), exact, is_gold))
@@ -373,7 +373,7 @@ def score_mc(model, dev, cases, overlay=True, batch_size=16):
 
 @torch.inference_mode()
 def score_multi_q(model, dev, multi_q, overlay=True, batch_size=16):
-    c, tok, table = model.c, model.tok, model.table()
+    c, tok, table, ob = model.c, model.tok, model.table(), model._out_bias()
     per_turn_ok = [0, 0, 0]
     per_turn_gn = [0.0, 0.0, 0.0]
     all3_ok = 0
@@ -401,7 +401,7 @@ def score_multi_q(model, dev, multi_q, overlay=True, batch_size=16):
             for ti, (a0, al) in enumerate(t_sp):
                 pos = torch.arange(a0 - 1, a0 + al - 1, device=dev)
                 tgt = idx[b, a0:a0 + al]
-                lg = wide(F.linear(st[b, pos], table))
+                lg = wide(F.linear(st[b, pos], table, ob))
                 per_turn_gn[ti] += F.cross_entropy(lg, tgt, reduction="mean").item()
                 ok = int((lg.argmax(-1) == tgt).all().item())
                 per_turn_ok[ti] += ok

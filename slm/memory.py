@@ -1784,7 +1784,9 @@ class Loaded:
         Processes duplicate rows in ordinal waves (`max_k - 1` steps over only the duplicate rows) plus at most
         ONE full `dM.index_add` (avoiding `m` full-`dM` clones on dense `sheet`/`oov_task` batches)."""
         a, b = self.at[s]
-        c_s = self.compact[a:b].to(dM.dtype)
+        c_s = self.compact if (a == 0 and b == len(self.compact)) else self.compact[a:b]
+        if c_s.dtype != dM.dtype:
+            c_s = c_s.to(dM.dtype)
         lb_s = self.lb[a:b]
         if decay == 0.0:
             return (dM.index_add(0, lb_s, c_s) if need_dM else dM), c_s

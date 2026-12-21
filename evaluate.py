@@ -13,6 +13,7 @@ closed-loop     the model drives the real harness: its own tool calls run, its o
 import argparse
 from collections import Counter
 import math
+import re
 
 import torch
 
@@ -258,6 +259,48 @@ def text_loss(model, data, thr=0.5):
     return total, count
 
 
+_NUM_RE = re.compile(r"(?<![A-Za-z0-9_])-?\d+(?:\.\d+)?(?![A-Za-z0-9_])")
+_NEG_RE = re.compile(r"\b(?:not|no|neither|nor|never)\b", re.I)
+
+
+def _word_math_ok(pred, gold):
+    """Verify closed-loop `word_math` answer against pre-`<think>` equation gold (`84 + 2 = 86` or
+    `13 - 7 = 6, 6 + 3 = 9`). Accepts exact legacy equation OR concise `<think>` final answer
+    (`86`, `86.`, `86 bulbs.`, `Dennis has 86 bulbs.`, `There are 86 bulbs.`) containing strictly
+    the single matching final number and no negation."""
+    p, g = pred.strip(), gold.strip()
+    if not p:
+        return False
+    if p == g or re.sub(r"\s+", "", p) == re.sub(r"\s+", "", g):
+        return True
+    if "=" in p or "=" not in g or _NEG_RE.search(p):
+        return False
+    target = g.rsplit("=", 1)[-1].strip()
+    if not re.fullmatch(r"-?\d+", target) or len(p.split()) > 12:
+        return False
+    nums = _NUM_RE.findall(p)
+    return len(nums) == 1 and nums[0] == target
+
+
+def _mem_math_ok(pred, gold):
+    """Verify closed-loop `mem_math` answer against pre-`<think>` gold (`a + b = c`, `a < b, yes`,
+    or `a > b, word`). Accepts exact legacy string OR concise `<think>` final answer (`c`, `c.`,
+    `yes`, `no`, `word`, `word.`)."""
+    p, g = pred.strip(), gold.strip()
+    if not p:
+        return False
+    if p == g or re.sub(r"\s+", "", p) == re.sub(r"\s+", "", g):
+        return True
+    p_core = p.rstrip(".").strip()
+    if "=" in g:
+        target = g.rsplit("=", 1)[-1].strip()
+        return p_core == target
+    if ", " in g:
+        target = g.rsplit(", ", 1)[-1].strip()
+        return p_core.lower() == target.lower()
+    return False
+
+
 @torch.no_grad()
 def closed_loop(model, convs, overlay=True, thr=0.5, carry=False, sets=None, each=None):
     """-> ({task id: [correct turns, turns]}, loop passes per token)
@@ -298,6 +341,10 @@ def closed_loop(model, convs, overlay=True, thr=0.5, carry=False, sets=None, eac
                 # Resulting filesystem equality (`s.fs.files == t.fs_after`) verifies the exact file write/append;
                 # accept any clean diversified ack text (`L.gen_ack`).
                 ans_ok = (not s.proto_bad) and bool(pred_s.strip())
+            elif base_t == "word_math":
+                ans_ok = (not s.proto_bad) and _word_math_ok(pred_s, t.answer)
+            elif base_t == "mem_math":
+                ans_ok = (not s.proto_bad) and _mem_math_ok(pred_s, t.answer)
             else:
                 ans_ok = (pred_s == t.answer)
             right = ans_ok and s.fs.files == t.fs_after and not s.truncated

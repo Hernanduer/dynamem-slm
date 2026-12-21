@@ -785,14 +785,15 @@ def test_evaluate_think_span_mask_and_nonvacuous_after_think():
 
 
 def test_active_equalizer_covers_v2_and_excludes_chat_think():
-    """Upgraded equalizer scores verifiable `EvW=0` tasks (Tier-4 + Tasks v2), excludes `chat_mem`/`think`,
-    and computes active-mix-weighted mean without breaking legacy `remix(score)` defaults."""
+    """Upgraded equalizer scores verifiable `EvW=0` tasks (`div` + Tasks v2), excludes phrasing-variable
+    and `w.training`-only `<think>` tasks (`ADAPT_EXCLUDE`), and computes active-mix-weighted mean without
+    breaking legacy `remix(score)` defaults."""
     names = [t[0] for t in T.TASKS]
     boost = {**T.TRAIN}
     cum = train._adapt_extra_cum(boost)
     assert cum is not None
     w_eff = [b - a for a, b in zip([0] + cum, cum)]
-    for nm in ("div", "word_math", "mem_math", "rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick", *V2.V2_NAMES):
+    for nm in ("div", *V2.V2_NAMES):
         assert w_eff[names.index(nm)] > 0, nm
     for nm in train.ADAPT_EXCLUDE:
         assert w_eff[names.index(nm)] == 0, nm
@@ -807,20 +808,21 @@ def test_active_equalizer_covers_v2_and_excludes_chat_think():
     merged = train._merge_adapt_score(base, extra)
     assert merged[names.index("remember"), 0] == 9 and merged[names.index("remember"), 1] == 10
     assert merged[names.index("chat_mem"), 1] == 0
+    assert merged[names.index("word_math"), 1] == 0
     assert merged[names.index("igsm"), 0] == 2 and merged[names.index("igsm"), 1] == 10
-    assert merged[names.index("word_math"), 0] == 1 and merged[names.index("word_math"), 1] == 10
 
     score = Counter()
     for i, (nm, _, evw) in enumerate(T.TASKS):
         if nm in train.ADAPT_EXCLUDE:
             continue
         score[i, 1] = 20
-        score[i, 0] = 20 if evw > 0 else (2 if nm in ("igsm", "word_math") else 10)
+        score[i, 0] = 20 if evw > 0 else (2 if nm in ("igsm", "div") else 10)
     mix_t = torch.tensor([b - a for a, b in zip([0] + T.boosted(T.TRAIN), T.boosted(T.TRAIN))], dtype=torch.float64)
     _, times = train.remix(score, base_weights=mix_t)
     assert times[names.index("bool")] < 0.4
     assert times[names.index("igsm")] > 2.0
-    assert times[names.index("word_math")] > 2.0
+    assert times[names.index("div")] > 2.0
+    assert times[names.index("word_math")] == 1.0
     assert times[names.index("chat_mem")] == 1.0
     assert times[names.index("think")] == 1.0
 

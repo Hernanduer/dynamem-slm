@@ -357,6 +357,63 @@ def block_mask_2chunk_doc(doc_id: torch.Tensor, C: int):
     return bm
 
 
+_VARLEN_ATTN = None
+_USE_VARLEN_DOC = True
+
+
+def _get_varlen_attn():
+    """Return PyTorch native FlashAttention `varlen_attn` callable if available, else None."""
+    global _VARLEN_ATTN
+    if _VARLEN_ATTN is None:
+        try:
+            from torch.nn.attention.varlen import varlen_attn as _va
+            _VARLEN_ATTN = _va
+        except Exception:
+            _VARLEN_ATTN = False
+    return _VARLEN_ATTN or None
+
+
+def varlen_mask_2chunk_doc(doc_id: torch.Tensor, C: int):
+    """Exact 2-chunk causal + document-boundary metadata for native FlashAttention `varlen_attn`.
+    Returns a 4-tensor tuple `(cu_q, cu_k, k_idx, doc_i32)` on CUDA SM80+ (zero BlockMask overhead,
+    works at any `T` including `T=32768`, 1-ULP bf16 exact parity with `block_mask_2chunk_doc`),
+    falling back cleanly to `block_mask_2chunk_doc(doc_id, C)` when unavailable or disabled."""
+    B, T = doc_id.shape
+    if not (_USE_VARLEN_DOC and _get_varlen_attn() is not None and torch.cuda.is_available()
+            and doc_id.is_cuda and C > 0 and T >= C and T % C == 0
+            and torch.cuda.get_device_properties(doc_id.device).major >= 8 and _flash_on()):
+        return block_mask_2chunk_doc(doc_id, C)
+    n = T // C
+    dev = doc_id.device
+    doc_i32 = doc_id.to(torch.int32).contiguous()
+    doc_c = doc_i32.view(B, n, C)
+    is_start = torch.ones((B, n, C), dtype=torch.bool, device=dev)
+    if C > 1:
+        is_start[:, :, 1:] = doc_c[:, :, 1:] != doc_c[:, :, :-1]
+    starts = is_start.reshape(-1).nonzero(as_tuple=False).squeeze(1)
+    S = starts.shape[0]
+    total_t = torch.tensor([B * T], dtype=starts.dtype, device=dev)
+    ends = torch.cat((starts[1:], total_t), dim=0)
+    cu_q = torch.cat((starts, total_t), dim=0).to(torch.int32)
+    doc_flat = doc_i32.reshape(-1)
+    at_c0 = (starts % C) == 0
+    not_row0 = ((starts // C) % n) > 0
+    prev_pos = (starts - 1).clamp(min=0)
+    same_prev = at_c0 & not_row0 & (doc_flat[starts] == doc_flat[prev_pos])
+    prev_start = torch.cat((starts[:1], starts[:-1]), dim=0)
+    k_lo = torch.where(same_prev, prev_start, starts)
+    k_lens = ends - k_lo
+    cu_k = F.pad(k_lens.cumsum(0, dtype=torch.int32), (1, 0))
+    seg_id = torch.repeat_interleave(torch.arange(S, dtype=torch.int64, device=dev), k_lens)
+    k_idx = k_lo[seg_id] + (torch.arange(seg_id.shape[0], dtype=torch.int64, device=dev) - cu_k[seg_id].to(torch.int64))
+    torch._dynamo.maybe_mark_dynamic(cu_q, 0)
+    torch._dynamo.maybe_mark_dynamic(cu_k, 0)
+    torch._dynamo.maybe_mark_dynamic(k_idx, 0)
+    torch._dynamo.maybe_mark_dynamic(doc_i32, 0)
+    torch._dynamo.maybe_mark_dynamic(doc_i32, 1)
+    return (cu_q, cu_k, k_idx, doc_i32)
+
+
 _GROWN = {}  # (head width, device) -> the phases of positions 0..N-1, N doubled as a conversation read as it comes grows (`rope`)
 
 
@@ -1288,6 +1345,20 @@ class Block(nn.Module):
         `flex_attention` when a precomputed 2-chunk 8-tensor tuple `bm` (or 9-tensor `(bm..., doc_id)` tuple)
         is supplied inside `torch.compile` on CUDA bf16/fp16."""
         shared = self.g != self.h
+        if isinstance(bm, tuple) and len(bm) == 4:
+            cu_q, cu_k, k_idx, doc_id = bm
+            vfn = _get_varlen_attn() if _USE_VARLEN_DOC else None
+            if (vfn is not None and q.is_cuda and q.dtype in (torch.float16, torch.bfloat16)
+                    and self.hd in (16, 32, 64, 128)
+                    and torch.cuda.get_device_properties(q.device).major >= 8 and _flash_on()):
+                B, H, T, HD = q.shape
+                G = k.shape[1]
+                qf = q.transpose(1, 2).reshape(B * T, H, HD).contiguous()
+                kf = k.transpose(1, 2).reshape(B * T, G, HD).index_select(0, k_idx)
+                vf = v.transpose(1, 2).reshape(B * T, G, HD).index_select(0, k_idx)
+                out = vfn(qf, kf, vf, cu_q, cu_k, C, min(T, 2 * C), window_size=(-1, 0), enable_gqa=shared)
+                return out.view(B, T, H, HD).transpose(1, 2)
+            return self._sdpa_doc(q, k, v, C, doc_id)
         doc_id = bm[8] if (isinstance(bm, tuple) and len(bm) == 9) else None
         has_bm = bm is not None and (not isinstance(bm, tuple) or bm[0] is not None)
         if (has_bm and torch.compiler.is_compiling() and q.is_cuda
@@ -1325,7 +1396,7 @@ class Block(nn.Module):
         v0: with `Config.v_res`, pre[0]'s grouped value vectors (B, g, T, hd) mixed into v.
         kv_frozen + on: with `Config.loop0_frozen_kv` on dense passes `r >= 1`, freezes stopped tokens' KV to `kv_frozen`."""
         if self.canon is not None:
-            doc_id = bm[8] if (isinstance(bm, tuple) and len(bm) == 9) else None
+            doc_id = bm[3] if (isinstance(bm, tuple) and len(bm) == 4) else (bm[8] if (isinstance(bm, tuple) and len(bm) == 9) else None)
             x = self._apply_canon(x, doc_id=doc_id)
         if self.sg is not None and sg_msg is not None and mlp:
             sg_qkv, sg_m = self.sg.all_deltas(sg_msg)
