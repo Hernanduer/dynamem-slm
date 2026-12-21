@@ -16,8 +16,8 @@ from slm.tok import CAP, END, LOAD, PAD, RES, Vocab
 ROOT = Path("/home/lucas/agents/slm")
 WORDS_16K = ROOT / "runs/diag/words/16384-endings.txt"
 MIX9_TRAIN = next(
-    (p for p in (ROOT / "data/mix/mix18-train.json", ROOT / "data/mix/mix17-train.json", ROOT / "data/mix/mix11-train.json", ROOT / "data/mix/mix10c-train.json", ROOT / "data/mix/mix9-train.json") if p.exists()),
-    ROOT / "data/mix/mix18-train.json",
+    (p for p in (ROOT / "data/mix/mix21-train.json", ROOT / "data/mix/mix20-train.json", ROOT / "data/mix/mix18-train.json", ROOT / "data/mix/mix17-train.json", ROOT / "data/mix/mix11-train.json") if p.exists()),
+    ROOT / "data/mix/mix21-train.json",
 )
 HELD_SQUAD2 = ROOT / "data/mix4-src/held/squad2.txt"
 

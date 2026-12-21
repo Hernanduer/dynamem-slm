@@ -93,7 +93,7 @@ def oow_loss_weights(conv, hard, ctx_weight, chunk, oow_weight, oow_ctx_norm, st
     return hard, ctx_w
 
 
-ADAPT_EXCLUDE = frozenset({"chat_mem", "think"})
+ADAPT_EXCLUDE = frozenset({"chat_mem", "think", "remember"})
 _EVW0_ADAPT_NAMES = frozenset(name for name, _, w in TASKS if w == 0 and name not in ADAPT_EXCLUDE)
 
 
@@ -143,18 +143,18 @@ def remix(score, before=None, lo=0.3, hi=5.0, base_weights=None):
     right, n = torch.zeros(len(TASKS), dtype=torch.float64), torch.zeros(len(TASKS), dtype=torch.float64)
     names = [t[0] for t in TASKS]
     for (kind, col), count in score.items():
-        if KINDS[kind].split("/")[0] in names:  # "recall/far" counts under "recall"
-            (n if col else right)[names.index(KINDS[kind].split("/")[0])] += count
+        base_nm = KINDS[kind].split("/")[0]
+        if base_nm in names and base_nm not in ADAPT_EXCLUDE:  # "recall/far" counts under "recall"; exclude phrasing-variable ack tasks
+            (n if col else right)[names.index(base_nm)] += count
     errors = 1 - right / n.clamp(min=1)
     if before is not None:
         errors = (errors + before) / 2
     if base_weights is not None:
         weight = torch.as_tensor(base_weights, dtype=torch.float64, device="cpu")
-        w_act = torch.where((n > 0) & (weight > 0), weight, 0.0)
-        mean = (errors * w_act).sum() / w_act.sum().clamp(min=1e-9)
     else:
         weight = torch.tensor([float(t[2]) for t in TASKS], dtype=torch.float64)
-        mean = (errors * weight).sum() / weight.sum()
+    w_act = torch.where((n > 0) & (weight > 0), weight, 0.0)
+    mean = (errors * w_act).sum() / w_act.sum().clamp(min=1e-9)
     return errors, torch.where(n > 0, ((errors + 0.01) / (mean + 0.01)).clamp(lo, hi), 1.0)
 
 

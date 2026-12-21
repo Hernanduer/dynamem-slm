@@ -16000,7 +16000,7 @@ def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
       - `oov_def` (D231/D232): Byte-spelled OOV word definitions (`def_{c0}_{c1}` + named glossaries).
       - `prose` / `wiki`: Classic explicit-load natural prose, SQuAD v2, FairytaleQA/CoQA sheets (preserves `sheet_probe`).
     Every sheet is written in pass-0 via `SLM.write_sets` (zero sheet tokens in the KV attention window)."""
-    from .sheet_loads import gen_dm_compute_conv, gen_hop2_load_conv, gen_wiki_grounded_conv
+    from .sheet_loads import gen_dm_compute_conv, gen_hop2_load_conv, gen_turn0_miss_stop_conv, gen_wiki_grounded_conv
 
     max_sheet_toks = 4 * chunk - 1
     has_wiki = wiki_sheets is not None and len(wiki_sheets) >= 2
@@ -16009,39 +16009,46 @@ def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
     mode_u = r.random()
     if has_wiki and has_oov:
         mode = (
-            "kv" if mode_u < 0.19 else
-            "dm_compute" if mode_u < 0.31 else
-            "hop2" if mode_u < 0.46 else
-            "wiki_grounded" if mode_u < 0.64 else
-            "oov_def" if mode_u < 0.78 else
-            "prose" if mode_u < 0.89 else
+            "kv" if mode_u < 0.16 else
+            "dm_compute" if mode_u < 0.26 else
+            "hop2" if mode_u < 0.39 else
+            "wiki_grounded" if mode_u < 0.54 else
+            "miss_stop" if mode_u < 0.68 else
+            "oov_def" if mode_u < 0.80 else
+            "prose" if mode_u < 0.90 else
             "wiki"
         )
     elif has_wiki:
         mode = (
-            "kv" if mode_u < 0.22 else
-            "dm_compute" if mode_u < 0.35 else
-            "hop2" if mode_u < 0.53 else
-            "wiki_grounded" if mode_u < 0.73 else
-            "prose" if mode_u < 0.86 else
+            "kv" if mode_u < 0.19 else
+            "dm_compute" if mode_u < 0.30 else
+            "hop2" if mode_u < 0.45 else
+            "wiki_grounded" if mode_u < 0.62 else
+            "miss_stop" if mode_u < 0.76 else
+            "prose" if mode_u < 0.88 else
             "wiki"
         )
     elif has_oov:
         mode = (
-            "kv" if mode_u < 0.32 else
-            "dm_compute" if mode_u < 0.48 else
-            "hop2" if mode_u < 0.64 else
-            "oov_def" if mode_u < 0.82 else
+            "kv" if mode_u < 0.28 else
+            "dm_compute" if mode_u < 0.42 else
+            "hop2" if mode_u < 0.56 else
+            "miss_stop" if mode_u < 0.70 else
+            "oov_def" if mode_u < 0.85 else
             "prose"
         )
     else:
         mode = (
-            "kv" if mode_u < 0.42 else
-            "dm_compute" if mode_u < 0.62 else
-            "hop2" if mode_u < 0.80 else
+            "kv" if mode_u < 0.36 else
+            "dm_compute" if mode_u < 0.52 else
+            "hop2" if mode_u < 0.68 else
+            "miss_stop" if mode_u < 0.82 else
             "prose"
         )
 
+    if mode == "miss_stop":
+        conv, _ = gen_turn0_miss_stop_conv(r, max_len, chunk, tok, wiki_sheets, _LOOKUP_TID, _LOOKUP_AGAIN_TID, _LOOKUP_MISS_TID, Turn, Conv)
+        return conv
     if mode == "dm_compute":
         conv, _ = gen_dm_compute_conv(r, max_len, chunk, tok, _LOOKUP_TID, _LOOKUP_AGAIN_TID, _LOOKUP_MISS_TID, Turn, Conv)
         return conv

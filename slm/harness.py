@@ -306,6 +306,16 @@ class Stream:
         self.prior_answers = []  # completed prior assistant answers (for cross-turn loop guard)
         self._prior_ver = 0
         self._prior_ng_cache = None
+        self._failed_loads = set()
+        self._miss_streak = 0
+
+    @property
+    def block_ops(self):
+        """True once the turn has exhausted `max_calls` or hit 3 consecutive failed `<load>` misses:
+        disallow further tool ops so the model transitions to a text answer instead of looping or truncating blank."""
+        return self._think is None and self._call is None and (
+            len(self.calls) >= self.max_calls or self._miss_streak >= 3
+        )
 
     @property
     def idle(self):
@@ -317,6 +327,8 @@ class Stream:
         self.answer, self.calls, self._call, self._n = [], [], None, 0
         self.think_blocks, self._think = [], None
         self.events = []
+        self._failed_loads = set()
+        self._miss_streak = 0
 
     def next_token(self, guess):
         """The token to feed the model next: a queued harness token, else the model's own `guess`."""
@@ -370,6 +382,15 @@ class Stream:
                 ok, text, new = load_set(self.sets, self.loaded, args, self.tok)
                 if new:
                     self.pending.append(self.sets[new])
+                if ok:
+                    self._miss_streak = 0
+                else:
+                    slug_norm = self.tok.dec(args).strip().lower()
+                    if slug_norm and slug_norm in self._failed_loads:
+                        text = "already tried"
+                    elif slug_norm:
+                        self._failed_loads.add(slug_norm)
+                    self._miss_streak += 1
             else:
                 ok, text = execute(self.fs, op, args, self.tok)
             call_rec = (op, args, ok, text)
@@ -965,6 +986,7 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
     ban_cap = (not model.c.words) or getattr(model.tok, "is_unigram", False)
     ban_list = tuple(t for t in range(256, VOCAB) if t in HARNESS_ONLY or (t == CAP and ban_cap))
     ban_idx = torch.tensor(ban_list, dtype=torch.long, device=dev)
+    ops_idx = torch.tensor(sorted(OPS), dtype=torch.long, device=dev)
     streams = list(streams)
     orig_idx = list(range(len(streams)))
     orig_each = state.get("each") if ((compact or align) and on_idle is None) else None
@@ -1070,8 +1092,9 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
                 seen_0, banned_0, pbanned_0 = _compute_guards(streams[0], rep_penalty, rep_window, no_repeat_ngram, no_repeat_prior_ngram)
             rep_ids_0 = tuple(seen_0) if seen_0 else ()
             all_ban_0 = tuple((banned_0 | pbanned_0) if (banned_0 and pbanned_0) else (banned_0 or pbanned_0 or ()))
-            if len(rep_ids_0) <= 256 and len(ban_list) <= 32 and len(all_ban_0) <= 128:
-                pick_arg = (toks[0], rep_ids_0, ban_list, all_ban_0, rep_penalty)
+            ban_0 = ban_list + tuple(sorted(OPS)) if streams[0].block_ops else ban_list
+            if len(rep_ids_0) <= 256 and len(ban_0) <= 32 and len(all_ban_0) <= 128:
+                pick_arg = (toks[0], rep_ids_0, ban_0, all_ban_0, rep_penalty)
 
         if pick_arg is not None:
             logits, pick_tok = model.step(
@@ -1109,10 +1132,16 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
             guess[0] = _pick_degenerate_fallback(logits[0], banned_0, pbanned_0)
         elif some and not use_guards:
             logits.index_fill_(-1, ban_idx, float("-inf"))
+            for row_i, i in enumerate(takers):
+                if streams[i].block_ops:
+                    logits[row_i].index_fill_(-1, ops_idx, float("-inf"))
             for i, g in zip(takers, logits.argmax(-1).tolist()):
                 guess[i] = g
         elif need:
             logits.index_fill_(-1, ban_idx, float("-inf"))
+            for row_i, i in enumerate(takers if some else range(len(streams))):
+                if (some or i in takers) and streams[i].block_ops:
+                    logits[row_i].index_fill_(-1, ops_idx, float("-inf"))
             if use_guards:
                 for row_i, i in enumerate(takers if some else range(len(streams))):
                     if some or i in takers:

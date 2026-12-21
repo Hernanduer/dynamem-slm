@@ -456,56 +456,50 @@ def _alt_retry_slugs(r, slug, suf=None):
             cands.append((f"{slug}_{alt_suf}", "broaden to the main topic"))
         else:
             cands.append((f"{slug[:24]}_info", "drop the extra tag"))
-    # Longer multi-word slugs try 2 failed attempts ~45% of the time to teach persistence inside <think>
-    want_two = len(parts) >= 2 and len(cands) >= 2 and r.random() < 0.45
-    return cands[:2] if want_two else cands[:1]
+    # Cap retries to at most 1 distinct alternate slug (`bad_s != slug`, never duplicate `x_x`) so
+    # `<err>no set<end>` never trains infinite retry looping.
+    cands = [(s, h) for s, h in cands if s and s != slug and s != f"{slug}_{slug}"]
+    return cands[:1]
 
 
 def _retry_steps(r, topic, slug, lead_arg, post_th, suf=None):
-    """Build persistent `<think> -> <load_err> -> <think> -> ... -> <load_ok> -> <think>` steps."""
+    """Build bounded 1-retry `<think> -> <load_err> -> <think> -> <load_ok> -> <think>` steps."""
     tries = _alt_retry_slugs(r, slug, suf=suf)
-    steps = []
-    for idx_t, (bad_s, hint) in enumerate(tries):
-        if idx_t == 0:
-            th_try = r.choice((
-                f"Need facts on {topic}; try {bad_s} first.",
-                f"Look up {topic}: start with {bad_s}.",
-                f"Check if {bad_s} has the details on {topic}.",
-            ))
-        else:
-            prev_s = tries[idx_t - 1][0]
-            th_try = r.choice((
-                f"No set for {prev_s}. Don't give up yet; try alternate slug {bad_s}.",
-                f"{prev_s} wasn't found. Maybe it's filed under {bad_s}; try that.",
-                f"Missing {prev_s}; rephrase and try {bad_s}.",
-            ))
-        steps.append(("think", th_try))
-        steps.append(("load_err", bad_s, "no set"))
-    last_bad, last_hint = tries[-1]
-    if len(tries) >= 2:
-        th_final = r.choice((
-            f"Not under {last_bad} either. Try one more phrasing ({last_hint}) -> load {slug}.",
-            f"Still no set for {last_bad}; {last_hint} and load {slug}.",
-        ))
-    else:
-        th_final = r.choice((
-            f"{last_bad} not found; {last_hint} -> load {slug}.",
-            f"No set for {last_bad}; retry with {slug}.",
-        ))
-    steps.append(("think", th_final))
-    steps.append(("load_ok", slug, lead_arg))
+    if not tries:
+        steps = [("think", _preload_think(r, f"{topic} facts", slug)), ("load_ok", slug, lead_arg)]
+        if post_th:
+            steps.append(("think", post_th))
+        return tuple(steps)
+    bad_s, last_hint = tries[0]
+    th_try = r.choice((
+        f"Need facts on {topic}; try {bad_s} first.",
+        f"Look up {topic}: start with {bad_s}.",
+        f"Check if {bad_s} has the details on {topic}.",
+    ))
+    th_final = r.choice((
+        f"{bad_s} not found; {last_hint} -> try {slug} once.",
+        f"No set for {bad_s}; try alternate slug {slug}.",
+    ))
+    steps = [
+        ("think", th_try),
+        ("load_err", bad_s, "no set"),
+        ("think", th_final),
+        ("load_ok", slug, lead_arg),
+    ]
     if post_th:
         steps.append(("think", post_th))
     return tuple(steps)
 
 
 def _miss_refusal_turn(r, tok, tid, topic, bad_slug, turn_cls):
-    """Attempt `<load>bad_slug<end><err>no set<end>` -> persist with a broader slug on multi-word topics -> honest refusal."""
+    """Attempt `<load>bad_slug<end><err>no set<end>` -> stop (or at most 1 distinct alternate slug) -> honest refusal."""
     q = r.choice((
         f"Also, what can you tell me about {topic}?",
         f"Do you have notes on {topic} too?",
         f"Can you check {topic} for me as well?",
         f"What happened with {topic}?",
+        f"What does {topic} mean?",
+        f"What is {topic}?",
     ))
     th1 = r.choice((
         f"{topic} is not in the loaded set -> try load {bad_slug}.",
@@ -516,18 +510,18 @@ def _miss_refusal_turn(r, tok, tid, topic, bad_slug, turn_cls):
         f"I don't have a reference set for {topic}.",
         f"I don't have notes loaded for {topic}, so I can't check that.",
         f"No reference set is available for {topic}.",
+        f"I don't know what {topic} is, and no reference set is loaded for it.",
     ))
     parts = [p for p in bad_slug.split("_") if p]
-    broader = parts[0] if (len(parts) >= 2 and len(parts[0]) >= 4 and parts[0] not in _STOP_TOPICS) else None
-    if broader and r.random() < 0.65:
+    broader = parts[0] if (len(parts) >= 2 and len(parts[0]) >= 4 and parts[0] not in _STOP_TOPICS and parts[0] != bad_slug) else None
+    if broader and r.random() < 0.30:
         th_retry = r.choice((
-            f"No set for {bad_slug}. Try a broader slug before giving up -> load {broader}.",
-            f"{bad_slug} returned no set; try the shorter name {broader} too.",
-            f"Not found under {bad_slug}; broaden to {broader} to be sure.",
+            f"No set for {bad_slug}. Try one broader slug -> load {broader}.",
+            f"{bad_slug} returned no set; try {broader} once before stopping.",
         ))
         th2 = r.choice((
-            f"Neither {bad_slug} nor {broader} exists. No reference set available; answer honestly instead of guessing.",
-            f"Both {bad_slug} and {broader} returned no set; do not fabricate details.",
+            f"Neither {bad_slug} nor {broader} exists. Stop loading and answer honestly instead of retrying.",
+            f"Both {bad_slug} and {broader} returned no set; stop retrying and do not guess.",
         ))
         steps = (
             ("think", th1),
@@ -538,9 +532,9 @@ def _miss_refusal_turn(r, tok, tid, topic, bad_slug, turn_cls):
         )
     else:
         th2 = r.choice((
-            f"No reference set for {bad_slug}; say so honestly instead of guessing.",
-            f"{bad_slug} returned no set; do not fabricate details.",
-            f"Missing set {bad_slug}; answer honestly.",
+            f"No reference set for {bad_slug}; stop loading and answer honestly instead of retrying.",
+            f"{bad_slug} returned no set; do not retry the same slug or fabricate details.",
+            f"Missing set {bad_slug}; stop loading and answer honestly.",
         ))
         steps = (
             ("think", th1),
@@ -562,6 +556,54 @@ _MISSING_TOPICS = (
     ("Granite Beacon", "granite_beacon"),
     ("Halcyon Dock", "halcyon_dock"),
     ("Orchard Foundry", "orchard_foundry"),
+    ("Vornix", "vornix"),
+    ("Blimpet", "blimpet"),
+    ("Kestrin", "kestrin"),
+    ("Dravel", "dravel"),
+    ("Thalor", "thalor"),
+    ("Nuvra", "nuvra"),
+    ("Quoril", "quoril"),
+    ("Zentrix", "zentrix"),
+    ("Brelin", "brelin"),
+    ("Tovak", "tovak"),
+)
+
+# Everyday general-knowledge / definition QA pairs for Turn-0 miss->fallback and 0-load restraint:
+# teaches the model to STOP retrying `<load>` on `no set` and answer cleanly from parametric knowledge
+# (or skip `<load>` altogether on basic general questions).
+_GENERAL_FALLBACK_QAS = (
+    ("rainbow", "How do rainbows form?", "Rainbows form when sunlight enters water droplets in the air, bends (refracts), reflects off the back of each droplet, and spreads into a spectrum of colors."),
+    ("photosynthesis", "What is photosynthesis?", "Photosynthesis is the process plants use to convert sunlight, water, and carbon dioxide into glucose and oxygen."),
+    ("gravity", "What is gravity?", "Gravity is the attractive force between objects with mass that keeps planets in orbit and pulls objects toward Earth."),
+    ("divide", "Give me a definition for divide.", "To divide means to split or separate something into equal parts or groups, or in math to find how many times one number fits into another."),
+    ("multiply", "Give me a definition for multiply.", "To multiply means to add a number to itself a given number of times, or to increase greatly in number."),
+    ("evaporation", "What is evaporation?", "Evaporation is the process by which liquid water warms up and turns into water vapor in the air."),
+    ("condensation", "What is condensation?", "Condensation is the process by which water vapor cools down and turns back into liquid droplets, forming clouds or dew."),
+    ("mars", "What is Mars?", "Mars is the fourth planet from the Sun, known as the Red Planet because of iron oxide dust on its surface."),
+    ("venus", "What is Venus?", "Venus is the second planet from the Sun and the hottest planet in the solar system due to its thick carbon dioxide atmosphere."),
+    ("jupiter", "What is Jupiter?", "Jupiter is the fifth and largest planet in our solar system, a gas giant known for its Great Red Spot."),
+    ("saturn", "What is Saturn?", "Saturn is the sixth planet from the Sun, a gas giant famous for its bright icy ring system."),
+    ("volcano", "How does a volcano erupt?", "A volcano erupts when pressure builds up inside molten rock (magma) beneath Earth's crust and forces lava, ash, and gas through a vent."),
+    ("earthquake", "What causes earthquakes?", "Earthquakes occur when stress along tectonic plate boundaries or faults releases suddenly, sending seismic waves through the ground."),
+    ("magnet", "How does a magnet work?", "A magnet creates a magnetic field that attracts materials like iron, nickel, and cobalt, with opposite poles attracting and like poles repelling."),
+    ("oxygen", "Why do humans need oxygen?", "Human cells use oxygen during cellular respiration to break down nutrients and release energy needed to stay alive."),
+    ("seasons", "Why does Earth have seasons?", "Earth has seasons because its axis is tilted as it orbits the Sun, changing how directly sunlight hits each hemisphere during the year."),
+    ("water_cycle", "What is the water cycle?", "The water cycle is the continuous movement of water through evaporation, condensation into clouds, precipitation as rain or snow, and collection on Earth."),
+    ("electricity", "What is electric current?", "Electric current is the flow of electric charge, usually electrons, moving through a conductor such as a wire."),
+    ("sound", "How does sound travel?", "Sound travels as vibrations moving in waves through a medium like air, water, or solid materials."),
+    ("eclipse", "What is a solar eclipse?", "A solar eclipse happens when the Moon passes directly between Earth and the Sun, casting a shadow on part of Earth."),
+    ("chlorophyll", "Why are most plant leaves green?", "Plant leaves look green because chlorophyll absorbs red and blue light for photosynthesis and reflects green light."),
+    ("mammal", "What defines a mammal?", "A mammal is a warm-blooded vertebrate with hair or fur that feeds its young with milk."),
+    ("compass", "How does a compass work?", "A compass uses a lightweight magnetized needle that aligns with Earth's magnetic field so one end points toward magnetic north."),
+    ("fraction", "Give me a definition for fraction.", "A fraction represents a part of a whole, written as a numerator over a denominator."),
+    ("island", "Give me a definition for island.", "An island is a piece of land completely surrounded by water."),
+    ("glacier", "What is a glacier?", "A glacier is a slow-moving mass of dense ice formed from compacted snow over many years."),
+    ("orbit", "Give me a definition for orbit.", "An orbit is the curved path an object follows around a star, planet, or moon under the pull of gravity."),
+    ("friction", "What is friction?", "Friction is the force that resists motion when two surfaces slide or rub against each other."),
+    ("fossil", "What is a fossil?", "A fossil is the preserved remains, impression, or trace of an ancient organism found in rock."),
+    ("boiling", "At what temperature does water boil at sea level?", "At standard sea-level pressure, pure water boils at 100 degrees Celsius (212 degrees Fahrenheit)."),
+    ("tides", "What causes ocean tides?", "Ocean tides are caused mainly by the gravitational pull of the Moon and, to a lesser extent, the Sun on Earth's oceans."),
+    ("lightning", "What causes lightning?", "Lightning is a sudden discharge of static electricity that builds up between regions of a thundercloud or between a cloud and the ground."),
 )
 
 
@@ -636,8 +678,8 @@ def gen_wiki_grounded_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_ag
         follow_pos = body_only + [qa for qa in pos_all if qa not in body_only]
         pi, ni = 0, 0
         # Roll optional extra turn ONCE per conversation (not per loop iteration!)
-        want_refuse = r.random() < 0.10
-        want_noload = (not want_refuse) and (r.random() < 0.16)
+        want_refuse = r.random() < 0.22
+        want_noload = (not want_refuse) and (r.random() < 0.20)
         extra_at = r.randint(2, 3)
         did_extra = False
         while n < max_len - 20 and (pi < len(follow_pos) or ni < len(neg_all)):
@@ -676,8 +718,8 @@ def gen_wiki_grounded_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_ag
         if turns and loads:
             return conv_cls(turns, {slug: sheet_txt}, loads, tok), "wiki_overview_dm"
 
-    # Submode B (~14%): Persistent miss -> retry in <think> (1 or 2 misses on longer/multi-word topics)
-    is_retry = (0.28 <= sub_u < 0.42) and len(slug) <= 24
+    # Submode B (~7%): Bounded 1-miss -> retry in <think>
+    is_retry = (0.28 <= sub_u < 0.35) and len(slug) <= 24
     q0, a0 = body_only[0] if body_only else pos_all[0]
     rest_pos = [qa for qa in pos_all if qa != (q0, a0)]
     use_lead = bool(body_only and (q0, a0) == body_only[0] and r.random() < 0.45)
@@ -711,8 +753,8 @@ def gen_wiki_grounded_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_ag
     n += len(t0.toks)
 
     pi, ni = 0, 0
-    want_refuse = (not is_retry) and (r.random() < 0.10)
-    want_noload = (not want_refuse) and (r.random() < 0.16)
+    want_refuse = (not is_retry) and (r.random() < 0.22)
+    want_noload = (not want_refuse) and (r.random() < 0.20)
     extra_at = r.randint(2, 3)
     did_extra = False
     while n < max_len - 20 and (pi < len(rest_pos) or ni < len(neg_all)):
@@ -834,7 +876,7 @@ def gen_proc_hop2_conv(r, max_len, chunk, tok, tid_load, tid_again, tid_miss, tu
         post_th = f"{_found_prefix(r, slug2)} fund={bud2}; {bud1}+{bud2}={tot}."
         a0 = str(tot)
 
-    retry_first = r.random() < 0.12
+    retry_first = r.random() < 0.06
     if retry_first:
         short_bad = slugify(proj_base)
         steps0 = (
@@ -878,7 +920,7 @@ def gen_proc_hop2_conv(r, max_len, chunk, tok, tid_load, tid_again, tid_miss, tu
     r.shuffle(follow_pos)
     r.shuffle(follow_neg)
     pi = ni = 0
-    want_refuse = (not retry_first) and (r.random() < 0.10)
+    want_refuse = (not retry_first) and (r.random() < 0.22)
     refuse_at = r.randint(2, 3)
     did_refuse = False
     while n < max_len - 20 and (pi < len(follow_pos) or ni < len(follow_neg)):
@@ -921,7 +963,7 @@ def gen_hop2_load_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_again,
         sh1 = b1 if len(tok.enc(b1)) <= max_per else tok.dec(tok.enc(b1)[:max_per], specials=False)
         sh2 = b2 if len(tok.enc(b2)) <= max_per else tok.dec(tok.enc(b2)[:max_per], specials=False)
         if kind == "bridge":
-            retry_s1 = ("_" in s1) and (r.random() < 0.14)
+            retry_s1 = ("_" in s1) and (r.random() < 0.07)
             if retry_s1:
                 first_part = _retry_steps(r, t1, s1, None, None)
                 steps0 = first_part + (
@@ -972,7 +1014,7 @@ def gen_hop2_load_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_again,
                 n += len(t_m.toks)
             if n < max_len - 48:
                 u_ex = r.random()
-                if (not retry_s1) and u_ex < 0.10:
+                if (not retry_s1) and u_ex < 0.22:
                     mt, ms = r.choice(_MISSING_TOPICS)
                     if ms not in (s1, s2):
                         t_ex = _miss_refusal_turn(r, tok, tid_miss, mt, ms, turn_cls)
@@ -1065,7 +1107,7 @@ def gen_dm_compute_conv(r, max_len, chunk, tok, tid_load, tid_again, tid_miss, t
         return q, th, str(tot)
 
     q0, th0, a0 = _make_compute_qa()
-    is_retry = r.random() < 0.14
+    is_retry = r.random() < 0.07
     if is_retry:
         p0 = f"Using the latest {domain} sheet, {q0[0].lower() + q0[1:]}"
         steps0 = _retry_steps(r, domain, slug, None, th0, suf=r.choice(("new", "latest", "2025")))
@@ -1089,8 +1131,8 @@ def gen_dm_compute_conv(r, max_len, chunk, tok, tid_load, tid_again, tid_miss, t
     n = 1 + len(t0.toks)
 
     # Roll optional refusal / no-load ONCE per conversation (not every follow-up step!)
-    want_refuse = (not is_retry) and (r.random() < 0.10)
-    want_noload = (not want_refuse) and (r.random() < 0.18)
+    want_refuse = (not is_retry) and (r.random() < 0.22)
+    want_noload = (not want_refuse) and (r.random() < 0.20)
     extra_step = r.randint(1, 3)
     did_extra = False
     for step_i in range(6):
@@ -1130,6 +1172,122 @@ def gen_dm_compute_conv(r, max_len, chunk, tok, tid_load, tid_again, tid_miss, t
 
 
 # ---------------------------------------------------------------------------
+# Generator 4: Turn-0 Miss -> Stop & General-Knowledge Fallback (cures infinite <load> loops)
+# ---------------------------------------------------------------------------
+
+def gen_turn0_miss_stop_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_again, tid_miss, turn_cls, conv_cls):
+    """Turn 0 directly trains stopping after 1-2 `<load>...<err>no set<end>` misses on fresh prompts
+    (unknown/invented terms -> honest refusal; everyday general knowledge -> parametric answer OR 0-load
+    restraint), followed on Turn 1+ by one real loaded sheet so `1 <= len(c.loads) <= 2` always holds."""
+    u0 = r.random()
+    if u0 < 0.45:
+        # Unknown / invented single-word or 2-word topic -> 1 miss (65%) or 2 distinct misses (35%) -> honest refusal
+        topic, slug = r.choice(_MISSING_TOPICS)
+        is_single = "_" not in slug
+        if is_single:
+            q0 = r.choice((
+                f"What does {topic} mean?",
+                f"Give me a definition for {topic}.",
+                f"What is a {topic}?",
+                f"Can you define {topic}?",
+                f"Tell me about {topic}.",
+            ))
+            ans0 = r.choice((
+                f"I don't know what {topic} means, and no reference entry is loaded for it.",
+                f"I don't recognize '{topic}' and I don't have a reference set for it.",
+                f"I don't have a definition or reference notes for {topic}.",
+            ))
+            if len(slug) >= 2 and r.random() < 0.35:
+                pref = f"def_{slug[0]}_{slug[1]}"
+                steps0 = (
+                    ("think", f"Check dictionary set {pref} for {topic}."),
+                    ("load_err", pref, "no set"),
+                    ("think", f"No set for {pref}; try {slug} once."),
+                    ("load_err", slug, "no set"),
+                    ("think", f"Neither {pref} nor {slug} exists. Stop loading and answer honestly instead of retrying."),
+                )
+            else:
+                steps0 = (
+                    ("think", f"Check if {slug} is in the reference store."),
+                    ("load_err", slug, "no set"),
+                    ("think", f"No reference set for {slug}; stop loading and answer honestly instead of retrying."),
+                )
+        else:
+            q0 = r.choice((
+                f"What can you tell me about {topic}?",
+                f"Do you have notes on {topic}?",
+                f"What is {topic}?",
+            ))
+            ans0 = r.choice((
+                f"I don't have a reference set for {topic}.",
+                f"No reference notes are available for {topic}, so I can't answer that.",
+            ))
+            parts = slug.split("_")
+            broader = parts[0] if len(parts[0]) >= 4 and parts[0] != slug else None
+            if broader and r.random() < 0.35:
+                steps0 = (
+                    ("think", f"Check if {slug} is in the store."),
+                    ("load_err", slug, "no set"),
+                    ("think", f"No set for {slug}; try broader name {broader} once."),
+                    ("load_err", broader, "no set"),
+                    ("think", f"Neither {slug} nor {broader} exists; stop loading and answer honestly."),
+                )
+            else:
+                steps0 = (
+                    ("think", f"Check if {slug} is available."),
+                    ("load_err", slug, "no set"),
+                    ("think", f"No reference set for {slug}; stop loading and answer honestly."),
+                )
+        t0 = build_grounded_turn(tok, tid_miss, q0, steps0, ans0, turn_cls)
+        subkind = "turn0_miss_refuse"
+    elif u0 < 0.80:
+        # Everyday general knowledge / definition -> 1 miss (or 2 distinct misses on defs) -> STOP and answer from general knowledge!
+        slug, q0, ans0 = r.choice(_GENERAL_FALLBACK_QAS)
+        if "definition" in q0.lower() and r.random() < 0.45:
+            alt = f"dict_{slug}"
+            steps0 = (
+                ("think", f"Try loading {alt} for a definition."),
+                ("load_err", alt, "no set"),
+                ("think", f"No set for {alt}; try {slug} once."),
+                ("load_err", slug, "no set"),
+                ("think", f"Neither {alt} nor {slug} is in the store; stop loading and answer directly from general knowledge."),
+            )
+        else:
+            steps0 = (
+                ("think", f"Check if reference set {slug} is available."),
+                ("load_err", slug, "no set"),
+                ("think", f"No set for {slug}; stop retrying and answer directly from general knowledge."),
+            )
+        t0 = build_grounded_turn(tok, tid_again, q0, steps0, ans0, turn_cls)
+        subkind = "turn0_miss_fallback"
+    else:
+        # Everyday general knowledge -> 0 loads! Restraint so general questions don't over-trigger `<load>`.
+        _, q0, ans0 = r.choice(_GENERAL_FALLBACK_QAS)
+        steps0 = (("think", "I can answer this general question directly without loading a set."),) if r.random() < 0.45 else ()
+        t0 = build_grounded_turn(tok, tid_again, q0, steps0, ans0, turn_cls)
+        subkind = "turn0_direct_noload"
+
+    # Follow with a real sheet conversation on Turn 1+ so `1 <= len(c.loads) <= 2` always holds cleanly
+    rem = max_len - (1 + len(t0.toks))
+    if rem >= 96:
+        if wiki_sheets is not None and len(wiki_sheets) >= 2 and r.random() < 0.65:
+            base_c, _ = gen_wiki_grounded_conv(r, rem, chunk, tok, wiki_sheets, tid_load, tid_again, tid_miss, turn_cls, conv_cls)
+        else:
+            base_c, _ = gen_dm_compute_conv(r, rem, chunk, tok, tid_load, tid_again, tid_miss, turn_cls, conv_cls)
+        # Rebase base_c's load offsets by len(t0.toks)
+        off = len(t0.toks)
+        turns = [t0] + list(base_c.turns)
+        loads = {k: v + off for k, v in base_c.loads.items()}
+        if 1 + sum(len(t.toks) for t in turns) <= max_len and loads:
+            return conv_cls(turns, base_c.sheets, loads, tok), subkind
+
+    # Fallback if max_len was very tight: keep a normal wiki/compute conv with miss_refusal attached
+    if wiki_sheets is not None and len(wiki_sheets) >= 2:
+        return gen_wiki_grounded_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_again, tid_miss, turn_cls, conv_cls)
+    return gen_dm_compute_conv(r, max_len, chunk, tok, tid_load, tid_again, tid_miss, turn_cls, conv_cls)
+
+
+# ---------------------------------------------------------------------------
 # Data Studio live sampler helper
 # ---------------------------------------------------------------------------
 
@@ -1137,8 +1295,10 @@ def sample_dm_load_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_again
     """Sample one grounded `dM` `<load>` + `<think>` conversation across all D321 sub-families (used by Data Studio & tests)."""
     has_wiki = wiki_sheets is not None and len(wiki_sheets) >= 2
     if kind is None:
-        pool = ["wiki", "hop2", "compute"] if has_wiki else ["hop2", "compute"]
+        pool = ["wiki", "hop2", "compute", "miss_stop"] if has_wiki else ["hop2", "compute", "miss_stop"]
         kind = r.choice(pool)
+    if kind == "miss_stop":
+        return gen_turn0_miss_stop_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_again, tid_miss, turn_cls, conv_cls)
     if kind == "wiki" and has_wiki:
         return gen_wiki_grounded_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_again, tid_miss, turn_cls, conv_cls)
     if kind == "hop2":
