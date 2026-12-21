@@ -331,7 +331,7 @@ def _aim_post_pick_kernel(
 
 
 def can_triton_aim_post_pick(score: torch.Tensor) -> bool:
-    return (score.is_cuda and score.ndim == 3 and score.shape[1] == 2 and score.shape[2] <= 1024
+    return (score.is_cuda and score.ndim == 3 and score.shape[1] == 2 and score.shape[2] <= 2048
             and score.dtype in (torch.bfloat16, torch.float16, torch.float32))
 
 
@@ -378,6 +378,6 @@ def aim_post_pick_fused(
         dict(W=W, BLOCK_W=block_w, SPAN_LIM=int(span_lim),
              HAS_POS=has_pos, POS_CAP=float(pos_cap),
              HAS_VIS=has_vis, VIS_CAP=float(vis_cap),
-             HAS_SPAN=has_span, num_warps=4),
+             HAS_SPAN=has_span, num_warps=8 if block_w >= 2048 else 4),
     )
     return out_first, out_last, out_max0

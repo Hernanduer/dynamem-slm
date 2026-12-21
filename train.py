@@ -1385,6 +1385,8 @@ def main(argv=None, carried=None):
     if a.colab:
         print(f"colab preset (D218): batch_tokens={a.batch_tokens} lr={a.lr:g} swap={a.swap} workers={a.workers} compile_workers={a.compile_workers} gpu_gb={a.gpu_gb:g}", flush=True)
     assert cfg.chunk >= 16 and all(L % cfg.chunk == 0 for L in a.lens), f"--chunk ({cfg.chunk}) must divide every length in --lens ({a.lens})"
+    assert a.batch_tokens >= max(a.lens), f"--batch-tokens ({a.batch_tokens}) must be >= max(--lens) ({max(a.lens)})"
+    assert all(min(L, a.story_max) % cfg.chunk == 0 for L in a.lens), f"--chunk ({cfg.chunk}) must divide min(L, --story-max={a.story_max}) for every L in --lens ({a.lens})"
     assert cfg.retro_bind == 0 or (cfg.retro_bind > 0 and cfg.retro_bind % 8 == 0 and cfg.retro_bind <= 128), \
         f"--retro-bind ({cfg.retro_bind}) must be 0 or a multiple of 8 in [8, 128]"
     assert cfg.retro_heads >= 1, f"--retro-heads ({cfg.retro_heads}) must be >= 1"

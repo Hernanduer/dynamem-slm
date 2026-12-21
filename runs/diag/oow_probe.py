@@ -94,10 +94,19 @@ def _make_filler(rng, tok, target_toks, avoid=()):
         return f"At the end of the long {tm}, {p2} glanced back toward the quiet {pl1} and adjusted a warm {g1}."
 
     sents, n_tok = [], 0
+    fast_est = target_toks > 10000
     while n_tok < target_toks:
         s = _sent()
         sents.append(s)
-        n_tok += len(tok.enc(s + " "))
+        n_tok += (len(s.split()) + 2) if fast_est else len(tok.enc(s + " "))
+    if fast_est:
+        # Calibrate exact token length with at most 2 encodes on the full filler string
+        cur = len(tok.enc(" ".join(sents) + " "))
+        while cur < target_toks:
+            need = max(1, (target_toks - cur) // 18)
+            for _ in range(need):
+                sents.append(_sent())
+            cur = len(tok.enc(" ".join(sents) + " "))
     return " ".join(sents)
 
 
@@ -105,8 +114,9 @@ def _cap(s):
     return s[0].upper() + s[1:]
 
 
-def build_cases(tok, n_per=32, long_ctx=False):
-    """Build deterministic held-out probe cases across all 6 families and 4 (or 7 with long_ctx=True) length buckets."""
+def build_cases(tok, n_per=32, long_ctx=False, ctx32k=False):
+    """Build deterministic held-out probe cases across all 6 families and 4 (or 7 with long_ctx=True,
+    or 9 with ctx32k=True adding oow_16384 and oow_32768) length buckets."""
     old_split = tasks.SPLIT
     tasks.SPLIT = "held"
     try:
@@ -116,11 +126,16 @@ def build_cases(tok, n_per=32, long_ctx=False):
             ("oow_650", 540),
             ("oow_1050", 920),
         )
-        if long_ctx:
+        if long_ctx or ctx32k:
             buckets = buckets + (
                 ("oow_2048", 1850),
                 ("oow_4096", 3850),
                 ("oow_8192", 7850),
+            )
+        if ctx32k:
+            buckets = buckets + (
+                ("oow_16384", 15850),
+                ("oow_32768", 31850),
             )
         data = {bk: {fam: [] for fam in ("passage_fact", "story_mc", "world_state", "rules_fact", "kv_prose")} for bk, _ in buckets}
 
@@ -466,19 +481,28 @@ def main():
     ap.add_argument("--json", help="write full metrics JSON")
     ap.add_argument("--compare", help="baseline JSON to print deltas against")
     ap.add_argument("--long", action="store_true", help="also evaluate extended OOW buckets (oow_2048, oow_4096, oow_8192); default OOW_AVG unchanged")
+    ap.add_argument("--ctx32k", action="store_true", help="also evaluate 16k and 32k OOW buckets (oow_16384, oow_32768; implies --long)")
     ap.add_argument("--closed-loop", action="store_true", help="also evaluate closed-loop generation (allowing <think>...<end>) on OOW buckets")
     a = ap.parse_args()
+    if a.ctx32k:
+        a.long = True
 
     t0 = time.time()
     m = load(a.ckpt, a.device).eval()
-    data, multi_q = build_cases(m.tok, a.n, long_ctx=a.long)
+    data, multi_q = build_cases(m.tok, a.n, long_ctx=a.long, ctx32k=a.ctx32k)
     res = {"ckpt": str(a.ckpt), "n": a.n, "chunk": m.c.chunk, "buckets": {}, "multi_q": {}, "gates": {}}
 
-    bk_order = ("in_chunk", "cross_512", "oow_650", "oow_1050") + (("oow_2048", "oow_4096", "oow_8192") if a.long else ())
+    long_bks = (("oow_2048", "oow_4096", "oow_8192") if a.long else ()) + (("oow_16384", "oow_32768") if a.ctx32k else ())
+    bk_order = ("in_chunk", "cross_512", "oow_650", "oow_1050") + long_bks
     for bk in bk_order:
         res["buckets"][bk] = {}
         ov_list = (True, False) if bk in ("oow_650", "oow_1050") else (True,)
-        bs = 16 if bk in ("in_chunk", "cross_512", "oow_650", "oow_1050") else (8 if bk == "oow_2048" else (4 if bk == "oow_4096" else 2))
+        bs = (
+            16 if bk in ("in_chunk", "cross_512", "oow_650", "oow_1050") else
+            8 if bk == "oow_2048" else
+            4 if bk == "oow_4096" else
+            2 if bk == "oow_8192" else 1
+        )
         for fam in ("passage_fact", "story_mc", "world_state", "rules_fact", "kv_prose"):
             res["buckets"][bk][fam] = {}
             for ov in ov_list:
@@ -577,19 +601,18 @@ def main():
           f"avg {mq_on['avg']:5.1f}% [t1:{mq_on['t1']:.0f} t2:{mq_on['t2']:.0f} t3:{mq_on['t3']:.0f}, all3:{mq_on['all3']:.0f}%] "
           f"(off {mq_off['avg']:.1f}%, gNLL {mq_on['gnll']:.2f} vs {mq_off['gnll']:.2f})")
     if a.long:
-        for lb in ("oow_2048", "oow_4096", "oow_8192"):
+        for lb in long_bks:
             res["summary"][lb] = bk_score(lb, "ov_on")
             res["summary"][f"{lb}_gnll"] = bk_gnll(lb, "ov_on")
-        print(f"\nLONG OOW: oow_2048={res['summary']['oow_2048']:.1f}%{_d('oow_2048', res['summary']['oow_2048'])} ({res['summary']['oow_2048_gnll']:.3f}) | "
-              f"oow_4096={res['summary']['oow_4096']:.1f}%{_d('oow_4096', res['summary']['oow_4096'])} ({res['summary']['oow_4096_gnll']:.3f}) | "
-              f"oow_8192={res['summary']['oow_8192']:.1f}%{_d('oow_8192', res['summary']['oow_8192'])} ({res['summary']['oow_8192_gnll']:.3f})")
+        hdr = " | ".join(f"{lb}={res['summary'][lb]:.1f}%{_d(lb, res['summary'][lb])} ({res['summary'][f'{lb}_gnll']:.3f})" for lb in long_bks)
+        print(f"\nLONG OOW: {hdr}")
         for fam in ("passage_fact", "story_mc", "world_state", "rules_fact", "kv_prose"):
-            row = " | ".join(f"{lb}:{fmt_cell(lb):>12s}" for lb in ("oow_2048", "oow_4096", "oow_8192"))
+            row = " | ".join(f"{lb}:{fmt_cell(lb):>12s}" for lb in long_bks)
             print(f"  {fam:14s} | {row}")
 
     if a.closed_loop:
         from slm.harness import MemFS, Stream, run as run_harness
-        cl_bks = ("oow_650", "oow_1050") + (("oow_2048", "oow_8192") if a.long else ())
+        cl_bks = ("oow_650", "oow_1050") + (("oow_2048", "oow_8192") if a.long else ()) + (("oow_16384", "oow_32768") if a.ctx32k else ())
         res["closed_loop"] = {}
         print("\n=== CLOSED-LOOP OOW (allows <think>...<end>) ===")
         with torch.no_grad():
@@ -604,7 +627,7 @@ def main():
                         s.user(it["prompt"])
                         streams.append(s)
                     st = m.init_state(len(streams), a.device)
-                    run_harness(m, streams, st, overlay=True, thr=0.5, max_steps=16384, align=True, compact=True)
+                    run_harness(m, streams, st, overlay=True, thr=0.5, max_steps=40960 if a.ctx32k else 16384, align=True, compact=True)
                     ok = sum(int(m.tok.dec(s.answer, specials=False).strip() == it["answer"].strip()) for it, s in zip(cases, streams))
                     th_n = sum(int(bool(s.think_blocks)) for s in streams)
                     acc = 100.0 * ok / len(cases)

@@ -407,6 +407,9 @@ def analyze_activations(model, dev, prose_idx, reason_idx):
             bs = 8
             for i in range(0, min(idx_all.shape[0], 32), bs):
                 x = idx_all[i:i + bs].to(dev)
+                rem = x.shape[1] % model.c.chunk
+                if rem:
+                    x = F.pad(x, (0, model.c.chunk - rem), value=PAD)
                 model(x, overlay=True)
         finally:
             for h in hooks:
@@ -483,8 +486,14 @@ def eval_nll_and_passes(model, dev, idx_all, mask_all=None, overlay=True, max_lo
     try:
         for i in range(0, idx_all.shape[0], bs):
             x = idx_all[i:i + bs].to(dev)
-            count = torch.zeros_like(x, dtype=torch.long)
-            logits, _ = model(x, overlay=overlay, thr=thr, count=count)
+            T_orig = x.shape[1]
+            rem = T_orig % model.c.chunk
+            x_in = F.pad(x, (0, model.c.chunk - rem), value=PAD) if rem else x
+            count = torch.zeros_like(x_in, dtype=torch.long)
+            logits, _ = model(x_in, overlay=overlay, thr=thr, count=count)
+            if rem:
+                logits = logits[:, :T_orig]
+                count = count[:, :T_orig]
             tgt = x[:, 1:]
             lg = logits[:, :-1].float()
             if mask_think:
@@ -984,7 +993,8 @@ def main():
     corp = Corpus(a.valid_file)
     (p512_conv, _, _), chars_512 = fixed_stories(corp, 256, 512, c.chunk, m.tok)
     prose_512_idx, prose_512_mask = p512_conv[:, 0].long(), p512_conv[:, 1].bool()
-    (p2048_conv, _, _), _ = fixed_stories(corp, 32, 2048, c.chunk, m.tok)
+    oow_len = max(2048, 3 * c.chunk)
+    (p2048_conv, _, _), _ = fixed_stories(corp, 32 if oow_len <= 2048 else 16, oow_len, c.chunk, m.tok)
     prose_2048_idx, prose_2048_mask = p2048_conv[:, 0].long(), p2048_conv[:, 1].bool()
     reason_idx, reason_mask = build_reasoning_batches(m, n_convs=24, seq_len=1024, seed=20261210)
 

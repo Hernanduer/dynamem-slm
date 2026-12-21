@@ -204,7 +204,77 @@ def _get_doc_mask_kernel():
                 fqt_pos = tl.where(full_t, fqt_cs - 1, fqt_cnt[:, None] + (kb - fqt_cs))
                 tl.store(fq_idx_ptr + row_base_idx + qb * NB + fqt_pos, kb.to(tl.int32), mask=valid_2d)
 
-            _DOC_MASK_KERNEL = (triton, _doc_block_mask_kernel)
+            @triton.jit
+            def _doc_block_mask_tiled_kernel(
+                doc_ptr,
+                kv_num_ptr, kv_idx_ptr, fkv_num_ptr, fkv_idx_ptr,
+                q_num_ptr, q_idx_ptr, fq_num_ptr, fq_idx_ptr,
+                stride_db,
+                NB: tl.constexpr, CB: tl.constexpr, BS: tl.constexpr,
+                NB_PAD: tl.constexpr, BLOCK_Q: tl.constexpr,
+            ):
+                b = tl.program_id(0)
+                pid_q = tl.program_id(1)
+                k_offs = tl.arange(0, NB_PAD)
+                k_m = k_offs < NB
+                q_offs = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q)
+                q_m = q_offs < NB
+                d_base = doc_ptr + b * stride_db
+                d_lo_k = tl.load(d_base + k_offs * BS, mask=k_m, other=0)
+                d_hi_k = tl.load(d_base + k_offs * BS + (BS - 1), mask=k_m, other=0)
+                d_lo_q = tl.load(d_base + q_offs * BS, mask=q_m, other=0)
+                d_hi_q = tl.load(d_base + q_offs * BS + (BS - 1), mask=q_m, other=0)
+                single_k = (d_lo_k == d_hi_k)
+                single_q = (d_lo_q == d_hi_q)
+
+                qb = q_offs[:, None]
+                kb = k_offs[None, :]
+                valid_2d = q_m[:, None] & k_m[None, :]
+                same_single = single_q[:, None] & single_k[None, :] & (d_lo_q[:, None] == d_lo_k[None, :])
+                overlap = (d_hi_k[None, :] >= d_lo_q[:, None]) & (d_lo_k[None, :] <= d_hi_q[:, None])
+
+                row_base_num = b * NB
+                row_base_idx = b * NB * NB
+
+                # Forward (query rows qb, key cols kb)
+                win = valid_2d & (kb <= qb) & ((kb // CB) >= (qb // CB) - 1)
+                full_m = (kb < qb) & win & same_single
+                part_m = win & overlap & (~full_m)
+
+                p_i = part_m.to(tl.int32)
+                p_cnt = tl.sum(p_i, axis=1)
+                tl.store(kv_num_ptr + row_base_num + q_offs, p_cnt, mask=q_m)
+                p_cs = tl.cumsum(p_i, axis=1)
+                p_pos = tl.where(part_m, p_cs - 1, p_cnt[:, None] + (kb - p_cs))
+                tl.store(kv_idx_ptr + row_base_idx + qb * NB + p_pos, kb.to(tl.int32), mask=valid_2d)
+
+                f_i = full_m.to(tl.int32)
+                f_cnt = tl.sum(f_i, axis=1)
+                tl.store(fkv_num_ptr + row_base_num + q_offs, f_cnt, mask=q_m)
+                f_cs = tl.cumsum(f_i, axis=1)
+                f_pos = tl.where(full_m, f_cs - 1, f_cnt[:, None] + (kb - f_cs))
+                tl.store(fkv_idx_ptr + row_base_idx + qb * NB + f_pos, kb.to(tl.int32), mask=valid_2d)
+
+                # Transpose (key rows kb_r = qb, query cols qb_c = kb; same_single & overlap are symmetric)
+                win_t = valid_2d & (qb <= kb) & ((qb // CB) >= (kb // CB) - 1)
+                full_t = (qb < kb) & win_t & same_single
+                part_t = win_t & overlap & (~full_t)
+
+                qt_i = part_t.to(tl.int32)
+                qt_cnt = tl.sum(qt_i, axis=1)
+                tl.store(q_num_ptr + row_base_num + q_offs, qt_cnt, mask=q_m)
+                qt_cs = tl.cumsum(qt_i, axis=1)
+                qt_pos = tl.where(part_t, qt_cs - 1, qt_cnt[:, None] + (kb - qt_cs))
+                tl.store(q_idx_ptr + row_base_idx + qb * NB + qt_pos, kb.to(tl.int32), mask=valid_2d)
+
+                fqt_i = full_t.to(tl.int32)
+                fqt_cnt = tl.sum(fqt_i, axis=1)
+                tl.store(fq_num_ptr + row_base_num + q_offs, fqt_cnt, mask=q_m)
+                fqt_cs = tl.cumsum(fqt_i, axis=1)
+                fqt_pos = tl.where(full_t, fqt_cs - 1, fqt_cnt[:, None] + (kb - fqt_cs))
+                tl.store(fq_idx_ptr + row_base_idx + qb * NB + fqt_pos, kb.to(tl.int32), mask=valid_2d)
+
+            _DOC_MASK_KERNEL = (triton, _doc_block_mask_kernel, _doc_block_mask_tiled_kernel)
         except Exception:
             _DOC_MASK_KERNEL = False
     return _DOC_MASK_KERNEL or None
@@ -223,9 +293,9 @@ def block_mask_2chunk_doc(doc_id: torch.Tensor, C: int):
     BS = 128
     NB = T // BS
     cb = C // BS
-    dk = _get_doc_mask_kernel() if (NB <= 64 and not torch.compiler.is_compiling()) else None
+    dk = _get_doc_mask_kernel() if (NB <= 256 and not torch.compiler.is_compiling()) else None
     if dk is not None:
-        triton_mod, kern = dk
+        triton_mod, kern, kern_tiled = dk
         nb_pad = max(16, triton_mod.next_power_of_2(NB))
         dev = doc_i32.device
         kv_num = torch.empty((B, 1, NB), dtype=torch.int32, device=dev)
@@ -236,10 +306,17 @@ def block_mask_2chunk_doc(doc_id: torch.Tensor, C: int):
         q_idx = torch.empty((B, 1, NB, NB), dtype=torch.int32, device=dev)
         fq_num = torch.empty((B, 1, NB), dtype=torch.int32, device=dev)
         fq_idx = torch.empty((B, 1, NB, NB), dtype=torch.int32, device=dev)
-        kern[(B,)](
-            doc_i32, kv_num, kv_idx, fkv_num, fkv_idx, q_num, q_idx, fq_num, fq_idx,
-            doc_i32.stride(0), NB=NB, CB=cb, BS=BS, NB_PAD=nb_pad, num_warps=4,
-        )
+        if NB <= 64:
+            kern[(B,)](
+                doc_i32, kv_num, kv_idx, fkv_num, fkv_idx, q_num, q_idx, fq_num, fq_idx,
+                doc_i32.stride(0), NB=NB, CB=cb, BS=BS, NB_PAD=nb_pad, num_warps=4,
+            )
+        else:
+            block_q = 16
+            kern_tiled[(B, triton_mod.cdiv(NB, block_q))](
+                doc_i32, kv_num, kv_idx, fkv_num, fkv_idx, q_num, q_idx, fq_num, fq_idx,
+                doc_i32.stride(0), NB=NB, CB=cb, BS=BS, NB_PAD=nb_pad, BLOCK_Q=block_q, num_warps=4,
+            )
         bm = (kv_num, kv_idx, fkv_num, fkv_idx, q_num, q_idx, fq_num, fq_idx, doc_i32)
     else:
         d_blk = doc_i32.view(B, NB, BS)

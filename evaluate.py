@@ -21,7 +21,7 @@ from slm.harness import MemFS, Stream, run
 from slm.model import load
 import slm.tasks as tasks
 from slm.tasks import KINDS, TASKS, TRAIN, V2_NAMES, boosted, pack_sheets, task_name, unpack
-from slm.tok import END, THINK
+from slm.tok import END, PAD, THINK
 
 ONE_LOOP, ALL_LOOPS = 0.0, 1.0  # halt thresholds that always / never fire
 NAMES = [t[0] for t in TASKS]
@@ -167,7 +167,14 @@ def spoken(model, idx, mask, block=8192, **kw):
     what `forward` reports). Whole logits are (B, T, V) in 32 bits, 1.1 GB for a batch of 32,768 tokens and 8,464 words, and
     as much again for whatever is taken of them, on a CPU that scores beside other work; the positions to produce are
     a sixth of a batch of tasks. (18 November: a review, docs/reviews/2026-11-18-model-performance-opus.md, C6.)"""
-    states, info = model(idx, head=False, **kw)
+    T, C = idx.shape[1], model.c.chunk
+    rem = T % C
+    if rem and kw.get("thoughts") is None and kw.get("points") is None:
+        idx_in = torch.nn.functional.pad(idx, (0, C - rem), value=PAD)
+        states, info = model(idx_in, head=False, **kw)
+        states = states[:, :T]
+    else:
+        states, info = model(idx, head=False, **kw)
     at = (mask[:, 1:] > 0).nonzero()
     ob = info.get("out_bias")
     blocks = (torch.nn.functional.linear(states[b, t], info["table"], ob) for b, t in zip(at[:, 0].split(block), at[:, 1].split(block)))
@@ -180,7 +187,7 @@ def text_loss(model, data, thr=0.5):
     exact match means nothing), and how many tokens that was."""
     dev = next(model.parameters()).device
     conv, sheets, load_at = data
-    total, count, batch = 0.0, 0, max(1, 32768 // conv.shape[-1])
+    total, count, batch = 0.0, 0, max(1, 32768 // max(conv.shape[-1], model.c.chunk))
     for s in range(0, len(conv), batch):
         idx, mask = conv[s:s + batch, :2].to(dev).long().unbind(1)
         at, blocks, _ = spoken(model, idx, mask, thr=thr)

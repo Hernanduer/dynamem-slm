@@ -1,0 +1,13 @@
+{
+  "_comment": "32k effective-context extension overlay (stack on top of configs/train.json via --config configs/train.json --config configs/train_ctx32k.json). Doubles KV chunk/window (512->1024, 2*C=2048), doubles dM & lex_ent (16384 / 8192), widens batch_tokens to 32768 so L=32768 runs B=1, and trains on unclipped 6k-38k mix22 long-context corpus.",
+  "stories": "data/mix/mix22-longctx-anneal.json",
+  "chunk": 1024,
+  "expand": 16384,
+  "lex_ent": 8192,
+  "lens": [4096, 8192, 16384, 32768],
+  "story_max": 32768,
+  "batch_tokens": 32768,
+  "grad_accum": 2,
+  "p_story": 0.52,
+  "doc_mask": true
+}

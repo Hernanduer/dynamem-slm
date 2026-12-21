@@ -38,6 +38,7 @@ class Batches(IterableDataset):
 
     def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0, p_oov_task=0.0, story_max=4096, think_story=0.0, doc_mask=False):
         self.seed, self.tokens, self.lens, self.chunk, self.tok, self.scan, self.start = seed, tokens, lens, chunk, tok, scan, start
+        assert self.tokens >= max(self.lens), f"batch tokens ({self.tokens}) must be >= max(lens) ({max(self.lens)})"
         self.story_max = int(story_max)
         self.think_story = float(think_story)
         self.doc_mask = bool(doc_mask)
@@ -76,12 +77,12 @@ class Batches(IterableDataset):
                 n = min(n, self.story_max)  # allow long multi-turn/article open-text sequences without clipping at 1024
                 convs = [story_conv(r, self.stories, n, self.tok, think_story=self.think_story) for _ in range(self.tokens // n)]
             elif u < p_st + p_sh:
-                n = min(n, 512)  # cleared-context fact-sheet recall: S <= 2, pass-0 write_sets
+                n = min(n, max(512, self.chunk))  # cleared-context fact-sheet recall: S <= 2, pass-0 write_sets
                 convs = [tasks.sheet_conv(r, n, self.chunk, self.tok, self.wiki_sheets) for _ in range(self.tokens // n)]
             elif (self.p_oov_task > 0 and (self.stage2 is None or second)
                   and self.wiki_sheets is not None and len(getattr(self.wiki_sheets, "oov_defs", ())) >= 40
                   and r.random() < self.p_oov_task):
-                n = min(n, 1024)  # D231 Phase 2: byte-spelled OOV-in-task recall-then-solve reasoning with <load>def_x_y<end> + thoughts
+                n = min(n, max(1024, self.chunk))  # D231 Phase 2: byte-spelled OOV-in-task recall-then-solve reasoning with <load>def_x_y<end> + thoughts
                 convs = [tasks.oov_task_conv(r, n, self.chunk, self.tok, self.wiki_sheets.oov_defs) for _ in range(self.tokens // n)]
             else:
                 w_mix = torch.maximum(self.mix, self.stage2_min) if (second and self.stage2_min is not None) else self.mix
@@ -131,8 +132,8 @@ class Scan:
 
 def most_sheets(max_len):
     """The most sheets a conversation of this length can load: its world's library has at most
-    this many entries (`slm.tasks.conversation`)."""
-    return max(2, max_len // 256)
+    this many entries (`slm.tasks.conversation`). Capped at 32 so 16k/32k sequences never allocate huge empty sheet tensors."""
+    return min(32, max(2, max_len // 256))
 
 
 def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0, p_oov_task=0.0, story_max=4096, think_story=0.0, doc_mask=False):
@@ -233,6 +234,6 @@ def as_tensor(convs, max_len, chunk, sheets=1):
 def fixed_stories(corpus, n, max_len, chunk, tok, seed="eval"):
     """The same n rows of stories every time, as `as_tensor` packs them, and how many characters
     of story text the model has to produce in them."""
-    convs = [story_conv(random.Random(f"{seed}-{i}"), corpus, max_len, tok) for i in range(n)]
+    convs = [story_conv(random.Random(f"{seed}-{i}"), corpus, max_len, tok, whole_docs=False) for i in range(n)]
     chars = sum(len(tok.dec([t for t, m in zip(turn.toks, turn.mask) if m], specials=False)) for c in convs for turn in c.turns)
     return as_tensor(convs, max_len, chunk), chars

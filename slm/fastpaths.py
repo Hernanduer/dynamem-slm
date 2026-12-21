@@ -122,8 +122,8 @@ def describe_config(model) -> str:
     tk = smem._topk_kernels() if smem.TRITON else None
     k_top = c.active + 1
     fp32_topk = (
-        f"tiled(block={min(smem.TOP_BLOCK, 2048)},K={c.expand},k={k_top})"
-        if (tk is not None and smem.TOP_BLOCK > 0 and k_top <= 64 and c.expand >= 4096)
+        f"tiled(block={min(smem.TOP_BLOCK, max(512, (2048 * 8192) // max(c.expand, 8192)))},K={c.expand},k={k_top})"
+        if (tk is not None and smem.TOP_BLOCK > 0 and k_top <= 64 and c.expand in (8192, 16384, 32768))
         else "untiled/torch"
     )
     cg_mode = (

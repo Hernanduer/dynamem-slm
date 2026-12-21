@@ -114,10 +114,12 @@ class _Top(torch.autograd.Function):
         tk = _TOPK_KERNELS if (q.is_cuda and TRITON) else None
         tb = TOP_BLOCK
         if tb > 0 and tk and tk.can_triton_top_tiled(q, R, k):
-            blk = min(tb, 2048) if R.shape[0] >= 8192 else tb
+            K_r = int(R.shape[0])
+            blk = min(tb, max(512, (4096 * 4096) // max(K_r, 4096)))
             top, idx = tk.top_tiled_bf16(q, R, k, blk)
         elif tb > 0 and tk and tk.can_triton_top_tiled_fp32(q, R, k):
-            blk = min(tb, 2048)
+            K_r = int(R.shape[0])
+            blk = min(tb, max(512, (2048 * 8192) // max(K_r, 8192)))
             top, idx = tk.top_tiled_fp32(q, R, k, blk)
             from . import fastpaths as _fp
             if _fp._ACTIVE is not None and not torch.compiler.is_compiling():
@@ -612,7 +614,7 @@ class Overlay(nn.Module):
         from the frozen copies did with `--fast-crowd`; scoring keeps the table, so that no
         score of an earlier checkpoint moves by a rounding."""
         N, C, A = idx.shape
-        if self.fast_crowd:
+        if self.fast_crowd or (N * len(self.R) * C > (1 << 26)):
             flat, w = idx.flatten(1).long(), wide(val)
             bins = w.new_zeros(N, len(self.R)).scatter_add(1, flat, (w * wide(g)).flatten(1))
             return (bins.gather(1, flat).view(N, C, A) * w).sum(-1, keepdim=True).clamp(min=1.0)

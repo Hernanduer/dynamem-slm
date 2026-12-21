@@ -468,69 +468,213 @@ def chat_turns(r, corpus, max_toks, tok, max_turns=3, think_story=0.0):
     return []
 
 
-def story_conv(r, corpus, max_len, tok, think_story=0.0):
-    """Open text as turns, filling max_len tokens. Prose (`story`, `page`, `lesson`, `lines`) keeps prefix
-    truncation where room ends; scored QA/chat/code (`qa`, `ask`, `talk`, `code`) packs complete turns so
-    prompts and gold replies are not silently clipped mid-turn once at least one turn fits.
+def _encode_doc_turns(r, text, how, pname, tok, think_story):
+    """Encode all `(user, asst)` turns of one corpus document into unclipped turn tuples."""
+    is_qa = how in ("qa", "ask", "talk", "code")
+    raw_turns = []
+    for prompt, ans in pairs(r, text, how, tok):
+        head = [USER] + tok.enc(prompt) + [ASST]
+        tail, tail_mask, final_ans, t_loads, t_sheets = _encode_reply(r, pname, ans, tok, think_story, allow_loads=True)
+        raw_turns.append((prompt, final_ans, head, tail, tail_mask, t_loads, t_sheets))
+    return raw_turns, is_qa
+
+
+def _fit_doc_to_cap(raw_turns, is_qa, cap, max_sheets):
+    """Fit one encoded document into at most `cap` tokens and `max_sheets` sheets.
+    Preserves whole turns for QA/code/load docs (prefix-clipping only when turn 0 alone exceeds `cap`);
+    prefix-clips prose only when the doc itself exceeds `cap`."""
+    out_turns, sh_map, used = [], {}, 0
+    for prompt, final_ans, head, tail, tail_mask, t_loads, t_sheets in raw_turns:
+        room = cap - used
+        if room <= 8:
+            break
+        new_keys = [k for k in t_sheets if k not in sh_map]
+        if len(sh_map) + len(new_keys) > max_sheets:
+            if out_turns:
+                break
+            continue
+        full = head + tail
+        full_mask = [0] * len(head) + tail_mask
+        if (is_qa or t_loads) and len(full) > room:
+            if out_turns:
+                break
+            if len(head) >= room:
+                break
+            if t_loads:
+                # Keep only load directives strictly inside the kept prefix
+                toks = full[:room]
+                m_tok = full_mask[:len(toks)]
+            else:
+                toks = full[:room]
+                m_tok = full_mask[:len(toks)]
+        else:
+            toks = full[:room]
+            m_tok = full_mask[:len(toks)]
+        kept_loads = []
+        turn_sh = {}
+        for h_ld, off_ld in t_loads:
+            abs_off = len(head) + off_ld
+            if abs_off + 1 < len(toks) and h_ld in t_sheets:
+                kept_loads.append((h_ld, abs_off))
+                if h_ld not in sh_map:
+                    sh_map[h_ld] = t_sheets[h_ld]
+                    turn_sh[h_ld] = t_sheets[h_ld]
+        out_turns.append((prompt, final_ans, toks, m_tok, kept_loads, turn_sh))
+        used += len(toks)
+    return out_turns, sh_map, used
+
+
+def story_conv(r, corpus, max_len, tok, think_story=0.0, whole_docs=True):
+    """Open text as turns, filling max_len tokens.
+    When `whole_docs=True` (training default), uses renewal-unbiased whole-doc packing: documents that fit
+    in `max_len - 1` are never mid-row prefix-clipped or length-biased dropped; on the first overflow of a
+    row's remaining `room`, the overflowing doc is promoted whole to slot 0 with exact probability `room / eff_len`
+    (repacking earlier short docs around it) or skipped to finish filling the gap with shorter docs.
+    When `whole_docs=False` (used by `fixed_stories` for apples-to-apples held bpc), keeps legacy prefix packing.
     Also parses inline `<|load|>slug<|res|>...<|/res|><|sheet|>...<|/sheet|>` directives into real `dM` sheets."""
-    turns, sheets, loads, n = [], {}, {}, 1
-    max_sheets = max(2, max_len // 256)
-    misses, fallback, doc_idx = 0, None, 0
-    while n < max_len - 8 and misses < 16:
+    max_sheets = min(32, max(2, max_len // 256))
+    if not whole_docs:
+        turns, sheets, loads, n = [], {}, {}, 1
+        misses, fallback, doc_idx = 0, None, 0
+        while n < max_len - 8 and misses < 16:
+            text = ""
+            while not text:
+                i = pick(r, corpus)
+                text = corpus[i]
+            how = given(corpus, i)
+            pname = part_name(corpus, i)
+            is_qa = how in ("qa", "ask", "talk", "code")
+            added = False
+            for prompt, ans in pairs(r, text, how, tok):
+                if n >= max_len - 8:
+                    break
+                head = [USER] + tok.enc(prompt) + [ASST]
+                tail, tail_mask, final_ans, t_loads, t_sheets = _encode_reply(r, pname, ans, tok, think_story, allow_loads=True)
+                new_keys = [k for k in t_sheets if k not in sheets]
+                if len(sheets) + len(new_keys) > max_sheets:
+                    if turns:
+                        break
+                    continue
+                full = head + tail
+                full_mask = [0] * len(head) + tail_mask
+                room = max_len - n
+                if (is_qa or t_loads) and len(full) > room:
+                    if turns:
+                        break
+                    if fallback is None and not t_loads:
+                        fallback = (prompt, final_ans, head, tail, tail_mask)
+                    if len(head) >= room or misses < 6:
+                        break
+                toks = full[:room]
+                m_tok = full_mask[:len(toks)]
+                kept_loads = []
+                for h_ld, off_ld in t_loads:
+                    abs_off = len(head) + off_ld
+                    if abs_off + 1 < len(toks) and h_ld in t_sheets:
+                        kept_loads.append((h_ld, abs_off))
+                        if h_ld not in loads:
+                            sheets[h_ld] = t_sheets[h_ld]
+                            loads[h_ld] = n + abs_off
+                turns.append(Turn(STORY, prompt, final_ans, toks, m_tok, {}, {}, kept_loads, doc=doc_idx))
+                n += len(toks)
+                added = True
+            if added:
+                doc_idx += 1
+                misses = 0
+            else:
+                misses += 1
+                if turns and misses >= 4:
+                    break
+        if not turns and fallback is not None:
+            prompt, ans, head, tail, tail_mask = fallback
+            toks = (head + tail)[:max_len - 1]
+            m_tok = ([0] * len(head) + tail_mask)[:len(toks)]
+            turns.append(Turn(STORY, prompt, ans, toks, m_tok, {}, {}, [], doc=0))
+        return Conv(turns, sheets, loads, tok)
+
+    cap = max_len - 1
+    docs = []          # list of (doc_turns, sh_map, doc_len)
+    used_sheets = {}   # slug -> sheet_text across currently kept docs
+    used = 0
+    misses = 0
+    promoted = False
+    while used < cap - 8 and misses < 12:
         text = ""
         while not text:
             i = pick(r, corpus)
             text = corpus[i]
         how = given(corpus, i)
         pname = part_name(corpus, i)
-        is_qa = how in ("qa", "ask", "talk", "code")
-        added = False
-        for prompt, ans in pairs(r, text, how, tok):
-            if n >= max_len - 8:
+        raw_turns, is_qa = _encode_doc_turns(r, text, how, pname, tok, think_story)
+        if not raw_turns:
+            misses += 1
+            continue
+        raw_len = sum(len(h) + len(tl) for _, _, h, tl, _, _, _ in raw_turns)
+        room = cap - used
+        if raw_len <= room:
+            d_turns, d_sh, d_len = _fit_doc_to_cap(raw_turns, is_qa, room, max_sheets)
+            new_keys = [k for k in d_sh if k not in used_sheets]
+            if d_turns and len(used_sheets) + len(new_keys) <= max_sheets:
+                docs.append((d_turns, d_sh, d_len))
+                used_sheets.update(d_sh)
+                used += d_len
+                misses = 0
+                continue
+            misses += 1
+            if docs and misses >= 6:
                 break
-            head = [USER] + tok.enc(prompt) + [ASST]
-            tail, tail_mask, final_ans, t_loads, t_sheets = _encode_reply(r, pname, ans, tok, think_story, allow_loads=True)
-            # Respect batch sheet slot budget (`most_sheets(max_len)`) and avoid duplicate slug key overwrites
-            new_keys = [k for k in t_sheets if k not in sheets]
-            if len(sheets) + len(new_keys) > max_sheets:
-                if turns:
+            continue
+
+        # Overflow: either empty row (must fit up to `cap`), or renewal-unbiased whole-doc promotion
+        if not docs:
+            d_turns, d_sh, d_len = _fit_doc_to_cap(raw_turns, is_qa, cap, max_sheets)
+            if d_turns:
+                docs.append((d_turns, d_sh, d_len))
+                used_sheets.update(d_sh)
+                used += d_len
+                misses = 0
+                continue
+            misses += 1
+            continue
+
+        eff_len = min(raw_len, cap)
+        if not promoted and r.random() < (room / float(eff_len)):
+            d_turns, d_sh, d_len = _fit_doc_to_cap(raw_turns, is_qa, cap, max_sheets)
+            if d_turns and len(d_sh) <= max_sheets:
+                promoted = True
+                new_docs = [(d_turns, d_sh, d_len)]
+                new_sh = dict(d_sh)
+                new_used = d_len
+                for old_t, old_sh, old_l in docs:
+                    if new_used + old_l > cap:
+                        continue
+                    extra_k = [k for k in old_sh if k not in new_sh]
+                    if len(new_sh) + len(extra_k) > max_sheets:
+                        continue
+                    new_docs.append((old_t, old_sh, old_l))
+                    new_sh.update(old_sh)
+                    new_used += old_l
+                docs, used_sheets, used = new_docs, new_sh, new_used
+                misses = 0
+                if cap - used < 64:
                     break
                 continue
-            full = head + tail
-            full_mask = [0] * len(head) + tail_mask
-            room = max_len - n
-            if (is_qa or t_loads) and len(full) > room:
-                if turns:
-                    break
-                if fallback is None and not t_loads:
-                    fallback = (prompt, final_ans, head, tail, tail_mask)
-                if len(head) >= room or misses < 6:
-                    break
-            toks = full[:room]
-            m_tok = full_mask[:len(toks)]
-            kept_loads = []
-            for h_ld, off_ld in t_loads:
-                abs_off = len(head) + off_ld
-                if abs_off + 1 < len(toks) and h_ld in t_sheets:
-                    kept_loads.append((h_ld, abs_off))
-                    if h_ld not in loads:
-                        sheets[h_ld] = t_sheets[h_ld]
-                        loads[h_ld] = n + abs_off
-            turns.append(Turn(STORY, prompt, final_ans, toks, m_tok, {}, {}, kept_loads, doc=doc_idx))
+        misses += 1
+        if misses >= 6:
+            break
+
+    # Flatten finalized docs into Turn list with exact doc IDs and absolute dM load offsets
+    turns, sheets, loads, n = [], {}, {}, 1
+    for doc_idx, (d_turns, _d_sh, _d_len) in enumerate(docs):
+        for prompt, final_ans, toks, m_tok, kept_loads, turn_sh in d_turns:
+            turn_loads_clean = []
+            for h_ld, abs_off in kept_loads:
+                if h_ld in turn_sh and h_ld not in loads:
+                    sheets[h_ld] = turn_sh[h_ld]
+                    loads[h_ld] = n + abs_off
+                    turn_loads_clean.append((h_ld, abs_off))
+            turns.append(Turn(STORY, prompt, final_ans, toks, m_tok, {}, {}, turn_loads_clean, doc=doc_idx))
             n += len(toks)
-            added = True
-        if added:
-            doc_idx += 1
-            misses = 0
-        else:
-            misses += 1
-            if turns and misses >= 4:
-                break
-    if not turns and fallback is not None:
-        prompt, ans, head, tail, tail_mask = fallback
-        toks = (head + tail)[:max_len - 1]
-        m_tok = ([0] * len(head) + tail_mask)[:len(toks)]
-        turns.append(Turn(STORY, prompt, ans, toks, m_tok, {}, {}, [], doc=0))
     return Conv(turns, sheets, loads, tok)
 
 

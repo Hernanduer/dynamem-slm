@@ -4859,24 +4859,52 @@ def _oow_pad_budget(w, core_toks, allow_oow=True, oow_prob=0.68):
     inwin_max = min((c_start + 2) * chunk - pos - 36, w.left - 36)
     c_ev = (pos + core_toks + 1) // chunk
     oow_min = (c_ev + 2) * chunk - pos + 20
-    # Throughput-preserving multi-scale OOW budget: compact <=780 on L=1024; on L>=2048 keep 65% standard
-    # (<=1040 for chunk<=256, scaled to 3*chunk+64 for chunk>=512 so oow_min=(c_ev+2)*chunk-pos+20 is feasible!)
-    # plus 25% medium (<=2400) and 10% ultra-long (<=6400). Bit-exact unchanged for chunk in {128, 256}.
+    # Throughput-preserving multi-scale OOW budget: bit-exact unchanged for chunk in {128, 256} (w.left <= 8192);
+    # scales cleanly for chunk >= 512 (incl. chunk=1024) and 16k/32k sequences (mega-long 6.4k..28k OOW spans).
     std_big = max(1040, 3 * chunk + 64)
     std_sm = max(780, 2 * chunk + 256)
     hi_std = min(std_big if w.left >= std_big + 160 else std_sm, w.left - 84)
     if allow_oow and hi_std >= oow_min and r.random() < oow_prob:
-        u_len = r.random() if w.left >= 1600 else 1.0
-        if u_len < 0.10 and w.left >= 2800:
-            lo_u = max(oow_min, 2200)
-            hi_u = min(6400, w.left - 84)
-            target = r.randint(lo_u, max(lo_u, hi_u))
-            return True, max(0, target - core_toks), min(target + 100, w.left - 64)
-        if u_len < 0.35 and w.left >= max(1600, std_big + 200):
-            lo_m = max(oow_min, std_big)
-            hi_m = min(2400, w.left - 84)
-            target = r.randint(lo_m, max(lo_m, hi_m))
-            return True, max(0, target - core_toks), min(target + 100, w.left - 64)
+        if chunk <= 256 and w.left <= 8192:
+            u_len = r.random() if w.left >= 1600 else 1.0
+            if u_len < 0.10 and w.left >= 2800:
+                lo_u = max(oow_min, 2200)
+                hi_u = min(6400, w.left - 84)
+                target = r.randint(lo_u, max(lo_u, hi_u))
+                return True, max(0, target - core_toks), min(target + 100, w.left - 64)
+            if u_len < 0.35 and w.left >= max(1600, std_big + 200):
+                lo_m = max(oow_min, std_big)
+                hi_m = min(2400, w.left - 84)
+                target = r.randint(lo_m, max(lo_m, hi_m))
+                return True, max(0, target - core_toks), min(target + 100, w.left - 64)
+        else:
+            u_len = r.random() if w.left >= max(1600, std_big + 320) else 1.0
+            # Dedicated 14k..28k OOW tier for 32k context rows
+            if u_len < 0.20 and w.left >= 18000:
+                lo_32 = max(oow_min, 14000)
+                hi_32 = min(28000, w.left - 256)
+                target = r.randint(lo_32, max(lo_32, hi_32))
+                return True, max(0, target - core_toks), min(target + 160, w.left - 64)
+            # Mega-long 6.4k..15.5k OOW tier for 16k/32k context rows
+            if u_len < 0.36 and w.left >= 10000:
+                lo_x = max(oow_min, 6400)
+                hi_x = min(15500, w.left - 256)
+                target = r.randint(lo_x, max(lo_x, hi_x))
+                return True, max(0, target - core_toks), min(target + 160, w.left - 64)
+            # Ultra-long tier (scales cleanly above std_big for chunk=512 and chunk=1024)
+            ultra_p = 0.50 if w.left >= 10000 else 0.16
+            if u_len < ultra_p and w.left >= max(2800, std_big + 1024):
+                lo_u = max(oow_min, max(2200, std_big + 512))
+                hi_u = min(max(6400, 8 * chunk), w.left - 128)
+                target = r.randint(lo_u, max(lo_u, hi_u))
+                return True, max(0, target - core_toks), min(target + 128, w.left - 64)
+            # Medium tier (always strictly >= std_big, fixing chunk=1024 inversion where std_big=3136 > 2400)
+            med_p = 0.62 if w.left >= 10000 else 0.45
+            if u_len < med_p and w.left >= max(1600, std_big + 400):
+                lo_m = max(oow_min, std_big)
+                hi_m = min(max(2560, 5 * chunk), w.left - 96)
+                target = r.randint(lo_m, max(lo_m, hi_m))
+                return True, max(0, target - core_toks), min(target + 112, w.left - 64)
         cap_extra = (2 * chunk) if (w.left >= std_big + 160 and r.random() < 0.42) else chunk
         extra = r.randint(0, min(cap_extra, max(0, hi_std - oow_min)))
         target = min(hi_std, oow_min + extra)
@@ -4954,8 +4982,12 @@ def _wrap_long_sents(w, core_sents, q_toks_est=24, avoid=(), allow_oow=True, oow
         sents.extend(_oow_filler_sents(r, tok, post_fill_target, avoid))
     # Trim any trailing overshoot so callers stay strictly inside `max_prompt` (and `inwin_max` when `not want_oow`)
     cap_body = (inwin_max if not want_oow else max_prompt) - q_toks_est - 12
-    while len(sents) > n_base and len(tok.enc(" ".join(sents) + " ")) > cap_body:
-        sents.pop()
+    while len(sents) > n_base:
+        cur_len = len(tok.enc(" ".join(sents) + " "))
+        if cur_len <= cap_body:
+            break
+        drop = max(1, (cur_len - cap_body) // 24)
+        del sents[max(n_base, len(sents) - drop):]
     return sents, core_map, want_oow, (max(ROOM, inwin_max) if not want_oow else max_prompt)
 
 
@@ -14953,13 +14985,13 @@ def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, fo
     had learned the turn, not the chunk. Recalls of a fact in the same chunk: 12% before, 25% with the next turn,
     39% with both (exp-data-e, 4,000 steps): moving, NOT closed; a fact never told is answered from view more
     often in conversations of nothing but remember and recall (97% -> 71% right)."""
-    w, turns, n, misses, last = World(r, r.randint(0, max(2, max_len // 256)), tok, varied_body=varied_body), [], 1, 0, None
+    w, turns, n, misses, last = World(r, r.randint(0, min(32, max(2, max_len // 256))), tok, varied_body=varied_body), [], 1, 0, None
     loads, dead, told = {}, 0, None
     w.training = bool(narrow or near)  # what training alone passes (`slm.data.Batches`): a test's conversations are drawn as they were (`t_bool`)
     w.prose_cmp = float(prose_cmp)
     w.varied_body = float(varied_body)
     w.long_oow = float(long_oow)
-    w.long_budget = 0 if not long_oow else (1 if max_len <= 2048 else 2)
+    w.long_budget = 0 if not long_oow else (1 if max_len <= 2048 else (2 if max_len <= 8192 else 3))
     want_mix = stories is not None and mix_chat > 0 and r.random() < mix_chat
     mid_chat_at = -1
     if want_mix:

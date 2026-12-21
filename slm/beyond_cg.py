@@ -1696,7 +1696,7 @@ def try_beyond_cg(model, x, rows, start, cis, seen, sets, feeds, place, thoughts
 # (3.6x less VRAM than dense `(K_MAX, 2*C, g, 2*hd)` windows) and accumulates
 # `dkv_u` directly in-place via `slm::rows_sdpa_idx_shared_bwd` inside `gb_bwd`.
 # ---------------------------------------------------------------------------
-U_TIERS = (4096, 24576)
+U_TIERS = (4096, 24576, 32768, 65536)
 U_MAX = max(U_TIERS)
 
 
