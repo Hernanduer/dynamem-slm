@@ -5252,8 +5252,13 @@ def _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_disp, unk_lb
     if base_ans == "it does not say":
         if goal in known_pos or goal in known_neg:
             return None, []
+        owa_tail = (
+            f", and absence of proof does not make it false, so the answer is {unk_lbl}."
+            if unk_lbl == "unknown" else
+            f", so the answer is {unk_lbl}."
+        )
         if not p_facts:
-            return f"For {p}, there are no facts. We have not proved {p} is {goal} or not {goal}, so the answer is {unk_lbl}.", []
+            return f"For {p}, there are no facts. We have not proved {p} is {goal} or not {goal}{owa_tail}", []
         buf.append(f"we know {p} is ")
         for fi, (f_idx, pr, ng) in enumerate(p_facts[:3]):
             if fi:
@@ -5264,7 +5269,7 @@ def _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_disp, unk_lb
             buf.append(" From " + " and ".join(u) + f", {p} is ")
             _emit_lit(y, ng, r_idx)
             buf.append(".")
-        buf.append(f" We have not proved {p} is {goal} or not {goal}, so the answer is {unk_lbl}.")
+        buf.append(f" We have not proved {p} is {goal} or not {goal}{owa_tail}")
         return "".join(buf), refs
 
     tgt_neg = (base_ans == "no")
@@ -5536,8 +5541,8 @@ def t_rules_branch(w):
             if not len(w.tok):
                 return prompt, say(yn(yes))
 
-    # 24%: Binary verb relations + animal entities (including multi-word "The gray wolf") + positive & negated questions!
-    if roll < 0.40:
+    # 24% (30% train): Binary verb relations + animal entities (including multi-word "The gray wolf") + positive & negated questions!
+    if roll < (0.46 if (w.training and SPLIT != "held") else 0.40):
         while True:
             big = room >= 150 and r.random() < 0.65
             ents = r.sample(T4_ANIMALS, 7 if big else 5)
@@ -6201,12 +6206,13 @@ def t_rules_branch(w):
                 # Monotonic polarity invariant: answer=="yes" confirms against Q (`q_end_sp`), answer=="no" contradicts (`NOWHERE`)!
                 spots.append(q_end_sp if answer == "yes" else NOWHERE)
             if len(steps) == len(spots) and all(spots) and fits(len(steps)):
-                want_folio_v = bool(w.training and (not want_oow_v) and (r.random() < 0.15))
-                # E268: Calibrated ProofWriter p_th (d0=10%, d1=28%, d2+=48%) + question-anchored `; q:` / `got` pointers
-                # + 28% distractor-branch contrast before `; q:` (kills q: copy-last-predicate drift!).
+                fmt_roll_v = r.random() if (w.training and not want_oow_v) else 1.0
+                want_folio_v = bool(w.training and (not want_oow_v) and (fmt_roll_v < 0.15))
+                want_tfu_v = bool(w.training and (not want_oow_v) and (0.15 <= fmt_roll_v < 0.43))
+                # E268/mix22: Calibrated ProofWriter p_th + FOLIO True/False/Uncertain + OWA true/false/unknown parity
                 d0_v = (len(chain_tags) <= 1 and base_ans != "it does not say")
                 d1_v = (len(chain_tags) == 2 and base_ans != "it does not say")
-                p_th_v = 1.0 if want_folio_v else (0.22 if want_oow_v else (0.10 if d0_v else (0.28 if d1_v else 0.48)))
+                p_th_v = 1.0 if (want_folio_v or want_tfu_v) else (0.22 if want_oow_v else (0.10 if d0_v else (0.28 if d1_v else 0.48)))
                 if w.training and r.random() < p_th_v:
                     g_str = ask_prop if ask_prop is not None else f"{q_v[1]} {q_o}"
                     asked_v = (
@@ -6230,9 +6236,23 @@ def t_rules_branch(w):
                         )
                         pr_v = f"{prem_v}\n\n{stem_v}\nConclusion: {concl_v}"
                         anc_v = ans_v
+                    elif want_tfu_v:
+                        ans_v = {"yes": "true", "no": "false", "it does not say": "unknown"}[answer]
+                        unk_v = "unknown"
+                        stmt_v = (
+                            f"{elbl(e0, True)} is {'not ' if ask_neg else ''}{ask_prop}."
+                            if ask_prop is not None else
+                            f"{elbl(e0, True)} {'does not ' + q_v[1] if ask_neg else q_v[0]} {elbl(q_o)}."
+                        )
+                        pr_v = r.choice((
+                            f"{body.rstrip()} Answer true, false, or unknown: {stmt_v}",
+                            f"{body.rstrip()} Is this true, false, or unknown? {stmt_v}",
+                            f"{body.rstrip()} Based on these facts, is it true, false, or unknown that {asked_v}?",
+                        ))
+                        anc_v = ans_v
                     else:
                         ans_v = answer
-                        unk_v = "unknown"
+                        unk_v = "it does not say"
                         pr_v = prompt
                         anc_v = ans_v if ans_v in ("yes", "no") else None
 
@@ -6327,7 +6347,10 @@ def t_rules_branch(w):
                         )
                         buf_v.append(" We have not proved ")
                         ch_gv = sum(len(x) for x in buf_v)
-                        buf_v.append(f"{unp_pos}, so the answer is {unk_v}.")
+                        if want_tfu_v:
+                            buf_v.append(f"{unp_pos}, and absence of proof does not make it false, so the answer is {unk_v}.")
+                        else:
+                            buf_v.append(f"{unp_pos}, so the answer is {unk_v}.")
                         if sp_qpred_v:
                             key_u = ask_prop if ask_prop is not None else q_v[0]
                             m_gu = re.search(rf"\b{re.escape(key_u)}\b", unp_pos)
@@ -6377,7 +6400,7 @@ def t_rules_branch(w):
                         plan_steps=psteps_v,
                     )
                     if th_pol is not None:
-                        if want_folio_v:
+                        if want_folio_v or want_tfu_v:
                             w.q = None
                         return pr_v, th_pol
                 if want_oow_v and w.at and len(w.tok) and len(steps) >= 2 and spots[0] not in (NOWHERE, QUIET):
@@ -7092,15 +7115,17 @@ def t_rules_branch(w):
                 break
 
         if len(steps) == len(spots) and all(spots) and fits(len(steps)):
-            want_folio_r = bool(w.training and (not want_oow_r) and (r.random() < 0.15))
-            # E268: Calibrated ProofWriter p_th (d0=10%, d1=28%, d2+=48%) + question-anchored `; q:` / `got` pointers
-            # + 28% distractor-fact contrast before `; q:` (kills q: copy-last-predicate drift!).
+            fmt_roll_r = r.random() if (w.training and not want_oow_r) else 1.0
+            want_folio_r = bool(w.training and (not want_oow_r) and (fmt_roll_r < 0.15))
+            want_tfu_r = bool(w.training and (not want_oow_r) and (0.15 <= fmt_roll_r < 0.43))
+            # E268/mix22: Calibrated ProofWriter p_th + FOLIO True/False/Uncertain + OWA true/false/unknown parity
             d0_r = mode in ("yes_direct", "no_direct")
             d1_r = mode in ("yes_1hop", "no_1hop")
-            p_th_r = 1.0 if want_folio_r else (0.22 if want_oow_r else (0.10 if d0_r else (0.28 if d1_r else 0.48)))
+            p_th_r = 1.0 if (want_folio_r or want_tfu_r) else (0.22 if want_oow_r else (0.10 if d0_r else (0.28 if d1_r else 0.48)))
             if w.training and r.random() < p_th_r:
-                # Separate FOLIO True/False/Uncertain <think> bridge (~15% non-OOW, exact `\n\n` matching FOLIO v2!)
+                # Separate FOLIO True/False/Uncertain (~15%) and ProofWriter OWA true/false/unknown (~28%) <think> bridges
                 use_folio_fmt = want_folio_r
+                use_tfu_fmt = want_tfu_r
                 ex_f_cands = [x for x in p_facts if x[1] != goal]
                 extra_f_r = r.choice(ex_f_cands) if (base_ans != "it does not say" and ex_f_cands and r.random() < 0.18) else None
                 if use_folio_fmt:
@@ -7114,10 +7139,20 @@ def t_rules_branch(w):
                     pr_use = f"{prem_r}\n\n{stem_r}\nConclusion: {p} is {'not ' if ask_neg else ''}{goal}."
                     plan_r, refs_r = _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_use, unk_lbl="Uncertain", extra_fact=extra_f_r)
                     anc_r = ans_use
+                elif use_tfu_fmt:
+                    ans_use = {"yes": "true", "no": "false", "it does not say": "unknown"}[answer]
+                    stmt_r = f"{p} is {'not ' if ask_neg else ''}{goal}."
+                    pr_use = r.choice((
+                        f"{body.rstrip()} Answer true, false, or unknown: {stmt_r}",
+                        f"{body.rstrip()} Is this true, false, or unknown? {stmt_r}",
+                        f"{body.rstrip()} Based on these facts, is it true, false, or unknown that {p} is {'not ' if ask_neg else ''}{goal}?",
+                    ))
+                    plan_r, refs_r = _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_use, unk_lbl="unknown", extra_fact=extra_f_r)
+                    anc_r = ans_use
                 else:
                     ans_use = answer
                     pr_use = prompt
-                    plan_r, refs_r = _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_use, unk_lbl="unknown", extra_fact=extra_f_r)
+                    plan_r, refs_r = _proof_adj_plan(p, p_facts, items, goal, ask_neg, base_ans, ans_use, unk_lbl="it does not say", extra_fact=extra_f_r)
                     anc_r = ans_use if ans_use in ("yes", "no") else None
                 psteps_r = []
                 if plan_r and len(w.tok):
@@ -7158,7 +7193,7 @@ def t_rules_branch(w):
                     cues=[people[0], goal], ans_anchor=anc_r, plan_steps=psteps_r,
                 )
                 if th_pol is not None:
-                    if use_folio_fmt:
+                    if use_folio_fmt or use_tfu_fmt:
                         w.q = None
                     if want_oow_r:
                         pos_facts = [(meta[1], meta[2]) for _, meta in items if meta[0] == "fact" and not meta[3]]
@@ -8874,13 +8909,17 @@ def t_grid_steps(w):
         chain = raw_ents[:hops + 1]
         extras = raw_ents[hops + 1:]
 
+        # mix22 StepGame fix: allow wider relative coordinates (-8..+8) on 45% of long training chains
+        # (forced through <think> so latent 1..9 digit-pairs stay untouched while k06..k10 walks never wrap!)
+        wide_grid = bool(w.training and SPLIT != "held" and hops >= 5 and r.random() < 0.45)
+        lo_c, hi_c = (-3, 13) if wide_grid else (1, 9)
         coords = [(5, 5)]
         deltas = []
         ok = True
         for i in range(hops):
             x, y = coords[-1]
             pool_d = T4_DIR_STEPS[:4] if (hops >= 3 and r.random() < 0.35) else T4_DIR_STEPS
-            cands = [(dx, dy) for dx, dy in pool_d if 1 <= x + dx <= 9 and 1 <= y + dy <= 9]
+            cands = [(dx, dy) for dx, dy in pool_d if lo_c <= x + dx <= hi_c and lo_c <= y + dy <= hi_c]
             if not cands:
                 ok = False
                 break
@@ -9481,7 +9520,7 @@ def t_grid_steps(w):
 
         def _add_bt1(bi, host, leaf):
             bx0, by0 = coords[bi]
-            bt_cands = [(dx_b, dy_b) for dx_b, dy_b in T4_DIR_STEPS if 1 <= bx0 + dx_b <= 9 and 1 <= by0 + dy_b <= 9]
+            bt_cands = [(dx_b, dy_b) for dx_b, dy_b in T4_DIR_STEPS if lo_c <= bx0 + dx_b <= hi_c and lo_c <= by0 + dy_b <= hi_c]
             if not bt_cands:
                 return False
             bdx, bdy = r.choice(bt_cands)
@@ -9498,12 +9537,12 @@ def t_grid_steps(w):
 
         def _add_bt2(bi, host, mid, leaf):
             bx0, by0 = coords[bi]
-            c1s = [(dx_b, dy_b) for dx_b, dy_b in T4_DIR_STEPS if 1 <= bx0 + dx_b <= 9 and 1 <= by0 + dy_b <= 9]
+            c1s = [(dx_b, dy_b) for dx_b, dy_b in T4_DIR_STEPS if lo_c <= bx0 + dx_b <= hi_c and lo_c <= by0 + dy_b <= hi_c]
             if not c1s:
                 return False
             d1x, d1y = r.choice(c1s)
             mx, my = bx0 + d1x, by0 + d1y
-            c2s = [(dx_b, dy_b) for dx_b, dy_b in T4_DIR_STEPS if 1 <= mx + dx_b <= 9 and 1 <= my + dy_b <= 9]
+            c2s = [(dx_b, dy_b) for dx_b, dy_b in T4_DIR_STEPS if lo_c <= mx + dx_b <= hi_c and lo_c <= my + dy_b <= hi_c]
             if not c2s:
                 return False
             d2x, d2y = r.choice(c2s)
@@ -9553,26 +9592,26 @@ def t_grid_steps(w):
                 s = fmt_edge(extras[0], chain[-1], dx_d, dy_d)[0] if r.random() < 0.5 else fmt_edge(chain[-1], extras[0], dx_d, dy_d)[0]
                 edge_items.append((s, None, None, None, False, 0, 0, ()))
                 rem_ex = extras[1:]
-                # Stage-2 DFS backtrack branches: same-node 2-branch (30%), 2-hop dead-end (15%), 2-node 1-branch each (15%), 1-branch (20%)
+                # Stage-2 DFS backtrack branches: extend rich multi-branch & 2-node dead ends through hops 6..12 in training!
                 if rem_ex and REACH > STEPS:
-                    if hops <= 6:
+                    if hops <= (12 if (w.training and SPLIT != "held") else 6):
                         bt_roll = r.random()
-                        bt_i = 0 if r.random() < 0.65 else r.randrange(1, hops)
+                        bt_i = 0 if r.random() < 0.55 else r.randrange(1, hops)
                         if bt_roll < 0.22 and len(rem_ex) >= 2:
                             if _add_bt1(bt_i, chain[bt_i], rem_ex[0]):
                                 rem_ex = rem_ex[1:]
                                 if _add_bt1(bt_i, chain[bt_i], rem_ex[0]):
                                     rem_ex = rem_ex[1:]
-                        elif bt_roll < 0.32 and hops <= 5 and len(rem_ex) >= 2:
+                        elif bt_roll < 0.34 and hops <= (8 if (w.training and SPLIT != "held") else 5) and len(rem_ex) >= 2:
                             if _add_bt2(bt_i, chain[bt_i], rem_ex[0], rem_ex[1]):
                                 rem_ex = rem_ex[2:]
-                        elif bt_roll < 0.42 and hops >= 3 and len(rem_ex) >= 2:
+                        elif bt_roll < 0.48 and hops >= 3 and len(rem_ex) >= 2:
                             b1, b2 = r.sample(range(hops), 2)
                             if _add_bt1(b1, chain[b1], rem_ex[0]):
                                 rem_ex = rem_ex[1:]
                             if rem_ex and _add_bt1(b2, chain[b2], rem_ex[0]):
                                 rem_ex = rem_ex[1:]
-                        elif bt_roll < 0.55:
+                        elif bt_roll < 0.62:
                             if _add_bt1(bt_i, chain[bt_i], rem_ex[0]):
                                 rem_ex = rem_ex[1:]
                     elif hops <= 9 and r.random() < 0.30:
@@ -9619,7 +9658,7 @@ def t_grid_steps(w):
         sy = 0 if fy == 5 else (1 if fy > 5 else -1)
         true_dir = ("overlap" if len(w.tok) > 5000 else "same spot") if (sx, sy) == (0, 0) else dmap[(sx, sy)]
 
-        ask_yn = (sx, sy) != (0, 0) and r.random() < (0.45 if ent_mode == "cshape" else 0.24)
+        ask_yn = (not wide_grid) and (sx, sy) != (0, 0) and r.random() < (0.45 if ent_mode == "cshape" else 0.24)
         if ask_yn:
             # Geometrically exact spatial truth: a diagonal `(sx, sy)` also satisfies both component axes `(sx, 0)` and `(0, sy)`!
             true_ds = [dmap[(sx, sy)]]
@@ -9731,6 +9770,9 @@ def t_grid_steps(w):
 
         steps, spots = [], []
 
+        def _clamp_c(cx_v, cy_v):
+            return f"{max(1, min(9, cx_v))}{max(1, min(9, cy_v))}"
+
         def _emit_grid_hop(si_x, u_x, v_x, inv_x, u_off_x, v_off_x, d_specs_x, c0, c1):
             u_t = cap(u_x) if ent_mode == "name" else u_x
             v_t = cap(v_x) if ent_mode == "name" else v_x
@@ -9743,16 +9785,16 @@ def t_grid_steps(w):
                     u_use_off = b_alt_off if (not inv_x and b_alt_off is not None) else u_off_x
                     sp_u_s = sp_u_d if u_use_off == u_off_x else _spot_word(w, prompt, starts[si_x] + u_use_off, u_t, strip_cap=(ent_mode == "name"))
                     sp_d_s = _spot_word(w, prompt, starts[si_x] + d_off, dw)
-                    steps.append(f"{cx_h}{cy_h}")
+                    steps.append(_clamp_c(cx_h, cy_h))
                     spots.append(_grid_edge_span(sp_u_s, sp_d_s))
                     sdx, sdy = (-sub_delta[0], -sub_delta[1]) if inv_x else sub_delta
                     cx_h, cy_h = cx_h + sdx, cy_h + sdy
             else:
                 d_off, dw, _, _ = d_specs_x[0]
                 sp_d_s = _spot_word(w, prompt, starts[si_x] + d_off, dw)
-                steps.append(f"{cx_h}{cy_h}")
+                steps.append(_clamp_c(cx_h, cy_h))
                 spots.append(_grid_edge_span(sp_u_d, sp_d_s))
-            steps.append(f"{c1[0]}{c1[1]}")
+            steps.append(_clamp_c(c1[0], c1[1]))
             spots.append(sp_v_d)
 
         for i in range(hops):
@@ -9784,7 +9826,7 @@ def t_grid_steps(w):
             if i == hops - 1:
                 # 100% causally feasible arrival confirmation: ALWAYS read the actual body endpoint `sp_v` first
                 # (required when `v` sits after `d` on inverted edges!), then confirm `v == q_a` at `q_a_spot`!
-                steps.append(f"{coords[i + 1][0]}{coords[i + 1][1]}")
+                steps.append(_clamp_c(coords[i + 1][0], coords[i + 1][1]))
                 spots.append(q_a_spot)
 
         dir_thought = true_dir.replace("-", " ")
@@ -9806,9 +9848,10 @@ def t_grid_steps(w):
             spots.append(NOWHERE)
 
         if all(spots) and fits(len(steps)):
-            # Compact plain-English StepGame <think> (~50% shorter -> 10-14 hops fit well under 220 tokens with zero truncation)
-            # + explicit coordinate-restoring dead-end backtrack (eliminates U->A->U cycle & coordinate drift!).
-            if ask_yn:
+            # Compact plain-English StepGame <think> + hops 2..10 DFS backtracking + visited-node cycle escape + wide (-8..+8) coords!
+            if wide_grid:
+                p_th_g = 1.0
+            elif ask_yn:
                 p_th_g = 0.36 if hops >= 2 else 0.08
             else:
                 p_th_g = 0.20 if hops == 1 else (0.45 if hops == 2 else 0.65)
@@ -9851,6 +9894,7 @@ def t_grid_steps(w):
                         psteps_g.append((ch_st_g, b_txt_g, [_gn_key(chain[0])], [("t", sp_st_t)]))
                 buf_g.append(" (0, 0).")
                 prev_node_g = [ch_st_g, b_txt_g]
+                node_ch_hist = {chain[0]: (ch_st_g, b_txt_g)}
 
                 def _append_grid_th_hop(si_x, u_x, v_x, inv_x, uo_x, vo_x, ds_x, sdx_x, sdy_x, c0_x, c1_x, compact_inv=False):
                     u_t = cap(u_x) if ent_mode == "name" else u_x
@@ -9871,6 +9915,7 @@ def t_grid_steps(w):
                         uk_g, vk_g = _gn_key(u_x), _gn_key(v_x)
                         psteps_g.append((ch_vg, v_lbl_x, [uk_g, vk_g], [sp_ug, sp_vg]))
                     prev_node_g[0], prev_node_g[1] = ch_vg, v_lbl_x
+                    node_ch_hist.setdefault(v_x, (ch_vg, v_lbl_x))
 
                     if inv_x and hops <= 3 and (not compact_inv):
                         buf_g.append(", opposite of ")
@@ -9883,7 +9928,7 @@ def t_grid_steps(w):
                         d_anchor_w = eff_dir.split("-")[0]
                         buf_g.append(f"{eff_dir} ({sdx_x}, {sdy_x}): {c_str_x}.")
 
-                    c0_st = f"{c0_x[0]}{c0_x[1]}"
+                    c0_st = _clamp_c(c0_x[0], c0_x[1])
                     if len(ds_x) == 2:
                         sp_e_list = []
                         for d_off_g, dw_g, _, b_alt_g in ds_x:
@@ -9894,7 +9939,7 @@ def t_grid_steps(w):
                             if sp_eg:
                                 sp_e_list.append(sp_eg)
                         if len(sp_e_list) == 2:
-                            psteps_g.append((ch_dg, d_anchor_w, [c0_st, f"{c1_x[0]}{c1_x[1]}"], sp_e_list))
+                            psteps_g.append((ch_dg, d_anchor_w, [c0_st, _clamp_c(c1_x[0], c1_x[1])], sp_e_list))
                     elif ds_x:
                         d_off_g, dw_g, _, _ = ds_x[0]
                         sp_dd = _spot_word(w, prompt, starts[si_x] + d_off_g, dw_g)
@@ -9903,7 +9948,7 @@ def t_grid_steps(w):
                             psteps_g.append((ch_dg, d_anchor_w, [c0_st], [sp_eg]))
 
                 def _append_grid_backtrack(dead_x, host_x, host_c, host_ch, host_lbl):
-                    """Explicit coordinate-restoring backtrack (never re-walks an edge with stale coords!)."""
+                    """Explicit coordinate-restoring backtrack (marks dead end visited so the walk never loops back!)."""
                     hx, hy = host_c[0] - 5, host_c[1] - 5
                     dead_lbl = _gn_short(dead_x)
                     buf_g.append(f" Dead end at {dead_lbl}; back to ")
@@ -9914,39 +9959,58 @@ def t_grid_steps(w):
                         sp_hk_t = _spot_word(w, cur_pg_bk, host_ch, host_lbl, strip_cap=(ent_mode == "name"))
                         if sp_hk_t:
                             psteps_g.append((ch_bk, host_lbl, [_gn_key(host_x)], [("t", sp_hk_t)]))
-                    buf_g.append(f" at ({hx}, {hy}).")
+                    if r.random() < 0.55:
+                        buf_g.append(f" at ({hx}, {hy}), skip {dead_lbl}.")
+                    else:
+                        buf_g.append(f" at ({hx}, {hy}).")
                     prev_node_g[0], prev_node_g[1] = ch_bk, host_lbl
 
-                did_bt_th = False
-                want_bt_th = bool((not ask_yn) and 2 <= hops <= 5 and r.random() < 0.38)
+                bt_count = 0
+                max_bts = 2 if hops >= 5 else 1
+                want_bt_th = bool((not ask_yn) and 2 <= hops <= 10 and r.random() < (0.55 if hops >= 5 else 0.42))
+                cyc_skip_at = r.randrange(1, hops) if ((not ask_yn) and hops >= 3 and r.random() < 0.35) else -1
                 for hi_g in range(hops):
                     si_g, u_g, v_g, inv_g, uo_g, vo_g, ds_g = by_edge[hi_g]
-                    if want_bt_th and (not did_bt_th) and hi_g in bt_branches:
+                    if want_bt_th and bt_count < max_bts and hi_g in bt_branches:
                         bt_cands = [
                             (by_bt[spec[1]][0], spec) for spec in bt_branches[hi_g]
                             if spec[1] in by_bt
                         ]
                         if bt_cands:
                             bt_cands.sort(key=lambda x: x[0])
-                            _, bspec = bt_cands[0]
-                            host_ch_saved, host_lbl_saved = prev_node_g[0], prev_node_g[1]
-                            if bspec[0] == "bt1":
-                                _, tid_b, (bdx_b, bdy_b) = bspec
-                                si_b, ub_b, vb_b, inv_b, uo_b, vo_b, ds_b = by_bt[tid_b]
-                                c_bt = (coords[hi_g][0] + bdx_b, coords[hi_g][1] + bdy_b)
-                                _append_grid_th_hop(si_b, ub_b, vb_b, inv_b, uo_b, vo_b, ds_b, bdx_b, bdy_b, coords[hi_g], c_bt, compact_inv=True)
-                                _append_grid_backtrack(vb_b, ub_b, coords[hi_g], host_ch_saved, host_lbl_saved)
-                                did_bt_th = True
-                            elif bspec[0] == "bt2" and hops <= 4 and bspec[1] in by_bt and bspec[3] in by_bt:
-                                _, t1_b, d1_b, t2_b, d2_b = bspec
-                                si1, u1, v1, inv1, uo1, vo1, ds1 = by_bt[t1_b]
-                                si2, u2, v2, inv2, uo2, vo2, ds2 = by_bt[t2_b]
-                                c1 = (coords[hi_g][0] + d1_b[0], coords[hi_g][1] + d1_b[1])
-                                c2 = (c1[0] + d2_b[0], c1[1] + d2_b[1])
-                                _append_grid_th_hop(si1, u1, v1, inv1, uo1, vo1, ds1, d1_b[0], d1_b[1], coords[hi_g], c1, compact_inv=True)
-                                _append_grid_th_hop(si2, u2, v2, inv2, uo2, vo2, ds2, d2_b[0], d2_b[1], c1, c2, compact_inv=True)
-                                _append_grid_backtrack(v2, u1, coords[hi_g], host_ch_saved, host_lbl_saved)
-                                did_bt_th = True
+                            for _, bspec in bt_cands:
+                                if bt_count >= max_bts:
+                                    break
+                                host_ch_saved, host_lbl_saved = prev_node_g[0], prev_node_g[1]
+                                if bspec[0] == "bt1":
+                                    _, tid_b, (bdx_b, bdy_b) = bspec
+                                    si_b, ub_b, vb_b, inv_b, uo_b, vo_b, ds_b = by_bt[tid_b]
+                                    c_bt = (coords[hi_g][0] + bdx_b, coords[hi_g][1] + bdy_b)
+                                    _append_grid_th_hop(si_b, ub_b, vb_b, inv_b, uo_b, vo_b, ds_b, bdx_b, bdy_b, coords[hi_g], c_bt, compact_inv=True)
+                                    _append_grid_backtrack(vb_b, ub_b, coords[hi_g], host_ch_saved, host_lbl_saved)
+                                    bt_count += 1
+                                elif bspec[0] == "bt2" and hops <= 8 and bspec[1] in by_bt and bspec[3] in by_bt:
+                                    _, t1_b, d1_b, t2_b, d2_b = bspec
+                                    si1, u1, v1, inv1, uo1, vo1, ds1 = by_bt[t1_b]
+                                    si2, u2, v2, inv2, uo2, vo2, ds2 = by_bt[t2_b]
+                                    c1 = (coords[hi_g][0] + d1_b[0], coords[hi_g][1] + d1_b[1])
+                                    c2 = (c1[0] + d2_b[0], c1[1] + d2_b[1])
+                                    _append_grid_th_hop(si1, u1, v1, inv1, uo1, vo1, ds1, d1_b[0], d1_b[1], coords[hi_g], c1, compact_inv=True)
+                                    _append_grid_th_hop(si2, u2, v2, inv2, uo2, vo2, ds2, d2_b[0], d2_b[1], c1, c2, compact_inv=True)
+                                    _append_grid_backtrack(v2, u1, coords[hi_g], host_ch_saved, host_lbl_saved)
+                                    bt_count += 1
+                    if hi_g == cyc_skip_at and chain[hi_g - 1] in node_ch_hist:
+                        prev_nd = chain[hi_g - 1]
+                        prev_ch_h, prev_lbl_h = node_ch_hist[prev_nd]
+                        buf_g.append(" Skip ")
+                        ch_sk = sum(len(x) for x in buf_g)
+                        buf_g.append(prev_lbl_h)
+                        if len(w.tok):
+                            cur_pg_sk = "".join(buf_g)
+                            sp_sk_t = _spot_word(w, cur_pg_sk, prev_ch_h, prev_lbl_h, strip_cap=(ent_mode == "name"))
+                            if sp_sk_t:
+                                psteps_g.append((ch_sk, prev_lbl_h, [_gn_key(prev_nd)], [("t", sp_sk_t)]))
+                        buf_g.append(" (already visited).")
                     step_dx, step_dy = deltas[hi_g]
                     _append_grid_th_hop(
                         si_g, u_g, v_g, inv_g, uo_g, vo_g, ds_g,
@@ -9974,12 +10038,14 @@ def t_grid_steps(w):
                     w, prompt, plan_g, answer,
                     cues=[chain[-1].split()[-1], chain[0].split()[-1]],
                     ans_anchor=anc_g,
-                    max_plan_toks=500,
+                    max_plan_toks=900,
                     plan_steps=psteps_g,
                     stay_in_win=False,
                 )
                 if th_pol is not None:
                     return prompt, th_pol
+                if wide_grid:
+                    continue
             # Keep `at=2` ('-') thought supervision (E239/E241 proved dropping it applies unmasked says=0 onto spatial
             # prompts on 61k checkpoints, driving silent_p0 1%->44%+); multi-branch DFS + phrasing fixes both t0 & t2!
             think(w, steps, spots=spots)
@@ -10778,7 +10844,7 @@ def t_rel_compose(w):
                 start_low = names_low[-1] if rev_rels is not None else names_low[0]
                 end_cap = names_cap[0] if rev_rels is not None else names_cap[-1]
                 end_low = names_low[0] if rev_rels is not None else names_low[-1]
-                buf_k = ["Path from "]
+                buf_k = [r.choice(("From the story, trace ", "Path in the story from "))]
                 ch_ks = sum(len(x) for x in buf_k)
                 buf_k.append(start_cap)
                 q_pos_s2 = prompt.rfind(q_second)
@@ -10804,10 +10870,11 @@ def t_rel_compose(w):
                 prev_dst_txt = start_cap
                 prev_rel_ch = None
                 prev_rel_txt = None
-                did_bt_k = False
-                want_bt_k = bool(hops <= 7 and fam_bt and r.random() < 0.42)
+                bt_count_k = 0
+                max_bt_k = 2 if hops >= 6 else 1
+                want_bt_k = bool(hops <= 10 and fam_bt and r.random() < 0.48)
                 for si_k in range(hops):
-                    if want_bt_k and (not did_bt_k) and si_k in fam_bt:
+                    if want_bt_k and bt_count_k < max_bt_k and si_k in fam_bt:
                         bt_cands_k = [
                             (by_edge[bt_tag][0], bt_tag, h_low, d_low, de_bt, tmp_r, prev_r)
                             for (bt_tag, h_low, d_low, de_bt, tmp_r, prev_r) in fam_bt[si_k]
@@ -10833,7 +10900,7 @@ def t_rel_compose(w):
                             sp_kb = _kin_edge_span(sp_rkb, sp_db, sp_hb)
                             if sp_kb:
                                 psteps_k.append((ch_ber, de_bt.split("-")[0], [de_bt.split("-")[0]], [sp_kb]))
-                            buf_k.append(" (dead end; back to ")
+                            buf_k.append(f" (dead end, skip {d_cap}; back to ")
                             ch_brest = sum(len(x) for x in buf_k)
                             buf_k.append(h_cap)
                             if len(w.tok):
@@ -10857,7 +10924,7 @@ def t_rel_compose(w):
                                         psteps_k.append((ch_brrel, pr_b1, [pr_b1], [("t", sp_pr_r)]))
                                 prev_rel_ch = ch_brrel
                             buf_k.append(");")
-                            did_bt_k = True
+                            bt_count_k += 1
                     if rev_rels is not None:
                         ek_k = hops - 1 - si_k
                         sent_i, u_c, v_c, rw_k = by_edge[ek_k]
@@ -10943,6 +11010,19 @@ def t_rel_compose(w):
             return prompt, say(answer)
         if not len(w.tok):
             return prompt, say(answer)
+
+
+def _mc_check_options(opts, gold, max_w=7):
+    """Evaluate EVERY multiple-choice option concisely against the evidence (replaces broken 1-distractor template
+    and guarantees zero self-contradiction between eliminated options and `gold`)."""
+    clauses = []
+    for o in opts:
+        o_s = " ".join(o.split()[:max_w]).rstrip(".")
+        if o == gold:
+            clauses.append(f"'{o_s}' matches")
+        else:
+            clauses.append(f"'{o_s}' does not match")
+    return "Checking options: " + "; ".join(clauses) + "."
 
 
 _RACE_MC_CACHE = None
@@ -11242,20 +11322,19 @@ def _t_race_mc(w, room, want_long=False):
                 ev_clip = " ".join(ev_ws[lo_e:lo_e + 18]).rstrip(".,;:")
             else:
                 ev_clip = " ".join(ev_ws[:16]).rstrip(".,;:")
-            g_full = " ".join(gold.split()[:12])
-            d_cands = [o for o in opts if o != gold]
-            ev_lo_set = {x.lower() for x in re.findall(r"[A-Za-z]{3,}", ev_clip)}
-            d_cands.sort(key=lambda o: len({x.lower() for x in re.findall(r"[A-Za-z]{3,}", o)} & ev_lo_set), reverse=True)
-            d_pick = d_cands[0] if d_cands else ""
-            d_short = " ".join(d_pick.split()[:9]) if d_pick else ""
-            if ev_clip and d_short and r.random() < 0.70:
-                plan_rc = f"The question asks about {q_lbl_rc}. The passage says: {ev_clip}. Checking '{d_short}', that does not match. The matching option is {g_full}."
-                if len(w.tok.enc(plan_rc)) > 200:
+            g_full = " ".join(gold.split()[:12]).rstrip(".")
+            chk_rc = _mc_check_options(opts, gold, max_w=7)
+            if ev_clip:
+                plan_rc = f"The question asks about {q_lbl_rc}. The passage says: {ev_clip}. {chk_rc} The matching option is {g_full}."
+                if len(w.tok.enc(plan_rc)) > 260:
+                    chk_rc_s = _mc_check_options(opts, gold, max_w=4)
+                    plan_rc = f"The question asks about {q_lbl_rc}. The passage says: {ev_clip}. {chk_rc_s} The matching option is {g_full}."
+                if len(w.tok.enc(plan_rc)) > 280:
                     plan_rc = f"The question asks about {q_lbl_rc}. The passage says: {ev_clip}. The matching option is {g_full}."
-            elif ev_clip:
-                plan_rc = f"The question asks about {q_lbl_rc}. The passage says: {ev_clip}. The matching option is {g_full}."
             else:
-                plan_rc = f"The question asks about {q_lbl_rc}. The matching option is {g_full}."
+                plan_rc = f"The question asks about {q_lbl_rc}. {chk_rc} The matching option is {g_full}."
+                if len(w.tok.enc(plan_rc)) > 260:
+                    plan_rc = f"The question asks about {q_lbl_rc}. The matching option is {g_full}."
 
             psteps_rc = []
             q_end_rc = plan_rc.index(".")
@@ -11975,8 +12054,8 @@ def t_story_pick(w):
             if sp0 and sp1 and sp_match and fits(3):
                 # E265: Calibrate hard 2-hop MC synthesis ABOVE 0.50 shared-<cap> barrier (`0.72` both in-window & OOW!)
                 if w.training and r.random() < 0.62:
-                    d_sy = r.choice([o for o in opts if o != gold])
-                    plan_sy = f"From the passage, {h0_w} connects to {h0_txt}, which leads to {h1_txt}. Checking '{d_sy}', that does not match. The matching option is {gold}."
+                    chk_sy = _mc_check_options(opts, gold, max_w=7)
+                    plan_sy = f"From the passage, {h0_w} connects to {h0_txt}, which leads to {h1_txt}. {chk_sy} The matching option is {gold}."
                     psteps_sy = []
                     if sp0 != NOWHERE:
                         psteps_sy.append((len(f"From the passage, {h0_w} connects to "), h0_txt, [h0_txt.lower()], [sp0]))
@@ -12046,12 +12125,9 @@ def t_story_pick(w):
             p_th_sp1 = 0.60 if (long_dm or q_type in ("why", "sent", "quote")) else 0.08
             if w.training and r.random() < p_th_sp1:
                 ev_c = ev_span_txt or ev_txt
-                g_short = " ".join(gold.split()[:12])
-                d_sp = " ".join(r.choice([o for o in opts if o != gold]).split()[:9])
-                if r.random() < 0.70:
-                    plan_sp = f"The question asks about {anc_txt} ({q_type}). The passage says: {ev_c.rstrip('.')}. Checking '{d_sp.rstrip('.')}', that does not match. The matching option is {g_short.rstrip('.')}."
-                else:
-                    plan_sp = f"The question asks about {anc_txt} ({q_type}). The passage says: {ev_c.rstrip('.')}. The matching option is {g_short.rstrip('.')}."
+                g_short = " ".join(gold.split()[:12]).rstrip(".")
+                chk_sp = _mc_check_options(opts, gold, max_w=7)
+                plan_sp = f"The question asks about {anc_txt} ({q_type}). The passage says: {ev_c.rstrip('.')}. {chk_sp} The matching option is {g_short}."
                 psteps_sp = []
                 if sp_q_anc and _in_win(sp_q_anc, 0):
                     psteps_sp.append((len("The question asks about "), anc_txt, [anchor], [sp_q_anc]))
@@ -14403,27 +14479,45 @@ def t_think(w):
     if u < 0.77:
         dk = r.random()
         if dk < 0.22:
+            # Mix real-word missing sets (50%) and novel OOV/invented short slugs (50%, strictly D105-clean) so
+            # imperative `load <unknown> and tell me its <attr>.` NEVER loops or emits bogus '1 not found'!
+            _novel_miss = (
+                "quib", "vorn", "blim", "trel", "dral", "narp", "plok", "skiv",
+                "kren", "wisp", "feln", "grom", "brix", "meln", "prax", "sorn",
+                "tarn", "velk", "yorn", "drin", "klom", "peln", "vrax", "snor",
+            )
             missing_pool = [x for x in list(WORDS) + list(THINGS) if x not in w.library and _fits_slot(x)]
-            target = r.choice(missing_pool or list(WORDS))
-            attr = r.choice(ATTRS)
+            novel_pool = [x for x in _novel_miss if x not in w.library]
+            if novel_pool and r.random() < 0.50:
+                target = r.choice(novel_pool)
+            else:
+                target = r.choice(missing_pool or list(WORDS))
+            attr = r.choice(list(ATTRS) + ["code", "value", "status", "key", "note"])
             prompt = _humanize_prompt(r, r.choice((
                 f"check your memory set for {target} {attr}.",
                 f"load {target} and tell me its {attr}.",
                 f"look up {target} {attr} in your sets.",
             )))
-            plan = f"The memory set {target} is not available, so I should say it is missing."
+            pre_plan = f"The user asked to check {target}; try loading {target} once."
+            plan = f"The memory set {target} returned no set, so stop loading and say it is missing."
             ans = r.choice((
                 f"I don't have a memory set for {target}, so I can't look up its {attr}.",
                 f"There is no memory set named {target} available.",
             ))
             cue_hit = _cue_in_prompt(prompt, [target, "memory", "load"]) if len(w.tok) else None
+            use_pre_th = r.random() < 0.55
 
             def err_think_policy(env):
+                if use_pre_th:
+                    t0, _ = env.emit_think(pre_plan)
+                    if cue_hit:
+                        cue_w, (ci, cj) = cue_hit
+                        env.think_at_turn(t0 - 1, [cue_w], [(1 + ci, 1 + cj)])
                 ok = env.load(target)
                 if ok:
                     return "unknown"
                 t_start, _ = env.emit_think(plan)
-                if cue_hit:
+                if (not use_pre_th) and cue_hit:
                     cue_w, (ci, cj) = cue_hit
                     env.think_at_turn(t_start - 1, [cue_w], [(1 + ci, 1 + cj)])
                 return ans
@@ -14506,9 +14600,21 @@ def t_think(w):
                 th1_iso = f"There are two animals: the {e1} is {c1} and the {e2} is {c2}. The question asks about the {e1}, so {c1}."
                 return p1, _attach_think_policy(p1, th1_iso, a1, [e1, "color"], ans_anchor=c1, ground_words=(e1, c1, e2, c2))
 
-            x0, y0 = r.randint(2, 12), r.randint(2, 12)
-            p0 = _humanize_prompt(r, f"what is {x0} + {y0}?")
-            a0 = str(x0 + y0)
+            if r.random() < 0.55:
+                open_turns = (
+                    ("tell me something quick about gravity", "Gravity is the force that pulls objects with mass toward one another, keeping planets in orbit."),
+                    ("give me a quick note on ocean tides", "Ocean tides rise and fall each day mainly because of the moon's gravitational pull on Earth's water."),
+                    ("explain friction briefly", "Friction is the resistance between two surfaces rubbing together that slows motion and turns energy into heat."),
+                    ("tell me something brief about echoes", "An echo happens when sound waves bounce off a hard surface and travel back to your ears."),
+                    ("say something quick about magnets", "Magnets attract materials like iron and have north and south poles where opposites attract."),
+                    ("give a short note on rainbows", "Rainbows form when sunlight enters water droplets, bends, reflects inside, and splits into separate colors."),
+                )
+                p0_raw, a0 = r.choice(open_turns)
+                p0 = _humanize_prompt(r, p0_raw)
+            else:
+                x0, y0 = r.randint(2, 12), r.randint(2, 12)
+                p0 = _humanize_prompt(r, f"what is {x0} + {y0}?")
+                a0 = str(x0 + y0)
             crit_cases = (
                 (
                     "maybe you got a little too fixated on the first message?",
@@ -14525,8 +14631,14 @@ def t_think(w):
                 (
                     "well that was not coherent",
                     ["coherent"],
-                    "My last reply was confusing, so I should apologize and ask what to answer.",
-                    "Sorry about that, I lost track. What specific question would you like me to answer?",
+                    "My last reply was confusing, so I should own the mistake clearly and ask what to answer directly.",
+                    "Sorry about that, I lost track. What specific question would you like me to answer directly?",
+                ),
+                (
+                    "that was confusing, keep it clear",
+                    ["confusing", "clear"],
+                    "My last answer was unclear, so I should apologize briefly and offer a direct answer.",
+                    "Sorry, that was unclear. What question can I answer directly for you?",
                 ),
                 (
                     "that didn't make sense, try again simply",

@@ -544,8 +544,16 @@ def analyze_ablations(model, dev, prose_512_idx, prose_512_mask, chars_512, pros
         loop_reason[str(k)] = {"nll": round(nr_k, 4), "mean_passes": round(pr_sc, 2)}
         loop_reason_forced[str(k)] = {"nll": round(nf_k, 4), "mean_passes": round(pf_sc, 2)}
 
-    # Reasoning overlay ON vs OFF (THINK masked)
-    nr_off, _, _ = eval_nll_and_passes(model, dev, reason_idx, reason_mask, overlay=False, thr=0.5, bs=8, mask_think=True)
+    # Reasoning overlay ON vs OFF (THINK masked) at BOTH matched loop cap (`orig_loops`) and full default cap (`None`)
+    nr_off_matched, _, pr_off_m = eval_nll_and_passes(
+        model, dev, reason_idx, reason_mask, overlay=False, max_loops_cap=orig_loops, thr=0.5, bs=8, mask_think=True
+    )
+    nr_on_full, _, pr_on_f = eval_nll_and_passes(
+        model, dev, reason_idx, reason_mask, overlay=True, max_loops_cap=None, thr=0.5, bs=8, mask_think=True
+    )
+    nr_off_full, _, pr_off_f = eval_nll_and_passes(
+        model, dev, reason_idx, reason_mask, overlay=False, max_loops_cap=None, thr=0.5, bs=8, mask_think=True
+    )
 
     return {
         "valid_512": {
@@ -561,7 +569,22 @@ def analyze_ablations(model, dev, prose_512_idx, prose_512_mask, chars_512, pros
             "nll_off": round(nll_2048_off, 4),
             "overlay_nll_gain": round(nll_2048_off - nll_2048_on, 4),
         },
-        "reasoning_overlay_nll_gain": round(nr_off - loop_reason[str(orig_loops)]["nll"], 4),
+        "reasoning_overlay_nll_gain": round(nr_off_matched - loop_reason[str(orig_loops)]["nll"], 4),
+        "reasoning_overlay_matched_cap": {
+            "cap": int(orig_loops),
+            "nll_on": loop_reason[str(orig_loops)]["nll"],
+            "nll_off": round(nr_off_matched, 4),
+            "overlay_nll_gain": round(nr_off_matched - loop_reason[str(orig_loops)]["nll"], 4),
+            "mean_passes_on": loop_reason[str(orig_loops)]["mean_passes"],
+            "mean_passes_off": round(pr_off_m, 2),
+        },
+        "reasoning_overlay_full_cap": {
+            "nll_on": round(nr_on_full, 4),
+            "nll_off": round(nr_off_full, 4),
+            "overlay_nll_gain": round(nr_off_full - nr_on_full, 4),
+            "mean_passes_on": round(pr_on_f, 2),
+            "mean_passes_off": round(pr_off_f, 2),
+        },
         "loop_cap_prose": loop_prose,
         "loop_cap_reasoning_adaptive": loop_reason,
         "loop_cap_reasoning_forced": loop_reason_forced,

@@ -438,15 +438,17 @@ def rope(start, n, hd, device, grown=False):
             size = 1024
             while size < start + n:
                 size *= 2
-            freq = 1.0 / (10000 ** (torch.arange(0, hd, 2, dtype=torch.float64) / hd))
-            ang = torch.arange(0, size, dtype=torch.float64)[:, None] * freq
-            table = _GROWN[(hd, str(device))] = torch.stack((ang.cos(), ang.sin()), -1).float().to(device)[:, None, None]
+            with torch.inference_mode(False):
+                freq = 1.0 / (10000 ** (torch.arange(0, hd, 2, dtype=torch.float64) / hd))
+                ang = torch.arange(0, size, dtype=torch.float64)[:, None] * freq
+                table = _GROWN[(hd, str(device))] = torch.stack((ang.cos(), ang.sin()), -1).float().to(device)[:, None, None]
         return table[start:start + n]
     key = (n, hd, str(device))
     if key not in _ROPE:
-        freq = 1.0 / (10000 ** (torch.arange(0, hd, 2, dtype=torch.float64) / hd))
-        ang = torch.arange(0, n, dtype=torch.float64)[:, None] * freq
-        _ROPE[key] = torch.stack((ang.cos(), ang.sin()), -1).float().to(device)[:, None, None]
+        with torch.inference_mode(False):
+            freq = 1.0 / (10000 ** (torch.arange(0, hd, 2, dtype=torch.float64) / hd))
+            ang = torch.arange(0, n, dtype=torch.float64)[:, None] * freq
+            _ROPE[key] = torch.stack((ang.cos(), ang.sin()), -1).float().to(device)[:, None, None]
     return _ROPE[key]
 
 

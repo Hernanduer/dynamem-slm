@@ -405,9 +405,9 @@ def _followup_think(r, slug, is_miss=False):
 
 
 def _no_load_turn(r, tok, tid, turn_cls):
-    """Short in-conversation turn requiring NO `<load>` (prevents reflexive `<load>` over-triggering)."""
+    """Short in-conversation turn requiring NO `<load>` (prevents reflexive `<load>` over-triggering on math, chat, and in-context stories)."""
     u = r.random()
-    if u < 0.40:
+    if u < 0.30:
         a, b = r.randint(4, 29), r.randint(3, 24)
         if r.random() < 0.5:
             q = r.choice((f"Quick side math: what is {a} + {b}?", f"Wait, what is {a}+{b}?"))
@@ -419,6 +419,39 @@ def _no_load_turn(r, tok, tid, turn_cls):
             ans = str(hi - lo)
             steps = (("think", f"{hi}-{lo}={hi-lo}; no load needed."),) if r.random() < 0.45 else ()
         return build_grounded_turn(tok, tid, q, steps, ans, turn_cls)
+    if u < 0.58:
+        # In-context mini-story / kinship question -> ALL facts sit in the prompt; NEVER fire `<load>` on story characters!
+        names = r.sample(("Clara", "Owen", "Nora", "Miles", "Tessa", "Gavin", "Elena", "Peter", "Ruby", "Caleb"), 3)
+        a, b, c = names
+        story_cases = (
+            (
+                f"{b} is {a}'s father. {c} is {b}'s mother. How is {c} related to {a}?",
+                f"All facts are in the story; no load needed. {b} is {a}'s father and {c} is {b}'s mother, so {c} is {a}'s grandmother.",
+                "grandmother",
+            ),
+            (
+                f"{b} is {a}'s mother. {c} is {b}'s brother. How is {c} related to {a}?",
+                f"All facts are in the story; no load needed. {b} is {a}'s mother and {c} is {b}'s brother, so {c} is {a}'s uncle.",
+                "uncle",
+            ),
+            (
+                f"{b} is {a}'s sister. {c} is {b}'s daughter. How is {c} related to {a}?",
+                f"All facts are in the story; no load needed. {b} is {a}'s sister and {c} is {b}'s daughter, so {c} is {a}'s niece.",
+                "niece",
+            ),
+            (
+                f"{b} is {a}'s brother. {c} is {b}'s son. How is {c} related to {a}?",
+                f"All facts are in the story; no load needed. {b} is {a}'s brother and {c} is {b}'s son, so {c} is {a}'s nephew.",
+                "nephew",
+            ),
+            (
+                f"{a} handed the red key to {b}. Later, {b} gave the red key to {c}. Who has the red key now?",
+                f"All facts are in the story; no load needed. The red key moved from {a} to {b} to {c}, so {c} has it.",
+                c,
+            ),
+        )
+        q, th, ans = r.choice(story_cases)
+        return build_grounded_turn(tok, tid, q, (("think", th),), ans, turn_cls)
     pairs = (
         ("Thanks, that helps.", "You're welcome! Let me know if you have another question."),
         ("Got it, thanks.", "Happy to help. Ask whenever you want to check another detail."),
@@ -972,8 +1005,13 @@ def gen_hop2_load_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_again,
                     ("think", _postload_think(r, s2, "the answer", has_lead=False)),
                 )
             else:
+                pre_b = r.choice((
+                    f"No passage given; need Wikipedia facts on {t1} -> load {s1}.",
+                    f"Closed-book factual question; look up {t1} -> load {s1}.",
+                    f"No story context provided; load {s1} for facts on {t1}.",
+                ))
                 steps0 = (
-                    ("think", f"Start with {t1} to find bridge entity -> load {s1}."),
+                    ("think", pre_b),
                     ("load_ok", s1, None),
                     ("think", f"{_found_prefix(r, s1)} mentions {t2}; load {s2} for the answer."),
                     ("load_ok", s2, None),
@@ -983,7 +1021,7 @@ def gen_hop2_load_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_again,
         else:
             retry_s1 = False
             steps0 = (
-                ("think", f"Need facts on both {t1} and {t2} -> load {s1} and {s2}."),
+                ("think", f"No passage given; need facts on both {t1} and {t2} -> load {s1} and {s2}."),
                 ("load_ok", s1, None),
                 ("load_ok", s2, None),
                 ("think", r.choice((
@@ -1185,19 +1223,29 @@ def gen_turn0_miss_stop_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_
         topic, slug = r.choice(_MISSING_TOPICS)
         is_single = "_" not in slug
         if is_single:
+            imp_attr = r.choice(("code", "value", "status", "summary", "record", "details"))
             q0 = r.choice((
                 f"What does {topic} mean?",
                 f"Give me a definition for {topic}.",
                 f"What is a {topic}?",
                 f"Can you define {topic}?",
                 f"Tell me about {topic}.",
+                f"load {slug} and tell me its {imp_attr}.",
+                f"Load {slug} and check its {imp_attr}.",
             ))
-            ans0 = r.choice((
-                f"I don't know what {topic} means, and no reference entry is loaded for it.",
-                f"I don't recognize '{topic}' and I don't have a reference set for it.",
-                f"I don't have a definition or reference notes for {topic}.",
-            ))
-            if len(slug) >= 2 and r.random() < 0.35:
+            if q0.lower().startswith("load "):
+                ans0 = r.choice((
+                    f"I don't have a memory set named {slug}, so I can't look up its {imp_attr}.",
+                    f"There is no memory set for {slug} available.",
+                    f"No set named {slug} exists, so I cannot retrieve its {imp_attr}.",
+                ))
+            else:
+                ans0 = r.choice((
+                    f"I don't know what {topic} means, and no reference entry is loaded for it.",
+                    f"I don't recognize '{topic}' and I don't have a reference set for it.",
+                    f"I don't have a definition or reference notes for {topic}.",
+                ))
+            if (not q0.lower().startswith("load ")) and len(slug) >= 2 and r.random() < 0.35:
                 pref = f"def_{slug[0]}_{slug[1]}"
                 steps0 = (
                     ("think", f"Check dictionary set {pref} for {topic}."),
@@ -1208,9 +1256,9 @@ def gen_turn0_miss_stop_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_
                 )
             else:
                 steps0 = (
-                    ("think", f"Check if {slug} is in the reference store."),
+                    ("think", f"Check if memory set {slug} is available."),
                     ("load_err", slug, "no set"),
-                    ("think", f"No reference set for {slug}; stop loading and answer honestly instead of retrying."),
+                    ("think", f"No memory set for {slug}; stop loading and answer honestly instead of retrying."),
                 )
         else:
             q0 = r.choice((

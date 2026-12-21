@@ -56,12 +56,12 @@ SUBTASKS = (
 )
 
 SUBTASK_WEIGHTS = {
-    "spell_out": 1.6,
-    "count_letter": 1.9,
+    "spell_out": 2.0,
+    "count_letter": 1.8,
     "nth_letter": 1.3,
-    "length": 1.1,
-    "reverse": 1.2,
-    "join_letters": 1.2,
+    "length": 1.3,
+    "reverse": 1.8,
+    "join_letters": 1.8,
     "typo_fix": 1.5,
     "alpha_vowels": 1.2,
 }
@@ -226,10 +226,18 @@ class WordBank:
         words: list[str] = []
         seen: set[str] = set()
         if path.exists():
-            data = json.loads(path.read_text(encoding="utf-8"))
-            vb = int(data.get("vocab_base", 272))
-            wmin = int(data.get("word_min_id", vb))
-            raw = data.get("pieces", [])[max(0, wmin - vb):]
+            if path.suffix == ".pt":
+                import torch
+                data = torch.load(path, map_location="cpu", weights_only=False)
+                vb = int(data.get("vocab_base", 272))
+                wmin = int(data.get("word_min_id", vb))
+                raw_pcs = data.get("pieces", [])[max(0, wmin - vb):]
+                raw = [p.decode("utf-8", errors="ignore") if isinstance(p, (bytes, bytearray)) else str(p) for p in raw_pcs]
+            else:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                vb = int(data.get("vocab_base", 272))
+                wmin = int(data.get("word_min_id", vb))
+                raw = data.get("pieces", [])[max(0, wmin - vb):]
             for p in raw:
                 if _is_clean_word(p) and p not in seen:
                     seen.add(p)
@@ -245,6 +253,32 @@ class WordBank:
 
         self.all_words: tuple[str, ...] = tuple(words)
         self.word_set: frozenset[str] = frozenset(words)
+        # Build strictly D105-clean multi-piece compositional training words (prefix+stem / stem+suffix / compound
+        # drawn ONLY from non-held words and guaranteed NOT in held split!) so Unigram learns piece-by-piece spelling.
+        held_words_set = {w for w in words if is_held_word(w)}
+        train_short = [w for w in words[:4000] if (not is_held_word(w)) and 3 <= len(w) <= 6]
+        comp_words: list[str] = []
+        comp_seen: set[str] = set()
+        _prefixes = ("un", "re", "pre", "mis", "out", "over", "sub", "non", "mid")
+        _suffixes = ("ing", "ed", "er", "ly", "ful", "less", "ness", "ment", "able")
+        for base in train_short[:1200]:
+            for pfx in _prefixes:
+                cw = pfx + base
+                if (
+                    cw not in self.word_set and cw not in held_words_set and cw not in comp_seen
+                    and (not is_held_word(cw)) and _is_clean_word(cw) and 5 <= len(cw) <= 13
+                ):
+                    comp_seen.add(cw)
+                    comp_words.append(cw)
+            for sfx in _suffixes:
+                cw = base + sfx
+                if (
+                    cw not in self.word_set and cw not in held_words_set and cw not in comp_seen
+                    and (not is_held_word(cw)) and _is_clean_word(cw) and 5 <= len(cw) <= 13
+                ):
+                    comp_seen.add(cw)
+                    comp_words.append(cw)
+        self.train_compositional: tuple[str, ...] = tuple(comp_words)
         self.by_split: dict[str, dict[str, tuple[str, ...]]] = {}
         for split in ("train", "held"):
             want_held = split == "held"
@@ -273,6 +307,12 @@ class WordBank:
         }
 
     def pick_word(self, r: random.Random, split: str, *, min_len: int = 3, prefer_tricky: bool = True) -> str:
+        # On train split, draw 18% multi-piece compositional words (never in held split) to train subword unpacking!
+        if split == "train" and self.train_compositional and r.random() < 0.18:
+            for _ in range(16):
+                cw = r.choice(self.train_compositional)
+                if len(cw) >= min_len:
+                    return cw
         buckets = self.by_split[split]
         if prefer_tricky:
             bucket = r.choices(
@@ -447,10 +487,16 @@ def _gen_reverse(r: random.Random, bank: WordBank, split: str, stage: int) -> di
         f'Reverse the letters of the word "{w}".',
         f'Write "{w}" in reverse letter order.',
     ))
-    think = (
-        f'Reverse the letters of "{w}" ({_spaced(w)}) in backwards order: '
-        f'{_spaced(rev)}, giving {rev}.'
-    )
+    if r.random() < 0.50:
+        think = (
+            f'Unpack "{w}" with positions: {_numbered(w)}. '
+            f'Read from {len(w)} down to 1: {_spaced(rev)}, giving {rev}.'
+        )
+    else:
+        think = (
+            f'Reverse the letters of "{w}" ({_spaced(w)}) in backwards order: '
+            f'{_spaced(rev)}, giving {rev}.'
+        )
     return dict(
         subkind="reverse", word=w, prompt=prompt, think=think, answer=rev,
         meta={"type": "word", "word": w, "trivial": False},

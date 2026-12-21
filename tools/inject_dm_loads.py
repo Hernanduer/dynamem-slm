@@ -642,7 +642,7 @@ def _rewrite_hotpot_doc(r: random.Random, doc: str) -> tuple[str, list[str]] | N
 
     if len(in_q) >= 2:
         (t1, s1, b1), (t2, s2, b2) = in_q[0], in_q[1]
-        pre = f"Need facts on both {t1} and {t2} -> load {s1} and {s2}."
+        pre = f"No passage given; need facts on both {t1} and {t2} -> load {s1} and {s2}."
         post = f"After loading {s1} and {s2}: {existing_th}" if existing_th else f"After dynamic fact loading, compare {s1} and {s2}."
         reply = (
             f"<|think|>{pre}<|/think|>"
@@ -660,7 +660,7 @@ def _rewrite_hotpot_doc(r: random.Random, doc: str) -> tuple[str, list[str]] | N
             if s2 != s1 and t2.lower() != t1.lower() and t2.lower() in b1.lower() and al in b2.lower():
                 post = f"After loading {s2}: {existing_th}" if existing_th else f"After dynamic fact loading, check {s2} for the answer."
                 reply = (
-                    f"<|think|>Start with {t1} -> load {s1}.<|/think|>"
+                    f"<|think|>No passage given; need Wikipedia facts on {t1} -> load {s1}.<|/think|>"
                     f"<|load|>{s1}<|res|>ok<|/res|><|sheet|>{b1}<|/sheet|>"
                     f"<|think|>After loading {s1}, found mention of {t2}; load {s2}.<|/think|>"
                     f"<|load|>{s2}<|res|>ok<|/res|><|sheet|>{b2}<|/sheet|>"

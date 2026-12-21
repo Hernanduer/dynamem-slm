@@ -844,7 +844,7 @@ def test_rlvr_protocol_state_machine_and_task_pool_budgets():
                 assert p.desc.startswith(f"{p.kind}=")
                 assert not p.check_fn("wrong_nonsense_999999", [])
                 p_len = len(tk.enc(p.prompt))
-                assert p_len <= (1050 if not len(tk) else 440), (name, p.kind, p_len)
+                assert p_len <= (1050 if not len(tk) else 480), (name, p.kind, p_len)
 
     # Raw generated token protocol state machine rejects all Astra R2 P1.5 bypass sequences
     tk = tok_u or WORDS_8K
