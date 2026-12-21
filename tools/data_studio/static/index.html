@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SLM Data &amp; CoT Studio</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">SLM</div>
+        <div>
+          <div class="brand-title">Data &amp; CoT Studio</div>
+          <div class="brand-sub" id="tok-badge">Loading tokenizer...</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-tab="overview">
+          <span>Overview &amp; Audit</span>
+        </button>
+        <button class="nav-btn" data-tab="synthetics">
+          <span>Synthetics</span>
+          <span class="nav-pill" id="nav-synth-count">0</span>
+        </button>
+        <button class="nav-btn" data-tab="real">
+          <span>Real Data &amp; Mixes</span>
+          <span class="nav-pill" id="nav-real-count">0</span>
+        </button>
+        <button class="nav-btn" data-tab="exemplars">
+          <span>My CoT Exemplars</span>
+          <span class="nav-pill accent" id="nav-ann-count">0</span>
+        </button>
+        <button class="nav-btn" data-tab="transcripts">
+          <span>Chat Transcripts</span>
+          <span class="nav-pill" id="nav-tr-count">0</span>
+        </button>
+        <button class="nav-btn" data-tab="style">
+          <span>Unified Style &amp; Export</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="btn btn-primary full-w" id="btn-new-custom">+ New Custom CoT Exemplar</button>
+        <button class="btn btn-ghost full-w" id="btn-quick-export">Export Post-Process Bundle</button>
+        <div class="store-hint" id="store-hint"></div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- TAB: OVERVIEW -->
+      <section class="tab-panel active" id="tab-overview">
+        <header class="page-head">
+          <div>
+            <h1>Data &amp; Unified CoT Overview</h1>
+            <p class="muted">Inspect every synthetic task, audit external CoT boilerplate across real corpora, and build a single unified thinking style.</p>
+          </div>
+          <button class="btn btn-primary" id="btn-run-full-audit">Refresh Mix18b CoT Audit</button>
+        </header>
+
+        <div class="kpi-grid" id="overview-kpis"></div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <h2>External CoT Boilerplate Watchlist (<span id="ov-mix-name">mix20-train.json</span>)</h2>
+              <span class="muted small">Files containing <code>&lt;|think|&gt;</code> or meta-planning preamble</span>
+            </div>
+            <div id="ov-cot-watchlist" class="table-wrap"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>RLVR Prompt Pool Targeting</h2>
+              <span class="muted small">Current v3.1 frontier weights vs v2 / grounded</span>
+            </div>
+            <div id="ov-rlvr-pools"></div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+          <div class="card-head">
+            <h2>Recent Saved CoT Exemplars</h2>
+            <button class="btn btn-sm btn-ghost" data-jump="exemplars">View All →</button>
+          </div>
+          <div id="ov-recent-anns"></div>
+        </div>
+      </section>
+
+      <!-- TAB: SYNTHETICS -->
+      <section class="tab-panel" id="tab-synthetics">
+        <div class="split-layout">
+          <div class="list-pane">
+            <div class="pane-head">
+              <h2>Synthetic Tasks</h2>
+              <input type="search" id="synth-search" class="input" placeholder="Filter 59 tasks...">
+              <div class="chip-row" id="synth-group-chips"></div>
+            </div>
+            <div class="scroll-list" id="synth-list"></div>
+          </div>
+
+          <div class="detail-pane">
+            <div id="synth-detail-empty" class="empty-state">Select a synthetic generator on the left to inspect live samples and attach unified CoT exemplars.</div>
+            <div id="synth-detail" class="hidden">
+              <div class="detail-header">
+                <div>
+                  <div class="title-row">
+                    <h2 id="sd-name"></h2>
+                    <span class="badge" id="sd-group"></span>
+                    <span class="badge badge-blue" id="sd-weight"></span>
+                    <code class="src-loc" id="sd-loc"></code>
+                  </div>
+                  <p class="muted small" id="sd-doc"></p>
+                </div>
+                <div class="controls-row">
+                  <label class="ctrl"><span>Split</span>
+                    <select id="sd-split" class="input input-sm">
+                      <option value="train">train</option>
+                      <option value="held">held</option>
+                    </select>
+                  </label>
+                  <label class="ctrl"><span>Seed</span>
+                    <input type="number" id="sd-seed" class="input input-sm" value="42" style="width:78px">
+                  </label>
+                  <label class="ctrl"><span>Count</span>
+                    <select id="sd-n" class="input input-sm">
+                      <option value="4">4</option>
+                      <option value="6" selected>6</option>
+                      <option value="10">10</option>
+                    </select>
+                  </label>
+                  <button class="btn btn-primary btn-sm" id="sd-resample">Resample</button>
+                  <button class="btn btn-ghost btn-sm" id="sd-next-seed">Next Seed ↻</button>
+                </div>
+              </div>
+
+              <div class="family-bar card compact" id="sd-family-bar"></div>
+              <div id="sd-samples" class="samples-stack"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: REAL DATA & MIXES -->
+      <section class="tab-panel" id="tab-real">
+        <div class="split-layout">
+          <div class="list-pane wide-list">
+            <div class="pane-head">
+              <div class="row-between">
+                <h2>Real Corpora</h2>
+                <select id="real-mix-select" class="input input-sm" style="max-width:210px"></select>
+              </div>
+              <input type="search" id="real-search" class="input" placeholder="Filter datasets by name, source, or file...">
+              <div class="chip-row" id="real-badge-chips">
+                <button class="chip active" data-badge="ALL">All</button>
+                <button class="chip" data-badge="HAS_LOAD">Has &lt;load&gt;</button>
+                <button class="chip" data-badge="BOILERPLATE">Boilerplate</button>
+                <button class="chip" data-badge="EXT_COT">Ext CoT</button>
+                <button class="chip" data-badge="MIXED_COT">Mixed CoT</button>
+                <button class="chip" data-badge="DIRECT">Direct QA</button>
+                <button class="chip" data-badge="PROSE">Prose</button>
+                <button class="chip" data-badge="CODE">Code</button>
+              </div>
+            </div>
+            <div class="scroll-list" id="real-file-list"></div>
+          </div>
+
+          <div class="detail-pane">
+            <div id="real-detail-empty" class="empty-state">Select a real dataset file on the left to inspect its items, audit external <code>&lt;|think|&gt;</code> blocks, or author clean unified CoT exemplars.</div>
+            <div id="real-detail" class="hidden">
+              <div class="detail-header">
+                <div>
+                  <div class="title-row">
+                    <h2 id="rd-title"></h2>
+                    <span class="badge" id="rd-badge"></span>
+                    <span class="badge badge-blue" id="rd-share"></span>
+                  </div>
+                  <p class="muted small" id="rd-meta"></p>
+                </div>
+                <div class="controls-row">
+                  <select id="rd-filter" class="input input-sm">
+                    <option value="all">All items</option>
+                    <option value="has_load">Has &lt;load&gt; (dM)</option>
+                    <option value="has_think">Has &lt;think&gt;</option>
+                    <option value="boilerplate">Boilerplate only</option>
+                    <option value="no_think">No &lt;think&gt;</option>
+                    <option value="annotated">Annotated by me</option>
+                  </select>
+                  <input type="search" id="rd-query" class="input input-sm" placeholder="Search text..." style="width:160px">
+                  <button class="btn btn-primary btn-sm" id="rd-apply">Go</button>
+                </div>
+              </div>
+
+              <div class="family-bar card compact" id="rd-family-bar"></div>
+              <div id="rd-items" class="samples-stack"></div>
+              <div class="pager">
+                <button class="btn btn-ghost btn-sm" id="rd-prev">← Prev</button>
+                <span class="muted small" id="rd-page-info"></span>
+                <button class="btn btn-ghost btn-sm" id="rd-next">Next →</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: MY EXEMPLARS -->
+      <section class="tab-panel" id="tab-exemplars">
+        <header class="page-head">
+          <div>
+            <h1>My Unified CoT Exemplars &amp; Families</h1>
+            <p class="muted">All CoT exemplars you've authored across synthetic tasks, real datasets, and chat transcripts — ready to post-process into full synthetics or unified SFT.</p>
+          </div>
+          <div class="controls-row">
+            <select id="ex-family-filter" class="input input-sm"></select>
+            <select id="ex-routing-filter" class="input input-sm">
+              <option value="all">All routing</option>
+              <option value="always">always &lt;think&gt;</option>
+              <option value="conditional">conditional</option>
+              <option value="never">never (fast-path)</option>
+            </select>
+            <button class="btn btn-primary btn-sm" id="ex-new-btn">+ Add Custom</button>
+            <button class="btn btn-ghost btn-sm" id="ex-export-btn">Export Bundle</button>
+          </div>
+        </header>
+
+        <div class="card" style="margin-bottom:16px">
+          <div class="card-head">
+            <h2>Configured Family Rules</h2>
+            <span class="muted small">Set how each synthetic/real family should be post-processed</span>
+          </div>
+          <div id="ex-families-table" class="table-wrap"></div>
+        </div>
+
+        <div id="ex-list" class="samples-stack"></div>
+      </section>
+
+      <!-- TAB: CHAT TRANSCRIPTS -->
+      <section class="tab-panel" id="tab-transcripts">
+        <div class="split-layout">
+          <div class="list-pane">
+            <div class="pane-head">
+              <h2>Chat Sessions</h2>
+              <p class="muted small">Loaded from <code>.slm/transcript/session_*.json</code></p>
+            </div>
+            <div class="scroll-list" id="tr-list"></div>
+          </div>
+          <div class="detail-pane">
+            <div id="tr-detail-empty" class="empty-state">Select a chat transcript on the left to inspect model thoughts and turn bad replies into clean CoT exemplars.</div>
+            <div id="tr-detail" class="hidden">
+              <div class="detail-header">
+                <div>
+                  <h2 id="tr-title"></h2>
+                  <p class="muted small" id="tr-meta"></p>
+                </div>
+              </div>
+              <div id="tr-turns" class="samples-stack"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: UNIFIED STYLE & EXPORT -->
+      <section class="tab-panel" id="tab-style">
+        <header class="page-head">
+          <div>
+            <h1>Unified Thinking Style Spec &amp; Post-Processing Export</h1>
+            <p class="muted">Define one clean house style for all CoT, manage reusable skeletons, and export SFT + synthetic-generator blueprints.</p>
+          </div>
+          <div class="controls-row">
+            <button class="btn btn-primary" id="st-save-guide">Save Style Spec</button>
+            <button class="btn btn-ghost" id="st-run-export">Run Export Now</button>
+          </div>
+        </header>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head"><h2>House Rules &amp; Token Budgets</h2></div>
+            <label class="field">
+              <span>Spec Title</span>
+              <input type="text" id="st-title" class="input">
+            </label>
+            <div class="three-col">
+              <label class="field"><span>Short Budget (tok)</span><input type="number" id="st-tok-short" class="input"></label>
+              <label class="field"><span>Medium Budget (tok)</span><input type="number" id="st-tok-med" class="input"></label>
+              <label class="field"><span>Deep Budget (tok)</span><input type="number" id="st-tok-deep" class="input"></label>
+            </div>
+            <label class="field">
+              <span>Principles (one per line)</span>
+              <textarea id="st-principles" class="input textarea" rows="8"></textarea>
+            </label>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h2>Reusable CoT Skeletons (JSON map)</h2></div>
+            <p class="muted small" style="margin-bottom:8px">Available as 1-click templates inside the CoT Authoring Drawer.</p>
+            <textarea id="st-skeletons" class="input textarea mono" rows="13"></textarea>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+          <div class="card-head"><h2>Post-Processing Export Output</h2></div>
+          <p class="muted small" style="margin-bottom:10px">
+            Writes <code>unified_cot_exemplars.txt</code> (native <code>mix18</code> format), <code>synthetic_blueprints.json</code> (family patterns + exemplars + variable slots for generating full synthetics), and <code>mix_overrides.json</code> (real-file strip/exclude rules).
+          </p>
+          <pre id="st-export-out" class="code-box">Click "Run Export Now" to generate the bundle.</pre>
+        </div>
+      </section>
+    </main>
+
+    <!-- SLIDE-OVER COT AUTHORING DRAWER -->
+    <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+    <aside id="cot-drawer" class="drawer hidden">
+      <div class="drawer-head">
+        <div>
+          <h2 id="dr-title">Author Unified CoT</h2>
+          <div class="muted small" id="dr-sub"></div>
+        </div>
+        <button class="icon-btn" id="dr-close" title="Close (Esc)">✕</button>
+      </div>
+
+      <div class="drawer-body">
+        <div class="row-between" style="gap:10px;margin-bottom:10px">
+          <label class="field" style="flex:1;margin:0">
+            <span>Prompt Family ID</span>
+            <input type="text" id="dr-family" class="input" placeholder="e.g. synth:grid_steps or real:smoltalk2_chat-train.txt">
+          </label>
+          <div style="padding-top:18px">
+            <span class="tok-pill" id="dr-summary-pill">1 turn · 0 tok</span>
+          </div>
+        </div>
+
+        <div id="dr-turns-list" class="turns-stack"></div>
+
+        <div class="add-turn-bar">
+          <button class="btn btn-primary btn-sm" id="dr-add-turn">+ Add Follow-Up Turn</button>
+          <span class="small muted">Add user/assistant turns to branch or extend this conversation.</span>
+        </div>
+
+        <label class="field" style="margin-top:12px">
+          <span>Synthetic Template / Variable Slots (for post-processing into full synthetics)</span>
+          <textarea id="dr-slots" class="input textarea mono" rows="2" placeholder="e.g. {location}, {weather_q} -> Ask for location first, or clarify offline status on Turn 2."></textarea>
+        </label>
+
+        <div class="two-col-tight">
+          <label class="field">
+            <span>Tags (comma-separated)</span>
+            <input type="text" id="dr-tags" class="input" placeholder="e.g. unified-v1, multi-turn, clarify">
+          </label>
+          <label class="field">
+            <span>Author Notes</span>
+            <input type="text" id="dr-notes" class="input" placeholder="Why this pattern works / edge cases">
+          </label>
+        </div>
+      </div>
+
+      <div class="drawer-foot">
+        <button class="btn btn-danger hidden" id="dr-delete">Delete</button>
+        <div class="spacer"></div>
+        <button class="btn btn-ghost" id="dr-cancel">Cancel</button>
+        <button class="btn btn-primary" id="dr-save">Save Exemplar (Ctrl+Enter)</button>
+      </div>
+    </aside>
+
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

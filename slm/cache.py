@@ -163,13 +163,14 @@ class Window:
         carried on (`chat.py`'s /load)."""
         return any(isinstance(kv, list) for kv in st["kv"])
 
-    def __init__(self, st, B, C, D, top, first, loops, device, L=1, sparse_mid=False, kv_half=False):
+    def __init__(self, st, B, C, D, top, first, loops, device, L=1, sparse_mid=False, kv_half=False, skip_loop=-1):
         """st: the state; B: the streams; C: the chunk; D: `max_loops`; top: the most passes a token can take; first, loops:
         the number of the first loop block among the blocks, and how many there are; device: the tokens'. L: the tokens of
         this call a stream, in slots n..n+L-1 of one chunk (`SLM.prefill`'s run: `run`, `kept`, `rest`, `slide`); else one."""
         self.st, self.kv, self.deep = st, st["kv"], st.setdefault("deep", {})
         self.B, self.C, self.D, self.top, self.first, self.loops, self.L = B, C, D, top, first, loops, L
-        sm = bool(sparse_mid and loops > 1)
+        self.skip_loop = int(skip_loop)
+        sm = bool(sparse_mid and loops > 1 and self.skip_loop < 0)
         # Preserve compatibility with pre-existing dense loop[1:] states (e.g. loaded from an older `/save` file)
         if sm and first + 1 < len(self.kv) and self.kv[first + 1] is not None and self.kv[first + 1].shape[1] > 1:
             sm = False
@@ -214,6 +215,10 @@ class Window:
 
     def _is_sparse_mid_block(self, b):
         return self.sparse_mid and (self.first < b < self.first + self.loops)
+
+    def _deep_bi(self, b):
+        bi = b - self.first
+        return bi - 1 if (self.skip_loop >= 0 and bi > self.skip_loop) else bi
 
     @property
     def attn_mask(self):
@@ -344,7 +349,7 @@ class Window:
                 if some is None:
                     win = kv[b][:, D, :, :W].clone()
                     if entries:
-                        bi = b - first
+                        bi = self._deep_bi(b)
                         for rows, slots, mine in entries:
                             if bi < len(mine):
                                 sk.deep_overlay_scatter(win, rows, slots, mine[bi], n, None)
@@ -357,7 +362,7 @@ class Window:
                 n_s = n.index_select(0, some)
                 win = kv[b][:, D, :, :W].index_select(0, some)
                 if entries:
-                    bi = b - first
+                    bi = self._deep_bi(b)
                     where = some.new_full((B,), -1).index_copy_(0, some, torch.arange(len(some), device=some.device))
                     for rows, slots, mine in entries:
                         if bi < len(mine):
@@ -385,14 +390,14 @@ class Window:
             if some is None:
                 win = kv[b][:, D, :, :W].clone()
                 if entries:
-                    bi = b - first
+                    bi = self._deep_bi(b)
                     for rows, slot, mine in entries:
                         if bi < len(mine):
                             sk.deep_overlay_scatter(win, rows, slot, mine[bi], n, None)
             else:
                 win = kv[b][:, D, :, :W].index_select(0, some)
                 if entries:
-                    bi = b - first
+                    bi = self._deep_bi(b)
                     where = some.new_full((B,), -1).index_copy_(0, some, torch.arange(len(some), device=some.device))
                     for rows, slot, mine in entries:
                         if bi < len(mine):
@@ -410,7 +415,8 @@ class Window:
         if kv[b] is None:
             is_loop0 = (b == first and self.loops > 0)
             is_loop_mid = (first < b < first + self.loops)
-            passes = min(self.top, D + 1) if (is_loop0 or (is_loop_mid and not self.sparse_mid)) else 1
+            is_skipped = (self.skip_loop >= 0 and b == first + self.skip_loop)
+            passes = min(self.top, D + 1) if (is_loop0 or (is_loop_mid and not self.sparse_mid and not is_skipped)) else 1
             kv[b] = new.new_zeros(self.B, passes, new.shape[1], 2 * self.C, new.shape[-1], dtype=self._kv_dtype(new))
         return kv[b]
 
@@ -515,11 +521,12 @@ class Window:
                     return kv[b][:, r, :, :W].index_select(0, some).to(new.dtype)
                 if some is None:
                     win = kv[b][:, D, :, :W].clone().to(new.dtype)
+                    bi = self._deep_bi(b)
                     for rows, slots, mine in deep.get(r, ()):
                         hit = slots < n[rows]
                         if hit.any():
                             s_h = slots[hit] if torch.is_tensor(slots) else slots
-                            win.transpose(1, 2)[rows[hit], s_h] = mine[b - first][hit].to(new.dtype)
+                            win.transpose(1, 2)[rows[hit], s_h] = mine[bi][hit].to(new.dtype)
                     win.transpose(1, 2)[b_all, n] = new[:, :, 0]
                     if b == first:
                         r_act = active[:, 0].nonzero()[:, 0]
@@ -529,13 +536,14 @@ class Window:
                 win = kv[b][:, D, :, :W].index_select(0, some).to(new.dtype)
                 entries = deep.get(r)
                 if entries:
+                    bi = self._deep_bi(b)
                     where = some.new_full((B,), -1).index_copy_(0, some, torch.arange(len(some), device=some.device))
                     for rows, slots, mine in entries:
                         w_r = where[rows]
                         hit = (w_r >= 0) & (slots < n[rows])
                         if hit.any():
                             s_h = slots[hit] if torch.is_tensor(slots) else slots
-                            win.transpose(1, 2)[w_r[hit], s_h] = mine[b - first][hit].to(new.dtype)
+                            win.transpose(1, 2)[w_r[hit], s_h] = mine[bi][hit].to(new.dtype)
                 win.transpose(1, 2)[torch.arange(len(some), device=some.device), n.index_select(0, some)] = new[:, :, 0]
                 if b == first:
                     deep.setdefault(r, []).append((some, n.index_select(0, some), []))
@@ -554,28 +562,30 @@ class Window:
                 return kv[b][:, r, :, :n + 1].index_select(0, some).to(new.dtype)
             if some is None:
                 win = kv[b][:, D, :, :n + 1].clone().to(new.dtype)  # a pass after the first D: what stopped tokens show it (a copy) ...
+                bi = self._deep_bi(b)
                 for rows, slot, mine in deep.get(r, ()):            # ... the earlier tokens that ran it themselves ...
                     if torch.is_tensor(slot):
                         hit = slot < n
                         if hit.any():
-                            win.transpose(1, 2)[rows[hit], slot[hit]] = mine[b - first][hit].to(new.dtype)
+                            win.transpose(1, 2)[rows[hit], slot[hit]] = mine[bi][hit].to(new.dtype)
                     elif slot < n:
-                        win[rows, :, slot] = mine[b - first].to(new.dtype)
+                        win[rows, :, slot] = mine[bi].to(new.dtype)
             else:  # the same for these streams alone: a stream of an earlier token stands at `where` among them, or not at all
                 win = kv[b][:, D, :, :n + 1].index_select(0, some).to(new.dtype)
                 entries = deep.get(r)
                 if entries:
+                    bi = self._deep_bi(b)
                     where = some.new_full((B,), -1).index_copy_(0, some, torch.arange(len(some), device=some.device))
                     for rows, slot, mine in entries:
                         w_r = where[rows]
                         if torch.is_tensor(slot):
                             hit = (w_r >= 0) & (slot < n)
                             if hit.any():
-                                win.transpose(1, 2)[w_r[hit], slot[hit]] = mine[b - first][hit].to(new.dtype)
+                                win.transpose(1, 2)[w_r[hit], slot[hit]] = mine[bi][hit].to(new.dtype)
                         elif slot < n:
                             hit = w_r >= 0
                             if hit.any():
-                                win[w_r[hit], :, slot] = mine[b - first][hit].to(new.dtype)
+                                win[w_r[hit], :, slot] = mine[bi][hit].to(new.dtype)
             win[:, :, n] = new[:, :, 0]                         # ... and this one
             if b == first:
                 deep.setdefault(r, []).append((active[:, 0].nonzero()[:, 0] if some is None else some, n, []))  # (`some` are those streams)

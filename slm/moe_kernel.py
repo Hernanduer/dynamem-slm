@@ -77,17 +77,18 @@ def _s_sig(s: int) -> int:
 @triton.jit(do_not_specialize=["N"])
 def _moe_top2_route_kernel(
     logits_ptr, bias_ptr, idx_ptr, w_ptr, s_ptr,
-    stride_ln, N, E: tl.constexpr, BLOCK_N: tl.constexpr,
+    stride_ln, N, E: tl.constexpr, E_PAD: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
     """Fused sigmoid + bias + exact top-2 argmax (left tie-break) + unbiased renorm in 1 launch."""
     pid = tl.program_id(0)
     offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
     valid = offs_n < N
-    offs_e = tl.arange(0, E)
-    x = tl.load(logits_ptr + offs_n[:, None] * stride_ln + offs_e[None, :], mask=valid[:, None], other=0.0).to(tl.float32)
+    offs_e = tl.arange(0, E_PAD)
+    e_mask = offs_e < E
+    x = tl.load(logits_ptr + offs_n[:, None] * stride_ln + offs_e[None, :], mask=valid[:, None] & e_mask[None, :], other=0.0).to(tl.float32)
     s = tl.sigmoid(x)
-    bias = tl.load(bias_ptr + offs_e).to(tl.float32)
-    sel = s + bias[None, :]
+    bias = tl.load(bias_ptr + offs_e, mask=e_mask, other=0.0).to(tl.float32)
+    sel = tl.where(e_mask[None, :], s + bias[None, :], -float("inf"))
     _, i0 = tl.max(sel, axis=1, return_indices=True, return_indices_tie_break_left=True)
     sel2 = tl.where(offs_e[None, :] == i0[:, None], -float("inf"), sel)
     _, i1 = tl.max(sel2, axis=1, return_indices=True, return_indices_tie_break_left=True)
@@ -108,7 +109,7 @@ def _moe_top2_route_kernel(
 def _moe_dlogits_readonly_kernel(
     dy_ptr, ys_ptr, idx_ptr, ts_ptr, inv_ptr, dl_ptr,
     stride_dyn, stride_ysm, stride_dln,
-    N, D: tl.constexpr, E: tl.constexpr,
+    N, D: tl.constexpr, E: tl.constexpr, E_PAD: tl.constexpr,
     BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr,
 ):
     """Read-only exact router backward `d_logits (N, E)` directly from `(dy, y_s, top_idx, top_s)` with ZERO `dy_s`."""
@@ -139,42 +140,47 @@ def _moe_dlogits_readonly_kernel(
     ds1 = (g1 - dot_gw) * inv
     dl0 = ds0 * s0 * (1.0 - s0)
     dl1 = ds1 * s1 * (1.0 - s1)
-    offs_e = tl.arange(0, E)
+    offs_e = tl.arange(0, E_PAD)
+    e_mask = offs_e < E
     out = tl.where(offs_e[None, :] == i0[:, None], dl0[:, None], tl.where(offs_e[None, :] == i1[:, None], dl1[:, None], 0.0))
-    tl.store(dl_ptr + offs_n[:, None] * stride_dln + offs_e[None, :], out.to(dl_ptr.dtype.element_ty), mask=valid[:, None])
+    tl.store(dl_ptr + offs_n[:, None] * stride_dln + offs_e[None, :], out.to(dl_ptr.dtype.element_ty), mask=valid[:, None] & e_mask[None, :])
 
 
 @triton.jit
 def _update_moe_biases_kernel(
     bias_ptrs_ptr, load_ptrs_ptr,
-    inv_e, rate, E: tl.constexpr,
+    inv_e, rate, E: tl.constexpr, E_PAD: tl.constexpr,
 ):
     """Single-launch batched DeepSeek-V3 auxiliary-loss-free router bias update across all MoE layers."""
     m = tl.program_id(0)
     b_ptr = tl.load(bias_ptrs_ptr + m).to(tl.pointer_type(tl.float32))
     l_ptr = tl.load(load_ptrs_ptr + m).to(tl.pointer_type(tl.float32))
-    offs = tl.arange(0, E)
-    ld = tl.load(l_ptr + offs)
+    offs = tl.arange(0, E_PAD)
+    m_e = offs < E
+    ld = tl.load(l_ptr + offs, mask=m_e, other=0.0)
     tot = tl.sum(ld, axis=0)
     if tot > 0.0:
         frac = ld / tl.maximum(tot, 1.0)
         diff = inv_e - frac
-        sgn = tl.where(diff > 0.0, 1.0, tl.where(diff < 0.0, -1.0, 0.0))
-        b = tl.load(b_ptr + offs)
-        b_new = tl.minimum(tl.maximum(b + sgn * rate, -2.0), 2.0)
-        tl.store(b_ptr + offs, b_new)
-    tl.store(l_ptr + offs, tl.zeros((E,), dtype=tl.float32))
+        sgn = tl.where(m_e, tl.where(diff > 0.0, 1.0, tl.where(diff < 0.0, -1.0, 0.0)), 0.0)
+        b = tl.load(b_ptr + offs, mask=m_e, other=0.0)
+        b_raw = tl.where(m_e, b + sgn * rate, 0.0)
+        b_mean = tl.sum(b_raw, axis=0) * inv_e
+        b_new = tl.minimum(tl.maximum(b_raw - b_mean, -2.0), 2.0)
+        tl.store(b_ptr + offs, b_new, mask=m_e)
+    tl.store(l_ptr + offs, tl.zeros((E_PAD,), dtype=tl.float32), mask=m_e)
 
 
 def update_moe_biases_batched(bias_ptrs: torch.Tensor, load_ptrs: torch.Tensor, n_mods: int, E: int, rate: float):
     """Update all `n_mods` MoE `router_bias` tensors and zero `_moe_load` in 1 GPU launch."""
     dev_idx = _dev_idx(bias_ptrs.device)
     stream = _cur_stream(dev_idx)
+    e_pad = triton.next_power_of_2(E)
     _run_ck(
-        ("upd_bias", dev_idx, E),
+        ("upd_bias", dev_idx, E, e_pad),
         _update_moe_biases_kernel, n_mods, 1, 1, stream,
         (bias_ptrs, load_ptrs, 1.0 / float(E), float(rate)),
-        dict(E=E, num_warps=1),
+        dict(E=E, E_PAD=e_pad, num_warps=1),
     )
 
 
@@ -209,27 +215,28 @@ def _route_sort_small_kernel(
 @triton.jit(do_not_specialize=["M"])
 def _route_sort_chunked2_kernel(
     flat_e_ptr, counts_ptr, offs_ptr, order_ptr, inv_order_ptr,
-    M, E: tl.constexpr, BLOCK_M: tl.constexpr,
+    M, E: tl.constexpr, E_PAD: tl.constexpr, BLOCK_M: tl.constexpr,
 ):
-    """Single-CTA 2-pass chunked counting sort for power-of-2 E <= 16 and M <= 8192 (1 launch, 0 temp allocs)."""
+    """Single-CTA 2-pass chunked counting sort for any E <= 16 and M <= 8192 (1 launch, 0 temp allocs)."""
     offs_m = tl.arange(0, BLOCK_M)
-    e_ids = tl.arange(0, E)
-    cnt = tl.zeros((E,), dtype=tl.int32)
+    e_ids = tl.arange(0, E_PAD)
+    e_mask = e_ids < E
+    cnt = tl.zeros((E_PAD,), dtype=tl.int32)
     for m0 in range(0, M, BLOCK_M):
         cur = m0 + offs_m
         valid = cur < M
         eid = tl.load(flat_e_ptr + cur, mask=valid, other=E).to(tl.int32)
-        match = (eid[:, None] == e_ids[None, :]) & valid[:, None]
+        match = (eid[:, None] == e_ids[None, :]) & valid[:, None] & e_mask[None, :]
         cnt += tl.sum(match.to(tl.int32), axis=0)
     off = tl.cumsum(cnt, axis=0)
-    tl.store(counts_ptr + e_ids, cnt)
-    tl.store(offs_ptr + e_ids, off)
+    tl.store(counts_ptr + e_ids, cnt, mask=e_mask)
+    tl.store(offs_ptr + e_ids, off, mask=e_mask)
     base = off - cnt
     for m0 in range(0, M, BLOCK_M):
         cur = m0 + offs_m
         valid = cur < M
         eid = tl.load(flat_e_ptr + cur, mask=valid, other=E).to(tl.int32)
-        match = (eid[:, None] == e_ids[None, :]) & valid[:, None]
+        match = (eid[:, None] == e_ids[None, :]) & valid[:, None] & e_mask[None, :]
         mi = match.to(tl.int32)
         rk = tl.cumsum(mi, axis=0) - 1
         pos = tl.sum(tl.where(match, base[None, :] + rk, 0), axis=1)
@@ -309,13 +316,14 @@ def _run_route_sort(
     if stream is None:
         stream = _cur_stream(dev_idx)
     fe_al = (flat_e.data_ptr() & 15) == 0
-    if E <= 16 and (E & (E - 1)) == 0 and M <= 8192:
+    if E <= 16 and M <= 8192:
         bm, nw = (128, 4) if M <= 256 else (512, 8)
+        e_pad = triton.next_power_of_2(E)
         _run_ck(
-            ("sort_c2", dev_idx, flat_e.dtype, fe_al, E, bm, nw),
+            ("sort_c2", dev_idx, flat_e.dtype, fe_al, E, e_pad, bm, nw),
             _route_sort_chunked2_kernel, 1, 1, 1, stream,
             (flat_e, counts, offs, order, inv_order, M),
-            dict(E=E, BLOCK_M=bm, num_warps=nw),
+            dict(E=E, E_PAD=e_pad, BLOCK_M=bm, num_warps=nw),
         )
         return counts, offs, order, inv_order
     if E <= 16 and M <= 512:
@@ -945,13 +953,14 @@ def _launch_top2_route(
     if N == 0:
         return top_idx, top_w, top_s
     bn = 128 if N >= 512 else 32
+    e_pad = triton.next_power_of_2(E)
     s_ln = logits.stride(0)
     al = ((logits.data_ptr() | bias.data_ptr()) & 15) == 0
     _run_ck(
-        ("rt2", dev_idx, logits.dtype, w_dtype, al, _s_sig(s_ln), E, bn),
+        ("rt2", dev_idx, logits.dtype, w_dtype, al, _s_sig(s_ln), E, e_pad, bn),
         _moe_top2_route_kernel, triton.cdiv(N, bn), 1, 1, stream,
         (logits, bias, top_idx, top_w, top_s, s_ln, N),
-        dict(E=E, BLOCK_N=bn, num_warps=4),
+        dict(E=E, E_PAD=e_pad, BLOCK_N=bn, num_warps=4),
     )
     return top_idx, top_w, top_s
 
@@ -961,15 +970,16 @@ def _launch_dlogits_readonly(
     d_logits: torch.Tensor, N: int, D: int, E: int, stream: int, dev_idx: int,
 ):
     bd = triton.next_power_of_2(D)
+    e_pad = triton.next_power_of_2(E)
     bn = 4
     nw = 4 if bd <= 512 else 8
     s_dy, s_ys, s_dl = dy.stride(0), y_s.stride(0), d_logits.stride(0)
     al = ((dy.data_ptr() | y_s.data_ptr() | top_idx.data_ptr() | top_s.data_ptr() | inv_order.data_ptr()) & 15) == 0
     _run_ck(
-        ("dl_ro", dev_idx, dy.dtype, y_s.dtype, d_logits.dtype, al, _s_sig(s_dy), _s_sig(s_ys), _s_sig(s_dl), D, E, bn, bd, nw),
+        ("dl_ro", dev_idx, dy.dtype, y_s.dtype, d_logits.dtype, al, _s_sig(s_dy), _s_sig(s_ys), _s_sig(s_dl), D, E, e_pad, bn, bd, nw),
         _moe_dlogits_readonly_kernel, triton.cdiv(N, bn), 1, 1, stream,
         (dy, y_s, top_idx, top_s, inv_order, d_logits, s_dy, s_ys, s_dl, N),
-        dict(D=D, E=E, BLOCK_N=bn, BLOCK_D=bd, num_warps=nw),
+        dict(D=D, E=E, E_PAD=e_pad, BLOCK_N=bn, BLOCK_D=bd, num_warps=nw),
     )
 
 

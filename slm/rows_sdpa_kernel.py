@@ -662,6 +662,322 @@ def _bwd(ctx, grad_out, grad_lse):
 _rows_sdpa_fwd_op.register_autograd(_bwd, setup_context=_setup)
 
 
+def _pick_idx_split_n(K: int, G: int, C2: int, block_n: int) -> int:
+    """Choose static CUDA-Graph-safe Split-N factor so small-K GQA `rows_sdpa_idx` saturates high-SM GPUs."""
+    n_tiles = C2 // block_n
+    kg = K * G
+    for s, cap in ((8, 64), (4, 128), (2, 256)):
+        if kg <= cap and n_tiles >= s and (n_tiles % s) == 0:
+            return s
+    return 1
+
+
+@triton.jit
+def _rows_sdpa_idx_tc_fwd_kernel(
+    q_ptr, kv_ptr, back_ptr, new_ptr, tlim_ptr, bounds_ptr, wj_ptr, ww_ptr,
+    out_ptr, lse_ptr, part_m_ptr, part_l_ptr, part_acc_ptr,
+    stride_qk, stride_qh,
+    stride_ku, stride_kg,
+    stride_bk,
+    stride_nk, stride_ng,
+    stride_ok, stride_oh,
+    stride_lk, stride_lh,
+    sm_scale_log2,
+    C2: tl.constexpr, H: tl.constexpr, G: tl.constexpr, G_MUL: tl.constexpr, HD: tl.constexpr,
+    BLOCK_N: tl.constexpr, SPLIT_N: tl.constexpr, USE_BF16: tl.constexpr,
+):
+    """Tensor-Core Split-N indexed GQA SDPA forward: pads `G_MUL` heads into 16xHD `tl.dot` tiles
+    (eliminating `(G_MUL, BLOCK_N, HD)` 3D FP32 register spilling) and splits `C2` across `SPLIT_N` CTAs."""
+    ki = tl.program_id(0)
+    gi = tl.program_id(1)
+    sn = tl.program_id(2)
+    ki_64 = ki.to(tl.int64)
+    gi_64 = gi.to(tl.int64)
+    h0 = gi * G_MUL
+    mi = tl.arange(0, 16)
+    m_valid = mi < G_MUL
+    di = tl.arange(0, HD)
+
+    t_lim = tl.load(tlim_ptr + ki)
+    split_len: tl.constexpr = C2 // SPLIT_N
+    split_start = sn * split_len
+    split_end = split_start + split_len
+
+    if SPLIT_N > 1:
+        if (sn > 0) & (split_start > t_lim):
+            base_ml = (ki_64 * H + (h0 + mi).to(tl.int64)) * SPLIT_N + sn
+            tl.store(part_m_ptr + base_ml, tl.full((16,), -1e30, dtype=tl.float32), mask=m_valid)
+            tl.store(part_l_ptr + base_ml, tl.zeros((16,), dtype=tl.float32), mask=m_valid)
+            return
+
+    cs = tl.load(bounds_ptr + ki)
+    ce = tl.load(bounds_ptr + ki + 1)
+    q_raw = tl.load(
+        q_ptr + ki_64 * stride_qk + (h0 + mi[:, None]).to(tl.int64) * stride_qh + di[None, :],
+        mask=m_valid[:, None], other=0.0,
+    )
+    q_f32 = q_raw.to(tl.float32)
+    q_dot = q_raw.to(tl.bfloat16) if USE_BF16 else q_f32
+
+    m_i = tl.full((16,), -1e30, dtype=tl.float32)
+    l_i = tl.zeros((16,), dtype=tl.float32)
+    acc = tl.zeros((16, HD), dtype=tl.float32)
+
+    kv_base = kv_ptr + gi_64 * stride_kg
+    b_base = back_ptr + ki_64 * stride_bk
+    offs_n0 = tl.arange(0, BLOCK_N)
+    loop_end = tl.minimum(split_end, t_lim + 1)
+
+    for start_n in range(split_start, loop_end, BLOCK_N):
+        offs_n = start_n + offs_n0
+        mask_n = offs_n <= t_lim
+        for e in range(cs, ce):
+            wwe = tl.load(ww_ptr + e)
+            mask_n = mask_n & (offs_n != wwe)
+        u_idx = tl.load(b_base + offs_n, mask=mask_n, other=0).to(tl.int64)
+        k_raw = tl.load(kv_base + u_idx[:, None] * stride_ku + di[None, :], mask=mask_n[:, None], other=0.0)
+        v_raw = tl.load(kv_base + u_idx[:, None] * stride_ku + HD + di[None, :], mask=mask_n[:, None], other=0.0)
+        if USE_BF16:
+            k_dot = k_raw.to(tl.bfloat16)
+            v_dot = v_raw.to(tl.bfloat16)
+            qk = tl.dot(q_dot, tl.trans(k_dot)) * sm_scale_log2
+        else:
+            k_dot = k_raw.to(tl.float32)
+            v_dot = v_raw.to(tl.float32)
+            qk = tl.dot(q_dot, tl.trans(k_dot), input_precision="ieee") * sm_scale_log2
+        valid_mn = m_valid[:, None] & mask_n[None, :]
+        qk = tl.where(valid_mn, qk, -1e30)
+        m_ij = tl.max(qk, axis=1)
+        m_new = tl.maximum(m_i, m_ij)
+        alpha = tl.math.exp2(m_i - m_new)
+        p = tl.where(valid_mn, tl.math.exp2(qk - m_new[:, None]), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha[:, None]
+        if USE_BF16:
+            acc = tl.dot(p.to(tl.bfloat16), v_dot, acc)
+        else:
+            acc = tl.dot(p, v_dot, acc, input_precision="ieee")
+        m_i = m_new
+
+    if sn == 0:
+        for e in range(cs, ce):
+            wwe = tl.load(ww_ptr + e)
+            if wwe <= t_lim:
+                wje = tl.load(wj_ptr + e).to(tl.int64)
+                nb = new_ptr + wje * stride_nk + gi_64 * stride_ng
+                kn = tl.load(nb + di).to(tl.float32)
+                vn = tl.load(nb + HD + di).to(tl.float32)
+                qkn = tl.sum(q_f32 * kn[None, :], axis=1) * sm_scale_log2
+                m_new = tl.where(m_valid, tl.maximum(m_i, qkn), m_i)
+                alpha = tl.math.exp2(m_i - m_new)
+                pn = tl.where(m_valid, tl.math.exp2(qkn - m_new), 0.0)
+                l_i = l_i * alpha + pn
+                acc = acc * alpha[:, None] + pn[:, None] * vn[None, :]
+                m_i = m_new
+
+    if SPLIT_N == 1:
+        inv_l = tl.where(m_valid & (l_i > 0.0), 1.0 / l_i, 0.0)
+        out = acc * inv_l[:, None]
+        lse = tl.where(m_valid & (l_i > 0.0), m_i + tl.math.log2(l_i), -1e30)
+        tl.store(
+            out_ptr + ki_64 * stride_ok + (h0 + mi[:, None]).to(tl.int64) * stride_oh + di[None, :],
+            out.to(out_ptr.dtype.element_ty), mask=m_valid[:, None],
+        )
+        tl.store(lse_ptr + ki_64 * stride_lk + (h0 + mi).to(tl.int64) * stride_lh, lse, mask=m_valid)
+    else:
+        base_ml = (ki_64 * H + (h0 + mi).to(tl.int64)) * SPLIT_N + sn
+        tl.store(part_m_ptr + base_ml, m_i, mask=m_valid)
+        tl.store(part_l_ptr + base_ml, l_i, mask=m_valid)
+        tl.store(part_acc_ptr + base_ml[:, None] * HD + di[None, :], acc, mask=m_valid[:, None])
+
+
+@triton.jit
+def _rows_sdpa_idx_split_merge_kernel(
+    part_m_ptr, part_l_ptr, part_acc_ptr, out_ptr, lse_ptr,
+    stride_ok, stride_oh, stride_lk, stride_lh,
+    H: tl.constexpr, HD: tl.constexpr, SPLIT_N: tl.constexpr,
+):
+    """Online-softmax merge of `SPLIT_N` partials -> `(K, H, HD)` out & `(K, H)` lse."""
+    ki = tl.program_id(0)
+    hi = tl.program_id(1)
+    ki_64 = ki.to(tl.int64)
+    hi_64 = hi.to(tl.int64)
+    base_ml = (ki_64 * H + hi_64) * SPLIT_N
+    di = tl.arange(0, HD)
+
+    m_i = tl.full((), -1e30, dtype=tl.float32)
+    l_i = tl.zeros((), dtype=tl.float32)
+    acc = tl.zeros((HD,), dtype=tl.float32)
+
+    for sn in tl.static_range(SPLIT_N):
+        l_s = tl.load(part_l_ptr + base_ml + sn)
+        if l_s > 0.0:
+            m_s = tl.load(part_m_ptr + base_ml + sn)
+            a_s = tl.load(part_acc_ptr + (base_ml + sn) * HD + di)
+            m_new = tl.maximum(m_i, m_s)
+            alpha = tl.math.exp2(m_i - m_new)
+            beta = tl.math.exp2(m_s - m_new)
+            l_i = l_i * alpha + l_s * beta
+            acc = acc * alpha + a_s * beta
+            m_i = m_new
+
+    inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+    out = acc * inv_l
+    lse = tl.where(l_i > 0.0, m_i + tl.math.log2(l_i), -1e30)
+    tl.store(out_ptr + ki_64 * stride_ok + hi_64 * stride_oh + di, out.to(out_ptr.dtype.element_ty))
+    tl.store(lse_ptr + ki_64 * stride_lk + hi_64 * stride_lh, lse)
+
+
+@triton.jit
+def _rows_sdpa_idx_tc_bwd_kernel(
+    q_ptr, kv_ptr, back_ptr, new_ptr, out_ptr, do_ptr, lse_ptr, tlim_ptr, bounds_ptr, wj_ptr, ww_ptr,
+    dq_ptr, dkv_ptr, dnew_ptr,
+    stride_qk, stride_qh,
+    stride_ku, stride_kg,
+    stride_bk,
+    stride_nk, stride_ng,
+    stride_ok, stride_oh,
+    stride_dok, stride_doh,
+    stride_lk, stride_lh,
+    stride_dqk, stride_dqh,
+    stride_dku, stride_dkg,
+    stride_dnk, stride_dng,
+    sm_scale, sm_scale_log2,
+    C2: tl.constexpr, H: tl.constexpr, G: tl.constexpr, G_MUL: tl.constexpr, HD: tl.constexpr,
+    BLOCK_N: tl.constexpr, SPLIT_N: tl.constexpr, USE_BF16: tl.constexpr,
+    NEED_Q: tl.constexpr, NEED_KV: tl.constexpr, NEED_NEW: tl.constexpr,
+):
+    """Tensor-Core Split-N indexed GQA SDPA backward: 16xHD `tl.dot` tiles (zero 3D FP32 register spilling)
+    and `SPLIT_N`-way parallelism across `C2`."""
+    ki = tl.program_id(0)
+    gi = tl.program_id(1)
+    sn = tl.program_id(2)
+    ki_64 = ki.to(tl.int64)
+    gi_64 = gi.to(tl.int64)
+    h0 = gi * G_MUL
+    mi = tl.arange(0, 16)
+    m_valid = mi < G_MUL
+    di = tl.arange(0, HD)
+
+    t_lim = tl.load(tlim_ptr + ki)
+    split_len: tl.constexpr = C2 // SPLIT_N
+    split_start = sn * split_len
+    split_end = split_start + split_len
+    if SPLIT_N > 1:
+        if (sn > 0) & (split_start > t_lim):
+            return
+
+    do_raw = tl.load(
+        do_ptr + ki_64 * stride_dok + (h0 + mi[:, None]).to(tl.int64) * stride_doh + di[None, :],
+        mask=m_valid[:, None], other=0.0,
+    )
+    do_f32 = do_raw.to(tl.float32)
+    if tl.sum((do_f32 != 0.0).to(tl.int32)) == 0:
+        if (SPLIT_N == 1) and NEED_Q:
+            tl.store(
+                dq_ptr + ki_64 * stride_dqk + (h0 + mi[:, None]).to(tl.int64) * stride_dqh + di[None, :],
+                tl.zeros((16, HD), dtype=dq_ptr.dtype.element_ty), mask=m_valid[:, None],
+            )
+        return
+
+    cs = tl.load(bounds_ptr + ki)
+    ce = tl.load(bounds_ptr + ki + 1)
+    q_raw = tl.load(
+        q_ptr + ki_64 * stride_qk + (h0 + mi[:, None]).to(tl.int64) * stride_qh + di[None, :],
+        mask=m_valid[:, None], other=0.0,
+    )
+    o_f32 = tl.load(
+        out_ptr + ki_64 * stride_ok + (h0 + mi[:, None]).to(tl.int64) * stride_oh + di[None, :],
+        mask=m_valid[:, None], other=0.0,
+    ).to(tl.float32)
+    lse = tl.load(lse_ptr + ki_64 * stride_lk + (h0 + mi).to(tl.int64) * stride_lh, mask=m_valid, other=0.0)
+    delta = tl.sum(do_f32 * o_f32, axis=1)
+
+    q_f32 = q_raw.to(tl.float32)
+    q_dot = q_raw.to(tl.bfloat16) if USE_BF16 else q_f32
+    do_dot = do_raw.to(tl.bfloat16) if USE_BF16 else do_f32
+
+    dq = tl.zeros((16, HD), dtype=tl.float32)
+    kv_base = kv_ptr + gi_64 * stride_kg
+    dkv_base = dkv_ptr + gi_64 * stride_dkg
+    b_base = back_ptr + ki_64 * stride_bk
+    offs_n0 = tl.arange(0, BLOCK_N)
+    loop_end = tl.minimum(split_end, t_lim + 1)
+
+    for start_n in range(split_start, loop_end, BLOCK_N):
+        offs_n = start_n + offs_n0
+        mask_n = offs_n <= t_lim
+        for e in range(cs, ce):
+            wwe = tl.load(ww_ptr + e)
+            mask_n = mask_n & (offs_n != wwe)
+        u_idx = tl.load(b_base + offs_n, mask=mask_n, other=0).to(tl.int64)
+        k_raw = tl.load(kv_base + u_idx[:, None] * stride_ku + di[None, :], mask=mask_n[:, None], other=0.0)
+        v_raw = tl.load(kv_base + u_idx[:, None] * stride_ku + HD + di[None, :], mask=mask_n[:, None], other=0.0)
+        if USE_BF16:
+            k_dot = k_raw.to(tl.bfloat16)
+            v_dot = v_raw.to(tl.bfloat16)
+            qk = tl.dot(q_dot, tl.trans(k_dot)) * sm_scale_log2
+            dp = tl.dot(do_dot, tl.trans(v_dot))
+        else:
+            k_dot = k_raw.to(tl.float32)
+            v_dot = v_raw.to(tl.float32)
+            qk = tl.dot(q_dot, tl.trans(k_dot), input_precision="ieee") * sm_scale_log2
+            dp = tl.dot(do_dot, tl.trans(v_dot), input_precision="ieee")
+        valid_mn = m_valid[:, None] & mask_n[None, :]
+        p = tl.where(valid_mn, tl.math.exp2(qk - lse[:, None]), 0.0)
+        ds_raw = tl.where(valid_mn, p * (dp - delta[:, None]), 0.0)
+        if NEED_Q:
+            if USE_BF16:
+                dq = tl.dot(ds_raw.to(tl.bfloat16), k_dot, dq)
+            else:
+                dq = tl.dot(ds_raw, k_dot, dq, input_precision="ieee")
+        if NEED_KV:
+            if USE_BF16:
+                dk = tl.dot(tl.trans(ds_raw.to(tl.bfloat16)), q_dot) * sm_scale
+                dv = tl.dot(tl.trans(p.to(tl.bfloat16)), do_dot)
+            else:
+                dk = tl.dot(tl.trans(ds_raw), q_dot, input_precision="ieee") * sm_scale
+                dv = tl.dot(tl.trans(p), do_dot, input_precision="ieee")
+            tl.atomic_add(dkv_base + u_idx[:, None] * stride_dku + di[None, :], dk, mask=mask_n[:, None], sem="relaxed")
+            tl.atomic_add(dkv_base + u_idx[:, None] * stride_dku + HD + di[None, :], dv, mask=mask_n[:, None], sem="relaxed")
+
+    if NEED_Q:
+        dq = dq * sm_scale
+
+    if sn == 0:
+        for e in range(cs, ce):
+            wwe = tl.load(ww_ptr + e)
+            if wwe <= t_lim:
+                wje = tl.load(wj_ptr + e).to(tl.int64)
+                nb = new_ptr + wje * stride_nk + gi_64 * stride_ng
+                kn = tl.load(nb + di).to(tl.float32)
+                vn = tl.load(nb + HD + di).to(tl.float32)
+                qkn = tl.sum(q_f32 * kn[None, :], axis=1) * sm_scale_log2
+                pn = tl.where(m_valid, tl.math.exp2(qkn - lse), 0.0)
+                dpn = tl.sum(do_f32 * vn[None, :], axis=1)
+                dsn = tl.where(m_valid, pn * (dpn - delta) * sm_scale, 0.0)
+                if NEED_Q:
+                    dq += dsn[:, None] * kn[None, :]
+                if NEED_NEW:
+                    dkn = tl.sum(dsn[:, None] * q_f32, axis=0)
+                    dvn = tl.sum(pn[:, None] * do_f32, axis=0)
+                    dnb = dnew_ptr + wje * stride_dnk + gi_64 * stride_dng
+                    tl.atomic_add(dnb + di, dkn, sem="relaxed")
+                    tl.atomic_add(dnb + HD + di, dvn, sem="relaxed")
+
+    if NEED_Q:
+        if SPLIT_N == 1:
+            tl.store(
+                dq_ptr + ki_64 * stride_dqk + (h0 + mi[:, None]).to(tl.int64) * stride_dqh + di[None, :],
+                dq.to(dq_ptr.dtype.element_ty), mask=m_valid[:, None],
+            )
+        else:
+            tl.atomic_add(
+                dq_ptr + ki_64 * stride_dqk + (h0 + mi[:, None]).to(tl.int64) * stride_dqh + di[None, :],
+                dq, mask=m_valid[:, None], sem="relaxed",
+            )
+
+
 def _launch_rows_sdpa_idx_fwd(
     q: torch.Tensor, kv_u: torch.Tensor, back: torch.Tensor, new_kv: torch.Tensor,
     tlim: torch.Tensor, bounds: torch.Tensor, wj: torch.Tensor, ww: torch.Tensor,
@@ -682,10 +998,18 @@ def _launch_rows_sdpa_idx_fwd(
     wj_c = wj.contiguous()
     ww_c = ww.contiguous()
     sm_scale_log2 = (1.0 / math.sqrt(HD)) * _LOG2E
-    bn_f = 128 if (H == G and C2 >= 128) else 64
+    use_bf16 = (qc.dtype == torch.bfloat16 and kvc.dtype == torch.bfloat16)
+    bn_f = 64
+    split_n = _pick_idx_split_n(K, G, C2, bn_f)
     didx = dev_idx(qc.device)
     stream = cur_stream(didx)
-    al = ((qc.data_ptr() | kvc.data_ptr() | bc.data_ptr() | nc.data_ptr() | tlim_c.data_ptr() | bnd_c.data_ptr() | wj_c.data_ptr() | ww_c.data_ptr() | out.data_ptr() | lse.data_ptr()) & 15) == 0
+    if split_n > 1:
+        part_m = torch.empty((K, H, split_n), dtype=torch.float32, device=q.device)
+        part_l = torch.empty((K, H, split_n), dtype=torch.float32, device=q.device)
+        part_acc = torch.empty((K, H, split_n, HD), dtype=torch.float32, device=q.device)
+    else:
+        part_m = part_l = part_acc = q.new_empty(1, dtype=torch.float32)
+    al = ((qc.data_ptr() | kvc.data_ptr() | bc.data_ptr() | nc.data_ptr() | tlim_c.data_ptr() | bnd_c.data_ptr() | wj_c.data_ptr() | ww_c.data_ptr() | out.data_ptr() | lse.data_ptr() | part_m.data_ptr() | part_l.data_ptr() | part_acc.data_ptr()) & 15) == 0
     s0, s1 = qc.stride(0), qc.stride(1)
     k0, k1 = kvc.stride(0), kvc.stride(1)
     b0 = bc.stride(0)
@@ -693,14 +1017,76 @@ def _launch_rows_sdpa_idx_fwd(
     o0, o1 = out.stride(0), out.stride(1)
     l0, l1 = lse.stride(0), lse.stride(1)
     run_ck(
-        ("rs_if", didx, qc.dtype, kvc.dtype, bc.dtype, tlim_c.dtype, bnd_c.dtype, wj_c.dtype, ww_c.dtype,
-         al, s_sig(s0, s1, k0, k1, b0, n0, n1, o0, o1, l0, l1), C2, H, G, HD, bn_f),
-        _rows_sdpa_idx_fwd_kernel, K, G, 1, stream,
-        (qc, kvc, bc, nc, tlim_c, bnd_c, wj_c, ww_c, out, lse,
+        ("rs_itcf", didx, qc.dtype, kvc.dtype, bc.dtype, tlim_c.dtype, bnd_c.dtype, wj_c.dtype, ww_c.dtype,
+         al, s_sig(s0, s1, k0, k1, b0, n0, n1, o0, o1, l0, l1), C2, H, G, HD, bn_f, split_n, use_bf16),
+        _rows_sdpa_idx_tc_fwd_kernel, K, G, split_n, stream,
+        (qc, kvc, bc, nc, tlim_c, bnd_c, wj_c, ww_c, out, lse, part_m, part_l, part_acc,
          s0, s1, k0, k1, b0, n0, n1, o0, o1, l0, l1, sm_scale_log2),
-        dict(C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_N=bn_f, num_warps=4),
+        dict(C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_N=bn_f, SPLIT_N=split_n, USE_BF16=use_bf16, num_warps=4),
     )
+    if split_n > 1:
+        alm = ((part_m.data_ptr() | part_l.data_ptr() | part_acc.data_ptr() | out.data_ptr() | lse.data_ptr()) & 15) == 0
+        run_ck(
+            ("rs_itcm", didx, out.dtype, alm, s_sig(o0, o1, l0, l1), H, HD, split_n),
+            _rows_sdpa_idx_split_merge_kernel, K, H, 1, stream,
+            (part_m, part_l, part_acc, out, lse, o0, o1, l0, l1),
+            dict(H=H, HD=HD, SPLIT_N=split_n, num_warps=4),
+        )
     return out, lse
+
+
+def _launch_rows_sdpa_idx_bwd(
+    go: torch.Tensor, q: torch.Tensor, kv_u: torch.Tensor, back: torch.Tensor, new_kv: torch.Tensor,
+    out: torch.Tensor, lse: torch.Tensor,
+    tlim: torch.Tensor, bounds: torch.Tensor, wj: torch.Tensor, ww: torch.Tensor,
+    dkv_f32: torch.Tensor, dnew_f32: torch.Tensor,
+    need_q: bool, need_kv: bool, need_new: bool,
+) -> torch.Tensor:
+    K, H, HD = q.shape
+    _, G, _ = kv_u.shape
+    _, C2 = back.shape
+    goc = go if go.stride(-1) == 1 else go.contiguous()
+    qc = q if q.stride(-1) == 1 else q.contiguous()
+    kvc = kv_u if kv_u.stride(-1) == 1 else kv_u.contiguous()
+    bc = back if (back.stride(-1) == 1 and back.dtype == torch.int32) else back.to(torch.int32).contiguous()
+    nc = new_kv if new_kv.stride(-1) == 1 else new_kv.contiguous()
+    oc = out if out.stride(-1) == 1 else out.contiguous()
+    lsec = lse if lse.stride(-1) == 1 else lse.contiguous()
+    tlim_c = tlim.contiguous()
+    bnd_c = bounds.contiguous()
+    wj_c = wj.contiguous()
+    ww_c = ww.contiguous()
+    use_bf16 = (qc.dtype == torch.bfloat16 and kvc.dtype == torch.bfloat16)
+    bn_b = 32 if HD >= 128 else 64
+    split_n = _pick_idx_split_n(K, G, C2, bn_b)
+    if need_q:
+        dq_buf = torch.zeros((K, H, HD), dtype=torch.float32, device=q.device) if split_n > 1 else torch.empty((K, H, HD), dtype=q.dtype, device=q.device)
+    else:
+        dq_buf = q.new_empty(1, dtype=torch.float32 if split_n > 1 else q.dtype)
+    sm_scale = 1.0 / math.sqrt(HD)
+    didx = dev_idx(qc.device)
+    stream = cur_stream(didx)
+    al = ((qc.data_ptr() | kvc.data_ptr() | bc.data_ptr() | nc.data_ptr() | oc.data_ptr() | goc.data_ptr() | lsec.data_ptr() | tlim_c.data_ptr() | bnd_c.data_ptr() | wj_c.data_ptr() | ww_c.data_ptr() | dq_buf.data_ptr() | dkv_f32.data_ptr() | dnew_f32.data_ptr()) & 15) == 0
+    dq0, dq1 = (dq_buf.stride(0), dq_buf.stride(1)) if need_q else (0, 0)
+    dk0, dk1 = (dkv_f32.stride(0), dkv_f32.stride(1)) if need_kv else (0, 0)
+    dn0, dn1 = (dnew_f32.stride(0), dnew_f32.stride(1)) if need_new else (0, 0)
+    run_ck(
+        ("rs_itcb", didx, qc.dtype, kvc.dtype, bc.dtype, tlim_c.dtype, bnd_c.dtype, wj_c.dtype, ww_c.dtype,
+         al, s_sig(qc.stride(0), qc.stride(1), kvc.stride(0), kvc.stride(1), bc.stride(0), nc.stride(0), nc.stride(1),
+                   oc.stride(0), oc.stride(1), goc.stride(0), goc.stride(1), lsec.stride(0), lsec.stride(1),
+                   dq0, dq1, dk0, dk1, dn0, dn1),
+         C2, H, G, HD, bn_b, split_n, use_bf16, need_q, need_kv, need_new),
+        _rows_sdpa_idx_tc_bwd_kernel, K, G, split_n, stream,
+        (qc, kvc, bc, nc, oc, goc, lsec, tlim_c, bnd_c, wj_c, ww_c, dq_buf, dkv_f32, dnew_f32,
+         qc.stride(0), qc.stride(1), kvc.stride(0), kvc.stride(1), bc.stride(0), nc.stride(0), nc.stride(1),
+         oc.stride(0), oc.stride(1), goc.stride(0), goc.stride(1), lsec.stride(0), lsec.stride(1),
+         dq0, dq1, dk0, dk1, dn0, dn1, sm_scale, sm_scale * _LOG2E),
+        dict(C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_N=bn_b, SPLIT_N=split_n, USE_BF16=use_bf16,
+             NEED_Q=need_q, NEED_KV=need_kv, NEED_NEW=need_new, num_warps=4),
+    )
+    if need_q and split_n > 1:
+        return dq_buf.to(q.dtype)
+    return dq_buf
 
 
 @torch.library.custom_op("slm::rows_sdpa_idx_fwd", mutates_args=())
@@ -726,48 +1112,20 @@ def _rows_sdpa_idx_bwd_op(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     K, H, HD = q.shape
     U, G, _ = kv_u.shape
-    _, C2 = back.shape
-    dq = torch.empty((K, H, HD), dtype=q.dtype, device=q.device) if need_q else q.new_empty(1)
     # Head-major (G, U, 2*HD) transposed to (U, G, 2*HD): zero cross-head cache-line false sharing on atomics.
     dkv_buf = torch.zeros((G, U, 2 * HD), dtype=torch.float32, device=kv_u.device) if need_kv else q.new_empty(1, dtype=torch.float32)
     dkv_f32 = dkv_buf.transpose(0, 1) if need_kv else dkv_buf
     dnew_f32 = torch.zeros((K, G, 2 * HD), dtype=torch.float32, device=new_kv.device) if need_new else q.new_empty(1, dtype=torch.float32)
     if K == 0 or not (need_q or need_kv or need_new):
+        dq = torch.empty((K, H, HD), dtype=q.dtype, device=q.device) if need_q else q.new_empty(1)
         return (
             dq,
             dkv_f32.to(dtype=kv_u.dtype, memory_format=torch.contiguous_format) if need_kv else kv_u.new_empty(1),
             dnew_f32.to(new_kv.dtype) if need_new else new_kv.new_empty(1),
         )
-    goc = go if go.stride(-1) == 1 else go.contiguous()
-    qc = q if q.stride(-1) == 1 else q.contiguous()
-    kvc = kv_u if kv_u.stride(-1) == 1 else kv_u.contiguous()
-    bc = back if (back.stride(-1) == 1 and back.dtype == torch.int32) else back.to(torch.int32).contiguous()
-    nc = new_kv if new_kv.stride(-1) == 1 else new_kv.contiguous()
-    oc = out if out.stride(-1) == 1 else out.contiguous()
-    lsec = lse if lse.stride(-1) == 1 else lse.contiguous()
-    tlim_c = tlim.contiguous()
-    bnd_c = bounds.contiguous()
-    wj_c = wj.contiguous()
-    ww_c = ww.contiguous()
-    sm_scale = 1.0 / math.sqrt(HD)
-    didx = dev_idx(qc.device)
-    stream = cur_stream(didx)
-    al = ((qc.data_ptr() | kvc.data_ptr() | bc.data_ptr() | nc.data_ptr() | oc.data_ptr() | goc.data_ptr() | lsec.data_ptr() | tlim_c.data_ptr() | bnd_c.data_ptr() | wj_c.data_ptr() | ww_c.data_ptr() | dq.data_ptr() | dkv_f32.data_ptr() | dnew_f32.data_ptr()) & 15) == 0
-    dq0, dq1 = (dq.stride(0), dq.stride(1)) if need_q else (0, 0)
-    dk0, dk1 = (dkv_f32.stride(0), dkv_f32.stride(1)) if need_kv else (0, 0)
-    dn0, dn1 = (dnew_f32.stride(0), dnew_f32.stride(1)) if need_new else (0, 0)
-    run_ck(
-        ("rs_ib", didx, qc.dtype, kvc.dtype, bc.dtype, tlim_c.dtype, bnd_c.dtype, wj_c.dtype, ww_c.dtype,
-         al, s_sig(qc.stride(0), qc.stride(1), kvc.stride(0), kvc.stride(1), bc.stride(0), nc.stride(0), nc.stride(1),
-                   oc.stride(0), oc.stride(1), goc.stride(0), goc.stride(1), lsec.stride(0), lsec.stride(1),
-                   dq0, dq1, dk0, dk1, dn0, dn1),
-         C2, H, G, HD, need_q, need_kv, need_new),
-        _rows_sdpa_idx_bwd_kernel, K, G, 1, stream,
-        (qc, kvc, bc, nc, oc, goc, lsec, tlim_c, bnd_c, wj_c, ww_c, dq, dkv_f32, dnew_f32,
-         qc.stride(0), qc.stride(1), kvc.stride(0), kvc.stride(1), bc.stride(0), nc.stride(0), nc.stride(1),
-         oc.stride(0), oc.stride(1), goc.stride(0), goc.stride(1), lsec.stride(0), lsec.stride(1),
-         dq0, dq1, dk0, dk1, dn0, dn1, sm_scale, sm_scale * _LOG2E),
-        dict(C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_N=64, NEED_Q=need_q, NEED_KV=need_kv, NEED_NEW=need_new, num_warps=4),
+    dq = _launch_rows_sdpa_idx_bwd(
+        go, q, kv_u, back, new_kv, out, lse, tlim, bounds, wj, ww,
+        dkv_f32, dnew_f32, need_q, need_kv, need_new,
     )
     return (
         dq,
@@ -864,11 +1222,10 @@ def _rows_sdpa_idx_shared_bwd_op(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     K, H, HD = q.shape
     U, G, _ = kv_u.shape
-    _, C2 = back.shape
-    dq = torch.empty((K, H, HD), dtype=q.dtype, device=q.device) if need_q else q.new_empty(1)
     dnew_f32 = torch.zeros((K, G, 2 * HD), dtype=torch.float32, device=new_kv.device) if need_new else q.new_empty(1, dtype=torch.float32)
     tok_g = q.new_zeros(())
     if K == 0 or not (need_q or need_kv or need_new):
+        dq = torch.empty((K, H, HD), dtype=q.dtype, device=q.device) if need_q else q.new_empty(1)
         return dq, (dnew_f32.to(new_kv.dtype) if need_new else new_kv.new_empty(1)), tok_g
     if need_kv:
         bid_i = int(bid.item())
@@ -881,36 +1238,9 @@ def _rows_sdpa_idx_shared_bwd_op(
         dkv_f32 = dkv_buf.transpose(0, 1)
     else:
         dkv_f32 = q.new_empty(1, dtype=torch.float32)
-    goc = go if go.stride(-1) == 1 else go.contiguous()
-    qc = q if q.stride(-1) == 1 else q.contiguous()
-    kvc = kv_u if kv_u.stride(-1) == 1 else kv_u.contiguous()
-    bc = back if (back.stride(-1) == 1 and back.dtype == torch.int32) else back.to(torch.int32).contiguous()
-    nc = new_kv if new_kv.stride(-1) == 1 else new_kv.contiguous()
-    oc = out if out.stride(-1) == 1 else out.contiguous()
-    lsec = lse if lse.stride(-1) == 1 else lse.contiguous()
-    tlim_c = tlim.contiguous()
-    bnd_c = bounds.contiguous()
-    wj_c = wj.contiguous()
-    ww_c = ww.contiguous()
-    sm_scale = 1.0 / math.sqrt(HD)
-    didx = dev_idx(qc.device)
-    stream = cur_stream(didx)
-    al = ((qc.data_ptr() | kvc.data_ptr() | bc.data_ptr() | nc.data_ptr() | oc.data_ptr() | goc.data_ptr() | lsec.data_ptr() | tlim_c.data_ptr() | bnd_c.data_ptr() | wj_c.data_ptr() | ww_c.data_ptr() | dq.data_ptr() | dkv_f32.data_ptr() | dnew_f32.data_ptr()) & 15) == 0
-    dq0, dq1 = (dq.stride(0), dq.stride(1)) if need_q else (0, 0)
-    dk0, dk1 = (dkv_f32.stride(0), dkv_f32.stride(1)) if need_kv else (0, 0)
-    dn0, dn1 = (dnew_f32.stride(0), dnew_f32.stride(1)) if need_new else (0, 0)
-    run_ck(
-        ("rs_ib", didx, qc.dtype, kvc.dtype, bc.dtype, tlim_c.dtype, bnd_c.dtype, wj_c.dtype, ww_c.dtype,
-         al, s_sig(qc.stride(0), qc.stride(1), kvc.stride(0), kvc.stride(1), bc.stride(0), nc.stride(0), nc.stride(1),
-                   oc.stride(0), oc.stride(1), goc.stride(0), goc.stride(1), lsec.stride(0), lsec.stride(1),
-                   dq0, dq1, dk0, dk1, dn0, dn1),
-         C2, H, G, HD, need_q, need_kv, need_new),
-        _rows_sdpa_idx_bwd_kernel, K, G, 1, stream,
-        (qc, kvc, bc, nc, oc, goc, lsec, tlim_c, bnd_c, wj_c, ww_c, dq, dkv_f32, dnew_f32,
-         qc.stride(0), qc.stride(1), kvc.stride(0), kvc.stride(1), bc.stride(0), nc.stride(0), nc.stride(1),
-         oc.stride(0), oc.stride(1), goc.stride(0), goc.stride(1), lsec.stride(0), lsec.stride(1),
-         dq0, dq1, dk0, dk1, dn0, dn1, sm_scale, sm_scale * _LOG2E),
-        dict(C2=C2, H=H, G=G, G_MUL=H // G, HD=HD, BLOCK_N=64, NEED_Q=need_q, NEED_KV=need_kv, NEED_NEW=need_new, num_warps=4),
+    dq = _launch_rows_sdpa_idx_bwd(
+        go, q, kv_u, back, new_kv, out, lse, tlim, bounds, wj, ww,
+        dkv_f32, dnew_f32, need_q, need_kv, need_new,
     )
     return dq, (dnew_f32.to(new_kv.dtype) if need_new else new_kv.new_empty(1)), tok_g
 

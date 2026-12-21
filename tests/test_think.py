@@ -566,3 +566,83 @@ def test_max_think_default_512_and_long_prompt_pointers_survive():
     finally:
         T.REACH, T.VARIED = old_reach, old_varied
 
+
+def test_div_nonint_and_irrational_think_exact_and_eval_invariant():
+    """Training-only `t_div` emits self-verified `<think>` traces for terminating decimals,
+    exact mixed fractions / quotient+remainder, rounded repeating decimals, and irrational
+    square roots with exact `fed_next` parity, while eval/canonical `t_div` stays 100%
+    exact-integer `columns_div` with zero `<think>`."""
+    import math
+    import re
+    from decimal import Decimal, ROUND_HALF_UP
+    from fractions import Fraction
+    from slm.tok import SYMBOLS
+
+    tok = Vocab(open("runs/diag/words/16384-mix10b.txt").read().split() + list(SYMBOLS))
+    cum = T.boosted({name: (1 if name == "div" else 0) for name, _, _ in T.TASKS})
+
+    # 1. Eval invariance: ZERO <think> when narrow=0, near=0, varied_body=0
+    for seed in range(15):
+        conv = T.conversation(random.Random(f"div-ev-{seed}"), 1024, 512, tok, cum, narrow=0.0, near=0.0)
+        for turn in conv.turns:
+            assert THINK not in turn.toks, f"div emitted <think> in eval mode: {turn.prompt!r}"
+
+    # 2. Training mode: all 4 non-integer/irrational sub-modes + silent integer division, exact math & fed_next
+    seen = {"exact_int": 0, "term_dec": 0, "mixed": 0, "rem": 0, "repeat_dec": 0, "sqrt": 0}
+    for seed in range(50):
+        conv = T.conversation(random.Random(f"div-tr-{seed}"), 1024, 512, tok, cum,
+                              narrow=0.15, near=0.5, varied_body=T.VARIED_BODY)
+        batch, _, _ = as_tensor([conv], 1024, 512, 2)
+        idx, mask = batch[:, 0].long(), batch[:, 1]
+        fed = fed_next(idx)
+        next_mask = torch.nn.functional.pad(mask[:, 1:], (0, 1), value=0)
+        real = idx != PAD
+        assert torch.equal(fed[real], (next_mask == 0)[real]), f"fed_next mismatch in div seed {seed}"
+        for turn in conv.turns:
+            if THINK not in turn.toks:
+                seen["exact_int"] += 1
+                continue
+            s = turn.toks.index(THINK) + 1
+            e = turn.toks.index(END, s)
+            th = tok.dec(turn.toks[s:e], specials=False)
+            assert "->" not in th and "=>" not in th and "User is asking" not in th
+            p, ans = turn.prompt, turn.answer
+            if "sqrt(" in p or "square root of" in p:
+                seen["sqrt"] += 1
+                m_n = re.search(r"(?:sqrt\(|square root of )(\d+)", p)
+                m_dp = re.search(r"(\d+) decimal place", p)
+                assert m_n and m_dp, (p, ans)
+                n, dp = int(m_n.group(1)), int(m_dp.group(1))
+                assert math.isqrt(n) ** 2 != n
+                exp = str(Decimal(n).sqrt().quantize(Decimal("0." + "0" * dp), rounding=ROUND_HALF_UP))
+                assert ans == exp, (p, th, ans, exp)
+            elif "mixed" in p:
+                seen["mixed"] += 1
+                m = re.search(r"(\d+)\s*(?:/|by)\s*(\d+)", p)
+                a, b = int(m.group(1)), int(m.group(2))
+                q_s, frac_s = ans.split()
+                rn, rd = map(int, frac_s.split("/"))
+                assert math.gcd(rn, rd) == 1 and 0 < rn < rd
+                assert Fraction(int(q_s) * rd + rn, rd) == Fraction(a, b), (p, th, ans)
+            elif "remainder" in p:
+                seen["rem"] += 1
+                m = re.search(r"(\d+)\s*(?:/|divided by|by)\s*(\d+)", p)
+                a, b = int(m.group(1)), int(m.group(2))
+                q, rem = divmod(a, b)
+                assert ans == f"{q} remainder {rem}", (p, th, ans)
+            elif "decimal places" in p:
+                seen["repeat_dec"] += 1
+                m = re.search(r"(\d+)\s*(?:/|by)\s*(\d+)", p)
+                m_dp = re.search(r"(\d+) decimal places", p)
+                a, b, dp = int(m.group(1)), int(m.group(2)), int(m_dp.group(1))
+                exp = str((Decimal(a) / Decimal(b)).quantize(Decimal("0." + "0" * dp), rounding=ROUND_HALF_UP))
+                assert ans == exp, (p, th, ans, exp)
+            else:
+                seen["term_dec"] += 1
+                m = re.search(r"(\d+)\s*(?:/|by)\s*(\d+)", p)
+                a, b = int(m.group(1)), int(m.group(2))
+                assert Decimal(ans) == Decimal(a) / Decimal(b), (p, th, ans)
+    for k, v in seen.items():
+        assert v >= 5, f"under-sampled div sub-mode {k}: {seen}"
+
+

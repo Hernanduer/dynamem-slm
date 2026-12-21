@@ -1006,10 +1006,10 @@ def _kv_fill_1pass_step_kernel(
     P_START: tl.constexpr, N_FILL: tl.constexpr, D_LAST: tl.constexpr, COPY_D: tl.constexpr,
     TWO_HD: tl.constexpr, BLOCK_2HD: tl.constexpr,
 ):
-    bi = tl.program_id(0)
-    gi = tl.program_id(1)
-    slot = tl.load(n_ptr + bi)
-    offs = tl.arange(0, BLOCK_2HD)
+    bi = tl.program_id(0).to(tl.int64)
+    gi = tl.program_id(1).to(tl.int64)
+    slot = tl.load(n_ptr + bi).to(tl.int64)
+    offs = tl.arange(0, BLOCK_2HD).to(tl.int64)
     mask = offs < TWO_HD
     base_dst = kv_ptr + bi * stride_kvb + gi * stride_kvg + slot * stride_kvn + offs
     base_src = src_ptr + bi * stride_sb + gi * stride_sg + offs
@@ -1048,10 +1048,10 @@ def _kv_copy_pass0_step_kernel(
     stride_kvb, stride_kvp, stride_kvg, stride_kvn,
     SRC_P: tl.constexpr, DST_START: tl.constexpr, P: tl.constexpr, TWO_HD: tl.constexpr, BLOCK_2HD: tl.constexpr,
 ):
-    bi = tl.program_id(0)
-    gi = tl.program_id(1)
-    slot = tl.load(n_ptr + bi)
-    offs = tl.arange(0, BLOCK_2HD)
+    bi = tl.program_id(0).to(tl.int64)
+    gi = tl.program_id(1).to(tl.int64)
+    slot = tl.load(n_ptr + bi).to(tl.int64)
+    offs = tl.arange(0, BLOCK_2HD).to(tl.int64)
     mask = offs < TWO_HD
     base = kv_ptr + bi * stride_kvb + gi * stride_kvg + slot * stride_kvn + offs
     v0 = tl.load(base + SRC_P * stride_kvp, mask=mask, other=0.0)

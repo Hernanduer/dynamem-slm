@@ -209,7 +209,7 @@ def test_cap_invariant_remember_recall_and_multiperson_chat_mem():
         for t in conv.turns:
             if "'s " in t.prompt:
                 head_tok = t.prompt.split("'s ")[0].split()[-1]
-                if t.answer == "ok":
+                if T.task_name(t.tid) == "remember":
                     if head_tok[:1].isupper():
                         cap_rem += 1
                     else:

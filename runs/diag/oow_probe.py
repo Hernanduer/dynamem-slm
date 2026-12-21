@@ -406,19 +406,27 @@ def score_multi_q(model, dev, multi_q, overlay=True, batch_size=16):
 @torch.inference_mode()
 def measure_write_gates(model, dev, data):
     c, tok = model.c, model.tok
-    captured = []
+    captured, captured_r = [], []
     orig_record = model.mem.record
+    orig_retro = model.mem.retro_record if model.mem.retro_d else None
 
     def wrapped_record(h, valid):
         v, g = orig_record(h, valid)
         captured.append(g.detach().cpu())
         return v, g
 
+    def wrapped_retro(*args, **kwargs):
+        out_r = orig_retro(*args, **kwargs)
+        captured_r.append(out_r[3].detach().cpu())
+        return out_r
+
     model.mem.record = wrapped_record
+    if orig_retro is not None:
+        model.mem.retro_record = wrapped_retro
     out = {}
     try:
         for fam in ("passage_fact", "story_mc", "world_state", "rules_fact", "kv_prose"):
-            gf, gl = [], []
+            gf, gl, rf, rl = [], [], [], []
             for it in data["oow_650"][fam][:12]:
                 pt = [BOS, USER] + tok.enc(it["prompt"]) + [ASST]
                 ft = len(tok.enc(it["prompt"][:it["fact_end"]]))
@@ -426,15 +434,27 @@ def measure_write_gates(model, dev, data):
                 idx = torch.full((1, L), PAD, dtype=torch.long, device=dev)
                 idx[0, :len(pt)] = torch.tensor(pt, dtype=torch.long)
                 captured.clear()
+                captured_r.clear()
                 model(idx, thr=0.0, head=False)
                 g = captured[0][0, :len(pt), 0]
                 gf.append(g[2:2 + ft])
                 gl.append(g[2 + ft:len(pt) - 20])
+                if captured_r:
+                    rg = captured_r[0].view(1, -1, model.mem.retro_h, 1).mean(-2)[0, :len(pt), 0]
+                    rf.append(rg[2:2 + ft])
+                    rl.append(rg[2 + ft:len(pt) - 20])
             mf = torch.cat(gf).mean().item()
             ml = torch.cat(gl).mean().item()
-            out[fam] = {"g_fact": mf, "g_fill": ml, "ratio": mf / max(ml, 1e-4)}
+            entry = {"g_fact": mf, "g_fill": ml, "ratio": mf / max(ml, 1e-4)}
+            if rf:
+                rmf = torch.cat(rf).mean().item()
+                rml = torch.cat(rl).mean().item()
+                entry.update({"rg_fact": rmf, "rg_fill": rml, "rg_ratio": rmf / max(rml, 1e-4)})
+            out[fam] = entry
     finally:
         model.mem.record = orig_record
+        if orig_retro is not None:
+            model.mem.retro_record = orig_retro
     return out
 
 
@@ -507,6 +527,16 @@ def main():
         "oow_1050_gnll_off": bk_gnll("oow_1050", "ov_off"),
         "g_fact_mean": sum(v["g_fact"] for v in res["gates"].values()) / len(res["gates"]),
         "g_fill_mean": sum(v["g_fill"] for v in res["gates"].values()) / len(res["gates"]),
+        **({
+            "rg_fact_mean": sum(v["rg_fact"] for v in res["gates"].values()) / len(res["gates"]),
+            "rg_fill_mean": sum(v["rg_fill"] for v in res["gates"].values()) / len(res["gates"]),
+        } if "rg_fact" in next(iter(res["gates"].values())) else {}),
+        **({
+            "lex_eta0": float(m.lex_ent.eta0.item()),
+            "lex_eta1": float(m.lex_ent.eta1.item()),
+            "lex_gain0": float(m.lex_ent.eta_min + (2.0 - m.lex_ent.eta_min) * torch.sigmoid(m.lex_ent.eta0).item()),
+            "lex_gain1": float(m.lex_ent.eta_min + (2.0 - m.lex_ent.eta_min) * torch.sigmoid(m.lex_ent.eta1).item()),
+        } if getattr(m.c, "lex_ent", 0) else {}),
     }
 
     base = json.loads(Path(a.compare).read_text()) if a.compare else None
@@ -525,7 +555,9 @@ def main():
     print(f"OOW_AVG={s['oow_avg']:.1f}%{_d('oow_avg', s['oow_avg'])} (dM_gain {s['oow_dm_gain']:+.1f}pt) | "
           f"oow_650 gNLL={s['oow_650_gnll']:.3f} (off {s['oow_650_gnll_off']:.3f}, dM {s['oow_650_gnll']-s['oow_650_gnll_off']:+.3f}) | "
           f"oow_1050 gNLL={s['oow_1050_gnll']:.3f} (off {s['oow_1050_gnll_off']:.3f}, dM {s['oow_1050_gnll']-s['oow_1050_gnll_off']:+.3f})")
-    print(f"WRITE GATE g: fact={s['g_fact_mean']:.3f} vs fill={s['g_fill_mean']:.3f} (ratio {s['g_fact_mean']/max(s['g_fill_mean'],1e-4):.1f}x)")
+    print(f"WRITE GATE g: fact={s['g_fact_mean']:.3f} vs fill={s['g_fill_mean']:.3f} (ratio {s['g_fact_mean']/max(s['g_fill_mean'],1e-4):.1f}x)"
+          + (f" | RETRO g: fact={s['rg_fact_mean']:.3f} vs fill={s['rg_fill_mean']:.3f} (ratio {s['rg_fact_mean']/max(s['rg_fill_mean'],1e-4):.1f}x)" if "rg_fact_mean" in s else "")
+          + (f" | LEX eta=({s['lex_eta0']:+.2f},{s['lex_eta1']:+.2f}) gain=({s['lex_gain0']:.2f},{s['lex_gain1']:.2f})" if "lex_eta0" in s else ""))
     print(f"\n{'family':14s} | {'in_chunk':>14s} | {'cross_512':>14s} | {'oow_650 (off)':>21s} | {'oow_1050 (off)':>21s} | {'g_fact/fill':>13s}")
     for fam in ("passage_fact", "story_mc", "world_state", "rules_fact", "kv_prose"):
         def fmt_cell(bk, ov=True):

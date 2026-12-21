@@ -61,15 +61,17 @@ SUBSYSTEM_ORDER = (
 
 def classify_param(name):
     """Map any SLM parameter name into a canonical subsystem bucket (1D RMSNorm scales isolated in `norms`)."""
-    if name == "vocab":
+    if name in ("vocab", "vocab_bias"):
         return "vocab"
     if name == "vocab_in":
         return "vocab_in"
-    if name == "norm.w" or name.endswith((".n1.w", ".n2.w", ".norm.w", ".in_norm.w")):
+    if name in ("norm.w", "out_norm.w") or name.endswith((".n1.w", ".n2.w", ".norm.w", ".in_norm.w", ".feat_norm.w")):
         return "norms"
     if name.startswith(("word_in.", "emb.")):
         return "io.in"
-    if name.startswith(("word.", "says.")):
+    if name.startswith("spell."):
+        return "io.out" if (".proj_out." in name or ".scale_out" in name) else "io.in"
+    if name.startswith(("word.", "says.", "out_fc.", "emb_out.")) or name == "emb_bias":
         return "io.out"
     for blk in ("pre", "loop", "coda"):
         if name.startswith(f"{blk}."):
@@ -164,7 +166,7 @@ def analyze_weights(model):
         g = classify_param(name)
         groups[g]["params"] += p.numel()
         if p.ndim >= 2 and min(p.shape[0], p.numel() // p.shape[0]) >= 2:
-            st = matrix_spectral_stats(p, center=(name in ("vocab", "vocab_in", "emb.weight")))
+            st = matrix_spectral_stats(p, center=(name in ("vocab", "vocab_in", "emb.weight", "emb_out.weight")))
             if st is not None:
                 st["shape"] = list(p.shape)
                 st["numel"] = p.numel()
@@ -351,7 +353,7 @@ def analyze_activations(model, dev, prose_idx, reason_idx):
                     }
                     moe_stats[bname] = st
                 xf = x2.to(moe_mod.w_fc.dtype)
-                sc = torch.sigmoid(moe_mod.router(xf).float()) + moe_mod.router_bias
+                sc = torch.sigmoid(moe_mod.router(xf)[:, :E].float()) + moe_mod.router_bias
                 top_idx = sc.topk(K, dim=-1).indices  # (N, K)
                 st["total_slots"] += N * K
                 if moe_mod.sh_fc is not None:

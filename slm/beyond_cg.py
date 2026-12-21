@@ -445,10 +445,11 @@ USE_FOREACH = True  # collapse per-param/per-state copy/add/zero launches inside
 class BeyondCGPool:
     """Shared-pool bucketed split CUDA Graphs for `SLM.beyond()` (`K in {16, 32, 64, 128}`) and story `_rows_tail`."""
 
-    def __init__(self, model, compile_inner: bool = True, dynamic_compile: bool = True):
+    def __init__(self, model, compile_inner: bool = True, dynamic_compile: bool = True, deep_mode: bool = False):
         self.m = model
         self.compile_inner = compile_inner
         self.dynamic_compile = dynamic_compile
+        self.deep_mode = bool(deep_mode)
         self.pool = torch.cuda.graph_pool_handle()
         self.buckets = {}
         self.shared_bufs = None
@@ -512,9 +513,9 @@ class BeyondCGPool:
     def _part_a(self, xk, sk, phk, on, lift, ck, sees, wi, wj, ww, tlim, bounds, wj32, ww32, weigh, err, widx, wval, xak, v0k, *rest):
         from .memory import nearby_rows_scatter_heads
         m = self.m
-        n_loop = len(m.loop)
-        wins = list(rest[:n_loop])
-        midk = list(rest[n_loop:]) if len(rest) > n_loop else None
+        n_kv = len(m.loop) - (1 if m._mid_mlp_idx() >= 0 else 0)
+        wins = list(rest[:n_kv])
+        midk = list(rest[n_kv:]) if len(rest) > n_kv else None
         hnk = m.norm(xk)
         xk_in = xk if xak is None else xk + xak
         xk_in = xk_in + torch.where(on[:, None], m._mhc_read_2d(hnk, sk), 0).to(xk.dtype)
@@ -982,7 +983,7 @@ class _BeyondCGFn(torch.autograd.Function):
             counts_sum = sb["counts_sum"].clone()
 
         ctx.pool_obj = pool_obj; ctx.bkt = bkt; ctx.K = K; ctx.S = S; ctx.gen = pool_obj.gen
-        ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_mid = n_mid
+        ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_kv = n_kv; ctx.n_mid = n_mid
         ctx.seg_id = seg_id; ctx.bag_bid = bag_bid; ctx.sets_bag_bid = sets_bag_bid; ctx.has_pk = has_pk
         ctx.save_for_backward(
             on_all, back_all, ckpt_xk, ckpt_sk, ckpt_phk, ckpt_rows, ckpt_zv, ckpt_got,
@@ -1312,7 +1313,7 @@ class _RowsTailCGFn(torch.autograd.Function):
             counts_sum = sb["counts_sum"].clone()
 
         ctx.pool_obj = pool_obj; ctx.bkt = bkt; ctx.K = K; ctx.S = S; ctx.gen = pool_obj.gen
-        ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_mid = n_mid
+        ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_kv = n_kv; ctx.n_mid = n_mid
         ctx.seg_id = seg_id; ctx.bag_bid = bag_bid; ctx.sets_bag_bid = sets_bag_bid; ctx.has_pk = has_pk
         ctx.has_gd = gdk is not None
         ctx.hk_dt = hk_prev0.dtype; ctx.stop_dt = stop_prev0.dtype
@@ -1548,6 +1549,7 @@ def try_rows_tail_cg(model, x, h, stop, active, b, t, start_r, D, tie, cis, seen
             or model.mem.slow or model.mem.read_h <= 1 or not c.mem_gate or not c.step_gate
             or lanes is None or phist is None or xa is None or v0 is None or mid is None or near is None
             or shared is None or K == 0 or K > max(BUCKETS)
+            or c.loop0_frozen_kv
             or (sets is not None and not isinstance(sets, Loaded))):
         return None
     (B, T, _), n = x.shape, seen.shape[1]
@@ -1701,10 +1703,11 @@ U_MAX = max(U_TIERS)
 class PreLoopBeyondCGPool:
     """Shared-pool bucketed split CUDA Graphs for `c.mem_pre_loop=True, near=None` forced `SLM.beyond()`."""
 
-    def __init__(self, model, compile_inner: bool = True, dynamic_compile: bool = True):
+    def __init__(self, model, compile_inner: bool = True, dynamic_compile: bool = True, deep_mode: bool = False):
         self.m = model
         self.compile_inner = compile_inner
         self.dynamic_compile = dynamic_compile
+        self.deep_mode = bool(deep_mode)
         self.pool = torch.cuda.graph_pool_handle()
         self.buckets = {}
         self.shared_bufs = None
@@ -1811,10 +1814,11 @@ class PreLoopBeyondCGPool:
                 lift, ck, sees, wi, wj, ww, tlim, bounds, wj32, ww32, back_2d, v0k, *rest):
         m = self.m
         n_loop = len(m.loop)
-        kv_u_list = list(rest[:n_loop])
-        kv_toks = rest[n_loop:2 * n_loop]
-        kv_bids = rest[2 * n_loop:3 * n_loop]
-        p = 3 * n_loop
+        n_kv = n_loop - (1 if m._mid_mlp_idx() >= 0 else 0)
+        kv_u_list = list(rest[:n_kv])
+        kv_toks = rest[n_kv:2 * n_kv]
+        kv_bids = rest[2 * n_kv:3 * n_kv]
+        p = 3 * n_kv
         n_moe = len(self.moe_dw_layers) if self.moe_dw_bids else 0
         if n_moe:
             moe_toks = rest[p:p + n_moe]; p += n_moe
@@ -1825,7 +1829,7 @@ class PreLoopBeyondCGPool:
         else:
             moe_shared = None
         midk = list(rest[p:]) if len(rest) > p else None
-        win_shared = [(kv_toks[i], kv_bids[i]) for i in range(n_loop)]
+        win_shared = [(kv_toks[i], kv_bids[i]) for i in range(n_kv)]
         got = m.mem.out_heads(None, [got_mem])
         gate, counts = m._read_gate_parts(y_in, on[:, None], h_m)
         got = got * gate
@@ -1834,7 +1838,7 @@ class PreLoopBeyondCGPool:
         out_b = m._rows_blocks(
             xk_mem, lift, ck, kv_u_list, sees, wi, wj, ww, on, v0k, midk,
             r_meta=(tlim, bounds, wj32, ww32), back_2d=back_2d, win_shared=win_shared, sg_msg=sg_msg,
-            moe_shared=moe_shared,
+            moe_shared=moe_shared, deep_mode=self.deep_mode,
         )
         cand, new_midk = out_b if midk is not None else (out_b, [])
         dx = cand - xk
@@ -2043,7 +2047,7 @@ class PreLoopBeyondCGPool:
             self.a_pidx = [p_idx[id(p)] for p in self.a_params]
             self.b_pidx = [p_idx[id(p)] for p in self.b_params]
             self._clear_moe_bids()
-            if ac_dtype in (torch.bfloat16, torch.float16) and HAS_TRITON:
+            if (not self.deep_mode) and ac_dtype in (torch.bfloat16, torch.float16) and HAS_TRITON:
                 try:
                     from . import moe_kernel as mk
                     from .layers import relu2 as _relu2
@@ -2409,9 +2413,10 @@ class _PreBeyondCGFn(torch.autograd.Function):
                 pk, pl, bag_bid, sets_bag_bid,
                 xk, sk, phk, back_all, lift, xak, v0k, compact_flat, bag_tok, sets_bag_tok, *kv_mid_params):
         n_loop = len(pool_obj.m.loop)
+        n_kv = n_loop - (1 if pool_obj.m._mid_mlp_idx() >= 0 else 0)
         n_mid = n_loop - 1
-        kv_u_list = kv_mid_params[:n_loop]
-        midk = kv_mid_params[n_loop:n_loop + n_mid]
+        kv_u_list = kv_mid_params[:n_kv]
+        midk = kv_mid_params[n_kv:n_kv + n_mid]
         sb = pool_obj.shared_bufs
         H = pool_obj.m.mem.read_h
         dev = xk.device
@@ -2523,7 +2528,7 @@ class _PreBeyondCGFn(torch.autograd.Function):
             counts_sum = sb["counts_sum"].clone()
 
         ctx.pool_obj = pool_obj; ctx.bkt = bkt; ctx.K = K; ctx.S = S; ctx.U = U; ctx.gen = pool_obj.gen
-        ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_mid = n_mid
+        ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_kv = n_kv; ctx.n_mid = n_mid
         ctx.seg_id = seg_id; ctx.bag_bid = bag_bid; ctx.sets_bag_bid = sets_bag_bid; ctx.has_pk = has_pk
         ctx.kv_dt = kv_u_list[0].dtype
         ctx.save_for_backward(
@@ -2541,7 +2546,7 @@ class _PreBeyondCGFn(torch.autograd.Function):
         pool_obj, bkt, K, S, U = ctx.pool_obj, ctx.bkt, ctx.K, ctx.S, ctx.U
         if ctx.gen != pool_obj.gen:
             raise RuntimeError(f"Stale PreLoopBeyondCGPool context in backward (ctx.gen={ctx.gen} != pool.gen={pool_obj.gen})")
-        n_loop, n_mid, dv = ctx.n_loop, ctx.n_mid, ctx.dv
+        n_kv, n_mid, dv = ctx.n_kv, ctx.n_mid, ctx.dv
         kp = bkt["kp"]
         sb = pool_obj.shared_bufs
         H = pool_obj.m.mem.read_h
@@ -2551,7 +2556,7 @@ class _PreBeyondCGFn(torch.autograd.Function):
          lift, xak, v0k, own) = saved[:19]
         p = 19
         ckpt_midk = saved[p:p + n_mid]; p += n_mid
-        kv_u_list = saved[p:p + n_loop]; p += n_loop
+        kv_u_list = saved[p:p + n_kv]; p += n_kv
         if ctx.has_pk:
             pk, pl_col, compact_flat = saved[p:p + 3]
         else:
@@ -2744,11 +2749,12 @@ class _PreBeyondCGFn(torch.autograd.Function):
         )
 
 
-def _get_or_capture_pre_bucket(model, kb, U, xk, sk, phk, midk, lift, ck, v0k, kv_u_list, back_2d, got_dt):
-    pool_obj = getattr(model, "_beyond_pre_cg_pool", None)
+def _get_or_capture_pre_bucket(model, kb, U, xk, sk, phk, midk, lift, ck, v0k, kv_u_list, back_2d, got_dt, deep_mode: bool = False):
+    attr = "_beyond_pre_cg_pool_deep" if deep_mode else "_beyond_pre_cg_pool"
+    pool_obj = getattr(model, attr, None)
     if pool_obj is None:
-        pool_obj = PreLoopBeyondCGPool(model, compile_inner=True, dynamic_compile=getattr(model, "_beyond_cg_dynamic", True))
-        model._beyond_pre_cg_pool = pool_obj
+        pool_obj = PreLoopBeyondCGPool(model, compile_inner=True, dynamic_compile=getattr(model, "_beyond_cg_dynamic", True), deep_mode=deep_mode)
+        setattr(model, attr, pool_obj)
     ac_enabled = torch.is_autocast_enabled("cuda")
     ac_dtype = torch.get_autocast_dtype("cuda") if ac_enabled else xk.dtype
     key = (kb, ac_enabled, ac_dtype)
@@ -2784,6 +2790,7 @@ def try_beyond_pre_cg(model, x, rows, start, cis, seen, sets, feeds, place, thou
             or near is not None or lanes is None or phist is None or xa is None or v0 is None or mid is None
             or shared is None or last < start or len(rows) == 0 or len(rows) > max(BUCKETS)
             or (sets is not None and not isinstance(sets, Loaded))
+            or (c.loop_deep_experts > 0 and start < c.loop_deep_from <= last)
             or not model._use_rows_idx(x)):
         if _fp._ACTIVE is not None and x.is_cuda and torch.is_grad_enabled() and c.mem_pre_loop:
             if len(rows) == 0 or last < start:
@@ -2832,14 +2839,15 @@ def try_beyond_pre_cg(model, x, rows, start, cis, seen, sets, feeds, place, thou
     bag_tok, bag_bid = shared
     sets_bag_tok, sets_bag_bid = sets.shared if (has_pk and getattr(sets, "shared", None) is not None) else (None, None)
     compact_arg = compact_flat.detach() if sets_bag_bid is not None else compact_flat
-    prev_pool = getattr(model, "_beyond_pre_cg_pool", None)
+    deep_mode = bool(c.loop_deep_experts > 0 and start >= c.loop_deep_from)
+    prev_pool = getattr(model, "_beyond_pre_cg_pool_deep" if deep_mode else "_beyond_pre_cg_pool", None)
     prev_gen = prev_pool.gen if prev_pool is not None else -1
     prev_ucap = prev_pool.u_cap if prev_pool is not None else 0
     ac_en = torch.is_autocast_enabled("cuda")
     ac_dt = torch.get_autocast_dtype("cuda") if ac_en else xk.dtype
     had_bkt = prev_pool is not None and (kb, ac_en, ac_dt) in prev_pool.buckets and U <= prev_ucap
     pool_obj, bkt = _get_or_capture_pre_bucket(
-        model, kb, U, xk, sk, phk, midk, lift, ck, v0k, kv_u_list, back_2d, laid_flat.dtype,
+        model, kb, U, xk, sk, phk, midk, lift, ck, v0k, kv_u_list, back_2d, laid_flat.dtype, deep_mode=deep_mode,
     )
     if bkt is None:
         if _fp._ACTIVE is not None:
@@ -2877,14 +2885,16 @@ class _PreRowsTailCGFn(torch.autograd.Function):
                 *wins_mid_params):
         n_loop = len(pool_obj.m.loop)
         n_mid = n_loop - 1
-        wins_rest = wins_mid_params[:n_mid]
-        midk = wins_mid_params[n_mid:2 * n_mid]
+        l0_frozen = kv0_all is None
+        n_wins = (n_loop if l0_frozen else n_mid) - (1 if pool_obj.m._mid_mlp_idx() >= 0 else 0)
+        wins_rest = wins_mid_params[:n_wins]
+        midk = wins_mid_params[n_wins:n_wins + n_mid]
         sb = pool_obj.shared_bufs
         H = pool_obj.m.mem.read_h
         dev = xk.device
         pool_obj.seg_counter += 1
         seg_id = pool_obj.seg_counter
-        pool_obj.load_invariants(bkt, K, U, None, ck, sees, wi, wj, ww, back_2d, xak, v0k, (None, *wins_rest), gd=gdk)
+        pool_obj.load_invariants(bkt, K, U, None, ck, sees, wi, wj, ww, back_2d, xak, v0k, wins_rest if l0_frozen else (None, *wins_rest), gd=gdk)
         pool_obj.active_seg_id = seg_id
 
         has_pk = pk is not None and len(pk) > 0 and compact_flat is not None
@@ -2936,8 +2946,10 @@ class _PreRowsTailCGFn(torch.autograd.Function):
                 sb["own_col"][:K].copy_(own.to(torch.int64) * keys)
                 _load_pk_into_sb(sb, K, keys, has_pk, pk, (pl.to(torch.int64) * keys) if has_pk else None, comp_c)
                 for s in range(S):
-                    cp_d = [ckpt_xk[s], ckpt_sk[s], ckpt_phk[s], *(c[s] for c in ckpt_midk), on_all[s], sb["on"][:K], sb["lift"], sb["kv_u"][0][:U]]
-                    cp_s = [*st_cur, on_k, on_k, lifts[s], kv0_all[s]]
+                    cp_d = [ckpt_xk[s], ckpt_sk[s], ckpt_phk[s], *(c[s] for c in ckpt_midk), on_all[s], sb["on"][:K], sb["lift"]]
+                    cp_s = [*st_cur, on_k, on_k, lifts[s]]
+                    if not l0_frozen:
+                        cp_d.append(sb["kv_u"][0][:U]); cp_s.append(kv0_all[s])
                     if hm_list is not None:
                         cp_d.append(sb["hm"]); cp_s.append(hm_list[s])
                     _foreach_copy_grouped(cp_d, cp_s)
@@ -2969,7 +2981,8 @@ class _PreRowsTailCGFn(torch.autograd.Function):
                     on_all[s].copy_(on_k)
                     sb["on"][:K].copy_(on_k)
                     sb["lift"].copy_(lifts[s])
-                    sb["kv_u"][0][:U].copy_(kv0_all[s])
+                    if not l0_frozen:
+                        sb["kv_u"][0][:U].copy_(kv0_all[s])
                     if hm_list is not None:
                         sb["hm"].copy_(hm_list[s])
 
@@ -3011,16 +3024,18 @@ class _PreRowsTailCGFn(torch.autograd.Function):
             counts_sum = sb["counts_sum"].clone()
 
         ctx.pool_obj = pool_obj; ctx.bkt = bkt; ctx.K = K; ctx.S = S; ctx.U = U; ctx.start_r = start_r
-        ctx.gen = pool_obj.gen; ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_mid = n_mid
+        ctx.gen = pool_obj.gen; ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_mid = n_mid; ctx.n_wins = n_wins
         ctx.seg_id = seg_id; ctx.bag_bid = bag_bid; ctx.sets_bag_bid = sets_bag_bid; ctx.has_pk = has_pk
         ctx.has_gd = gdk is not None
-        ctx.kv_dt = kv0_all.dtype
+        ctx.l0_frozen = l0_frozen
+        ctx.kv_dt = wins_rest[0].dtype if l0_frozen else kv0_all.dtype
         ctx.hk_dt = hk_prev0.dtype; ctx.stop_dt = stop_prev0.dtype
         ctx.save_for_backward(
             on_all, ckpt_xk, ckpt_sk, ckpt_phk, ckpt_rows, ckpt_zv, ckpt_got,
             laid_c, ck, sees, wi, wj, ww, back_2d,
-            lifts, kv0_all, xak, v0k, own,
+            lifts, xak, v0k, own,
             *ckpt_midk, *wins_rest,
+            *(() if l0_frozen else (kv0_all,)),
             *([gdk] if gdk is not None else []),
             *([pk, pl_col, compact_flat] if has_pk else []),
         )
@@ -3032,17 +3047,20 @@ class _PreRowsTailCGFn(torch.autograd.Function):
         pool_obj, bkt, K, S, U = ctx.pool_obj, ctx.bkt, ctx.K, ctx.S, ctx.U
         if ctx.gen != pool_obj.gen:
             raise RuntimeError(f"Stale PreLoopBeyondCGPool context in _PreRowsTailCGFn.backward (ctx.gen={ctx.gen} != pool.gen={pool_obj.gen})")
-        n_loop, n_mid, dv = ctx.n_loop, ctx.n_mid, ctx.dv
+        n_loop, n_mid, n_wins, dv = ctx.n_loop, ctx.n_mid, ctx.n_wins, ctx.dv
         kp = bkt["kp"]
         sb = pool_obj.shared_bufs
         H = pool_obj.m.mem.read_h
         saved = ctx.saved_tensors
         (on_all, ckpt_xk, ckpt_sk, ckpt_phk, ckpt_rows, ckpt_zv, ckpt_got,
          laid_flat, ck, sees, wi, wj, ww, back_2d,
-         lifts, kv0_all, xak, v0k, own) = saved[:19]
-        p = 19
+         lifts, xak, v0k, own) = saved[:18]
+        p = 18
         ckpt_midk = saved[p:p + n_mid]; p += n_mid
-        wins_rest = saved[p:p + n_mid]; p += n_mid
+        wins_rest = saved[p:p + n_wins]; p += n_wins
+        kv0_all = None if ctx.l0_frozen else saved[p]
+        if not ctx.l0_frozen:
+            p += 1
         gdk = saved[p] if ctx.has_gd else None
         if ctx.has_gd:
             p += 1
@@ -3052,7 +3070,7 @@ class _PreRowsTailCGFn(torch.autograd.Function):
             pk = pl_col = compact_flat = None
 
         if pool_obj.active_seg_id != ctx.seg_id:
-            pool_obj.load_invariants(bkt, K, U, None, ck, sees, wi, wj, ww, back_2d, xak, v0k, (None, *wins_rest), gd=gdk)
+            pool_obj.load_invariants(bkt, K, U, None, ck, sees, wi, wj, ww, back_2d, xak, v0k, wins_rest if ctx.l0_frozen else (None, *wins_rest), gd=gdk)
             pool_obj.active_seg_id = ctx.seg_id
 
         dev = laid_flat.device
@@ -3087,14 +3105,14 @@ class _PreRowsTailCGFn(torch.autograd.Function):
             else:
                 for t_ in z_list:
                     t_.zero_()
-            for d_ in sb["dkv_u"][1:]:
+            for d_ in sb["dkv_u"][0 if ctx.l0_frozen else 1:]:
                 d_[:, :U].zero_()
             sb["g_counts"].copy_(g_counts) if g_counts is not None else sb["g_counts"].zero_()
 
             carry_hk = torch.zeros((K, sb["xk"].shape[-1]), dtype=sb["xk"].dtype, device=dev)
             carry_stop = torch.zeros((K,), dtype=torch.float32, device=dev)
             g_lifts = torch.empty_like(lifts)
-            g_kv0_all = torch.empty_like(kv0_all)
+            g_kv0_all = None if ctx.l0_frozen else torch.empty_like(kv0_all)
             d_got_all = torch.empty((S, K * H, dv), dtype=laid_flat.dtype, device=dev)
             laid_c = laid_flat.contiguous()
             comp_c = compact_flat.detach().contiguous() if ctx.has_pk else None
@@ -3116,8 +3134,10 @@ class _PreRowsTailCGFn(torch.autograd.Function):
                     gst_s = torch.where(on_s, tot_st, 0.0)
                     carry_stop = torch.where(on_s, 0.0, tot_st)
 
-                    cp_d = [*g_out_dst, *st_cur, sb["g_hk"][:K], sb["g_stop"][:K], sb["on"][:K], sb["got_mem"][:K], sb["lift"], sb["kv_u"][0][:U]]
-                    cp_s = [*d_st_src, ckpt_xk[s], ckpt_sk[s], ckpt_phk[s], *(c[s] for c in ckpt_midk), ghk_s, gst_s, on_s, ckpt_got[s], lifts[s], kv0_all[s]]
+                    cp_d = [*g_out_dst, *st_cur, sb["g_hk"][:K], sb["g_stop"][:K], sb["on"][:K], sb["got_mem"][:K], sb["lift"]]
+                    cp_s = [*d_st_src, ckpt_xk[s], ckpt_sk[s], ckpt_phk[s], *(c[s] for c in ckpt_midk), ghk_s, gst_s, on_s, ckpt_got[s], lifts[s]]
+                    if not ctx.l0_frozen:
+                        cp_d.append(sb["kv_u"][0][:U]); cp_s.append(kv0_all[s])
                     if g_xks is not None:
                         cp_d.append(sb["g_new"][:K]); cp_s.append(g_xks[s])
                     else:
@@ -3126,13 +3146,15 @@ class _PreRowsTailCGFn(torch.autograd.Function):
                         cp_d.append(sb["hm"]); cp_s.append(hm_list[s])
                     _foreach_copy_grouped(cp_d, cp_s)
                     sb["d_lift"].zero_()
-                    sb["dkv_u"][0][:, :U].zero_()
+                    if not ctx.l0_frozen:
+                        sb["dkv_u"][0][:, :U].zero_()
 
                     g_bwd.replay()
 
                     d_got_all[s].copy_(sb["d_got_mem"][:K].reshape(-1, dv))
                     g_lifts[s].copy_(sb["d_lift"])
-                    g_kv0_all[s].copy_(sb["dkv_u"][0][:, :U].transpose(0, 1))
+                    if not ctx.l0_frozen:
+                        g_kv0_all[s].copy_(sb["dkv_u"][0][:, :U].transpose(0, 1))
                 if ctx.has_pk:
                     own_c_i = own.to(idt)[:, None, None] * ctx.keys
                     zi_all = ckpt_rows.view(S, K, H, A) - own_c_i[None]
@@ -3173,11 +3195,13 @@ class _PreRowsTailCGFn(torch.autograd.Function):
                     sb["on"][:K].copy_(on_s)
                     sb["got_mem"][:K].copy_(ckpt_got[s])
                     sb["lift"].copy_(lifts[s])
-                    sb["kv_u"][0][:U].copy_(kv0_all[s])
+                    if not ctx.l0_frozen:
+                        sb["kv_u"][0][:U].copy_(kv0_all[s])
                     if hm_list is not None:
                         sb["hm"].copy_(hm_list[s])
                     sb["d_lift"].zero_()
-                    sb["dkv_u"][0][:, :U].zero_()
+                    if not ctx.l0_frozen:
+                        sb["dkv_u"][0][:, :U].zero_()
 
                     ga_fwd.replay()
                     gb_fwd.replay()
@@ -3200,7 +3224,8 @@ class _PreRowsTailCGFn(torch.autograd.Function):
 
                     ga_bwd.replay()
                     g_lifts[s].copy_(sb["d_lift"])
-                    g_kv0_all[s].copy_(sb["dkv_u"][0][:, :U].transpose(0, 1))
+                    if not ctx.l0_frozen:
+                        g_kv0_all[s].copy_(sb["dkv_u"][0][:, :U].transpose(0, 1))
 
             if ctx.bag_bid is not None:
                 bid_i = int(ctx.bag_bid.item())
@@ -3238,7 +3263,7 @@ class _PreRowsTailCGFn(torch.autograd.Function):
             g_v0k = bkt["dv0k_buf"][:, :, :K].clone()
             g_wins_rest = tuple(
                 d_[:, :U].transpose(0, 1).to(dtype=ctx.kv_dt, memory_format=torch.contiguous_format)
-                for d_ in sb["dkv_u"][1:]
+                for d_ in sb["dkv_u"][0 if ctx.l0_frozen else 1:]
             )
             g_params = _foreach_clone_grouped(pool_obj.d_params) if USE_FOREACH else tuple(dp.clone() for dp in pool_obj.d_params)
             g_bag_tok = laid_flat.new_zeros(()) if ctx.bag_bid is not None else None
@@ -3267,6 +3292,7 @@ def try_pre_loop_rows_tail_cg(model, x, h, stop, active, b, t, start_r, D, tie, 
             or near is not None or lanes is None or phist is None or xa is None or v0 is None or mid is None
             or shared is None or K == 0 or K > max(BUCKETS)
             or (sets is not None and not isinstance(sets, Loaded))
+            or (c.loop_deep_experts > 0 and D > c.loop_deep_from)
             or not model._use_rows_idx(x)):
         if _fp._ACTIVE is not None and x.is_cuda and torch.is_grad_enabled() and c.mem_pre_loop:
             reason = (
@@ -3290,13 +3316,17 @@ def try_pre_loop_rows_tail_cg(model, x, h, stop, active, b, t, start_r, D, tie, 
             _fp.note("rows_tail_cg", "data_skip", reason=reason, K=K, E=len(wi), U=U, max_U=U_MAX)
         return None
     lifts = model.passes[start_r:D] + tie  # (S, d)
-    kv_fn = getattr(model, "quick_win_kv0_batch", None)
-    if kv_fn is not None and U > 1 and S > 1:
-        torch._dynamo.maybe_mark_dynamic(x_s, 0)
-        torch._dynamo.maybe_mark_dynamic(lifts, 0)
-        kv0_all = kv_fn(x_s, lifts, cis_s, v0_s)
+    l0_frozen = bool(c.loop0_frozen_kv and kv_mid is not None)
+    if l0_frozen:
+        kv0_all = None
     else:
-        kv0_all = model._win_kv0_batch(x_s, lifts, cis_s, v0_s)
+        kv_fn = getattr(model, "quick_win_kv0_batch", None)
+        if kv_fn is not None and U > 1 and S > 1:
+            torch._dynamo.maybe_mark_dynamic(x_s, 0)
+            torch._dynamo.maybe_mark_dynamic(lifts, 0)
+            kv0_all = kv_fn(x_s, lifts, cis_s, v0_s)
+        else:
+            kv0_all = model._win_kv0_batch(x_s, lifts, cis_s, v0_s)
     own, pairs, _ = model._rows_ready(b, t, n, sets, None)
     laid = seen.flatten(0, 1)
     keys_n, dv = laid.shape[-2:]
@@ -3321,7 +3351,7 @@ def try_pre_loop_rows_tail_cg(model, x, h, stop, active, b, t, start_r, D, tie, 
     ac_dt = torch.get_autocast_dtype("cuda") if ac_en else xk.dtype
     had_bkt = prev_pool is not None and (kb, ac_en, ac_dt) in prev_pool.buckets and U <= prev_ucap
     pool_obj, bkt = _get_or_capture_pre_bucket(
-        model, kb, U, xk, sk, phk, midk, lifts[0], ck, v0k, [kv0_all[0], *wins_rest], back_2d, laid_flat.dtype,
+        model, kb, U, xk, sk, phk, midk, lifts[0], ck, v0k, list(wins_rest) if l0_frozen else [kv0_all[0], *wins_rest], back_2d, laid_flat.dtype,
     )
     if bkt is None:
         if _fp._ACTIVE is not None:
@@ -3330,7 +3360,7 @@ def try_pre_loop_rows_tail_cg(model, x, h, stop, active, b, t, start_r, D, tie, 
     if _fp._ACTIVE is not None:
         cg_st = "grew" if (prev_ucap > 0 and pool_obj.u_cap > prev_ucap) else ("replay" if (had_bkt and pool_obj.gen == prev_gen) else "capture")
         _fp.note("rows_tail_cg", cg_st, K=K, E=len(wi), U=U, bucket=kb, u_cap=pool_obj.u_cap)
-        _fp.note("rows_shared", "captured", layers=1 + len(wins_rest), u_cap=pool_obj.u_cap)
+        _fp.note("rows_shared", "captured", layers=len(wins_rest) if l0_frozen else (1 + len(wins_rest)), u_cap=pool_obj.u_cap)
     bag_tok, bag_bid = shared
     sets_bag_tok, sets_bag_bid = sets.shared if (has_pk and getattr(sets, "shared", None) is not None) else (None, None)
     compact_arg = compact_flat.detach() if sets_bag_bid is not None else compact_flat

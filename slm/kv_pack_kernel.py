@@ -526,3 +526,563 @@ def kv_rope_vres_pack(
         sl_t = empty_i
     out, _ = _kv_pack_fwd_op(kv_3d, cis, gk_t, v0_t, vlam_t, sg_t, sl_t, int(g), int(hd))
     return out
+
+
+# ==============================================================================
+# Fused factored loop[0] KV pack: combines `(kv0_lin + kv_lift) * inv_rms` for
+# stopped rows + active-row `kv_act` override + QK-RMSNorm + RoPE + v_res in ONE
+# streaming Triton pass (zero 48 MiB `kv_lin` materialization or `index_put` clone).
+# ==============================================================================
+
+@triton.jit(do_not_specialize=["B", "T"])
+def _kv_pack_factored_fwd_kernel(
+    KV0_ptr, LIFT_ptr, IRMS_ptr, ACT_ptr, SLOT_ptr,
+    CIS_ptr, GK_ptr, V0_ptr, VLAM_ptr,
+    OUT_ptr, RSTD_ptr,
+    s_kv0_bt, s_kv0_g,
+    s_act_k, s_act_g,
+    s_cis_t,
+    s_v0_b, s_v0_g, s_v0_t,
+    s_out_b, s_out_g, s_out_t,
+    B, T,
+    G: tl.constexpr, HD: tl.constexpr, HD2: tl.constexpr,
+    HAS_QK: tl.constexpr, HAS_VRES: tl.constexpr, SAVE_RSTD: tl.constexpr,
+):
+    bt = tl.program_id(0)
+    if bt >= B * T:
+        return
+    b = bt // T
+    t = bt - b * T
+    g_offs = tl.arange(0, G)
+    h2_offs = tl.arange(0, HD2)
+    even = h2_offs * 2
+    odd = even + 1
+
+    slot = tl.load(SLOT_ptr + bt)
+    if slot >= 0:
+        ak_base = ACT_ptr + slot * s_act_k + g_offs[:, None] * s_act_g
+        av_base = ACT_ptr + slot * s_act_k + (G + g_offs[:, None]) * s_act_g
+        ke = tl.load(ak_base + even[None, :]).to(tl.float32)
+        ko = tl.load(ak_base + odd[None, :]).to(tl.float32)
+        ve = tl.load(av_base + even[None, :]).to(tl.float32)
+        vo = tl.load(av_base + odd[None, :]).to(tl.float32)
+    else:
+        k0_base = KV0_ptr + bt * s_kv0_bt + g_offs[:, None] * s_kv0_g
+        v0_base_l = KV0_ptr + bt * s_kv0_bt + (G + g_offs[:, None]) * s_kv0_g
+        lk_base = LIFT_ptr + g_offs[:, None] * HD
+        lv_base = LIFT_ptr + (G + g_offs[:, None]) * HD
+        ir = tl.load(IRMS_ptr + bt).to(tl.float32)
+        ke = (tl.load(k0_base + even[None, :]).to(tl.float32) + tl.load(lk_base + even[None, :]).to(tl.float32)) * ir
+        ko = (tl.load(k0_base + odd[None, :]).to(tl.float32) + tl.load(lk_base + odd[None, :]).to(tl.float32)) * ir
+        ve = (tl.load(v0_base_l + even[None, :]).to(tl.float32) + tl.load(lv_base + even[None, :]).to(tl.float32)) * ir
+        vo = (tl.load(v0_base_l + odd[None, :]).to(tl.float32) + tl.load(lv_base + odd[None, :]).to(tl.float32)) * ir
+
+    if HAS_QK:
+        ss = tl.sum(ke * ke + ko * ko, axis=1)
+        rstd = tl.rsqrt(ss * (1.0 / HD) + 1e-6)
+        if SAVE_RSTD:
+            tl.store(RSTD_ptr + bt * G + g_offs, rstd)
+        gke = tl.load(GK_ptr + even).to(tl.float32)
+        gko = tl.load(GK_ptr + odd).to(tl.float32)
+        ke = ke * rstd[:, None] * gke[None, :]
+        ko = ko * rstd[:, None] * gko[None, :]
+
+    cis_base = CIS_ptr + t * s_cis_t
+    cos = tl.load(cis_base + even).to(tl.float32)
+    sin = tl.load(cis_base + odd).to(tl.float32)
+    kre = ke * cos[None, :] - ko * sin[None, :]
+    kro = ke * sin[None, :] + ko * cos[None, :]
+
+    if HAS_VRES:
+        lam = tl.load(VLAM_ptr + g_offs).to(tl.float32)[:, None]
+        v0_base = V0_ptr + b * s_v0_b + g_offs[:, None] * s_v0_g + t * s_v0_t
+        v0e = tl.load(v0_base + even[None, :]).to(tl.float32)
+        v0o = tl.load(v0_base + odd[None, :]).to(tl.float32)
+        ve = ve + lam * (v0e - ve)
+        vo = vo + lam * (v0o - vo)
+
+    out_base = OUT_ptr + b * s_out_b + g_offs[:, None] * s_out_g + t * s_out_t
+    out_ty = OUT_ptr.dtype.element_ty
+    tl.store(out_base + even[None, :], kre.to(out_ty))
+    tl.store(out_base + odd[None, :], kro.to(out_ty))
+    tl.store(out_base + HD + even[None, :], ve.to(out_ty))
+    tl.store(out_base + HD + odd[None, :], vo.to(out_ty))
+
+
+@triton.jit(do_not_specialize=["B", "T", "NUM_CTAS"])
+def _kv_pack_factored_bwd_kernel(
+    DOUT_ptr, KV0_ptr, LIFT_ptr, IRMS_ptr, ACT_ptr, SLOT_ptr,
+    CIS_ptr, GK_ptr, V0_ptr, VLAM_ptr, RSTD_ptr,
+    DKV0_ptr, DLIFTP_ptr, DIRMS_ptr, DACT_ptr, DGKP_ptr, DV0_ptr, DVLAMP_ptr,
+    s_do_b, s_do_g, s_do_t,
+    s_kv0_bt, s_kv0_g,
+    s_act_k, s_act_g,
+    s_cis_t,
+    s_v0_b, s_v0_g, s_v0_t,
+    s_dkv0_bt, s_dkv0_g,
+    s_dact_k, s_dact_g,
+    s_dv0_b, s_dv0_g, s_dv0_t,
+    B, T, NUM_CTAS,
+    G: tl.constexpr, HD: tl.constexpr, HD2: tl.constexpr,
+    HAS_QK: tl.constexpr, HAS_VRES: tl.constexpr,
+    NEED_KV0: tl.constexpr, NEED_LIFT: tl.constexpr, NEED_IRMS: tl.constexpr,
+    NEED_ACT: tl.constexpr, NEED_GK: tl.constexpr, NEED_V0: tl.constexpr, NEED_VLAM: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    g_offs = tl.arange(0, G)
+    h2_offs = tl.arange(0, HD2)
+    even = h2_offs * 2
+    odd = even + 1
+    N = B * T
+    inv_hd = 1.0 / HD
+
+    lk_base = LIFT_ptr + g_offs[:, None] * HD
+    lv_base = LIFT_ptr + (G + g_offs[:, None]) * HD
+    kle = tl.load(lk_base + even[None, :]).to(tl.float32)
+    klo = tl.load(lk_base + odd[None, :]).to(tl.float32)
+    vle = tl.load(lv_base + even[None, :]).to(tl.float32)
+    vlo = tl.load(lv_base + odd[None, :]).to(tl.float32)
+
+    if HAS_QK:
+        gke = tl.load(GK_ptr + even).to(tl.float32)
+        gko = tl.load(GK_ptr + odd).to(tl.float32)
+    if HAS_VRES:
+        lam = tl.load(VLAM_ptr + g_offs).to(tl.float32)[:, None]
+
+    dgke_acc = tl.zeros((HD2,), dtype=tl.float32)
+    dgko_acc = tl.zeros((HD2,), dtype=tl.float32)
+    dvlam_acc = tl.zeros((G,), dtype=tl.float32)
+    dl_ke_acc = tl.zeros((G, HD2), dtype=tl.float32)
+    dl_ko_acc = tl.zeros((G, HD2), dtype=tl.float32)
+    dl_ve_acc = tl.zeros((G, HD2), dtype=tl.float32)
+    dl_vo_acc = tl.zeros((G, HD2), dtype=tl.float32)
+    dv0_ty = DV0_ptr.dtype.element_ty
+    da_ty = DACT_ptr.dtype.element_ty
+    dk0_ty = DKV0_ptr.dtype.element_ty
+    dirms_ty = DIRMS_ptr.dtype.element_ty
+    z_zero_kv0 = tl.zeros((G, HD2), dtype=dk0_ty)
+    z_zero_irms = tl.zeros((), dtype=dirms_ty)
+
+    for bt in range(pid, N, NUM_CTAS):
+        b = bt // T
+        t = bt - b * T
+        do_base = DOUT_ptr + b * s_do_b + g_offs[:, None] * s_do_g + t * s_do_t
+        dke_r = tl.load(do_base + even[None, :]).to(tl.float32)
+        dko_r = tl.load(do_base + odd[None, :]).to(tl.float32)
+        dve_f = tl.load(do_base + HD + even[None, :]).to(tl.float32)
+        dvo_f = tl.load(do_base + HD + odd[None, :]).to(tl.float32)
+
+        cis_base = CIS_ptr + t * s_cis_t
+        cos = tl.load(cis_base + even).to(tl.float32)
+        sin = tl.load(cis_base + odd).to(tl.float32)
+        dke_n = dke_r * cos[None, :] + dko_r * sin[None, :]
+        dko_n = -dke_r * sin[None, :] + dko_r * cos[None, :]
+
+        slot = tl.load(SLOT_ptr + bt)
+        if slot >= 0:
+            if HAS_QK:
+                ak_base = ACT_ptr + slot * s_act_k + g_offs[:, None] * s_act_g
+                ke = tl.load(ak_base + even[None, :]).to(tl.float32)
+                ko = tl.load(ak_base + odd[None, :]).to(tl.float32)
+                rstd = tl.load(RSTD_ptr + bt * G + g_offs)
+                if NEED_GK:
+                    dgke_acc = dgke_acc + tl.sum(dke_n * ke * rstd[:, None], axis=0)
+                    dgko_acc = dgko_acc + tl.sum(dko_n * ko * rstd[:, None], axis=0)
+                ye = dke_n * gke[None, :]
+                yo = dko_n * gko[None, :]
+                dot_yk = tl.sum(ye * ke + yo * ko, axis=1)
+                coeff = (dot_yk * rstd * rstd * inv_hd)[:, None]
+                dke_raw = rstd[:, None] * (ye - coeff * ke)
+                dko_raw = rstd[:, None] * (yo - coeff * ko)
+            else:
+                dke_raw = dke_n
+                dko_raw = dko_n
+
+            if HAS_VRES:
+                dve_raw = (1.0 - lam) * dve_f
+                dvo_raw = (1.0 - lam) * dvo_f
+                if NEED_V0:
+                    dv0_base = DV0_ptr + b * s_dv0_b + g_offs[:, None] * s_dv0_g + t * s_dv0_t
+                    tl.store(dv0_base + even[None, :], (lam * dve_f).to(dv0_ty))
+                    tl.store(dv0_base + odd[None, :], (lam * dvo_f).to(dv0_ty))
+                if NEED_VLAM:
+                    av_base = ACT_ptr + slot * s_act_k + (G + g_offs[:, None]) * s_act_g
+                    ve = tl.load(av_base + even[None, :]).to(tl.float32)
+                    vo = tl.load(av_base + odd[None, :]).to(tl.float32)
+                    v0_base = V0_ptr + b * s_v0_b + g_offs[:, None] * s_v0_g + t * s_v0_t
+                    v0e = tl.load(v0_base + even[None, :]).to(tl.float32)
+                    v0o = tl.load(v0_base + odd[None, :]).to(tl.float32)
+                    dvlam_acc = dvlam_acc + tl.sum(dve_f * (v0e - ve) + dvo_f * (v0o - vo), axis=1)
+            else:
+                dve_raw = dve_f
+                dvo_raw = dvo_f
+
+            if NEED_ACT:
+                dak_base = DACT_ptr + slot * s_dact_k + g_offs[:, None] * s_dact_g
+                dav_base = DACT_ptr + slot * s_dact_k + (G + g_offs[:, None]) * s_dact_g
+                tl.store(dak_base + even[None, :], dke_raw.to(da_ty))
+                tl.store(dak_base + odd[None, :], dko_raw.to(da_ty))
+                tl.store(dav_base + even[None, :], dve_raw.to(da_ty))
+                tl.store(dav_base + odd[None, :], dvo_raw.to(da_ty))
+            if NEED_KV0:
+                dk0_base = DKV0_ptr + bt * s_dkv0_bt + g_offs[:, None] * s_dkv0_g
+                dv0_base_o = DKV0_ptr + bt * s_dkv0_bt + (G + g_offs[:, None]) * s_dkv0_g
+                tl.store(dk0_base + even[None, :], z_zero_kv0)
+                tl.store(dk0_base + odd[None, :], z_zero_kv0)
+                tl.store(dv0_base_o + even[None, :], z_zero_kv0)
+                tl.store(dv0_base_o + odd[None, :], z_zero_kv0)
+            if NEED_IRMS:
+                tl.store(DIRMS_ptr + bt, z_zero_irms)
+        else:
+            ir = tl.load(IRMS_ptr + bt).to(tl.float32)
+            k0_base = KV0_ptr + bt * s_kv0_bt + g_offs[:, None] * s_kv0_g
+            v0_base_l = KV0_ptr + bt * s_kv0_bt + (G + g_offs[:, None]) * s_kv0_g
+            ske = tl.load(k0_base + even[None, :]).to(tl.float32) + kle
+            sko = tl.load(k0_base + odd[None, :]).to(tl.float32) + klo
+            sve = tl.load(v0_base_l + even[None, :]).to(tl.float32) + vle
+            svo = tl.load(v0_base_l + odd[None, :]).to(tl.float32) + vlo
+
+            if HAS_QK:
+                ke = ske * ir
+                ko = sko * ir
+                rstd = tl.load(RSTD_ptr + bt * G + g_offs)
+                if NEED_GK:
+                    dgke_acc = dgke_acc + tl.sum(dke_n * ke * rstd[:, None], axis=0)
+                    dgko_acc = dgko_acc + tl.sum(dko_n * ko * rstd[:, None], axis=0)
+                ye = dke_n * gke[None, :]
+                yo = dko_n * gko[None, :]
+                dot_yk = tl.sum(ye * ke + yo * ko, axis=1)
+                coeff = (dot_yk * rstd * rstd * inv_hd)[:, None]
+                dke_raw = rstd[:, None] * (ye - coeff * ke)
+                dko_raw = rstd[:, None] * (yo - coeff * ko)
+            else:
+                dke_raw = dke_n
+                dko_raw = dko_n
+
+            if HAS_VRES:
+                dve_raw = (1.0 - lam) * dve_f
+                dvo_raw = (1.0 - lam) * dvo_f
+                if NEED_V0:
+                    dv0_base = DV0_ptr + b * s_dv0_b + g_offs[:, None] * s_dv0_g + t * s_dv0_t
+                    tl.store(dv0_base + even[None, :], (lam * dve_f).to(dv0_ty))
+                    tl.store(dv0_base + odd[None, :], (lam * dvo_f).to(dv0_ty))
+                if NEED_VLAM:
+                    ve = sve * ir
+                    vo = svo * ir
+                    v0_base = V0_ptr + b * s_v0_b + g_offs[:, None] * s_v0_g + t * s_v0_t
+                    v0e = tl.load(v0_base + even[None, :]).to(tl.float32)
+                    v0o = tl.load(v0_base + odd[None, :]).to(tl.float32)
+                    dvlam_acc = dvlam_acc + tl.sum(dve_f * (v0e - ve) + dvo_f * (v0o - vo), axis=1)
+            else:
+                dve_raw = dve_f
+                dvo_raw = dvo_f
+
+            if NEED_KV0:
+                dk0_base = DKV0_ptr + bt * s_dkv0_bt + g_offs[:, None] * s_dkv0_g
+                dv0_base_o = DKV0_ptr + bt * s_dkv0_bt + (G + g_offs[:, None]) * s_dkv0_g
+                tl.store(dk0_base + even[None, :], (dke_raw * ir).to(dk0_ty))
+                tl.store(dk0_base + odd[None, :], (dko_raw * ir).to(dk0_ty))
+                tl.store(dv0_base_o + even[None, :], (dve_raw * ir).to(dk0_ty))
+                tl.store(dv0_base_o + odd[None, :], (dvo_raw * ir).to(dk0_ty))
+            if NEED_LIFT:
+                dl_ke_acc = dl_ke_acc + dke_raw * ir
+                dl_ko_acc = dl_ko_acc + dko_raw * ir
+                dl_ve_acc = dl_ve_acc + dve_raw * ir
+                dl_vo_acc = dl_vo_acc + dvo_raw * ir
+            if NEED_IRMS:
+                dirms_val = tl.sum(dke_raw * ske + dko_raw * sko + dve_raw * sve + dvo_raw * svo)
+                tl.store(DIRMS_ptr + bt, dirms_val.to(dirms_ty))
+
+    if HAS_QK and NEED_GK:
+        tl.store(DGKP_ptr + pid * HD + even, dgke_acc)
+        tl.store(DGKP_ptr + pid * HD + odd, dgko_acc)
+    if HAS_VRES and NEED_VLAM:
+        tl.store(DVLAMP_ptr + pid * G + g_offs, dvlam_acc)
+    if NEED_LIFT:
+        lp_k = DLIFTP_ptr + pid * (2 * G * HD) + g_offs[:, None] * HD
+        lp_v = DLIFTP_ptr + pid * (2 * G * HD) + (G + g_offs[:, None]) * HD
+        tl.store(lp_k + even[None, :], dl_ke_acc)
+        tl.store(lp_k + odd[None, :], dl_ko_acc)
+        tl.store(lp_v + even[None, :], dl_ve_acc)
+        tl.store(lp_v + odd[None, :], dl_vo_acc)
+
+
+@torch.library.custom_op("slm::kv_pack_factored_fwd", mutates_args=())
+def _kv_pack_factored_fwd_op(
+    kv0_lin: torch.Tensor, kv_lift: torch.Tensor, inv_rms: torch.Tensor,
+    kv_act: torch.Tensor, slot_map: torch.Tensor,
+    cis: torch.Tensor, gk: torch.Tensor, v0: torch.Tensor, v_lam: torch.Tensor,
+    G: int, HD: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    B, T = kv0_lin.shape[0], kv0_lin.shape[1]
+    dev = kv0_lin.device
+    dt = kv0_lin.dtype
+    kv0_v = kv0_lin.reshape(B * T, 2 * G, HD)
+    if kv0_v.stride(-1) != 1:
+        kv0_v = kv0_v.contiguous()
+    lift_c = kv_lift.reshape(2 * G * HD).contiguous()
+    irms_c = inv_rms.reshape(B * T).contiguous()
+    act_v = kv_act.reshape(-1, 2 * G, HD)
+    if act_v.stride(-1) != 1:
+        act_v = act_v.contiguous()
+    slot_c = slot_map.reshape(B * T).contiguous()
+    cis_v = cis.reshape(T, HD)
+    if not cis_v.is_contiguous():
+        cis_v = cis_v.contiguous()
+    has_qk = gk.numel() > 0
+    has_vres = v0.numel() > 0 and v_lam.numel() > 0
+
+    gk_c = gk.contiguous() if has_qk else kv0_v
+    if has_vres:
+        v0_c = v0 if v0.stride(-1) == 1 else v0.contiguous()
+        vlam_c = v_lam.contiguous()
+        sv0_b, sv0_g, sv0_t = v0_c.stride(0), v0_c.stride(1), v0_c.stride(2)
+    else:
+        v0_c = kv0_v; vlam_c = kv0_v
+        sv0_b = sv0_g = sv0_t = 0
+
+    out = torch.empty((B, G, T, 2 * HD), device=dev, dtype=dt)
+    rstd = torch.empty((B * T, G), device=dev, dtype=torch.float32) if has_qk else torch.empty((1,), device=dev, dtype=torch.float32)
+    N = B * T
+    if N == 0:
+        return out, rstd
+
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    nw = 4 if (G * (HD // 2)) >= 128 else 2
+    al = ((kv0_v.data_ptr() | lift_c.data_ptr() | act_v.data_ptr() | cis_v.data_ptr() | out.data_ptr()) & 15) == 0
+    ssig = (
+        _s_sig(kv0_v.stride(0)), _s_sig(kv0_v.stride(1)),
+        _s_sig(act_v.stride(0)), _s_sig(act_v.stride(1)),
+        _s_sig(cis_v.stride(0)),
+        _s_sig(sv0_b), _s_sig(sv0_g), _s_sig(sv0_t),
+        _s_sig(out.stride(0)), _s_sig(out.stride(1)), _s_sig(out.stride(2)),
+    )
+    key = ("kvpf_f", dev_idx, dt, lift_c.dtype, irms_c.dtype, act_v.dtype, slot_c.dtype,
+           cis_v.dtype, gk_c.dtype if has_qk else None,
+           v0_c.dtype if has_vres else None, vlam_c.dtype if has_vres else None,
+           al, ssig, G, HD, has_qk, has_vres, nw)
+    args = (
+        kv0_v, lift_c, irms_c, act_v, slot_c,
+        cis_v, gk_c, v0_c, vlam_c,
+        out, rstd,
+        kv0_v.stride(0), kv0_v.stride(1),
+        act_v.stride(0), act_v.stride(1),
+        cis_v.stride(0),
+        sv0_b, sv0_g, sv0_t,
+        out.stride(0), out.stride(1), out.stride(2),
+        B, T,
+    )
+    _run_ck(
+        key, _kv_pack_factored_fwd_kernel, N, 1, 1, stream, args,
+        dict(G=G, HD=HD, HD2=HD // 2, HAS_QK=has_qk, HAS_VRES=has_vres, SAVE_RSTD=has_qk, num_warps=nw),
+    )
+    return out, rstd
+
+
+@_kv_pack_factored_fwd_op.register_fake
+def _(kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, G, HD):
+    B, T = kv0_lin.shape[0], kv0_lin.shape[1]
+    has_qk = gk.numel() > 0
+    return (
+        kv0_lin.new_empty((B, G, T, 2 * HD)),
+        torch.empty((B * T, G), device=kv0_lin.device, dtype=torch.float32) if has_qk else torch.empty((1,), device=kv0_lin.device, dtype=torch.float32),
+    )
+
+
+@torch.library.custom_op("slm::kv_pack_factored_bwd", mutates_args=())
+def _kv_pack_factored_bwd_op(
+    dout: torch.Tensor, kv0_lin: torch.Tensor, kv_lift: torch.Tensor, inv_rms: torch.Tensor,
+    kv_act: torch.Tensor, slot_map: torch.Tensor,
+    cis: torch.Tensor, gk: torch.Tensor, v0: torch.Tensor, v_lam: torch.Tensor, rstd: torch.Tensor,
+    G: int, HD: int,
+    need_kv0: bool, need_lift: bool, need_irms: bool, need_act: bool,
+    need_gk: bool, need_v0: bool, need_vlam: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, T = kv0_lin.shape[0], kv0_lin.shape[1]
+    dev = kv0_lin.device
+    has_qk = gk.numel() > 0
+    has_vres = v0.numel() > 0 and v_lam.numel() > 0
+
+    do_c = dout if dout.stride(-1) == 1 else dout.contiguous()
+    kv0_v = kv0_lin.reshape(B * T, 2 * G, HD)
+    if kv0_v.stride(-1) != 1:
+        kv0_v = kv0_v.contiguous()
+    lift_c = kv_lift.reshape(2 * G * HD).contiguous()
+    irms_c = inv_rms.reshape(B * T).contiguous()
+    act_v = kv_act.reshape(-1, 2 * G, HD)
+    if act_v.stride(-1) != 1:
+        act_v = act_v.contiguous()
+    slot_c = slot_map.reshape(B * T).contiguous()
+    cis_v = cis.reshape(T, HD)
+    if not cis_v.is_contiguous():
+        cis_v = cis_v.contiguous()
+    gk_c = gk.contiguous() if has_qk else kv0_v
+    if has_vres:
+        v0_c = v0 if v0.stride(-1) == 1 else v0.contiguous()
+        vlam_c = v_lam.contiguous()
+        sv0_b, sv0_g, sv0_t = v0_c.stride(0), v0_c.stride(1), v0_c.stride(2)
+    else:
+        v0_c = kv0_v; vlam_c = kv0_v
+        sv0_b = sv0_g = sv0_t = 0
+
+    N = B * T
+    num_ctas = min(_num_sms(dev) * 4, max(1, (N + 15) // 16))
+
+    dkv0 = torch.empty((B * T, 2 * G, HD), device=dev, dtype=kv0_lin.dtype) if need_kv0 else kv0_v.new_empty(1)
+    dliftp = torch.empty((num_ctas, 2 * G * HD), device=dev, dtype=torch.float32) if need_lift else torch.empty(1, device=dev, dtype=torch.float32)
+    dirms = torch.empty((B * T,), device=dev, dtype=inv_rms.dtype) if need_irms else torch.empty(1, device=dev, dtype=inv_rms.dtype)
+    dact = torch.zeros((kv_act.shape[0], 2 * G, HD), device=dev, dtype=kv_act.dtype) if need_act else kv0_v.new_empty(1)
+    dgkp = torch.empty((num_ctas, HD), device=dev, dtype=torch.float32) if (has_qk and need_gk) else torch.empty(1, device=dev, dtype=torch.float32)
+    dv0 = torch.empty((B, G, T, HD), device=dev, dtype=v0.dtype) if (has_vres and need_v0) else kv0_v.new_empty(1)
+    dvlamp = torch.empty((num_ctas, G), device=dev, dtype=torch.float32) if (has_vres and need_vlam) else torch.empty(1, device=dev, dtype=torch.float32)
+
+    if N == 0:
+        return (
+            dkv0.view(kv0_lin.shape) if need_kv0 else dkv0,
+            torch.zeros_like(kv_lift) if need_lift else kv_lift.new_empty(1),
+            dirms.view(inv_rms.shape) if need_irms else dirms,
+            dact.view(kv_act.shape) if need_act else dact,
+            torch.zeros_like(gk) if (has_qk and need_gk) else gk.new_empty(1),
+            dv0,
+            torch.zeros_like(v_lam) if (has_vres and need_vlam) else v_lam.new_empty(1),
+        )
+
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    nw = 4 if (G * (HD // 2)) >= 128 else 2
+    s_dkv0_bt, s_dkv0_g = (dkv0.stride(0), dkv0.stride(1)) if need_kv0 else (0, 0)
+    s_dact_k, s_dact_g = (dact.stride(0), dact.stride(1)) if need_act else (0, 0)
+    s_dv0_b, s_dv0_g, s_dv0_t = (dv0.stride(0), dv0.stride(1), dv0.stride(2)) if (has_vres and need_v0) else (0, 0, 0)
+    al = ((do_c.data_ptr() | kv0_v.data_ptr() | act_v.data_ptr() | cis_v.data_ptr()) & 15) == 0
+    ssig = (
+        _s_sig(do_c.stride(0)), _s_sig(do_c.stride(1)), _s_sig(do_c.stride(2)),
+        _s_sig(kv0_v.stride(0)), _s_sig(kv0_v.stride(1)),
+        _s_sig(act_v.stride(0)), _s_sig(act_v.stride(1)),
+        _s_sig(cis_v.stride(0)),
+        _s_sig(sv0_b), _s_sig(sv0_g), _s_sig(sv0_t),
+        _s_sig(s_dkv0_bt), _s_sig(s_dkv0_g),
+        _s_sig(s_dact_k), _s_sig(s_dact_g),
+        _s_sig(s_dv0_b), _s_sig(s_dv0_g), _s_sig(s_dv0_t),
+    )
+    key = (
+        "kvpf_b", dev_idx, do_c.dtype, kv0_v.dtype, lift_c.dtype, irms_c.dtype, act_v.dtype, slot_c.dtype,
+        cis_v.dtype, gk_c.dtype if has_qk else None, v0_c.dtype if has_vres else None,
+        vlam_c.dtype if has_vres else None, al, ssig, G, HD,
+        has_qk, has_vres, need_kv0, need_lift, need_irms, need_act, need_gk, need_v0, need_vlam, nw,
+    )
+    args = (
+        do_c, kv0_v, lift_c, irms_c, act_v, slot_c,
+        cis_v, gk_c, v0_c, vlam_c, rstd,
+        dkv0, dliftp, dirms, dact, dgkp, dv0, dvlamp,
+        do_c.stride(0), do_c.stride(1), do_c.stride(2),
+        kv0_v.stride(0), kv0_v.stride(1),
+        act_v.stride(0), act_v.stride(1),
+        cis_v.stride(0),
+        sv0_b, sv0_g, sv0_t,
+        s_dkv0_bt, s_dkv0_g,
+        s_dact_k, s_dact_g,
+        s_dv0_b, s_dv0_g, s_dv0_t,
+        B, T, num_ctas,
+    )
+    _run_ck(
+        key, _kv_pack_factored_bwd_kernel, num_ctas, 1, 1, stream, args,
+        dict(
+            G=G, HD=HD, HD2=HD // 2,
+            HAS_QK=has_qk, HAS_VRES=has_vres,
+            NEED_KV0=need_kv0, NEED_LIFT=need_lift, NEED_IRMS=need_irms, NEED_ACT=need_act,
+            NEED_GK=(has_qk and need_gk), NEED_V0=(has_vres and need_v0), NEED_VLAM=(has_vres and need_vlam),
+            num_warps=nw,
+        ),
+    )
+    dlift = dliftp.sum(dim=0).to(kv_lift.dtype).view(kv_lift.shape) if need_lift else kv_lift.new_empty(1)
+    dgk = dgkp.sum(dim=0).to(gk.dtype) if (has_qk and need_gk) else gk.new_empty(1)
+    dvlam = dvlamp.sum(dim=0).to(v_lam.dtype) if (has_vres and need_vlam) else v_lam.new_empty(1)
+    return (
+        dkv0.view(kv0_lin.shape) if need_kv0 else dkv0,
+        dlift,
+        dirms.view(inv_rms.shape) if need_irms else dirms,
+        dact.view(kv_act.shape) if need_act else dact,
+        dgk,
+        dv0,
+        dvlam,
+    )
+
+
+@_kv_pack_factored_bwd_op.register_fake
+def _(dout, kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, rstd, G, HD,
+      need_kv0, need_lift, need_irms, need_act, need_gk, need_v0, need_vlam):
+    B, T = kv0_lin.shape[0], kv0_lin.shape[1]
+    has_qk = gk.numel() > 0
+    has_vres = v0.numel() > 0 and v_lam.numel() > 0
+    return (
+        torch.empty_like(kv0_lin) if need_kv0 else kv0_lin.new_empty(1),
+        torch.empty_like(kv_lift) if need_lift else kv_lift.new_empty(1),
+        torch.empty_like(inv_rms) if need_irms else inv_rms.new_empty(1),
+        torch.empty_like(kv_act) if need_act else kv_act.new_empty(1),
+        torch.empty_like(gk) if (has_qk and need_gk) else gk.new_empty(1),
+        torch.empty((B, G, T, HD), device=v0.device, dtype=v0.dtype) if (has_vres and need_v0) else kv0_lin.new_empty(1),
+        torch.empty_like(v_lam) if (has_vres and need_vlam) else v_lam.new_empty(1),
+    )
+
+
+def _kv_pack_factored_setup(ctx, inputs, output):
+    kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, G, HD = inputs
+    _, rstd = output
+    ctx.ghd = (G, HD)
+    ctx.save_for_backward(kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, rstd)
+
+
+def _kv_pack_factored_autograd(ctx, grad_out, _grad_rstd):
+    kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, rstd = ctx.saved_tensors
+    G, HD = ctx.ghd
+    nkv0, nlift, nirms, nact, ngk, nv0, nvlam = (
+        ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2],
+        ctx.needs_input_grad[3], ctx.needs_input_grad[6], ctx.needs_input_grad[7], ctx.needs_input_grad[8],
+    )
+    dkv0, dlift, dirms, dact, dgk, dv0, dvlam = _kv_pack_factored_bwd_op(
+        grad_out, kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, rstd,
+        G, HD, nkv0, nlift, nirms, nact, ngk, nv0, nvlam,
+    )
+    return (
+        dkv0 if nkv0 else None,
+        dlift if nlift else None,
+        dirms if nirms else None,
+        dact if nact else None,
+        None, None,
+        dgk if (ngk and gk.numel() > 0) else None,
+        dv0 if (nv0 and v0.numel() > 0) else None,
+        dvlam if (nvlam and v_lam.numel() > 0) else None,
+        None, None,
+    )
+
+
+_kv_pack_factored_fwd_op.register_autograd(_kv_pack_factored_autograd, setup_context=_kv_pack_factored_setup)
+
+
+def kv_rope_vres_pack_factored(
+    kv0_lin: torch.Tensor, kv_lift: torch.Tensor, inv_rms: torch.Tensor,
+    kv_act: torch.Tensor, b: torch.Tensor, t: torch.Tensor,
+    cis: torch.Tensor, B, T, g: int, hd: int,
+    gk: torch.Tensor | None = None,
+    v0: torch.Tensor | None = None, v_lam: torch.Tensor | None = None,
+    slot_map: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Single-pass fused Triton factored loop[0] KV pack: computes `(kv0_lin + kv_lift) * inv_rms` for stopped
+    rows and substitutes `kv_act` on active rows `(b, t)` directly into QK-RMSNorm + RoPE + v_res -> `(B, g, T, 2*hd)`."""
+    dev = kv0_lin.device
+    empty = kv0_lin.new_empty(0)
+    gk_t = empty if gk is None else gk
+    use_vres = v0 is not None and v_lam is not None
+    v0_t = v0 if use_vres else empty
+    vlam_t = v_lam if use_vres else empty
+    kv0_3d = kv0_lin.view(B, T, 2 * g * hd)
+    irms_2d = inv_rms.view(B, T)
+    if slot_map is None:
+        slot_map = torch.full((B * T,), -1, device=dev, dtype=torch.int32)
+        slot_map[b * T + t] = torch.arange(kv_act.shape[0], device=dev, dtype=torch.int32)
+    sl_t = slot_map.reshape(-1)
+    if sl_t.dtype != torch.int32:
+        sl_t = sl_t.to(torch.int32)
+    out, _ = _kv_pack_factored_fwd_op(kv0_3d, kv_lift, irms_2d, kv_act, sl_t, cis, gk_t, v0_t, vlam_t, int(g), int(hd))
+    return out

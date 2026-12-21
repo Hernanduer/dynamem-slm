@@ -658,7 +658,7 @@ def _make_story_pick_checker(prompt, gold):
     opts = []
     if ":" in tail:
         after = tail.rsplit(":", 1)[1].strip()
-        if after.endswith("?"):
+        if after.endswith(("?", ".")):
             after = after[:-1].strip()
         sep = "; " if "; " in after else ", "
         raw_parts = [p.strip() for p in after.split(sep) if p.strip()]
@@ -2984,13 +2984,13 @@ def rollout_closed_loop(
     }
 
 
-def _score_hidden_logp(h_sel, y_sel, t_sel, table, ban, top_k=0, blk=1024):
-    """Chunked log-prob computation for selected hidden rows `h_sel (M, d)` -> `(M,)`."""
+def _score_hidden_logp(h_sel, y_sel, t_sel, table, ban, top_k=0, blk=1024, bias=None):
+    """Chunked log-prob computation for selected hidden rows `h_sel (M, d_out)` -> `(M,)`."""
     if len(y_sel) == 0:
         return h_sel.new_zeros((0,), dtype=torch.float64 if table.dtype == torch.float64 else torch.float32)
     lps = []
     for s in range(0, len(y_sel), blk):
-        lg = F.linear(h_sel[s:s + blk], table)
+        lg = F.linear(h_sel[s:s + blk], table, bias)
         z_raw = (lg if lg.dtype == torch.float64 else lg.float()) + ban.to(lg.dtype if lg.dtype == torch.float64 else torch.float32)
         z = _mask_topk(z_raw / t_sel[s:s + blk, None].to(z_raw.dtype), top_k)
         lsm = F.log_softmax(z, -1)
@@ -3008,11 +3008,12 @@ def replay_tokens(model, tr, thr=0.5, top_k=0, cap=None):
     thr_arg = tr.thr_map.to(dev) if tr.thr_map is not None else thr
     h_final, info = model(tr.idx, thr=thr_arg, head=False, cap=cap)
     table = info["table"]
+    ob = info.get("out_bias")
     out = torch.zeros((B, L), dtype=torch.float64 if table.dtype == torch.float64 else torch.float32, device=dev)
     if not tr.sampled_mask.any():
         return out
     mb, mt = tr.sampled_mask.nonzero(as_tuple=True)
-    lp_cat = _score_hidden_logp(h_final[mb, mt], tr.idx[mb, mt + 1], tr.temp_map[mb, mt], table, ban, top_k=top_k)
+    lp_cat = _score_hidden_logp(h_final[mb, mt], tr.idx[mb, mt + 1], tr.temp_map[mb, mt], table, ban, top_k=top_k, bias=ob)
     return out.index_put((mb, mt), lp_cat)
 
 
@@ -3049,6 +3050,7 @@ def replay_tokens_per_pass(model, tr, thr=0.5, top_k=0, cap=None, explore_mask=N
     h, stop, ran, coda = run.h, run.stop, run.ran, run.coda
     R = len(h)
     table = run.table if run.table is not None else model.table()
+    ob = model.out_bias()
     lp_dtype = torch.float64 if table.dtype == torch.float64 else torch.float32
 
     if explore_mask is None:
@@ -3108,16 +3110,17 @@ def replay_tokens_per_pass(model, tr, thr=0.5, top_k=0, cap=None, explore_mask=N
         else:
             mr = m_b = m_t = h_mid = None
 
-    lp_fin = _score_hidden_logp(h_fin_sel, tr.idx[mb, mt + 1], tr.temp_map[mb, mt], table, ban, top_k=top_k)
+    h_fin_sel = model.project_out(h_fin_sel)
+    lp_fin = _score_hidden_logp(h_fin_sel, tr.idx[mb, mt + 1], tr.temp_map[mb, mt], table, ban, top_k=top_k, bias=ob)
     cur = cur.index_put((mb, mt), lp_fin)
     lp_fin_full = (
         lp_fin if top_k <= 0
-        else _score_hidden_logp(h_fin_sel, tr.idx[mb, mt + 1], tr.temp_map[mb, mt], table, ban, top_k=0)
+        else _score_hidden_logp(h_fin_sel, tr.idx[mb, mt + 1], tr.temp_map[mb, mt], table, ban, top_k=0, bias=ob)
     )
     pass_logp = pass_logp.index_put((at[mb, mt], mb, mt), lp_fin_full)
 
     if has_mid:
-        lp_mid = _score_hidden_logp(h_mid, tr.idx[m_b, m_t + 1], tr.temp_map[m_b, m_t], table, ban, top_k=0)
+        lp_mid = _score_hidden_logp(model.project_out(h_mid), tr.idx[m_b, m_t + 1], tr.temp_map[m_b, m_t], table, ban, top_k=0, bias=ob)
         pass_logp = pass_logp.index_put((mr, m_b, m_t), lp_mid)
 
     return PassReplay(cur=cur, pass_logp=pass_logp, pass_mask=pass_mask, stop=stop, ran=ran, at=at)

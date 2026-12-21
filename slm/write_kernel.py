@@ -220,11 +220,11 @@ def _w_cfg(A: int, dv: int):
     bd = max(16, triton.next_power_of_2(dv))
     if A >= 8 and bd <= 128:
         ba = 8
-    elif A >= 4 and bd <= 128:
+    elif A >= 4:
         ba = 4
     else:
         ba = 2 if A >= 2 else 1
-    warps = 4 if bd <= 128 else 8
+    warps = 4
     return ba, bd, warps
 
 

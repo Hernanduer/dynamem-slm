@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from .tasks import KINDS, Conv, Turn
-from .tok import ASST, END as END_TOK, EOT, THINK, USER, VOCAB
+from .tok import ASST, END as END_TOK, EOT, ERR, LOAD, RES, THINK, USER, VOCAB
 
 END = b"<|endoftext|>"
 STORY = KINDS.index("story")
@@ -217,14 +217,15 @@ class Corpus:
                 self._chat_idx, self._chat_draw = chat_idx, chat_draw
             self.cuts = None
             return
-        if not os.path.exists(path + ".idx.npy"):
+        idx_path = path + ".idx.npy"
+        if not os.path.exists(idx_path) or os.path.getmtime(idx_path) < os.path.getmtime(path):
             with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
                 cuts, at = [0], m.find(END)
                 while at >= 0:
                     cuts.append(at + len(END))
                     at = m.find(END, cuts[-1])
-                np.save(path + ".idx.npy", np.array(cuts + [len(m)], np.int64))
-        self.cuts = np.load(path + ".idx.npy")
+                np.save(idx_path, np.array(cuts + [len(m)], np.int64))
+        self.cuts = np.load(idx_path)
 
     def __getstate__(self):  # each data worker opens its own map
         return {**self.__dict__, "_map": None}
@@ -354,23 +355,88 @@ def _compact_cot(plan):
     return s.replace("—", "-")
 
 
-def _encode_reply(r, pname, ans, tok, think_story=0.0):
-    """Encode an assistant reply, optionally wrapping an existing rationale or explicit `<|think|>...<|/think|>`
-    block into `<think>...<end>` (always stripping the raw markers when `think_story` is off or not drawn)."""
+_INLINE_TAG_RE = re.compile(
+    r"<\|think\|>(.*?)<\|/think\|>"
+    r"|<\|load\|>([A-Za-z0-9_.-]{1,32})<\|res\|>(.*?)<\|/res\|>(?:<\|sheet\|>(.*?)<\|/sheet\|>)?"
+    r"|<\|load\|>([A-Za-z0-9_.-]{1,32})<\|err\|>(.*?)<\|/err\|>",
+    re.S,
+)
+
+
+def _encode_reply(r, pname, ans, tok, think_story=0.0, allow_loads=False):
+    """Encode an assistant reply, optionally wrapping `<|think|>...<|/think|>` or rationale splits, and
+    when `allow_loads=True` parsing inline `<|load|>slug<|res|>...<|/res|>[<|sheet|>...<|/sheet|>]` into real
+    special tokens + per-token mask (`0` on `<res>`/`<err>`) + `dM` sheets/load offsets.
+    Returns `(toks, mask, final_ans, turn_loads, sheet_map)` when `allow_loads=True`, else `(toks, final_ans)`."""
     s = ans.strip()
+    if "<|load|>" in s:
+        toks, mask, turn_loads, sheet_map = [], [], [], {}
+        pos = 0
+        final_parts = []
+        for m in _INLINE_TAG_RE.finditer(s):
+            gap = s[pos:m.start()].strip()
+            if gap:
+                gt = tok.enc(gap)
+                toks.extend(gt)
+                mask.extend([1] * len(gt))
+                final_parts.append(gap)
+            th_txt, ld_ok, res_txt, sh_txt, ld_err, err_txt = m.groups()
+            if th_txt is not None:
+                th_clean = _compact_cot(th_txt.strip())
+                if th_clean and (think_story > 0 or allow_loads):
+                    bt = [THINK] + tok.enc(th_clean) + [END_TOK]
+                    toks.extend(bt)
+                    mask.extend([1] * len(bt))
+            elif ld_ok is not None:
+                if allow_loads:
+                    a_toks = tok.enc(ld_ok)
+                    end_off = len(toks) + 1 + len(a_toks)
+                    call = [LOAD] + a_toks + [END_TOK]
+                    toks.extend(call)
+                    mask.extend([1] * len(call))
+                    r_toks = [RES] + tok.enc((res_txt or "ok").strip()[:240]) + [END_TOK]
+                    toks.extend(r_toks)
+                    mask.extend([0] * len(r_toks))
+                    if sh_txt and sh_txt.strip():
+                        turn_loads.append((ld_ok, end_off))
+                        sheet_map[ld_ok] = sh_txt.strip()
+            elif ld_err is not None:
+                if allow_loads:
+                    a_toks = tok.enc(ld_err)
+                    call = [LOAD] + a_toks + [END_TOK]
+                    toks.extend(call)
+                    mask.extend([1] * len(call))
+                    e_toks = [ERR] + tok.enc((err_txt or "no set").strip()[:120]) + [END_TOK]
+                    toks.extend(e_toks)
+                    mask.extend([0] * len(e_toks))
+            pos = m.end()
+        rem = s[pos:].strip()
+        if rem:
+            rt = tok.enc(rem)
+            toks.extend(rt)
+            mask.extend([1] * len(rt))
+            final_parts.append(rem)
+        toks.append(EOT)
+        mask.append(1)
+        final_ans = " ".join(final_parts).strip() or rem
+        return (toks, mask, final_ans, turn_loads, sheet_map) if allow_loads else (toks, final_ans)
     if s.startswith("<|think|>") and "<|/think|>" in s:
         plan, _, final = s[len("<|think|>"):].partition("<|/think|>")
         plan, final = plan.strip(), final.strip()
         if plan and final:
             if think_story > 0 and r.random() < think_story:
-                return [THINK] + tok.enc(_compact_cot(plan)) + [END_TOK] + tok.enc(final) + [EOT], final
-            return tok.enc(final) + [EOT], final
+                out = [THINK] + tok.enc(_compact_cot(plan)) + [END_TOK] + tok.enc(final) + [EOT]
+                return (out, [1] * len(out), final, [], {}) if allow_loads else (out, final)
+            out = tok.enc(final) + [EOT]
+            return (out, [1] * len(out), final, [], {}) if allow_loads else (out, final)
     if think_story > 0 and r.random() < think_story:
         got = _split_rationale(pname, ans)
         if got is not None:
             plan, final = got
-            return [THINK] + tok.enc(_compact_cot(plan)) + [END_TOK] + tok.enc(final) + [EOT], final
-    return tok.enc(ans) + [EOT], ans
+            out = [THINK] + tok.enc(_compact_cot(plan)) + [END_TOK] + tok.enc(final) + [EOT]
+            return (out, [1] * len(out), final, [], {}) if allow_loads else (out, final)
+    out = tok.enc(ans) + [EOT]
+    return (out, [1] * len(out), ans, [], {}) if allow_loads else (out, ans)
 
 
 def chat_turns(r, corpus, max_toks, tok, max_turns=3, think_story=0.0):
@@ -405,8 +471,10 @@ def chat_turns(r, corpus, max_toks, tok, max_turns=3, think_story=0.0):
 def story_conv(r, corpus, max_len, tok, think_story=0.0):
     """Open text as turns, filling max_len tokens. Prose (`story`, `page`, `lesson`, `lines`) keeps prefix
     truncation where room ends; scored QA/chat/code (`qa`, `ask`, `talk`, `code`) packs complete turns so
-    prompts and gold replies are not silently clipped mid-turn once at least one turn fits."""
-    turns, n = [], 1
+    prompts and gold replies are not silently clipped mid-turn once at least one turn fits.
+    Also parses inline `<|load|>slug<|res|>...<|/res|><|sheet|>...<|/sheet|>` directives into real `dM` sheets."""
+    turns, sheets, loads, n = [], {}, {}, 1
+    max_sheets = max(2, max_len // 256)
     misses, fallback, doc_idx = 0, None, 0
     while n < max_len - 8 and misses < 16:
         text = ""
@@ -421,20 +489,34 @@ def story_conv(r, corpus, max_len, tok, think_story=0.0):
             if n >= max_len - 8:
                 break
             head = [USER] + tok.enc(prompt) + [ASST]
-            tail, final_ans = _encode_reply(r, pname, ans, tok, think_story)
-            full = head + tail
-            room = max_len - n
-            if is_qa and len(full) > room:
+            tail, tail_mask, final_ans, t_loads, t_sheets = _encode_reply(r, pname, ans, tok, think_story, allow_loads=True)
+            # Respect batch sheet slot budget (`most_sheets(max_len)`) and avoid duplicate slug key overwrites
+            new_keys = [k for k in t_sheets if k not in sheets]
+            if len(sheets) + len(new_keys) > max_sheets:
                 if turns:
                     break
-                if fallback is None:
-                    fallback = (prompt, final_ans, head, tail)
-                # If even the first turn exceeds `max_len - 1`, try another draw first;
-                # only accept a clipped QA turn if no shorter turn exists in the corpus.
+                continue
+            full = head + tail
+            full_mask = [0] * len(head) + tail_mask
+            room = max_len - n
+            if (is_qa or t_loads) and len(full) > room:
+                if turns:
+                    break
+                if fallback is None and not t_loads:
+                    fallback = (prompt, final_ans, head, tail, tail_mask)
                 if len(head) >= room or misses < 6:
                     break
             toks = full[:room]
-            turns.append(Turn(STORY, prompt, final_ans, toks, ([0] * len(head) + [1] * len(tail))[:len(toks)], {}, {}, [], doc=doc_idx))
+            m_tok = full_mask[:len(toks)]
+            kept_loads = []
+            for h_ld, off_ld in t_loads:
+                abs_off = len(head) + off_ld
+                if abs_off + 1 < len(toks) and h_ld in t_sheets:
+                    kept_loads.append((h_ld, abs_off))
+                    if h_ld not in loads:
+                        sheets[h_ld] = t_sheets[h_ld]
+                        loads[h_ld] = n + abs_off
+            turns.append(Turn(STORY, prompt, final_ans, toks, m_tok, {}, {}, kept_loads, doc=doc_idx))
             n += len(toks)
             added = True
         if added:
@@ -445,10 +527,11 @@ def story_conv(r, corpus, max_len, tok, think_story=0.0):
             if turns and misses >= 4:
                 break
     if not turns and fallback is not None:
-        prompt, ans, head, tail = fallback
+        prompt, ans, head, tail, tail_mask = fallback
         toks = (head + tail)[:max_len - 1]
-        turns.append(Turn(STORY, prompt, ans, toks, ([0] * len(head) + [1] * len(tail))[:len(toks)], {}, {}, [], doc=0))
-    return Conv(turns, {}, {}, tok)
+        m_tok = ([0] * len(head) + tail_mask)[:len(toks)]
+        turns.append(Turn(STORY, prompt, ans, toks, m_tok, {}, {}, [], doc=0))
+    return Conv(turns, sheets, loads, tok)
 
 
 _WIKI_STOP = frozenset({
@@ -470,12 +553,14 @@ _OOV_SHORT_OK = frozenset(("a", "i", "s", "t", "d", "m", "re", "ve", "ll"))
 class WikiSheets:
     """Read-only index of realistic Wikipedia section sheets + verified positive/unanswerable QAs
     (extracted once in the parent process from the SQuAD v2 training slice, plus optional FairytaleQA/CoQA
-    prose reading passages and byte-spelled OOV SimpleWiktionary definitions for D231, for COW sharing across workers)."""
+    prose reading passages, HotpotQA 2-hop bridge/comparison pairs for D321, and byte-spelled OOV
+    SimpleWiktionary definitions for D231, for COW sharing across workers)."""
 
-    def __init__(self, items, extra_items=(), oov_defs=()):
+    def __init__(self, items, extra_items=(), oov_defs=(), hotpot_items=()):
         self.items = tuple(items)              # SQuAD v2 Wikipedia: (para, head, pos_tuple, neg_tuple)
         self.extra_items = tuple(extra_items)  # FairytaleQA / CoQA: (para, head, pos_tuple, neg_tuple, ordered)
         self.oov_defs = tuple(oov_defs)        # Clean byte-spelled OOV words w/ 100% in-vocab defs: (word, pos, defn)
+        self.hotpot_items = tuple(hotpot_items)  # HotpotQA 2-hop pairs: (kind, t1, s1, b1, t2, s2, b2, q, ans)
 
     @classmethod
     def load_oov_defs(cls, tok, split="train", path=None, allow_self=True):
@@ -643,8 +728,10 @@ class WikiSheets:
         oov = cls.load_oov_defs(tok, "train")
         parts = getattr(corpus, "_parts", None)
         if parts:
+            from .sheet_loads import extract_hotpot_pairs
             wiki_items = []
             extra_items = []
+            hotpot_items = []
             for p in parts:
                 nm = p.get("name", "").lower()
                 c = corpus._files[p.get("fkey", p["file"])]
@@ -656,8 +743,10 @@ class WikiSheets:
                         extra_items.append((para, head, pos_t, neg_t, False))
                 elif "coqa" in nm:
                     extra_items.extend(cls._build_from_range(c, lo, hi, tok, max_chars=1900, ordered=True))
+                elif "hotpotqa" in nm and "clues" not in nm and len(hotpot_items) < 8000:
+                    hotpot_items.extend(extract_hotpot_pairs(c, lo, hi, max_items=8000 - len(hotpot_items)))
             if wiki_items:
-                return cls(wiki_items, extra_items, oov)
+                return cls(wiki_items, extra_items, oov, hotpot_items)
         # Fallback for raw mix4/mix5 text corpora
         if len(corpus) in (1098350, 1109135):
             return cls(cls._build_from_range(corpus, 882485, 891573, tok), oov_defs=oov)

@@ -61,6 +61,9 @@ def indef(phrase):
     return f"{art} {p}"
 
 
+a_an = indef
+
+
 def cap_first(text):
     """Capitalize only the first character of a string without lowercasing proper names."""
     return text[0].upper() + text[1:] if text else text
@@ -1044,3 +1047,148 @@ def all_stems(held):
     for tok in all_tokens(held):
         out |= stem_variants(tok)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Generic acknowledgment pools & helper (not part of `_collect_words` splits)
+# ---------------------------------------------------------------------------
+
+ACKS_REMEMBER_SHORT = (
+    "Got it.",
+    "Noted.",
+    "Understood.",
+    "Saved.",
+    "Sure, noted.",
+    "Will do.",
+    "Okay, got it.",
+    "All set.",
+    "Logged.",
+    "Recorded.",
+    "Copy that.",
+    "Noted, thanks.",
+    "I've got that down.",
+    "Got that saved.",
+    "Okay, noted.",
+)
+
+ACKS_REMEMBER_CONFIRM = (
+    "Got it: {subj}'s {attr} is {val}.",
+    "Noted: {subj}'s {attr} is {val}.",
+    "I'll remember that {subj}'s {attr} is {val}.",
+    "Saved {subj}'s {attr} as {val}.",
+    "Okay, I have {subj}'s {attr} down as {val}.",
+    "Sure thing, {subj}'s {attr} is {val}.",
+    "Logged {subj}'s {attr} as {val}.",
+    "Got it, {subj}'s {attr} is {val}.",
+)
+
+ACKS_UPDATE_SHORT = (
+    "Updated.",
+    "Got the update.",
+    "Changed it, thanks.",
+    "All set, updated.",
+    "Noted the change.",
+    "Updated that.",
+)
+
+ACKS_UPDATE_CONFIRM = (
+    "Updated: {subj}'s {attr} is now {val}.",
+    "Got it, changed {subj}'s {attr} to {val}.",
+    "Noted the update, {subj}'s {attr} is {val} now.",
+    "Okay, I updated {subj}'s {attr} to {val}.",
+    "Changed {subj}'s {attr} to {val}.",
+)
+
+ACKS_DONE_SHORT = (
+    "Done.",
+    "All set.",
+    "Saved.",
+    "Updated.",
+    "Finished.",
+    "Complete.",
+    "Got it, done.",
+    "All done.",
+    "Taken care of.",
+    "Okay, done.",
+)
+
+ACKS_WRITE_CONFIRM = (
+    "Saved to {file}.",
+    "Written to {file}.",
+    "Updated {file}.",
+    "Done, saved {file}.",
+    "All set, {file} is updated.",
+    "Wrote that to {file}.",
+)
+
+ACKS_APPEND_CONFIRM = (
+    "Appended to {file}.",
+    "Added that to {file}.",
+    "Updated {file}.",
+    "Done, appended to {file}.",
+    "Added to {file}.",
+)
+
+ACKS_CHAT_OK = (
+    "Sounds good, ask anytime.",
+    "Got it, let me know if you have another question.",
+    "Sure, happy to help whenever.",
+    "No problem, ask anytime.",
+    "Alright, ready when you are.",
+    "All good, let me know what's next.",
+)
+
+
+def gen_ack(r, kind="done", **ctx):
+    """Generic acknowledgment generator for memory, file tools, and conversational turns."""
+    if kind == "update":
+        if ctx.get("subj") and ctx.get("attr") and ctx.get("val") and r.random() < 0.60:
+            return r.choice(ACKS_UPDATE_CONFIRM).format(**ctx)
+        return r.choice(ACKS_UPDATE_SHORT)
+    if kind == "remember":
+        if r.random() < 0.04:
+            return "ok"
+        if ctx.get("subj") and ctx.get("attr") and ctx.get("val") and r.random() < 0.42:
+            return r.choice(ACKS_REMEMBER_CONFIRM).format(**ctx)
+        return r.choice(ACKS_REMEMBER_SHORT)
+    if kind == "write":
+        if r.random() < 0.12:
+            return "done"
+        if ctx.get("file") and r.random() < 0.45:
+            return r.choice(ACKS_WRITE_CONFIRM).format(**ctx)
+        return r.choice(ACKS_DONE_SHORT)
+    if kind == "append":
+        if r.random() < 0.12:
+            return "done"
+        if ctx.get("file") and r.random() < 0.50:
+            return r.choice(ACKS_APPEND_CONFIRM).format(**ctx)
+        return r.choice(ACKS_DONE_SHORT)
+    if kind == "chat_ok":
+        return r.choice(ACKS_CHAT_OK)
+    if r.random() < 0.12:
+        return "done"
+    return r.choice(ACKS_DONE_SHORT)
+
+
+# Curated clean single-word containers, objects, and concrete places for general tasks
+CLEAN_CONTAINERS = tuple(dict.fromkeys(
+    sg for sg, _ in (CONTAINERS_IN_TR + CONTAINERS_IN_HE + SURFACES_ON_TR + SURFACES_ON_HE)
+    if " " not in sg and sg.isalpha()
+))
+
+CLEAN_OBJECTS = tuple(dict.fromkeys(
+    sg for sg, _ in (
+        SMALL_OBJECTS_TR + SMALL_OBJECTS_HE + TOOLS_TR + TOOLS_HE
+        + MERCHANDISE_TR + MERCHANDISE_HE + FOODS_COUNTABLE_TR + FOODS_COUNTABLE_HE
+    )
+    if " " not in sg and sg.isalpha()
+))
+
+CLEAN_PLACES = tuple(dict.fromkeys(
+    [f"in the {sg}" for sg, _ in CONTAINERS_IN_TR if " " not in sg]
+    + [f"by the {sg}" for sg, _ in CONTAINERS_IN_TR[:12] if " " not in sg]
+    + [f"on the {sg}" for sg, _ in SURFACES_ON_TR if " " not in sg]
+    + [f"under the {sg}" for sg, _ in SURFACES_ON_TR[:8] if " " not in sg]
+    + [f"in {rlbl}" for _, rms in BUILDINGS_ROOMS_TR for _, rlbl in rms if rlbl.startswith("the ")]
+))
+

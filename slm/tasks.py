@@ -17,15 +17,18 @@ thing in a pass of its own, and goes on only where the prompt says it is true.
 """
 import argparse
 import json
+import math
 import random
 import re
 import zlib
 from dataclasses import dataclass, field
+from decimal import Decimal, ROUND_HALF_UP
 from itertools import accumulate
 from pathlib import Path
 
 import numpy as np
 
+from . import lexicon as L
 from .harness import MAX_RESULT, MemFS, execute, load_set
 from .tok import APPEND, ASST, BOS, BYTES, CAP, END, EOT, ERR, LOAD, LS, PAD, READ, RES, SEP, THINK, USER, VOCAB, WRITE, Vocab, inflect
 
@@ -74,6 +77,36 @@ SPAN = (0, None)  # for tests of a model whose vocabulary has grown: the part of
 MANY = dict((kind, tuple(ws.split())) for kind, ws in (line.split(maxsplit=1) for line in Path(__file__).with_name("pools.txt").read_text().splitlines()))
 PREPS = ("in", "on", "under", "by")  # a place is one of these, "the", and a thing
 MAX_FILES = 8  # and the world stays this small however long the conversation runs
+
+
+_PRON_C = "bcdfghjklmnprstvwz"
+_PRON_V = "aeiou"
+_VAR_ROOTS = (
+    "val", "var", "key", "idx", "cnt", "num", "sum", "max", "min", "tmp",
+    "buf", "pos", "ref", "tag", "cur", "node", "item", "flag", "step", "rate",
+    "base", "lim", "cap", "row", "col", "slot", "score", "cost", "path", "net",
+)
+_VAR_TAG_GROUPS = (
+    ("in", "mid", "out"),
+    ("min", "mid", "max"),
+    ("lo", "mid", "hi"),
+    ("raw", "net", "tot"),
+    ("old", "cur", "new"),
+    ("prev", "cur", "next"),
+    ("a", "b", "c"),
+    ("1", "2", "3"),
+    ("top", "mid", "end"),
+    ("src", "tmp", "dst"),
+)
+
+
+def _pronounceable(r, lo=2, hi=6):
+    L = r.randint(lo, hi)
+    start_v = r.random() < 0.20
+    return "".join(
+        r.choice(_PRON_V if ((i + start_v) % 2 == 1) else _PRON_C)
+        for i in range(L)
+    )
 
 
 def rstr(r, lo=2, hi=6):
@@ -234,8 +267,8 @@ WORDED = {  # a question -> the ways it is asked, the first first. {} is what it
     "kin": ("who is {0} to {1}?", "what is {0} to {1}?", "tell me who {0} is to {1}.", "to {1}, who is {0}?", "{0} is what to {1}?",
             "who is {0} in the family of {1}?", "how is {0} connected to {1}?", "in {1}'s family, who is {0}?",
             "what is {0}'s place in {1}'s family?", "who is {0} for {1}?", "{0} is {1}'s what?", "for {1}, who is {0}?"),
-    "mc pick": ("{0} which one: {1}, {2}, {3} or {4}?", "{0} pick one: {1}, {2}, {3} or {4}?", "{0} choose one: {1}, {2}, {3} or {4}?", "{0} which answer: {1}, {2}, {3} or {4}?",
-                "{0} options: {1}, {2}, {3} or {4}?", "{0} take one: {1}, {2}, {3} or {4}?", "{0} choices: {1}, {2}, {3} or {4}?", "{0} pick the best answer: {1}, {2}, {3} or {4}?"),
+    "mc pick": ("{0} which one: {1}, {2}, {3} or {4}?", "{0} pick one: {1}, {2}, {3} or {4}.", "{0} choose one: {1}, {2}, {3} or {4}.", "{0} which answer: {1}, {2}, {3} or {4}?",
+                "{0} options: {1}, {2}, {3} or {4}.", "{0} choices: {1}, {2}, {3} or {4}.", "{0} pick the best answer: {1}, {2}, {3} or {4}."),
 }
 UNSEEN = {}  # Until 19 November: two more ways for each of 14 kinds (true, is a, gives, with, most, has, likes, color, where, var, sum,
 # cmp, read, recall) that training never drew, so that `runs/diag/unseen.py` could ask whether a model reads a question or knows
@@ -464,7 +497,7 @@ class World:
     """What a conversation's turns share: the files, the facts the user has stated, and a library
     of entries (headword -> {attribute: value}) that the harness can load into memory on request."""
 
-    def __init__(self, r, entries=0, tok=BYTES):
+    def __init__(self, r, entries=0, tok=BYTES, varied_body=0.0):
         self.r, self.tok, self.fs, self.facts = r, tok, MemFS(), {}
         self.seen = {}     # fact key -> position of the last token of the turn that last mentioned it
         self.touch = None  # fact key the turn being built mentions
@@ -478,7 +511,7 @@ class World:
         self.named = set()  # the file names that have stood in the conversation: in a prompt, a call or a result
         self.training = False  # set by `conversation`: this is a conversation of the training stream (`t_bool`)
         self.prose_cmp = 0.0   # share of `t_order`/`t_bigger` phrased in natural prose (set by `slm.data` via `conversation`)
-        self.varied_body = 0.0 # share of over-trained core tasks using varied statement bodies (set by `slm.data` via `conversation`)
+        self.varied_body = varied_body # share of over-trained core tasks using varied statement bodies (set by `slm.data` via `conversation`)
         self.long_oow = 0.0    # v13: enable long-prompt & strictly-OOW dM retrieval expansion (set by `slm.data` via `conversation`)
         self.long_budget = 0   # remaining long-prompt turns allowed in this conversation (keeps token share bounded)
         self.long_followups = []  # queued short follow-up turns querying other early facts from the same long OOW prompt
@@ -492,15 +525,25 @@ class World:
             head = r.choice(self.open("name", NAMES)) if r.random() < 0.4 else self.word()
             many = r.random() < 0.2  # a long sheet, which takes several chunks to write
             attrs = dict.fromkeys(self.attr(many) for _ in range(r.randint(10, 40) if many else r.randint(2, 4)))
-            self.library.setdefault(head, {a: self.value(a) for a in attrs})
+            self.library.setdefault(head, {
+                a: (_mem_value(self, a) if (self.varied_body > 0.0 and a in _MEM_ALL_ATTRS) else self.value(a))
+                for a in attrs
+            })
         for _ in range(r.choice((0, 0, 1, 2, 3))):
             self.fs.files[self.fresh()] = self.content()
 
     def plain(self, lo, hi, ok=lambda s: True):
-        """A random string that is not a vocabulary word, so it is always spelled in bytes."""
+        """A random string that is not a vocabulary word, so it is always spelled in bytes.
+        In varied/training mode (`varied_body > 0`), generates pronounceable novel words (`kora`, `tavo`)
+        rather than random consonant soup (`glq`), while keeping frozen eval digests identical."""
+        if self.varied_body > 0.0:
+            for _ in range(32):
+                s = _pronounceable(self.r, lo, hi)
+                if self.tok.bare(s) and ok(s):  # (with endings, "cats" is no listed word and still no bytes: cat -s)
+                    return s
         while True:
             s = rstr(self.r, lo, hi)
-            if self.tok.bare(s) and ok(s):  # (with endings, "cats" is no listed word and still no bytes: cat -s)
+            if self.tok.bare(s) and ok(s):
                 return s
 
     def bytes_plain(self, lo, hi, ok=lambda s: True, rev=False, upper=False, allow_none=False):
@@ -579,9 +622,21 @@ class World:
     def word(self):
         """Mostly a pool word; sometimes any word of the vocabulary, or a string that is no word."""
         k = self.r.random()
+        if self.varied_body > 0.0:
+            return self.r.choice(self.tok.plain if k > 0.65 and len(self.tok) else WORDS)
         if k < 0.75:
             return self.r.choice(self.tok.plain if k > 0.6 and len(self.tok) else WORDS)
         return self.plain(2, 6)
+
+    def _ident_token(self):
+        """A readable variable-like tag (`oak_42`, `val_red`, `red_key`) instead of random consonant soup."""
+        r = self.r
+        k = r.random()
+        if k < 0.45:
+            return f"{r.choice(WORDS)}_{r.randint(1, 99)}"
+        if k < 0.80:
+            return f"{r.choice(_VAR_ROOTS)}_{r.choice(WORDS)}"
+        return f"{r.choice(WORDS)}_{r.choice(WORDS)}"
 
     def open(self, kind, short):
         """The words a question takes its names, things or symbols from: `short`, the task's own
@@ -617,25 +672,95 @@ class World:
             _open[key] = self.tok, (pool if len(pool) >= max(8, len(short)) else tuple(short))
         return _open[key][1]
 
-    def things(self, n, short, pool=WORDS):
-        """n different names for the things a question about links is about. Each is `short()`
-        (one token), a pair of words of `pool` (two), or a string that is no word (spelled in
-        bytes); one in seven is long (three words, or five to eight bytes).
-        Two names may start alike, so the first token does not always tell them apart; and half
-        the long ones start as an earlier name does for two tokens, so that the two tokens a pass
-        can say do not tell them apart either: only where the name stands does (`think`)."""
+    def things(self, n, short, pool=WORDS, var_style=False):
+        """n different names for the things a question about links or variables is about.
+        In varied/training mode (`varied_body > 0`), uses readable words, snake_case/compound
+        identifiers, pronounceable novel words, and shared-prefix related names (so two names
+        often start alike for 2+ tokens without unreadable consonant soup); with `var_style=True`
+        (`deref_multi`), all names are space-free identifiers with related families placed adjacent
+        (`eel_tea` -> `eel_tea_egg`, `val_in` -> `val_out`). Keeps frozen eval (`varied_body == 0`)
+        bit-identical."""
         r, out, ok = self.r, {}, lambda s: s not in ("if", "is", "then", "true")
+        if self.varied_body <= 0.0:
+            while len(out) < n:
+                k, like = r.random(), [x for x in out if len(self.tok.enc(x)) > 1]
+                if k < 0.85:
+                    name = short() if k < 0.35 else " ".join(r.sample(pool, 2)) if k < 0.6 else self.plain(2, 4, ok)
+                elif like and r.random() < 0.5:  # long, and like an earlier name for its first two tokens
+                    was = r.choice(like)
+                    name = " ".join(was.split()[:2] + [r.choice(pool)]) if " " in was else was[:2] + self.plain(3, 6, ok)
+                    if name in self.tok or len(self.tok.enc(name)) < 3:
+                        continue
+                else:
+                    name = " ".join(r.sample(pool, 3)) if k < 0.92 else self.plain(5, 8, ok)
+                out[name] = None
+            return list(out)
+        if var_style:
+            while len(out) < n:
+                k = r.random()
+                if k < 0.40:
+                    # Compound word family: `eel_tea` followed by related `eel_tea_egg` or `eel_tea_2`
+                    w1, w2 = r.sample(pool, 2)
+                    base = f"{w1}_{w2}"
+                    if base not in out:
+                        out[base] = None
+                    if len(out) < n and r.random() < 0.65:
+                        ext = f"{base}_{r.choice(pool)}" if r.random() < 0.65 else f"{base}_{r.choice(('in', 'out', 'top', '1', '2'))}"
+                        if ext not in out:
+                            out[ext] = None
+                elif k < 0.75:
+                    # Related code-style variable family: `val_in`/`val_out`, `rate_min`/`rate_max`, `node_1`/`node_2`
+                    root = r.choice(_VAR_ROOTS)
+                    if r.random() < 0.65:
+                        grp = r.choice(_VAR_TAG_GROUPS)
+                        picks = grp[:2] if r.random() < 0.65 else grp
+                        for tg in picks:
+                            cand = f"{root}_{tg}"
+                            if len(out) < n and cand not in out:
+                                out[cand] = None
+                    else:
+                        w1 = r.choice(pool)
+                        base = f"{root}_{w1}"
+                        if base not in out:
+                            out[base] = None
+                        if len(out) < n and r.random() < 0.55:
+                            ext = f"{base}_{r.choice(('1', '2', 'in', 'out'))}"
+                            if ext not in out:
+                                out[ext] = None
+                else:
+                    # Clean single word or word+suffix identifier (optionally extended for shared prefix)
+                    base = short() if r.random() < 0.65 else f"{r.choice(WORDS)}_{r.choice(('1', '2', 'a', 'b', 'in', 'out'))}"
+                    if base not in out:
+                        out[base] = None
+                    if len(out) < n and len(self.tok.enc(base)) > 1 and r.random() < 0.45:
+                        ext = f"{base}_{r.choice(('1', '2', 'a', 'b', 'in', 'out'))}"
+                        if ext not in out:
+                            out[ext] = None
+            return list(out)
+
         while len(out) < n:
             k, like = r.random(), [x for x in out if len(self.tok.enc(x)) > 1]
             if k < 0.85:
-                name = short() if k < 0.35 else " ".join(r.sample(pool, 2)) if k < 0.6 else self.plain(2, 4, ok)
-            elif like and r.random() < 0.5:  # long, and like an earlier name for its first two tokens
+                if k < 0.30:
+                    name = short()
+                elif k < 0.60:
+                    w1, w2 = r.sample(pool, 2)
+                    name = f"{w1}_{w2}" if r.random() < 0.50 else f"{w1} {w2}"
+                else:
+                    name = f"{r.choice(_VAR_ROOTS)}_{r.choice(pool)}"
+            elif like and r.random() < 0.55:  # long, and like an earlier name for its first two tokens
                 was = r.choice(like)
-                name = " ".join(was.split()[:2] + [r.choice(pool)]) if " " in was else was[:2] + self.plain(3, 6, ok)
+                if " " in was:
+                    name = " ".join(was.split()[:2] + [r.choice(pool)])
+                elif "_" in was:
+                    name = "_".join(was.split("_")[:2] + [r.choice(pool)])
+                else:
+                    name = f"{was}_{r.choice(('in', 'out', '1', '2', r.choice(pool)))}"
                 if name in self.tok or len(self.tok.enc(name)) < 3:
                     continue
             else:
-                name = " ".join(r.sample(pool, 3)) if k < 0.92 else self.plain(5, 8, ok)
+                ws = r.sample(pool, 3)
+                name = "_".join(ws) if r.random() < 0.60 else " ".join(ws)
             out[name] = None
         return list(out)
 
@@ -652,7 +777,8 @@ class World:
         if attr and seen and self.r.random() < 0.5:
             return self.r.choice(seen)
         digits = self.r.randint(1, 4)  # short numbers as often as long ones
-        seen.append(self.r.choice((self.word(), num(self.r, 10 ** digits - 1), rstr(self.r, 3, 5))))
+        extra_v = self._ident_token() if self.varied_body > 0.0 else rstr(self.r, 3, 5)
+        seen.append(self.r.choice((self.word(), num(self.r, 10 ** digits - 1), extra_v)))
         return seen[-1]
 
     def line(self, lo=1, hi=3):
@@ -821,14 +947,14 @@ def reader(f, fn):
     return policy
 
 
-def through(a, b, fn):
+def through(a, b, fn, ack_fn=None):
     """Policy: read a, write fn(text) to b."""
     def policy(env):
         text = env.read(a)
         if text is None:
             return f"no file {a}"
         env.write(b, fn(text))
-        return "done"
+        return ack_fn(b) if ack_fn is not None else "done"
     return policy
 
 
@@ -2070,11 +2196,190 @@ def t_mul(w):
             return prompt, say(columns(w, prompt, a, b, "*"))
 
 
-def t_div(w):
-    """Exact integer division (`a / b`), worked silently left-to-right in the recurrent loop (`columns_div`,
-    no `<think>` tokens): 40% 1-digit divisors (`2..9`, quotient `2..999`, <= 5 passes) and 60% 2-digit
-    divisors (`10..99`, quotient `2..99`, dividend up to `9801`, <= 7 passes)."""
+_DIV_TERM_B = (2, 4, 5, 8, 10, 16, 20, 25, 40, 50)
+_DIV_NONTERM_B = (3, 6, 7, 9, 11, 12, 13, 14, 15, 17, 18, 19, 21, 23, 24)
+
+
+def _is_repeating_denom(a, b):
+    d = b // math.gcd(a, b)
+    while d % 2 == 0:
+        d //= 2
+    while d % 5 == 0:
+        d //= 5
+    return d > 1
+
+
+def _fmt_dec(d):
+    s = format(d, "f")
+    return s.rstrip("0").rstrip(".") if "." in s else s
+
+
+def _t_div_nonint(w):
+    """Training-only `<think>` non-integer and irrational division sub-modes:
+    terminating decimals (35%), exact mixed fractions or quotient+remainder (25%),
+    repeating decimals rounded to 2-3 places (25%), and irrational square roots (15%)."""
     r = w.r
+    kind = r.random()
+    if kind < 0.35:
+        while True:
+            b = r.choice(_DIV_TERM_B)
+            a = r.randint(1, 499)
+            if a % b != 0 and aside(a, b):
+                break
+        q, rem = divmod(a, b)
+        steps = [f"{a}={b}*{q}+{rem}, rem {rem}."]
+        dec_digits = []
+        cur = rem
+        while cur:
+            n = cur * 10
+            d, cur = divmod(n, b)
+            dec_digits.append(str(d))
+            steps.append(f"{n}/{b}={d} rem {cur}.")
+        ans = f"{q}." + "".join(dec_digits)
+        steps.append(f"Combine: {ans}.")
+        plan = " ".join(steps)
+        expr = f"{a}/{b}" if r.random() < 0.35 else f"{a} / {b}"
+        prompt = ask(w, None, r.choice((
+            f"What is {expr} as a decimal?",
+            f"Compute {expr} as a decimal.",
+            f"Divide {a} by {b} and give the exact decimal.",
+            f"What is {expr}?",
+        )))
+    elif kind < 0.60:
+        while True:
+            b = r.choice(_DIV_NONTERM_B)
+            a = r.randint(b + 1, 500)
+            if a % b != 0 and aside(a, b):
+                break
+        q, rem = divmod(a, b)
+        expr = f"{a}/{b}" if r.random() < 0.35 else f"{a} / {b}"
+        if r.random() < 0.50:
+            g = math.gcd(rem, b)
+            rn, rd = rem // g, b // g
+            ans = f"{q} {rn}/{rd}"
+            if g > 1:
+                plan = f"{a}={b}*{q}+{rem}, rem {rem}. Reduce {rem}/{b}: gcd={g}, so {rn}/{rd}. Answer: {ans}."
+            else:
+                plan = f"{a}={b}*{q}+{rem}, rem {rem}. gcd({rem},{b})=1, already reduced. Answer: {ans}."
+            prompt = ask(w, None, r.choice((
+                f"Write {expr} as a mixed number.",
+                f"Express {expr} as a simplified mixed fraction.",
+                f"Divide {a} by {b} and give the exact mixed fraction.",
+            )))
+        else:
+            ans = f"{q} remainder {rem}"
+            plan = f"{a}={b}*{q}+{rem}. Quotient {q}, remainder {rem}."
+            prompt = ask(w, None, r.choice((
+                f"What is {a} divided by {b} with remainder?",
+                f"Find the quotient and remainder of {expr}.",
+                f"Divide {a} by {b} and give the quotient and remainder.",
+            )))
+    elif kind < 0.85:
+        while True:
+            b = r.choice(_DIV_NONTERM_B)
+            a = r.randint(1, 500)
+            if a % b != 0 and _is_repeating_denom(a, b) and aside(a, b):
+                break
+        dp = r.choice((2, 3))
+        q, rem = divmod(a, b)
+        steps = [f"{a}={b}*{q}+{rem}, rem {rem}."]
+        digits = []
+        seen_rem = {rem: 0}
+        cur = rem
+        for _ in range(dp + 1):
+            n = cur * 10
+            d, cur = divmod(n, b)
+            digits.append(d)
+            steps.append(f"{n}/{b}={d} rem {cur}.")
+            if cur in seen_rem and len(digits) < dp + 1:
+                rep_i = seen_rem[cur]
+                cyc = digits[rep_i:]
+                while len(digits) < dp + 1:
+                    digits.append(cyc[(len(digits) - rep_i) % len(cyc)])
+                cyc_s = "".join(str(x) for x in cyc)
+                dig_s = "".join(str(x) for x in digits[:dp + 1])
+                steps.append(f"rem {cur} repeats ({cyc_s}...), digits {dig_s}.")
+                break
+            seen_rem[cur] = len(digits)
+        guard = digits[dp]
+        base_int = q * (10 ** dp) + int("".join(str(x) for x in digits[:dp]))
+        rounded_int = base_int + (1 if guard >= 5 else 0)
+        rq, rfrac = divmod(rounded_int, 10 ** dp)
+        ans = f"{rq}.{rfrac:0{dp}d}"
+        if guard >= 5:
+            steps.append(f"Next digit {guard}>=5, round up to {ans}.")
+        else:
+            steps.append(f"Next digit {guard}<5, keep {ans}.")
+        plan = " ".join(steps)
+        expr = f"{a}/{b}" if r.random() < 0.35 else f"{a} / {b}"
+        pl = "2 decimal places" if dp == 2 else "3 decimal places"
+        prompt = ask(w, None, r.choice((
+            f"Compute {expr} rounded to {pl}.",
+            f"What is {expr} to {pl}?",
+            f"Divide {a} by {b} and round to {pl}.",
+            f"Give {expr} as a decimal rounded to {pl}.",
+        )))
+    else:
+        while True:
+            n = r.randint(2, 150)
+            k = math.isqrt(n)
+            if k * k != n and aside(n):
+                break
+        dp = r.choice((1, 2))
+        t = math.isqrt(n * 100)
+        t_lo, t_hi = Decimal(t) / Decimal(10), Decimal(t + 1) / Decimal(10)
+        steps = [
+            f"{k}^2={k * k}<{n}<{(k + 1) ** 2}={k + 1}^2.",
+            f"Tenths: {t_lo:.1f}^2={_fmt_dec(t_lo * t_lo)}<{n}<{_fmt_dec(t_hi * t_hi)}={t_hi:.1f}^2.",
+        ]
+        if dp == 1:
+            mid = Decimal(2 * t + 1) / Decimal(20)
+            mid_sq = mid * mid
+            ans = f"{t_hi:.1f}" if mid_sq < n else f"{t_lo:.1f}"
+            cmp_s = "<" if mid_sq < n else ">"
+            steps.append(f"Midpoint: {mid:.2f}^2={_fmt_dec(mid_sq)}{cmp_s}{n}, so round to {ans}.")
+        else:
+            h = math.isqrt(n * 10000)
+            h_lo, h_hi = Decimal(h) / Decimal(100), Decimal(h + 1) / Decimal(100)
+            steps.append(f"Hundredths: {h_lo:.2f}^2={_fmt_dec(h_lo * h_lo)}<{n}<{_fmt_dec(h_hi * h_hi)}={h_hi:.2f}^2.")
+            mid = Decimal(2 * h + 1) / Decimal(200)
+            mid_sq = mid * mid
+            ans = f"{h_hi:.2f}" if mid_sq < n else f"{h_lo:.2f}"
+            cmp_s = "<" if mid_sq < n else ">"
+            steps.append(f"Midpoint: {mid:.3f}^2={_fmt_dec(mid_sq)}{cmp_s}{n}, so round to {ans}.")
+        plan = " ".join(steps)
+        pl = "1 decimal place" if dp == 1 else "2 decimal places"
+        prompt = ask(w, None, r.choice((
+            f"Approximate sqrt({n}) to {pl}.",
+            f"What is the square root of {n} rounded to {pl}?",
+            f"Find sqrt({n}) rounded to {pl}.",
+            f"Compute the square root of {n} to {pl}.",
+        )))
+
+    if w.left < len(w.tok.enc(prompt)) + len(w.tok.enc(plan)) + len(w.tok.enc(ans)) + 16:
+        return None
+
+    def _div_policy(env, _plan=plan, _ans=ans):
+        if env is None or not hasattr(env, "emit_think"):
+            return _ans
+        env.emit_think(_plan)
+        return _ans
+
+    return prompt, _div_policy
+
+
+def t_div(w):
+    """Division (`a / b`): exact integer division worked silently left-to-right in the recurrent loop
+    (`columns_div`, no `<think>` tokens): 40% 1-digit divisors (`2..9`, quotient `2..999`, <= 5 passes)
+    and 60% 2-digit divisors (`10..99`, quotient `2..99`, dividend up to `9801`, <= 7 passes).
+    In training (`w.training and w.varied_body > 0.0`), ~45% draw non-integer or irrational `<think>`
+    division (terminating decimals, exact mixed fractions / remainders, rounded repeating decimals,
+    and irrational square root approximations)."""
+    r = w.r
+    if w.training and w.varied_body > 0.0 and r.random() < 0.45:
+        res = _t_div_nonint(w)
+        if res is not None:
+            return res
     while True:
         if r.random() < 0.40:
             b = r.randint(2, 9)
@@ -2106,10 +2411,7 @@ def _arith_pick_plan(r, xs, is_max, training):
                 cur = x
     retry_i = r.choice(cand_retry) if (training and len(xs) >= 4 and cand_retry and r.random() < 0.15) else -1
 
-    lead = r.choice((
-        f"User is asking to find the {adj} number in {arr_s}.",
-        f"Find the {adj} number in {arr_s}.",
-    ))
+    lead = f"Find the {adj} number in {arr_s}."
     steps = [lead]
     if len(set(xs)) == 1:
         steps.append(f"All numbers equal {xs[0]}. Answer: {xs[0]}.")
@@ -2309,7 +2611,7 @@ def deref(w, multi=False, alike=False, varied=False, allow_long=False):
         deep_cap = _room(w) if (REACH > 24 and w.training and _room(w) >= 180 and r.random() < 0.25) else ROOM
         far_n = min(REACH - 2, 34 if multi else len(short)) if (deep_cap > ROOM and len(w.tok)) else (min(24, len(short)) if len(w.tok) else 0)
         n = size(r, 3, 10 if len(w.tok) else 6, far_n)
-        names, val, hops, stmts, ref = w.things(n, lambda: r.choice(short), pool) if multi else r.sample(short, n), {}, {}, [], {}
+        names, val, hops, stmts, ref = w.things(n, lambda: r.choice(short), pool, var_style=True) if multi else r.sample(short, n), {}, {}, [], {}
         stmt_map = {} if varied else None
         for i, v in enumerate(names):
             if i == 0 or r.random() < (0.3 if n <= 10 else 0.12):  # (a larger problem, of a REACH above STEPS, has longer runs)
@@ -2679,10 +2981,15 @@ def passage(w, apart=None):
     pool = w.open("thing", THINGS)  # one draw of the list: the thing asked about that is absent comes from it too (until 17 November a second
     things = r.sample(pool, n)      # draw could give the long list beside the short one, and a rare word then told "it does not say")
     animals = [x for x in r.sample(w.open("thing", ANIMALS), 2 * n) if x not in things][:n]  # what is somewhere: an animal, or any thing
-    far = w.open("thing", ())  # places: the task's own 20, or a preposition and any thing
-    near = [x for x in r.sample(far, min(len(far), 3 * n)) if x not in things + animals][:n]
     colors, foods = r.sample(COLORS, n), r.sample(FOODS, n)
-    spots = [f"{r.choice(PREPS)} the {x}" for x in near] if len(near) == n else r.sample(SPOTS, n)
+    if w.varied_body > 0.0:
+        near = []
+        clean_spots = list(SPOTS) + list(L.CLEAN_PLACES)
+        spots = r.sample(clean_spots, n)
+    else:
+        far = w.open("thing", ())  # places: the task's own 20, or a preposition and any thing
+        near = [x for x in r.sample(far, min(len(far), 3 * n)) if x not in things + animals][:n]
+        spots = [f"{r.choice(PREPS)} the {x}" for x in near] if len(near) == n else r.sample(SPOTS, n)
     said, lean = [], {"who": r.choice((0, 2)), "color": 0, "where": 1}.get(apart, r.randrange(4))  # the kind of sentence it needs
     color, owner, where, likes = {}, {}, {}, {}  # what the passage says, by kind of fact
     gone = {}                                    # thing -> who gave it away
@@ -3294,6 +3601,12 @@ def t_either(w):
 
 # ---- file tools ----------------------------------------------------------------------------
 
+def _tool_ack(w, kind="write", file=None):
+    if w.training and w.varied_body > 0.0:
+        return L.gen_ack(w.r, kind=kind, file=file)
+    return "done"
+
+
 def t_write(w):
     r = w.r
     f = w.fresh() if r.random() < 0.7 else w.some(0)
@@ -3301,7 +3614,7 @@ def t_write(w):
 
     def policy(env):
         env.write(f, s)
-        return "done"
+        return _tool_ack(w, "write", file=f)
     return ask(w, "write", s, f), policy
 
 
@@ -3318,7 +3631,7 @@ def t_append(w):
 
     def policy(env):
         env.append(f, s)
-        return "done"
+        return _tool_ack(w, "append", file=f)
     return ask(w, "append", s, f), policy
 
 
@@ -3387,7 +3700,7 @@ def t_exists(w):
 
 def t_copy(w):
     a, b = w.some(), w.fresh()
-    return ask(w, "copy", a, b), through(a, b, lambda t: t)
+    return ask(w, "copy", a, b), through(a, b, lambda t: t, ack_fn=lambda f: _tool_ack(w, "write", file=f))
 
 
 def t_xform(w):
@@ -3397,7 +3710,7 @@ def t_xform(w):
         (("line into", a, b, "first"), lambda t: t.split("\n")[0]),
         (("line into", a, b, "last"), lambda t: t.split("\n")[-1]),
     ))
-    return ask(w, *about), through(a, b, fn)
+    return ask(w, *about), through(a, b, fn, ack_fn=lambda f: _tool_ack(w, "write", file=f))
 
 
 def t_fileq(w):
@@ -3455,7 +3768,7 @@ def t_sum(w):
         env.write(c, total)
         for chain, k, where in chains:  # ... and the total is worked out where it is written: in the call
             env.think_body(chain, k, where)
-        return "done"
+        return _tool_ack(w, "write", file=c)
     return (ask(w, "add into", a, b, c) if c else ask(w, "add", a, b)), policy
 
 
@@ -3480,7 +3793,7 @@ def t_cond(w):
         here = env.asked(prompt, mentions[0], wd) if len(mentions) == 1 else None
         env.write(g, x if found else y)
         env.think_body([wd, wd], 0, [here, there])
-        return "done"
+        return _tool_ack(w, "write", file=g)
     prompt = ask(w, "cond", f, wd, x, g, y)  # asked first: the word's place is in the question
     return prompt, policy
 
@@ -3494,7 +3807,7 @@ def t_concat(w):
 
     def policy(env):
         env.write(c, env.read(a) + "\n" + env.read(b))
-        return "done"
+        return _tool_ack(w, "write", file=c)
     return ask(w, "concat", a, b, c), policy
 
 
@@ -3539,30 +3852,239 @@ def t_evalto(w):
             spots = stretches(chain[1], lambda at, word: env.asked(prompt, prompt.index(s) + at, word))
             if spots:
                 env.think_body(chain[0], 0, spots)
-        return "done"
+        return _tool_ack(w, "write", file=f)
     return prompt, policy
 
 
 # ---- memory --------------------------------------------------------------------------------
 
+_MEM_EXTRA_NAMES = (
+    "clara", "nora", "owen", "marcus", "elena", "priya", "devon", "mateo", "hannah", "victor",
+    "tessa", "julian", "sonia", "gideon", "naomi", "felix", "nadia", "caleb", "iris", "miles",
+    "stella", "arthur", "leila", "simon", "eliza", "grant", "maya", "lucas", "roman", "chloe",
+    "peter", "audrey", "henry", "diana", "oscar", "grace", "isaac", "hazel", "alice", "ethan",
+)
+
+_MEM_DESC_ATTRS = frozenset(("color", "mood", "style", "size", "material", "flavor", "texture", "trait", "weather"))
+
+_MEM_ATTR_VALUES = {
+    # Adjectives & sensory descriptors
+    "color": tuple(COLORS) + (
+        "crimson", "navy", "emerald", "amber", "ivory", "slate", "teal", "gold",
+        "silver", "violet", "coral", "maroon", "indigo", "olive", "bronze", "scarlet",
+    ),
+    "mood": (
+        "cheerful", "calm", "curious", "restless", "focused", "upbeat", "grumpy",
+        "patient", "nervous", "eager", "steady", "relaxed", "bold", "quiet", "playful",
+    ),
+    "style": (
+        "minimal", "classic", "vintage", "modern", "rustic", "casual", "formal",
+        "sleek", "cozy", "bright", "simple", "neat", "clean", "sharp", "lively",
+    ),
+    "size": (
+        "tiny", "compact", "medium", "tall", "wide", "large", "massive",
+        "slender", "broad", "petite", "narrow", "short", "stout",
+    ),
+    "material": (
+        "oak", "pine", "cedar", "steel", "copper", "brass", "linen", "cotton",
+        "wool", "velvet", "leather", "ceramic", "glass", "marble", "granite", "canvas",
+    ),
+    "flavor": (
+        "sweet", "savory", "spicy", "tangy", "smoky", "mild", "bitter", "salty",
+        "tart", "rich", "crisp", "fresh", "creamy", "nutty", "citrus",
+    ),
+    "texture": (
+        "smooth", "rough", "soft", "silky", "fuzzy", "grainy", "glossy", "matte",
+        "woven", "ridged", "polished", "fluffy",
+    ),
+    "trait": (
+        "honest", "clever", "brave", "gentle", "loyal", "witty", "steady",
+        "kind", "thrifty", "humble", "fierce", "swift", "wise", "keen",
+    ),
+    "weather": (
+        "sunny", "breezy", "foggy", "crisp", "humid", "chilly", "mild",
+        "stormy", "dry", "frosty", "windy", "clear",
+    ),
+    # Concrete entities & everyday nouns
+    "city": (
+        "Boston", "Austin", "Seattle", "Denver", "Portland", "Chicago", "Atlanta", "Miami",
+        "Phoenix", "Paris", "London", "Rome", "Berlin", "Tokyo", "Dublin", "Oslo", "Lisbon",
+        "Prague", "Vienna", "Kyoto",
+    ),
+    "job": (
+        "architect", "baker", "chemist", "coach", "designer", "doctor", "editor", "engineer",
+        "florist", "geologist", "historian", "journalist", "librarian", "mechanic", "musician",
+        "nurse", "painter", "pilot", "plumber", "sculptor", "surgeon", "teacher", "writer",
+    ),
+    "role": (
+        "captain", "director", "mentor", "host", "guide", "planner", "analyst", "curator",
+        "treasurer", "secretary", "coordinator", "inspector", "clerk", "steward", "warden",
+    ),
+    "pet": (
+        "beagle", "collie", "falcon", "ferret", "finch", "gecko", "hamster", "husky",
+        "iguana", "parakeet", "parrot", "poodle", "rabbit", "spaniel", "tabby", "terrier",
+        "tortoise", "turtle", "Max", "Luna", "Milo", "Ruby", "Otis", "Cleo", "Jasper",
+    ),
+    "hobby": (
+        "archery", "baking", "birding", "calligraphy", "camping", "carving", "ceramics",
+        "chess", "cycling", "drawing", "fencing", "gardening", "hiking", "kayaking",
+        "knitting", "origami", "painting", "pottery", "quilting", "rowing", "sailing",
+        "sketching", "swimming", "weaving",
+    ),
+    "food": (
+        "almond", "apricot", "avocado", "bagel", "biscuit", "blueberry", "brownie", "cashew",
+        "cherry", "chowder", "dumpling", "fig", "granola", "hazelnut", "mango", "muffin",
+        "oatmeal", "pancake", "peach", "pear", "pecan", "pistachio", "pretzel", "quiche",
+        "risotto", "scone", "walnut",
+    ),
+    "sport": (
+        "archery", "badminton", "baseball", "boxing", "cricket", "cycling", "fencing",
+        "golf", "hockey", "judo", "lacrosse", "rowing", "rugby", "sailing", "skiing",
+        "soccer", "squash", "surfing", "tennis", "volleyball",
+    ),
+    "instrument": (
+        "banjo", "bassoon", "cello", "clarinet", "flute", "guitar", "harp", "mandolin",
+        "marimba", "oboe", "organ", "piano", "piccolo", "saxophone", "trumpet", "ukulele",
+        "viola", "violin",
+    ),
+    "flower": (
+        "aster", "azalea", "basil", "camellia", "clover", "crocus", "dahlia", "daisy",
+        "fern", "iris", "jasmine", "lavender", "lilac", "lily", "lotus", "magnolia",
+        "marigold", "orchid", "peony", "poppy", "rosemary", "sage", "tulip", "violet",
+    ),
+    "drink": (
+        "chai", "cider", "cocoa", "coffee", "espresso", "juice", "kefir", "latte",
+        "lemonade", "matcha", "milk", "mocha", "seltzer", "smoothie", "tea",
+    ),
+    "season": ("spring", "summer", "autumn", "winter"),
+    "day": ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"),
+    "gem": (
+        "agate", "amber", "amethyst", "beryl", "citrine", "coral", "diamond", "emerald",
+        "garnet", "jade", "jasper", "onyx", "opal", "pearl", "peridot", "quartz",
+        "ruby", "sapphire", "topaz", "turquoise",
+    ),
+}
+
+_MEM_FABRIC_ITEMS = ("coat", "bag", "hat", "blanket", "jacket")
+_MEM_SOLID_ITEMS = ("mug", "lamp", "desk", "chair", "bottle")
+_MEM_ITEM_ATTRS = _MEM_FABRIC_ITEMS + _MEM_SOLID_ITEMS
+_MEM_FABRIC_ADJS = (
+    "crimson", "navy", "emerald", "amber", "ivory", "slate", "teal", "olive",
+    "vintage", "cozy", "soft", "woven", "striped", "sturdy", "heavy", "bright",
+)
+_MEM_FABRIC_MATS = ("linen", "wool", "leather", "canvas", "cotton", "velvet")
+_MEM_SOLID_ADJS = (
+    "crimson", "navy", "emerald", "amber", "ivory", "slate", "teal", "golden", "silver",
+    "vintage", "sleek", "rustic", "compact", "polished", "sturdy", "bright", "smooth", "carved", "brushed",
+)
+_MEM_SOLID_MATS = ("oak", "cedar", "pine", "brass", "copper", "steel", "ceramic", "glass", "marble")
+_MEM_NUM_ATTRS = ("age", "code", "pin", "id", "room", "score", "floor", "locker", "rank")
+
+_MEM_ALL_ATTRS = tuple(_MEM_ATTR_VALUES) + _MEM_ITEM_ATTRS + _MEM_NUM_ATTRS
+
+
+def _mem_head(w):
+    if SPLIT == "held":
+        return w.r.choice(w.open("name", NAMES))
+    pool = w.open("name", PEOPLE)
+    if w.r.random() < 0.45:
+        return w.r.choice(_MEM_EXTRA_NAMES)
+    return w.r.choice(pool)
+
+
+def _mem_attr(w):
+    k = w.r.random()
+    if k < 0.24:
+        return w.r.choice(_MEM_NUM_ATTRS)
+    if k < 0.56:
+        return w.r.choice(tuple(_MEM_DESC_ATTRS))
+    if k < 0.72:
+        return w.r.choice(_MEM_ITEM_ATTRS)
+    return w.r.choice(tuple(a for a in _MEM_ATTR_VALUES if a not in _MEM_DESC_ATTRS))
+
+
+def _mem_value(w, attr, avoid=None):
+    r = w.r
+    seen = w.given.setdefault(attr, [])
+    reusable = [x for x in seen if x != avoid] if avoid is not None else seen
+    if attr and reusable and r.random() < 0.30:
+        return r.choice(reusable)
+    val = None
+    for _ in range(12):
+        if attr in _MEM_ATTR_VALUES:
+            val = r.choice(_MEM_ATTR_VALUES[attr])
+        elif attr in _MEM_FABRIC_ITEMS:
+            val = f"{r.choice(_MEM_FABRIC_ADJS)} {r.choice(_MEM_FABRIC_MATS)}" if r.random() < 0.65 else r.choice(_MEM_FABRIC_ADJS)
+        elif attr in _MEM_SOLID_ITEMS:
+            val = f"{r.choice(_MEM_SOLID_ADJS)} {r.choice(_MEM_SOLID_MATS)}" if r.random() < 0.65 else r.choice(_MEM_SOLID_ADJS)
+        elif attr == "age":
+            val = str(r.randint(18, 82))
+        elif attr == "code":
+            val = str(r.randint(100, 999))
+        elif attr == "pin":
+            val = str(r.randint(1000, 9999))
+        elif attr in ("room", "score", "rank"):
+            val = str(r.randint(1, 99))
+        elif attr == "floor":
+            val = str(r.randint(1, 40))
+        elif attr == "locker":
+            val = str(r.randint(1, 200))
+        elif attr == "id":
+            val = str(r.randint(10, 999))
+        else:
+            val = w.value(attr)
+        if val != avoid:
+            break
+    seen.append(val)
+    return val
+
+
+def _mem_ack(r, h_disp, attr, v, is_update=False):
+    return L.gen_ack(r, kind=("update" if is_update else "remember"), subj=h_disp, attr=attr, val=v)
+
+
 def fact_key(w):
+    if w.varied_body > 0.0 and VARIED:
+        return f"{_mem_head(w)} {_mem_attr(w)}"
     return f"{w.r.choice(w.open('name', NAMES))} {w.attr()}"
 
 
-def lookup(w, key):
+def lookup(w, key, varied_reply=False, h_disp=None):
     """Expert for a question about a fact: answer from memory if it is there (the user stated it,
     or its entry is loaded); otherwise ask the harness for the headword's entry first."""
     head, attr = key.split()
+    hd = h_disp or head
+    r = w.r
 
     def policy(env):
         in_memory = key in w.facts or (head in w.loaded and attr in w.library[head])
         if not in_memory and not env.load(head):
+            if varied_reply:
+                return r.choice((
+                    "unknown",
+                    "I don't have that noted.",
+                    "You haven't told me that yet.",
+                    "Not recorded.",
+                    "I don't have a record of that.",
+                ))
             return "unknown"
-        return w.facts.get(key) or w.library.get(head, {}).get(attr, "unknown")
+        val = w.facts.get(key) or w.library.get(head, {}).get(attr, "unknown")
+        if varied_reply:
+            if val == "unknown":
+                return r.choice(("unknown", "I don't have that noted.", "Not recorded."))
+            return r.choice((
+                val,
+                f"{val}.",
+                f"{hd}'s {attr} is {val}.",
+                f"It is {val}.",
+                f"You noted {val}.",
+                f"That would be {val}.",
+            ))
+        return val
     return policy
 
 
-def _ask_recall(w, k):
+def _ask_recall(w, k, return_meta=False):
     head, attr = k.split()
     h_disp = cap(head) if (w.training and w.varied_body > 0.0 and w.r.random() < 0.55) else head
     if w.varied_body and VARIED and w.r.random() < w.varied_body * 0.65:
@@ -3574,47 +4096,76 @@ def _ask_recall(w, k):
             f"what {attr} does {h_disp} have?",
             f"do you remember {h_disp}'s {attr}?",
             f"what was the {attr} of {h_disp}?",
+            f"remind me, what is {h_disp}'s {attr}?",
+            f"which {attr} did I note for {h_disp}?",
+            f"can you recall {h_disp}'s {attr}?",
         ]
+        if attr in _MEM_DESC_ATTRS and attr != "color":
+            forms.extend((
+                f"how would you describe {h_disp}'s {attr}?",
+                f"what is {h_disp}'s {attr} like?",
+            ))
         if w.training and (w.facts.get(k) in COLORS or attr == "color"):
             forms.extend((
                 f"what color is {h_disp}'s {attr}?",
                 f"so what color is {h_disp}'s {attr}?",
             ))
-        return ask(w, None, w.r.choice(forms))
+        p = ask(w, None, w.r.choice(forms))
+        return (p, True, h_disp) if return_meta else p
     if w.training and w.varied_body > 0.0 and w.r.random() < 0.35:
-        return ask(w, "recall", f"{cap(head)} {attr}")
-    return ask(w, "recall", k)
+        p = ask(w, "recall", f"{cap(head)} {attr}")
+        return (p, False, cap(head)) if return_meta else p
+    p = ask(w, "recall", k)
+    return (p, False, head) if return_meta else p
 
 
 def t_remember(w):
     r = w.r
-    k = r.choice(sorted(w.facts)) if w.facts and r.random() < 0.3 else fact_key(w)  # 30%: an update
+    is_update = bool(w.facts and r.random() < 0.3)
+    k = r.choice(sorted(w.facts)) if is_update else fact_key(w)  # 30%: an update
     head, attr = k.split()
     if attr in w.library.get(head, {}):
         return None  # the user never contradicts the library
-    w.facts[k], w.touch = w.value(attr), k
-    v = w.facts[k]
+    old_v = w.facts.get(k) if is_update else None
+    v = _mem_value(w, attr, avoid=old_v) if (w.varied_body > 0.0 and VARIED) else w.value(attr)
+    w.facts[k], w.touch = v, k
     if w.varied_body and VARIED and r.random() < w.varied_body:
         h_disp = cap(head) if (w.training and r.random() < 0.55) else head
-        forms = [
-            f"remember that {h_disp}'s {attr} is {v}.",
-            f"note that {h_disp} has {attr} {v}.",
-            f"for {h_disp}, the {attr} is {v}.",
-            f"keep in mind that {h_disp}'s {attr} is {v}.",
-            f"{h_disp} has a {attr} of {v}. remember it.",
-            f"write this down: {h_disp}'s {attr} is {v}.",
-            f"the {attr} for {h_disp} is {v}. do not forget.",
-            f"mark down {h_disp}'s {attr} as {v}.",
-        ]
-        if w.training:
-            forms.extend((
-                f"{h_disp}'s {attr} is {v}.",
-                f"store this: {h_disp}'s {attr} is {v}.",
-            ))
-        return ask(w, None, r.choice(forms)), say("ok")
+        if is_update:
+            forms = [
+                f"update {h_disp}'s {attr} to {v}.",
+                f"actually, {h_disp}'s {attr} is {v} now.",
+                f"change {h_disp}'s {attr} to {v}.",
+                f"note the change: {h_disp}'s {attr} is now {v}.",
+                f"mark down {h_disp}'s {attr} as {v} instead.",
+                f"for {h_disp}, the {attr} is now {v}.",
+            ]
+        else:
+            a_an = "an" if attr[0] in "aeiou" else "a"
+            forms = [
+                f"remember that {h_disp}'s {attr} is {v}.",
+                f"note that {h_disp}'s {attr} is {v}.",
+                f"for {h_disp}, the {attr} is {v}.",
+                f"keep in mind that {h_disp}'s {attr} is {v}.",
+                f"{h_disp} has {a_an} {attr} of {v}. remember it.",
+                f"write this down: {h_disp}'s {attr} is {v}.",
+                f"the {attr} for {h_disp} is {v}. do not forget.",
+                f"mark down {h_disp}'s {attr} as {v}.",
+                f"just so you know, {h_disp}'s {attr} is {v}.",
+                f"make a note: {h_disp}'s {attr} is {v}.",
+            ]
+            if w.training:
+                forms.extend((
+                    f"{h_disp}'s {attr} is {v}.",
+                    f"store this: {h_disp}'s {attr} is {v}.",
+                    f"please remember: {h_disp}'s {attr} is {v}.",
+                ))
+        return ask(w, None, r.choice(forms)), say(_mem_ack(r, h_disp, attr, v, is_update=is_update))
     if w.training and w.varied_body > 0.0 and r.random() < 0.35:
-        return ask(w, "remember", f"{cap(head)} {attr}", v), say("ok")
-    return ask(w, "remember", k, v), say("ok")
+        h_disp = cap(head)
+        return ask(w, "remember", f"{h_disp} {attr}", v), say(_mem_ack(r, h_disp, attr, v, is_update=is_update))
+    ack = _mem_ack(r, head, attr, v, is_update=is_update) if (w.varied_body > 0.0 and VARIED) else "ok"
+    return ask(w, "remember", k, v), say(ack)
 
 
 def t_recall(w):
@@ -3622,14 +4173,16 @@ def t_recall(w):
     back, w.back = getattr(w, "back", None), None
     if back in w.facts:  # training only (`conversation`, near): the fact that has just been told is the one asked for
         w.touch = back
-        return _ask_recall(w, back), lookup(w, back)
+        p, varied, h_disp = _ask_recall(w, back, return_meta=True)
+        return p, lookup(w, back, varied_reply=varied, h_disp=h_disp)
     if w.facts and r.random() < 0.9:
         k = w.touch = w.fact()
     elif w.facts or r.random() < 0.2:
         k = fact_key(w)  # usually never stated
     else:
         return None
-    return _ask_recall(w, k), lookup(w, k)
+    p, varied, h_disp = _ask_recall(w, k, return_meta=True)
+    return p, lookup(w, k, varied_reply=varied, h_disp=h_disp)
 
 
 def t_lookup(w):
@@ -3655,7 +4208,7 @@ def t_recall_write(w):
 
     def policy(env):
         env.write(f, v)
-        return "done"
+        return _tool_ack(w, "write", file=f)
     return ask(w, "keep", k, f), policy
 
 
@@ -3838,7 +4391,7 @@ def t_word_math(w):
     answer = ", ".join(work)
     if use_think:
         final_v = steps[-1][0] + steps[-1][2] if steps[-1][1] == "+" else (steps[-1][0] - steps[-1][2] if steps[-1][1] == "-" else steps[-1][0] * steps[-1][2])
-        work_th = [f"{x} {op} {y} = {x + y if op == '+' else x - y if op == '-' else x * y}" for x, op, y in steps]
+        work_th = [f"{x}{op}{y}={x + y if op == '+' else x - y if op == '-' else x * y}" for x, op, y in steps]
         plan = f"{word_prefix}{', then '.join(work_th)}."
         final_ans = r.choice((str(final_v), f"{final_v}.", f"{final_v} {xs}.", f"{cap(p)} has {final_v} {xs}." if owned else f"There are {final_v} {xs}."))
         cue_hit = None
@@ -3948,7 +4501,7 @@ def t_mem_math(w):
             env.load(head)
         if use_think:
             if form == "sum":
-                plan = f"From memory, {a} + {b} = {a + b}."
+                plan = f"From memory, {a}+{b}={a + b}."
                 final_ans = r.choice((str(a + b), f"{a + b}."))
                 t_start, _ = env.emit_think(plan)
                 _, chains = written(w, plan, len("From memory, "), a, b, "+")
@@ -4033,7 +4586,7 @@ T4_PLACES = (
     "valley", "bridge", "orchard", "market", "pond", "park", "village",
 )
 T4_MEALS = ("lunch", "dinner", "breakfast", "supper", "tea", "brunch")
-T4_DAYS = ("Sunday", "Monday", "Tuesday", "Friday", "Saturday", "morning", "afternoon", "evening")
+T4_DAYS = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
 T4_KIN_ACTS = (
     "baked a pie for dinner", "watched the game this morning", "read a book by the lake",
     "sang a song at the picnic", "cooked lunch at the cabin", "painted a boat near the harbor",
@@ -7325,9 +7878,11 @@ def t_world_track(w):
         _wt_c_cache = getattr(t_world_track, "_wide_cache", None)
         if _wt_c_cache is None or _wt_c_cache[0] != _tok_id:
             if len(w.tok) > 5000:
-                _wc_ok = tuple(c for c in T4_WIDE_CONTAINERS if c in w.tok and len(w.tok.enc(c)) == 1)
-                _wt_things_ok = tuple(x for x in MANY["thing"] if len(x) > 1 and x not in _wt_ban_base and x in w.tok and len(w.tok.enc(x)) == 1)
-                _wt_open_c_ok = tuple(x for x in _wt_things_ok if len(x) >= 3 and x.isalpha() and x.islower() and x not in ("box", "locker"))
+                _wc_all = tuple(dict.fromkeys((*T4_WIDE_CONTAINERS, *L.CLEAN_CONTAINERS)))
+                _wc_ok = tuple(c for c in _wc_all if c in w.tok and len(w.tok.enc(c)) == 1 and c not in ("box", "locker"))
+                _clean_items = tuple(dict.fromkeys((*COUNTED, *L.CLEAN_OBJECTS, *MANY["thing"])))
+                _wt_things_ok = tuple(x for x in _clean_items if len(x) > 1 and x not in _wt_ban_base and x in w.tok and len(w.tok.enc(x)) == 1)
+                _wt_open_c_ok = _wc_ok
             else:
                 _wc_ok, _wt_things_ok, _wt_open_c_ok = (), (), ()
             _wt_c_cache = (_tok_id, _wc_ok, _wt_things_ok, _wt_open_c_ok)
@@ -9711,7 +10266,7 @@ def t_rel_compose(w):
             if nf == 8:
                 return f"{sa} made {ml} for {pron} {srel} {sb}.", srel
             if nf == 9:
-                return f"{sa} has a {srel} named {sb}, who {act}.", srel
+                return f"{sa} has {L.a_an(srel)} named {sb}, who {act}.", srel
             if nf == 10:
                 return f"{sa} and {pron} {srel} {sb} visited the {pl} on {dy}.", srel
             if nf == 11:
@@ -9721,7 +10276,7 @@ def t_rel_compose(w):
                     return f"{sb}, who is the {srel} of {sa}, {act}.", srel
                 return f"{sb}, who is {sa}'s {srel}, {act}.", srel
             if nf == 13:
-                return f"{sa} has a {srel} who is named {sb}.", srel
+                return f"{sa} has {L.a_an(srel)} who is named {sb}.", srel
             if nf == 14:
                 return f"{sa} visited {sb}, {pron} {srel}, near the {pl}.", srel
             if nf == 15:
@@ -9798,7 +10353,7 @@ def t_rel_compose(w):
             if form == 1:
                 return f"{b_cap} is the {rel} of {a_cap}.", rel
             if form == 2:
-                return f"{a_cap} has a {rel} named {b_cap}.", rel
+                return f"{a_cap} has {L.a_an(rel)} named {b_cap}.", rel
             if form == 3:
                 return f"{a_cap}'s {rel} is {b_cap}.", rel
             if form == 4:
@@ -10024,7 +10579,7 @@ def t_rel_compose(w):
             pl_d = r.choice(T4_PLACES)
             sent_items.append((r.choice((
                 f"{cap(ex)} is {host}'s {rel_d}.",
-                f"{host} met a {rel_d} named {cap(ex)} near the {pl_d}.",
+                f"{host} met {L.a_an(rel_d)} named {cap(ex)} near the {pl_d}.",
                 f"{cap(ex)}, a {rel_d} of {host}, lives nearby.",
                 f"{host} walked to the {pl_d} with a {rel_d}, {cap(ex)}.",
             )), []))
@@ -10471,7 +11026,10 @@ def _t_race_mc(w, room, want_long=False):
         passage_orig, qas = r.choice(short_docs)
         qi = r.randrange(len(qas))
         q_txt, opts_t, gold = qas[qi]
-        opts = list(opts_t)
+        opts = [o.rstrip(".") for o in opts_t]
+        gold = gold.rstrip(".")
+        if len(set(opts)) != len(opts) or gold not in opts:
+            continue
         r.shuffle(opts)
         # E265: Mix 2-way (15%), 3-way (20%), and 4-way (65%) MC so 2/3-way benchmarks (MuSR) trigger identical <think>!
         n_way_r = r.random()
@@ -10505,13 +11063,14 @@ def _t_race_mc(w, room, want_long=False):
             q_start = len(prompt) - len(w.q[2])
             gold_m = mention(w, 1 + opts.index(gold))
         else:
-            lead = r.choice(("which one", "which one", "pick one", "choose one", "which answer"))
+            lead = r.choice(("which one", "which one", "Pick one", "Choose one", "Which answer"))
             if len(opts) == 2:
                 opt_s = f"{opts[0]} or {opts[1]}"
             else:
                 sep = "; " if use_semi else ", "
                 opt_s = sep.join(opts[:-1]) + f" or {opts[-1]}"
-            prompt = f"{body}{q_txt} {lead}: {opt_s}?"
+            end_p = "?" if lead.lower().startswith("which") else "."
+            prompt = f"{body}{q_txt} {lead}: {opt_s}{end_p}"
             q_start = len(body)
             gold_m = None
         plen = len(w.tok.enc(prompt))
@@ -10831,7 +11390,7 @@ def t_story_pick(w):
             f"{ppl[1]} found a {animals[1]} by the {places[1]} and brought a {cols[1]} {items[1]}.",
         ) + ((
             f"Beside the {places[1]}, {ppl[1]} watched a {animals[1]} while holding a {cols[1]} {items[1]}.",
-            f"{ppl[1]} met a {animals[1]} near the {places[1]} and had a {cols[1]} {items[1]}.",
+            f"{ppl[1]} met {L.a_an(animals[1])} near the {places[1]} and had {L.a_an(cols[1])} {items[1]}.",
         ) if v_st else ())
         s1 = r.choice(s1_opts)
         s2_opts = (
@@ -11053,10 +11612,10 @@ def t_story_pick(w):
                     f"What did {ppl[2]} hope to do later on?",
                 ))
                 opts = [
-                    f"Share the {items[2]} with {ppl[1]}.",
-                    f"Share the {items[2]} with {ppl[0]}.",
-                    f"Share the {items[2]} with {ppl[3]}.",
-                    f"Share the {items[0]} with {ppl[2]}.",
+                    f"Share the {items[2]} with {ppl[1]}",
+                    f"Share the {items[2]} with {ppl[0]}",
+                    f"Share the {items[2]} with {ppl[3]}",
+                    f"Share the {items[0]} with {ppl[2]}",
                 ]
                 gold = opts[0]
                 anchor = ppl_raw[2]
@@ -11070,10 +11629,10 @@ def t_story_pick(w):
                     f"What happened when {ppl[0]} carried the {cols[0]} {items[0]}?",
                 ))
                 opts = [
-                    f"{ppl[0]} went to the {places[0]} with a {cols[0]} {items[0]}.",
-                    f"{ppl[0]} went to the {places[1]} with a {cols[0]} {items[0]}.",
-                    f"{ppl[0]} went to the {places[2]} with a {cols[0]} {items[0]}.",
-                    f"{ppl[0]} went to the {places[3]} with a {cols[0]} {items[0]}.",
+                    f"{ppl[0]} went to the {places[0]} with a {cols[0]} {items[0]}",
+                    f"{ppl[0]} went to the {places[1]} with a {cols[0]} {items[0]}",
+                    f"{ppl[0]} went to the {places[2]} with a {cols[0]} {items[0]}",
+                    f"{ppl[0]} went to the {places[3]} with a {cols[0]} {items[0]}",
                 ]
                 gold = opts[0]
                 anchor = ppl_raw[0]
@@ -11088,10 +11647,10 @@ def t_story_pick(w):
                     f"What did {ppl[0]} bring along to the {places[0]}?",
                 ))
                 opts = [
-                    f"Carried a {cols[0]} {items[0]} to the {places[0]}.",
-                    f"Carried a {cols[1]} {items[1]} to the {places[1]}.",
-                    f"Carried a {cols[2]} {items[2]} to the {places[2]}.",
-                    f"Carried a {cols[3]} {items[3]} to the {places[3]}.",
+                    f"Carried a {cols[0]} {items[0]} to the {places[0]}",
+                    f"Carried a {cols[1]} {items[1]} to the {places[1]}",
+                    f"Carried a {cols[2]} {items[2]} to the {places[2]}",
+                    f"Carried a {cols[3]} {items[3]} to the {places[3]}",
                 ]
                 gold = opts[0]
                 anchor = ppl_raw[0]
@@ -11170,7 +11729,7 @@ def t_story_pick(w):
                     f"For what reason did {ppl[2]} carry the {items[2]}?",
                 ))
             r_list = r_for_who[who_i]
-            opts = [f"Because {r_list[i][1]}." for i in range(4)]
+            opts = [f"Because {r_list[i][1]}" for i in range(4)]
             gold = opts[who_i]
             anchor = ppl_raw[who_i]
             key_w = r_list[who_i][0]
@@ -11207,13 +11766,14 @@ def t_story_pick(w):
                 continue
         else:
             custom_mc_sp = True
-            lead_sp = r.choice(("which one", "which one", "pick one", "choose one", "which answer"))
+            lead_sp = r.choice(("which one", "which one", "Pick one", "Choose one", "Which answer"))
             if len(opts) == 2:
                 opt_s_sp = f"{opts[0]} or {opts[1]}"
             else:
                 sep_sp = "; " if (any("," in o for o in opts) or r.random() < 0.30) else ", "
                 opt_s_sp = sep_sp.join(opts[:-1]) + f" or {opts[-1]}"
-            prompt = f"{body_q}{q_txt} {lead_sp}: {opt_s_sp}?"
+            end_sp = "?" if lead_sp.lower().startswith("which") else "."
+            prompt = f"{body_q}{q_txt} {lead_sp}: {opt_s_sp}{end_sp}"
             if len(w.tok):
                 plen = len(w.tok.enc(prompt))
                 if plen > room_eff or (long_dm and not use_v13_long and plen <= 260):
@@ -11781,7 +12341,7 @@ def t_chat_mem(w):
                         f"{p1}'s {obj} is {v1}.",
                     )
                     p1_txt = r.choice(t1_forms)
-                    a1_txt = r.choice(("Yes, got it.", f"Yes—I'll remember {p1}'s {obj} is {v1}.", f"Got it, {p1}'s {obj} is {v1}."))
+                    a1_txt = L.gen_ack(r, "remember", subj=p1, attr=obj, val=v1)
                     for px, vx in zip(ppl[1:], vals[1:]):
                         tx_txt = r.choice((
                             f"And what if I say {px}'s {obj} is {vx}?",
@@ -11842,7 +12402,7 @@ def t_chat_mem(w):
                     f"Remember that {p1}'s {attr_c} is {v1}.",
                     f"{p1}'s {attr_c} is {v1}.",
                 ))
-                a1_txt = r.choice(("Yes, got it.", f"Got it—I'll remember {p1}'s {attr_c} is {v1}."))
+                a1_txt = L.gen_ack(r, "remember", subj=p1, attr=attr_c, val=v1)
                 for px, vx in zip(ppl[1:], vals[1:]):
                     tx_txt = r.choice((f"And what if I say {px}'s {attr_c} is {vx}?", f"And {px}'s {attr_c} is {vx}."))
                     ax_txt = r.choice(("Got it.", f"Okay, noted: {px}'s {attr_c} is {vx}."))
@@ -11878,7 +12438,7 @@ def t_chat_mem(w):
                 f"Quick note for later: my {k1} is {v1} and my {k2} is {v2}.",
                 f"Can you keep track of this? My {k1} is {v1}, and my {k2} is {v2}.",
             ))
-            a0 = f"Got it — I'll remember your {k1} is {v1} and your {k2} is {v2}."
+            a0 = f"Got it, I'll remember your {k1} is {v1} and your {k2} is {v2}."
             # Add enough topic Q&A filler turns to exceed 2*chunk (512+ tokens) cleanly within w.left
             ch_d = w.at[1] if getattr(w, "at", None) else 256
             tok_budget = min(w.left - 190, max(560, 2 * ch_d + 90))
@@ -12308,21 +12868,21 @@ def t_chat_mem(w):
                         if op_u == "+":
                             ax, bx = r.randint(2, 95), r.randint(2, 95)
                             vx = ax + bx
-                            th_u = f"{ax} + {bx} = {vx}."
+                            th_u = f"{ax}+{bx}={vx}."
                         elif op_u == "-":
                             ax = r.randint(12, 120)
                             bx = r.randint(2, ax - 1)
                             vx = ax - bx
-                            th_u = f"{ax} - {bx} = {vx}."
+                            th_u = f"{ax}-{bx}={vx}."
                         elif op_u == "*":
                             ax, bx = r.randint(2, 95), r.randint(2, 9)
                             vx = ax * bx
-                            th_u = f"{ax} * {bx} = {vx}."
+                            th_u = f"{ax}*{bx}={vx}."
                         else:
                             bx = r.randint(2, 15)
                             vx = r.randint(2, 15)
                             ax = bx * vx
-                            th_u = f"Check: {vx} * {bx} = {ax}, so {ax} / {bx} = {vx}."
+                            th_u = f"Check: {vx}*{bx}={ax}, so {ax}/{bx}={vx}."
                         if (ax, op_u, bx) not in _held_m:
                             break
                     expr = f"{ax}{op_u}{bx}" if r.random() < 0.78 else f"{ax} {op_u} {bx}"
@@ -12367,7 +12927,7 @@ def t_chat_mem(w):
                         break
                 prompt = r.choice((
                     f"I put the {c1} {it_n} in the {c2} {in_n}, and I put the {c2} {in_n} in the {c3} {out_n}. Where is the {c1} {it_n}?",
-                    f"If I put a {c1} {it_n} inside a {c2} {in_n}, and put that {c2} {in_n} inside a {c3} {out_n}, where is the {c1} {it_n}?",
+                    f"If I put {L.a_an(c1)} {it_n} inside {L.a_an(c2)} {in_n}, and put that {c2} {in_n} inside {L.a_an(c3)} {out_n}, where is the {c1} {it_n}?",
                     f"My {c1} {it_n} is in the {c2} {in_n}, and the {c2} {in_n} is in the {c3} {out_n}. Where is the {c1} {it_n}?",
                 ))
                 th_sp = (f"Track the nesting: the {c1} {it_n} is inside the {c2} {in_n}, and the {c2} {in_n} is inside the {c3} {out_n}. "
@@ -12413,7 +12973,7 @@ def t_chat_mem(w):
                 )))
                 ans = (r.choice((f"You have {ans1}.", f"{ans1} {item}.", f"{ans1}."))
                        if use_th_m else r.choice((f"{a} + {b} = {ans1}, so you have {ans1}.", f"{a} + {b} = {ans1}. You have {ans1}.")))
-            plan1 = f"{a} {op1} {b} = {ans1}." if use_th_m else None
+            plan1 = f"{a}{op1}{b}={ans1}." if use_th_m else None
             if r.random() < 0.60 and w.left >= 200:
                 c = r.randint(2, 20)
                 if r.random() < 0.65 or ans1 <= 2:
@@ -12428,7 +12988,7 @@ def t_chat_mem(w):
                     fu_a = (r.choice((f"Now you have {ans2}.", f"{ans2}."))
                             if use_th_m else r.choice((f"{ans1} - {c} = {ans2}, so now you have {ans2}.", f"{ans1} - {c} = {ans2}. Now you have {ans2}.")))
                 if use_th_m:
-                    eq2 = f"{ans1} {op2} {c} = {ans2}"
+                    eq2 = f"{ans1}{op2}{c}={ans2}"
                     plan2 = f"From before, {ans1}, so {eq2}."
                     _, fu_chains = written(w, plan2, plan2.rindex(eq2), ans1, c, op2)
                     fu_ex = [("think", k_t, ch, wh) for ch, k_t, wh in fu_chains if wh and all(wh)]
@@ -13057,7 +13617,7 @@ def t_think(w):
             sa, sb = _num_to_words(r, a), _num_to_words(r, b)
             op_sym = r.choice(("+", "plus"))
             p = _humanize_prompt(r, r.choice((f"what is {sa} {op_sym} {sb}?", f"okay, what about {sa} {op_sym} {sb}?")))
-            eq = f"{a} + {b} = {a + b}"
+            eq = f"{a}+{b}={a + b}"
             th = f"{_word_conv(sa, a)}, and {_word_conv(sb, b)}. So {eq}."
             ans = f"{a + b}."
             cue_hit = _cue_in_prompt(p, [sa.split("-")[0].split()[0], sb.split("-")[0].split()[0]]) if len(w.tok) else None
@@ -13069,7 +13629,7 @@ def t_think(w):
             a = b * q
             p = _humanize_prompt(r, r.choice((f"what is {a} divided by {b}?", f"{a} / {b} = ?")))
             steps_m = ", ".join(f"{k * b}" for k in range(1, q + 1))
-            chk = f"{q} * {b} = {a}"
+            chk = f"{q}*{b}={a}"
             th = f"Counting by {b} up to {a}: {steps_m} ({q} steps). Check: {chk}, so the quotient is {q}."
             ans = f"{q}."
             cue_hit = _cue_in_prompt(p, ["divided", str(a), str(b)]) if len(w.tok) else None
@@ -13162,7 +13722,7 @@ def t_think(w):
                 conv_parts.append(_word_conv(sa, a))
             if use_wb:
                 conv_parts.append(_word_conv(sb, b))
-            eq = f"{a} {op_kind} {b} = {res}"
+            eq = f"{a}{op_kind}{b}={res}"
             conv_str = (" and ".join(conv_parts).capitalize() + ". ") if conv_parts else ""
             plan = r.choice((
                 f"{conv_str}Computing: {eq}.",
@@ -13211,7 +13771,7 @@ def t_think(w):
                 )
                 prompt = _humanize_prompt(r, r.choice(p_forms))
                 steps_m = ", ".join(f"{k * b}" for k in range(1, q + 1))
-                chk_eq = f"{c_left} * {c_right} = {a}"
+                chk_eq = f"{c_left}*{c_right}={a}"
                 if use_w:
                     c_pre = [f"{sa} is {a}" if q >= 11 else _word_conv(sa, a)] + ([f"{sb} is {b}" if q >= 11 else _word_conv(sb, b)] if sb != str(b) else [])
                     conv_pre = " and ".join(c_pre).capitalize() + ". "
@@ -13247,14 +13807,14 @@ def t_think(w):
                     f"divide {a} by {b}.",
                 )))
                 if u_d == 0:
-                    chk_eq = f"{q} * {b} = {a}"
+                    chk_eq = f"{q}*{b}={a}"
                     plan = f"Dividing {a} by {b}: {chk_eq}, so the answer is {q}."
                     steps_a = [(plan.rindex(chk_eq), q, b, "*")]
                 else:
-                    sub_eq = f"{a} - {a1} = {rem}"
-                    mul_eq = f"{u_d} * {b} = {rem}"
-                    add_eq = f"{t10} + {u_d} = {q}"
-                    plan = f"Dividing {a} by {b}: {t10} * {b} = {a1}, leaving {sub_eq}. Since {mul_eq}, {add_eq}."
+                    sub_eq = f"{a}-{a1}={rem}"
+                    mul_eq = f"{u_d}*{b}={rem}"
+                    add_eq = f"{t10}+{u_d}={q}"
+                    plan = f"Dividing {a} by {b}: {t10}*{b}={a1}, leaving {sub_eq}. Since {mul_eq}, {add_eq}."
                     steps_a = [
                         (plan.index(sub_eq), a, a1, "-"),
                         (plan.index(mul_eq), u_d, b, "*"),
@@ -13298,11 +13858,11 @@ def t_think(w):
                 res = a + b
             prompt = _humanize_prompt(r, r.choice((
                 f"{a} {op_kind} {b} = ?",
-                f"{a} {op_kind} {b} =?",
-                f"what is {a} {op_kind} {b} = ?",
-                f"compute {a} {op_kind} {b}?",
+                f"{a}{op_kind}{b}=?",
+                f"what is {a} {op_kind} {b}?",
+                f"compute {a} {op_kind} {b}",
             )))
-            eq = f"{a} {op_kind} {b} = {res}"
+            eq = f"{a}{op_kind}{b}={res}"
             plan = r.choice((f"Computing: {eq}.", f"The result of {eq}."))
             ans = r.choice((str(res), f"{res}."))
             return prompt, _attach_think_policy(prompt, plan, ans, ["=", str(a), "compute"],
@@ -13321,7 +13881,7 @@ def t_think(w):
         c = _draw_word_num(r, 1, min(mid - 1, 25)) if sub2 else _draw_word_num(r, 2, 25)
         op2 = "-" if sub2 else "+"
         res = mid - c if sub2 else mid + c
-        eq1, eq2 = f"{a} {op1} {b} = {mid}", f"{mid} {op2} {c} = {res}"
+        eq1, eq2 = f"{a}{op1}{b}={mid}", f"{mid}{op2}{c}={res}"
         use_w_a4 = r.random() < 0.52
         if use_w_a4:
             wa, wb, wc = _num_to_words(r, a), _num_to_words(r, b), _num_to_words(r, c)
@@ -13341,7 +13901,7 @@ def t_think(w):
         else:
             prompt = _humanize_prompt(r, r.choice((
                 f"{a} {op1} {b} {op2} {c} = ?",
-                f"{a} {op1} {b} {op2} {c} =?",
+                f"{a}{op1}{b}{op2}{c}=?",
                 f"what is {a} {op1} {b} {op2} {c}?",
                 f"compute {a} {op1} {b} {op2} {c}",
             )))
@@ -13471,7 +14031,7 @@ def t_think(w):
                     ("I run offline locally, so I cannot access the internet.", "I have no web access because I run locally."),
                     (
                         "No, I can't access the internet because I run offline.",
-                        "No, I don't have internet access—I only run locally.",
+                        "No, I don't have internet access; I only run locally.",
                     ),
                 ),
                 (
@@ -13489,7 +14049,7 @@ def t_think(w):
                     ("I do not have a live system clock, so I cannot check the time.", "Without a clock, I cannot tell the current time or date."),
                     (
                         "I don't have access to a live clock, so I can't tell the current time or date.",
-                        "I can't check the current time—I don't have a system clock.",
+                        "I can't check the current time; I don't have a system clock.",
                     ),
                 ),
                 (
@@ -13498,7 +14058,7 @@ def t_think(w):
                     ("I only run locally and have no access to outside apps or networks.", "I am offline, so I cannot send messages or open external apps."),
                     (
                         "No, I can't send messages, make calls, or connect to outside apps.",
-                        "I can't do that—I don't have network or external app access.",
+                        "I can't do that; I don't have network or external app access.",
                     ),
                 ),
             )
@@ -13532,7 +14092,7 @@ def t_think(w):
                             "I can load saved local memory sets on demand using my load tool.",
                         ),
                         (
-                            "Yes—memory sets are saved local fact sheets that I can load into memory using my load tool when you ask about a specific set.",
+                            "Yes, memory sets are saved local fact sheets that I can load into memory using my load tool when you ask about a specific set.",
                             "Yes, I can load saved local memory sets on demand to pull their facts into memory during chat.",
                         ),
                     ),
@@ -13544,7 +14104,7 @@ def t_think(w):
                             "Yes, my local file tools let me read, write, append, and list sandbox files.",
                         ),
                         (
-                            "Sandbox files are text files inside my local sandbox folder—I can read, write, append to, and list them.",
+                            "Sandbox files are text files inside my local sandbox folder; I can read, write, append to, and list them.",
                             "Yes, I can read, write, append, and list text files inside my local sandbox folder.",
                         ),
                     ),
@@ -13595,7 +14155,7 @@ def t_think(w):
                         "Other capabilities to mention: reference lookup, chat memory, offline math, and logic.",
                     ))
                     a2 = r.choice((
-                        "Yes—I can also load dictionary and reference entries, remember details from our chat, and help with offline math and logic.",
+                        "Yes, I can also load dictionary and reference entries, remember details from our chat, and help with offline math and logic.",
                         "Yes! I can also look up local dictionary and reference sets, recall earlier messages in our chat, and solve math and logic questions.",
                     ))
                     c2 = _cue_in_prompt(p2, ["anything", "else", "other", "tools"]) if len(w.tok) else None
@@ -13766,7 +14326,7 @@ def t_think(w):
             if wk < 0.65 and slug not in w.library and slug not in w.extra_sheets:
                 p1 = _humanize_prompt(r, r.choice((f"what is {disp}?", f"tell me about {disp}.", f"can you tell me about {disp}?")))
                 a1 = r.choice((
-                    f"I don't have the full details on {disp} right now—would you like me to load a reference set for it?",
+                    f"I don't have the full details on {disp} right now. Would you like me to load a reference set for it?",
                     f"I can look up {disp} in my reference sets if you'd like more details.",
                 ))
                 p2 = _humanize_prompt(r, r.choice(confirms))
@@ -13783,7 +14343,7 @@ def t_think(w):
             a1 = f"{brief} {r.choice(offers)}"
             if r.random() < 0.50:
                 p2 = _humanize_prompt(r, r.choice(("no thanks", "no thanks, that's enough", "that's fine, thanks")))
-                a2 = r.choice(("Got it! Let me know if you have another question.", "Sounds good—ask anytime."))
+                a2 = L.gen_ack(r, "chat_ok")
                 w.long_followups.append((p2, a2, [], None))
             else:
                 p2 = _humanize_prompt(r, r.choice((f"what about {disp2}?", f"and what about {disp2}?", f"how about {disp2}?")))
@@ -13794,7 +14354,7 @@ def t_think(w):
         missing_pool = [x for x in list(WORDS) + list(THINGS) if x not in w.library and x not in w.extra_sheets and _fits_slot(x)]
         m_topic = r.choice(missing_pool or list(WORDS))
         p1 = _humanize_prompt(r, r.choice((f"tell me about {m_topic}.", f"can you tell me about {m_topic}?")))
-        a1 = f"I don't have details on {m_topic} right now—would you like me to check my reference sets?"
+        a1 = f"I don't have details on {m_topic} right now. Would you like me to check my reference sets?"
         p2 = _humanize_prompt(r, r.choice(("yes, please check", "sure, look it up", "yes, tell me more")))
         th2 = f"No reference set was found for {m_topic}, so I should let the user know."
         a2 = f"I couldn't find a reference set for {m_topic}. You can enable live Wikipedia lookup or paste a note for me to read."
@@ -13842,7 +14402,7 @@ def t_think(w):
             b = _draw_word_num(r, 2, 30)
             if r.random() < 0.65:
                 p1 = _humanize_prompt(r, r.choice((
-                    f"someone said {sn} is {wrong} — is {sn} = {wrong} or = {n}?",
+                    f"someone said {sn} is {wrong}, is {sn}={wrong} or {n}?",
                     f"wait, is {sn} = {wrong} or = {n}?",
                     f"is {sn} equal to {wrong} or {n}?",
                 )))
@@ -13889,7 +14449,7 @@ def t_think(w):
                 a1 = f"{c1.capitalize()}."
                 p2 = _humanize_prompt(r, r.choice((
                     f"no, it'd be {c2}, the {e2} is still {c2}",
-                    f"no, I meant the {e2} — it'd be {c2}, the {e2} is still {c2}",
+                    f"no, I meant the {e2}, it'd be {c2}, the {e2} is still {c2}",
                     f"actually no, the {e2} is still {c2}, not {c1}",
                     f"wait, wouldn't the {e2} still be {c2}?",
                 )))
@@ -13898,9 +14458,9 @@ def t_think(w):
                     f"Checking the {e2}: the {e2} is {c2} while the {e1} is {c1}, so yes, it is still {c2}.",
                 ))
                 a2 = r.choice((
-                    f"Good catch—the {e2} is still {c2}.",
-                    f"You're right—for the {e2}, it would still be {c2}.",
-                    f"Fair point—the {e2} is still {c2}.",
+                    f"Good catch, the {e2} is still {c2}.",
+                    f"You're right, for the {e2} it would still be {c2}.",
+                    f"Fair point, the {e2} is still {c2}.",
                 ))
                 c_hit = _cue_in_prompt(p2, [c2, e2, "still", "no"]) if len(w.tok) else None
                 st2, sp2 = ([c_hit[0]], [c_hit[1]]) if c_hit else ([], None)
@@ -13916,7 +14476,7 @@ def t_think(w):
                     "maybe you got a little too fixated on the first message?",
                     ["fixated", "first", "message"],
                     "I may have carried over an earlier answer, so I should acknowledge that and ask what to re-check.",
-                    "Good point—I shouldn't carry over an earlier answer. What would you like me to re-check?",
+                    "Good point, I shouldn't carry over an earlier answer. What would you like me to re-check?",
                 ),
                 (
                     "it's probably just a training gap, not a big deal.",
@@ -13928,7 +14488,7 @@ def t_think(w):
                     "well that was not coherent",
                     ["coherent"],
                     "My last reply was confusing, so I should apologize and ask what to answer.",
-                    "Sorry about that—I lost track. What specific question would you like me to answer?",
+                    "Sorry about that, I lost track. What specific question would you like me to answer?",
                 ),
                 (
                     "that didn't make sense, try again simply",
@@ -13951,12 +14511,12 @@ def t_think(w):
             "forget about files, let's switch topics.",
             "never mind that, new question.",
         )))
-        a0 = r.choice(("Got it, go ahead—what's your question?", "Sure, ready for your next question."))
+        a0 = r.choice(("Got it, go ahead. What's your question?", "Sure, ready for your next question."))
         w.long_followups.append(_make_clean_pivot_followup())
         if w.left >= 240 and r.random() < 0.50:
             iq = _humanize_prompt(r, r.choice(("are you able to access the internet?", "can you check the internet?")))
             ith = "I run offline locally, so I cannot access the internet."
-            ia = "No, I can't access the internet—I run locally."
+            ia = "No, I can't access the internet; I run locally."
             ic = _cue_in_prompt(iq, ["internet"]) if len(w.tok) else None
             ist, isp = ([ic[0]], [ic[1]]) if ic else ([], None)
             w.long_followups.append((iq, ia, ist, isp, [], ith))
@@ -13983,7 +14543,7 @@ def t_think(w):
                 f"A box has {n1} {c1} {t1}, {n2} {c2} {t1}, and {n3} {t2}. How many {t1}?",
                 f"There are {n1} {c1} {t1}, {n3} {t2}, and {n2} {c2} {t1} on the table. How many {t1} in total?",
             )))
-            eq = f"{n1} + {n2} = {tot}"
+            eq = f"{n1}+{n2}={tot}"
             plan = f"Counting only {t1} and ignoring {t2}: {eq}."
             ans = r.choice((f"{tot} {t1}.", f"{tot}.", f"You have {tot} {t1}."))
             return prompt, _attach_think_policy(
@@ -14051,9 +14611,9 @@ def t_think(w):
                 owner = cap(r.choice(w.open("name", PEOPLE)))
                 asked_e, asked_a = (e2, c2) if ask_second else (e1, c1)
                 prompt = _humanize_prompt(r, r.choice((
-                    f"If a {c1} {e1} {verb} a {c2} {e2}, what color would the {asked_e} be?",
-                    f"A {c1} {e1} {verb} a {c2} {e2}. What color is the {asked_e}?",
-                    f"If {owner} has a {c1} {e1}, and the {e1} {verb} a {c2} {e2}, what color is the {asked_e}?",
+                    f"If {L.a_an(c1)} {e1} {verb} {L.a_an(c2)} {e2}, what color would the {asked_e} be?",
+                    f"{L.cap_first(L.a_an(c1))} {e1} {verb} {L.a_an(c2)} {e2}. What color is the {asked_e}?",
+                    f"If {owner} has {L.a_an(c1)} {e1}, and the {e1} {verb} {L.a_an(c2)} {e2}, what color is the {asked_e}?",
                 )))
                 plan = f"The {e1} is {c1} and the {e2} is {c2}. Does {vdesc} change color? No, so the {asked_e} is still {asked_a}."
                 ans = r.choice((f"{asked_a.capitalize()}.", f"The {asked_e} would still be {asked_a}.", f"Still {asked_a}."))
@@ -14065,9 +14625,9 @@ def t_think(w):
                 asked_e, asked_a = (o2, m2) if ask_second else (o1, m1)
                 rel = r.choice(("sits inside", "rests inside", "rests on top of", "is packed next to"))
                 prompt = _humanize_prompt(r, r.choice((
-                    f"A {m1} {o1} {rel} a {m2} {o2}. What is the {asked_e} made of?",
-                    f"A {m1} {o1} {rel} a {m2} {o2}. What material is the {asked_e} made of?",
-                    f"If a {m1} {o1} {rel} a {m2} {o2}, what material is the {asked_e}?",
+                    f"{L.cap_first(L.a_an(m1))} {o1} {rel} {L.a_an(m2)} {o2}. What is the {asked_e} made of?",
+                    f"{L.cap_first(L.a_an(m1))} {o1} {rel} {L.a_an(m2)} {o2}. What material is the {asked_e} made of?",
+                    f"If {L.a_an(m1)} {o1} {rel} {L.a_an(m2)} {o2}, what material is the {asked_e}?",
                 )))
                 plan = f"The {o1} is {m1} and the {o2} is {m2}. Being next to or inside another object does not change material, so the {asked_e} is {asked_a}."
                 ans = r.choice((f"{asked_a.capitalize()}.", f"The {asked_e} is {asked_a}."))
@@ -14079,7 +14639,7 @@ def t_think(w):
                     s1, s2 = s2, s1
                 e1, e2 = r.sample(_ISOL_CREATURES, 2)
                 asked_e, asked_a = (e2, s2) if ask_second else (e1, s1)
-                prompt = _humanize_prompt(r, f"A {s1} {e1} jumped over a {s2} {e2}. Is the {asked_e} {s1} or {s2}?")
+                prompt = _humanize_prompt(r, f"{L.cap_first(L.a_an(s1))} {e1} jumped over {L.a_an(s2)} {e2}. Is the {asked_e} {s1} or {s2}?")
                 plan = f"The {e1} is {s1} and the {e2} is {s2}. The question asks about the {asked_e}, which is {asked_a}."
                 ans = r.choice((f"{asked_a.capitalize()}.", f"The {asked_e} is {asked_a}."))
                 cues = [asked_e, s1, s2]
@@ -14088,7 +14648,7 @@ def t_think(w):
                 c1, c2 = r.sample(COLORS, 2)
                 o1, o2 = r.sample(_ISOL_OBJECTS, 2)
                 asked_e, asked_a = (o2, c2) if ask_second else (o1, c1)
-                prompt = _humanize_prompt(r, f"A {c1} {o1} is placed inside a {c2} {o2}. What color is the {asked_e}?")
+                prompt = _humanize_prompt(r, f"{L.cap_first(L.a_an(c1))} {o1} is placed inside {L.a_an(c2)} {o2}. What color is the {asked_e}?")
                 plan = f"The {o1} is {c1} and the {o2} is {c2}. The question asks about the {asked_e}, which is {asked_a}."
                 ans = r.choice((f"{asked_a.capitalize()}.", f"The {asked_e} is {asked_a}."))
                 cues = [asked_e, "color"]
@@ -14132,7 +14692,7 @@ def t_think(w):
             ("thanks!", "You're welcome!"),
             ("thank you", "You're welcome! Let me know if you need anything else."),
             ("got it, thanks", "Glad that helped!"),
-            ("okay cool", "Sounds good—ask anytime."),
+            ("okay cool", "Sounds good, ask anytime."),
             ("well that's a better breakdown than before", "Glad that was clearer! What would you like to try next?"),
             ("that was much better", "Thanks! Let me know what else you want to test."),
         )
@@ -14393,7 +14953,7 @@ def conversation(r, max_len, chunk, tok=BYTES, cum=CUM, narrow=0.0, near=0.0, fo
     had learned the turn, not the chunk. Recalls of a fact in the same chunk: 12% before, 25% with the next turn,
     39% with both (exp-data-e, 4,000 steps): moving, NOT closed; a fact never told is answered from view more
     often in conversations of nothing but remember and recall (97% -> 71% right)."""
-    w, turns, n, misses, last = World(r, r.randint(0, max(2, max_len // 256)), tok), [], 1, 0, None
+    w, turns, n, misses, last = World(r, r.randint(0, max(2, max_len // 256)), tok, varied_body=varied_body), [], 1, 0, None
     loads, dead, told = {}, 0, None
     w.training = bool(narrow or near)  # what training alone passes (`slm.data.Batches`): a test's conversations are drawn as they were (`t_bool`)
     w.prose_cmp = float(prose_cmp)
@@ -15400,29 +15960,65 @@ def oov_task_conv(r, max_len, chunk, tok, oov_defs):
 
 
 def sheet_conv(r, max_len, chunk, tok=BYTES, wiki_sheets=None):
-    """Four-kind cleared-context fact-sheet memory conversation (D228, D231, D232, v17-t2):
-      Kind 1 (26% with wiki+oov, 32% wiki-only, 70% else): Dense structured 'a is b' sheets (15..115 facts,
-        single- or 2-sheet coexistence) -> `<load>` -> multi-turn recall + hard negative misses ('unknown').
-      Kind 2 (26% with wiki, 30% else): Natural Wikipedia-style prose fact sheets (2..5 subjects,
-        diverse word orders + inverse 'Who?' + adj-noun + 2+-to-1 cross-subject contrast unanswerables).
-      Kind 3 (30% with wiki+oov, 42% wiki-only): Real Wikipedia sections (SQuAD v2 84%) + FairytaleQA/CoQA
-        prose passages (16%), 50% clean S=1 focus + balanced unanswerables ('it does not say').
-      Kind 4 (18% when oov_defs available): Byte-spelled OOV word definitions (65% autonomous zero-hint
-        2-letter prefix dictionary `def_{c0}_{c1}` w/ 1- & 2-prefix loads + 35% named glossary sheets, D231/D232).
+    """Multi-kind cleared-context fact-sheet memory conversation (D228, D231, D232, D321, v17-t2):
+      - `kv`: Dense structured 'a is b' sheets (15..115 facts, single- or 2-sheet) + hard negative misses.
+      - `dm_compute` (D321): Numeric ledger/catalog `<load>` + `<think>` arithmetic/comparison + miss/retry + refusal + no-load.
+      - `hop2` (D321): True 2-hop chained `<load>` + `<think>` (HotpotQA bridge/comparison + procedural 2-hop dossiers).
+      - `wiki_grounded` (D321): Autonomous natural-prompt Wikipedia `<load>` + `<think>` + anti-shortcut `<res>ok: <lead>` + overview-then-dM + miss/retry.
+      - `oov_def` (D231/D232): Byte-spelled OOV word definitions (`def_{c0}_{c1}` + named glossaries).
+      - `prose` / `wiki`: Classic explicit-load natural prose, SQuAD v2, FairytaleQA/CoQA sheets (preserves `sheet_probe`).
     Every sheet is written in pass-0 via `SLM.write_sets` (zero sheet tokens in the KV attention window)."""
+    from .sheet_loads import gen_dm_compute_conv, gen_hop2_load_conv, gen_wiki_grounded_conv
+
     max_sheet_toks = 4 * chunk - 1
     has_wiki = wiki_sheets is not None and len(wiki_sheets) >= 2
     oov_defs = getattr(wiki_sheets, "oov_defs", ()) if wiki_sheets is not None else ()
     has_oov = len(oov_defs) >= 40
     mode_u = r.random()
     if has_wiki and has_oov:
-        mode = ("kv" if mode_u < 0.20 else "prose" if mode_u < 0.52 else "oov_def" if mode_u < 0.70 else "wiki")
+        mode = (
+            "kv" if mode_u < 0.19 else
+            "dm_compute" if mode_u < 0.31 else
+            "hop2" if mode_u < 0.46 else
+            "wiki_grounded" if mode_u < 0.64 else
+            "oov_def" if mode_u < 0.78 else
+            "prose" if mode_u < 0.89 else
+            "wiki"
+        )
     elif has_wiki:
-        mode = ("kv" if mode_u < 0.32 else "prose" if mode_u < 0.58 else "wiki")
+        mode = (
+            "kv" if mode_u < 0.22 else
+            "dm_compute" if mode_u < 0.35 else
+            "hop2" if mode_u < 0.53 else
+            "wiki_grounded" if mode_u < 0.73 else
+            "prose" if mode_u < 0.86 else
+            "wiki"
+        )
     elif has_oov:
-        mode = ("kv" if mode_u < 0.52 else "prose" if mode_u < 0.76 else "oov_def")
+        mode = (
+            "kv" if mode_u < 0.32 else
+            "dm_compute" if mode_u < 0.48 else
+            "hop2" if mode_u < 0.64 else
+            "oov_def" if mode_u < 0.82 else
+            "prose"
+        )
     else:
-        mode = ("kv" if mode_u < 0.70 else "prose")
+        mode = (
+            "kv" if mode_u < 0.42 else
+            "dm_compute" if mode_u < 0.62 else
+            "hop2" if mode_u < 0.80 else
+            "prose"
+        )
+
+    if mode == "dm_compute":
+        conv, _ = gen_dm_compute_conv(r, max_len, chunk, tok, _LOOKUP_TID, _LOOKUP_AGAIN_TID, _LOOKUP_MISS_TID, Turn, Conv)
+        return conv
+    if mode == "hop2":
+        conv, _ = gen_hop2_load_conv(r, max_len, chunk, tok, wiki_sheets, _LOOKUP_TID, _LOOKUP_AGAIN_TID, _LOOKUP_MISS_TID, Turn, Conv)
+        return conv
+    if mode == "wiki_grounded":
+        conv, _ = gen_wiki_grounded_conv(r, max_len, chunk, tok, wiki_sheets, _LOOKUP_TID, _LOOKUP_AGAIN_TID, _LOOKUP_MISS_TID, Turn, Conv)
+        return conv
 
     if mode == "kv":
         w = World(r, 0, tok)

@@ -169,7 +169,8 @@ def spoken(model, idx, mask, block=8192, **kw):
     a sixth of a batch of tasks. (18 November: a review, docs/reviews/2026-11-18-model-performance-opus.md, C6.)"""
     states, info = model(idx, head=False, **kw)
     at = (mask[:, 1:] > 0).nonzero()
-    blocks = (torch.nn.functional.linear(states[b, t], info["table"]) for b, t in zip(at[:, 0].split(block), at[:, 1].split(block)))
+    ob = info.get("out_bias")
+    blocks = (torch.nn.functional.linear(states[b, t], info["table"], ob) for b, t in zip(at[:, 0].split(block), at[:, 1].split(block)))
     return at, blocks, info
 
 

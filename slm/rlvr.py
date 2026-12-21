@@ -330,7 +330,7 @@ class PickTF:
                 if not mk.any():
                     continue
                 rows_k = idx_go[mk]
-                scores = F.linear(model.slot(h_rows[rows_k], k), table)
+                scores = F.linear(model.project_out(model.slot(h_rows[rows_k], k)), table, model.out_bias())
                 w_g = scores.argmax(-1)
                 is_m = mine_m[rows_k]
                 if is_m.any() and self.temp > 0.0:
@@ -603,7 +603,7 @@ def decision_logp(model, r, b, t, hs, stops, tr, table, keys, temp, stop_temp, s
     for k in range(c.slots):
         m = (says & has[:, k]).nonzero()[:, 0]
         if len(m):
-            z = _mask_topk(wide(F.linear(model.slot(hs[m], k), table)) / T, top_k)
+            z = _mask_topk(wide(F.linear(model.project_out(model.slot(hs[m], k)), table, model.out_bias())) / T, top_k)
             lp = lp.index_add(0, m, F.log_softmax(z, -1).gather(1, words[m, k][:, None])[:, 0])
 
     # 4. Pointer span (with exact start-conditioned `first_at` for `point_span` + cached `kn_full`)
@@ -718,7 +718,7 @@ def replay(model, tr, temp, stop_temp=None, says_temp=None, thr=0.5, top_k=0, an
                 hl = torch.where((lastp >= R)[:, None], lh[(lastp - R).clamp(0, len(lh) - 1), k.clamp(min=0)], hl)
         y = tr.idx[gb, (gt + 1).clamp(max=L - 1)]
         denom = max(1, int(ans_mask.sum().item()))
-        ce = F.cross_entropy(wide(F.linear(hl, table)), y, reduction="sum") / denom
+        ce = F.cross_entropy(wide(F.linear(model.project_out(hl), table, model.out_bias())), y, reduction="sum") / denom
     return per, missed, ce, ev_lp
 
 
@@ -798,6 +798,7 @@ def rollout_tf(model, conv, sheets=None, load_at=None, K=4, temp=0.7, stop_temp=
     # Score ONLY model-owned reply positions (avoids materializing full (B, L, V) logits -> ~25x less VRAM!)
     ban = make_ban(model, dev)
     table = info["table"]
+    ob = info.get("out_bias")
     ok_tok = torch.zeros((B_q * K, L - 1), dtype=torch.bool, device=dev)
     mine_pred = mine[:, :-1]
     if mine_pred.any():
@@ -808,7 +809,7 @@ def rollout_tf(model, conv, sheets=None, load_at=None, K=4, temp=0.7, stop_temp=
         blk = 2048
         preds = []
         for s in range(0, len(mb), blk):
-            lg = F.linear(h_sel[s:s + blk], table).float() + ban
+            lg = F.linear(h_sel[s:s + blk], table, ob).float() + ban
             preds.append(lg.argmax(-1))
         ok_tok[mb, mt] = (torch.cat(preds) == tgt_sel)
 

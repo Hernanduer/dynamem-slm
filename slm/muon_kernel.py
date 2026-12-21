@@ -955,3 +955,15 @@ class FusedMuonPlan:
              self.mult, wd_decay, float(-lr)),
             dict(USE_NORMUON=self.normuon, BLOCK=self.BLOCK, num_warps=4),
         )
+        # Raw Triton pointer stores bypass ATen's in-place dispatch and do NOT advance `p._version`.
+        # Bump version counters on every updated parameter (0 GPU launches, ~1us C++ metadata op) so
+        # `_version`-stamped BF16/fused caches (`MoEMLP._w_fc_cast/_w_out_cast`, `Block._qkva_cache`,
+        # `Memory._w_q_cache/_w_o_cache`, `head.cast_table_cached`) never serve stale weights!
+        active_ps = [p for pi, p in enumerate(self.ps) if g_bases[pi] != 0]
+        if active_ps:
+            _inc_ver = getattr(torch._C, "_increment_version", None)
+            if _inc_ver is not None:
+                _inc_ver(active_ps)
+            else:
+                for p in active_ps:
+                    p.view(-1)[:0].zero_()

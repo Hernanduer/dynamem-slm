@@ -4926,7 +4926,7 @@ def test_a_number_from_memory_is_written_first_and_worked_with_the_question_s():
     for split, tok in (("train", WORDS), ("train", Vocab(WORDS.words + list(ENDINGS))), ("train", BYTES), ("held", WORDS)):
         T.SPLIT = split
         try:
-            for i in range(10):
+            for i in range(12):
                 conv = conversation(random.Random(f"mm-{split}-{len(tok)}-{i}"), 2048, 128, tok, _only(mem_math=60, rest=T.TRAIN))
                 at, ends, loaded = 1, [], set()  # where each turn starts; the turns before; the entries loaded so far
                 for t in conv.turns:

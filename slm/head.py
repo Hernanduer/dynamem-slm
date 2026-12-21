@@ -123,14 +123,16 @@ class _Head(torch.autograd.Function):
     saves hid the gain.)"""
 
     @staticmethod
-    def forward(ctx, h, table, proj, y, tgt, coef, block, ls=0.0, zloss=0.0):
+    def forward(ctx, h, table, proj, y, tgt, coef, block, ls=0.0, zloss=0.0, bias=None):
         kw = {"dtype": torch.promote_types(h.dtype, torch.float32), "device": h.device}  # the softmax is not taken in 16 bits
         ce, total = torch.empty(len(h), **kw), torch.zeros((), **kw)
         use_triton = on_triton(h) and h.dtype in (torch.bfloat16, torch.float16, torch.float32) and _head_kernels() is not None
         dt = head_cast_target(h, table)
         low = cast_table_cached(table, dt)
         lowp = None if proj is None else cast_table_cached(proj, dt)
-        if not any(ctx.needs_input_grad[:3]):  # no gradient wanted (no_grad): the two losses alone, the same numbers
+        lowb = None if bias is None else cast_table_cached(bias, dt)
+        need_bias = bool(bias is not None and ctx.needs_input_grad[9])
+        if not (any(ctx.needs_input_grad[:3]) or need_bias):  # no gradient wanted (no_grad): the two losses alone, the same numbers
             tri_ce = use_triton and dt != torch.float64
             only = _head_kernels().ce_only if tri_ce else (SOFT["ce"] if h.is_cuda else _ce)
             buf = None
@@ -142,9 +144,12 @@ class _Head(torch.autograd.Function):
                 hbd = hb if hb.dtype == dt else hb.to(dt)
                 z = hbd if lowp is None else F.linear(hbd, lowp.T)
                 if buf is not None:
-                    logits = torch.mm(z, low.T, out=buf[:m])
+                    if lowb is not None:
+                        logits = torch.addmm(lowb, z, low.T, out=buf[:m])
+                    else:
+                        logits = torch.mm(z, low.T, out=buf[:m])
                 else:
-                    logits = torch.mm(z, low.T)
+                    logits = F.linear(z, low, lowb) if lowb is not None else torch.mm(z, low.T)
                     if tri_ce and len(h) > block and logits.is_contiguous():
                         buf = logits
                 if tri_ce:
@@ -158,7 +163,7 @@ class _Head(torch.autograd.Function):
             ctx.mark_non_differentiable(total, ce)  # (both: nothing is saved for `backward`, which gives no gradient to the rest)
             return total, ce
         gh = torch.empty_like(h)
-        gt = gp = None
+        gt = gp = gb = None
         tri_soft = use_triton and dt != torch.float64
         soft, fold = (_head_kernels().soft_inplace if tri_soft else (SOFT["fn"] if h.is_cuda else _soft)), HEAD["fold"]
         if dt == torch.float16:  # fp16 exponent range cannot hold folded ~1e-5 * 1e-3 gradients
@@ -173,9 +178,12 @@ class _Head(torch.autograd.Function):
             hbd = hb if hb.dtype == dt else hb.to(dt)
             z = hbd if lowp is None else F.linear(hbd, lowp.T)
             if buf is not None:
-                logits = torch.mm(z, low.T, out=buf[:m])
+                if lowb is not None:
+                    logits = torch.addmm(lowb, z, low.T, out=buf[:m])
+                else:
+                    logits = torch.mm(z, low.T, out=buf[:m])
             else:
-                logits = torch.mm(z, low.T)
+                logits = F.linear(z, low, lowb) if lowb is not None else torch.mm(z, low.T)
                 if tri_soft and not logits.is_contiguous():
                     tri_soft = False
                     soft = SOFT["fn"] if h.is_cuda else _soft
@@ -189,6 +197,9 @@ class _Head(torch.autograd.Function):
                 ce[s:e] = ceb
                 total += tot
             if fold:
+                if need_bias:
+                    gs = g.sum(dim=0, dtype=kw["dtype"])
+                    gb = gs if gb is None else gb.add_(gs)
                 if proj is None and gh.dtype == g.dtype and gh.is_contiguous():
                     torch.mm(g, low, out=gh[s:e])
                 elif proj is None and use_addmm and gh.dtype == torch.float32 and gh.is_contiguous():
@@ -229,6 +240,9 @@ class _Head(torch.autograd.Function):
                         else:
                             gp.add_(hbg.T @ gz)
                 continue
+            if need_bias:
+                gs = torch.matmul(cb.to(kw["dtype"]).T, g.to(kw["dtype"])).squeeze(0)
+                gb = gs if gb is None else gb.add_(gs)
             gz = g @ low                            # d S / d z, less the rows' coefficients: those go on the small side
             gh[s:e] = cb * (gz if proj is None else gz @ lowp.T)
             zcb = (z * cb).to(g.dtype)
@@ -260,13 +274,26 @@ class _Head(torch.autograd.Function):
             gt = torch.zeros(table.shape, **kw)
             if proj is not None:
                 gp = torch.zeros(proj.shape, **kw)
+            if need_bias:
+                gb = torch.zeros(bias.shape, **kw)
         if tot_all is not None:
             total = tot_all.sum().to(kw["dtype"])
-        ctx.save_for_backward(gh, gt.to(table.dtype), *(() if proj is None else (gp.to(proj.dtype),)))
+        ctx.save_for_backward(
+            gh,
+            gt.to(table.dtype),
+            None if proj is None else gp.to(proj.dtype),
+            None if not need_bias else gb.to(bias.dtype),
+        )
         ctx.mark_non_differentiable(ce)
         return total, ce
 
     @staticmethod
     def backward(ctx, g, _):
-        gh, gt, *gp = ctx.saved_tensors
-        return gh * g, gt * g, gp[0] * g if gp else None, None, None, None, None, None, None
+        gh, gt, gp, gb = ctx.saved_tensors
+        return (
+            gh * g,
+            gt * g,
+            None if gp is None else gp * g,
+            None, None, None, None, None, None,
+            None if gb is None else gb * g,
+        )

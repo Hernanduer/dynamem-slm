@@ -218,12 +218,17 @@ def build_config(a, tok, old=None, second=False, default_swap=SWAP):
     dw, id_dim, id_scale, a.swap = word_table(a.dw, a.id_dim, a.id_scale, a.swap, old, bool(len(tok)), default_swap=default_swap)
     cfg = (replace(old.c, expand=old.c.expand if a.expand is None else a.expand, **think) if old else
            Config(**BASE, small_emb=bool(len(tok)), expand=expand, words=len(tok), in_proj=bool(len(tok)),
-                  untied_vocab=bool(a.untied_vocab and len(tok)), head=a.head, kv_heads=a.kv_heads,
+                  untied_vocab=bool(a.untied_vocab and len(tok)), d_out=a.d_out, out_bias=bool(a.out_bias),
+                  head=a.head, kv_heads=a.kv_heads,
                   mlp=384 if a.mlp is None else a.mlp,
                   dw=dw, id_dim=id_dim, id_scale=id_scale,
                   lex_min_id=(tok.lex_min_id if getattr(tok, "is_unigram", False) else 0), **think))
     if old and a.untied_vocab:
         assert old.c.untied_vocab, "--untied-vocab cannot be added on --resume to a tied checkpoint"
+    if old and a.d_out:
+        assert old.c.d_out == a.d_out, f"--d-out ({a.d_out}) cannot change on --resume (old {old.c.d_out})"
+    if old and a.out_bias:
+        assert old.c.out_bias, "--out-bias cannot be added on --resume to an unbiased checkpoint"
     if a.d is not None:
         assert not old or a.d == old.c.d, f"--d ({a.d}) cannot change on --resume (old {old.c.d})"
         cfg.d = a.d
@@ -262,17 +267,23 @@ def build_config(a, tok, old=None, second=False, default_swap=SWAP):
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
                  "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx", "aim_mlp",
-                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono", "point_vis", "point_vis_cap", "lex_ent", "retro_bind", "retro_heads", "dv", "mem_read_heads",
+                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono", "point_vis", "point_vis_cap", "lex_ent", "lex_eta_min", "retro_bind", "retro_heads", "dv", "mem_read_heads",
                  "set_decay", "mem_decay", "lex_decay",
-                 "block_attn_res", "moe_experts", "moe_top_k", "moe_dim", "moe_shared", "moe_pre0", "moe_loop", "loop_split_gates"):
+                 "block_attn_res", "moe_experts", "moe_top_k", "moe_dim", "moe_shared", "moe_pre0", "moe_loop", "loop_split_gates",
+                 "loop_mid_mlp_only", "loop0_frozen_kv", "loop_deep_experts", "loop_deep_from",
+                 "spell_dim", "spell_out"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
     if old:
-        for k_s in ("block_attn_res", "moe_experts", "moe_top_k", "moe_dim", "moe_shared", "moe_pre0", "moe_loop", "loop_split_gates"):
+        for k_s in ("block_attn_res", "moe_experts", "moe_top_k", "moe_dim", "moe_shared", "moe_pre0", "moe_loop", "loop_split_gates",
+                    "loop_mid_mlp_only", "loop0_frozen_kv", "loop_deep_experts", "loop_deep_from",
+                    "spell_dim", "spell_out"):
             if getattr(a, k_s) is not None:
                 assert getattr(cfg, k_s) == getattr(old.c, k_s), f"--{k_s.replace('_', '-')} cannot change on --resume (old {getattr(old.c, k_s)})"
     if old and a.mem_pre_loop is not None:
         assert a.mem_pre_loop == old.c.mem_pre_loop, f"--mem-pre-loop ({a.mem_pre_loop}) cannot change on --resume (old {old.c.mem_pre_loop})"
+    if old and a.lex_eta_min is not None:
+        assert a.lex_eta_min == old.c.lex_eta_min, f"--lex-eta-min ({a.lex_eta_min}) cannot change on --resume (old {old.c.lex_eta_min})"
     if cfg.mem_pre_loop:
         a.near = False
         cfg.near = False
@@ -318,8 +329,8 @@ def configure_model(model, a, dev, compile_model=True):
 def build_optimizer(model, a, dev):
     """Build `(opt, opt_names, lr_adam, wd_muon)` from parsed args `a` (shared by `train()` and benchmarks)."""
     hidden = [(name, p) for name, p in model.named_parameters() if MUON.fullmatch(name)]
-    decay_np = [(name, p) for name, p in model.named_parameters() if p.ndim >= 2 and name not in ("vocab", "vocab_in") and not MUON.fullmatch(name)]
-    rest_np = [(name, p) for name, p in model.named_parameters() if p.ndim < 2 or name in ("vocab", "vocab_in")]
+    decay_np = [(name, p) for name, p in model.named_parameters() if p.ndim >= 2 and name not in ("vocab", "vocab_in", "vocab_bias") and not MUON.fullmatch(name)]
+    rest_np = [(name, p) for name, p in model.named_parameters() if p.ndim < 2 or name in ("vocab", "vocab_in", "vocab_bias")]
     decay, rest = [p for _, p in decay_np], [p for _, p in rest_np]
     opt_names = [[[n for n, _ in decay_np], [n for n, _ in rest_np]], [[n for n, _ in hidden]]]
     lr_adam = a.lr if a.lr_adam is None else a.lr_adam
@@ -391,7 +402,7 @@ def word_table(dw=None, id_dim=None, id_scale=None, swap=None, old=None, words=T
 
 # The hidden matrices Muon trains (the user's design, 20 November): the blocks' four, the memory's three, the pointer's
 # three. NOT word, word_in, emb, vocab, the pass vectors or the gates, which have two dimensions too: AdamW trains those.
-MUON = re.compile(r"(pre|loop|coda)\.\d+\.(qkv|proj|fc|out)\.weight|(pre|loop|coda)\.\d+\.moe\.(sh_fc\.weight|sh_out\.weight|w_fc|w_out)|mem\.(q|q_extra|v|o|o_extra|retro_qp|retro_kp|retro_k)\.weight|(spot|aim|after)\.weight|lex_ent\.(v_self|v_sh1|o_ent)\.weight")
+MUON = re.compile(r"(pre|loop|coda)\.\d+\.(qkv|proj|fc|out)\.weight|(pre|loop|coda)\.\d+\.moe\.(sh_fc\.weight|sh_out\.weight|w_fc|w_out|w_fc_deep|w_out_deep)|mem\.(q|q_extra|v|o|o_extra|retro_qp|retro_kp|retro_k)\.weight|(spot|aim|after|out_fc)\.weight|lex_ent\.(v_self|v_sh1|o_ent)\.weight")
 
 
 class Both:
@@ -734,7 +745,7 @@ def carry_partial(opt, saved, names, saved_names=None):
                         # Allow widening MLP fc/out weights (zero-pad new neurons) or mHC lanes (fresh momentum on mhc_* only)
                         if n.startswith("mhc_") or n == "none":
                             continue
-                        if (n in ("vocab", "vocab_in") or n.endswith((".fc.weight", ".out.weight"))) and all(
+                        if (n in ("vocab", "vocab_in", "vocab_bias") or n.endswith((".fc.weight", ".out.weight"))) and all(
                             (not torch.is_tensor(v)) or (v.ndim == 0) or (
                                 v.ndim == p.ndim and all(a <= b for a, b in zip(v.shape, p.shape))
                             ) for v in st.values()
@@ -789,11 +800,13 @@ def save_swa(model, swa_sum, swa_n, folder, **extra):
     avg = {k: ((swa_sum[k] / swa_n).to(v.dtype) if v.is_floating_point() else v.detach().cpu()) for k, v in sd.items()}
     cfg = asdict(model.c)
     del cfg["id_scale"]
-    torch.save({"cfg": cfg, "model": {k: v for k, v in avg.items() if k not in ("vocab", "vocab_in")}, "swa_n": swa_n, **extra}, folder / "model.pt")
+    torch.save({"cfg": cfg, "model": {k: v for k, v in avg.items() if k not in ("vocab", "vocab_in", "vocab_bias")}, "swa_n": swa_n, **extra}, folder / "model.pt")
     if model.c.words:
         vdata = {**model.tok.to_dict(), "vectors": avg["vocab"]}
         if model.c.untied_vocab:
             vdata["vectors_in"] = avg["vocab_in"]
+        if model.c.out_bias:
+            vdata["bias"] = avg["vocab_bias"]
         torch.save(vdata, folder / "vocab.pt")
 
 
@@ -932,6 +945,14 @@ def build_parser():
                                                    "A checkpoint keeps its own")
     ap.add_argument("--untied-vocab", action="store_true",
                     help="new model: separate non-base input (`vocab_in`) and output (`vocab`) word idea tables (+0 base weights)")
+    ap.add_argument("--d-out", type=int, default=0,
+                    help="new model: decoupled nonlinear output head width (`0` = legacy `d`; >0 adds SwiGLU `d -> d_out` + RMSNorm + `d_out`-wide output table)")
+    ap.add_argument("--out-bias", action=argparse.BooleanOptionalAction, default=False,
+                    help="new model: per-token scalar output logit bias (`emb_bias` base + `vocab_bias` non-base in `vocab.pt`)")
+    ap.add_argument("--spell-dim", type=int, default=None, metavar="H",
+                    help="D320: folded byte/positional-char spelling encoder hidden width added to word ideas (0 = off; 128 = +94,561 base weights)")
+    ap.add_argument("--spell-out", action=argparse.BooleanOptionalAction, default=None,
+                    help="D320: also project spelling encoder features into output `vocab` (+71,681 base weights at d=dw=384, id_dim=64, spell_dim=128)")
     ap.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True,
                     help="train in 16-bit floats on a GPU (weights stay 32-bit), the memory's products and top-k included")
     ap.add_argument("--calm-cost", type=float, default=0.02, metavar="NATS",
@@ -978,6 +999,10 @@ def build_parser():
     ap.add_argument("--point-weight", type=float, default=8.0, help="loss weight of the place a pass points at, and of the gate that says it points")
     ap.add_argument("--write-cost", type=float, default=0.0,
                     help="loss per unit of mean write gate; makes the model store only what later turns need")
+    ap.add_argument("--retro-write-cost", type=float, default=0.0,
+                    help="hinge excess-rate penalty on conversation retro_g write gate: cost * relu(mean(g_r) - target) (+0 base weights)")
+    ap.add_argument("--retro-write-target", type=float, default=0.08,
+                    help="safe target mean write rate below which --retro-write-cost applies zero penalty (default 0.08)")
     ap.add_argument("--swap", type=int, metavar="K",
                     help="swap training (slm/swap.py): in every training batch up to K words that the batch shows before it asks for "
                          "them stand in the word table under fresh vectors, their own rows kept as decoys; the rest of the K rows are decoys "
@@ -1181,6 +1206,8 @@ def build_parser():
                     help="v23/v25: tanh soft clamp on `_aim_vis_bias` (default 1.0 calibrated tie-breaker cap)")
     ap.add_argument("--lex-ent", type=int, metavar="K", default=None,
                     help="v14: pre-loop signed-CountSketch lexical entity overlay size K (0 = off; 1024 = +37,444 base weights at d=192, dv=64, exact 0.0 at init)")
+    ap.add_argument("--lex-eta-min", type=float, default=None, metavar="LO",
+                    help="minimum LexEntOverlay write step gain in [0, 1): gain = LO + (2 - LO)*sigmoid(eta) (0 = legacy [0, 2]; 0.6 prevents eta collapse, +0 weights)")
     ap.add_argument("--lex-ent-stage2", action=argparse.BooleanOptionalAction, default=True,
                     help="v15: keep LexEntOverlay bypassed during Stage 1 (step <= second_at, zero compute & exact init) and activate at Stage 2 when LONG_OOW begins")
     ap.add_argument("--task-ls", type=float, default=0.0, metavar="E",
@@ -1255,6 +1282,18 @@ def build_parser():
                     help="if set, also make loop[:] MoE blocks when --moe-experts > 0 (Inkling-style per-pass re-routing)")
     ap.add_argument("--loop-split-gates", type=int, default=None, metavar="R",
                     help="Inkling-style low-rank split cross-pass conditioning gates (Q, K, V, MLP) on loop passes r >= 1 (0 = off; e.g. 64)")
+    ap.add_argument("--loop-mid-mlp-only", action=argparse.BooleanOptionalAction, default=None,
+                    help="make the middle loop block (loop[n_loop//2], n_loop>=3) MLP-only on passes r >= 1 (full Attn+MoE on pass 0)")
+    ap.add_argument("--loop0-frozen-kv", action=argparse.BooleanOptionalAction, default=None,
+                    help="freeze stopped tokens' loop[0] KV at their last active pass (requires --loop-mid-kv; +0 weights)")
+    ap.add_argument("--loop-deep-experts", type=int, default=None, metavar="K",
+                    help="dedicate K existing routed experts per loop MoE layer to deep passes r >= --loop-deep-from alongside shared expert with learned mixing (0 = off; e.g. 2)")
+    ap.add_argument("--loop-deep-from", type=int, default=None, metavar="R",
+                    help="first 0-based loop pass index using dedicated deep experts when --loop-deep-experts > 0 (default: 8)")
+    ap.add_argument("--aux-sample", type=float, default=1.0, metavar="P",
+                    help="unbiased subsampling share of pass-0 prompt-auxiliary targets (0 < w <= 0.15) with 1/P weight scaling; retains 100%% of answer/reasoning/prose targets (default: 1.0)")
+    ap.add_argument("--sparse-coda", action=argparse.BooleanOptionalAction, default=False,
+                    help="compute full KV in final coda[-1] but run Q/SDPA/proj/MoE only on supervised rows when <75%% of batch tokens are supervised (default: False)")
     ap.add_argument("--moe-bias-rate", type=float, default=1e-3, metavar="G",
                     help="auxiliary-loss-free router bias update rate per optimizer step (default: 1e-3)")
     ap.add_argument("--then", metavar="OPTIONS",
@@ -1375,6 +1414,16 @@ def main(argv=None, carried=None):
     assert not cfg.pass_attn or cfg.pass_attn % cfg.pass_attn_heads == 0, "--pass-attn must be divisible by --pass-attn-heads"
     assert cfg.loop_split_gates >= 0, "--loop-split-gates must be >= 0"
     assert not cfg.moe_loop or cfg.moe_experts > 0, "--moe-loop requires --moe-experts > 0"
+    assert not cfg.loop_mid_mlp_only or cfg.n_loop >= 3, "--loop-mid-mlp-only requires --n-loop >= 3"
+    assert not cfg.loop0_frozen_kv or cfg.loop_mid_kv, "--loop0-frozen-kv requires --loop-mid-kv"
+    assert cfg.loop_deep_experts >= 0, "--loop-deep-experts must be >= 0"
+    if cfg.loop_deep_experts > 0:
+        assert cfg.moe_experts > 0 and cfg.moe_loop, "--loop-deep-experts requires --moe-experts > 0 and --moe-loop"
+        assert cfg.moe_experts - cfg.loop_deep_experts >= cfg.moe_top_k, "--moe-experts - --loop-deep-experts must be >= --moe-top-k"
+        assert cfg.loop_deep_from >= 1, "--loop-deep-from must be >= 1"
+    assert 0.0 < a.aux_sample <= 1.0, "--aux-sample must be in (0, 1]"
+    assert cfg.spell_dim >= 0, "--spell-dim must be >= 0"
+    assert not cfg.spell_out or cfg.spell_dim > 0, "--spell-out requires --spell-dim > 0"
     assert cfg.step_gate >= 0 and cfg.rand_is >= 0 and 0 <= cfg.gate_drop <= 1, "--step-gate, --rand-is: >= 0; --gate-drop in [0, 1]"
     assert not cfg.step_gate_dx or cfg.step_gate > 0, "--step-gate-dx requires --step-gate > 0"
     assert not cfg.point_mid or cfg.point > 0, "--point-mid requires --point > 0"
@@ -1575,7 +1624,7 @@ def main(argv=None, carried=None):
     if dev == "cuda":
         print(fastpaths.describe_config(model), flush=True)
     fp_logged = set()
-    if a.mlp is None and a.loop_mlp is None and a.coda_mlp is None and a.n_pre is None and a.n_loop is None and a.coda is None and a.d is None and a.n_head is None and a.coda_n_head is None and a.coda_kv_heads is None:
+    if a.mlp is None and a.loop_mlp is None and a.coda_mlp is None and a.n_pre is None and a.n_loop is None and a.coda is None and a.d is None and a.n_head is None and a.coda_n_head is None and a.coda_kv_heads is None and not a.d_out:
         assert model.n_params() <= 1_500_000, model.n_params()  # default architecture guard (design-192: 1,400,104; explicit --mlp/--loop-mlp/--coda-mlp/--n-loop/--d may scale wider)
     print(f"{model.n_params():,} base weights, {len(tok):,} word tokens, on {dev}")
     if cfg.anchor:
@@ -1623,10 +1672,11 @@ def main(argv=None, carried=None):
         le_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("lex_ent."))
         model._lex_active = not (a.lex_ent_stage2 and not second)
         s_desc = "Stage-2 gated (bypassed in Stage 1)" if (a.lex_ent_stage2 and not second) else "active"
-        print(f"v14/v15 lex_ent: K={cfg.lex_ent} A=8 dv={cfg.dv} (+{le_n:,} base weights, strict 0..c-2 OOW-lag, causal write-IDF, {s_desc})", flush=True)
+        print(f"v14/v15 lex_ent: K={cfg.lex_ent} A=8 dv={cfg.dv} eta_min={cfg.lex_eta_min:g} (+{le_n:,} base weights, strict 0..c-2 OOW-lag, causal write-IDF, {s_desc})", flush=True)
     if cfg.retro_bind:
         rb_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("mem.retro_"))
-        print(f"v17/v18 retro_bind (D230/D235): heads={cfg.retro_heads} dp={cfg.retro_bind} dv={cfg.dv} (+{rb_n:,} base weights, causal 2-chunk pointer-gathered dM write)", flush=True)
+        rc_desc = f", retro_write_cost={a.retro_write_cost:g} (target={a.retro_write_target:g})" if a.retro_write_cost > 0 else ""
+        print(f"v17/v18 retro_bind (D230/D235): heads={cfg.retro_heads} dp={cfg.retro_bind} dv={cfg.dv} (+{rb_n:,} base weights, causal 2-chunk pointer-gathered dM write{rc_desc})", flush=True)
     if cfg.mem_read_heads > 1:
         mr_n = sum(p.numel() for n, p in model.named_parameters() if n in ("mem.q_extra.weight", "mem.o_extra.weight"))
         print(f"v19 mem_read_heads: heads={cfg.mem_read_heads} dk={cfg.dk} dv={cfg.dv} (+{mr_n:,} base weights, parallel decoupled dM read, zero write gate)", flush=True)
@@ -1645,6 +1695,9 @@ def main(argv=None, carried=None):
     if cfg.id_dim:
         print(f"a word's row: a learned idea of {cfg.dw - cfg.id_dim} numbers and a name tag of {cfg.id_dim} from its spelling, of length "
               f"{float(model.id_scale):.4g}", flush=True)
+    if cfg.spell_dim:
+        sp_w = sum(p.numel() for p in model.spell.parameters())
+        print(f"D320 spell_proj: spell_dim={cfg.spell_dim} spell_out={cfg.spell_out} (+{sp_w:,} base weights, 0 decode overhead)", flush=True)
     if a.swap:  # swap training (slm/swap.py): no weights; the fresh rows are made for each batch and gone after its loss
         lo, hi = map(float, a.swap_a.split(","))
         assert cfg.words and cfg.small_emb, "--swap: every table the model reads has to go through SLM.vectors (a word list and small_emb)"
@@ -1679,6 +1732,14 @@ def main(argv=None, carried=None):
         if cfg.loop_split_gates:
             sg_w = sum(p.numel() for n, p in model.named_parameters() if ".sg." in n)
             ptb.append(f"SplitGates(r={cfg.loop_split_gates}, +{sg_w:,}w)")
+        if cfg.loop_mid_mlp_only:
+            ptb.append(f"LoopMidMLPOnly(loop[{cfg.n_loop // 2}] r>=1)")
+        if cfg.loop0_frozen_kv:
+            ptb.append("Loop0FrozenKV(loop[0] r>=1, +0w)")
+        if cfg.loop_deep_experts:
+            ptb.append(f"LoopDeepMoE({cfg.moe_experts - cfg.loop_deep_experts}gen+{cfg.loop_deep_experts}deep@r>={cfg.loop_deep_from}, +0w)")
+        if a.aux_sample < 1.0 or a.sparse_coda:
+            ptb.append(f"SparseAux(p={a.aux_sample:g}, sparse_coda={a.sparse_coda})")
         print("ptb upgrades: " + " | ".join(ptb), flush=True)
     if a.lr_adam is not None or a.wd_muon is not None or a.cosine_fall:
         print(f"decoupled opt: lr_muon={a.lr:g} lr_adam={lr_adam:g} wd_muon={wd_muon:g} wd_adam={a.wd:g} cosine={a.cosine_fall}", flush=True)
@@ -2004,8 +2065,13 @@ def main(argv=None, carried=None):
                 no_says = (F.pad(tid[:, 1:], (0, 1), value=0) == story_tid) if (not a.story_says and not rest and quiet) else None
                 if a.swap:
                     _id_sc = model.id_scale if cfg.id_dim else None
-                    _swap_ctx = standing(model, plan.rows(model.vocab, _id_sc),
-                                         plan.rows(model.vocab_in, _id_sc) if cfg.untied_vocab else None)
+                    _sp_out = model.spell_delta(read=False, rows=plan.words) if cfg.spell_dim else None
+                    _sp_in = model.spell_delta(read=True, rows=plan.words) if cfg.spell_dim else None
+                    _need_in = cfg.untied_vocab or (_sp_in is not None)
+                    _v_in = model.vocab_in if cfg.untied_vocab else model.vocab
+                    _swap_ctx = standing(model, plan.rows(model.vocab, _id_sc, extra=_sp_out),
+                                         plan.rows(_v_in, _id_sc, extra=_sp_in) if _need_in else None,
+                                         bias_rows=model.vocab_bias[plan.words] if cfg.out_bias else None)
                 else:
                     _swap_ctx = nullcontext()
                 fp_key = (2 if second else 1, "STORY" if rest else "TASK")
@@ -2018,6 +2084,8 @@ def main(argv=None, carried=None):
                                              regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost, fed_rows=feeding, read_cost=a.read_cost,
                                              task_ls=a.task_ls, task_zloss=(a.task_zloss if (second or a.task_zloss_s1 is None) else a.task_zloss_s1), point_ls=a.point_ls, aim_drop=a.aim_drop,
                                              point_pos_drop=a.point_pos_drop, point_rope_drop=a.point_rope_drop, no_says=no_says, doc_id=doc_id,
+                                             retro_write_cost=a.retro_write_cost, retro_write_target=a.retro_write_target,
+                                             aux_sample=a.aux_sample, sparse_coda=a.sparse_coda,
                                              **({"step_drop": model.c.step_drop, "whole_drop": model.c.whole_drop, "self_feed": model.c.self_feed}
                                                 if second and (model.c.step_drop or model.c.whole_drop or model.c.self_feed) else {}))
                 if want_fp and _fp_rep is not None:
@@ -2030,7 +2098,7 @@ def main(argv=None, carried=None):
                 if step_stats is not None:
                     step_stats.append(stats)
             if step_stats:
-                mean_k = ("tok", "halt", "says", "write", "reads")
+                mean_k = ("tok", "halt", "says", "write", "retro_write", "reads")
                 sum_k = ("silent", "silent_pushed", "silent_run", "u1_ent", "u1_rand", "u1_open")
                 merged = {}
                 for k in mean_k:
@@ -2060,7 +2128,9 @@ def main(argv=None, carried=None):
                 if dev == "cuda":
                     torch.cuda.empty_cache()  # batches differ in shape; unused blocks would otherwise pile up
                 now = time.time()  # the statistics are tensors: reading them here is the print's wait, not every step's
-                print(f"step {step:6d}  loss {stats['tok']:.4f}  halt {stats['halt']:.3f}  says {stats['says']:.4f}  write {stats['write']:.2f}  lr {lr:.1e}  p_seq {p_seq:.2f}  "
+                print(f"step {step:6d}  loss {stats['tok']:.4f}  halt {stats['halt']:.3f}  says {stats['says']:.4f}  write {stats['write']:.2f}  "
+                      + (f"rwrite {stats['retro_write']:.3f}  " if "retro_write" in stats else "")
+                      + f"lr {lr:.1e}  p_seq {p_seq:.2f}  "
                       + (f"reads {stats['reads']:.3f}  " if "reads" in stats else "")
                       + f"{seen / (now - t0) / 1e3:.0f}k tok/s, {(seen - lap[1]) / (now - lap[0]) / 1e3:.0f}k over the last 100"
                       + (f", peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GB" if dev == "cuda" else "")

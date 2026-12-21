@@ -1976,14 +1976,16 @@ class LexEntOverlay(nn.Module):
 
     A = 8
 
-    def __init__(self, d, dv, K=1024, decay=0.0, vocab_lo=VOCAB):
+    def __init__(self, d, dv, K=1024, decay=0.0, vocab_lo=VOCAB, eta_min=0.0):
         super().__init__()
         A = self.A
         assert K > 0 and K % A == 0 and ((K // A) & ((K // A) - 1)) == 0, \
             f"lex_ent K ({K}) must be positive, divisible by {A}, with power-of-2 block size K//{A}"
+        assert 0.0 <= float(eta_min) < 1.0, f"lex_eta_min ({eta_min}) must be in [0, 1)"
         self.K, self.dv, self.blk = K, dv, K // A
         self.vocab_lo = int(vocab_lo)
         self.gamma = 1.0 - float(decay)
+        self.eta_min = float(eta_min)
         gen = torch.Generator().manual_seed(1414)
         self.register_buffer("_h_mul1", torch.randint(1, 1 << 60, (A,), generator=gen, dtype=torch.int64) | 1, persistent=False)
         self.register_buffer("_h_mul2", torch.randint(1, 1 << 60, (A,), generator=gen, dtype=torch.int64) | 1, persistent=False)
@@ -1996,8 +1998,9 @@ class LexEntOverlay(nn.Module):
         self.v_sh1 = nn.Linear(d, dv, bias=False)
         self.g_sh1 = nn.Linear(d, 1)
         self.o_ent = nn.Linear(dv, d, bias=False)
-        self.eta0 = nn.Parameter(torch.zeros(()))
-        self.eta1 = nn.Parameter(torch.zeros(()))
+        eta_init = math.log(1.0 - self.eta_min) if self.eta_min > 0.0 else 0.0
+        self.eta0 = nn.Parameter(torch.full((), eta_init))
+        self.eta1 = nn.Parameter(torch.full((), eta_init))
 
         nn.init.normal_(self.v_self.weight, std=0.10)
         nn.init.normal_(self.v_sh1.weight, std=0.10)
@@ -2033,7 +2036,9 @@ class LexEntOverlay(nn.Module):
         gw = g_x.expand(-1, -1, A).reshape(B, C_loc * A)
         bins = gw.new_zeros(B, self.K).scatter_add(1, lif, gw)
         crowd = bins.gather(1, lif).view(B, C_loc, A).mean(dim=-1, keepdim=True).clamp(min=1.0)
-        return 2.0 * torch.sigmoid(eta_p.to(g_x.dtype)) * g_x / crowd
+        sig = torch.sigmoid(eta_p.to(g_x.dtype))
+        gain = (self.eta_min + (2.0 - self.eta_min) * sig) if self.eta_min else (2.0 * sig)
+        return gain * g_x / crowd
 
     def _project_writes(self, x_chunk, acc):
         """Project write values & gates for one or more chunks: x_chunk (B, L, d) -> (v0, g0_raw, v1, g1_raw)."""
@@ -2143,7 +2148,11 @@ class LexEntOverlay(nn.Module):
             n_read = n - 2
             reads = []
             if n_read > 0:
-                step = quick_step if quick_step is not None else self._fold_and_read
+                use_tri_lex = on_triton(dM) and dM.dtype == torch.float32 and not torch.compiler.is_compiling()
+                if use_tri_lex:
+                    from .lex_kernel import can_triton_lex_fold, lex_fold_read_triton
+                    use_tri_lex = can_triton_lex_fold(dM, rows0)
+                step = lex_fold_read_triton if use_tri_lex else (quick_step if quick_step is not None else self._fold_and_read)
                 lay = _Lay.apply
                 # `_Lay.apply` slices each chunk into its own contiguous 0-offset tensor (zero Dynamo recompiles across `L` and `s`!)
                 chunks = list(zip(
@@ -2166,7 +2175,14 @@ class LexEntOverlay(nn.Module):
                     dM = dM * (doc_end[:, f] == doc_end[:, f - 1])[:, None, None].to(acc)
                 if self.gamma != 1.0:
                     dM = dM * self.gamma
-                dM = self._fold_one(dM, rows0[:, f], lv0[:, f], s0[:, f], v0[:, f], rows1[:, f], lv1[:, f], s1[:, f], v1[:, f])
+                if on_triton(dM) and dM.dtype == torch.float32 and not torch.compiler.is_compiling():
+                    from .lex_kernel import can_triton_lex_fold, lex_fold_read_triton
+                    if can_triton_lex_fold(dM, rows0):
+                        dM, _ = lex_fold_read_triton(dM, rows0[:, f], lv0[:, f], s0[:, f], v0[:, f], rows1[:, f], lv1[:, f], s1[:, f], v1[:, f])
+                    else:
+                        dM = self._fold_one(dM, rows0[:, f], lv0[:, f], s0[:, f], v0[:, f], rows1[:, f], lv1[:, f], s1[:, f], v1[:, f])
+                else:
+                    dM = self._fold_one(dM, rows0[:, f], lv0[:, f], s0[:, f], v0[:, f], rows1[:, f], lv1[:, f], s1[:, f], v1[:, f])
             if not reads:
                 return x_pre, dM
             out_tail = torch.cat(reads, dim=1) * self._is_key(idx[:, 2 * C_loc:])[..., None].to(acc)

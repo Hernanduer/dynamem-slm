@@ -415,6 +415,8 @@ def _fwd_tile_cfg(C: int, hd: int, use_bf16: bool):
         return 32, 64, block_d, 2, 2
     if use_bf16 and block_d <= 64 and C >= 64:
         return 64, 64, block_d, 4, 2
+    if use_bf16 and block_d <= 128 and C >= 32:
+        return 32, 32, block_d, 4, 2
     if block_d <= 64 and C >= 32:
         return 32, 32, block_d, 4, 2
     return 16, 32 if C >= 32 else 16, block_d, 4, 2
@@ -426,6 +428,8 @@ def _tile_cfg(C: int, hd: int, use_bf16: bool):
         return 32, 64, block_d, 2, 2
     if use_bf16 and block_d <= 64 and C >= 64:
         return 32, 64, block_d, 4, 2
+    if use_bf16 and block_d <= 128 and C >= 32:
+        return 32, 32, block_d, 4, 2
     if block_d <= 64 and C >= 32:
         return 32, 32, block_d, 4, 2
     return 16, 32 if C >= 32 else 16, block_d, 4, 2
