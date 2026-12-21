@@ -73,16 +73,15 @@ def _fmt_rhs(val):
 
 
 def _fits_budget_text(prompt, plan, answer, tok=None):
-    """Enforce total, thought, and generated-reply token budgets for both training and RLVR."""
+    """Enforce total, thought, and generated-reply token budgets for both training and RLVR (D322: 4096 thought cap)."""
     if tok is not None:
         p_t = len(tok.enc(prompt))
         th_t = len(tok.enc(plan))
         a_t = len(tok.enc(answer))
         if len(tok):
-            return (p_t + th_t + a_t + 6) <= 440 and th_t <= 360 and (th_t + a_t + 4) <= 420
-        # Byte vocabulary: keep thought strictly below the harness's 512-byte max_think cap
-        return (p_t + th_t + a_t + 6) <= 1100 and th_t <= 460 and (th_t + a_t + 4) <= 520
-    return (len(prompt) + len(plan) + len(answer)) <= 1050 and len(plan) <= 450
+            return (p_t + th_t + a_t + 6) <= 4608 and th_t <= 4096 and (th_t + a_t + 4) <= 4608
+        return (p_t + th_t + a_t + 6) <= 4608 and th_t <= 4096 and (th_t + a_t + 4) <= 4608
+    return (len(prompt) + len(plan) + len(answer)) <= 16384 and len(plan) <= 12288
 
 
 def _fits_budget(w, prompt, plan, answer):

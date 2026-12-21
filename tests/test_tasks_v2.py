@@ -269,10 +269,7 @@ def test_v2_generation_vocabs_budgets_and_byte_harness():
                             t_i = tr.toks.index(THINK)
                             e_i = tr.toks.index(END, t_i + 1)
                             th_len = e_i - t_i - 1
-                            if len(tok):
-                                assert th_len <= 360 and len(tr.toks) <= 440, (vname, nm, th_len, len(tr.toks))
-                            else:
-                                assert th_len <= 460 and len(tr.toks) <= 1100, (vname, nm, th_len, len(tr.toks))
+                            assert th_len <= 4096 and len(tr.toks) <= 4608, (vname, nm, th_len, len(tr.toks))
                             assert all(m == 1 for m in tr.mask[t_i:e_i + 1])
                             assert all(m == 1 for m in tr.mask[e_i + 1:])
                             assert "--" not in tok.dec(tr.toks[t_i + 1:e_i])
@@ -280,12 +277,12 @@ def test_v2_generation_vocabs_budgets_and_byte_harness():
                     T.REACH = T.STEPS
                     T.SPLIT = "train"
 
-    # Byte-mode Knights / logic_puzzle harness replay (must stay strictly under max_think=512!)
+    # Byte-mode Knights / logic_puzzle harness replay (D322: default max_think=4096, max_gen=4608)
     for seed in range(60):
         prob = V2.sample_v2_problem(random.Random(seed), "logic_puzzle", stage2=True, held=(seed % 2 == 1), tok=BYTES)
         tb = BYTES.enc(prob["trace"])
-        assert len(tb) <= 460, (seed, len(tb))
-        st = Stream(MemFS(), {}, BYTES, max_gen=1024, max_think=512)
+        assert len(tb) <= 4096, (seed, len(tb))
+        st = Stream(MemFS(), {}, BYTES)
         st.user(prob["prompt"])
         while st.forced:
             st.next_token(0)

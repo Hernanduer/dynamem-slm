@@ -324,7 +324,7 @@ def eval_sheet_cases(model, dev, cases, sweeps=1, overlay=True, kind="kv"):
 
 
 @torch.no_grad()
-def eval_wiki_closed_loop(model, dev, cases, sweeps=1, overlay=True, max_think=128, max_gen=192):
+def eval_wiki_closed_loop(model, dev, cases, sweeps=1, overlay=True, max_think=4096, max_gen=4608):
     """Closed-loop multi-turn cleared-context `<load>` evaluation on held-out Wikipedia sections.
     Allows autonomous `<load>head<end>` and `<think>...<end>` sentence recall before emitting the final answer."""
     tok, C = model.tok, model.c.chunk

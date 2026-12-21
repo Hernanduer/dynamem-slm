@@ -623,7 +623,7 @@ def main():
                     cases = data[bk][fam]
                     streams = []
                     for it in cases:
-                        s = Stream(MemFS(), tok=m.tok, max_gen=128, max_think=96)
+                        s = Stream(MemFS(), tok=m.tok, max_gen=4608, max_think=4096)
                         s.user(it["prompt"])
                         streams.append(s)
                     st = m.init_state(len(streams), a.device)
