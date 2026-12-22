@@ -323,6 +323,7 @@ def configure_model(model, a, dev, compile_model=True):
         model.thin_ckpt = False
         model.coda_ckpt = False
         model.think_ckpt_p0 = False
+        model.beyond_cg_u_min = min(int(getattr(a, "batch_tokens", 0) or 0), 65536)
         model._SHEET_UNCKPT_TOKENS = 131072
         model._SHEET_CKPT_TOKENS = 65536
         model._SHEET_UNCKPT_SWEEPS = 4

@@ -500,6 +500,8 @@ class BeyondCGPool:
                 self.reset()
 
     def reset(self):
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         self.gen += 1
         self.buckets.clear()
         self.pool = torch.cuda.graph_pool_handle()
@@ -985,6 +987,7 @@ class _BeyondCGFn(torch.autograd.Function):
         ctx.pool_obj = pool_obj; ctx.bkt = bkt; ctx.K = K; ctx.S = S; ctx.gen = pool_obj.gen
         ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_kv = n_kv; ctx.n_mid = n_mid
         ctx.seg_id = seg_id; ctx.bag_bid = bag_bid; ctx.sets_bag_bid = sets_bag_bid; ctx.has_pk = has_pk
+        ctx.compact_req_grad = bool(has_pk and compact_flat.requires_grad)
         ctx.save_for_backward(
             on_all, back_all, ckpt_xk, ckpt_sk, ckpt_phk, ckpt_rows, ckpt_zv, ckpt_got,
             laid_flat, ck, sees, wi, wj, ww, weigh, widx,
@@ -1064,6 +1067,7 @@ class _BeyondCGFn(torch.autograd.Function):
             st_cur = [sb["xk"][:K], sb["sk"][:K], sb["phk"][:K], *(m[:K] for m in sb["midk"])]
             if use_uni:
                 g_bwd = bkt["g_bwd"]
+                cur_s = torch.cuda.current_stream(dev)
                 sb["laid_ptr"].fill_(laid_c.data_ptr())
                 sb["k_real"].fill_(K)
                 sb["own_col"][:K].copy_(own.to(torch.int64) * ctx.keys)
@@ -1088,6 +1092,9 @@ class _BeyondCGFn(torch.autograd.Function):
                     g_bwd.replay()
 
                     d_got_all[s].copy_(sb["d_got_mem"][:K].reshape(-1, dv))
+                laid_c.record_stream(cur_s)
+                if comp_c is not None:
+                    comp_c.record_stream(cur_s)
                 if ctx.has_pk:
                     own_c_i = own.to(idt)[:, None, None] * ctx.keys
                     zi_all = ckpt_rows.view(S, K, H, A) - own_c_i[None]
@@ -1172,7 +1179,7 @@ class _BeyondCGFn(torch.autograd.Function):
                 ))
                 smem._SHARED_REG.arm_cleanup(sbid_i, list.clear)
                 g_sets_bag_tok = compact_flat.new_zeros(())
-            elif ctx.has_pk and compact_flat.requires_grad:
+            elif ctx.has_pk and ctx.compact_req_grad:
                 with torch.enable_grad():
                     ctbl = compact_flat.detach().requires_grad_()
                     got_c = F.embedding_bag(set_rows_all.reshape(-1, A), ctbl, per_sample_weights=set_zv_all.reshape(-1, A), mode="sum")
@@ -1786,6 +1793,8 @@ class PreLoopBeyondCGPool:
                 self.reset()
 
     def reset(self):
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         self.gen += 1
         self._clear_kv_bids()
         self._clear_moe_bids()
@@ -1853,7 +1862,9 @@ class PreLoopBeyondCGPool:
 
     def _init_shared(self, sample, u_need: int):
         from . import rows_sdpa_kernel as rsk
-        u_cap = next((u for u in U_TIERS if u_need <= u), U_MAX)
+        u_min = int(getattr(self.m, "beyond_cg_u_min", 0) or 0)
+        u_target = max(u_need, u_min)
+        u_cap = next((u for u in U_TIERS if u_target <= u), U_MAX)
         sig = (
             sample["xk"].device, sample["xk"].dtype, sample["got_dt"],
             sample["hm_dt"], sample["zidx_dt"], sample["zval_dt"],
@@ -2459,6 +2470,7 @@ class _PreBeyondCGFn(torch.autograd.Function):
             st_cur = [sb["xk"][:K], sb["sk"][:K], sb["phk"][:K], *(m[:K] for m in sb["midk"])]
             if use_uni:
                 g_fwd = bkt["g_fwd"]
+                cur_s = torch.cuda.current_stream(dev)
                 sb["laid_ptr"].fill_(laid_c.data_ptr())
                 sb["k_real"].fill_(K)
                 sb["own_col"][:K].copy_(own.to(torch.int64) * keys)
@@ -2475,6 +2487,9 @@ class _PreBeyondCGFn(torch.autograd.Function):
                         [sb["new"][:K], sb["hk"][:K], sb["z_val"][:K], sb["got_mem"][:K], sb["sk_stop"][:K]],
                     )
                     ckpt_rows[s].copy_(sb["rows_tmp"][:K * H])
+                laid_c.record_stream(cur_s)
+                if comp_c is not None:
+                    comp_c.record_stream(cur_s)
             else:
                 bkt["ensure_split"]()
                 ga_fwd, gb_fwd = bkt["ga_fwd"], bkt["gb_fwd"]
@@ -2530,13 +2545,14 @@ class _PreBeyondCGFn(torch.autograd.Function):
         ctx.pool_obj = pool_obj; ctx.bkt = bkt; ctx.K = K; ctx.S = S; ctx.U = U; ctx.gen = pool_obj.gen
         ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_kv = n_kv; ctx.n_mid = n_mid
         ctx.seg_id = seg_id; ctx.bag_bid = bag_bid; ctx.sets_bag_bid = sets_bag_bid; ctx.has_pk = has_pk
+        ctx.compact_req_grad = bool(has_pk and compact_flat.requires_grad)
         ctx.kv_dt = kv_u_list[0].dtype
         ctx.save_for_backward(
             on_all, back_all, ckpt_xk, ckpt_sk, ckpt_phk, ckpt_rows, ckpt_zv, ckpt_got,
             laid_c, ck, sees, wi, wj, ww, back_2d,
             lift, xak, v0k, own,
             *ckpt_midk, *kv_u_list,
-            *([pk, pl_col, compact_flat] if has_pk else []),
+            *([pk, pl_col, comp_c] if has_pk else []),
         )
         return (xk_final, hs_out, stops_out, xks_out, counts_sum, sk_final, phk_final, *midk_final)
 
@@ -2613,6 +2629,7 @@ class _PreBeyondCGFn(torch.autograd.Function):
             st_cur = [sb["xk"][:K], sb["sk"][:K], sb["phk"][:K], *(m[:K] for m in sb["midk"])]
             if use_uni:
                 g_bwd = bkt["g_bwd"]
+                cur_s = torch.cuda.current_stream(dev)
                 sb["laid_ptr"].fill_(laid_c.data_ptr())
                 sb["k_real"].fill_(K)
                 sb["own_col"][:K].copy_(own.to(torch.int64) * ctx.keys)
@@ -2637,6 +2654,9 @@ class _PreBeyondCGFn(torch.autograd.Function):
                     g_bwd.replay()
 
                     d_got_all[s].copy_(sb["d_got_mem"][:K].reshape(-1, dv))
+                laid_c.record_stream(cur_s)
+                if comp_c is not None:
+                    comp_c.record_stream(cur_s)
                 if ctx.has_pk:
                     own_c_i = own.to(idt)[:, None, None] * ctx.keys
                     zi_all = ckpt_rows.view(S, K, H, A) - own_c_i[None]
@@ -2721,7 +2741,7 @@ class _PreBeyondCGFn(torch.autograd.Function):
                 ))
                 smem._SHARED_REG.arm_cleanup(sbid_i, list.clear)
                 g_sets_bag_tok = compact_flat.new_zeros(())
-            elif ctx.has_pk and compact_flat.requires_grad:
+            elif ctx.has_pk and ctx.compact_req_grad:
                 with torch.enable_grad():
                     ctbl = compact_flat.detach().requires_grad_()
                     got_c = F.embedding_bag(set_rows_all.reshape(-1, A), ctbl, per_sample_weights=set_zv_all.reshape(-1, A), mode="sum")
@@ -2941,6 +2961,7 @@ class _PreRowsTailCGFn(torch.autograd.Function):
 
             if use_uni:
                 g_fwd = bkt["g_fwd"]
+                cur_s = torch.cuda.current_stream(dev)
                 sb["laid_ptr"].fill_(laid_c.data_ptr())
                 sb["k_real"].fill_(K)
                 sb["own_col"][:K].copy_(own.to(torch.int64) * keys)
@@ -2966,6 +2987,9 @@ class _PreRowsTailCGFn(torch.autograd.Function):
                     hk_prev, stop_prev = hk_cur, stop_cur
                     if s < S - 1:
                         on_k = on_k & ~(stop_cur > cut_k)
+                laid_c.record_stream(cur_s)
+                if comp_c is not None:
+                    comp_c.record_stream(cur_s)
             else:
                 bkt["ensure_split"]()
                 ga_fwd, gb_fwd = bkt["ga_fwd"], bkt["gb_fwd"]
@@ -3026,6 +3050,7 @@ class _PreRowsTailCGFn(torch.autograd.Function):
         ctx.pool_obj = pool_obj; ctx.bkt = bkt; ctx.K = K; ctx.S = S; ctx.U = U; ctx.start_r = start_r
         ctx.gen = pool_obj.gen; ctx.keys = keys; ctx.dv = dv; ctx.n_loop = n_loop; ctx.n_mid = n_mid; ctx.n_wins = n_wins
         ctx.seg_id = seg_id; ctx.bag_bid = bag_bid; ctx.sets_bag_bid = sets_bag_bid; ctx.has_pk = has_pk
+        ctx.compact_req_grad = bool(has_pk and compact_flat.requires_grad)
         ctx.has_gd = gdk is not None
         ctx.l0_frozen = l0_frozen
         ctx.kv_dt = wins_rest[0].dtype if l0_frozen else kv0_all.dtype
@@ -3037,7 +3062,7 @@ class _PreRowsTailCGFn(torch.autograd.Function):
             *ckpt_midk, *wins_rest,
             *(() if l0_frozen else (kv0_all,)),
             *([gdk] if gdk is not None else []),
-            *([pk, pl_col, compact_flat] if has_pk else []),
+            *([pk, pl_col, comp_c] if has_pk else []),
         )
         return hs_out, stops_out, xks_out, on_all, counts_sum
 
@@ -3121,6 +3146,7 @@ class _PreRowsTailCGFn(torch.autograd.Function):
             st_cur = [sb["xk"][:K], sb["sk"][:K], sb["phk"][:K], *(m[:K] for m in sb["midk"])]
             if use_uni:
                 g_bwd = bkt["g_bwd"]
+                cur_s = torch.cuda.current_stream(dev)
                 sb["laid_ptr"].fill_(laid_c.data_ptr())
                 sb["k_real"].fill_(K)
                 sb["own_col"][:K].copy_(own.to(torch.int64) * ctx.keys)
@@ -3155,6 +3181,9 @@ class _PreRowsTailCGFn(torch.autograd.Function):
                     g_lifts[s].copy_(sb["d_lift"])
                     if not ctx.l0_frozen:
                         g_kv0_all[s].copy_(sb["dkv_u"][0][:, :U].transpose(0, 1))
+                laid_c.record_stream(cur_s)
+                if comp_c is not None:
+                    comp_c.record_stream(cur_s)
                 if ctx.has_pk:
                     own_c_i = own.to(idt)[:, None, None] * ctx.keys
                     zi_all = ckpt_rows.view(S, K, H, A) - own_c_i[None]
@@ -3249,7 +3278,7 @@ class _PreRowsTailCGFn(torch.autograd.Function):
                 ))
                 smem._SHARED_REG.arm_cleanup(sbid_i, list.clear)
                 g_sets_bag_tok = compact_flat.new_zeros(())
-            elif ctx.has_pk and compact_flat.requires_grad:
+            elif ctx.has_pk and ctx.compact_req_grad:
                 with torch.enable_grad():
                     ctbl = compact_flat.detach().requires_grad_()
                     got_c = F.embedding_bag(set_rows_all.reshape(-1, A), ctbl, per_sample_weights=set_zv_all.reshape(-1, A), mode="sum")

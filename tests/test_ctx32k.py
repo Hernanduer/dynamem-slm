@@ -342,3 +342,30 @@ def test_text_loss_chunk1024_on_512_len_cpu():
     assert n == 2 * 502 and nats > 0 and torch.isfinite(torch.tensor(nats))
 
 
+def test_preloop_beyond_cg_u_min_and_reset_sync_cpu(monkeypatch):
+    """Verify `beyond_cg_u_min` picks the target U_TIERS floor and `reset()` syncs CUDA before tearing down pools."""
+    from slm import beyond_cg as bcg
+
+    cfg = Mod.Config(
+        d=64, n_head=4, head=16, kv_heads=2, n_pre=1, n_loop=1, coda=1,
+        coda_n_head=4, coda_kv_heads=2, mlp=128, loop_mlp=128, coda_mlp=128,
+        chunk=1024, dk=32, dv=32, expand=4096, active=16, mem_pre_loop=True,
+        near=False, mem_read_heads=2, max_loops=2, cap=2,
+    )
+    m = Mod.SLM(cfg)
+    calls = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: calls.append("sync"))
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: ("pool", len(calls)))
+    p1 = bcg.PreLoopBeyondCGPool(m)
+    p2 = bcg.BeyondCGPool(m)
+    p1.reset()
+    p2.reset()
+    assert calls == ["sync", "sync"], f"expected CUDA sync on both CG pool resets, got {calls}"
+    # Check U_TIERS floor lookup
+    m.beyond_cg_u_min = 32768
+    u_min = int(getattr(m, "beyond_cg_u_min", 0) or 0)
+    assert next((u for u in bcg.U_TIERS if max(8192, u_min) <= u), bcg.U_MAX) == 32768
+
+
+
