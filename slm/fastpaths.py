@@ -46,8 +46,8 @@ class FastPathTrace:
                 if status == "fallback":
                     warns.append(f"beyond_pre_cg unexpected fallback ({info.get('reason', 'unknown')}) {info}")
 
-        # 2. Thin frozen shared KV expected on n_loop >= 3, thin_ckpt=True, one_back=True
-        if c.n_loop >= 3 and getattr(model, "thin_ckpt", False) and model.mem.one_back:
+        # 2. Thin frozen shared KV expected on n_loop >= 3, (thin_ckpt or thin_compact_kv), one_back=True
+        if c.n_loop >= 3 and (getattr(model, "thin_ckpt", False) or getattr(model, "thin_compact_kv", False)) and model.mem.one_back:
             for status, info in self.events.get("thin_frozen", ()):
                 if status == "fallback":
                     warns.append(f"thin_frozen unexpected fallback ({info.get('reason', 'unknown')}) {info}")
@@ -131,7 +131,7 @@ def describe_config(model) -> str:
         if (c.mem_pre_loop and not c.near and getattr(model, "beyond_cg", False))
         else ("BeyondCGPool" if (not c.mem_pre_loop and getattr(model, "beyond_cg", False)) else "off")
     )
-    thin_kv = "frozen_shared" if (c.n_loop >= 3 and getattr(model, "thin_ckpt", False) and model.mem.one_back) else "plain"
+    thin_kv = "frozen_shared" if (c.n_loop >= 3 and (getattr(model, "thin_ckpt", False) or getattr(model, "thin_compact_kv", False)) and model.mem.one_back) else "plain"
     return (
         f"fastpaths config: cg={cg_mode}, thin_kv={thin_kv}, "
         f"one_back={model.mem.one_back}, top_fp32={fp32_topk}"

@@ -359,6 +359,56 @@ def block_mask_2chunk_doc(doc_id: torch.Tensor, C: int):
 
 _VARLEN_ATTN = None
 _USE_VARLEN_DOC = True
+_USE_VARLEN_2SLOT = True
+
+
+@torch.library.custom_op("slm::varlen_two_slot_gather", mutates_args=())
+def _varlen_two_slot_gather_op(
+    x: torch.Tensor, k_idx: torch.Tensor, own: torch.Tensor, repeated: torch.Tensor, other_safe: torch.Tensor,
+) -> torch.Tensor:
+    return x.index_select(0, k_idx)
+
+
+@_varlen_two_slot_gather_op.register_fake
+def _(x, k_idx, own, repeated, other_safe):
+    return x.new_empty((k_idx.shape[0], *x.shape[1:]))
+
+
+def _varlen_two_slot_setup(ctx, inputs, output):
+    _, _, own, repeated, other_safe = inputs
+    ctx.save_for_backward(own, repeated, other_safe)
+
+
+def _varlen_two_slot_bwd(ctx, grad_out):
+    own, repeated, other_safe = ctx.saved_tensors
+    if not ctx.needs_input_grad[0]:
+        return None, None, None, None, None
+    g1 = grad_out.index_select(0, own)
+    g2 = grad_out.index_select(0, other_safe)
+    mask = repeated.view((-1,) + (1,) * (grad_out.ndim - 1))
+    if grad_out.dtype in (torch.bfloat16, torch.float16):
+        summed = (g1.float() + g2.float()).to(grad_out.dtype)
+    else:
+        summed = g1 + g2
+    dx = torch.where(mask, summed, g1)
+    return dx, None, None, None, None
+
+
+_varlen_two_slot_gather_op.register_autograd(_varlen_two_slot_bwd, setup_context=_varlen_two_slot_setup)
+
+
+def _varlen_two_slot_meta(starts: torch.Tensor, ends: torch.Tensor, same_prev: torch.Tensor, cu_k: torch.Tensor, total_tokens: int):
+    """Compute atomic-free 2-slot inverse gather metadata `(own, repeated, other_safe)` for varlen 2-chunk KV."""
+    dev = starts.device
+    q_lens = ends - starts
+    s = torch.repeat_interleave(torch.arange(starts.shape[0], dtype=torch.int64, device=dev), q_lens)
+    pos = torch.arange(total_tokens, dtype=torch.int64, device=dev)
+    offset = pos - starts[s]
+    cu_next = cu_k[s + 1].to(torch.int64)
+    own = cu_next - q_lens[s] + offset
+    repeated = F.pad(same_prev, (0, 1))[s + 1]
+    other_safe = torch.where(repeated, cu_next + offset, own)
+    return own, repeated, other_safe
 
 
 def _get_varlen_attn():
@@ -411,6 +461,11 @@ def varlen_mask_2chunk_doc(doc_id: torch.Tensor, C: int):
     torch._dynamo.maybe_mark_dynamic(k_idx, 0)
     torch._dynamo.maybe_mark_dynamic(doc_i32, 0)
     torch._dynamo.maybe_mark_dynamic(doc_i32, 1)
+    if _USE_VARLEN_2SLOT:
+        own, repeated, other_safe = _varlen_two_slot_meta(starts, ends, same_prev, cu_k, B * T)
+        for td in (own, repeated, other_safe):
+            torch._dynamo.maybe_mark_dynamic(td, 0)
+        return (cu_q, cu_k, k_idx, doc_i32, own, repeated, other_safe)
     return (cu_q, cu_k, k_idx, doc_i32)
 
 
@@ -678,6 +733,23 @@ class MoEMLP(nn.Module):
         return y.view(orig_shape)
 
 
+class _ExpandMsgReverseOrder(torch.autograd.Function):
+    """Expand `(N, d)` -> `(M, N, d)` with zero forward copy and exact reverse-block-order backward sum
+    `((parts[M-1] + parts[M-2]) + ...) + parts[0]`, matching sequential per-block `all_deltas(msg)` autograd."""
+
+    @staticmethod
+    def forward(ctx, msg: torch.Tensor, m: int) -> torch.Tensor:
+        return msg.unsqueeze(0).expand(m, -1, -1)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        m = grad_out.shape[0]
+        g = grad_out[m - 1]
+        for i in range(m - 2, -1, -1):
+            g = g + grad_out[i]
+        return g, None
+
+
 class SplitCondGates(nn.Module):
     """Inkling-style split low-rank cross-pass conditioning gates into Q, K, V, and MLP/MoE input.
     Applied only on loop passes r >= 1 from cross-pass state `sg_msg`.
@@ -749,6 +821,54 @@ class SplitCondGates(nn.Module):
         dqkv = self._cap(torch.bmm(hb, self.qkv_up.to(hb.dtype))).transpose(0, 1).reshape(*orig, self.q_dim + 2 * self.kv_dim)
         dm = self._cap(self.m_up(hm)).reshape(*orig, self.d)
         return dqkv, dm
+
+    @staticmethod
+    def batch_all_deltas(sgs: list["SplitCondGates"], msg: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Batch `all_deltas(msg)` across `M >= 2` homogeneous non-`mlp_only` `SplitCondGates` sharing `msg`,
+        collapsing `3*M` GEMMs into 3 BMMs (`kv_dim != d`) or `2*M` GEMMs into 2 BMMs (`kv_dim == d`)."""
+        m = len(sgs)
+        if m == 0:
+            return []
+        if m == 1:
+            return [sgs[0].all_deltas(msg)]
+        s0 = sgs[0]
+        orig = msg.shape[:-1]
+        d, r, ratio, q_dim, kv_dim = s0.d, s0.rank, s0.ratio, s0.q_dim, s0.kv_dim
+        x2 = msg.reshape(-1, d)
+        N = x2.shape[0]
+        x3 = _ExpandMsgReverseOrder.apply(x2, m)  # (M, N, d)
+        w_down = torch.stack([sg.down.weight.t() for sg in sgs], dim=0)  # (M, d, 4*r)
+        if w_down.dtype != x3.dtype and not torch.is_autocast_enabled(x3.device.type):
+            w_down = w_down.to(x3.dtype)
+        hu = F.silu(torch.bmm(x3, w_down))  # (M, N, 4*r)
+        if s0.up is not None:
+            if ratio == 1:
+                hb = hu.view(m, N, 4, r).transpose(1, 2).reshape(m * 4, N, r)
+            else:
+                hq, hk, hv, hm = hu.split(r, dim=-1)
+                hb = torch.stack((*((hq,) * ratio), hk, hv, hm), dim=1).reshape(m * (ratio + 3), N, r)
+            w_up = torch.cat([sg.up for sg in sgs], dim=0).to(hb.dtype)
+            out = s0._cap(torch.bmm(hb, w_up)).view(m, ratio + 3, N, d)
+            return [
+                (out[i, :-1].transpose(0, 1).reshape(*orig, q_dim + 2 * kv_dim), out[i, -1].reshape(*orig, d))
+                for i in range(m)
+            ]
+        if ratio == 1:
+            hb_qkv = hu.view(m, N, 4, r)[:, :, :3].transpose(1, 2).reshape(m * 3, N, r)
+            hm = hu[:, :, 3 * r:]
+        else:
+            hq, hk, hv, hm = hu.split(r, dim=-1)
+            hb_qkv = torch.stack((*((hq,) * ratio), hk, hv), dim=1).reshape(m * (ratio + 2), N, r)
+        w_qkv = torch.cat([sg.qkv_up for sg in sgs], dim=0).to(hb_qkv.dtype)
+        qkv_out = s0._cap(torch.bmm(hb_qkv, w_qkv)).view(m, ratio + 2, N, kv_dim)
+        w_m = torch.stack([sg.m_up.weight.t() for sg in sgs], dim=0)
+        if w_m.dtype != hm.dtype and not torch.is_autocast_enabled(hm.device.type):
+            w_m = w_m.to(hm.dtype)
+        m_out = s0._cap(torch.bmm(hm, w_m))
+        return [
+            (qkv_out[i].transpose(0, 1).reshape(*orig, q_dim + 2 * kv_dim), m_out[i].reshape(*orig, d))
+            for i in range(m)
+        ]
 
     def qkv_delta(self, msg: torch.Tensor) -> torch.Tensor:
         orig = msg.shape[:-1]
@@ -1052,7 +1172,7 @@ class Block(nn.Module):
             att = torch.cat((att, rest.unflatten(0, (B, n - 1)).transpose(1, 2)), 2)
         return att.flatten(2, 3)
 
-    def attn_thin_tail(self, x, cis, C, b, t, v0=None, thin_idx=None, sg_k=None, sg_qkv=None, kv0_lin=None, x0_sq=None, lift=None, bk_m=None, kv_lift=None, inv_rms=None):
+    def attn_thin_tail(self, x, cis, C, b, t, v0=None, thin_idx=None, sg_k=None, sg_qkv=None, kv0_lin=None, x0_sq=None, lift=None, bk_m=None, kv_lift=None, inv_rms=None, slot_map=None, kv0_shared=None, bijective_act=False):
         """Exact attention + residual for running rows (b, t) (K,).
         When `thin_idx = (at_i32, bounds_i32)` is given on CUDA (bf16/fp32), projects Q only on the K running
         rows and calls packed chunk-grouped 2-chunk causal GQA SDPA (`slm::thin_sdpa_fwd`) directly on
@@ -1099,6 +1219,9 @@ class Block(nn.Module):
                     gk=(self.gk if self.qk else None),
                     v0=(v0 if self.v_lam is not None else None),
                     v_lam=(self.v_lam if v0 is not None else None),
+                    slot_map=slot_map,
+                    kv0_shared=kv0_shared,
+                    bijective_act=bijective_act,
                 )
             else:
                 kv_lin = ((kv0_lin + kv_lift) * inv_rms.unsqueeze(-1).to(kv0_lin.dtype)).reshape(B * T, 2 * g * hd)
@@ -1149,6 +1272,7 @@ class Block(nn.Module):
                     v0=(v0 if self.v_lam is not None else None),
                     v_lam=(self.v_lam if v0 is not None else None),
                     sg_dkv=sg_dkv, b=b, t=t,
+                    slot_map=slot_map,
                 )
             else:
                 if sg_dkv is not None:
@@ -1189,7 +1313,7 @@ class Block(nn.Module):
             att_k = att_k * torch.sigmoid(self.agate(xn[b, t]))[..., None]
         return x[b, t] + self.proj(att_k.flatten(1))
 
-    def attn_thin_frozen_kv(self, xk, kv_base, cis, C, b, t, keep=None, v0=None, thin_idx=None, kv_prev=None, shared_kv=None, sg_msg=None, sg_qkv=None):
+    def attn_thin_frozen_kv(self, xk, kv_base, cis, C, b, t, keep=None, v0=None, thin_idx=None, kv_prev=None, shared_kv=None, sg_msg=None, sg_qkv=None, slot_map=None):
         """Exact `attn_thin_tail` for `loop[1:]` when stopped tokens' input (`mid[i-1]`) is frozen across passes:
         reuses `kv_base` (B, g, T, 2*hd), runs n1/qkv/qk_norm/RoPE/v_res ONLY on the K running tokens `(b, t)`,
         uses packed `slm::thin_sdpa_fwd` when `thin_idx` is supplied on CUDA (bf16/fp32), and returns `(out_k, kv_full)`
@@ -1219,7 +1343,7 @@ class Block(nn.Module):
             kv_k = torch.where(keep[:, None], kv_k, kv_base.transpose(1, 2)[b, t] if kv_prev is None else kv_prev)
         ts = _thin_sdpa_kernels() if thin_idx is not None else None
         if shared_kv is not None and kv_prev is not None and ts is not None and ts.can_triton_thin_sdpa(qk_q, kv_base, C):
-            att_k = ts.thin_sdpa_frozen_shared(qk_q, kv_base, kv_k, b, t, C, thin_idx[0], thin_idx[1], shared_kv)
+            att_k = ts.thin_sdpa_frozen_shared(qk_q, kv_base, kv_k, b, t, C, thin_idx[0], thin_idx[1], shared_kv, slot_map=slot_map)
             if self.agate is not None:
                 att_k = att_k * torch.sigmoid(self.agate(xn_k))[..., None]
             return xk + self.proj(att_k.flatten(1)), kv_k
@@ -1347,8 +1471,9 @@ class Block(nn.Module):
         `flex_attention` when a precomputed 2-chunk 8-tensor tuple `bm` (or 9-tensor `(bm..., doc_id)` tuple)
         is supplied inside `torch.compile` on CUDA bf16/fp16."""
         shared = self.g != self.h
-        if isinstance(bm, tuple) and len(bm) == 4:
-            cu_q, cu_k, k_idx, doc_id = bm
+        if isinstance(bm, tuple) and len(bm) in (4, 7):
+            cu_q, cu_k, k_idx, doc_id = bm[:4]
+            two_slot = bm[4:] if len(bm) == 7 else None
             vfn = _get_varlen_attn() if _USE_VARLEN_DOC else None
             if (vfn is not None and q.is_cuda and q.dtype in (torch.float16, torch.bfloat16)
                     and self.hd in (16, 32, 64, 128)
@@ -1356,8 +1481,15 @@ class Block(nn.Module):
                 B, H, T, HD = q.shape
                 G = k.shape[1]
                 qf = q.transpose(1, 2).reshape(B * T, H, HD).contiguous()
-                kf = k.transpose(1, 2).reshape(B * T, G, HD).index_select(0, k_idx)
-                vf = v.transpose(1, 2).reshape(B * T, G, HD).index_select(0, k_idx)
+                k_flat = k.transpose(1, 2).reshape(B * T, G, HD)
+                v_flat = v.transpose(1, 2).reshape(B * T, G, HD)
+                if two_slot is not None and _USE_VARLEN_2SLOT:
+                    own, repeated, other_safe = two_slot
+                    kf = _varlen_two_slot_gather_op(k_flat, k_idx, own, repeated, other_safe)
+                    vf = _varlen_two_slot_gather_op(v_flat, k_idx, own, repeated, other_safe)
+                else:
+                    kf = k_flat.index_select(0, k_idx)
+                    vf = v_flat.index_select(0, k_idx)
                 out = vfn(qf, kf, vf, cu_q, cu_k, C, min(T, 2 * C), window_size=(-1, 0), enable_gqa=shared)
                 return out.view(B, T, H, HD).transpose(1, 2)
             return self._sdpa_doc(q, k, v, C, doc_id)
@@ -1398,7 +1530,7 @@ class Block(nn.Module):
         v0: with `Config.v_res`, pre[0]'s grouped value vectors (B, g, T, hd) mixed into v.
         kv_frozen + on: with `Config.loop0_frozen_kv` on dense passes `r >= 1`, freezes stopped tokens' KV to `kv_frozen`."""
         if self.canon is not None:
-            doc_id = bm[3] if (isinstance(bm, tuple) and len(bm) == 4) else (bm[8] if (isinstance(bm, tuple) and len(bm) == 9) else None)
+            doc_id = bm[3] if (isinstance(bm, tuple) and len(bm) in (4, 7)) else (bm[8] if (isinstance(bm, tuple) and len(bm) == 9) else None)
             x = self._apply_canon(x, doc_id=doc_id)
         if self.sg is not None and sg_msg is not None and mlp:
             sg_qkv, sg_m = self.sg.all_deltas(sg_msg)

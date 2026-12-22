@@ -18,6 +18,42 @@ import torch
 import triton
 import triton.language as tl
 
+from .shared_bwd import BucketRegistry
+
+USE_SHARED_DKV0 = True
+_KV0_PACK_REG = BucketRegistry("slm.kv_pack_kernel.shared")
+_KV0_PACK_BUCKETS = _KV0_PACK_REG.buckets
+
+
+def _reset_kv0_slot(slot):
+    slot[0] = None
+
+
+class _SharedKV0(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, kv0_lin):
+        bid, drop, bid_t = _KV0_PACK_REG.alloc([None])
+        ctx.bid = bid
+        ctx._drop = drop
+        return kv0_lin.new_zeros(()), bid_t
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, _, __):
+        slot = _KV0_PACK_REG.get(ctx.bid)
+        if slot is None:
+            return None
+        dkv0 = slot[0]
+        _reset_kv0_slot(slot)
+        return dkv0
+
+
+def kv0_pack_shared(kv0_lin: torch.Tensor):
+    """Wrap frozen `kv0_lin (B, T, 2*g*hd)` for single-buffer per-backward `dkv0` accumulation -> `(token, bid)` or None."""
+    if not (USE_SHARED_DKV0 and torch.is_grad_enabled() and kv0_lin.requires_grad):
+        return None
+    return _SharedKV0.apply(kv0_lin)
+
 
 _CK_CACHE: dict[tuple, tuple] = {}
 _NUM_SMS: dict[int, int] = {}
@@ -627,6 +663,7 @@ def _kv_pack_factored_bwd_kernel(
     HAS_QK: tl.constexpr, HAS_VRES: tl.constexpr,
     NEED_KV0: tl.constexpr, NEED_LIFT: tl.constexpr, NEED_IRMS: tl.constexpr,
     NEED_ACT: tl.constexpr, NEED_GK: tl.constexpr, NEED_V0: tl.constexpr, NEED_VLAM: tl.constexpr,
+    ACCUM_KV0: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     g_offs = tl.arange(0, G)
@@ -724,7 +761,7 @@ def _kv_pack_factored_bwd_kernel(
                 tl.store(dak_base + odd[None, :], dko_raw.to(da_ty))
                 tl.store(dav_base + even[None, :], dve_raw.to(da_ty))
                 tl.store(dav_base + odd[None, :], dvo_raw.to(da_ty))
-            if NEED_KV0:
+            if NEED_KV0 and (not ACCUM_KV0):
                 dk0_base = DKV0_ptr + bt * s_dkv0_bt + g_offs[:, None] * s_dkv0_g
                 dv0_base_o = DKV0_ptr + bt * s_dkv0_bt + (G + g_offs[:, None]) * s_dkv0_g
                 tl.store(dk0_base + even[None, :], z_zero_kv0)
@@ -780,10 +817,19 @@ def _kv_pack_factored_bwd_kernel(
             if NEED_KV0:
                 dk0_base = DKV0_ptr + bt * s_dkv0_bt + g_offs[:, None] * s_dkv0_g
                 dv0_base_o = DKV0_ptr + bt * s_dkv0_bt + (G + g_offs[:, None]) * s_dkv0_g
-                tl.store(dk0_base + even[None, :], (dke_raw * ir).to(dk0_ty))
-                tl.store(dk0_base + odd[None, :], (dko_raw * ir).to(dk0_ty))
-                tl.store(dv0_base_o + even[None, :], (dve_raw * ir).to(dk0_ty))
-                tl.store(dv0_base_o + odd[None, :], (dvo_raw * ir).to(dk0_ty))
+                ke_p = (dke_raw * ir).to(dk0_ty)
+                ko_p = (dko_raw * ir).to(dk0_ty)
+                ve_p = (dve_raw * ir).to(dk0_ty)
+                vo_p = (dvo_raw * ir).to(dk0_ty)
+                if ACCUM_KV0:
+                    ke_p = (tl.load(dk0_base + even[None, :]).to(tl.float32) + ke_p.to(tl.float32)).to(dk0_ty)
+                    ko_p = (tl.load(dk0_base + odd[None, :]).to(tl.float32) + ko_p.to(tl.float32)).to(dk0_ty)
+                    ve_p = (tl.load(dv0_base_o + even[None, :]).to(tl.float32) + ve_p.to(tl.float32)).to(dk0_ty)
+                    vo_p = (tl.load(dv0_base_o + odd[None, :]).to(tl.float32) + vo_p.to(tl.float32)).to(dk0_ty)
+                tl.store(dk0_base + even[None, :], ke_p)
+                tl.store(dk0_base + odd[None, :], ko_p)
+                tl.store(dv0_base_o + even[None, :], ve_p)
+                tl.store(dv0_base_o + odd[None, :], vo_p)
             if NEED_LIFT:
                 dl_ke_acc = dl_ke_acc + dke_raw * ir
                 dl_ko_acc = dl_ko_acc + dko_raw * ir
@@ -812,7 +858,8 @@ def _kv_pack_factored_fwd_op(
     kv0_lin: torch.Tensor, kv_lift: torch.Tensor, inv_rms: torch.Tensor,
     kv_act: torch.Tensor, slot_map: torch.Tensor,
     cis: torch.Tensor, gk: torch.Tensor, v0: torch.Tensor, v_lam: torch.Tensor,
-    G: int, HD: int,
+    kv0_token: torch.Tensor, kv0_bid: torch.Tensor,
+    G: int, HD: int, bijective_act: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T = kv0_lin.shape[0], kv0_lin.shape[1]
     dev = kv0_lin.device
@@ -881,7 +928,7 @@ def _kv_pack_factored_fwd_op(
 
 
 @_kv_pack_factored_fwd_op.register_fake
-def _(kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, G, HD):
+def _(kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, kv0_token, kv0_bid, G, HD, bijective_act):
     B, T = kv0_lin.shape[0], kv0_lin.shape[1]
     has_qk = gk.numel() > 0
     return (
@@ -895,10 +942,11 @@ def _kv_pack_factored_bwd_op(
     dout: torch.Tensor, kv0_lin: torch.Tensor, kv_lift: torch.Tensor, inv_rms: torch.Tensor,
     kv_act: torch.Tensor, slot_map: torch.Tensor,
     cis: torch.Tensor, gk: torch.Tensor, v0: torch.Tensor, v_lam: torch.Tensor, rstd: torch.Tensor,
-    G: int, HD: int,
+    kv0_bid: torch.Tensor,
+    G: int, HD: int, bijective_act: bool,
     need_kv0: bool, need_lift: bool, need_irms: bool, need_act: bool,
-    need_gk: bool, need_v0: bool, need_vlam: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    need_gk: bool, need_v0: bool, need_vlam: bool, need_kv0_sh: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T = kv0_lin.shape[0], kv0_lin.shape[1]
     dev = kv0_lin.device
     has_qk = gk.numel() > 0
@@ -928,33 +976,59 @@ def _kv_pack_factored_bwd_op(
 
     N = B * T
     num_ctas = min(_num_sms(dev) * 4, max(1, (N + 15) // 16))
+    dtok = kv0_lin.new_zeros(())
 
-    dkv0 = torch.empty((B * T, 2 * G, HD), device=dev, dtype=kv0_lin.dtype) if need_kv0 else kv0_v.new_empty(1)
+    if N == 0:
+        return (
+            torch.empty(kv0_lin.shape, device=dev, dtype=kv0_lin.dtype) if need_kv0 else kv0_v.new_empty(1),
+            torch.zeros_like(kv_lift) if need_lift else kv_lift.new_empty(1),
+            torch.empty(inv_rms.shape, device=dev, dtype=inv_rms.dtype) if need_irms else torch.empty(1, device=dev, dtype=inv_rms.dtype),
+            torch.zeros_like(kv_act) if need_act else kv0_v.new_empty(1),
+            torch.zeros_like(gk) if (has_qk and need_gk) else gk.new_empty(1),
+            torch.empty((B, G, T, HD), device=dev, dtype=v0.dtype) if (has_vres and need_v0) else kv0_v.new_empty(1),
+            torch.zeros_like(v_lam) if (has_vres and need_vlam) else v_lam.new_empty(1),
+            dtok,
+        )
+
+    use_shared = bool(need_kv0_sh and kv0_bid.numel() > 0)
+    eff_need_kv0 = bool(need_kv0 or use_shared)
+    accum_kv0 = False
+    if use_shared:
+        bid_i = int(kv0_bid.item())
+        slot = _KV0_PACK_REG.require(bid_i)
+        _KV0_PACK_REG.arm_cleanup(bid_i, _reset_kv0_slot)
+        if slot[0] is None:
+            dkv0_buf = torch.empty(kv0_lin.shape, device=dev, dtype=kv0_lin.dtype)
+            slot[0] = dkv0_buf
+            accum_kv0 = False
+        else:
+            dkv0_buf = slot[0]
+            accum_kv0 = True
+        dkv0 = dkv0_buf.view(B * T, 2 * G, HD)
+    else:
+        dkv0 = torch.empty((B * T, 2 * G, HD), device=dev, dtype=kv0_lin.dtype) if need_kv0 else kv0_v.new_empty(1)
+
     dliftp = torch.empty((num_ctas, 2 * G * HD), device=dev, dtype=torch.float32) if need_lift else torch.empty(1, device=dev, dtype=torch.float32)
     dirms = torch.empty((B * T,), device=dev, dtype=inv_rms.dtype) if need_irms else torch.empty(1, device=dev, dtype=inv_rms.dtype)
-    dact = torch.zeros((kv_act.shape[0], 2 * G, HD), device=dev, dtype=kv_act.dtype) if need_act else kv0_v.new_empty(1)
+    if need_act:
+        dact = (
+            torch.empty((kv_act.shape[0], 2 * G, HD), device=dev, dtype=kv_act.dtype)
+            if bijective_act
+            else torch.zeros((kv_act.shape[0], 2 * G, HD), device=dev, dtype=kv_act.dtype)
+        )
+    else:
+        dact = kv0_v.new_empty(1)
     dgkp = torch.empty((num_ctas, HD), device=dev, dtype=torch.float32) if (has_qk and need_gk) else torch.empty(1, device=dev, dtype=torch.float32)
     dv0 = torch.empty((B, G, T, HD), device=dev, dtype=v0.dtype) if (has_vres and need_v0) else kv0_v.new_empty(1)
     dvlamp = torch.empty((num_ctas, G), device=dev, dtype=torch.float32) if (has_vres and need_vlam) else torch.empty(1, device=dev, dtype=torch.float32)
 
-    if N == 0:
-        return (
-            dkv0.view(kv0_lin.shape) if need_kv0 else dkv0,
-            torch.zeros_like(kv_lift) if need_lift else kv_lift.new_empty(1),
-            dirms.view(inv_rms.shape) if need_irms else dirms,
-            dact.view(kv_act.shape) if need_act else dact,
-            torch.zeros_like(gk) if (has_qk and need_gk) else gk.new_empty(1),
-            dv0,
-            torch.zeros_like(v_lam) if (has_vres and need_vlam) else v_lam.new_empty(1),
-        )
-
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     stream = torch.cuda.current_stream(dev).cuda_stream
     nw = 4 if (G * (HD // 2)) >= 128 else 2
-    s_dkv0_bt, s_dkv0_g = (dkv0.stride(0), dkv0.stride(1)) if need_kv0 else (0, 0)
+    s_dkv0_bt, s_dkv0_g = (dkv0.stride(0), dkv0.stride(1)) if eff_need_kv0 else (0, 0)
     s_dact_k, s_dact_g = (dact.stride(0), dact.stride(1)) if need_act else (0, 0)
     s_dv0_b, s_dv0_g, s_dv0_t = (dv0.stride(0), dv0.stride(1), dv0.stride(2)) if (has_vres and need_v0) else (0, 0, 0)
-    al = ((do_c.data_ptr() | kv0_v.data_ptr() | act_v.data_ptr() | cis_v.data_ptr()) & 15) == 0
+    al = ((do_c.data_ptr() | kv0_v.data_ptr() | act_v.data_ptr() | cis_v.data_ptr() | (dkv0.data_ptr() if eff_need_kv0 else 0)) & 15) == 0
     ssig = (
         _s_sig(do_c.stride(0)), _s_sig(do_c.stride(1)), _s_sig(do_c.stride(2)),
         _s_sig(kv0_v.stride(0)), _s_sig(kv0_v.stride(1)),
@@ -969,7 +1043,7 @@ def _kv_pack_factored_bwd_op(
         "kvpf_b", dev_idx, do_c.dtype, kv0_v.dtype, lift_c.dtype, irms_c.dtype, act_v.dtype, slot_c.dtype,
         cis_v.dtype, gk_c.dtype if has_qk else None, v0_c.dtype if has_vres else None,
         vlam_c.dtype if has_vres else None, al, ssig, G, HD,
-        has_qk, has_vres, need_kv0, need_lift, need_irms, need_act, need_gk, need_v0, need_vlam, nw,
+        has_qk, has_vres, eff_need_kv0, need_lift, need_irms, need_act, need_gk, need_v0, need_vlam, accum_kv0, nw,
     )
     args = (
         do_c, kv0_v, lift_c, irms_c, act_v, slot_c,
@@ -990,59 +1064,63 @@ def _kv_pack_factored_bwd_op(
         dict(
             G=G, HD=HD, HD2=HD // 2,
             HAS_QK=has_qk, HAS_VRES=has_vres,
-            NEED_KV0=need_kv0, NEED_LIFT=need_lift, NEED_IRMS=need_irms, NEED_ACT=need_act,
+            NEED_KV0=eff_need_kv0, NEED_LIFT=need_lift, NEED_IRMS=need_irms, NEED_ACT=need_act,
             NEED_GK=(has_qk and need_gk), NEED_V0=(has_vres and need_v0), NEED_VLAM=(has_vres and need_vlam),
-            num_warps=nw,
+            ACCUM_KV0=accum_kv0, num_warps=nw,
         ),
     )
     dlift = dliftp.sum(dim=0).to(kv_lift.dtype).view(kv_lift.shape) if need_lift else kv_lift.new_empty(1)
     dgk = dgkp.sum(dim=0).to(gk.dtype) if (has_qk and need_gk) else gk.new_empty(1)
     dvlam = dvlamp.sum(dim=0).to(v_lam.dtype) if (has_vres and need_vlam) else v_lam.new_empty(1)
     return (
-        dkv0.view(kv0_lin.shape) if need_kv0 else dkv0,
+        dkv0.view(kv0_lin.shape) if (need_kv0 and not use_shared) else kv0_v.new_empty(1),
         dlift,
         dirms.view(inv_rms.shape) if need_irms else dirms,
         dact.view(kv_act.shape) if need_act else dact,
         dgk,
         dv0,
         dvlam,
+        dtok,
     )
 
 
 @_kv_pack_factored_bwd_op.register_fake
-def _(dout, kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, rstd, G, HD,
-      need_kv0, need_lift, need_irms, need_act, need_gk, need_v0, need_vlam):
+def _(dout, kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, rstd, kv0_bid,
+      G, HD, bijective_act,
+      need_kv0, need_lift, need_irms, need_act, need_gk, need_v0, need_vlam, need_kv0_sh):
     B, T = kv0_lin.shape[0], kv0_lin.shape[1]
     has_qk = gk.numel() > 0
     has_vres = v0.numel() > 0 and v_lam.numel() > 0
     return (
-        torch.empty_like(kv0_lin) if need_kv0 else kv0_lin.new_empty(1),
+        torch.empty_like(kv0_lin) if (need_kv0 and not need_kv0_sh) else kv0_lin.new_empty(1),
         torch.empty_like(kv_lift) if need_lift else kv_lift.new_empty(1),
         torch.empty_like(inv_rms) if need_irms else inv_rms.new_empty(1),
         torch.empty_like(kv_act) if need_act else kv_act.new_empty(1),
         torch.empty_like(gk) if (has_qk and need_gk) else gk.new_empty(1),
         torch.empty((B, G, T, HD), device=v0.device, dtype=v0.dtype) if (has_vres and need_v0) else kv0_lin.new_empty(1),
         torch.empty_like(v_lam) if (has_vres and need_vlam) else v_lam.new_empty(1),
+        kv0_lin.new_empty(()),
     )
 
 
 def _kv_pack_factored_setup(ctx, inputs, output):
-    kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, G, HD = inputs
+    kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, kv0_token, kv0_bid, G, HD, bijective_act = inputs
     _, rstd = output
-    ctx.ghd = (G, HD)
-    ctx.save_for_backward(kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, rstd)
+    ctx.ghd = (G, HD, bijective_act)
+    ctx.save_for_backward(kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, rstd, kv0_bid)
 
 
 def _kv_pack_factored_autograd(ctx, grad_out, _grad_rstd):
-    kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, rstd = ctx.saved_tensors
-    G, HD = ctx.ghd
-    nkv0, nlift, nirms, nact, ngk, nv0, nvlam = (
+    kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, rstd, kv0_bid = ctx.saved_tensors
+    G, HD, bijective_act = ctx.ghd
+    nkv0, nlift, nirms, nact, ngk, nv0, nvlam, ntok = (
         ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2],
-        ctx.needs_input_grad[3], ctx.needs_input_grad[6], ctx.needs_input_grad[7], ctx.needs_input_grad[8],
+        ctx.needs_input_grad[3], ctx.needs_input_grad[6], ctx.needs_input_grad[7],
+        ctx.needs_input_grad[8], ctx.needs_input_grad[9],
     )
-    dkv0, dlift, dirms, dact, dgk, dv0, dvlam = _kv_pack_factored_bwd_op(
-        grad_out, kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, rstd,
-        G, HD, nkv0, nlift, nirms, nact, ngk, nv0, nvlam,
+    dkv0, dlift, dirms, dact, dgk, dv0, dvlam, dtok = _kv_pack_factored_bwd_op(
+        grad_out, kv0_lin, kv_lift, inv_rms, kv_act, slot_map, cis, gk, v0, v_lam, rstd, kv0_bid,
+        G, HD, bijective_act, nkv0, nlift, nirms, nact, ngk, nv0, nvlam, ntok,
     )
     return (
         dkv0 if nkv0 else None,
@@ -1053,7 +1131,8 @@ def _kv_pack_factored_autograd(ctx, grad_out, _grad_rstd):
         dgk if (ngk and gk.numel() > 0) else None,
         dv0 if (nv0 and v0.numel() > 0) else None,
         dvlam if (nvlam and v_lam.numel() > 0) else None,
-        None, None,
+        dtok if ntok else None,
+        None, None, None, None,
     )
 
 
@@ -1067,6 +1146,8 @@ def kv_rope_vres_pack_factored(
     gk: torch.Tensor | None = None,
     v0: torch.Tensor | None = None, v_lam: torch.Tensor | None = None,
     slot_map: torch.Tensor | None = None,
+    kv0_shared=None,
+    bijective_act: bool = False,
 ) -> torch.Tensor:
     """Single-pass fused Triton factored loop[0] KV pack: computes `(kv0_lin + kv_lift) * inv_rms` for stopped
     rows and substitutes `kv_act` on active rows `(b, t)` directly into QK-RMSNorm + RoPE + v_res -> `(B, g, T, 2*hd)`."""
@@ -1084,5 +1165,15 @@ def kv_rope_vres_pack_factored(
     sl_t = slot_map.reshape(-1)
     if sl_t.dtype != torch.int32:
         sl_t = sl_t.to(torch.int32)
-    out, _ = _kv_pack_factored_fwd_op(kv0_3d, kv_lift, irms_2d, kv_act, sl_t, cis, gk_t, v0_t, vlam_t, int(g), int(hd))
+    if kv0_shared is not None:
+        kv0_token, kv0_bid = kv0_shared
+        kv0_in = kv0_3d.detach()
+    else:
+        kv0_token = kv0_lin.new_empty(())
+        kv0_bid = torch.empty(0, dtype=torch.int64, device="cpu")
+        kv0_in = kv0_3d
+    out, _ = _kv_pack_factored_fwd_op(
+        kv0_in, kv_lift, irms_2d, kv_act, sl_t, cis, gk_t, v0_t, vlam_t,
+        kv0_token, kv0_bid, int(g), int(hd), bool(bijective_act),
+    )
     return out

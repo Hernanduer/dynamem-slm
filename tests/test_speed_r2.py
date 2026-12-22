@@ -76,7 +76,7 @@ def test_varlen_2chunk_doc_exact_parity_and_zero_recompile():
         cis = rope(0, T, 32, dev)
         bm_eager = (None,) * 8 + (doc,)
         bm_var = varlen_mask_2chunk_doc(doc, 128)
-        assert len(bm_var) == 4
+        assert len(bm_var) in (4, 7)
         go = torch.randn_like(x_r)
         blk_ref.zero_grad(set_to_none=True)
         blk_var.zero_grad(set_to_none=True)
