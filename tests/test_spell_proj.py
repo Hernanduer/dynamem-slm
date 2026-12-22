@@ -44,30 +44,37 @@ def _mini_cfg(tok, spell_dim=0, spell_out=False, untied_vocab=True, id_dim=16):
     )
 
 
-def test_exact_a6_param_counts_and_optimizer_routing():
+def test_exact_a7_param_counts_and_optimizer_routing():
+    from slm.layers import MoEMLP
     tok_path = Path(__file__).resolve().parents[1] / "runs/diag/words/unigram24k-mix18.json"
     if not tok_path.exists():
         pytest.skip("unigram24k-mix18.json not present")
     tok = Vocab.load_file(tok_path, use_cpp=False)
     cfg_path = str(Path(__file__).resolve().parents[1] / "configs/train.json")
 
-    a0 = tr.parse_args(["--config", cfg_path])
+    a0 = tr.parse_args(["--config", cfg_path, "--spell-dim", "0", "--no-spell-out"])
     c0 = tr.build_config(a0, tok)
     m0 = SLM(c0)
 
-    a1 = tr.parse_args(["--config", cfg_path, "--spell-dim", "128"])
+    a1 = tr.parse_args(["--config", cfg_path, "--spell-dim", "128", "--no-spell-out"])
     c1 = tr.build_config(a1, tok)
     m1 = SLM(c1)
 
-    a2 = tr.parse_args(["--config", cfg_path, "--spell-dim", "128", "--spell-out"])
+    a2 = tr.parse_args(["--config", cfg_path])
     c2 = tr.build_config(a2, tok)
     m2 = SLM(c2)
 
+    assert c2.n_head == 8 and c2.head == 128 and c2.kv_heads == 2
+    assert c2.coda_n_head == 8 and c2.coda_kv_heads == 4
+    assert c2.spell_dim == 128 and c2.spell_out is True
     assert m1.n_params() - m0.n_params() == 94_561
-    assert m2.n_params() - m0.n_params() == 166_242
-    assert m0.n_params() == 38_577_024
-    assert m1.n_params() == 38_671_585
-    assert m2.n_params() == 38_743_266
+    assert m2.n_params() - m0.n_params() == 252_258
+    assert m0.n_params() == 56_630_258
+    assert m1.n_params() == 56_724_819
+    assert m2.n_params() == 56_882_516
+    inact = sum((getattr(mod, "total_experts", mod.n_experts) - mod.top_k) * 2 * mod.d * mod.expert_dim
+                for mod in m2.modules() if isinstance(mod, MoEMLP))
+    assert m2.n_params() - inact == 28_570_964
 
     # All spell.* parameters must go to AdamW (never Muon)
     _, opt_names, _, _ = tr.build_optimizer(m2, a2, "cpu")
