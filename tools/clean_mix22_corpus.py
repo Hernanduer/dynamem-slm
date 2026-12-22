@@ -33,7 +33,9 @@ from tools.gen_spelling import generate_dataset, is_held_word  # noqa: E402
 
 SEP = "<|endoftext|>"
 VOCAB_PT = Path("/home/lucas/agents/slm/runs/colab/mix21-e325-a7-anneal-v2/s2c/swa/vocab.pt")
-SPELLING_HELD = DATA_ROOT / "mix19/held/spelling_cot-held.jsonl"
+SPELLING_HELD = DATA_ROOT / "mix22/held/spelling_cot-held.jsonl"
+if not SPELLING_HELD.exists():
+    SPELLING_HELD = DATA_ROOT / "mix19/held/spelling_cot-held.jsonl"
 MIX22_TRAIN = DATA_ROOT / "mix22/train"
 MIX_DIR = DATA_ROOT / "mix"
 

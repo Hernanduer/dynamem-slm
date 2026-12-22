@@ -16,7 +16,7 @@ from slm.tok import BYTES, EOT, PAD, Vocab
 
 REPO = Path(__file__).resolve().parents[1]
 UNIGRAM = REPO / "runs/diag/words/unigram24k-mix18.json"
-MIX21_TRAIN = REPO / "data/mix/mix21-train.json"
+MIX22_TRAIN = REPO / "data/mix/mix22-train.json"
 
 
 def _tok():

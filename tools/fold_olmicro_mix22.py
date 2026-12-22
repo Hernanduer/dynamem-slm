@@ -151,7 +151,7 @@ def build_d105_filters() -> tuple[set[int], set[int]]:
     v_adult = MIX_DIR / "mix17-valid.txt"
     if v_adult.exists():
         held_paths.append(v_adult)
-    for hd in (DATA_ROOT / "mix17/held", DATA_ROOT / "mix19/held", DATA_ROOT / "mix20/held"):
+    for hd in (DATA_ROOT / "mix22/held", DATA_ROOT / "mix17/held", DATA_ROOT / "mix19/held", DATA_ROOT / "mix20/held"):
         if hd.exists():
             held_paths.extend(sorted(p for p in hd.iterdir() if p.is_file() and p.suffix in (".txt", ".jsonl")))
     for p in held_paths:
