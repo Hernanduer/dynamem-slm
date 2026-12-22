@@ -289,6 +289,10 @@ class DataStudio:
         self._tasks = T
         # Prefer active 24k Unigram vocab from latest checkpoint, fallback to 16k endings vocab
         vocab_candidates = [
+            self.repo_root / "runs/colab/mix22-e328-4kv-ctx32k-60k/s2c/swa/vocab.pt",
+            self.repo_root / "runs/colab/mix22-e328-4kv-ctx32k-60k/s12a/vocab.pt",
+            self.repo_root / "runs/colab/mix21-e325-a7-anneal-v2/s2c/swa/vocab.pt",
+            self.repo_root / "runs/colab/mix21-e323-a7-8x768-80k/s2c/swa/vocab.pt",
             self.repo_root / "runs/colab/mix20-e311-bundle-v2-80k/s2c/swa/vocab.pt",
             self.repo_root / "runs/local/mix18b-e302-tasks-v2-n569-13k-anneal/s2c/swa/vocab.pt",
             self.repo_root / "runs/local/mix18b-e303-rlvr-e302/vocab.pt",
@@ -394,7 +398,7 @@ class DataStudio:
         self._wiki_sheets_loaded = True
         try:
             from slm.stories import Corpus, WikiSheets
-            for name in ("mix20-train.json", "mix19-train.json", "mix18-train.json", "mix17-train.json"):
+            for name in ("mix22-train.json", "mix21-train.json", "mix20-train.json", "mix19-train.json", "mix18-train.json", "mix17-train.json"):
                 p = self.mix_root / name
                 if p.exists():
                     self._wiki_sheets = WikiSheets.from_corpus(Corpus(str(p)), self._tok)
@@ -1100,26 +1104,32 @@ class DataStudio:
                 })
             except Exception:
                 continue
-        # Pin mix21-train.json first, then mix20, then older mixes
+        # Pin mix22-train.json first, then mix22 anneals, then older mixes
         def _mix_rank(item: dict) -> tuple[int, str]:
             nm = item["name"]
-            if nm == "mix21-train.json":
+            if nm == "mix22-train.json":
                 return (0, nm)
-            if nm.startswith("mix21"):
+            if nm == "mix22-longctx-anneal.json":
                 return (1, nm)
-            if nm == "mix20-train.json":
+            if nm.startswith("mix22"):
                 return (2, nm)
-            if nm == "mix20-anneal.json":
+            if nm == "mix21-train.json":
                 return (3, nm)
-            if nm.startswith("mix20"):
+            if nm.startswith("mix21"):
                 return (4, nm)
-            if nm.startswith("mix19"):
+            if nm == "mix20-train.json":
                 return (5, nm)
-            if nm == "mix18b-anneal.json":
+            if nm == "mix20-anneal.json":
                 return (6, nm)
-            if nm.startswith("mix18b"):
+            if nm.startswith("mix20"):
                 return (7, nm)
-            return (8, nm)
+            if nm.startswith("mix19"):
+                return (8, nm)
+            if nm == "mix18b-anneal.json":
+                return (9, nm)
+            if nm.startswith("mix18b"):
+                return (10, nm)
+            return (11, nm)
         out.sort(key=_mix_rank)
         return out
 
