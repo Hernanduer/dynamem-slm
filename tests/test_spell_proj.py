@@ -64,17 +64,17 @@ def test_exact_a7_param_counts_and_optimizer_routing():
     c2 = tr.build_config(a2, tok)
     m2 = SLM(c2)
 
-    assert c2.n_head == 8 and c2.head == 128 and c2.kv_heads == 2
+    assert c2.n_head == 8 and c2.head == 128 and c2.kv_heads == 4
     assert c2.coda_n_head == 8 and c2.coda_kv_heads == 4
     assert c2.spell_dim == 128 and c2.spell_out is True
     assert m1.n_params() - m0.n_params() == 94_561
     assert m2.n_params() - m0.n_params() == 252_258
-    assert m0.n_params() == 56_630_258
-    assert m1.n_params() == 56_724_819
-    assert m2.n_params() == 56_882_516
+    assert m0.n_params() == 57_908_220
+    assert m1.n_params() == 58_002_781
+    assert m2.n_params() == 58_160_478
     inact = sum((getattr(mod, "total_experts", mod.n_experts) - mod.top_k) * 2 * mod.d * mod.expert_dim
                 for mod in m2.modules() if isinstance(mod, MoEMLP))
-    assert m2.n_params() - inact == 28_570_964
+    assert m2.n_params() - inact == 29_848_926
 
     # All spell.* parameters must go to AdamW (never Muon)
     _, opt_names, _, _ = tr.build_optimizer(m2, a2, "cpu")

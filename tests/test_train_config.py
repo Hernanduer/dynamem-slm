@@ -19,7 +19,7 @@ def test_canonical_train_json_loads_cleanly():
     for k, v in expected.items():
         assert got[k] == v, f"config key {k!r}: expected {v!r}, got {got[k]!r}"
     assert a.steps == 10000 and a.seed == 3070
-    assert a.n_head == 8 and a.head == 128 and a.kv_heads == 2
+    assert a.n_head == 8 and a.head == 128 and a.kv_heads == 4
     assert a.coda_n_head == 8 and a.coda_kv_heads == 4
 
 

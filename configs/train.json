@@ -1,6 +1,6 @@
 {
-  "_comment": "Canonical training baseline for slm (A7 a2_coda4kv: 8Q/2KV@128 pre+loop + 8Q/4KV@128 coda, d_out=768+out_bias, dv=256, lex_eta_min=0.25, retro_write_cost=0.02, all-block MoE 8x768@top2+768sh, D320 spell_dim=128+spell_out, SplitCondGates r=64, NorMuon, doc_mask, BlockAttnRes, sparse_coda [56,882,516 base / 28,570,964 active] @ 2x24,576 local or Colab). Override per-experiment knobs on the CLI.",
-  "stories": "data/mix/mix21-train.json",
+  "_comment": "Canonical training baseline for slm (A7 full_4kv: complete 8Q/4KV@128 pre+loop+coda, d_out=768+out_bias, dv=256, lex_eta_min=0.25, retro_write_cost=0.02, all-block MoE 8x768@top2+768sh, D320 spell_dim=128+spell_out, SplitCondGates r=64, NorMuon, doc_mask, BlockAttnRes, sparse_coda, speed-r3 [58,160,478 base / 29,848,926 active] on mix22). Stack configs/train_ctx32k.json for 32k context.",
+  "stories": "data/mix/mix22-train.json",
   "stories_eval": "data/mix/mix17-valid.txt",
   "unigram": "runs/diag/words/unigram24k-mix18.json",
   "held": "",
@@ -25,7 +25,7 @@
   "dw": 384,
   "n_head": 8,
   "head": 128,
-  "kv_heads": 2,
+  "kv_heads": 4,
   "n_pre": 3,
   "n_loop": 3,
   "coda": 3,

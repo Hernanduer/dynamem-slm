@@ -1,18 +1,22 @@
 """Targeted regression tests for every mix22 fix on `exp/ctx32k` (E325 low-score audit + N627/N629).
 
 Covers:
-  1. StepGame (`t_grid_steps`): hops 6..10 DFS backtracking, visited-node cycle escape, wide (-8..+8)
-     coordinates in `<think>`, and untouched `SPLIT == "held"` determinism.
-  2. MCTest (`t_story_pick` & `_mc_check_options`): all-options verification with 0 self-contradictions
+  1. Spatial reasoning (`t_grid_steps`, D326): zero `"Goal:"`/`x=` DSL, diverse plain-English styles,
+     hops 6..12 DFS backtracking, visited-node cycle escape, wide (-8..+8) offsets, `T4_ROOMS` entity mode,
+     direct & inverse entity-lookup, alignment/farther queries, and untouched `SPLIT == "held"` determinism.
+  2. World tracking (`t_world_track`, D326): Mode A prior-state room history, transfer argument roles,
+     holder/inventory queries, Mode B prior-container / pre-clear / initial-contents / count queries,
+     varied natural plain-English `<think>` (0% `audit_think_quality` flags), and `SPLIT == "held"` cleanliness.
+  3. MCTest (`t_story_pick` & `_mc_check_options`): all-options verification with 0 self-contradictions
      and valid pointer alignment.
-  3. ProofWriter (`t_rules_branch`): OWA `"true / false / unknown"` prompts/answers in both verb/animal
+  4. ProofWriter (`t_rules_branch`): OWA `"true / false / unknown"` prompts/answers in both verb/animal
      and adj/prop branches + 1-to-1 think-to-answer match on `"it does not say"`.
-  4. CLUTRR anti-bogus-`<load>` (`sheet_loads` + `t_rel_compose`): zero `"to find bridge entity"` leak,
+  5. CLUTRR anti-bogus-`<load>` (`sheet_loads` + `t_rel_compose`): zero `"to find bridge entity"` leak,
      explicit closed-book HotpotQA bridge framing, in-context no-load story turns, and in-story CLUTRR `<think>`.
-  5. `think_probe` recovery (`t_think` Mode D + `gen_turn0_miss_stop_conv`): imperative novel-slug missing-set
+  6. `think_probe` recovery (`t_think` Mode D + `gen_turn0_miss_stop_conv`): imperative novel-slug missing-set
      refusal (D105-clean, never `"zorp"`) and open-ended prose turn before coherence pushback.
-  6. `saturation_probe.py`: matched-cap (`max_loops_cap=orig_loops`) AND full-cap overlay comparison.
-  7. `tools/gen_spelling.py`: multi-piece compositional training words strictly disjoint from held split.
+  7. `saturation_probe.py`: matched-cap (`max_loops_cap=orig_loops`) AND full-cap overlay comparison.
+  8. `tools/gen_spelling.py`: multi-piece compositional training words strictly disjoint from held split.
 """
 from __future__ import annotations
 
@@ -79,36 +83,143 @@ def _extract_think_and_reply(turn, tok):
 
 
 def test_stepgame_long_backtrack_cycle_escape_and_wide_coords():
+    from slm.rlvr_think import _check_grid_steps, audit_think_quality
+
     tok = _make_vocab()
     saw_long_bt = False
     saw_cycle_skip = False
     saw_wide_coord = False
-    for seed in range(1, 220):
-        _, turn, _ = _sample_turn(T.t_grid_steps, tok, seed, training=True, split="train", reach=36, left=1800)
-        thinks, _ = _extract_think_and_reply(turn, tok)
+    saw_room = False
+    saw_ent_dir = False
+    saw_ent_inv = False
+    saw_same_rc = False
+    saw_farther = False
+    open_styles = set()
+    wide_markers = (
+        "(5,", "(-5,", "(6,", "(-6,", ", 5)", ", -5)", ", 6)", ", -6)",
+        " 5 left", " 5 right", " 5 up", " 5 down", " 5 east", " 5 west", " 5 north", " 5 south",
+        " 6 left", " 6 right", " 6 up", " 6 down", " 6 east", " 6 west", " 6 north", " 6 south",
+    )
+    for seed in range(1, 320):
+        prompt, turn, _ = _sample_turn(T.t_grid_steps, tok, seed, training=True, split="train", reach=36, left=1800)
+        thinks, ans = _extract_think_and_reply(turn, tok)
+        assert _check_grid_steps(ans, ans), f"grid_steps verifier rejected own gold={ans!r} on seed={seed}"
+        assert not _check_grid_steps("", ans)
+        pl = prompt.lower()
+        q_tail = pl.split(".")[-1].strip()
+        if any(f"the {rm}" in pl for rm in T.T4_ROOMS):
+            saw_room = True
+        if ("same row" in q_tail) or ("same column" in q_tail) or ("horizontal row" in q_tail):
+            saw_same_rc = True
+        if "farther" in q_tail:
+            saw_farther = True
+        if any(q_tail.endswith(suf) for suf in (" of?", " of", " above?", " below?")) and any(
+            kw in q_tail for kw in ("what is ", "who is ", "which room is ")
+        ):
+            saw_ent_inv = True
+        elif any(kw in q_tail for kw in ("if you move ", "lies to the ", "sits above ", "sits below ", "is north of ", "is south of ", "is east of ", "is west of ", "is left of ", "is right of ")):
+            saw_ent_dir = True
         if not thinks:
             continue
         th = thinks[0]
-        hops_seen = th.count(" To ")
-        if hops_seen >= 6 and "Dead end at " in th and "; back to " in th:
+        # Zero rigid DSL syntax (`Goal:` or `x=`/`y=`)
+        assert "Goal:" not in th, f"DSL leaked into t_grid_steps <think>: {th!r}"
+        assert "x=" not in th and "y=" not in th, f"Code-style coordinate DSL leaked: {th!r}"
+        aud = audit_think_quality(thinks, prompt, ans, kind="grid_steps")
+        assert not aud["dsl"] and not aud["contra"] and not aud["ungrounded"], f"Bad grid_steps audit: {aud} | {th!r}"
+        for st_idx, prefixes in enumerate((
+            ("Let's trace from ", "Tracing from ", "Following the steps from "),
+            ("To find where ", "Let's check where "),
+            ("To locate ", "Finding "),
+            ("Walking from ", "Stepping from "),
+        )):
+            if th.startswith(prefixes):
+                open_styles.add(st_idx)
+        n_sents = len([s for s in th.split(".") if s.strip()])
+        if n_sents >= 8 and any(m in th for m in ("is a dead end", "leads nowhere", "stops at ", "No further link from ", "hits a dead end")):
             saw_long_bt = True
-        if "Skip " in th and "(already visited)." in th:
+        if "already visited" in th:
             saw_cycle_skip = True
-        # Wide coordinate: any coordinate magnitude >= 5 (impossible under old 1..9 clamp!)
-        for m in ("(5,", "(-5,", "(6,", "(-6,", ", 5)", ", -5)", ", 6)", ", -6)"):
-            if m in th:
-                saw_wide_coord = True
-        if saw_long_bt and saw_cycle_skip and saw_wide_coord:
-            break
+        if any(m in th for m in wide_markers):
+            saw_wide_coord = True
+    assert len(open_styles) >= 3, f"Expected >= 3 diverse plain-English styles in t_grid_steps, got {open_styles}"
     assert saw_long_bt, "Expected hops >= 6 dead-end DFS backtrack in t_grid_steps <think>"
     assert saw_cycle_skip, "Expected visited-node cycle escape in t_grid_steps <think>"
-    assert saw_wide_coord, "Expected relative coordinates outside -4..+4 in long t_grid_steps <think>"
+    assert saw_wide_coord, "Expected relative offsets outside -4..+4 in long t_grid_steps <think>"
+    assert saw_room, "Expected T4_ROOMS entity mode in t_grid_steps"
+    assert saw_ent_dir and saw_ent_inv, "Expected both direct and inverse entity-lookup questions in t_grid_steps"
+    assert saw_same_rc and saw_farther, "Expected same-row/column and farther-direction questions in t_grid_steps"
 
     # Held split must never emit training-only <think>
     for seed in range(1, 20):
         _, turn, _ = _sample_turn(T.t_grid_steps, tok, seed, training=False, split="held", reach=36, left=1400)
         thinks, _ = _extract_think_and_reply(turn, tok)
         assert not thinks, "Held split t_grid_steps must not emit <think>"
+
+
+def test_world_track_prior_states_roles_and_natural_think():
+    from slm.rlvr_think import _make_world_track_checker, audit_think_quality
+
+    tok = _make_vocab()
+    seen = {
+        "prior_obj": False, "prior_ppl": False,
+        "tr_giver": False, "tr_recip": False, "tr_item": False,
+        "holder": False, "no_one": False, "inv_count": False, "inv_list": False,
+        "pb_prev": False, "pb_clear": False, "pb_init": False, "box_count": False,
+    }
+    bad_audits = []
+    for seed in range(1, 520):
+        prompt, turn, _ = _sample_turn(T.t_world_track, tok, seed, training=True, split="train", reach=36, left=1800)
+        thinks, ans = _extract_think_and_reply(turn, tok)
+        chk = _make_world_track_checker(prompt, ans)
+        assert chk(ans, thinks), f"world_track verifier rejected own gold={ans!r} on prompt={prompt[-140:]!r}"
+        assert not chk("", thinks), "world_track verifier accepted empty string"
+        assert not chk("I'm sorry, I'm not sure what you're asking.", thinks), "world_track verifier accepted refusal"
+        if thinks:
+            aud = audit_think_quality(thinks, prompt, ans, kind="world_track")
+            if not aud["clean"]:
+                bad_audits.append((seed, aud, thinks[0]))
+        ql = prompt.split(".")[-1].strip().lower()
+        if "before the " in ql and ("where was the " in ql or "which room was the " in ql or "where had the " in ql or "where was the " in ql):
+            seen["prior_obj"] = True
+        elif "before " in ql and ans.startswith("in the "):
+            seen["prior_ppl"] = True
+        if any(k in ql for k in ("who gave", "who handed", "who passed")):
+            seen["tr_giver"] = True
+        if any(k in ql for k in ("who received", "give the ", "pass the ")) and "who " in ql:
+            seen["tr_recip"] = True
+        if any(k in ql for k in ("what did ", "which object did ")):
+            seen["tr_item"] = True
+        if any(k in ql for k in ("who has the ", "who is carrying the ", "who is holding the ")):
+            if ans == "no one":
+                seen["no_one"] = True
+            else:
+                seen["holder"] = True
+        if "how many objects" in ql or "how many things does" in ql:
+            if "hold now" in ql:
+                seen["box_count"] = True
+            else:
+                seen["inv_count"] = True
+        if "how many items are inside" in ql:
+            seen["box_count"] = True
+        if "carrying now" in ql or "have right now" in ql:
+            seen["inv_list"] = True
+        if "right before it was moved to" in ql or ("before " in ql and "which " in ql and not ans.startswith("in the ")):
+            seen["pb_prev"] = True
+        if "before it was emptied" in ql or "was cleared, what did it hold" in ql:
+            seen["pb_clear"] = True
+        if "at the start" in ql or "hold initially" in ql or "before any changes" in ql:
+            seen["pb_init"] = True
+
+    assert not bad_audits, f"world_track had {len(bad_audits)} audit failures, first={bad_audits[:2]}"
+    missing = [k for k, v in seen.items() if not v]
+    assert not missing, f"Missing D326 world_track subtypes across 520 seeds: {missing}"
+
+    # Held split must never emit training-only <think>
+    for seed in range(1, 20):
+        _, turn, _ = _sample_turn(T.t_world_track, tok, seed, training=False, split="held", reach=36, left=1400)
+        thinks, _ = _extract_think_and_reply(turn, tok)
+        assert not thinks, "Held split t_world_track must not emit <think>"
 
 
 def test_mctest_all_options_check_no_contradiction():

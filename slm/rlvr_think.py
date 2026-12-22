@@ -479,10 +479,34 @@ def _check_grid_steps(ans, gold):
     g = gold.strip().lower()
     if g in ("yes", "no"):
         return _named_labels(ans, {"yes": ["yes"], "no": ["no"]}) == {g}
-    ch = dict(_ALL_DIR_CHOICES)
-    if g not in ch:
-        ch[g] = [g, g.replace("-", " ")]
-    return _named_labels(ans, ch) == {g}
+    if g in _ALL_DIR_CHOICES or g == "same spot":
+        ch = dict(_ALL_DIR_CHOICES)
+        if g not in ch:
+            ch[g] = [g, g.replace("-", " ")]
+        return _named_labels(ans, ch) == {g}
+    # Generic spatial entity answer (`entity_lookup` or `farther`, e.g. `"the hall"`, `"Alice"`, `"A"`, `"the red cone"`)
+    s = ans.strip()
+    if ";" in s or re.search(r"\bor\b", s.lower()):
+        return False
+    an = _norm_txt(s)
+    gn = _norm_txt(g)
+    if not an or not gn:
+        return False
+    core = re.sub(r"^(?:the|a|an)\s+", "", gn).strip()
+    a_core = re.sub(r"^(?:the|a|an)\s+", "", an).strip()
+    if not core:
+        return False
+    if a_core == core or an == gn:
+        return True
+    if len(an) > max(40, len(gn) * 2 + 18):
+        return False
+    if len(core) == 1:
+        # Single-letter entity (`A`..`Z`): require exact letter match without competing uppercase letters
+        caps_a = set(re.findall(r"\b[A-Z]\b", s))
+        if caps_a and caps_a != {gold.strip().upper()}:
+            return False
+        return bool(re.search(rf"(?:^|\b(?:is|agent|object|item|symbol|unit|block|marker|figure|token)\s+){re.escape(core)}$", an))
+    return _has_words(an, core)
 
 
 def _check_kinship(ans, gold):
@@ -541,12 +565,35 @@ def _strip_think_tags(ans):
     return s
 
 
+_WT_CAP_SKIP = frozenset({
+    "the", "who", "what", "where", "which", "when", "why", "how", "before", "after", "while", "then",
+    "next", "now", "well", "does", "did", "is", "are", "was", "were", "can", "could", "would", "in",
+    "on", "at", "by", "from", "into", "to", "one", "more", "so", "if", "and", "or", "but", "not",
+    "put", "place", "add", "drop", "set", "pack", "tuck", "move", "shift", "carry", "transfer", "bring",
+    "remove", "take", "pull", "lift", "grab", "empty", "clear", "unload", "dump",
+})
+
+_WT_COUNT_WORDS = {
+    "0": ["0", "zero", "none", "no objects", "no items", "nothing"],
+    "1": ["1", "one"],
+    "2": ["2", "two"],
+    "3": ["3", "three"],
+    "4": ["4", "four"],
+    "5": ["5", "five"],
+    "6": ["6", "six"],
+    "7": ["7", "seven"],
+    "8": ["8", "eight"],
+    "9": ["9", "nine"],
+}
+
+
 def _make_world_track_checker(prompt, gold):
     """Build an exact, order-invariant verifier for every `t_world_track` subtype (open-container Boxes + bAbI)."""
     g_raw = gold.strip()
     g_low = g_raw.lower()
     p_low = prompt.lower()
     q_sent = re.split(r"(?<=[.!?])\s+", prompt.strip())[-1].lower()
+    body_low = prompt[:max(0, len(prompt) - len(q_sent))].lower()
 
     # 1. Yes / No / Maybe / It does not say
     if g_low in ("yes", "no", "maybe", "it does not say"):
@@ -557,11 +604,8 @@ def _make_world_track_checker(prompt, gold):
     m_pl = re.fullmatch(r"(?:in|on|by|under)\s+the\s+([a-z]+)", g_low)
     if m_pl:
         gold_loc = m_pl.group(1)
-        locs = set(re.findall(r"\b(?:in|on|by|under|to|at|from|into)\s+the\s+([a-z]+)\b", p_low))
+        locs = set(re.findall(r"\b(?:in|on|by|under|to|at|from|into|toward|entered|left|reached)\s+the\s+([a-z]+)\b", body_low))
         locs.add(gold_loc)
-        # Drop any non-location object mentioned in the question itself (e.g., "where the one with the teddy is")
-        q_objs = set(re.findall(r"\bthe\s+([a-z]+)\b", q_sent)) - {gold_loc}
-        locs -= q_objs
         ch = {loc: [loc] for loc in locs}
         return lambda ans, th, c=ch, gl=gold_loc: _is_clean_answer(ans) and _named_labels(ans, c) == {gl}
 
@@ -574,15 +618,44 @@ def _make_world_track_checker(prompt, gold):
         ch = {c: [c] for c in conts}
         return lambda ans, th, c=ch, gl=g_low: _is_clean_answer(ans) and _named_labels(ans, c) == {gl}
 
-    # 4. Colored container answer ("the brown crib", "the red basket", ...) when asked "which <container>..."
+    # 4. Colored container answer ("the brown crib", "the red basket", ...)
     m_cc = re.fullmatch(r"the\s+([a-z]+)\s+([a-z]+)", g_low)
-    if m_cc and m_cc.group(1) in T.COLORS and re.search(r"\bwhich\b", q_sent):
+    if m_cc and m_cc.group(1) in T.COLORS:
         cname = m_cc.group(2)
-        conts = {f"{col} {cname}" for col in re.findall(rf"\bthe\s+([a-z]+)\s+{re.escape(cname)}\b", p_low)}
-        target = f"{m_cc.group(1)} {cname}"
-        conts.add(target)
-        ch = {c: [c, f"the {c}"] for c in conts}
-        return lambda ans, th, c=ch, t=target: _is_clean_answer(ans) and _named_labels(ans, c) == {t}
+        found_cols = set(re.findall(rf"\bthe\s+([a-z]+)\s+{re.escape(cname)}\b", p_low))
+        if re.search(r"\bwhich\b", q_sent) or len(found_cols) >= 2:
+            conts = {f"{col} {cname}" for col in found_cols}
+            target = f"{m_cc.group(1)} {cname}"
+            conts.add(target)
+            ch = {c: [c, f"the {c}"] for c in conts}
+            return lambda ans, th, c=ch, t=target: _is_clean_answer(ans) and _named_labels(ans, c) == {t}
+
+    # 4a. Integer count answer ("0", "1", "2", ...)
+    if g_low.isdigit():
+        cnt_choices = dict(_WT_COUNT_WORDS)
+        if g_low not in cnt_choices:
+            cnt_choices[g_low] = [g_low]
+        for extra_n in re.findall(r"\b\d+\b", p_low):
+            cnt_choices.setdefault(extra_n, [extra_n])
+        return lambda ans, th, c=cnt_choices, gl=g_low: _is_clean_answer(ans) and _named_labels(ans, c) == {gl}
+
+    # 4b. Unheld object ("no one" / "nobody")
+    if g_low in ("no one", "nobody"):
+        ppl = {w.lower() for w in re.findall(r"\b([A-Z][a-zA-Z'-]{1,})\b", prompt) if w.lower() not in _WT_CAP_SKIP}
+        def _chk_no_one(ans, th, names=frozenset(ppl)):
+            if not _is_clean_answer(ans):
+                return False
+            if not any(_has_words(ans, w) for w in ("no one", "nobody", "none")):
+                return False
+            return not any(_has_words(ans, n) for n in names)
+        return _chk_no_one
+
+    # 4c. Single capitalized person name ("Mia", "Sam", "Whiskers", ...)
+    if re.fullmatch(r"[A-Z][a-zA-Z'-]{1,}", g_raw) and g_low not in ("yes", "no", "maybe", "nothing", "none"):
+        ppl = {w.lower() for w in re.findall(r"\b([A-Z][a-zA-Z'-]{1,})\b", prompt) if w.lower() not in _WT_CAP_SKIP}
+        ppl.add(g_low)
+        ch = {n: [n] for n in ppl}
+        return lambda ans, th, c=ch, gl=g_low: _is_clean_answer(ans) and _named_labels(ans, c) == {gl}
 
     # 5. Empty container ("nothing" / "none") or multi/single item set ("the ink and the trail", "the straw")
     # Extract scenario items from prompt (`the <noun>` excluding colors, container nouns from question, and "one")
