@@ -1791,7 +1791,7 @@ class SLM(DecodeMixin, nn.Module):
                 wfn0 = self.quick_write_first if self.quick_write_first is not None else self.mem.write_first_gathered
                 wfn = self.quick_write if self.quick_write is not None else self.mem.write_gathered
                 for si, s in enumerate(list(range(n)) * sweeps):
-                    dM = (wfn0 if si == 0 else wfn)(dM, *plan[s], keep=False)
+                    dM = (wfn0 if si == 0 else wfn)(dM, *plan[s])
             else:
                 wfn0 = self.quick_write_first_ng if self.quick_write_first_ng is not None else self.mem.write_first_gathered_ng
                 wfn = self.quick_write_ng if self.quick_write_ng is not None else self.mem.write_gathered_ng
@@ -6531,9 +6531,9 @@ class SLM(DecodeMixin, nn.Module):
             begin = x_ if xa_ is None else x_ + xa_
             hn_in = self.norm(x_) if (dl_ is not None or dp_ is not None or c.step_gate or c.loop_split_gates) else None
             if dl_ is not None:
-                begin = begin + torch.where(on_, self._mhc_read(hn_in, dl_), 0)
+                begin = begin + torch.where(on_, self._mhc_read_2d(hn_in.reshape(-1, hn_in.shape[-1]), dl_.reshape(-1, dl_.shape[-2], dl_.shape[-1])).view_as(hn_in), 0)
             if dp_ is not None:
-                begin = begin + torch.where(on_, self._ares_read(hn_in, dp_, hm), 0)
+                begin = begin + torch.where(on_, self._ares_read_2d(hn_in.reshape(-1, hn_in.shape[-1]), dp_.reshape(-1, dp_.shape[-2], dp_.shape[-1]), hm).view_as(hn_in), 0)
             sg_msg = self._sg_msg(hn_in, begin, x_, lift_, on_) if c.loop_split_gates else None
             sgm_next = (sg_msg if sgm_ is None else torch.where(on_, sg_msg, sgm_)) if want_sgm_out else None
             y_in = begin + lift_
@@ -6602,7 +6602,10 @@ class SLM(DecodeMixin, nn.Module):
             if want_counts:
                 res.append(counts)
             if dl_ is not None:
-                res.append(torch.where(on_[..., None], self._mhc_write(h_out, x_new - begin, dl_), dl_))
+                _s_m = dl_.shape[-2]
+                _d_m = h_out.shape[-1]
+                _w_m = self._mhc_write_2d(h_out.reshape(-1, _d_m), (x_new - begin).reshape(-1, _d_m), dl_.reshape(-1, _s_m, _d_m)).view_as(dl_)
+                res.append(torch.where(on_[..., None], _w_m, dl_))
             if dp_ is not None:
                 res.append(self._phist_push(dp_, h_out, on_, delta=(x_new - begin) if c.loopback else None))
             if want_mid_out:
@@ -6701,6 +6704,12 @@ class SLM(DecodeMixin, nn.Module):
                 pass
         torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, 32)
         torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 32)
+        try:
+            import torch.fx.experimental._config as _fxc
+            if hasattr(_fxc, "use_duck_shape"):
+                _fxc.use_duck_shape = False
+        except ImportError:
+            pass
         kernels()  # (slm/overlap_kernel.py, the read inside a chunk's Triton kernels, imported before anything is traced)
         from .memory import _lex_kernels, _topk_kernels, _write_kernels
         _topk_kernels()
@@ -6880,6 +6889,12 @@ class SLM(DecodeMixin, nn.Module):
                 pass
         torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, 32)
         torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 32)
+        try:
+            import torch.fx.experimental._config as _fxc
+            if hasattr(_fxc, "use_duck_shape"):
+                _fxc.use_duck_shape = False
+        except ImportError:
+            pass
         kernels()
         from .memory import _lex_kernels, _topk_kernels, _write_kernels
         _topk_kernels()

@@ -322,6 +322,7 @@ def configure_model(model, a, dev, compile_model=True):
         model.pre_ckpt = False
         model.thin_ckpt = False
         model.coda_ckpt = False
+        model.think_ckpt_p0 = False
         model._SHEET_UNCKPT_TOKENS = 131072
         model._SHEET_CKPT_TOKENS = 65536
         model._SHEET_UNCKPT_SWEEPS = 4
