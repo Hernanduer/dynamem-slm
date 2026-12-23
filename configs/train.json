@@ -121,9 +121,9 @@
   "lens": [1024, 2048, 4096, 4096],
   "story_max": 4096,
 
-  "lr": 0.0015,
-  "lr_adam": 0.0021,
-  "wd_muon": 0.08,
+  "lr": 0.001,
+  "lr_adam": 0.0012,
+  "wd_muon": 0.02,
   "warmup": 200,
 
   "normuon": true,
