@@ -9,6 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .triton_util import cur_stream, dev_idx, run_ck, s_sig
+
 
 @triton.jit
 def _soft_inplace_kernel(
@@ -123,10 +125,15 @@ def soft_inplace(logits: torch.Tensor, yb: torch.Tensor, tb: torch.Tensor, cb: t
     tot_r = torch.empty(M, dtype=torch.float32, device=logits.device) if tot_out is None else tot_out
     if M:
         block_v, warps = _block_cfg(V)
-        _soft_inplace_kernel[(M,)](
-            logits, yb.reshape(-1), tb.reshape(-1), cb.reshape(-1), ce, tot_r,
-            logits.stride(0), float(ls), float(zloss), V=V, BLOCK_V=block_v, FOLD=fold,
-            HAS_LS=(ls > 0.0), HAS_ZLOSS=(zloss > 0.0), num_warps=warps,
+        yb1, tb1, cb1 = yb.reshape(-1), tb.reshape(-1), cb.reshape(-1)
+        didx = dev_idx(logits.device)
+        al = ((logits.data_ptr() | yb1.data_ptr() | tb1.data_ptr() | cb1.data_ptr() | ce.data_ptr() | tot_r.data_ptr()) & 15) == 0
+        sm = logits.stride(0)
+        run_ck(
+            ("h_si", didx, logits.dtype, yb1.dtype, tb1.dtype, cb1.dtype, al, s_sig(sm), V, block_v, bool(fold), ls > 0.0, zloss > 0.0, warps),
+            _soft_inplace_kernel, M, 1, 1, cur_stream(didx),
+            (logits, yb1, tb1, cb1, ce, tot_r, sm, float(ls), float(zloss)),
+            dict(V=V, BLOCK_V=block_v, FOLD=bool(fold), HAS_LS=(ls > 0.0), HAS_ZLOSS=(zloss > 0.0), num_warps=warps),
         )
     return ce, (tot_r.sum() if return_sum else None), logits
 
@@ -139,8 +146,14 @@ def ce_only(logits: torch.Tensor, yb: torch.Tensor, tb: torch.Tensor, cb: torch.
     tot_r = torch.empty(M, dtype=torch.float32, device=logits.device) if tot_out is None else tot_out
     if M:
         block_v, warps = _block_cfg(V)
-        _ce_only_kernel[(M,)](
-            logits, yb.reshape(-1), tb.reshape(-1), cb.reshape(-1), ce, tot_r,
-            logits.stride(0), V=V, BLOCK_V=block_v, num_warps=warps,
+        yb1, tb1, cb1 = yb.reshape(-1), tb.reshape(-1), cb.reshape(-1)
+        didx = dev_idx(logits.device)
+        al = ((logits.data_ptr() | yb1.data_ptr() | tb1.data_ptr() | cb1.data_ptr() | ce.data_ptr() | tot_r.data_ptr()) & 15) == 0
+        sm = logits.stride(0)
+        run_ck(
+            ("h_ce", didx, logits.dtype, yb1.dtype, tb1.dtype, cb1.dtype, al, s_sig(sm), V, block_v, warps),
+            _ce_only_kernel, M, 1, 1, cur_stream(didx),
+            (logits, yb1, tb1, cb1, ce, tot_r, sm),
+            dict(V=V, BLOCK_V=block_v, num_warps=warps),
         )
     return ce, (tot_r.sum() if return_sum else None)

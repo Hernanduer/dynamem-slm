@@ -137,7 +137,7 @@ def _gather_all_passes(seq, ob, ot, detach=False):
     return torch.stack([_gather_pass_entry(s, ob, ot, detach=detach) for s in seq], 0)
 
 
-def said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, lstep, l0_idx=None, precomp=None):
+def said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, lstep, l0_idx=None, precomp=None, sparse_coda=False):
     """What the rows the loss looks at say through the coda (`Config.coda`): each pass a token runs, as the token would say it
     had it stopped there, the tokens before it shown where each one's gate stops (`SLM._coda_held`).
     coda, late: `Passes`'; hs: the loop's states of the rows (`objective`'s `found`: rows (F,), flat places in (R, B, T), and
@@ -207,31 +207,51 @@ def said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, lstep, l
             u = u.to(hs.dtype)
         return model.norm(model._coda_rows(u, kvs, cis, ib.index_select(0, i), it.index_select(0, i), quick)).to(hs.dtype)
 
-    def kept(i):  # what the rows i say through the coda over the held states
-        return out.index_select(0, bt.index_select(0, i)) if len(i) else hs.new_zeros(0, hs.shape[1])
+    out = kvs = keep_bt = None
 
-    out = kvs = None
+    def kept(i):  # what the rows i say through the coda over the held states
+        if not len(i):
+            return hs.new_zeros(0, hs.shape[1])
+        bti = bt.index_select(0, i)
+        if keep_bt is not None:
+            return out.index_select(0, torch.searchsorted(keep_bt, bti))
+        return out.index_select(0, bti)
+
     if n[2] + n[3]:  # the coda over the held states and each block's keys|values of them, one run
-        with torch.set_grad_enabled(quick and bool(n[0] + n[2])):
-            bm_doc = getattr(model, "_bm_doc", None)
-            do_ck = quick and bool(n[0] + n[2]) and getattr(model, "coda_ckpt", False) and len(model.coda) >= 2 and not torch.compiler.is_compiling()
-            if bm_doc is not None:
-                if do_ck:
-                    use_qck = model.quick_coda_kv_ckpt_doc is not None
-                    out, kvs = model.quick_coda_kv_ckpt_doc(held, cis, bm_doc) if use_qck else model._coda_kv_ckpt(held, cis, bm=bm_doc)
+        bm_doc = getattr(model, "_bm_doc", None)
+        do_ck = quick and bool(n[0] + n[2]) and getattr(model, "coda_ckpt", False) and len(model.coda) >= 2 and not torch.compiler.is_compiling()
+        use_sparse = False
+        if sparse_coda and bm_doc is None and len(model.coda) >= 1 and not torch.compiler.is_compiling():
+            bt_need = bt.index_select(0, i3) if (bare or not n[3]) else torch.cat((bt.index_select(0, i3), bt.index_select(0, i4)))
+            cand_bt = torch.unique(bt_need, sorted=True)
+            if len(cand_bt) > 0 and len(cand_bt) * 4 < B * T * 3:
+                keep_bt = cand_bt
+                use_sparse = True
+        if use_sparse:
+            kb, kt = torch.div(keep_bt, T, rounding_mode="floor"), keep_bt % T
+            with torch.set_grad_enabled(quick and bool(n[0] + n[2])):
+                out_k, kvs = model._coda_kv_sparse(held, cis, kb, kt, ckpt_prefix=do_ck, quick=quick)
+            with torch.set_grad_enabled(quick and bool(n[2])):
+                out = model.norm(out_k).to(hs.dtype)  # (K_c, d)
+        else:
+            with torch.set_grad_enabled(quick and bool(n[0] + n[2])):
+                if bm_doc is not None:
+                    if do_ck:
+                        use_qck = model.quick_coda_kv_ckpt_doc is not None
+                        out, kvs = model.quick_coda_kv_ckpt_doc(held, cis, bm_doc) if use_qck else model._coda_kv_ckpt(held, cis, bm=bm_doc)
+                    else:
+                        use_qck = quick and model.quick_coda_kv_doc is not None
+                        out, kvs = model.quick_coda_kv_doc(held, cis, bm_doc) if use_qck else model._coda_kv(held, cis, bm=bm_doc)
+                elif do_ck:
+                    use_qck = model.quick_coda_kv_ckpt is not None
+                    bm_c = block_mask_2chunk(held.shape[1], model.c.chunk, held.device) if use_qck else None
+                    out, kvs = model.quick_coda_kv_ckpt(held, cis, bm_c) if use_qck else model._coda_kv_ckpt(held, cis)
                 else:
-                    use_qck = quick and model.quick_coda_kv_doc is not None
-                    out, kvs = model.quick_coda_kv_doc(held, cis, bm_doc) if use_qck else model._coda_kv(held, cis, bm=bm_doc)
-            elif do_ck:
-                use_qck = model.quick_coda_kv_ckpt is not None
-                bm_c = block_mask_2chunk(held.shape[1], model.c.chunk, held.device) if use_qck else None
-                out, kvs = model.quick_coda_kv_ckpt(held, cis, bm_c) if use_qck else model._coda_kv_ckpt(held, cis)
-            else:
-                use_qck = quick and model.quick_coda_kv is not None
-                bm_c = block_mask_2chunk(held.shape[1], model.c.chunk, held.device) if use_qck else None
-                out, kvs = model.quick_coda_kv(held, cis, bm_c) if use_qck else model._coda_kv(held, cis)
-        with torch.set_grad_enabled(quick and bool(n[2])):
-            out = model.norm(out).to(hs.dtype).flatten(0, 1)  # (B * T, d)
+                    use_qck = quick and model.quick_coda_kv is not None
+                    bm_c = block_mask_2chunk(held.shape[1], model.c.chunk, held.device) if use_qck else None
+                    out, kvs = model.quick_coda_kv(held, cis, bm_c) if use_qck else model._coda_kv(held, cis)
+            with torch.set_grad_enabled(quick and bool(n[2])):
+                out = model.norm(out).to(hs.dtype).flatten(0, 1)  # (B * T, d)
     elif n[0] + n[1]:  # (no row's pass is the one its token is held at, which is rare: the keys|values alone, the last block not run)
         with torch.set_grad_enabled(quick and bool(n[0])):
             kvs = model._coda_finals(held, cis)
@@ -274,7 +294,8 @@ def _ponder(logits, cost, ran, weight):
 
 def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm, sheets, spent, idle, points, point_rows, keyed, bare, rest,
               delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=None, nf=0, u1_rand=None, u1_score=None, u1_gdrop=None,
-              task_ls=0.0, point_ls=0.0, task_zloss=0.0, no_says=None):
+              task_ls=0.0, point_ls=0.0, task_zloss=0.0, no_says=None, retro_spent=None, retro_write_cost=0.0, retro_write_target=0.08,
+              aux_sample=1.0, sparse_coda=False):
     """The loss of a training batch and its statistics, from what the pass gave (`run`, a `Passes`), the batch's targets
     (`targets`; `cis`: the rotary table the pass had) and `SLM.loss`'s settings, each term as `SLM.loss` describes it.
     spent: every write gate's sum, of the sets and of the pass; idle: weights that only parts not run here use (a gradient
@@ -289,20 +310,27 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
     R, (B, T) = len(h), idx.shape
     y, w = F.pad(idx[:, 1:], (0, 1), value=PAD), F.pad(weight[:, 1:], (0, 1))  # position t predicts token t + 1; the last predicts nothing
     real = y != PAD
-    used = (ran & (w > 0)) | (explore & real)  # (R, B, T): where the loss looks
+    w_denom = w.sum()  # fixed denominator before aux subsampling so expected aux loss & answer weights stay exact
     first = lambda g: g[:, :R] if g.shape[1] >= R else F.pad(g, (0, 0, 0, 0, 0, R - g.shape[1]), value=-1)  # what the data has for the R passes
     step = first(given).permute(1, 0, 3, 2)    # (R, B, T, slots): what each pass should say, -1 = the token itself
     steps = (step[..., 0] >= 0) & ran          # (R, B, T): the passes that say a step of a chain
+    if 0.0 < aux_sample < 1.0 and torch.is_grad_enabled():
+        # Unbiased importance-sampled subsampling of pass-0 prompt-auxiliary tokens (`0 < w <= 0.15`):
+        # retain 100% of answers, reasoning/chain tokens, multi-pass/explored tokens, and prose (`w >= 1.0`).
+        aux_cand = (w > 0) & (w <= 0.15) & real & ~explore & ~steps.any(0) & (ran.sum(0) == 1)
+        keep_aux = torch.rand(w.shape, device=dev) < aux_sample
+        w = torch.where(aux_cand, torch.where(keep_aux, w * (1.0 / aux_sample), w.new_zeros(())), w)
+    used = (ran & (w > 0)) | (explore & real)  # (R, B, T): where the loss looks
     token = ran.to(w.dtype) * ~steps           # ... and the passes that say the token itself, which share one weight
     count = token.sum(0)
     if late is not None and len(late[0]) > nf:  # U2(c): silent passes past R share the token's weight with the passes before
         count = count.index_put((late[0][nf:], late[1][nf:]), late[4][:, nf:].sum(0).to(count.dtype), accumulate=True)
-    coef = torch.where(steps, 1.0, token / count.clamp(min=1)) * w / w.sum()  # d tok / d (that pass's loss there)
+    coef = torch.where(steps, 1.0, token / count.clamp(min=1)) * w / w_denom  # d tok / d (that pass's loss there)
     if c.pass0_full and calm is not None and (rest or c.pass0_full > 1):  # U1-H: pass 0 keeps full weight on calm tokens
         keep0 = calm & real & (w > 0) & ~steps.any(0) & ~explore
         if once is not None:
             keep0 = keep0 & ~once
-        c0 = torch.where(keep0, w / w.sum(), coef[0])[None]
+        c0 = torch.where(keep0, w / w_denom, coef[0])[None]
         if c.calm_later > 0:  # U1-H2: give explored calm passes r>=1 direct weight instead of starving at 1/n
             if c.calm_focus:
                 # Exclude u1_rand easy calibration tokens from pass r>=1 token loss (they still calibrate halt)
@@ -316,9 +344,9 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
                     fw = torch.where(act, (sc / mean_sc.clamp(min=1e-6)).clamp(0.25, 4.0), 1.0)
                 else:
                     fw = 1.0
-                cl = torch.where(keep0[None] & (token[1:] > 0), torch.where(base_l, c.calm_later * fw * w[None] / w.sum(), 0.0), coef[1:])
+                cl = torch.where(keep0[None] & (token[1:] > 0), torch.where(base_l, c.calm_later * fw * w[None] / w_denom, 0.0), coef[1:])
             else:
-                cl = torch.where(keep0[None] & (token[1:] > 0), c.calm_later * w[None] / w.sum(), coef[1:])
+                cl = torch.where(keep0[None] & (token[1:] > 0), c.calm_later * w[None] / w_denom, coef[1:])
         else:
             cl = coef[1:]
         coef = torch.cat((c0, cl))
@@ -336,7 +364,7 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
         S, K = lran.shape
         after = lambda g: F.pad(g[lb, R:, :, lt], (0, 0, 0, max(0, S - (g.shape[1] - R))), value=-1)[:, :S].transpose(0, 1)
         lstep, lw = after(given), w[lb, lt]
-        lcoef = lran * lw / w.sum()
+        lcoef = lran * lw / w_denom
         if K > nf:  # U2(c): silent rows share their token's one weight
             lcoef = torch.where(torch.arange(K, device=dev) >= nf, lcoef / count[lb, lt].clamp(min=1), lcoef)
         if drop is not None:
@@ -478,18 +506,23 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
     fix = None
     if coda is not None:  # a pass that says the token is scored through the coda (a later slot and a pass that says a step of a chain: the loop's own)
         hs, fix, got = said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late,
-                            None if late is None else lstep, l0_idx=l0_idx, precomp=(*coda_held, n_coda))
+                            None if late is None else lstep, l0_idx=l0_idx, precomp=(*coda_held, n_coda), sparse_coda=sparse_coda)
+    hs = model.project_out(hs)
+    out_b = model._out_bias()
     two = (model._vectors(), model.word.weight) if c.words and c.small_emb else (run.table, None)  # the table as its two factors, where it has them
     if torch.is_grad_enabled():
-        tok, ce = _Head.apply(hs, *two, ys, ts, cs, HEAD["block"] if block is None else block, task_ls, task_zloss)
+        tok, ce = _Head.apply(hs, *two, ys, ts, cs, HEAD["block"] if block is None else block, task_ls, task_zloss, out_b)
     else:
         two_ng = (two[0].detach(), None if two[1] is None else two[1].detach())
-        tok, ce = _Head.apply(hs.detach(), *two_ng, ys, ts, cs, HEAD["block"] if block is None else block, task_ls, task_zloss)
+        out_b_ng = None if out_b is None else out_b.detach()
+        tok, ce = _Head.apply(hs.detach(), *two_ng, ys, ts, cs, HEAD["block"] if block is None else block, task_ls, task_zloss, out_b_ng)
     if fix is not None and len(fix):  # the halt's targets at the passes of a chain: what the token would be through the coda, had it stopped there
         with torch.no_grad():  # (the loss above scores those passes' own states on their steps)
             yy = ys.index_select(0, fix)
             two_ng = (two[0].detach(), None if two[1] is None else two[1].detach())
-            ce = ce.index_copy(0, fix, _Head.apply(got.detach(), *two_ng, yy, yy, cs.new_zeros(len(fix)), HEAD["block"] if block is None else block, 0.0, 0.0)[1])
+            out_b_ng = None if out_b is None else out_b.detach()
+            got_o = model.project_out(got.detach())
+            ce = ce.index_copy(0, fix, _Head.apply(got_o, *two_ng, yy, yy, cs.new_zeros(len(fix)), HEAD["block"] if block is None else block, 0.0, 0.0, out_b_ng)[1])
     lce = ce.new_zeros(S * K).index_copy_(0, l0_idx, ce[len(found):len(found) + len(l0_idx)]).view(S, K) if late is not None else None
     ce = ce.new_zeros(c.slots * N).index_copy_(0, found, ce[:len(found)])[:N].view(R, B, T)  # for the halt targets: the first slot's rows
     if c.point and points is not None and keyed:  # few rows: the passes that point, each scored on the two ends of its stretch
@@ -554,14 +587,17 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
         xs_src = (coda[0] if coda is not None else model._xs_halt) if c.halt_delta else None
         x_pre = model._x_pre.detach() if c.halt_delta else None
         do_q_ckpt = torch.is_grad_enabled() and bool(getattr(model, "coda_ckpt", False)) and not torch.compiler.is_compiling()
-        hfn = model.quick_halt_only if model.training and model.quick_halt_only is not None else model._halt
+        use_qh = model.training and model.quick_halt_only is not None and not torch.compiler.is_compiling()
 
         def _one(b_c, t_c):
             hk = _gather_all_passes(h, b_c, t_c, detach=True)
             if c.halt_delta:
                 x_cur = _gather_all_passes(xs_src, b_c, t_c, detach=True)
                 x_prev = torch.cat((x_pre[b_c, t_c][None], x_cur[:-1]), 0)
-                return wide(hfn(hk, x_cur, x_prev))
+                if use_qh and hk.numel() > hk.shape[-1]:
+                    d = hk.shape[-1]
+                    return wide(model.quick_halt_only(hk.reshape(-1, d), x_cur.reshape(-1, d), x_prev.reshape(-1, d)).view(hk.shape[:-1]))
+                return wide(model._halt(hk, x_cur, x_prev))
             return wide(model.halt(hk).squeeze(-1))
 
         K = len(ob)
@@ -682,8 +718,16 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
         says = num / den.clamp(min=1)
     if idle:
         tok = tok + 0 * sum(p.sum() for p in idle)
-    return (tok + halt_weight * halt + says_weight * says + write_cost * write,
+    retro_write = None
+    retro_pen = 0.0
+    if retro_spent:
+        retro_toks = (idx != PAD).sum().clamp(min=1) * max(1, model.mem.retro_h)
+        retro_write = sum(retro_spent) / retro_toks
+        if retro_write_cost > 0.0:
+            retro_pen = retro_write_cost * (retro_write - retro_write_target).clamp(min=0.0)
+    return (tok + halt_weight * halt + says_weight * says + write_cost * write + retro_pen,
             {"tok": tok.detach(), "halt": halt.detach(), "says": says.detach(), "write": write.detach(),
+             **({"retro_write": retro_write.detach()} if retro_write is not None else {}),
              **({"silent": model.silent_seen[0], "silent_pushed": model.silent_seen[1], "silent_run": model.silent_seen[2]}
                 if model.silent_seen is not None else {}),
              **({"u1_ent": model.u1_seen[0], "u1_rand": model.u1_seen[1], "u1_open": model.u1_seen[2]}

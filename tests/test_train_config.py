@@ -19,6 +19,9 @@ def test_canonical_train_json_loads_cleanly():
     for k, v in expected.items():
         assert got[k] == v, f"config key {k!r}: expected {v!r}, got {got[k]!r}"
     assert a.steps == 10000 and a.seed == 3070
+    assert a.n_head == 8 and a.head == 128 and a.kv_heads == 4
+    assert a.coda_n_head == 8 and a.coda_kv_heads == 4
+    assert a.lr == pytest.approx(1e-3) and a.lr_adam == pytest.approx(1.2e-3) and a.wd_muon == pytest.approx(0.02)
 
 
 def test_config_cli_override_layering_and_unknown_key_error(tmp_path):
@@ -36,9 +39,9 @@ def test_config_cli_override_layering_and_unknown_key_error(tmp_path):
 
     # Layered configs: second overrides first
     ov = tmp_path / "ov.json"
-    ov.write_text(json.dumps({"_comment": "override", "lr": 1e-3, "warmup": 50}))
+    ov.write_text(json.dumps({"_comment": "override", "lr": 8e-4, "warmup": 50}))
     a2 = train.parse_args(["--config", str(CFG_PATH), "--config", str(ov)])
-    assert a2.lr == pytest.approx(1e-3) and a2.warmup == 50
+    assert a2.lr == pytest.approx(8e-4) and a2.warmup == 50
 
     # Unknown keys raise loudly
     bad = tmp_path / "bad.json"

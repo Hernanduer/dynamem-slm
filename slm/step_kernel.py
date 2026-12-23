@@ -375,14 +375,14 @@ def _decode_sdpa_gate_step_kernel(
     BLOCK_N: tl.constexpr, INV_SQRT_HD_LOG2: tl.constexpr,
     HAS_NPTR: tl.constexpr, HAS_ROWPTR: tl.constexpr, HAS_GATE: tl.constexpr, HAS_GBIAS: tl.constexpr,
 ):
-    ki = tl.program_id(0)
-    hi = tl.program_id(1)
+    ki = tl.program_id(0).to(tl.int64)
+    hi = tl.program_id(1).to(tl.int64)
     gi = hi // (H // G)
-    row = tl.load(row_ptr + ki) if HAS_ROWPTR else ki
+    row = (tl.load(row_ptr + ki) if HAS_ROWPTR else ki).to(tl.int64)
     n_lim = tl.load(n_ptr + ki) if HAS_NPTR else N_SCALAR
     n_lim = tl.minimum(n_lim, W - 1)
 
-    di = tl.arange(0, HD)
+    di = tl.arange(0, HD).to(tl.int64)
     q = tl.load(q_ptr + ki * stride_qb + hi * stride_qh + di).to(tl.float32)
 
     m_i = -1e30
@@ -394,7 +394,8 @@ def _decode_sdpa_gate_step_kernel(
     for start_n in range(0, n_lim + 1, BLOCK_N):
         offs_n = start_n + offs_n0
         mask_n = offs_n <= n_lim
-        ptrs_k = kv_base + offs_n[:, None] * stride_kvn + di[None, :]
+        offs_n64 = offs_n.to(tl.int64)
+        ptrs_k = kv_base + offs_n64[:, None] * stride_kvn + di[None, :]
         k = tl.load(ptrs_k, mask=mask_n[:, None], other=0.0).to(tl.float32)
         qk = tl.sum(k * q[None, :], axis=1) * INV_SQRT_HD_LOG2
         qk = tl.where(mask_n, qk, -1e30)
@@ -405,7 +406,7 @@ def _decode_sdpa_gate_step_kernel(
         p = tl.where(mask_n, tl.math.exp2(qk - m_new), 0.0)
         l_i = l_i * alpha + tl.sum(p, axis=0)
 
-        ptrs_v = kv_base + offs_n[:, None] * stride_kvn + HD + di[None, :]
+        ptrs_v = kv_base + offs_n64[:, None] * stride_kvn + HD + di[None, :]
         v = tl.load(ptrs_v, mask=mask_n[:, None], other=0.0).to(tl.float32)
         acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
         m_i = m_new
@@ -672,14 +673,14 @@ def _deep_overlay_scatter_kernel(
     HAS_NCUR_T: tl.constexpr, NCUR_SCALAR,
     HAS_FEND: tl.constexpr, CUR_R,
 ):
-    idx = tl.program_id(0)
-    row = tl.load(rows_ptr + idx)
-    dst_row = tl.load(where_ptr + row) if HAS_WHERE else row
-    slot = tl.load(slots_ptr + idx) if HAS_SLOTS_T else SLOT_SCALAR
-    n_lim = tl.load(ncur_ptr + row) if HAS_NCUR_T else NCUR_SCALAR
+    idx = tl.program_id(0).to(tl.int64)
+    row = tl.load(rows_ptr + idx).to(tl.int64)
+    dst_row = (tl.load(where_ptr + row) if HAS_WHERE else row).to(tl.int64)
+    slot = (tl.load(slots_ptr + idx) if HAS_SLOTS_T else SLOT_SCALAR).to(tl.int64)
+    n_lim = (tl.load(ncur_ptr + row) if HAS_NCUR_T else NCUR_SCALAR).to(tl.int64)
     f_ok = (tl.load(fend_ptr + idx) <= CUR_R) if HAS_FEND else True
     if (dst_row >= 0) and (slot < n_lim) and f_ok:
-        offs = tl.arange(0, BLOCK_2HD)
+        offs = tl.arange(0, BLOCK_2HD).to(tl.int64)
         mask = offs < TWO_HD
         for g in tl.static_range(G):
             v = tl.load(mine_ptr + idx * stride_mi + g * stride_mg + offs, mask=mask, other=0.0)
@@ -931,10 +932,10 @@ def _kv_write_step_kernel(
     stride_nb, stride_ng,
     G: tl.constexpr, TWO_HD: tl.constexpr, BLOCK_2HD: tl.constexpr,
 ):
-    bi = tl.program_id(0)
-    gi = tl.program_id(1)
-    slot = tl.load(n_ptr + bi)
-    offs = tl.arange(0, BLOCK_2HD)
+    bi = tl.program_id(0).to(tl.int64)
+    gi = tl.program_id(1).to(tl.int64)
+    slot = tl.load(n_ptr + bi).to(tl.int64)
+    offs = tl.arange(0, BLOCK_2HD).to(tl.int64)
     mask = offs < TWO_HD
     v = tl.load(new_ptr + bi * stride_nb + gi * stride_ng + offs, mask=mask, other=0.0)
     tl.store(kv_ptr + bi * stride_kvb + gi * stride_kvg + slot * stride_kvn + offs, v.to(kv_ptr.dtype.element_ty), mask=mask)
@@ -963,9 +964,9 @@ def _vec_write_step_kernel(
     stride_bb, stride_bn, stride_vb,
     D: tl.constexpr, BLOCK_D: tl.constexpr,
 ):
-    bi = tl.program_id(0)
-    slot = tl.load(n_ptr + bi)
-    di = tl.arange(0, BLOCK_D)
+    bi = tl.program_id(0).to(tl.int64)
+    slot = tl.load(n_ptr + bi).to(tl.int64)
+    di = tl.arange(0, BLOCK_D).to(tl.int64)
     mask = di < D
     v = tl.load(val_ptr + bi * stride_vb + di, mask=mask, other=0)
     tl.store(buf_ptr + bi * stride_bb + slot * stride_bn + di, v.to(buf_ptr.dtype.element_ty), mask=mask)
@@ -1006,10 +1007,10 @@ def _kv_fill_1pass_step_kernel(
     P_START: tl.constexpr, N_FILL: tl.constexpr, D_LAST: tl.constexpr, COPY_D: tl.constexpr,
     TWO_HD: tl.constexpr, BLOCK_2HD: tl.constexpr,
 ):
-    bi = tl.program_id(0)
-    gi = tl.program_id(1)
-    slot = tl.load(n_ptr + bi)
-    offs = tl.arange(0, BLOCK_2HD)
+    bi = tl.program_id(0).to(tl.int64)
+    gi = tl.program_id(1).to(tl.int64)
+    slot = tl.load(n_ptr + bi).to(tl.int64)
+    offs = tl.arange(0, BLOCK_2HD).to(tl.int64)
     mask = offs < TWO_HD
     base_dst = kv_ptr + bi * stride_kvb + gi * stride_kvg + slot * stride_kvn + offs
     base_src = src_ptr + bi * stride_sb + gi * stride_sg + offs
@@ -1048,10 +1049,10 @@ def _kv_copy_pass0_step_kernel(
     stride_kvb, stride_kvp, stride_kvg, stride_kvn,
     SRC_P: tl.constexpr, DST_START: tl.constexpr, P: tl.constexpr, TWO_HD: tl.constexpr, BLOCK_2HD: tl.constexpr,
 ):
-    bi = tl.program_id(0)
-    gi = tl.program_id(1)
-    slot = tl.load(n_ptr + bi)
-    offs = tl.arange(0, BLOCK_2HD)
+    bi = tl.program_id(0).to(tl.int64)
+    gi = tl.program_id(1).to(tl.int64)
+    slot = tl.load(n_ptr + bi).to(tl.int64)
+    offs = tl.arange(0, BLOCK_2HD).to(tl.int64)
     mask = offs < TWO_HD
     base = kv_ptr + bi * stride_kvb + gi * stride_kvg + slot * stride_kvn + offs
     v0 = tl.load(base + SRC_P * stride_kvp, mask=mask, other=0.0)

@@ -322,7 +322,7 @@ def score_questions_aligned(model, items, dev, overlay=True, batch_q=32):
 
 
 @torch.no_grad()
-def run_closed_loop(model, prompts, batch=64, max_gen=640, max_think=512, thr=0.5, mask_think=False):
+def run_closed_loop(model, prompts, batch=64, max_gen=4608, max_think=4096, thr=0.5, mask_think=False):
     dev = next(model.parameters()).device
     orig_step = model.step
     if mask_think:
@@ -357,7 +357,7 @@ def run_closed_loop(model, prompts, batch=64, max_gen=640, max_think=512, thr=0.
 
 
 @torch.no_grad()
-def run_closed_loop_from_state(model, q_toks_list, st_base, max_gen=512, max_think=384, thr=0.5, mask_think=False):
+def run_closed_loop_from_state(model, q_toks_list, st_base, max_gen=4608, max_think=4096, thr=0.5, mask_think=False):
     """Run closed-loop generation for `B` questions sharing an already-prefilled B=1 article state `st_base`."""
     dev = next(model.parameters()).device
     orig_step = model.step
@@ -450,7 +450,7 @@ def eval_musr(model, dev, n_per_split=100, batch=16):
     prompts = [it["prompt"] for it in items]
 
     # 1. Closed-loop Normal & Masked
-    preds_n = run_closed_loop(model, prompts, batch=batch, max_gen=640, max_think=512, mask_think=False)
+    preds_n = run_closed_loop(model, prompts, batch=batch, max_gen=4608, max_think=4096, mask_think=False)
     preds_m = run_closed_loop(model, prompts, batch=batch, max_gen=128, max_think=0, mask_think=True)
 
     # 2. Direct-MC (overlay ON & OFF) via aligned multi-story batched prefill & [ASST]!
@@ -520,7 +520,7 @@ def eval_quality(model, dev, n_short=60, n_long=60, batch_cl=32):
 
     # 2. Closed-loop Normal & Masked on <=7.5k stories (32 stories in parallel, aligned at [ASST]!)
     s_prompts = [it["prompt"] for it in short_items]
-    preds_n = run_closed_loop(model, s_prompts, batch=batch_cl, max_gen=512, max_think=384, mask_think=False)
+    preds_n = run_closed_loop(model, s_prompts, batch=batch_cl, max_gen=4608, max_think=4096, mask_think=False)
     preds_m = run_closed_loop(model, s_prompts, batch=batch_cl, max_gen=96, max_think=0, mask_think=True)
 
     cl_n = [0, 0, 0, 0, 0]  # n, strict, len, th, th_ok

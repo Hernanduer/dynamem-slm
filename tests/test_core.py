@@ -4777,9 +4777,9 @@ def test_the_tasks_of_d176_leave_every_other_draw_as_it_was():
     import train
     from slm.data import fixed_convs
     from slm.tok import BYTES, ENDINGS
-    want = {"bytes": ("480ec17ae83a5fa7", "73f1a508b624568e", "9907354f92befb0c", "4c124b9f5bdb1b98"),
-            "words": ("70688bd5b0d6e1a8", "b8e4f654849cf213", "8215946c1f14133a", "373ac3900b87da6e"),
-            "endings": ("67ab7d07f930f5d1", "b8e4f654849cf213", "8215946c1f14133a", "373ac3900b87da6e")}
+    want = {"bytes": ("5e4f50caf2bd167c", "78b64c53b9cece07", "8c0b70ed6356123c", "91225c2803b055df"),
+            "words": ("bc3eee6e5f147445", "94af7789c7518cef", "caeb59bf57fdd27e", "43246988e341b1a3"),
+            "endings": ("286f95d3782aebba", "94af7789c7518cef", "e9f920e9085c3a3e", "30bbe500c96483a6")}
     old = {"add": 2, "sub": 2, "mul": 4, "chain_multi": 8, "if": 4, "arith": 4, "order": 4}  # TRAIN before D176
     for name, tok in (("bytes", BYTES), ("words", WORDS), ("endings", Vocab(WORDS.words + list(ENDINGS)))):
         got = [_drawn(fixed_convs(8, 1024, 128, seed, tok)) for seed in ("eval", "test")]
@@ -4926,7 +4926,7 @@ def test_a_number_from_memory_is_written_first_and_worked_with_the_question_s():
     for split, tok in (("train", WORDS), ("train", Vocab(WORDS.words + list(ENDINGS))), ("train", BYTES), ("held", WORDS)):
         T.SPLIT = split
         try:
-            for i in range(10):
+            for i in range(12):
                 conv = conversation(random.Random(f"mm-{split}-{len(tok)}-{i}"), 2048, 128, tok, _only(mem_math=60, rest=T.TRAIN))
                 at, ends, loaded = 1, [], set()  # where each turn starts; the turns before; the entries loaded so far
                 for t in conv.turns:

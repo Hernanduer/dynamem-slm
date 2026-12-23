@@ -94,10 +94,19 @@ def _make_filler(rng, tok, target_toks, avoid=()):
         return f"At the end of the long {tm}, {p2} glanced back toward the quiet {pl1} and adjusted a warm {g1}."
 
     sents, n_tok = [], 0
+    fast_est = target_toks > 10000
     while n_tok < target_toks:
         s = _sent()
         sents.append(s)
-        n_tok += len(tok.enc(s + " "))
+        n_tok += (len(s.split()) + 2) if fast_est else len(tok.enc(s + " "))
+    if fast_est:
+        # Calibrate exact token length with at most 2 encodes on the full filler string
+        cur = len(tok.enc(" ".join(sents) + " "))
+        while cur < target_toks:
+            need = max(1, (target_toks - cur) // 18)
+            for _ in range(need):
+                sents.append(_sent())
+            cur = len(tok.enc(" ".join(sents) + " "))
     return " ".join(sents)
 
 
@@ -105,8 +114,9 @@ def _cap(s):
     return s[0].upper() + s[1:]
 
 
-def build_cases(tok, n_per=32, long_ctx=False):
-    """Build deterministic held-out probe cases across all 6 families and 4 (or 7 with long_ctx=True) length buckets."""
+def build_cases(tok, n_per=32, long_ctx=False, ctx32k=False):
+    """Build deterministic held-out probe cases across all 6 families and 4 (or 7 with long_ctx=True,
+    or 9 with ctx32k=True adding oow_16384 and oow_32768) length buckets."""
     old_split = tasks.SPLIT
     tasks.SPLIT = "held"
     try:
@@ -116,11 +126,16 @@ def build_cases(tok, n_per=32, long_ctx=False):
             ("oow_650", 540),
             ("oow_1050", 920),
         )
-        if long_ctx:
+        if long_ctx or ctx32k:
             buckets = buckets + (
                 ("oow_2048", 1850),
                 ("oow_4096", 3850),
                 ("oow_8192", 7850),
+            )
+        if ctx32k:
+            buckets = buckets + (
+                ("oow_16384", 15850),
+                ("oow_32768", 31850),
             )
         data = {bk: {fam: [] for fam in ("passage_fact", "story_mc", "world_state", "rules_fact", "kv_prose")} for bk, _ in buckets}
 
@@ -293,7 +308,7 @@ def build_cases(tok, n_per=32, long_ctx=False):
 
 @torch.inference_mode()
 def score_exact(model, dev, cases, overlay=True, batch_size=16):
-    c, tok, table = model.c, model.tok, model.table()
+    c, tok, table, ob = model.c, model.tok, model.table(), model._out_bias()
     ok = 0
     gnll = 0.0
     plens = []
@@ -314,7 +329,7 @@ def score_exact(model, dev, cases, overlay=True, batch_size=16):
         for b, (plen, al) in enumerate(meta):
             pos = torch.arange(plen - 1, plen + al - 1, device=dev)
             tgt = idx[b, plen:plen + al]
-            lg = wide(F.linear(st[b, pos], table))
+            lg = wide(F.linear(st[b, pos], table, ob))
             gnll += F.cross_entropy(lg, tgt, reduction="mean").item()
             ok += int((lg.argmax(-1) == tgt).all().item())
     n = len(cases)
@@ -323,7 +338,7 @@ def score_exact(model, dev, cases, overlay=True, batch_size=16):
 
 @torch.inference_mode()
 def score_mc(model, dev, cases, overlay=True, batch_size=16):
-    c, tok, table = model.c, model.tok, model.table()
+    c, tok, table, ob = model.c, model.tok, model.table(), model._out_bias()
     seqs, meta = [], []
     plens = []
     for i_it, it in enumerate(cases):
@@ -344,7 +359,7 @@ def score_mc(model, dev, cases, overlay=True, batch_size=16):
         for b, (i_it, plen, al, is_gold) in enumerate(sub_m):
             pos = torch.arange(plen - 1, plen + al - 1, device=dev)
             tgt = idx[b, plen:plen + al]
-            lg = wide(F.linear(st[b, pos], table))
+            lg = wide(F.linear(st[b, pos], table, ob))
             ces = F.cross_entropy(lg, tgt, reduction="none")
             exact = int((lg.argmax(-1) == tgt).all().item())
             by_it.setdefault(i_it, []).append((ces.mean().item(), ces.sum().item(), exact, is_gold))
@@ -358,7 +373,7 @@ def score_mc(model, dev, cases, overlay=True, batch_size=16):
 
 @torch.inference_mode()
 def score_multi_q(model, dev, multi_q, overlay=True, batch_size=16):
-    c, tok, table = model.c, model.tok, model.table()
+    c, tok, table, ob = model.c, model.tok, model.table(), model._out_bias()
     per_turn_ok = [0, 0, 0]
     per_turn_gn = [0.0, 0.0, 0.0]
     all3_ok = 0
@@ -386,7 +401,7 @@ def score_multi_q(model, dev, multi_q, overlay=True, batch_size=16):
             for ti, (a0, al) in enumerate(t_sp):
                 pos = torch.arange(a0 - 1, a0 + al - 1, device=dev)
                 tgt = idx[b, a0:a0 + al]
-                lg = wide(F.linear(st[b, pos], table))
+                lg = wide(F.linear(st[b, pos], table, ob))
                 per_turn_gn[ti] += F.cross_entropy(lg, tgt, reduction="mean").item()
                 ok = int((lg.argmax(-1) == tgt).all().item())
                 per_turn_ok[ti] += ok
@@ -406,19 +421,27 @@ def score_multi_q(model, dev, multi_q, overlay=True, batch_size=16):
 @torch.inference_mode()
 def measure_write_gates(model, dev, data):
     c, tok = model.c, model.tok
-    captured = []
+    captured, captured_r = [], []
     orig_record = model.mem.record
+    orig_retro = model.mem.retro_record if model.mem.retro_d else None
 
     def wrapped_record(h, valid):
         v, g = orig_record(h, valid)
         captured.append(g.detach().cpu())
         return v, g
 
+    def wrapped_retro(*args, **kwargs):
+        out_r = orig_retro(*args, **kwargs)
+        captured_r.append(out_r[3].detach().cpu())
+        return out_r
+
     model.mem.record = wrapped_record
+    if orig_retro is not None:
+        model.mem.retro_record = wrapped_retro
     out = {}
     try:
         for fam in ("passage_fact", "story_mc", "world_state", "rules_fact", "kv_prose"):
-            gf, gl = [], []
+            gf, gl, rf, rl = [], [], [], []
             for it in data["oow_650"][fam][:12]:
                 pt = [BOS, USER] + tok.enc(it["prompt"]) + [ASST]
                 ft = len(tok.enc(it["prompt"][:it["fact_end"]]))
@@ -426,15 +449,27 @@ def measure_write_gates(model, dev, data):
                 idx = torch.full((1, L), PAD, dtype=torch.long, device=dev)
                 idx[0, :len(pt)] = torch.tensor(pt, dtype=torch.long)
                 captured.clear()
+                captured_r.clear()
                 model(idx, thr=0.0, head=False)
                 g = captured[0][0, :len(pt), 0]
                 gf.append(g[2:2 + ft])
                 gl.append(g[2 + ft:len(pt) - 20])
+                if captured_r:
+                    rg = captured_r[0].view(1, -1, model.mem.retro_h, 1).mean(-2)[0, :len(pt), 0]
+                    rf.append(rg[2:2 + ft])
+                    rl.append(rg[2 + ft:len(pt) - 20])
             mf = torch.cat(gf).mean().item()
             ml = torch.cat(gl).mean().item()
-            out[fam] = {"g_fact": mf, "g_fill": ml, "ratio": mf / max(ml, 1e-4)}
+            entry = {"g_fact": mf, "g_fill": ml, "ratio": mf / max(ml, 1e-4)}
+            if rf:
+                rmf = torch.cat(rf).mean().item()
+                rml = torch.cat(rl).mean().item()
+                entry.update({"rg_fact": rmf, "rg_fill": rml, "rg_ratio": rmf / max(rml, 1e-4)})
+            out[fam] = entry
     finally:
         model.mem.record = orig_record
+        if orig_retro is not None:
+            model.mem.retro_record = orig_retro
     return out
 
 
@@ -446,19 +481,28 @@ def main():
     ap.add_argument("--json", help="write full metrics JSON")
     ap.add_argument("--compare", help="baseline JSON to print deltas against")
     ap.add_argument("--long", action="store_true", help="also evaluate extended OOW buckets (oow_2048, oow_4096, oow_8192); default OOW_AVG unchanged")
+    ap.add_argument("--ctx32k", action="store_true", help="also evaluate 16k and 32k OOW buckets (oow_16384, oow_32768; implies --long)")
     ap.add_argument("--closed-loop", action="store_true", help="also evaluate closed-loop generation (allowing <think>...<end>) on OOW buckets")
     a = ap.parse_args()
+    if a.ctx32k:
+        a.long = True
 
     t0 = time.time()
     m = load(a.ckpt, a.device).eval()
-    data, multi_q = build_cases(m.tok, a.n, long_ctx=a.long)
+    data, multi_q = build_cases(m.tok, a.n, long_ctx=a.long, ctx32k=a.ctx32k)
     res = {"ckpt": str(a.ckpt), "n": a.n, "chunk": m.c.chunk, "buckets": {}, "multi_q": {}, "gates": {}}
 
-    bk_order = ("in_chunk", "cross_512", "oow_650", "oow_1050") + (("oow_2048", "oow_4096", "oow_8192") if a.long else ())
+    long_bks = (("oow_2048", "oow_4096", "oow_8192") if a.long else ()) + (("oow_16384", "oow_32768") if a.ctx32k else ())
+    bk_order = ("in_chunk", "cross_512", "oow_650", "oow_1050") + long_bks
     for bk in bk_order:
         res["buckets"][bk] = {}
         ov_list = (True, False) if bk in ("oow_650", "oow_1050") else (True,)
-        bs = 16 if bk in ("in_chunk", "cross_512", "oow_650", "oow_1050") else (8 if bk == "oow_2048" else (4 if bk == "oow_4096" else 2))
+        bs = (
+            16 if bk in ("in_chunk", "cross_512", "oow_650", "oow_1050") else
+            8 if bk == "oow_2048" else
+            4 if bk == "oow_4096" else
+            2 if bk == "oow_8192" else 1
+        )
         for fam in ("passage_fact", "story_mc", "world_state", "rules_fact", "kv_prose"):
             res["buckets"][bk][fam] = {}
             for ov in ov_list:
@@ -507,6 +551,16 @@ def main():
         "oow_1050_gnll_off": bk_gnll("oow_1050", "ov_off"),
         "g_fact_mean": sum(v["g_fact"] for v in res["gates"].values()) / len(res["gates"]),
         "g_fill_mean": sum(v["g_fill"] for v in res["gates"].values()) / len(res["gates"]),
+        **({
+            "rg_fact_mean": sum(v["rg_fact"] for v in res["gates"].values()) / len(res["gates"]),
+            "rg_fill_mean": sum(v["rg_fill"] for v in res["gates"].values()) / len(res["gates"]),
+        } if "rg_fact" in next(iter(res["gates"].values())) else {}),
+        **({
+            "lex_eta0": float(m.lex_ent.eta0.item()),
+            "lex_eta1": float(m.lex_ent.eta1.item()),
+            "lex_gain0": float(m.lex_ent.eta_min + (2.0 - m.lex_ent.eta_min) * torch.sigmoid(m.lex_ent.eta0).item()),
+            "lex_gain1": float(m.lex_ent.eta_min + (2.0 - m.lex_ent.eta_min) * torch.sigmoid(m.lex_ent.eta1).item()),
+        } if getattr(m.c, "lex_ent", 0) else {}),
     }
 
     base = json.loads(Path(a.compare).read_text()) if a.compare else None
@@ -525,7 +579,9 @@ def main():
     print(f"OOW_AVG={s['oow_avg']:.1f}%{_d('oow_avg', s['oow_avg'])} (dM_gain {s['oow_dm_gain']:+.1f}pt) | "
           f"oow_650 gNLL={s['oow_650_gnll']:.3f} (off {s['oow_650_gnll_off']:.3f}, dM {s['oow_650_gnll']-s['oow_650_gnll_off']:+.3f}) | "
           f"oow_1050 gNLL={s['oow_1050_gnll']:.3f} (off {s['oow_1050_gnll_off']:.3f}, dM {s['oow_1050_gnll']-s['oow_1050_gnll_off']:+.3f})")
-    print(f"WRITE GATE g: fact={s['g_fact_mean']:.3f} vs fill={s['g_fill_mean']:.3f} (ratio {s['g_fact_mean']/max(s['g_fill_mean'],1e-4):.1f}x)")
+    print(f"WRITE GATE g: fact={s['g_fact_mean']:.3f} vs fill={s['g_fill_mean']:.3f} (ratio {s['g_fact_mean']/max(s['g_fill_mean'],1e-4):.1f}x)"
+          + (f" | RETRO g: fact={s['rg_fact_mean']:.3f} vs fill={s['rg_fill_mean']:.3f} (ratio {s['rg_fact_mean']/max(s['rg_fill_mean'],1e-4):.1f}x)" if "rg_fact_mean" in s else "")
+          + (f" | LEX eta=({s['lex_eta0']:+.2f},{s['lex_eta1']:+.2f}) gain=({s['lex_gain0']:.2f},{s['lex_gain1']:.2f})" if "lex_eta0" in s else ""))
     print(f"\n{'family':14s} | {'in_chunk':>14s} | {'cross_512':>14s} | {'oow_650 (off)':>21s} | {'oow_1050 (off)':>21s} | {'g_fact/fill':>13s}")
     for fam in ("passage_fact", "story_mc", "world_state", "rules_fact", "kv_prose"):
         def fmt_cell(bk, ov=True):
@@ -545,19 +601,18 @@ def main():
           f"avg {mq_on['avg']:5.1f}% [t1:{mq_on['t1']:.0f} t2:{mq_on['t2']:.0f} t3:{mq_on['t3']:.0f}, all3:{mq_on['all3']:.0f}%] "
           f"(off {mq_off['avg']:.1f}%, gNLL {mq_on['gnll']:.2f} vs {mq_off['gnll']:.2f})")
     if a.long:
-        for lb in ("oow_2048", "oow_4096", "oow_8192"):
+        for lb in long_bks:
             res["summary"][lb] = bk_score(lb, "ov_on")
             res["summary"][f"{lb}_gnll"] = bk_gnll(lb, "ov_on")
-        print(f"\nLONG OOW: oow_2048={res['summary']['oow_2048']:.1f}%{_d('oow_2048', res['summary']['oow_2048'])} ({res['summary']['oow_2048_gnll']:.3f}) | "
-              f"oow_4096={res['summary']['oow_4096']:.1f}%{_d('oow_4096', res['summary']['oow_4096'])} ({res['summary']['oow_4096_gnll']:.3f}) | "
-              f"oow_8192={res['summary']['oow_8192']:.1f}%{_d('oow_8192', res['summary']['oow_8192'])} ({res['summary']['oow_8192_gnll']:.3f})")
+        hdr = " | ".join(f"{lb}={res['summary'][lb]:.1f}%{_d(lb, res['summary'][lb])} ({res['summary'][f'{lb}_gnll']:.3f})" for lb in long_bks)
+        print(f"\nLONG OOW: {hdr}")
         for fam in ("passage_fact", "story_mc", "world_state", "rules_fact", "kv_prose"):
-            row = " | ".join(f"{lb}:{fmt_cell(lb):>12s}" for lb in ("oow_2048", "oow_4096", "oow_8192"))
+            row = " | ".join(f"{lb}:{fmt_cell(lb):>12s}" for lb in long_bks)
             print(f"  {fam:14s} | {row}")
 
     if a.closed_loop:
         from slm.harness import MemFS, Stream, run as run_harness
-        cl_bks = ("oow_650", "oow_1050") + (("oow_2048", "oow_8192") if a.long else ())
+        cl_bks = ("oow_650", "oow_1050") + (("oow_2048", "oow_8192") if a.long else ()) + (("oow_16384", "oow_32768") if a.ctx32k else ())
         res["closed_loop"] = {}
         print("\n=== CLOSED-LOOP OOW (allows <think>...<end>) ===")
         with torch.no_grad():
@@ -568,11 +623,11 @@ def main():
                     cases = data[bk][fam]
                     streams = []
                     for it in cases:
-                        s = Stream(MemFS(), tok=m.tok, max_gen=128, max_think=96)
+                        s = Stream(MemFS(), tok=m.tok, max_gen=4608, max_think=4096)
                         s.user(it["prompt"])
                         streams.append(s)
                     st = m.init_state(len(streams), a.device)
-                    run_harness(m, streams, st, overlay=True, thr=0.5, max_steps=16384, align=True, compact=True)
+                    run_harness(m, streams, st, overlay=True, thr=0.5, max_steps=40960 if a.ctx32k else 16384, align=True, compact=True)
                     ok = sum(int(m.tok.dec(s.answer, specials=False).strip() == it["answer"].strip()) for it, s in zip(cases, streams))
                     th_n = sum(int(bool(s.think_blocks)) for s in streams)
                     acc = 100.0 * ok / len(cases)

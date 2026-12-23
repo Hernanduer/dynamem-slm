@@ -16,8 +16,8 @@ from slm.tok import CAP, END, LOAD, PAD, RES, Vocab
 ROOT = Path("/home/lucas/agents/slm")
 WORDS_16K = ROOT / "runs/diag/words/16384-endings.txt"
 MIX9_TRAIN = next(
-    (p for p in (ROOT / "data/mix/mix18-train.json", ROOT / "data/mix/mix17-train.json", ROOT / "data/mix/mix11-train.json", ROOT / "data/mix/mix10c-train.json", ROOT / "data/mix/mix9-train.json") if p.exists()),
-    ROOT / "data/mix/mix18-train.json",
+    (p for p in (ROOT / "data/mix/mix22-train.json", ROOT / "data/mix/mix21-train.json", ROOT / "data/mix/mix20-train.json", ROOT / "data/mix/mix18-train.json", ROOT / "data/mix/mix17-train.json", ROOT / "data/mix/mix11-train.json") if p.exists()),
+    ROOT / "data/mix/mix22-train.json",
 )
 HELD_SQUAD2 = ROOT / "data/mix4-src/held/squad2.txt"
 
@@ -122,7 +122,7 @@ def test_chat_mem_eq_chain_always_at_zero():
     checked = 0
     saw_cap_confirm = 0
     saw_back_2pass = 0
-    for _ in range(300):
+    for _ in range(400):
         w.trace, w.spots, w.long_followups = {}, {}, []
         out = t_chat_mem(w)
         if out and any(op in out[0] for op in (" == ", " = ", " equals ", " means ")):
@@ -389,6 +389,96 @@ def test_p_sheet_50_50_split_and_oov_task_conv():
                           sheets_used=got["used"], loads=got["held"], fed_rows=got["feeding"], rest=False)
     loss.backward()
     assert torch.isfinite(loss)
+
+
+def test_d321_grounded_dm_load_invariants_and_loss():
+    """Verify D321 grounded dM <load> + <think> generators: fed_next==mask parity, 2-hop HotpotQA/proc chains,
+    <err>no set<end> miss/retry & refusal never enter c.loads, anti-shortcut <res>ok: lead, and SLM.loss backward."""
+    from slm.model import fed_next
+    from slm.sheet_loads import sample_dm_load_conv
+    from slm.tasks import Conv, Turn, _LOOKUP_AGAIN_TID, _LOOKUP_MISS_TID, _LOOKUP_TID
+    from slm.tok import ERR, THINK
+
+    tok = _tok()
+    ws = WikiSheets.from_corpus(Corpus(str(MIX9_TRAIN)), tok) if MIX9_TRAIN.exists() else None
+    if ws is not None and len(ws) >= 2:
+        assert len(ws.hotpot_items) >= 500, f"expected >=500 HotpotQA 2-hop pairs, got {len(ws.hotpot_items)}"
+        for item in ws.hotpot_items[:50]:
+            kind, t1, s1, b1, t2, s2, b2, q, ans = item
+            assert s1 != s2
+            if kind == "bridge":
+                assert ans.lower() not in b1.lower() and ans.lower() in b2.lower()
+
+    rng = random.Random(3210)
+    convs = []
+    subkinds = set()
+    saw_err = saw_think = saw_two = saw_lead = 0
+    kinds = ("wiki", "hop2", "compute") if (ws is not None and len(ws) >= 2) else ("hop2", "compute")
+    for i in range(36):
+        c, sk = sample_dm_load_conv(
+            rng, 512, 256, tok, ws,
+            _LOOKUP_TID, _LOOKUP_AGAIN_TID, _LOOKUP_MISS_TID, Turn, Conv,
+            kind=kinds[i % len(kinds)],
+        )
+        convs.append(c)
+        subkinds.add(sk)
+        assert 1 <= len(c.loads) <= 2
+        if len(c.loads) == 2:
+            saw_two += 1
+        packed, sheets, load_at = as_tensor([c], 512, 256, 2)
+        idx = packed[:, 0].long()
+        mask = packed[:, 1].long()
+        ids = idx[0].tolist()
+        # Exact fed_next parity at every non-PAD position!
+        fn = fed_next(idx)
+        non_pad = idx[:, 1:] != PAD
+        assert torch.equal(fn[:, :-1][non_pad], (mask[:, 1:] == 0)[non_pad]), f"fed_next/mask mismatch in {sk}"
+        # Every successful load in c.loads aligns with END + RES and exists in c.sheets
+        for h, pos in c.loads.items():
+            assert h in c.sheets
+            assert ids[pos] == END and ids[pos + 1] == RES
+            # Check anti-shortcut when <res>ok: <lead> is used outside overview turn
+            res_end = ids.index(END, pos + 2)
+            res_txt = tok.dec(ids[pos + 2:res_end], specials=False)
+            if res_txt.startswith("ok: "):
+                saw_lead += 1
+        if ERR in ids:
+            saw_err += 1
+            # Every ERR payload must have mask == 0
+            e_pos = ids.index(ERR)
+            e_end = ids.index(END, e_pos + 1)
+            assert all(mask[0, j].item() == 0 for j in range(e_pos, e_end + 1))
+        if THINK in ids:
+            saw_think += 1
+
+    assert saw_two >= 8 and saw_think >= 30 and saw_err >= 4
+    if ws is not None and len(ws) >= 2:
+        assert "hotpot_bridge" in subkinds or "hotpot_compare" in subkinds
+        assert "wiki_auto_load" in subkinds or "wiki_overview_dm" in subkinds
+        assert saw_lead >= 2
+
+    # Full SLM.loss backward with compact_sets + swap on a batch of D321 2-hop / retry / compute convs
+    batch = as_tensor(convs[:6], 512, 256, 2)
+    calmable = torch.zeros(len(KINDS), dtype=torch.bool)
+    calmable[KINDS.index("story")] = True
+    got = Scan(256, 8, True, KINDS.index("story"), calmable)(*batch)
+    assert got["sheet"] is True and got["thinks"] is False
+    cfg = Config(
+        d=64, mlp=128, dk=32, dv=32, expand=128, chunk=256,
+        words=len(tok), dw=32, id_dim=16, small_emb=bool(len(tok)),
+        max_loops=4, cap=12, slots=3, feed=True, point=16, ahead=True, nowhere=True, fed_once=True,
+    )
+    m = SLM(cfg)
+    m.tok = tok
+    conv, sheets, load_at = batch
+    idx, mask = conv[:, 0].long(), conv[:, 1].float()
+    weight = (mask + 0.1 * (1 - mask)) * (idx != PAD)
+    think = F.pad(mask[:, 1:], (0, 1)) > 0
+    loss, st = m.loss(idx, weight, think, sheets.long(), load_at.long(), 0.5, 0.25,
+                      thoughts=None, sheets_used=got["used"], loads=got["held"], rest=False)
+    loss.backward()
+    assert torch.isfinite(loss)
+
 
 
 

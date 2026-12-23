@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from .tasks import KINDS, Conv, Turn
-from .tok import ASST, END as END_TOK, EOT, THINK, USER, VOCAB
+from .tok import ASST, END as END_TOK, EOT, ERR, LOAD, RES, THINK, USER, VOCAB
 
 END = b"<|endoftext|>"
 STORY = KINDS.index("story")
@@ -217,14 +217,15 @@ class Corpus:
                 self._chat_idx, self._chat_draw = chat_idx, chat_draw
             self.cuts = None
             return
-        if not os.path.exists(path + ".idx.npy"):
+        idx_path = path + ".idx.npy"
+        if not os.path.exists(idx_path) or os.path.getmtime(idx_path) < os.path.getmtime(path):
             with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
                 cuts, at = [0], m.find(END)
                 while at >= 0:
                     cuts.append(at + len(END))
                     at = m.find(END, cuts[-1])
-                np.save(path + ".idx.npy", np.array(cuts + [len(m)], np.int64))
-        self.cuts = np.load(path + ".idx.npy")
+                np.save(idx_path, np.array(cuts + [len(m)], np.int64))
+        self.cuts = np.load(idx_path)
 
     def __getstate__(self):  # each data worker opens its own map
         return {**self.__dict__, "_map": None}
@@ -354,23 +355,88 @@ def _compact_cot(plan):
     return s.replace("—", "-")
 
 
-def _encode_reply(r, pname, ans, tok, think_story=0.0):
-    """Encode an assistant reply, optionally wrapping an existing rationale or explicit `<|think|>...<|/think|>`
-    block into `<think>...<end>` (always stripping the raw markers when `think_story` is off or not drawn)."""
+_INLINE_TAG_RE = re.compile(
+    r"<\|think\|>(.*?)<\|/think\|>"
+    r"|<\|load\|>([A-Za-z0-9_.-]{1,32})<\|res\|>(.*?)<\|/res\|>(?:<\|sheet\|>(.*?)<\|/sheet\|>)?"
+    r"|<\|load\|>([A-Za-z0-9_.-]{1,32})<\|err\|>(.*?)<\|/err\|>",
+    re.S,
+)
+
+
+def _encode_reply(r, pname, ans, tok, think_story=0.0, allow_loads=False):
+    """Encode an assistant reply, optionally wrapping `<|think|>...<|/think|>` or rationale splits, and
+    when `allow_loads=True` parsing inline `<|load|>slug<|res|>...<|/res|>[<|sheet|>...<|/sheet|>]` into real
+    special tokens + per-token mask (`0` on `<res>`/`<err>`) + `dM` sheets/load offsets.
+    Returns `(toks, mask, final_ans, turn_loads, sheet_map)` when `allow_loads=True`, else `(toks, final_ans)`."""
     s = ans.strip()
+    if "<|load|>" in s:
+        toks, mask, turn_loads, sheet_map = [], [], [], {}
+        pos = 0
+        final_parts = []
+        for m in _INLINE_TAG_RE.finditer(s):
+            gap = s[pos:m.start()].strip()
+            if gap:
+                gt = tok.enc(gap)
+                toks.extend(gt)
+                mask.extend([1] * len(gt))
+                final_parts.append(gap)
+            th_txt, ld_ok, res_txt, sh_txt, ld_err, err_txt = m.groups()
+            if th_txt is not None:
+                th_clean = _compact_cot(th_txt.strip())
+                if th_clean and (think_story > 0 or allow_loads):
+                    bt = [THINK] + tok.enc(th_clean) + [END_TOK]
+                    toks.extend(bt)
+                    mask.extend([1] * len(bt))
+            elif ld_ok is not None:
+                if allow_loads:
+                    a_toks = tok.enc(ld_ok)
+                    end_off = len(toks) + 1 + len(a_toks)
+                    call = [LOAD] + a_toks + [END_TOK]
+                    toks.extend(call)
+                    mask.extend([1] * len(call))
+                    r_toks = [RES] + tok.enc((res_txt or "ok").strip()[:240]) + [END_TOK]
+                    toks.extend(r_toks)
+                    mask.extend([0] * len(r_toks))
+                    if sh_txt and sh_txt.strip():
+                        turn_loads.append((ld_ok, end_off))
+                        sheet_map[ld_ok] = sh_txt.strip()
+            elif ld_err is not None:
+                if allow_loads:
+                    a_toks = tok.enc(ld_err)
+                    call = [LOAD] + a_toks + [END_TOK]
+                    toks.extend(call)
+                    mask.extend([1] * len(call))
+                    e_toks = [ERR] + tok.enc((err_txt or "no set").strip()[:120]) + [END_TOK]
+                    toks.extend(e_toks)
+                    mask.extend([0] * len(e_toks))
+            pos = m.end()
+        rem = s[pos:].strip()
+        if rem:
+            rt = tok.enc(rem)
+            toks.extend(rt)
+            mask.extend([1] * len(rt))
+            final_parts.append(rem)
+        toks.append(EOT)
+        mask.append(1)
+        final_ans = " ".join(final_parts).strip() or rem
+        return (toks, mask, final_ans, turn_loads, sheet_map) if allow_loads else (toks, final_ans)
     if s.startswith("<|think|>") and "<|/think|>" in s:
         plan, _, final = s[len("<|think|>"):].partition("<|/think|>")
         plan, final = plan.strip(), final.strip()
         if plan and final:
             if think_story > 0 and r.random() < think_story:
-                return [THINK] + tok.enc(_compact_cot(plan)) + [END_TOK] + tok.enc(final) + [EOT], final
-            return tok.enc(final) + [EOT], final
+                out = [THINK] + tok.enc(_compact_cot(plan)) + [END_TOK] + tok.enc(final) + [EOT]
+                return (out, [1] * len(out), final, [], {}) if allow_loads else (out, final)
+            out = tok.enc(final) + [EOT]
+            return (out, [1] * len(out), final, [], {}) if allow_loads else (out, final)
     if think_story > 0 and r.random() < think_story:
         got = _split_rationale(pname, ans)
         if got is not None:
             plan, final = got
-            return [THINK] + tok.enc(_compact_cot(plan)) + [END_TOK] + tok.enc(final) + [EOT], final
-    return tok.enc(ans) + [EOT], ans
+            out = [THINK] + tok.enc(_compact_cot(plan)) + [END_TOK] + tok.enc(final) + [EOT]
+            return (out, [1] * len(out), final, [], {}) if allow_loads else (out, final)
+    out = tok.enc(ans) + [EOT]
+    return (out, [1] * len(out), ans, [], {}) if allow_loads else (out, ans)
 
 
 def chat_turns(r, corpus, max_toks, tok, max_turns=3, think_story=0.0):
@@ -402,53 +468,214 @@ def chat_turns(r, corpus, max_toks, tok, max_turns=3, think_story=0.0):
     return []
 
 
-def story_conv(r, corpus, max_len, tok, think_story=0.0):
-    """Open text as turns, filling max_len tokens. Prose (`story`, `page`, `lesson`, `lines`) keeps prefix
-    truncation where room ends; scored QA/chat/code (`qa`, `ask`, `talk`, `code`) packs complete turns so
-    prompts and gold replies are not silently clipped mid-turn once at least one turn fits."""
-    turns, n = [], 1
-    misses, fallback, doc_idx = 0, None, 0
-    while n < max_len - 8 and misses < 16:
+def _encode_doc_turns(r, text, how, pname, tok, think_story):
+    """Encode all `(user, asst)` turns of one corpus document into unclipped turn tuples."""
+    is_qa = how in ("qa", "ask", "talk", "code")
+    raw_turns = []
+    for prompt, ans in pairs(r, text, how, tok):
+        head = [USER] + tok.enc(prompt) + [ASST]
+        tail, tail_mask, final_ans, t_loads, t_sheets = _encode_reply(r, pname, ans, tok, think_story, allow_loads=True)
+        raw_turns.append((prompt, final_ans, head, tail, tail_mask, t_loads, t_sheets))
+    return raw_turns, is_qa
+
+
+def _fit_doc_to_cap(raw_turns, is_qa, cap, max_sheets):
+    """Fit one encoded document into at most `cap` tokens and `max_sheets` sheets.
+    Preserves whole turns for QA/code/load docs (prefix-clipping only when turn 0 alone exceeds `cap`);
+    prefix-clips prose only when the doc itself exceeds `cap`."""
+    out_turns, sh_map, used = [], {}, 0
+    for prompt, final_ans, head, tail, tail_mask, t_loads, t_sheets in raw_turns:
+        room = cap - used
+        if room <= 8:
+            break
+        new_keys = [k for k in t_sheets if k not in sh_map]
+        if len(sh_map) + len(new_keys) > max_sheets:
+            if out_turns:
+                break
+            continue
+        full = head + tail
+        full_mask = [0] * len(head) + tail_mask
+        if (is_qa or t_loads) and len(full) > room:
+            if out_turns:
+                break
+            if len(head) >= room:
+                break
+            if t_loads:
+                # Keep only load directives strictly inside the kept prefix
+                toks = full[:room]
+                m_tok = full_mask[:len(toks)]
+            else:
+                toks = full[:room]
+                m_tok = full_mask[:len(toks)]
+        else:
+            toks = full[:room]
+            m_tok = full_mask[:len(toks)]
+        kept_loads = []
+        turn_sh = {}
+        for h_ld, off_ld in t_loads:
+            abs_off = len(head) + off_ld
+            if abs_off + 1 < len(toks) and h_ld in t_sheets:
+                kept_loads.append((h_ld, abs_off))
+                if h_ld not in sh_map:
+                    sh_map[h_ld] = t_sheets[h_ld]
+                    turn_sh[h_ld] = t_sheets[h_ld]
+        out_turns.append((prompt, final_ans, toks, m_tok, kept_loads, turn_sh))
+        used += len(toks)
+    return out_turns, sh_map, used
+
+
+def story_conv(r, corpus, max_len, tok, think_story=0.0, whole_docs=True):
+    """Open text as turns, filling max_len tokens.
+    When `whole_docs=True` (training default), uses renewal-unbiased whole-doc packing: documents that fit
+    in `max_len - 1` are never mid-row prefix-clipped or length-biased dropped; on the first overflow of a
+    row's remaining `room`, the overflowing doc is promoted whole to slot 0 with exact probability `room / eff_len`
+    (repacking earlier short docs around it) or skipped to finish filling the gap with shorter docs.
+    When `whole_docs=False` (used by `fixed_stories` for apples-to-apples held bpc), keeps legacy prefix packing.
+    Also parses inline `<|load|>slug<|res|>...<|/res|><|sheet|>...<|/sheet|>` directives into real `dM` sheets."""
+    max_sheets = min(32, max(2, max_len // 256))
+    if not whole_docs:
+        turns, sheets, loads, n = [], {}, {}, 1
+        misses, fallback, doc_idx = 0, None, 0
+        while n < max_len - 8 and misses < 16:
+            text = ""
+            while not text:
+                i = pick(r, corpus)
+                text = corpus[i]
+            how = given(corpus, i)
+            pname = part_name(corpus, i)
+            is_qa = how in ("qa", "ask", "talk", "code")
+            added = False
+            for prompt, ans in pairs(r, text, how, tok):
+                if n >= max_len - 8:
+                    break
+                head = [USER] + tok.enc(prompt) + [ASST]
+                tail, tail_mask, final_ans, t_loads, t_sheets = _encode_reply(r, pname, ans, tok, think_story, allow_loads=True)
+                new_keys = [k for k in t_sheets if k not in sheets]
+                if len(sheets) + len(new_keys) > max_sheets:
+                    if turns:
+                        break
+                    continue
+                full = head + tail
+                full_mask = [0] * len(head) + tail_mask
+                room = max_len - n
+                if (is_qa or t_loads) and len(full) > room:
+                    if turns:
+                        break
+                    if fallback is None and not t_loads:
+                        fallback = (prompt, final_ans, head, tail, tail_mask)
+                    if len(head) >= room or misses < 6:
+                        break
+                toks = full[:room]
+                m_tok = full_mask[:len(toks)]
+                kept_loads = []
+                for h_ld, off_ld in t_loads:
+                    abs_off = len(head) + off_ld
+                    if abs_off + 1 < len(toks) and h_ld in t_sheets:
+                        kept_loads.append((h_ld, abs_off))
+                        if h_ld not in loads:
+                            sheets[h_ld] = t_sheets[h_ld]
+                            loads[h_ld] = n + abs_off
+                turns.append(Turn(STORY, prompt, final_ans, toks, m_tok, {}, {}, kept_loads, doc=doc_idx))
+                n += len(toks)
+                added = True
+            if added:
+                doc_idx += 1
+                misses = 0
+            else:
+                misses += 1
+                if turns and misses >= 4:
+                    break
+        if not turns and fallback is not None:
+            prompt, ans, head, tail, tail_mask = fallback
+            toks = (head + tail)[:max_len - 1]
+            m_tok = ([0] * len(head) + tail_mask)[:len(toks)]
+            turns.append(Turn(STORY, prompt, ans, toks, m_tok, {}, {}, [], doc=0))
+        return Conv(turns, sheets, loads, tok)
+
+    cap = max_len - 1
+    docs = []          # list of (doc_turns, sh_map, doc_len)
+    used_sheets = {}   # slug -> sheet_text across currently kept docs
+    used = 0
+    misses = 0
+    promoted = False
+    while used < cap - 8 and misses < 12:
         text = ""
         while not text:
             i = pick(r, corpus)
             text = corpus[i]
         how = given(corpus, i)
         pname = part_name(corpus, i)
-        is_qa = how in ("qa", "ask", "talk", "code")
-        added = False
-        for prompt, ans in pairs(r, text, how, tok):
-            if n >= max_len - 8:
-                break
-            head = [USER] + tok.enc(prompt) + [ASST]
-            tail, final_ans = _encode_reply(r, pname, ans, tok, think_story)
-            full = head + tail
-            room = max_len - n
-            if is_qa and len(full) > room:
-                if turns:
-                    break
-                if fallback is None:
-                    fallback = (prompt, final_ans, head, tail)
-                # If even the first turn exceeds `max_len - 1`, try another draw first;
-                # only accept a clipped QA turn if no shorter turn exists in the corpus.
-                if len(head) >= room or misses < 6:
-                    break
-            toks = full[:room]
-            turns.append(Turn(STORY, prompt, final_ans, toks, ([0] * len(head) + [1] * len(tail))[:len(toks)], {}, {}, [], doc=doc_idx))
-            n += len(toks)
-            added = True
-        if added:
-            doc_idx += 1
-            misses = 0
-        else:
+        raw_turns, is_qa = _encode_doc_turns(r, text, how, pname, tok, think_story)
+        if not raw_turns:
             misses += 1
-            if turns and misses >= 4:
+            continue
+        raw_len = sum(len(h) + len(tl) for _, _, h, tl, _, _, _ in raw_turns)
+        room = cap - used
+        if raw_len <= room:
+            d_turns, d_sh, d_len = _fit_doc_to_cap(raw_turns, is_qa, room, max_sheets)
+            new_keys = [k for k in d_sh if k not in used_sheets]
+            if d_turns and len(used_sheets) + len(new_keys) <= max_sheets:
+                docs.append((d_turns, d_sh, d_len))
+                used_sheets.update(d_sh)
+                used += d_len
+                misses = 0
+                continue
+            misses += 1
+            if docs and misses >= 6:
                 break
-    if not turns and fallback is not None:
-        prompt, ans, head, tail = fallback
-        toks = (head + tail)[:max_len - 1]
-        turns.append(Turn(STORY, prompt, ans, toks, ([0] * len(head) + [1] * len(tail))[:len(toks)], {}, {}, [], doc=0))
-    return Conv(turns, {}, {}, tok)
+            continue
+
+        # Overflow: either empty row (must fit up to `cap`), or renewal-unbiased whole-doc promotion
+        if not docs:
+            d_turns, d_sh, d_len = _fit_doc_to_cap(raw_turns, is_qa, cap, max_sheets)
+            if d_turns:
+                docs.append((d_turns, d_sh, d_len))
+                used_sheets.update(d_sh)
+                used += d_len
+                misses = 0
+                continue
+            misses += 1
+            continue
+
+        eff_len = min(raw_len, cap)
+        if not promoted and r.random() < (room / float(eff_len)):
+            d_turns, d_sh, d_len = _fit_doc_to_cap(raw_turns, is_qa, cap, max_sheets)
+            if d_turns and len(d_sh) <= max_sheets:
+                promoted = True
+                new_docs = [(d_turns, d_sh, d_len)]
+                new_sh = dict(d_sh)
+                new_used = d_len
+                for old_t, old_sh, old_l in docs:
+                    if new_used + old_l > cap:
+                        continue
+                    extra_k = [k for k in old_sh if k not in new_sh]
+                    if len(new_sh) + len(extra_k) > max_sheets:
+                        continue
+                    new_docs.append((old_t, old_sh, old_l))
+                    new_sh.update(old_sh)
+                    new_used += old_l
+                docs, used_sheets, used = new_docs, new_sh, new_used
+                misses = 0
+                if cap - used < 64:
+                    break
+                continue
+        misses += 1
+        if misses >= 6:
+            break
+
+    # Flatten finalized docs into Turn list with exact doc IDs and absolute dM load offsets
+    turns, sheets, loads, n = [], {}, {}, 1
+    for doc_idx, (d_turns, _d_sh, _d_len) in enumerate(docs):
+        for prompt, final_ans, toks, m_tok, kept_loads, turn_sh in d_turns:
+            turn_loads_clean = []
+            for h_ld, abs_off in kept_loads:
+                if h_ld in turn_sh and h_ld not in loads:
+                    sheets[h_ld] = turn_sh[h_ld]
+                    loads[h_ld] = n + abs_off
+                    turn_loads_clean.append((h_ld, abs_off))
+            turns.append(Turn(STORY, prompt, final_ans, toks, m_tok, {}, {}, turn_loads_clean, doc=doc_idx))
+            n += len(toks)
+    return Conv(turns, sheets, loads, tok)
 
 
 _WIKI_STOP = frozenset({
@@ -470,12 +697,14 @@ _OOV_SHORT_OK = frozenset(("a", "i", "s", "t", "d", "m", "re", "ve", "ll"))
 class WikiSheets:
     """Read-only index of realistic Wikipedia section sheets + verified positive/unanswerable QAs
     (extracted once in the parent process from the SQuAD v2 training slice, plus optional FairytaleQA/CoQA
-    prose reading passages and byte-spelled OOV SimpleWiktionary definitions for D231, for COW sharing across workers)."""
+    prose reading passages, HotpotQA 2-hop bridge/comparison pairs for D321, and byte-spelled OOV
+    SimpleWiktionary definitions for D231, for COW sharing across workers)."""
 
-    def __init__(self, items, extra_items=(), oov_defs=()):
+    def __init__(self, items, extra_items=(), oov_defs=(), hotpot_items=()):
         self.items = tuple(items)              # SQuAD v2 Wikipedia: (para, head, pos_tuple, neg_tuple)
         self.extra_items = tuple(extra_items)  # FairytaleQA / CoQA: (para, head, pos_tuple, neg_tuple, ordered)
         self.oov_defs = tuple(oov_defs)        # Clean byte-spelled OOV words w/ 100% in-vocab defs: (word, pos, defn)
+        self.hotpot_items = tuple(hotpot_items)  # HotpotQA 2-hop pairs: (kind, t1, s1, b1, t2, s2, b2, q, ans)
 
     @classmethod
     def load_oov_defs(cls, tok, split="train", path=None, allow_self=True):
@@ -643,8 +872,10 @@ class WikiSheets:
         oov = cls.load_oov_defs(tok, "train")
         parts = getattr(corpus, "_parts", None)
         if parts:
+            from .sheet_loads import extract_hotpot_pairs
             wiki_items = []
             extra_items = []
+            hotpot_items = []
             for p in parts:
                 nm = p.get("name", "").lower()
                 c = corpus._files[p.get("fkey", p["file"])]
@@ -656,8 +887,10 @@ class WikiSheets:
                         extra_items.append((para, head, pos_t, neg_t, False))
                 elif "coqa" in nm:
                     extra_items.extend(cls._build_from_range(c, lo, hi, tok, max_chars=1900, ordered=True))
+                elif "hotpotqa" in nm and "clues" not in nm and len(hotpot_items) < 8000:
+                    hotpot_items.extend(extract_hotpot_pairs(c, lo, hi, max_items=8000 - len(hotpot_items)))
             if wiki_items:
-                return cls(wiki_items, extra_items, oov)
+                return cls(wiki_items, extra_items, oov, hotpot_items)
         # Fallback for raw mix4/mix5 text corpora
         if len(corpus) in (1098350, 1109135):
             return cls(cls._build_from_range(corpus, 882485, 891573, tok), oov_defs=oov)

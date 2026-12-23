@@ -479,10 +479,34 @@ def _check_grid_steps(ans, gold):
     g = gold.strip().lower()
     if g in ("yes", "no"):
         return _named_labels(ans, {"yes": ["yes"], "no": ["no"]}) == {g}
-    ch = dict(_ALL_DIR_CHOICES)
-    if g not in ch:
-        ch[g] = [g, g.replace("-", " ")]
-    return _named_labels(ans, ch) == {g}
+    if g in _ALL_DIR_CHOICES or g == "same spot":
+        ch = dict(_ALL_DIR_CHOICES)
+        if g not in ch:
+            ch[g] = [g, g.replace("-", " ")]
+        return _named_labels(ans, ch) == {g}
+    # Generic spatial entity answer (`entity_lookup` or `farther`, e.g. `"the hall"`, `"Alice"`, `"A"`, `"the red cone"`)
+    s = ans.strip()
+    if ";" in s or re.search(r"\bor\b", s.lower()):
+        return False
+    an = _norm_txt(s)
+    gn = _norm_txt(g)
+    if not an or not gn:
+        return False
+    core = re.sub(r"^(?:the|a|an)\s+", "", gn).strip()
+    a_core = re.sub(r"^(?:the|a|an)\s+", "", an).strip()
+    if not core:
+        return False
+    if a_core == core or an == gn:
+        return True
+    if len(an) > max(40, len(gn) * 2 + 18):
+        return False
+    if len(core) == 1:
+        # Single-letter entity (`A`..`Z`): require exact letter match without competing uppercase letters
+        caps_a = set(re.findall(r"\b[A-Z]\b", s))
+        if caps_a and caps_a != {gold.strip().upper()}:
+            return False
+        return bool(re.search(rf"(?:^|\b(?:is|agent|object|item|symbol|unit|block|marker|figure|token)\s+){re.escape(core)}$", an))
+    return _has_words(an, core)
 
 
 def _check_kinship(ans, gold):
@@ -541,12 +565,35 @@ def _strip_think_tags(ans):
     return s
 
 
+_WT_CAP_SKIP = frozenset({
+    "the", "who", "what", "where", "which", "when", "why", "how", "before", "after", "while", "then",
+    "next", "now", "well", "does", "did", "is", "are", "was", "were", "can", "could", "would", "in",
+    "on", "at", "by", "from", "into", "to", "one", "more", "so", "if", "and", "or", "but", "not",
+    "put", "place", "add", "drop", "set", "pack", "tuck", "move", "shift", "carry", "transfer", "bring",
+    "remove", "take", "pull", "lift", "grab", "empty", "clear", "unload", "dump",
+})
+
+_WT_COUNT_WORDS = {
+    "0": ["0", "zero", "none", "no objects", "no items", "nothing"],
+    "1": ["1", "one"],
+    "2": ["2", "two"],
+    "3": ["3", "three"],
+    "4": ["4", "four"],
+    "5": ["5", "five"],
+    "6": ["6", "six"],
+    "7": ["7", "seven"],
+    "8": ["8", "eight"],
+    "9": ["9", "nine"],
+}
+
+
 def _make_world_track_checker(prompt, gold):
     """Build an exact, order-invariant verifier for every `t_world_track` subtype (open-container Boxes + bAbI)."""
     g_raw = gold.strip()
     g_low = g_raw.lower()
     p_low = prompt.lower()
     q_sent = re.split(r"(?<=[.!?])\s+", prompt.strip())[-1].lower()
+    body_low = prompt[:max(0, len(prompt) - len(q_sent))].lower()
 
     # 1. Yes / No / Maybe / It does not say
     if g_low in ("yes", "no", "maybe", "it does not say"):
@@ -557,11 +604,8 @@ def _make_world_track_checker(prompt, gold):
     m_pl = re.fullmatch(r"(?:in|on|by|under)\s+the\s+([a-z]+)", g_low)
     if m_pl:
         gold_loc = m_pl.group(1)
-        locs = set(re.findall(r"\b(?:in|on|by|under|to|at|from|into)\s+the\s+([a-z]+)\b", p_low))
+        locs = set(re.findall(r"\b(?:in|on|by|under|to|at|from|into|toward|entered|left|reached)\s+the\s+([a-z]+)\b", body_low))
         locs.add(gold_loc)
-        # Drop any non-location object mentioned in the question itself (e.g., "where the one with the teddy is")
-        q_objs = set(re.findall(r"\bthe\s+([a-z]+)\b", q_sent)) - {gold_loc}
-        locs -= q_objs
         ch = {loc: [loc] for loc in locs}
         return lambda ans, th, c=ch, gl=gold_loc: _is_clean_answer(ans) and _named_labels(ans, c) == {gl}
 
@@ -574,15 +618,44 @@ def _make_world_track_checker(prompt, gold):
         ch = {c: [c] for c in conts}
         return lambda ans, th, c=ch, gl=g_low: _is_clean_answer(ans) and _named_labels(ans, c) == {gl}
 
-    # 4. Colored container answer ("the brown crib", "the red basket", ...) when asked "which <container>..."
+    # 4. Colored container answer ("the brown crib", "the red basket", ...)
     m_cc = re.fullmatch(r"the\s+([a-z]+)\s+([a-z]+)", g_low)
-    if m_cc and m_cc.group(1) in T.COLORS and re.search(r"\bwhich\b", q_sent):
+    if m_cc and m_cc.group(1) in T.COLORS:
         cname = m_cc.group(2)
-        conts = {f"{col} {cname}" for col in re.findall(rf"\bthe\s+([a-z]+)\s+{re.escape(cname)}\b", p_low)}
-        target = f"{m_cc.group(1)} {cname}"
-        conts.add(target)
-        ch = {c: [c, f"the {c}"] for c in conts}
-        return lambda ans, th, c=ch, t=target: _is_clean_answer(ans) and _named_labels(ans, c) == {t}
+        found_cols = set(re.findall(rf"\bthe\s+([a-z]+)\s+{re.escape(cname)}\b", p_low))
+        if re.search(r"\bwhich\b", q_sent) or len(found_cols) >= 2:
+            conts = {f"{col} {cname}" for col in found_cols}
+            target = f"{m_cc.group(1)} {cname}"
+            conts.add(target)
+            ch = {c: [c, f"the {c}"] for c in conts}
+            return lambda ans, th, c=ch, t=target: _is_clean_answer(ans) and _named_labels(ans, c) == {t}
+
+    # 4a. Integer count answer ("0", "1", "2", ...)
+    if g_low.isdigit():
+        cnt_choices = dict(_WT_COUNT_WORDS)
+        if g_low not in cnt_choices:
+            cnt_choices[g_low] = [g_low]
+        for extra_n in re.findall(r"\b\d+\b", p_low):
+            cnt_choices.setdefault(extra_n, [extra_n])
+        return lambda ans, th, c=cnt_choices, gl=g_low: _is_clean_answer(ans) and _named_labels(ans, c) == {gl}
+
+    # 4b. Unheld object ("no one" / "nobody")
+    if g_low in ("no one", "nobody"):
+        ppl = {w.lower() for w in re.findall(r"\b([A-Z][a-zA-Z'-]{1,})\b", prompt) if w.lower() not in _WT_CAP_SKIP}
+        def _chk_no_one(ans, th, names=frozenset(ppl)):
+            if not _is_clean_answer(ans):
+                return False
+            if not any(_has_words(ans, w) for w in ("no one", "nobody", "none")):
+                return False
+            return not any(_has_words(ans, n) for n in names)
+        return _chk_no_one
+
+    # 4c. Single capitalized person name ("Mia", "Sam", "Whiskers", ...)
+    if re.fullmatch(r"[A-Z][a-zA-Z'-]{1,}", g_raw) and g_low not in ("yes", "no", "maybe", "nothing", "none"):
+        ppl = {w.lower() for w in re.findall(r"\b([A-Z][a-zA-Z'-]{1,})\b", prompt) if w.lower() not in _WT_CAP_SKIP}
+        ppl.add(g_low)
+        ch = {n: [n] for n in ppl}
+        return lambda ans, th, c=ch, gl=g_low: _is_clean_answer(ans) and _named_labels(ans, c) == {gl}
 
     # 5. Empty container ("nothing" / "none") or multi/single item set ("the ink and the trail", "the straw")
     # Extract scenario items from prompt (`the <noun>` excluding colors, container nouns from question, and "one")
@@ -658,7 +731,7 @@ def _make_story_pick_checker(prompt, gold):
     opts = []
     if ":" in tail:
         after = tail.rsplit(":", 1)[1].strip()
-        if after.endswith("?"):
+        if after.endswith(("?", ".")):
             after = after[:-1].strip()
         sep = "; " if "; " in after else ", "
         raw_parts = [p.strip() for p in after.split(sep) if p.strip()]
@@ -801,44 +874,44 @@ class ThinkTaskPool:
                 if p.exists():
                     return p
             return root / rels[-1]
-        # Prefer self-contained mix18/train/ first, falling back to mix17/train/ and legacy mix10b/mix11/mix13 directories
-        folio_p = _pick("mix18/train/folio-train.txt", "mix17/train/folio-train.txt", "mix11-src/folio-train-bal.txt", "mix11-src/folio-train.txt")
+        # Prefer self-contained mix22/train/ first, falling back to mix18/mix17 and legacy directories
+        folio_p = _pick("mix22/train/folio-train.txt", "mix18/train/folio-train.txt", "mix17/train/folio-train.txt", "mix11-src/folio-train-bal.txt", "mix11-src/folio-train.txt")
         self.folio_tr = self._load_folio(folio_p)
         by_lbl = defaultdict(list)
         for item in self.folio_tr:
             by_lbl[item[1]].append(item)
         self.folio_by_label = tuple((lbl, tuple(v)) for lbl, v in sorted(by_lbl.items()) if v)
-        self.race_mc = self._load_mc(_pick("mix18/train/race-train.txt", "mix17/train/race-train.txt", "mix10b-src/clean-race_reading_comprehension-train.txt"), limit=8000)
+        self.race_mc = self._load_mc(_pick("mix22/train/race-train.txt", "mix18/train/race-train.txt", "mix17/train/race-train.txt", "mix10b-src/clean-race_reading_comprehension-train.txt"), limit=8000)
         self.logic_mc = (
-            self._load_mc(_pick("mix18/train/logiqa2-train.txt", "mix17/train/logiqa2-train.txt", "mix10b-src/logiqa2-train.txt"), limit=6000)
-            + self._load_mc(_pick("mix18/train/reclor-train.txt", "mix17/train/reclor-train.txt", "mix10b-src/reclor-train.txt"), limit=3500)
+            self._load_mc(_pick("mix22/train/logiqa2-train.txt", "mix18/train/logiqa2-train.txt", "mix17/train/logiqa2-train.txt", "mix10b-src/logiqa2-train.txt"), limit=6000)
+            + self._load_mc(_pick("mix22/train/reclor-train.txt", "mix18/train/reclor-train.txt", "mix17/train/reclor-train.txt", "mix10b-src/reclor-train.txt"), limit=3500)
         )
-        self.gsm8k = self._load_gsm8k(_pick("mix18/train/math_reasoning-train.txt", "mix17/train/math_reasoning-train.txt", "mix10b-src/math_reasoning-train.txt")) if mode != "tier4" else ()
-        self.esnli = self._load_esnli(_pick("mix18/train/e_snli-train.txt", "mix17/train/e_snli-train.txt", "mix10b-src/clean-e_snli-train.txt")) if mode != "tier4" else ()
+        self.gsm8k = self._load_gsm8k(_pick("mix22/train/math_reasoning-train.txt", "mix18/train/math_reasoning-train.txt", "mix17/train/math_reasoning-train.txt", "mix10b-src/math_reasoning-train.txt")) if mode != "tier4" else ()
+        self.esnli = self._load_esnli(_pick("mix22/train/e_snli-train.txt", "mix18/train/e_snli-train.txt", "mix17/train/e_snli-train.txt", "mix10b-src/clean-e_snli-train.txt")) if mode != "tier4" else ()
         if mode in ("general", "grounded", "v2", "v3"):
             self.read_mc = (
-                self._load_mc(_pick("mix18/train/quail-train.txt", "mix17/train/quail-train.txt", "mix10b-src/quail-train.txt"), limit=5000, max_chars=1550)
-                + self._load_mc(_pick("mix18/train/cosmosqa-train.txt", "mix17/train/cosmosqa-train.txt", "mix10b-src/cosmosqa-train.txt"), limit=6000, max_chars=1350)
+                self._load_mc(_pick("mix22/train/quail-train.txt", "mix18/train/quail-train.txt", "mix17/train/quail-train.txt", "mix10b-src/quail-train.txt"), limit=5000, max_chars=1550)
+                + self._load_mc(_pick("mix22/train/cosmosqa-train.txt", "mix18/train/cosmosqa-train.txt", "mix17/train/cosmosqa-train.txt", "mix10b-src/cosmosqa-train.txt"), limit=6000, max_chars=1350)
                 + self.race_mc[:5000]
             )
             if mode == "general":
                 self.sci_cs_mc = (
-                    self._load_mc(_pick("mix18/train/arc_obqa-train.txt", "mix17/train/arc_obqa-train.txt", "mix10b-src/arc_obqa-train.txt"), limit=5000, max_chars=700)
-                    + self._load_mc(_pick("mix18/train/commonsenseqa-train.txt", "mix17/train/commonsenseqa-train.txt", "mix10b-src/commonsenseqa-train.txt"), limit=5000, max_chars=700)
-                    + self._load_mc(_pick("mix18/train/ecqa_human_cot-train.txt", "mix17/train/ecqa_human_cot-train.txt", "mix13-cot-src/ecqa_human_cot-train.txt"), limit=5000, max_chars=700)
-                    + self._load_mc(_pick("mix18/train/scienceqa_text_cot-train.txt", "mix17/train/scienceqa_text_cot-train.txt", "mix13-cot-src/scienceqa_text_cot-train.txt"), limit=5000, max_chars=900)
+                    self._load_mc(_pick("mix22/train/arc_obqa-train.txt", "mix18/train/arc_obqa-train.txt", "mix17/train/arc_obqa-train.txt", "mix10b-src/arc_obqa-train.txt"), limit=5000, max_chars=700)
+                    + self._load_mc(_pick("mix22/train/commonsenseqa-train.txt", "mix18/train/commonsenseqa-train.txt", "mix17/train/commonsenseqa-train.txt", "mix10b-src/commonsenseqa-train.txt"), limit=5000, max_chars=700)
+                    + self._load_mc(_pick("mix22/train/ecqa_human_cot-train.txt", "mix18/train/ecqa_human_cot-train.txt", "mix17/train/ecqa_human_cot-train.txt", "mix13-cot-src/ecqa_human_cot-train.txt"), limit=5000, max_chars=700)
+                    + self._load_mc(_pick("mix22/train/scienceqa_text_cot_dm-train.txt", "mix22/train/scienceqa_text_cot-train.txt", "mix18/train/scienceqa_text_cot-train.txt", "mix17/train/scienceqa_text_cot-train.txt", "mix13-cot-src/scienceqa_text_cot-train.txt"), limit=5000, max_chars=900)
                 )
             else:
                 self.sci_cs_mc = ()
-            self.hotpot_qa = () if mode == "v3" else self._load_hotpot(_pick("mix18/train/hotpot_clues_cot-train.txt", "mix17/train/hotpot_clues_cot-train.txt", "mix13-cot-src/hotpot_clues_cot-train.txt"), limit=12000)
-            self.anli_tr = () if mode == "v3" else self._load_anli(_pick("mix18/train/anli_reasons_cot-train.txt", "mix17/train/anli_reasons_cot-train.txt", "mix13-cot-src/anli_reasons_cot-train.txt"), limit_per_class=4000)
-            yn_paths = [_pick("mix18/train/boolq-train.txt", "mix17/train/boolq-train.txt", "mix10b-src/clean-boolq-train.txt")]
+            self.hotpot_qa = () if mode == "v3" else self._load_hotpot(_pick("mix22/train/hotpot_clues_cot_dm_v2-train.txt", "mix22/train/hotpot_clues_cot-train.txt", "mix18/train/hotpot_clues_cot-train.txt", "mix17/train/hotpot_clues_cot-train.txt", "mix13-cot-src/hotpot_clues_cot-train.txt"), limit=12000)
+            self.anli_tr = () if mode == "v3" else self._load_anli(_pick("mix22/train/anli_reasons_cot-train.txt", "mix18/train/anli_reasons_cot-train.txt", "mix17/train/anli_reasons_cot-train.txt", "mix13-cot-src/anli_reasons_cot-train.txt"), limit_per_class=4000)
+            yn_paths = [_pick("mix22/train/boolq-train.txt", "mix18/train/boolq-train.txt", "mix17/train/boolq-train.txt", "mix10b-src/clean-boolq-train.txt")]
             if mode == "general":
-                yn_paths.append(_pick("mix18/train/strategyqa-train.txt", "mix17/train/strategyqa-train.txt", "mix10b-src/strategyqa-train.txt"))
+                yn_paths.append(_pick("mix22/train/strategyqa_dm-train.txt", "mix22/train/strategyqa-train.txt", "mix18/train/strategyqa-train.txt", "mix17/train/strategyqa-train.txt", "mix10b-src/strategyqa-train.txt"))
             self.strategy_boolq = () if mode == "v3" else self._load_yes_no_balanced(yn_paths, limit_per_class=3000)
-            self.drop_num = () if mode == "v3" else self._load_drop_int(_pick("mix18/train/drop-train.txt", "mix17/train/drop-train.txt", "mix10b-src/clean-drop_numerical_reading_qa-train.txt"), limit=4000)
+            self.drop_num = () if mode == "v3" else self._load_drop_int(_pick("mix22/train/drop-train.txt", "mix18/train/drop-train.txt", "mix17/train/drop-train.txt", "mix10b-src/clean-drop_numerical_reading_qa-train.txt"), limit=4000)
             if mode != "v3":
-                self.gsm8k = self.gsm8k + self._load_cot_int(_pick("mix18/train/gsm8k_socratic_cot-train.txt", "mix17/train/gsm8k_socratic_cot-train.txt", "mix13-cot-src/gsm8k_socratic_cot-train.txt"), limit=5000)
+                self.gsm8k = self.gsm8k + self._load_cot_int(_pick("mix22/train/gsm8k_socratic_cot-train.txt", "mix18/train/gsm8k_socratic_cot-train.txt", "mix17/train/gsm8k_socratic_cot-train.txt", "mix13-cot-src/gsm8k_socratic_cot-train.txt"), limit=5000)
         else:
             self.read_mc = ()
             self.sci_cs_mc = ()
@@ -2984,13 +3057,13 @@ def rollout_closed_loop(
     }
 
 
-def _score_hidden_logp(h_sel, y_sel, t_sel, table, ban, top_k=0, blk=1024):
-    """Chunked log-prob computation for selected hidden rows `h_sel (M, d)` -> `(M,)`."""
+def _score_hidden_logp(h_sel, y_sel, t_sel, table, ban, top_k=0, blk=1024, bias=None):
+    """Chunked log-prob computation for selected hidden rows `h_sel (M, d_out)` -> `(M,)`."""
     if len(y_sel) == 0:
         return h_sel.new_zeros((0,), dtype=torch.float64 if table.dtype == torch.float64 else torch.float32)
     lps = []
     for s in range(0, len(y_sel), blk):
-        lg = F.linear(h_sel[s:s + blk], table)
+        lg = F.linear(h_sel[s:s + blk], table, bias)
         z_raw = (lg if lg.dtype == torch.float64 else lg.float()) + ban.to(lg.dtype if lg.dtype == torch.float64 else torch.float32)
         z = _mask_topk(z_raw / t_sel[s:s + blk, None].to(z_raw.dtype), top_k)
         lsm = F.log_softmax(z, -1)
@@ -3008,11 +3081,12 @@ def replay_tokens(model, tr, thr=0.5, top_k=0, cap=None):
     thr_arg = tr.thr_map.to(dev) if tr.thr_map is not None else thr
     h_final, info = model(tr.idx, thr=thr_arg, head=False, cap=cap)
     table = info["table"]
+    ob = info.get("out_bias")
     out = torch.zeros((B, L), dtype=torch.float64 if table.dtype == torch.float64 else torch.float32, device=dev)
     if not tr.sampled_mask.any():
         return out
     mb, mt = tr.sampled_mask.nonzero(as_tuple=True)
-    lp_cat = _score_hidden_logp(h_final[mb, mt], tr.idx[mb, mt + 1], tr.temp_map[mb, mt], table, ban, top_k=top_k)
+    lp_cat = _score_hidden_logp(h_final[mb, mt], tr.idx[mb, mt + 1], tr.temp_map[mb, mt], table, ban, top_k=top_k, bias=ob)
     return out.index_put((mb, mt), lp_cat)
 
 
@@ -3049,6 +3123,7 @@ def replay_tokens_per_pass(model, tr, thr=0.5, top_k=0, cap=None, explore_mask=N
     h, stop, ran, coda = run.h, run.stop, run.ran, run.coda
     R = len(h)
     table = run.table if run.table is not None else model.table()
+    ob = model.out_bias()
     lp_dtype = torch.float64 if table.dtype == torch.float64 else torch.float32
 
     if explore_mask is None:
@@ -3108,16 +3183,17 @@ def replay_tokens_per_pass(model, tr, thr=0.5, top_k=0, cap=None, explore_mask=N
         else:
             mr = m_b = m_t = h_mid = None
 
-    lp_fin = _score_hidden_logp(h_fin_sel, tr.idx[mb, mt + 1], tr.temp_map[mb, mt], table, ban, top_k=top_k)
+    h_fin_sel = model.project_out(h_fin_sel)
+    lp_fin = _score_hidden_logp(h_fin_sel, tr.idx[mb, mt + 1], tr.temp_map[mb, mt], table, ban, top_k=top_k, bias=ob)
     cur = cur.index_put((mb, mt), lp_fin)
     lp_fin_full = (
         lp_fin if top_k <= 0
-        else _score_hidden_logp(h_fin_sel, tr.idx[mb, mt + 1], tr.temp_map[mb, mt], table, ban, top_k=0)
+        else _score_hidden_logp(h_fin_sel, tr.idx[mb, mt + 1], tr.temp_map[mb, mt], table, ban, top_k=0, bias=ob)
     )
     pass_logp = pass_logp.index_put((at[mb, mt], mb, mt), lp_fin_full)
 
     if has_mid:
-        lp_mid = _score_hidden_logp(h_mid, tr.idx[m_b, m_t + 1], tr.temp_map[m_b, m_t], table, ban, top_k=0)
+        lp_mid = _score_hidden_logp(model.project_out(h_mid), tr.idx[m_b, m_t + 1], tr.temp_map[m_b, m_t], table, ban, top_k=0, bias=ob)
         pass_logp = pass_logp.index_put((mr, m_b, m_t), lp_mid)
 
     return PassReplay(cur=cur, pass_logp=pass_logp, pass_mask=pass_mask, stop=stop, ran=ran, at=at)

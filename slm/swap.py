@@ -67,17 +67,19 @@ class Plan:
         """Token ids (any shape, -1 = none) with the swapped words' ids replaced: one gather."""
         return None if t is None else self.lut[t + 1]
 
-    def rows(self, vocab, scale=None):
-        """The fresh rows (k, dw), with the gradient into `vocab` through each one's word. With the split table `vocab` is the
-        ideas, and each row is its idea so mixed followed by its fresh tag times `scale` (`SLM.id_scale`, the tags' fixed
-        length): with a = 1 the idea is the word's own, to the bit, and the row differs from it in the tag alone."""
-        v = vocab[self.words]
+    def rows(self, vocab, scale=None, extra=None):
+        """The fresh rows (k, dw), with the gradient into `vocab` through each one's word (and any optional per-word
+        `extra` offset such as D320 `SpellEncoder` delta). With the split table `vocab` is the ideas, and each row is
+        its idea so mixed followed by its fresh tag times `scale` (`SLM.id_scale`, the tags' fixed length): with a = 1
+        the idea is the word's own, to the bit, and the row differs from it in the tag alone."""
+        v = vocab[self.words] if extra is None else vocab[self.words] + extra.to(vocab.dtype)
         if self.whole:  # a = 1 for every row (--swap-a 1,1, the recipe): the mix below is v plus nothing, to the bit, gradient and all
             mix = v
         else:
             size = v.norm(dim=-1, keepdim=True)
             hat = (v / size).detach()
-            u = self.u - (self.u * hat).sum(-1, keepdim=True) * hat
+            u_raw = self.u if self.u.shape[1] == v.shape[1] else torch.randn(v.shape, device=v.device, dtype=self.u.dtype)
+            u = u_raw - (u_raw * hat).sum(-1, keepdim=True) * hat
             u = u / u.norm(dim=-1, keepdim=True)
             a = self.a[:, None].to(v.dtype)
             mix = a * v + (1 - a * a).sqrt() * size * u
@@ -151,13 +153,20 @@ def draw(idx, said, thoughts, sheets, load_at, words, k, lo, hi, gen, dw, asked_
 
 
 @contextmanager
-def standing(model, rows, rows_in=None):
+def standing(model, rows, rows_in=None, bias_rows=None):
     """While this lasts, every table the model reads (`SLM.vectors`: its scoring table, its input table, the thoughts read
-    back, the loss's head) is its own rows followed by `rows` (or `rows_in` for `read=True` when `untied_vocab=True`).
+    back, the loss's head) is its own rows followed by `rows` (or `rows_in` for `read=True` when `untied_vocab=True`),
+    and when `out_bias` is enabled its output bias is followed by `bias_rows` (or zeros).
     Afterwards the model is as it was: nothing of them is a parameter, a buffer or saved."""
     own = type(model).vectors
     model.vectors = lambda read=False: torch.cat((own(model, read=read), rows_in if (read and rows_in is not None) else rows))
+    own_bias = type(model).out_bias if model.c.out_bias else None
+    if own_bias is not None:
+        b_add = bias_rows if bias_rows is not None else rows.new_zeros(len(rows), dtype=model.emb_bias.dtype)
+        model.out_bias = lambda: torch.cat((own_bias(model), b_add))
     try:
         yield
     finally:
         del model.vectors
+        if own_bias is not None:
+            del model.out_bias

@@ -45,6 +45,120 @@ from .tok import END, THINK
 _DAYS = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
 _ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
+_HELD_STEMS_CACHE = None
+_OPEN_WORDS_CACHE = {}
+_DYN_STOP = frozenset({
+    "none", "empty", "impossible", "left", "right", "move", "take", "unlock", "charge",
+    "start", "finish", "target", "rule", "rules", "need", "have", "craft", "makes",
+    "step", "steps", "total", "answer", "from", "with", "that", "this", "then", "else",
+    "when", "what", "which", "where", "here", "there", "both", "each", "more", "less",
+    "many", "some", "only", "also", "into", "onto", "over", "under", "after", "before",
+    "without", "between", "other", "about", "their", "would", "could", "should", "being",
+    "while", "until", "since", "above", "below", "through", "during", "every", "first",
+    "second", "third", "final", "items", "item", "bank", "boat", "door", "room", "rooms",
+    "path", "paths", "workshop", "inventory", "assembly", "battery", "charger", "courier",
+    "robot", "ferryman", "river", "crossings", "crossing", "safely", "unattended",
+    "branch", "branches", "warehouse", "warehouses", "twice", "times", "fewer", "combined",
+    "difference", "count", "counts", "equal", "initially", "conflicts", "conflict",
+})
+_SYL_ON = (
+    "b", "c", "d", "f", "g", "h", "k", "l", "m", "n", "p", "r", "s", "t", "v", "w", "z",
+    "br", "cr", "dr", "fl", "gr", "kl", "pl", "pr", "tr", "vr", "st", "sp", "sk", "sh", "ch", "th",
+)
+_SYL_VW = ("a", "e", "i", "o", "u", "ea", "oa", "ai", "ou")
+_SYL_CO = ("b", "d", "g", "k", "l", "m", "n", "p", "r", "s", "t", "v", "x", "nd", "nt", "rk", "st", "lt", "rn")
+_DYN_FALLBACK = (
+    "alder", "anvil", "arbor", "aspen", "barge", "basalt", "beaker", "berth", "birch", "bison",
+    "boulder", "bramble", "brazier", "burlap", "cairn", "caliper", "camber", "canyon", "carafe", "caravel",
+    "cashew", "cedar", "chalice", "chisel", "cinder", "citron", "clasp", "clover", "cobble", "collet",
+    "compass", "condor", "copper", "corbel", "cormor", "cougar", "cradle", "crane", "creel", "crocus",
+    "crucible", "culvert", "curlew", "cutlass", "dahlia", "damask", "derrick", "diode", "dowel", "drake",
+    "egret", "elder", "ember", "ermine", "falcon", "fennel", "ferret", "fiddle", "flagon", "flange",
+    "flint", "fresco", "funnel", "gabled", "gannet", "garnet", "gasket", "gavel", "gecko", "gibbon",
+    "gimbal", "ginger", "glacier", "goblet", "gopher", "granite", "gravel", "griffin", "grouse", "gully",
+    "halberd", "harbor", "hawser", "hazel", "heather", "heron", "hickory", "hopper", "hornet", "hummock",
+    "ibex", "iguana", "indigo", "ingot", "inlet", "islet", "ivory", "jasper", "jerboa", "juniper",
+    "kestrel", "kettle", "kiln", "kiosk", "knoll", "kodiak", "labyrinth", "ladle", "lagoon", "larch",
+    "lariat", "latch", "laurel", "ledger", "lemur", "lentil", "lichen", "linden", "linnet", "lizard",
+    "locust", "locket", "lozenge", "lumber", "lynx", "mackerel", "magpie", "mallet", "mangrove", "mantle",
+    "marble", "marmot", "marrow", "marten", "mastiff", "medlar", "meerkat", "mica", "millet", "minnow",
+    "mortar", "mullet", "muskrat", "myrtle", "narwhal", "nectar", "newt", "nickel", "nozzle", "nutmeg",
+    "ocelot", "ochre", "okapi", "olive", "onyx", "opossum", "orchid", "oriole", "osprey", "otter",
+    "paddle", "pagoda", "pallet", "panther", "papaya", "parrot", "pebble", "pelican", "pendant", "pewter",
+    "pheasant", "picket", "pigeon", "pillar", "pinion", "piston", "plover", "plumb", "plunger", "podium",
+    "pollen", "pommel", "poplar", "porch", "possum", "potash", "prairie", "prism", "pulley", "puma",
+    "pumice", "pylon", "quartz", "quiver", "radish", "rafter", "ratchet", "raven", "reagent", "redwood",
+    "relic", "retort", "ribbon", "rivet", "robin", "rocker", "rosette", "rowan", "rudder", "russet",
+)
+
+
+def _held_stems():
+    global _HELD_STEMS_CACHE
+    if _HELD_STEMS_CACHE is None:
+        _HELD_STEMS_CACHE = L.all_stems(held=True)
+    return _HELD_STEMS_CACHE
+
+
+def _open_v2_pool(tok=None):
+    """Cached pool of lowercase alphabetic words strictly disjoint from `L.all_stems(held=True)`
+    for training-only open-vocab anti-memorization in `pddl_plan` and `igsm`."""
+    key = id(tok) if tok is not None else 0
+    pool = _OPEN_WORDS_CACHE.get(key)
+    if pool is not None:
+        return pool
+    hs = _held_stems()
+    raw = getattr(tok, "plain", None) if tok is not None else None
+    cands = raw if (raw and len(raw) >= 200) else _DYN_FALLBACK
+    out = []
+    for w in cands:
+        if not (isinstance(w, str) and w.isascii() and w.isalpha() and 4 <= len(w) <= 10 and w == w.lower()):
+            continue
+        if w in _DYN_STOP or not L.stem_variants(w).isdisjoint(hs):
+            continue
+        out.append(w)
+    if len(out) < 64:
+        for w in _DYN_FALLBACK:
+            if w not in _DYN_STOP and L.stem_variants(w).isdisjoint(hs):
+                out.append(w)
+    pool = tuple(dict.fromkeys(out))
+    _OPEN_WORDS_CACHE[key] = pool
+    return pool
+
+
+def _novel_word(r, avoid_stems):
+    """Generate a pronounceable 5..9-char novel word (often multi-subword/byte-spelled) strictly
+    disjoint from held-out v2 stems and `avoid_stems`."""
+    hs = _held_stems()
+    for _ in range(48):
+        if r.random() < 0.65:
+            w = r.choice(_SYL_ON) + r.choice(_SYL_VW) + r.choice(_SYL_CO) + r.choice(_SYL_VW) + r.choice(_SYL_CO)
+        else:
+            w = r.choice(_SYL_ON) + r.choice(_SYL_VW) + r.choice(_SYL_ON) + r.choice(_SYL_VW) + r.choice(_SYL_CO)
+        if not (5 <= len(w) <= 9 and w.isalpha() and w not in _DYN_STOP):
+            continue
+        st = L.stem_variants(w)
+        if st.isdisjoint(hs) and st.isdisjoint(avoid_stems):
+            return w
+    return "zeltor"
+
+
+def _draw_open_words(r, n, tok=None, avoid_stems=(), p_novel=0.30):
+    """Draw `n` distinct lowercase open-vocab / novel pronounceable words strictly disjoint from
+    `L.all_stems(held=True)` and `avoid_stems` (training-only anti-memorization)."""
+    pool = _open_v2_pool(tok)
+    avoid = set(avoid_stems)
+    out = []
+    for _ in range(n * 24):
+        if len(out) >= n:
+            break
+        w = _novel_word(r, avoid) if r.random() < p_novel else r.choice(pool)
+        st = L.stem_variants(w)
+        if w in _DYN_STOP or not st.isdisjoint(avoid):
+            continue
+        avoid |= st
+        out.append(w)
+    return out
+
 
 def _tasks():
     """Lazy import of `slm.tasks` so `import slm.tasks_v2` works standalone without circular import."""
@@ -73,16 +187,15 @@ def _fmt_rhs(val):
 
 
 def _fits_budget_text(prompt, plan, answer, tok=None):
-    """Enforce total, thought, and generated-reply token budgets for both training and RLVR."""
+    """Enforce total, thought, and generated-reply token budgets for both training and RLVR (D322: 4096 thought cap)."""
     if tok is not None:
         p_t = len(tok.enc(prompt))
         th_t = len(tok.enc(plan))
         a_t = len(tok.enc(answer))
         if len(tok):
-            return (p_t + th_t + a_t + 6) <= 440 and th_t <= 360 and (th_t + a_t + 4) <= 420
-        # Byte vocabulary: keep thought strictly below the harness's 512-byte max_think cap
-        return (p_t + th_t + a_t + 6) <= 1100 and th_t <= 460 and (th_t + a_t + 4) <= 520
-    return (len(prompt) + len(plan) + len(answer)) <= 1050 and len(plan) <= 450
+            return (p_t + th_t + a_t + 6) <= 4608 and th_t <= 4096 and (th_t + a_t + 4) <= 4608
+        return (p_t + th_t + a_t + 6) <= 4608 and th_t <= 4096 and (th_t + a_t + 4) <= 4608
+    return (len(prompt) + len(plan) + len(answer)) <= 16384 and len(plan) <= 12288
 
 
 def _fits_budget(w, prompt, plan, answer):
@@ -130,7 +243,7 @@ def _make_think_policy(w, prompt, plan, answer, cues=(), meta=None):
 # 1. t_igsm — Dependency-DAG multi-step arithmetic + domain-matched transfers
 # ---------------------------------------------------------------------------
 
-def _gen_igsm(r, stage2, held, training):
+def _gen_igsm(r, stage2, held, training, tok=None):
     places_all = L.WAREHOUSES_HE if held else L.WAREHOUSES_TR
     merch_all = L.MERCHANDISE_HE if held else L.MERCHANDISE_TR
 
@@ -141,7 +254,11 @@ def _gen_igsm(r, stage2, held, training):
     n_core = r.randint(4, 6) if stage2 else r.randint(3, 4)
     n_dist = r.randint(1, 3) if stage2 else r.randint(0, 1)
     n_total = min(len(places), n_core + n_dist)
-    chosen_places = r.sample(places, n_total)
+    if training and not held and r.random() < 0.40:
+        dyn = _draw_open_words(r, n_total, tok=tok, avoid_stems=item_stems, p_novel=0.30)
+        chosen_places = [w.capitalize() for w in dyn] if len(dyn) == n_total else r.sample(places, n_total)
+    else:
+        chosen_places = r.sample(places, n_total)
     site_sg, site_pl = r.choice((("warehouse", "warehouses"), ("branch", "branches")))
 
     vals = {}
@@ -271,7 +388,6 @@ def _gen_igsm(r, stage2, held, training):
         retry_idx = r.choice(computed)
 
     lead = r.choice((
-        f"User wants to know {item_pl} in the {chosen_places[target]} {site_sg}.",
         f"Find how many {item_pl} the {chosen_places[target]} {site_sg} has.",
         f"Need {chosen_places[target]} ({item_pl}).",
     ))
@@ -283,69 +399,69 @@ def _gen_igsm(r, stage2, held, training):
         v = vals[u]
         if kind == "const":
             if first_root:
-                steps.append(f"Initially {nm} = {v}.")
+                steps.append(f"Initially {nm}={v}.")
                 first_root = False
             else:
-                steps.append(f"{nm} = {v}.")
+                steps.append(f"{nm}={v}.")
         elif kind == "add_k":
             p1, k = args
-            eq = f"{vals[p1]} + {k}"
+            eq = f"{vals[p1]}+{k}"
             if u == retry_idx:
                 wrong = v + r.choice((-1, 1, 2))
                 steps.append(r.choice((
-                    f"{nm} has {k} more than {chosen_places[p1]}, so {eq} = {wrong}. Maybe? Wait, no, {eq} = {v}, not {wrong}. {nm} = {v}.",
-                    f"{nm} = {eq} = {wrong}. Wait, {eq} is {v}, not {wrong}. {nm} = {v}.",
+                    f"{nm} has {k} more than {chosen_places[p1]}, so {eq}={wrong}. Maybe? Wait, no, {eq}={v}, not {wrong}. {nm}={v}.",
+                    f"{nm}={eq}={wrong}. Wait, {eq} is {v}, not {wrong}. {nm}={v}.",
                 )))
             else:
-                steps.append(f"{nm} has {k} more than {chosen_places[p1]}: {eq} = {v}.")
+                steps.append(f"{nm} has {k} more than {chosen_places[p1]}: {eq}={v}.")
         elif kind == "sub_k":
             p1, k = args
-            eq = f"{vals[p1]} - {k}"
+            eq = f"{vals[p1]}-{k}"
             if u == retry_idx:
                 wrong = max(0, v + r.choice((-1, 1)))
                 if wrong == v:
                     wrong = v + 2
                 steps.append(r.choice((
-                    f"{nm} has {k} fewer than {chosen_places[p1]}, so {eq} = {wrong}. Maybe? Wait, no, {eq} = {v}, not {wrong}. {nm} = {v}.",
-                    f"{nm} = {eq} = {wrong}. Wait, {eq} is {v}, not {wrong}. {nm} = {v}.",
+                    f"{nm} has {k} fewer than {chosen_places[p1]}, so {eq}={wrong}. Maybe? Wait, no, {eq}={v}, not {wrong}. {nm}={v}.",
+                    f"{nm}={eq}={wrong}. Wait, {eq} is {v}, not {wrong}. {nm}={v}.",
                 )))
             else:
-                steps.append(f"{nm} has {k} fewer than {chosen_places[p1]}: {eq} = {v}.")
+                steps.append(f"{nm} has {k} fewer than {chosen_places[p1]}: {eq}={v}.")
         elif kind == "mul_k":
             p1, m = args
-            eq = f"{vals[p1]} * {m}"
+            eq = f"{vals[p1]}*{m}"
             if u == retry_idx:
                 wrong = v + vals[p1]
                 steps.append(r.choice((
-                    f"{nm} has {m} times {chosen_places[p1]}, so {eq} = {wrong}. Maybe? Wait, no, {eq} = {v}, not {wrong}. {nm} = {v}.",
-                    f"{nm} = {eq} = {wrong}. Wait, {eq} is {v}, not {wrong}. {nm} = {v}.",
+                    f"{nm} has {m} times {chosen_places[p1]}, so {eq}={wrong}. Maybe? Wait, no, {eq}={v}, not {wrong}. {nm}={v}.",
+                    f"{nm}={eq}={wrong}. Wait, {eq} is {v}, not {wrong}. {nm}={v}.",
                 )))
             else:
-                steps.append(f"{nm} has {m} times {chosen_places[p1]}: {eq} = {v}.")
+                steps.append(f"{nm} has {m} times {chosen_places[p1]}: {eq}={v}.")
         elif kind == "add_two":
             p1, p2 = args
-            eq = f"{vals[p1]} + {vals[p2]}"
+            eq = f"{vals[p1]}+{vals[p2]}"
             if u == retry_idx:
                 wrong = v + r.choice((-2, 2))
                 steps.append(r.choice((
-                    f"{nm} combines {chosen_places[p1]} and {chosen_places[p2]}, so {eq} = {wrong}. Maybe? Wait, no, {eq} = {v}, not {wrong}. {nm} = {v}.",
-                    f"{nm} = {eq} = {wrong}. Wait, {eq} is {v}, not {wrong}. {nm} = {v}.",
+                    f"{nm} combines {chosen_places[p1]} and {chosen_places[p2]}, so {eq}={wrong}. Maybe? Wait, no, {eq}={v}, not {wrong}. {nm}={v}.",
+                    f"{nm}={eq}={wrong}. Wait, {eq} is {v}, not {wrong}. {nm}={v}.",
                 )))
             else:
-                steps.append(f"{nm} combines {chosen_places[p1]} and {chosen_places[p2]}: {eq} = {v}.")
+                steps.append(f"{nm} combines {chosen_places[p1]} and {chosen_places[p2]}: {eq}={v}.")
         else:  # diff_two
             p1, p2 = args
-            eq = f"{vals[p1]} - {vals[p2]}"
+            eq = f"{vals[p1]}-{vals[p2]}"
             if u == retry_idx:
                 wrong = max(0, v + r.choice((-1, 2)))
                 if wrong == v:
                     wrong = v + 1
                 steps.append(r.choice((
-                    f"{nm} is the difference of {chosen_places[p1]} and {chosen_places[p2]}, so {eq} = {wrong}. Maybe? Wait, no, {eq} = {v}, not {wrong}. {nm} = {v}.",
-                    f"{nm} = {eq} = {wrong}. Wait, {eq} is {v}, not {wrong}. {nm} = {v}.",
+                    f"{nm} is the difference of {chosen_places[p1]} and {chosen_places[p2]}, so {eq}={wrong}. Maybe? Wait, no, {eq}={v}, not {wrong}. {nm}={v}.",
+                    f"{nm}={eq}={wrong}. Wait, {eq} is {v}, not {wrong}. {nm}={v}.",
                 )))
             else:
-                steps.append(f"{nm} is the difference of {chosen_places[p1]} and {chosen_places[p2]}: {eq} = {v}.")
+                steps.append(f"{nm} is the difference of {chosen_places[p1]} and {chosen_places[p2]}: {eq}={v}.")
 
     steps.append(f"Answer: {vals[target]}.")
     plan = " ".join(steps)
@@ -455,7 +571,7 @@ def _gen_transfer(r, stage2, held):
     empty_s = _join_and(colors[1:])
     if use_dec:
         steps = [
-            f"User is asking about {liq} in the {tgt}. Initially {colors[0]} is 1 and {empty_s} are 0."
+            f"Find {liq} in the {tgt}. Initially {colors[0]}=1 and {empty_s} are 0."
         ]
         for idx, (sc, dc, fr, bs, bd, amt, asrc, adst) in enumerate(ops_log, 1):
             d_fr, d_bs, d_amt = _fmt_term_dec(fr), _fmt_term_dec(bs), _fmt_term_dec(amt)
@@ -468,13 +584,13 @@ def _gen_transfer(r, stage2, held):
                 steps.append(f"Check: {_fmt_term_dec(bd)}+{d_amt}={d_dst}.")
         d_tgt = _fmt_term_dec(state[tgt])
         if state[tgt].denominator > 1:
-            steps.append(f"Reduced fraction for {short[tgt]}: {d_tgt} = {ans}.")
+            steps.append(f"Reduced fraction for {short[tgt]}: {d_tgt}={ans}.")
         else:
             steps.append(f"Result for {short[tgt]}: {ans}.")
         plan = " ".join(steps)
     else:
         steps = [
-            f"User is asking about {liq} in the {tgt}. Start: {colors[0]}=1, "
+            f"Find {liq} in the {tgt}. Start: {colors[0]}=1, "
             + ", ".join(f"{c}=0" for c in colors[1:]) + "."
         ]
         for idx, (sc, dc, fr, bs, _bd, amt, asrc, adst) in enumerate(ops_log, 1):
@@ -482,7 +598,7 @@ def _gen_transfer(r, stage2, held):
                 f"Step {idx}: pour {_fmt_frac_factor(fr)}*{_fmt_frac_factor(bs)}={_fmt_frac(amt)} "
                 f"from {sc} to {dc} ({sc}={_fmt_frac(asrc)}, {dc}={_fmt_frac(adst)})."
             )
-        steps.append(f"Target {short[tgt]} = {ans}.")
+        steps.append(f"Target {short[tgt]}={ans}.")
         plan = " ".join(steps)
     meta = {"type": "frac", "sub": "transfer", "domain": dom["name"]}
     return prompt, plan, ans, ("Pour", "fraction"), meta
@@ -494,7 +610,7 @@ def t_igsm(w):
         if w.r.random() < 0.20:
             prompt, plan, ans, cues, meta = _gen_transfer(w.r, _is_stage2(), _is_held())
         else:
-            prompt, plan, ans, cues, meta = _gen_igsm(w.r, _is_stage2(), _is_held(), w.training)
+            prompt, plan, ans, cues, meta = _gen_igsm(w.r, _is_stage2(), _is_held(), w.training, tok=w.tok)
         if _fits_budget(w, prompt, plan, ans):
             return prompt, _make_think_policy(w, prompt, plan, ans, cues, meta=meta)
     return None
@@ -519,7 +635,7 @@ def _gen_bsearch(r, stage2, held):
         return None
 
     lo, hi = 0, n - 1
-    trace = [f"User wants the index of {tgt} in this sorted list of {n} items (or -1)."]
+    trace = [f"Binary search for {tgt} in {n} sorted items (or -1)."]
     found = -1
     step_k = 0
     while lo <= hi:
@@ -651,7 +767,7 @@ def _gen_dp(r, stage2, held):
         dp = [0] * n
         dp[0] = arr[0]
         dp[1] = max(arr[0], arr[1])
-        steps = [f"User wants the max non-adjacent sum in {arr_s}. best[0]={dp[0]}", f"best[1]=max({arr[0]},{arr[1]})={dp[1]}"]
+        steps = [f"Max non-adjacent sum in {arr_s}. best[0]={dp[0]}", f"best[1]=max({arr[0]},{arr[1]})={dp[1]}"]
         for i in range(2, n):
             take = dp[i - 2] + arr[i]
             dp[i] = max(dp[i - 1], take)
@@ -663,7 +779,7 @@ def _gen_dp(r, stage2, held):
     dp = [0] * n
     dp[0], dp[1] = arr[0], arr[1]
     steps = [
-        f"User wants the cheapest path past {n} stairs (last index {n - 1}). cost={arr_s}",
+        f"Cheapest path past {n} stairs (last index {n - 1}). cost={arr_s}",
         f"best[0]={dp[0]}",
         f"best[1]={dp[1]}",
     ]
@@ -672,7 +788,7 @@ def _gen_dp(r, stage2, held):
         dp[i] = arr[i] + m
         steps.append(f"best[{i}]={arr[i]}+min({dp[i - 1]},{dp[i - 2]})={dp[i]}")
     ans = min(dp[-1], dp[-2])
-    steps.append(f"past step {n - 1}: min(best[{n - 2}]={dp[-2]}, best[{n - 1}]={dp[-1]}) = {ans}")
+    steps.append(f"past step {n - 1}: min(best[{n - 2}]={dp[-2]}, best[{n - 1}]={dp[-1]})={ans}")
     prompt = (
         f"Stair step costs (0-indexed) are {arr_s}. Starting before step 0, you may step onto step 0 or step 1, "
         f"then climb 1 or 2 steps at a time, paying the cost of each step you land on. "
@@ -824,14 +940,27 @@ def t_clrs_algo(w):
 # 3. t_pddl_plan — reasoning-core PDDL symbolic planning with exact BFS solver
 # ---------------------------------------------------------------------------
 
-def _gen_courier_pddl(r, stage2, held):
-    btype, rooms_pool = r.choice(L.BUILDINGS_ROOMS_HE if held else L.BUILDINGS_ROOMS_TR)
-    key_id, key_lbl = r.choice(L.ACCESS_KEYS_HE if held else L.ACCESS_KEYS_TR)
-    cargo = r.choice(L.CARGO_ITEMS_HE if held else L.CARGO_ITEMS_TR)
-
+def _gen_courier_pddl(r, stage2, held, training=False, tok=None):
     # Allow 2..4 rooms in Stage 1 (so optimal lengths span 2..7!) and 4..5 in Stage 2
     n_rooms = r.randint(4, 5) if stage2 else r.choice((2, 3, 3, 4))
-    chosen = list(r.sample(rooms_pool, n_rooms))
+    if training and not held and r.random() < 0.45:
+        dyn = _draw_open_words(r, n_rooms + 3, tok=tok, p_novel=0.35)
+        if len(dyn) == n_rooms + 3:
+            btype = f"{dyn[0]} {r.choice(('depot', 'facility', 'hub', 'station', 'wing'))}"
+            key_id = dyn[1]
+            key_lbl = f"the {key_id} {r.choice(('key', 'badge', 'pass', 'token'))}"
+            cargo = dyn[2]
+            chosen = [(rm, f"the {rm} {r.choice(('room', 'bay', 'hall', 'alcove', 'chamber'))}") for rm in dyn[3:]]
+        else:
+            btype, rooms_pool = r.choice(L.BUILDINGS_ROOMS_TR)
+            key_id, key_lbl = r.choice(L.ACCESS_KEYS_TR)
+            cargo = r.choice(L.CARGO_ITEMS_TR)
+            chosen = list(r.sample(rooms_pool, n_rooms))
+    else:
+        btype, rooms_pool = r.choice(L.BUILDINGS_ROOMS_HE if held else L.BUILDINGS_ROOMS_TR)
+        key_id, key_lbl = r.choice(L.ACCESS_KEYS_HE if held else L.ACCESS_KEYS_TR)
+        cargo = r.choice(L.CARGO_ITEMS_HE if held else L.CARGO_ITEMS_TR)
+        chosen = list(r.sample(rooms_pool, n_rooms))
     rooms = [rid for rid, _ in chosen]
     lbl_of = {rid: rlbl for rid, rlbl in chosen}
     adj = {u: set() for u in rooms}
@@ -939,8 +1068,46 @@ def _gen_courier_pddl(r, stage2, held):
         meta = {"type": "int", "sub": "courier_len", "opt_len": len(best)}
 
     prompt = " ".join(facts) + " " + q_str
-    step_s = "; ".join(f"{i}: {a}" for i, a in enumerate(best, 1))
-    plan = f"Plan: {step_s}. Total={len(best)}."
+
+    # Algorithmic state-tracked planning trace: list subgoals/constraints, then simulate each step
+    req_parts = []
+    if locked:
+        adj_goal = sorted(adj[goal_r])
+        req_parts.append(f"key {key_id} at {key_r}, unlock {goal_r} from {'/'.join(adj_goal)}")
+    if use_cargo:
+        req_parts.append(f"cargo {cargo} at {cargo_r}")
+    if charger_r:
+        req_parts.append(f"charger at {charger_r} (to {max_batt})")
+    hdr = f"Start {start_r} (batt={init_batt}), finish {goal_r}."
+    if req_parts:
+        hdr += f" Need: {'; '.join(req_parts)}."
+
+    def _sim_courier(compact=False):
+        loc, batt = start_r, init_batt
+        step_lines = []
+        for idx_s, act in enumerate(best, 1):
+            if act.startswith("move("):
+                _, dst = act[5:-1].split(",")
+                loc = dst
+                batt -= 1
+                note = f"b={batt}" if compact else f"batt={batt}"
+            elif act == "charge":
+                batt = max_batt
+                note = f"b={batt}" if compact else f"batt={batt}"
+            elif act.startswith("unlock("):
+                note = "open" if compact else f"{goal_r} open"
+            elif act.startswith("take("):
+                got = act[5:-1]
+                note = "" if compact else f"got {got}"
+            else:
+                note = ""
+            step_lines.append(f"{idx_s}: {act} [{note}]" if note else f"{idx_s}: {act}")
+        sep = "; " if compact else ". "
+        return f"{hdr} {sep.join(step_lines)}. Total={len(best)}."
+
+    plan = _sim_courier(compact=False)
+    if len(plan) > 360 or (len(prompt) + len(plan) + len(ans)) > 980:
+        plan = _sim_courier(compact=True)
     return prompt, plan, ans, ("courier", "battery", "minimum"), meta
 
 
@@ -994,10 +1161,155 @@ def _solve_craft_bfs(init_inv, recipes, target, max_steps=6):
     return None
 
 
-def _gen_craft_pddl(r, stage2, held):
+def _craft_explain_impossible(inv, shown, target):
+    """Constructive backward-chaining shortfall proof for unsolvable crafting instances."""
+    by_out = {}
+    for a, b, o in shown:
+        by_out.setdefault(o, []).append((a, b))
+    if target not in by_out:
+        return f"Target: {target}. Have 0 and no assembly rule makes {target}, so impossible."
+
+    def _diagnose(item, avail, visiting, depth=0):
+        """Return `(ok, new_avail, missing_list)` tracing why `item` cannot be crafted from `avail`."""
+        if avail.get(item, 0) > 0:
+            nxt = dict(avail)
+            nxt[item] -= 1
+            return True, nxt, []
+        if item in visiting or depth > 5 or item not in by_out:
+            return False, avail, [f"{item} (have {inv.get(item, 0)}, no rule)" if item not in by_out else f"{item} (cycle)"]
+        best_miss = None
+        for a, b in by_out[item]:
+            ok_a, av1, ma = _diagnose(a, avail, visiting | {item}, depth + 1)
+            if ok_a:
+                ok_b, av2, mb = _diagnose(b, av1, visiting | {item}, depth + 1)
+                if ok_b:
+                    return True, av2, []
+                miss = [f"{a}+{b} lacks {', '.join(mb)}"]
+            else:
+                # Also check b against original avail so both missing sides or shared shortages are clear
+                ok_b, _, mb = _diagnose(b, avail, visiting | {item}, depth + 1)
+                if ok_b:
+                    miss = [f"{a}+{b} lacks {', '.join(ma)}"]
+                else:
+                    miss = [f"{a}+{b} lacks {', '.join(dict.fromkeys(ma + mb))}"]
+            if best_miss is None or len(miss[0]) < len(best_miss[0]):
+                best_miss = miss
+        return False, avail, best_miss or [f"{item} (short)"]
+
+    clauses = []
+    for a, b in by_out[target][:3]:
+        ok_a, av1, ma = _diagnose(a, inv, {target}, 1)
+        if ok_a:
+            ok_b, _, mb = _diagnose(b, av1, {target}, 1)
+            if not ok_b:
+                # Distinguish true zero-availability vs shared-input shortage (used by `a` already)
+                if inv.get(b, 0) > 0 and av1.get(b, 0) == 0:
+                    clauses.append(f"Rule {a}+{b}: {a} uses {b}, leaving 0 {b} (have {inv.get(b, 0)} total).")
+                else:
+                    a_have = f"have {a}={inv[a]}" if inv.get(a, 0) > 0 else f"can craft {a}"
+                    clauses.append(f"Rule {a}+{b}: {a_have}, but need {'; '.join(mb)}.")
+        else:
+            ok_b, _, mb = _diagnose(b, inv, {target}, 1)
+            if ok_b:
+                clauses.append(f"Rule {a}+{b}: need {'; '.join(ma)}.")
+            else:
+                clauses.append(f"Rule {a}+{b}: need {'; '.join(dict.fromkeys(ma + mb))}.")
+    if not clauses:
+        return f"Target: {target}. Every recipe path runs short on inputs from inventory, so impossible."
+    plan = f"Target: {target}. " + " ".join(clauses) + " All paths short, so impossible."
+    if len(plan) > 420:
+        # Compact fallback preserving exact failing top-level rules
+        short_c = []
+        for a, b in by_out[target][:2]:
+            ha, hb = inv.get(a, 0), inv.get(b, 0)
+            short_c.append(f"{a}({ha})+{b}({hb})")
+        plan = f"Target: {target}. Checked {', '.join(short_c)}: required inputs cannot all be satisfied from inventory, so impossible."
+    return plan
+
+
+def _craft_explain_solvable(inv, best, target):
+    """Backward goal decomposition + forward inventory-tracked execution for solvable crafting."""
+    # Map each crafted output in `best` to the recipe(s) used for it
+    used_for = {}
+    for a, b, o in best:
+        used_for.setdefault(o, []).append((a, b))
+
+    # 1. Backward decomposition from target down to leaves (in BFS order from goal)
+    back_full = []
+    back_compact = []
+    seen_o = set()
+    q_b = deque([target])
+    while q_b:
+        cur = q_b.popleft()
+        if cur in seen_o or cur not in used_for:
+            continue
+        seen_o.add(cur)
+        a, b = used_for[cur][0]
+        parts_ab = []
+        for x in (a, b):
+            if x in used_for and inv.get(x, 0) == 0:
+                parts_ab.append(f"craft {x}")
+                q_b.append(x)
+            elif x in used_for:
+                parts_ab.append(f"have {x}={inv[x]}")
+                q_b.append(x)
+            else:
+                parts_ab.append(f"have {x}={inv.get(x, 0)}")
+        back_full.append(f"{cur} needs {a}+{b} ({', '.join(parts_ab)}).")
+        back_compact.append(f"{cur}={a}+{b}")
+
+    # 2. Forward execution updating inventory counts
+    def _build(mode=0):
+        cur_inv = dict(inv)
+        fwd = []
+        for idx_s, (a, b, o) in enumerate(best, 1):
+            cur_inv[a] = cur_inv.get(a, 0) - 1
+            cur_inv[b] = cur_inv.get(b, 0) - 1
+            cur_inv[o] = cur_inv.get(o, 0) + 1
+            if mode == 0:
+                note = "done" if o == target else f"{o}={cur_inv[o]}"
+                fwd.append(f"{idx_s}: {a}+{b} makes {o} ({note}).")
+            else:
+                fwd.append(f"{idx_s}: {a}+{b} makes {o}")
+        if mode == 0:
+            return f"Target: {target}. {' '.join(back_full)} Run: {' '.join(fwd)} Total={len(best)}."
+        if mode == 1:
+            return f"Target: {target}. Chain: {'; '.join(back_compact)}. Run: {'; '.join(fwd)}. Total={len(best)}."
+        return f"Target: {target}. Need {back_compact[0]}. Run: {'; '.join(fwd)}. Total={len(best)}."
+
+    for m in (0, 1, 2):
+        plan = _build(mode=m)
+        if len(plan) <= 420:
+            break
+    return plan
+
+
+def _gen_craft_pddl(r, stage2, held, training=False, tok=None):
     """Inventory-state BFS crafting with pre-stocked intermediates & alternative paths
     (breaks target-name memorization shortcuts!)."""
-    domain_name, base_items, all_recipes = r.choice(L.CRAFT_DOMAINS_HE if held else L.CRAFT_DOMAINS_TR)
+    if training and not held and r.random() < 0.45:
+        dyn = _draw_open_words(r, 15, tok=tok, p_novel=0.35)
+        if len(dyn) == 15:
+            domain_name = f"{dyn[0]} workshop"
+            base_items = tuple(dyn[1:6])
+            t1 = tuple(f"{dyn[6 + i]} {r.choice(('core', 'frame', 'kit', 'pack', 'unit'))}" if r.random() < 0.5 else dyn[6 + i] for i in range(4))
+            t2 = tuple(f"{dyn[10 + i]} {r.choice(('pack', 'craft', 'seal', 'case', 'set'))}" if r.random() < 0.5 else dyn[10 + i] for i in range(3))
+            b0, b1, b2, b3, b4 = base_items
+            all_recipes = (
+                (b0, b1, t1[0]),
+                (b1, b2, t1[1]),
+                (b2, b3, t1[2]),
+                (b3, b4, t1[3]),
+                (b0, b4, t1[0]),  # alternative path to t1[0]
+                (t1[0], b2, t2[0]),
+                (t1[1], b3, t2[1]),
+                (t1[0], t1[2], t2[2]),
+                (t1[1], t1[3], t2[2]),  # alternative path to t2[2]
+            )
+        else:
+            domain_name, base_items, all_recipes = r.choice(L.CRAFT_DOMAINS_TR)
+    else:
+        domain_name, base_items, all_recipes = r.choice(L.CRAFT_DOMAINS_HE if held else L.CRAFT_DOMAINS_TR)
     base_set = set(base_items)
     recs_by_out = {}
     for a, b, o in all_recipes:
@@ -1072,21 +1384,54 @@ def _gen_craft_pddl(r, stage2, held):
     )
 
     if best is None:
-        plan = f"Check all valid assembly chains for {target} from inventory ({inv_s}): no sequence can produce {target}."
+        plan = _craft_explain_impossible(inv, shown, target)
         return prompt, plan, "impossible", ("Assembly", "steps"), {"type": "str", "sub": "craft"}
 
-    step_lines = [f"{idx}: {a} + {b} makes {o}" for idx, (a, b, o) in enumerate(best, 1)]
-    plan = f"Steps: {'; '.join(step_lines)}. Total={len(best)}."
+    plan = _craft_explain_solvable(inv, best, target)
     return prompt, plan, str(len(best)), ("Assembly", "steps"), {"type": "int", "sub": "craft"}
 
 
-def _gen_ferry_pddl(r, stage2, held):
+def _ferry_short_names(items):
+    stripped = [re.sub(r"^(?:an?|the)\s+", "", s.strip()) for s in items]
+    lasts = [s.split()[-1] for s in stripped]
+    return lasts if len(set(lasts)) == len(items) else stripped
+
+
+def _ferry_first_conflict(unatt_side, mask, conf_pairs):
+    for i, j in conf_pairs:
+        if ((mask >> i) & 1) == unatt_side and ((mask >> j) & 1) == unatt_side:
+            return i, j
+    return None
+
+
+def _gen_ferry_pddl(r, stage2, held, training=False, tok=None):
     """Exact BFS ferry puzzle balanced over non-isomorphic 3- & 4-item conflict topologies,
     varied boat capacity (1 or 2), varied initial bank placements, and impossible cases
     (breaks surface-count lookup shortcuts so solving requires reading the actual conflict graph!)."""
-    safe_pool = L.FERRY_SAFE_CARGO_HE if held else L.FERRY_SAFE_CARGO_TR
-    conf3_pool = L.FERRY_CONFLICTS_HE if held else L.FERRY_CONFLICTS_TR
-    conf4_pool = L.FERRY_4ITEM_HE if held else L.FERRY_4ITEM_TR
+    if training and not held and r.random() < 0.45:
+        dyn = _draw_open_words(r, 9, tok=tok, p_novel=0.35)
+        if len(dyn) == 9:
+            def _art(w):
+                return f"{'an' if w[0] in 'aeiou' else 'a'} {w}"
+            v1, v2, v3 = r.sample(("will eat", "will ruin", "will damage", "will spoil", "will chase"), 3)
+            items = tuple(_art(w) for w in dyn[:4])
+            safe_pool = (tuple(_art(w) for w in dyn[5:9]),)
+            conf3_pool = (
+                (items[:3], ((0, 1, f"the {dyn[0]} {v1} the {dyn[1]}"), (1, 2, f"the {dyn[1]} {v2} the {dyn[2]}"))),
+            )
+            conf4_pool = (
+                (items, ((0, 1, f"the {dyn[0]} {v1} the {dyn[1]}"), (2, 3, f"the {dyn[2]} {v2} the {dyn[3]}"))),
+                (items, ((0, 1, f"the {dyn[0]} {v1} the {dyn[1]}"), (0, 2, f"the {dyn[0]} {v2} the {dyn[2]}"), (0, 3, f"the {dyn[0]} {v3} the {dyn[3]}"))),
+                (items, ((0, 1, f"the {dyn[0]} {v1} the {dyn[1]}"), (1, 2, f"the {dyn[1]} {v2} the {dyn[2]}"), (2, 3, f"the {dyn[2]} {v3} the {dyn[3]}"))),
+            )
+        else:
+            safe_pool = L.FERRY_SAFE_CARGO_TR
+            conf3_pool = L.FERRY_CONFLICTS_TR
+            conf4_pool = L.FERRY_4ITEM_TR
+    else:
+        safe_pool = L.FERRY_SAFE_CARGO_HE if held else L.FERRY_SAFE_CARGO_TR
+        conf3_pool = L.FERRY_CONFLICTS_HE if held else L.FERRY_CONFLICTS_TR
+        conf4_pool = L.FERRY_4ITEM_HE if held else L.FERRY_4ITEM_TR
 
     disj4 = [x for x in conf4_pool if len(x[1]) == 2]
     star4 = [x for x in conf4_pool if len(x[1]) == 3 and all(i == 0 for i, _, _ in x[1])]
@@ -1190,11 +1535,10 @@ def _gen_ferry_pddl(r, stage2, held):
             best = path
             break
         nxt_side = 1 - side
-        dir_s = "L to R" if side == 0 else "R to L"
         on_side = [i for i in range(n) if ((mask >> i) & 1) == side]
         if _safe(nxt_side, mask) and (nxt_side, mask) not in seen:
             seen.add((nxt_side, mask))
-            q.append(((nxt_side, mask), path + [f"empty ({dir_s})"]))
+            q.append(((nxt_side, mask), path + [((), nxt_side, mask)]))
         for k in range(1, min(cap, len(on_side)) + 1):
             for comb in itertools.combinations(on_side, k):
                 nmask = mask
@@ -1202,8 +1546,7 @@ def _gen_ferry_pddl(r, stage2, held):
                     nmask ^= (1 << idx)
                 if _safe(nxt_side, nmask) and (nxt_side, nmask) not in seen:
                     seen.add((nxt_side, nmask))
-                    carried = " + ".join(sub_items[idx] for idx in comb)
-                    q.append(((nxt_side, nmask), path + [f"{carried} ({dir_s})"]))
+                    q.append(((nxt_side, nmask), path + [(comb, nxt_side, nmask)]))
 
     left_items = [sub_items[i] for i in range(n) if not ((init_mask >> i) & 1)]
     right_items = [sub_items[i] for i in range(n) if ((init_mask >> i) & 1)]
@@ -1230,10 +1573,110 @@ def _gen_ferry_pddl(r, stage2, held):
         f"{start_s} {boat_s} {conf_s} "
         f"What is the minimum number of river crossings? Say impossible if it cannot be done safely."
     )
+
+    short = _ferry_short_names(sub_items)
+    l0 = [short[i] for i in range(n) if not ((init_mask >> i) & 1)]
+    r0 = [short[i] for i in range(n) if ((init_mask >> i) & 1)]
+    l0_s = ",".join(l0) if l0 else "none"
+    r0_s = ",".join(r0) if r0 else "none"
+    c_hdr = (
+        "Conflicts: " + ", ".join(f"({short[i]},{short[j]})" for i, j in conf_pairs) + "."
+        if conf_pairs else "No conflicts."
+    )
+    hdr = f"Start L={l0_s}, R={r0_s}, cap={cap}. {c_hdr}"
+
     if best is None:
-        plan = "Check all safe crossings from the start state: every sequence leaves a conflicting pair unattended, so impossible."
+        # Constructive proof: (1) zero safe first moves from L, or (2) no safe unattended group of size n-cap on R
+        on_l = [i for i in range(n) if not ((init_mask >> i) & 1)]
+        first_cands = [()] + [c for k in range(1, min(cap, len(on_l)) + 1) for c in itertools.combinations(on_l, k)]
+        fail_by_pair = {}
+        any_first_safe = False
+        for comb in first_cands:
+            nm = init_mask
+            for idx in comb:
+                nm ^= (1 << idx)
+            hit = _ferry_first_conflict(0, nm, conf_pairs)
+            if hit is None:
+                any_first_safe = True
+                break
+            lbl = "empty" if not comb else "+".join(short[i] for i in comb)
+            fail_by_pair.setdefault(hit, []).append(lbl)
+        if not any_first_safe:
+            why = "; ".join(
+                f"{'/'.join(moves)} leaves ({short[i]},{short[j]}) on L"
+                for (i, j), moves in fail_by_pair.items()
+            )
+            plan = f"{hdr} Every first crossing from L fails: {why}. No safe move leaves L, so impossible."
+        else:
+            need_r = n - cap
+            # Check if every subset of size `need_r` on R has an unattended conflict
+            r_fail_by_pair = {}
+            any_r_safe = False
+            for r_comb in itertools.combinations(range(n), need_r):
+                rm = 0
+                for idx in r_comb:
+                    rm |= (1 << idx)
+                hit = _ferry_first_conflict(1, rm, conf_pairs)
+                if hit is None:
+                    any_r_safe = True
+                    break
+                left_out = "+".join(short[i] for i in range(n) if i not in r_comb)
+                r_fail_by_pair.setdefault(hit, []).append(left_out)
+            if not any_r_safe and len(on_l) > cap:
+                why = "; ".join(
+                    f"omitting {'/'.join(outs)} leaves ({short[i]},{short[j]}) on R"
+                    for (i, j), outs in r_fail_by_pair.items()
+                )
+                plan = (
+                    f"{hdr} Final L to R crossing needs {need_r} items unattended on R, "
+                    f"but every {need_r}-item group conflicts: {why}. So impossible."
+                )
+            else:
+                max_r = max(bin(m).count("1") for _, m in seen)
+                plan = (
+                    f"{hdr} Exploring all {len(seen)} reachable safe states reaches at most {max_r} of {n} items on R "
+                    f"before cycling, so impossible."
+                )
         return prompt, plan, "impossible", ("ferryman", "crossings"), {"type": "str", "sub": "ferry"}
-    plan = "; ".join(f"{i}: {s}" for i, s in enumerate(best, 1)) + f". Crossings={len(best)}."
+
+    def _build_ferry(compact=False):
+        cur_mask = init_mask
+        steps_s = []
+        for step_i, (comb, nxt_side, nmask) in enumerate(best, 1):
+            dir_s = "L to R" if nxt_side == 1 else "R to L"
+            carried = "empty" if not comb else "+".join(short[i] for i in comb)
+            l_now = [short[i] for i in range(n) if not ((nmask >> i) & 1)]
+            r_now = [short[i] for i in range(n) if ((nmask >> i) & 1)]
+            l_str = ",".join(l_now) if l_now else "none"
+            r_str = ",".join(r_now) if r_now else "none"
+            if nxt_side == 1:
+                if not l_now:
+                    note = "all on R"
+                elif compact:
+                    note = f"L={l_str}"
+                else:
+                    note = f"L={l_str}"
+                steps_s.append(f"{step_i}: {carried} {dir_s} ({note}).")
+            else:
+                if comb:
+                    # Explain why an item had to be brought back from R to L
+                    why_ret = _ferry_first_conflict(1, cur_mask, conf_pairs)
+                    if why_ret and not compact:
+                        u, v = why_ret
+                        steps_s.append(f"{step_i}: {carried} {dir_s} (avoids {short[u]}+{short[v]} on R; L={l_str}).")
+                    else:
+                        steps_s.append(f"{step_i}: {carried} {dir_s} (L={l_str}).")
+                else:
+                    if compact:
+                        steps_s.append(f"{step_i}: empty {dir_s}.")
+                    else:
+                        steps_s.append(f"{step_i}: empty {dir_s} (R={r_str}).")
+            cur_mask = nmask
+        return f"{hdr} {' '.join(steps_s)} Crossings={len(best)}."
+
+    plan = _build_ferry(compact=False)
+    if len(plan) > 420:
+        plan = _build_ferry(compact=True)
     return prompt, plan, str(len(best)), ("ferryman", "crossings"), {"type": "int", "sub": "ferry"}
 
 
@@ -1242,7 +1685,7 @@ def t_pddl_plan(w):
     gens = (_gen_courier_pddl, _gen_craft_pddl, _gen_ferry_pddl)
     for _ in range(24):
         fn = w.r.choice(gens)
-        out = fn(w.r, _is_stage2(), _is_held())
+        out = fn(w.r, _is_stage2(), _is_held(), training=w.training, tok=w.tok)
         if out is None:
             continue
         prompt, plan, ans, cues, meta = out
@@ -1450,6 +1893,114 @@ def t_causal_graph(w):
 # 5. t_logic_puzzle — Enigmata / reasoning-gym verified SAT, ordering, modular
 # ---------------------------------------------------------------------------
 
+def _solve_knights_trace(people, claims, all_asg, sol, ask_count=False):
+    """Constructive DPLL / unit-propagation proof for Knights & Knaves (works uniformly for n=2,3,4).
+    Zero oracle assignment counting: every deduction follows explicitly from a speaker's statement."""
+    n = len(people)
+
+    def _propagate(partial, compact=False):
+        p = dict(partial)
+        steps = []
+        while True:
+            matching = [a for a in all_asg if all(a[k] == v for k, v in p.items())]
+            for i in range(n):
+                valid_i = [a for a in matching if a[i] == claims[i][1](a)]
+                if not valid_i:
+                    cvals = {claims[i][1](a) for a in matching}
+                    if i in p and len(cvals) == 1:
+                        cval = next(iter(cvals))
+                        role = "K" if p[i] else "V"
+                        if compact:
+                            steps.append(f"fails {people[i]} ({role}, claim {'T' if cval else 'F'})")
+                        else:
+                            steps.append(f"fails {people[i]} ({role} but claim {'true' if cval else 'false'})")
+                    else:
+                        steps.append(f"contradicts {people[i]}")
+                    return "bad", p, steps
+            progressed = False
+            for i in range(n):
+                valid_i = [a for a in matching if a[i] == claims[i][1](a)]
+                forced = []
+                for v in range(n):
+                    if v not in p:
+                        vals = {a[v] for a in valid_i}
+                        if len(vals) == 1:
+                            forced.append((v, next(iter(vals))))
+                if forced:
+                    speaker_known = i in p
+                    cvals = {claims[i][1](a) for a in matching}
+                    for v, val in forced:
+                        p[v] = val
+                    f_str = ", ".join(f"{people[v]}={'K' if val else 'V'}" for v, val in forced)
+                    if len(forced) == 1 and forced[0][0] == i and len(cvals) == 1:
+                        cval = next(iter(cvals))
+                        if compact:
+                            steps.append(f"{people[i]} claim {'T' if cval else 'F'} so {f_str}")
+                        else:
+                            steps.append(f"{people[i]}'s claim {'true' if cval else 'false'} so {f_str}")
+                    elif speaker_known:
+                        if compact:
+                            steps.append(f"{people[i]}({'K' if p[i] else 'V'}) gives {f_str}")
+                        else:
+                            steps.append(f"{people[i]} ({'K' if p[i] else 'V'}) forces {f_str}")
+                    else:
+                        steps.append(f"{people[i]}'s claim forces {f_str}")
+                    progressed = True
+                    break
+            if not progressed:
+                break
+        return ("ok" if len(p) == n else "open"), p, steps
+
+    def _branch(partial, depth, compact=False):
+        unassigned = [i for i in range(n) if i not in partial]
+        best_res = None
+        # Choose the split variable yielding the cleanest, fewest-split deduction tree
+        for x in unassigned:
+            b_parts = []
+            splits = 1
+            for val in (True, False):
+                st, p2, steps = _propagate({**partial, x: val}, compact=compact)
+                tag = "Try" if depth == 0 else "If"
+                head = f"{tag} {people[x]}={'K' if val else 'V'}"
+                if st == "bad":
+                    body = ", ".join(steps)
+                    b_parts.append(f"{head}: {body}")
+                elif st == "ok":
+                    body = (", ".join(steps) + ", all hold") if steps else "all hold"
+                    b_parts.append(f"{head}: {body}")
+                else:
+                    sub_txt, sub_sp = _branch(p2, depth + 1, compact=compact)
+                    splits += sub_sp
+                    pre = (", ".join(steps) + "; ") if steps else ""
+                    b_parts.append(f"{head}: {pre}{sub_txt}")
+            joined = "; ".join(b_parts)
+            cand = (splits, len(joined), x, joined)
+            if best_res is None or cand < best_res:
+                best_res = cand
+        return best_res[3], best_res[0]
+
+    sol_s = ", ".join(f"{people[i]} is a {'knight' if sol[i] else 'knave'}" for i in range(n))
+    tail = f"Only one assignment satisfies all statements: {sol_s}."
+    if ask_count:
+        tail += f" Knights={sum(sol)}."
+
+    def _build(compact=False):
+        st0, p0, steps0 = _propagate({}, compact=compact)
+        parts = ["K=knight, V=knave."]
+        if steps0:
+            parts.append("Direct: " + ", ".join(steps0) + ".")
+        if st0 == "open":
+            tree_s, _ = _branch(p0, 0, compact=compact)
+            parts.append(tree_s + ".")
+        parts.append(tail)
+        return " ".join(parts)
+
+    plan = _build(compact=False)
+    if len(plan) > 420:
+        plan = _build(compact=True)
+    return plan
+
+
 def _gen_knights(r, stage2, held):
     pool = L.PEOPLE_HE if held else L.PEOPLE_TR
     n = r.randint(3, 4) if stage2 else r.randint(2, 3)
@@ -1495,39 +2046,146 @@ def _gen_knights(r, stage2, held):
         if len(sols) == 1:
             sol = sols[0]
             stmts = " ".join(f'{people[i]} says: "{L.cap_first(claims[i][0])}."' for i in range(n))
-            sol_s = ", ".join(f"{people[i]} is a {'knight' if sol[i] else 'knave'}" for i in range(n))
-            if n == 4:
-                # Real sequential statement-filtering deduction (compact & byte-budget safe!)
-                surv = list(all_asg)
-                elim = [f"Start with 16 assignments for ({', '.join(people)})"]
-                for i in range(n):
-                    surv = [a for a in surv if a[i] == claims[i][1](a)]
-                    elim.append(f"after {people[i]}'s statement {len(surv)} left")
-                elim.append(f"Only one assignment satisfies all statements: {sol_s}")
-                checks = elim
-            else:
-                checks = [f"K=knight, V=knave; order=({', '.join(people)})"]
-                for idx_a, asg in enumerate(all_asg, 1):
-                    bits = "".join("K" if v else "V" for v in asg)
-                    bad_i = next((i for i in range(n) if asg[i] != claims[i][1](asg)), None)
-                    if bad_i is None:
-                        checks.append(f"Case {idx_a} ({bits}): ok")
-                    else:
-                        checks.append(f"Case {idx_a} ({bits}): fails {people[bad_i]}")
-                checks.append(f"Only one assignment satisfies all statements: {sol_s}")
-
             if r.random() < 0.75:
                 qi = r.randrange(n)
                 ans = "knight" if sol[qi] else "knave"
                 prompt = f"Knights always tell the truth; knaves always lie. {stmts} Is {people[qi]} a knight or a knave?"
                 meta = {"type": "str", "sub": "knights"}
+                ask_count = False
             else:
                 ans = str(sum(sol))
                 prompt = f"Knights always tell the truth; knaves always lie. {stmts} How many knights are there?"
                 meta = {"type": "int", "sub": "knights"}
-            plan = "; ".join(checks) + "."
+                ask_count = True
+            plan = _solve_knights_trace(people, claims, all_asg, sol, ask_count=ask_count)
             return prompt, plan, ans, ("Knights", "knaves"), meta
     return None
+
+
+def _solve_ordering_trace(people, chosen, all_perms, true_ord):
+    """Constructive domain-propagation & constraint-elimination trace for 1D Mini-Zebra ordering."""
+    n = len(people)
+    dom = {p: set(range(1, n + 1)) for p in people}
+    locked = {}
+    steps = []
+
+    def _fmt_set(s):
+        vals = sorted(s)
+        return str(vals[0]) if len(vals) == 1 else "{" + ",".join(map(str, vals)) + "}"
+
+    def _lock_singles():
+        added = []
+        changed = True
+        while changed:
+            changed = False
+            for p in sorted(people):
+                if p not in locked and len(dom[p]) == 1:
+                    s = next(iter(dom[p]))
+                    locked[p] = s
+                    added.append(f"{p}={s}")
+                    for q in people:
+                        if q != p and s in dom[q]:
+                            dom[q].discard(s)
+                            changed = True
+            for s in range(1, n + 1):
+                if s in locked.values():
+                    continue
+                holders = [p for p in people if s in dom[p]]
+                if len(holders) == 1 and holders[0] not in locked:
+                    p = holders[0]
+                    dom[p] = {s}
+                    locked[p] = s
+                    added.append(f"slot {s} must be {p}")
+                    changed = True
+        return added
+
+    # Phase 1: Unary clues narrow domains immediately
+    unary_notes = []
+    rel_clues = []
+    for txt, pred, tag in chosen:
+        kind = tag[0]
+        if kind == "eq":
+            _, u, k = tag
+            dom[u] &= {k}
+            unary_notes.append(f"{u}={k}")
+        elif kind == "mid":
+            _, u = tag
+            dom[u] &= set(range(2, n))
+            unary_notes.append(f"{u} in {_fmt_set(dom[u])}")
+        elif kind == "neq":
+            _, u, k = tag
+            dom[u].discard(k)
+            unary_notes.append(f"{u}!={k} (so {_fmt_set(dom[u])})")
+        else:
+            rel_clues.append((txt, pred, tag))
+    if unary_notes:
+        got = _lock_singles()
+        note = "; ".join(unary_notes)
+        if got:
+            new_l = [g for g in got if g not in unary_notes]
+            if new_l:
+                note += f", fixing {', '.join(new_l)}"
+        steps.append(note + ".")
+
+    # Phase 2: Iteratively tighten domains with pairwise relational clues (arc consistency)
+    for _ in range(n + 2):
+        progressed = False
+        for txt, _, tag in rel_clues:
+            kind, u, v = tag
+            old_u, old_v = set(dom[u]), set(dom[v])
+            if kind == "adj":
+                pairs = [(s, s + 1) for s in sorted(dom[u]) if (s + 1) in dom[v]]
+                dom[u] = {a for a, _ in pairs}
+                dom[v] = {b for _, b in pairs}
+                if dom[u] != old_u or dom[v] != old_v:
+                    progressed = True
+                    p_str = ",".join(f"({a},{b})" for a, b in pairs)
+                    got = _lock_singles()
+                    extra = f", fixing {', '.join(got)}" if got else ""
+                    steps.append(f"{u} next-left of {v}: ({u},{v}) in {{{p_str}}}{extra}.")
+            else:  # lt
+                if dom[u] and dom[v]:
+                    max_v, min_u = max(dom[v]), min(dom[u])
+                    dom[u] = {s for s in dom[u] if s < max_v}
+                    dom[v] = {t for t in dom[v] if t > min_u}
+                if dom[u] != old_u or dom[v] != old_v:
+                    progressed = True
+                    got = _lock_singles()
+                    if got:
+                        steps.append(f"{u} left of {v} forces {', '.join(got)}.")
+                    else:
+                        steps.append(f"{u} left of {v}: {u} in {_fmt_set(dom[u])}, {v} in {_fmt_set(dom[v])}.")
+        if not progressed:
+            break
+
+    # Phase 3: If arc-consistency left >1 domain-consistent orderings, test and refute each invalid one explicitly
+    dom_perms = [
+        perm for perm in all_perms
+        if all((i + 1) in dom[perm[i]] for i in range(n))
+    ]
+    if len(locked) < n and len(dom_perms) > 1:
+        rejs = []
+        for perm in dom_perms:
+            if list(perm) == true_ord:
+                continue
+            bad_clue = next((txt[:-1] for txt, pred, _ in chosen if not pred(perm)), None)
+            p_lbl = "/".join(perm)
+            rejs.append(f"({p_lbl}) fails '{bad_clue}'" if bad_clue else f"({p_lbl}) fails")
+        if rejs:
+            steps.append("Check remaining: " + "; ".join(rejs[:3]) + ".")
+
+    sol_s = ", ".join(f"{i + 1}:{p}" for i, p in enumerate(true_ord))
+    plan = f"Slots 1..{n} ({', '.join(sorted(people))}). " + " ".join(steps) + f" Order: {sol_s}."
+    if len(plan) > 420:
+        kept = []
+        base_len = len(f"Slots 1..{n}.  Order: {sol_s}.")
+        for st in steps:
+            if base_len + sum(len(x) + 1 for x in kept) + len(st) <= 420:
+                kept.append(st)
+            else:
+                break
+        plan = f"Slots 1..{n}. " + (" ".join(kept) + " " if kept else "") + f"Order: {sol_s}."
+    return plan
 
 
 def _gen_ordering(r, stage2, held):
@@ -1541,25 +2199,25 @@ def _gen_ordering(r, stage2, held):
     all_clues = []
     for i in range(n - 1):
         u, v = true_ord[i], true_ord[i + 1]
-        all_clues.append((f"{u} is immediately left of {v}.", lambda p, u=u, v=v: p.index(u) + 1 == p.index(v)))
+        all_clues.append((f"{u} is immediately left of {v}.", lambda p, u=u, v=v: p.index(u) + 1 == p.index(v), ("adj", u, v)))
     for i in range(n):
         for j in range(i + 2, n):
             u, v = true_ord[i], true_ord[j]
-            all_clues.append((f"{u} is somewhere left of {v}.", lambda p, u=u, v=v: p.index(u) < p.index(v)))
+            all_clues.append((f"{u} is somewhere left of {v}.", lambda p, u=u, v=v: p.index(u) < p.index(v), ("lt", u, v)))
     for i, u in enumerate(true_ord):
-        all_clues.append((f"{u} is in slot {i + 1}.", lambda p, u=u, i=i: p[i] == u))
+        all_clues.append((f"{u} is in slot {i + 1}.", lambda p, u=u, i=i: p[i] == u, ("eq", u, i + 1)))
         if i not in (0, n - 1):
-            all_clues.append((f"{u} is not at either end.", lambda p, u=u: p[0] != u and p[-1] != u))
+            all_clues.append((f"{u} is not at either end.", lambda p, u=u: p[0] != u and p[-1] != u, ("mid", u)))
         else:
             wrong_s = r.choice([k for k in range(n) if k != i])
-            all_clues.append((f"{u} is not in slot {wrong_s + 1}.", lambda p, u=u, ws=wrong_s: p[ws] != u))
+            all_clues.append((f"{u} is not in slot {wrong_s + 1}.", lambda p, u=u, ws=wrong_s: p[ws] != u, ("neq", u, wrong_s + 1)))
 
     r.shuffle(all_clues)
     all_perms = list(itertools.permutations(people))
     cands = list(all_perms)
     chosen = []
     for item in all_clues:
-        txt, pred = item
+        txt, pred, _ = item
         nxt = [p for p in cands if pred(p)]
         if 1 <= len(nxt) < len(cands):
             chosen.append(item)
@@ -1574,18 +2232,18 @@ def _gen_ordering(r, stage2, held):
         if len(chosen) <= 2:
             break
         trial = chosen[:i] + chosen[i + 1:]
-        rem = [p for p in all_perms if all(fn(p) for _, fn in trial)]
+        rem = [p for p in all_perms if all(fn(p) for _, fn, _ in trial)]
         if len(rem) == 1:
             chosen = trial
         else:
             i += 1
 
-    final_sols = [p for p in all_perms if all(fn(p) for _, fn in chosen)]
+    final_sols = [p for p in all_perms if all(fn(p) for _, fn, _ in chosen)]
     if len(final_sols) != 1 or list(final_sols[0]) != true_ord:
         return None
 
     # Exclude ANY query target whose answer is already uniquely determined by a single clue alone!
-    clue_sets = [[perm for perm in all_perms if fn(perm)] for _, fn in chosen]
+    clue_sets = [[perm for perm in all_perms if fn(perm)] for _, fn, _ in chosen]
     inferred_who = [
         p for p in people
         if all(len({perm.index(p) for perm in cs}) > 1 for cs in clue_sets)
@@ -1597,15 +2255,9 @@ def _gen_ordering(r, stage2, held):
     if not inferred_who and not inferred_slots:
         return None
 
-    cur = list(all_perms)
-    steps = [f"Slots 1..{n} ({', '.join(sorted(people))}): {len(cur)} orders"]
-    for idx, (txt, pred) in enumerate(chosen, 1):
-        cur = [p for p in cur if pred(p)]
-        steps.append(f"C{idx} ({txt[:-1]}) leaves {len(cur)}")
-    sol_s = ", ".join(f"{i + 1}:{p}" for i, p in enumerate(true_ord))
-    steps.append(f"Order: {sol_s}")
+    plan = _solve_ordering_trace(people, chosen, all_perms, true_ord)
 
-    clue_s = " ".join(txt for txt, _ in chosen)
+    clue_s = " ".join(txt for txt, _, _ in chosen)
     ask_slot_owner = (bool(inferred_slots) and (not inferred_who or r.random() < 0.55))
     if ask_slot_owner:
         q_pos = r.choice(inferred_slots)
@@ -1618,7 +2270,6 @@ def _gen_ordering(r, stage2, held):
         q_str = f"Which slot number (1 to {n}) is {q_who} in?"
         meta = {"type": "int", "sub": "ordering"}
     prompt = f"{n} people ({', '.join(sorted(people))}) sit in slots 1 to {n} from left to right. {clue_s} {q_str}"
-    plan = "; ".join(steps) + "."
     return prompt, plan, ans, ("slots", "left"), meta
 
 
@@ -1647,13 +2298,17 @@ def _gen_modular(r, stage2, held):
         delta = _stratified_delta(r, 7, d0, d1, back, lo_d, hi_d, held, "cal")
         if delta is None:
             return None
-        rem = delta % 7
+        q, rem = divmod(delta, 7)
         if back:
             prompt = f"Today is {_DAYS[d0]}. What day of the week was it {delta} days ago?"
-            plan = f"{delta} mod 7 = {rem}. ({d0} - {rem}) mod 7 = {d1}, so {_DAYS[d1]}."
+            raw = d0 - rem
+            wrap = f", {raw}+7={d1}" if raw < 0 else ""
+            plan = f"{delta}=7*{q}+{rem} (rem {rem}). {_DAYS[d0]}={d0}; {d0}-{rem}={raw}{wrap}, so {_DAYS[d1]}."
         else:
             prompt = f"Today is {_DAYS[d0]}. What day of the week will it be in {delta} days?"
-            plan = f"{delta} mod 7 = {rem}. ({d0} + {rem}) mod 7 = {d1}, so {_DAYS[d1]}."
+            raw = d0 + rem
+            wrap = f", {raw}-7={d1}" if raw >= 7 else ""
+            plan = f"{delta}=7*{q}+{rem} (rem {rem}). {_DAYS[d0]}={d0}; {d0}+{rem}={raw}{wrap}, so {_DAYS[d1]}."
         return prompt, plan, _DAYS[d1], ("Today", "week"), {"type": "str", "sub": "calendar"}
 
     if kind == 1:
@@ -1665,13 +2320,17 @@ def _gen_modular(r, stage2, held):
         delta = _stratified_delta(r, 12, (h0 - 1), (h1 - 1), back, lo_d, hi_d, held, "clk")
         if delta is None:
             return None
-        rem = delta % 12
+        q, rem = divmod(delta, 12)
         if back:
             prompt = f"A 12-hour clock shows {h0}. What hour did it show {delta} hours ago?"
-            plan = f"{delta} mod 12 = {rem}. ({h0} - {rem}) on 12h clock gives {h1}."
+            raw = h0 - rem
+            wrap = f", {raw}+12={h1}" if raw <= 0 else ""
+            plan = f"{delta}=12*{q}+{rem} (rem {rem}). {h0}-{rem}={raw}{wrap}, so {h1}."
         else:
             prompt = f"A 12-hour clock shows {h0}. What hour will it show in {delta} hours?"
-            plan = f"{delta} mod 12 = {rem}. ({h0} + {rem}) on 12h clock gives {h1}."
+            raw = h0 + rem
+            wrap = f", {raw}-12={h1}" if raw > 12 else ""
+            plan = f"{delta}=12*{q}+{rem} (rem {rem}). {h0}+{rem}={raw}{wrap}, so {h1}."
         return prompt, plan, str(h1), ("clock", "hour"), {"type": "int", "sub": "clock"}
 
     L_len = 4 if stage2 else 3
@@ -1685,11 +2344,17 @@ def _gen_modular(r, stage2, held):
     steps = []
     for pos_i, ch in enumerate(code, 1):
         idx = ord(ch) - 65
-        ni = (idx - shift) % 26 if back else (idx + shift) % 26
+        raw = idx - shift if back else idx + shift
+        ni = raw % 26
         nch = _ALPHA[ni]
         out_chars.append(nch)
         sign = "-" if back else "+"
-        steps.append(f"pos {pos_i} {ch}({idx}): ({idx}{sign}{shift}) mod 26 = {ni}({nch})")
+        if raw < 0:
+            steps.append(f"{pos_i}:{ch}({idx}){sign}{shift}={raw},+26={ni}({nch})")
+        elif raw >= 26:
+            steps.append(f"{pos_i}:{ch}({idx}){sign}{shift}={raw},-26={ni}({nch})")
+        else:
+            steps.append(f"{pos_i}:{ch}({idx}){sign}{shift}={ni}({nch})")
     ans = "".join(out_chars)
     dir_w = "backward" if back else "forward"
     prompt = f"Shift each letter of {code} {dir_w} by {shift} in the alphabet (wrapping A-Z)."
@@ -1865,11 +2530,11 @@ def sample_v2_problem(r, task_name=None, stage2=True, held=False, training=False
     name = task_name or r.choice(V2_NAMES)
     for _ in range(96):
         if name == "igsm":
-            out = _gen_transfer(r, stage2, held) if r.random() < 0.20 else _gen_igsm(r, stage2, held, training)
+            out = _gen_transfer(r, stage2, held) if r.random() < 0.20 else _gen_igsm(r, stage2, held, training, tok=tok)
         elif name == "clrs_algo":
             out = r.choice((_gen_bsearch, _gen_bfs, _gen_dp, _gen_stack_eval))(r, stage2, held)
         elif name == "pddl_plan":
-            out = r.choice((_gen_courier_pddl, _gen_craft_pddl, _gen_ferry_pddl))(r, stage2, held)
+            out = r.choice((_gen_courier_pddl, _gen_craft_pddl, _gen_ferry_pddl))(r, stage2, held, training=training, tok=tok)
         elif name == "causal_graph":
             out = _gen_causal(r, stage2, held)
         elif name == "logic_puzzle":

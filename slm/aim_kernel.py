@@ -11,6 +11,8 @@ import triton
 import triton.language as tl
 import triton.language.extra.cuda.libdevice as tl_math
 
+from .triton_util import cur_stream, dev_idx, run_ck, s_sig
+
 
 @triton.jit
 def _aim_scores_fwd_kernel(
@@ -166,16 +168,15 @@ def _aim_scores_fwd_op(
     b_c, t_c, bs_c = b.contiguous(), t.contiguous(), base.contiguous()
     block_w = 64 if W >= 64 else triton.next_power_of_2(max(W, 16))
     block_p = triton.next_power_of_2(max(P, 16))
-    grid = (K, triton.cdiv(W, block_w))
-    _aim_scores_fwd_kernel[grid](
-        ask_c, kf_c, ks_c, kp_c, b_c, t_c, bs_c, out,
-        ask_c.stride(0), ask_c.stride(1),
-        kf_c.stride(0), kf_c.stride(1),
-        ks_c.stride(0), kp_c.stride(0),
-        out.stride(0), out.stride(1),
-        W=W, P=P, BLOCK_W=block_w, BLOCK_P=block_p,
-        INV_SQRT_P=1.0 / math.sqrt(P),
-        num_warps=4,
+    didx = dev_idx(ask_c.device)
+    al = ((ask_c.data_ptr() | kf_c.data_ptr() | ks_c.data_ptr() | kp_c.data_ptr() | b_c.data_ptr() | t_c.data_ptr() | bs_c.data_ptr() | out.data_ptr()) & 15) == 0
+    st = (ask_c.stride(0), ask_c.stride(1), kf_c.stride(0), kf_c.stride(1), ks_c.stride(0), kp_c.stride(0), out.stride(0), out.stride(1))
+    run_ck(
+        ("aim_f", didx, ask_c.dtype, kf_c.dtype, ks_c.dtype, kp_c.dtype, b_c.dtype, t_c.dtype, bs_c.dtype, out.dtype,
+         al, s_sig(*st), W, P, block_w, block_p),
+        _aim_scores_fwd_kernel, K, triton.cdiv(W, block_w), 1, cur_stream(didx),
+        (ask_c, kf_c, ks_c, kp_c, b_c, t_c, bs_c, out, *st),
+        dict(W=W, P=P, BLOCK_W=block_w, BLOCK_P=block_p, INV_SQRT_P=1.0 / math.sqrt(P), num_warps=4),
     )
     return out
 
@@ -205,17 +206,16 @@ def _aim_scores_bwd_op(
     b_c, t_c, bs_c = b.contiguous(), t.contiguous(), base.contiguous()
     block_w = 16
     block_p = triton.next_power_of_2(max(P, 16))
-    _aim_scores_bwd_kernel[(K,)](
-        gs_c, ask_c, kf_c, ks_c, kp_c, b_c, t_c, bs_c,
-        d_ask, d_kf, d_ks, d_kp,
-        gs_c.stride(0), gs_c.stride(1),
-        ask_c.stride(0), ask_c.stride(1),
-        kf_c.stride(0), kf_c.stride(1),
-        ks_c.stride(0), kp_c.stride(0),
-        d_kf.stride(0), d_kf.stride(1),
-        W=W, P=P, BLOCK_W=block_w, BLOCK_P=block_p,
-        INV_SQRT_P=1.0 / math.sqrt(P),
-        num_warps=4,
+    didx = dev_idx(ask_c.device)
+    al = ((gs_c.data_ptr() | ask_c.data_ptr() | kf_c.data_ptr() | ks_c.data_ptr() | kp_c.data_ptr() | b_c.data_ptr() | t_c.data_ptr() | bs_c.data_ptr() | d_ask.data_ptr() | d_kf.data_ptr() | d_ks.data_ptr() | d_kp.data_ptr()) & 15) == 0
+    st = (gs_c.stride(0), gs_c.stride(1), ask_c.stride(0), ask_c.stride(1),
+          kf_c.stride(0), kf_c.stride(1), ks_c.stride(0), kp_c.stride(0), d_kf.stride(0), d_kf.stride(1))
+    run_ck(
+        ("aim_b", didx, gs_c.dtype, ask_c.dtype, kf_c.dtype, ks_c.dtype, kp_c.dtype, b_c.dtype, t_c.dtype, bs_c.dtype,
+         al, s_sig(*st), W, P, block_w, block_p),
+        _aim_scores_bwd_kernel, K, 1, 1, cur_stream(didx),
+        (gs_c, ask_c, kf_c, ks_c, kp_c, b_c, t_c, bs_c, d_ask, d_kf, d_ks, d_kp, *st),
+        dict(W=W, P=P, BLOCK_W=block_w, BLOCK_P=block_p, INV_SQRT_P=1.0 / math.sqrt(P), num_warps=4),
     )
     return d_ask, d_kf.to(kn_full.dtype), d_ks, d_kp
 
@@ -331,7 +331,7 @@ def _aim_post_pick_kernel(
 
 
 def can_triton_aim_post_pick(score: torch.Tensor) -> bool:
-    return (score.is_cuda and score.ndim == 3 and score.shape[1] == 2 and score.shape[2] <= 1024
+    return (score.is_cuda and score.ndim == 3 and score.shape[1] == 2 and score.shape[2] <= 2048
             and score.dtype in (torch.bfloat16, torch.float16, torch.float32))
 
 
@@ -362,20 +362,22 @@ def aim_post_pick_fused(
     sw_c = sw.contiguous() if has_span else dummy
     sb_c = sbasis.contiguous() if has_span else dummy
     block_w = triton.next_power_of_2(max(W, 16))
-    _aim_post_pick_kernel[(K,)](
-        sc, t_c, bs_c,
-        pw_c, pb_c, vw_c, vis_c, sw_c, sb_c,
-        out_first, out_last, out_max0,
-        sc.stride(0), sc.stride(1),
-        pw_c.stride(0) if has_pos else 0,
-        vw_c.stride(0) if has_vis else 0,
-        vis_c.stride(0) if has_vis else 0,
-        vis_c.stride(1) if has_vis else 0,
-        sw_c.stride(0) if has_span else 0,
-        W=W, BLOCK_W=block_w, SPAN_LIM=int(span_lim),
-        HAS_POS=has_pos, POS_CAP=float(pos_cap),
-        HAS_VIS=has_vis, VIS_CAP=float(vis_cap),
-        HAS_SPAN=has_span,
-        num_warps=4,
+    didx = dev_idx(dev)
+    al = ((sc.data_ptr() | t_c.data_ptr() | bs_c.data_ptr() | pw_c.data_ptr() | pb_c.data_ptr() | vw_c.data_ptr() | vis_c.data_ptr() | sw_c.data_ptr() | sb_c.data_ptr() | out_first.data_ptr() | out_last.data_ptr() | out_max0.data_ptr()) & 15) == 0
+    st = (sc.stride(0), sc.stride(1),
+          pw_c.stride(0) if has_pos else 0,
+          vw_c.stride(0) if has_vis else 0,
+          vis_c.stride(0) if has_vis else 0,
+          vis_c.stride(1) if has_vis else 0,
+          sw_c.stride(0) if has_span else 0)
+    run_ck(
+        ("aim_p", didx, sc.dtype, t_c.dtype, bs_c.dtype, pw_c.dtype, pb_c.dtype, vw_c.dtype, vis_c.dtype, sw_c.dtype, sb_c.dtype,
+         al, s_sig(*st), W, block_w, int(span_lim), has_pos, float(pos_cap), has_vis, float(vis_cap), has_span),
+        _aim_post_pick_kernel, K, 1, 1, cur_stream(didx),
+        (sc, t_c, bs_c, pw_c, pb_c, vw_c, vis_c, sw_c, sb_c, out_first, out_last, out_max0, *st),
+        dict(W=W, BLOCK_W=block_w, SPAN_LIM=int(span_lim),
+             HAS_POS=has_pos, POS_CAP=float(pos_cap),
+             HAS_VIS=has_vis, VIS_CAP=float(vis_cap),
+             HAS_SPAN=has_span, num_warps=8 if block_w >= 2048 else 4),
     )
     return out_first, out_last, out_max0

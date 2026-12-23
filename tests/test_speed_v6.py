@@ -217,8 +217,8 @@ def test_speed_v6_no_dynamo_recompile_limit_hit():
     m.quick_coda_rows = wrap(m._coda_rows_run, fullgraph=True)
     m.quick_coda_rows_eval = wrap(m._coda_rows_run, fullgraph=True)
     m.quick_ent = wrap(m._p2_chunk, fullgraph=True, dynamic=True)
-    m.quick_pass0_halt = wrap(m._pass0_halt, fullgraph=True, dynamic=True)
-    m.quick_halt_only = wrap(m._halt, fullgraph=True, dynamic=True)
+    m.quick_pass0_halt = wrap(m._pass0_halt_2d, fullgraph=True, dynamic=True)
+    m.quick_halt_only = wrap(m._halt_2d, fullgraph=True, dynamic=True)
     m.quick_rows_full = wrap(m._rows_step_full, dynamic=True)
     m.quick_after = wrap(m._rows_after, dynamic=True)
 

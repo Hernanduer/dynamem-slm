@@ -114,6 +114,13 @@ def test_tier4_verifiers_and_zero_hack():
     assert _check_grid_steps("lower left.", "lower-left")
     assert not _check_grid_steps("left", "lower-left")
     assert not _check_grid_steps("lower-left or right", "lower-left")
+    assert _check_grid_steps("the parlor", "the parlor")
+    assert _check_grid_steps("parlor.", "the parlor")
+    assert not _check_grid_steps("the parlor or the attic", "the parlor")
+    assert _check_grid_steps("A", "A")
+    assert _check_grid_steps("the block A", "A")
+    assert not _check_grid_steps("A or B", "A")
+    assert not _check_grid_steps("a box near B", "A")
     assert _check_kinship("mother-in-law", "mother-in-law")
     assert not _check_kinship("mother", "mother-in-law")
     assert not _check_kinship("mother and aunt", "mother")
@@ -121,6 +128,38 @@ def test_tier4_verifiers_and_zero_hack():
     assert _check_rules_branch("False.", "False")
     assert _check_rules_branch("not true", "False")
     assert not _check_rules_branch("True or False", "True")
+
+    # D326 world_track verifiers: prior-room, transfer person names, "no one", counts, colored prev-container
+    p_pr = "Dan stood in the shed. Dan picked up the ball. Dan went to the harbor. Dan entered the barn. Before the barn, where was the ball?"
+    chk_pr = _make_world_track_checker(p_pr, "in the harbor")
+    assert chk_pr("in the harbor", [])
+    assert not chk_pr("in the barn", [])
+    assert not chk_pr("in the barn or in the harbor", [])
+
+    p_tr = "Mia passed the doll to Lucy. Who handed the doll to Lucy?"
+    chk_tr = _make_world_track_checker(p_tr, "Mia")
+    assert chk_tr("Mia.", [])
+    assert not chk_tr("Lucy", [])
+    assert not chk_tr("Mia and Lucy", [])
+
+    p_no = "Andy picked up the ball. Andy dropped the ball. Who has the ball now?"
+    chk_no = _make_world_track_checker(p_no, "no one")
+    assert chk_no("no one", [])
+    assert chk_no("Nobody.", [])
+    assert not chk_no("Andy", [])
+    assert not chk_no("no one, Andy", [])
+
+    p_cnt = "Andy picked up the ball and the cup. How many objects is Andy carrying?"
+    chk_cnt = _make_world_track_checker(p_cnt, "2")
+    assert chk_cnt("2", [])
+    assert chk_cnt("two.", [])
+    assert not chk_cnt("1", [])
+    assert not chk_cnt("1 or 2", [])
+
+    p_col = "The green crib holds the car. The pink crib is empty. Move the car from the green crib to the pink crib. Where was the car right before it was moved to the pink crib?"
+    chk_col = _make_world_track_checker(p_col, "the green crib")
+    assert chk_col("the green crib", [])
+    assert not chk_col("the pink crib", [])
 
     # Order-invariant Boxes multi-item set check & duplicate-drop rejection
     p_box = "Crate 1 contains the apple, the drum and the lamp. Crate 2 contains the ring. What is inside Crate 1?"

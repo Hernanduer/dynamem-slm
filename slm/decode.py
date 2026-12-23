@@ -285,6 +285,7 @@ class DecodeMixin:
         max_pos = max(st["_pos_cpu"]) if win.rag else int(st["pos"])
         rope_tbl = rope(0, max(16384, max_pos + 1), c.hd, dev, grown=True)
         tbl_read = self.table(read=True)
+        out_bias = self.out_bias()
         qkva_ptrs = tuple(
             blk._qkva_weight().data_ptr()
             for grp in (self.pre, self.loop, self.coda if c.coda else ())
@@ -309,7 +310,7 @@ class DecodeMixin:
 
         key = (
             B, win.rag, bool(win.sparse_mid), bool(overlay), bool(bare), dm_zero_flag, near_on, lex_has_flag, bool(has_pick),
-            table.dtype, table.data_ptr(), tbl_read.data_ptr(), ac_on, ac_dt,
+            table.dtype, table.data_ptr(), tbl_read.data_ptr(), out_bias.data_ptr() if out_bias is not None else 0, ac_on, ac_dt,
             rope_tbl.data_ptr(),
             tuple(k.data_ptr() for k in kv),
             st["dM"].data_ptr(),
@@ -399,6 +400,11 @@ class DecodeMixin:
         pr_sgmid_t = (
             torch.empty((B, 1, c.d), dtype=table.dtype, device=dev)
             if (has_pr and c.loop_split_gates and c.loop_mid_kv and len(self.loop) > 1)
+            else None
+        )
+        pr_kvl0_t = (
+            torch.empty((B, self.loop[0].g, 1, 2 * c.hd), dtype=table.dtype, device=dev)
+            if (has_pr and c.loop0_frozen_kv and len(self.loop) > 0)
             else None
         )
         cg = {
@@ -571,9 +577,14 @@ class DecodeMixin:
             if c.mem_pre_loop and not bare:
                 y = _p0_mem(y)
             y_mid_list = [] if (c.loop_mid_kv and not sparse_mid) else None
+            kvl0_p0 = [None]
             for i, blk in enumerate(self.loop):
                 kv_pass = kv[first + i][:, 0]
-                def skv_loop(new, _kv=kv_pass):
+                def skv_loop(new, _kv=kv_pass, _i=i):
+                    if _i == 0 and c.loop0_frozen_kv:
+                        kvl0_p0[0] = new
+                        if pr_kvl0_t is not None:
+                            pr_kvl0_t.copy_(new)
                     sk_step.kv_write_step(_kv, new, n_g)
                     return _kv, n_g, None, W_static
                 y = blk.step(y, cis_g, None, v0=v0, step_kv=skv_loop)
@@ -600,25 +611,26 @@ class DecodeMixin:
             return {
                 "x": x_new, "x_pre": x_pre, "xa": xa, "v0": v0,
                 "cis": cis_g, "begin": begin, "h": h, "gate": gate, "real": real, "real_sum": real_sum,
-                "active": active, "flags": flags, "y_mid": y_mid_list,
+                "active": active, "flags": flags, "y_mid": y_mid_list, "kv_l0": kvl0_p0[0],
                 "weigh": weigh_out,
             }
 
         def _fin_body(x_f, xa_f, v0_f, cis_g, n_g):
             P = kv[first].shape[1]
+            mid_idx = self._mid_mlp_idx()
             if D > 1 and P > 1:
                 p_hi = min(P, D)
                 left_u = _m()._arange(1, p_hi, dev)
                 base_x = x_f if xa_f is None else x_f + xa_f
-                rest = (base_x[:, None] + self.passes[left_u][None, :, None]).flatten(0, 1)
-                v0_r = None if v0_f is None else v0_f[:, None].expand(-1, len(left_u), -1, -1, -1).flatten(0, 1)
-                cis_u = cis_g.repeat_interleave(len(left_u), dim=0)
+                lifts_u = self.passes[left_u]
                 for i, blk in enumerate(self.loop[:1] if sparse_mid else self.loop):
+                    if i == mid_idx:
+                        continue
                     kv_blk = kv[first + i]
-                    if c.loop_mid_kv and i > 0:
+                    if (c.loop_mid_kv and i > 0) or (c.loop0_frozen_kv and i == 0):
                         sk_step.kv_copy_pass0_step(kv_blk, n_g)
                     else:
-                        kv_u = blk.kv(rest, cis_u, v0=v0_r).unflatten(0, (B, len(left_u)))
+                        kv_u = blk.kv_passes_factored(base_x, lifts_u, cis_g, v0=v0_f)
                         sk_step.kv_fill_1pass_step(kv_blk, kv_u, n_g, copy_d=(P > D))
             xc = x_f
             if c.coda:
@@ -635,7 +647,7 @@ class DecodeMixin:
                         xc = self._block_ar(vs_c, self.coda_ar_q[ci_b])
                     else:
                         xc = hi
-            return F.linear(self.norm(xc), table)[:, 0]
+            return F.linear(self.project_out(self.norm(xc)), table, out_bias)[:, 0]
 
         use_pick_g = bool(pick_gmeta is not None)
 
@@ -684,11 +696,14 @@ class DecodeMixin:
                 else None
             )
             y_mid_cur = list(p0["y_mid"]) if p0["y_mid"] is not None else None
+            kvl0_cur = [p0["kv_l0"]] if c.loop0_frozen_kv else None
             sg_mid_cur = None
             extra_passes = torch.zeros((), dtype=torch.long, device=dev)
             extra_each = torch.zeros((B,), dtype=torch.long, device=dev) if has_each else None
             r_lim = min(D, top)
+            mid_idx = self._mid_mlp_idx()
             for r_idx in range(1, r_lim):
+                dm_r = self._is_deep_pass(r_idx)
                 on = active[..., None]
                 x_prev = x
                 begin = x if xa_f is None else x + xa_f
@@ -707,12 +722,18 @@ class DecodeMixin:
                     y_m = _pr_mem_read(y, p0)
                     y = torch.where(on, y_m, y)
                 for i, blk in enumerate(self.loop):
-                    kv_pass = kv[first + i][:, r_idx]
-                    def skv_loop_a(new, _kv=kv_pass):
-                        sk_step.kv_write_step(_kv, new, n_g)
-                        return _kv, n_g, None, W_static
                     sg_i = sg_mid_cur if (i > 0 and sg_mid_cur is not None) else sg_msg
-                    out = blk.step(y, cis_g, None, v0=v0_f, step_kv=skv_loop_a, sg_msg=sg_i)
+                    if i == mid_idx:
+                        out = blk.mlp(y, sg_msg=sg_i, deep_mode=dm_r)
+                    else:
+                        kv_pass = kv[first + i][:, r_idx]
+                        def skv_loop_a(new, _kv=kv_pass, _i=i):
+                            if _i == 0 and kvl0_cur is not None:
+                                new = torch.where(on[:, None, :, :], new, kvl0_cur[0].to(new.dtype))
+                                kvl0_cur[0] = new
+                            sk_step.kv_write_step(_kv, new, n_g)
+                            return _kv, n_g, None, W_static
+                        out = blk.step(y, cis_g, None, v0=v0_f, step_kv=skv_loop_a, sg_msg=sg_i, deep_mode=dm_r)
                     if y_mid_cur is not None and i < len(y_mid_cur):
                         y = torch.where(on, out, y_mid_cur[i])
                         y_mid_cur[i] = y
@@ -757,8 +778,10 @@ class DecodeMixin:
                 base_x = x if xa_f is None else x + xa_f
                 rest_d = base_x + self.passes[D - 1]
                 for i, blk in enumerate(self.loop):
+                    if i == mid_idx:
+                        continue
                     kv_blk = kv[first + i]
-                    if c.loop_mid_kv and i > 0:
+                    if (c.loop_mid_kv and i > 0) or (c.loop0_frozen_kv and i == 0):
                         sk_step.kv_copy_pass0_step(kv_blk, n_g, src_p=D - 1, dst_start=D)
                     else:
                         kv_d = blk.kv(rest_d, cis_g, v0=v0_f)
@@ -778,7 +801,7 @@ class DecodeMixin:
                         xc = self._block_ar(vs_c, self.coda_ar_q[ci_b])
                     else:
                         xc = hi
-            logits_all = F.linear(self.norm(xc), table)[:, 0]
+            logits_all = F.linear(self.project_out(self.norm(xc)), table, out_bias)[:, 0]
             p0["logits"] = logits_all
             all_fl = torch.stack((any_say_ever, still_deep))
             p0["all_flags"] = all_fl
@@ -804,7 +827,7 @@ class DecodeMixin:
                         xc = self._block_ar(vs_c, self.coda_ar_q[ci_b])
                     else:
                         xc = hi
-            return F.linear(self.norm(xc), table)[:, 0]
+            return F.linear(self.project_out(self.norm(xc)), table, out_bias)[:, 0]
 
         def _pr_mem_read(yin, p0_d):
             if bare or (dm_zero_flag and (not near_on) and (not self.mem.slow)):
@@ -875,13 +898,22 @@ class DecodeMixin:
                 y = begin + lift_r
                 if c.mem_pre_loop and not bare:
                     y = torch.where(on, _pr_mem_read(y, p0), y)
+                mid_idx = self._mid_mlp_idx()
+                dm_r = self._is_deep_pass(r_idx)
                 for i, blk in enumerate(self.loop):
-                    kv_pass = kv[first + i][:, r_idx]
-                    def skv_loop_r(new, _kv=kv_pass):
-                        sk_step.kv_write_step(_kv, new, n_g)
-                        return _kv, n_g, None, W_static
                     sg_i = sg_mid_r if (i > 0 and sg_mid_r is not None) else sg_msg
-                    out = blk.step(y, cis_g, None, v0=v0_f, step_kv=skv_loop_r, sg_msg=sg_i)
+                    if i == mid_idx:
+                        out = blk.mlp(y, sg_msg=sg_i, deep_mode=dm_r)
+                    else:
+                        kv_pass = kv[first + i][:, r_idx]
+                        def skv_loop_r(new, _kv=kv_pass, _i=i):
+                            if _i == 0 and pr_kvl0_t is not None:
+                                prev_kv0 = p0["kv_l0"] if r_idx == 1 else pr_kvl0_t
+                                new = torch.where(on[:, None, :, :], new, prev_kv0.to(new.dtype))
+                                pr_kvl0_t.copy_(new)
+                            sk_step.kv_write_step(_kv, new, n_g)
+                            return _kv, n_g, None, W_static
+                        out = blk.step(y, cis_g, None, v0=v0_f, step_kv=skv_loop_r, sg_msg=sg_i, deep_mode=dm_r)
                     if pr_ymid_t is not None and i < len(pr_ymid_t):
                         prev_ym = p0["y_mid"][i] if r_idx == 1 else pr_ymid_t[i]
                         y = torch.where(on, out, prev_ym)
@@ -920,29 +952,32 @@ class DecodeMixin:
                 p0 = cg_d["p0_cur"]
                 x_f, xa_f, v0_f, cis_g, n_g = pr_x_t, p0["xa"], p0["v0"], p0["cis"], cg_d["n"]
                 P = kv[first].shape[1]
+                mid_idx = self._mid_mlp_idx()
                 p_start = last_r + 1
                 if P > p_start:
                     p_hi = min(P, D)
                     base_x = x_f if xa_f is None else x_f + xa_f
                     if p_start < p_hi:
                         left_u = _m()._arange(p_start, p_hi, dev)
-                        rest = (base_x[:, None] + self.passes[left_u][None, :, None]).flatten(0, 1)
-                        v0_r = None if v0_f is None else v0_f[:, None].expand(-1, len(left_u), -1, -1, -1).flatten(0, 1)
-                        cis_u = cis_g.repeat_interleave(len(left_u), dim=0)
+                        lifts_u = self.passes[left_u]
                         for i, blk in enumerate(self.loop):
+                            if i == mid_idx:
+                                continue
                             kv_blk = kv[first + i]
-                            if c.loop_mid_kv and i > 0:
+                            if (c.loop_mid_kv and i > 0) or (c.loop0_frozen_kv and i == 0):
                                 sk_step.kv_copy_pass0_step(kv_blk, n_g, src_p=last_r, dst_start=p_start)
                             else:
-                                kv_u = blk.kv(rest, cis_u, v0=v0_r).unflatten(0, (B, len(left_u)))
+                                kv_u = blk.kv_passes_factored(base_x, lifts_u, cis_g, v0=v0_f)
                                 sk_step.kv_fill_1pass_step(kv_blk, kv_u, n_g, copy_d=(P > D), p_start=p_start)
                     elif P > D:
                         # All D passes ran (`last_r == D - 1`): pass D uses post-pass-(D-1) x for loop[0] (and non-mid loop[1:])
-                        # and copies pass D - 1 -> D for `loop_mid_kv` loop[1:], matching eager lines 948-972 identically!
+                        # and copies pass D - 1 -> D for `loop_mid_kv` loop[1:] (and `loop0_frozen_kv` loop[0]).
                         rest_d = base_x + self.passes[D - 1]
                         for i, blk in enumerate(self.loop):
+                            if i == mid_idx:
+                                continue
                             kv_blk = kv[first + i]
-                            if c.loop_mid_kv and i > 0:
+                            if (c.loop_mid_kv and i > 0) or (c.loop0_frozen_kv and i == 0):
                                 sk_step.kv_copy_pass0_step(kv_blk, n_g, src_p=D - 1, dst_start=D)
                             else:
                                 kv_d = blk.kv(rest_d, cis_g, v0=v0_f)
@@ -962,7 +997,7 @@ class DecodeMixin:
                             xc = self._block_ar(vs_c, self.coda_ar_q[ci_b])
                         else:
                             xc = hi
-                logits_r = F.linear(self.norm(xc), table)[:, 0]
+                logits_r = F.linear(self.project_out(self.norm(xc)), table, out_bias)[:, 0]
                 if use_pick_g:
                     mi, ok = _pick_on_logits(logits_r)
                     return logits_r, torch.cat((mi, ok))
@@ -1019,9 +1054,9 @@ class DecodeMixin:
         With a `coda` its blocks run once a token, on every stream's final state when the last
         stream has stopped, and keep one pass of keys|values each, after the loop's: a later
         token's coda reads this one's finished state, as `forward` reads it."""
-        c, first, table = self.c, len(self.pre), self.table()
+        c, first, table, out_bias = self.c, len(self.pre), self.table(), self.out_bias()
         B, C, D, top = len(tok), c.chunk, c.max_loops, c.top
-        win = Window(st, B, C, D, top, first, len(self.loop), tok.device, sparse_mid=(c.loop_mid_kv and self.sparse_mid), kv_half=self.kv_half)  # this token's slot in every buffer of the window: `win.n`
+        win = Window(st, B, C, D, top, first, len(self.loop), tok.device, sparse_mid=(c.loop_mid_kv and self.sparse_mid and not c.loop_mid_mlp_only), kv_half=self.kv_half, skip_loop=self._mid_mlp_idx())  # this token's slot in every buffer of the window: `win.n`
         pend = Pending(self.mem, st, C, overlay, c.near)  # the overlay, the chunk's writes, and what this token reads of them
 
         sk_step = _m()._step_kernels() if (not torch.is_grad_enabled() and tok.is_cuda) else None
@@ -1480,11 +1515,18 @@ class DecodeMixin:
             w_idx_vis = _m()._arange(0, 2 * C, tok.device)[None, :] if (c.point and c.point_vis) else None
             r_start = 0
             last_r = -1
+        did_deep = None
         for r in range(r_start, top):
             if r and not len(going):
                 break
             last_r = r
             few = going if r and len(going) < B else None
+            if r == D:
+                did_deep = torch.zeros(B, dtype=torch.bool, device=tok.device)
+                if few is not None:
+                    did_deep[few] = True
+                else:
+                    did_deep.fill_(True)
             hm = None if (not r or phist is None or r >= self.PASS_HIST - 1) else self._phist_mask(r, tok.device)
             if few is not None:
                 # Some streams have stopped: run the ENTIRE pass (loop, memory, norm, halt, says, reread, repoint, vis)
@@ -1519,9 +1561,14 @@ class DecodeMixin:
                             h_m, q, code = self.mem.query_heads(yr) if self.mem.read_h > 1 else self.mem.query(yr)
                             got = pend.pick(q, code, rd, h=h_m)
                             y = (yr + got if k is None else y.index_copy(0, k, (yr + got).to(y.dtype))).to(x.dtype)
+                mid_idx = self._mid_mlp_idx()
+                dm_r = self._is_deep_pass(r)
                 for i, blk in enumerate(self.loop):
-                    skv = win.held_step(first + i, r, active, few) if use_fast_kv else None
-                    y = blk.step(y, cis_f, None if use_fast_kv else win.held(first + i, r, active, few), v0=v0_f, attn_mask=mask_f, step_kv=skv, sg_msg=sg_f)
+                    if i == mid_idx:
+                        y = blk.mlp(y, sg_msg=sg_f, deep_mode=dm_r)
+                    else:
+                        skv = win.held_step(first + i, r, active, few) if use_fast_kv else None
+                        y = blk.step(y, cis_f, None if use_fast_kv else win.held(first + i, r, active, few), v0=v0_f, attn_mask=mask_f, step_kv=skv, sg_msg=sg_f, deep_mode=dm_r)
                     if y_mid is not None and i < len(y_mid):
                         y_mid[i] = y_mid[i].index_copy(0, few, y.to(y_mid[i].dtype))
                 win.ran(r, few)
@@ -1667,10 +1714,15 @@ class DecodeMixin:
                         if r:
                             got = torch.where(on, got, 0)
                         y = y + got.to(y.dtype)
+                mid_idx = self._mid_mlp_idx()
+                dm_r = self._is_deep_pass(r)
                 for i, blk in enumerate(self.loop):
-                    skv = win.held_step(first + i, r, active) if use_fast_kv else None
                     sg_i = sg_mid if (i > 0 and sg_mid is not None) else sg_msg
-                    out = blk.step(y, cis, None if use_fast_kv else win.held(first + i, r, active), v0=v0, attn_mask=attn_mask, step_kv=skv, sg_msg=sg_i)
+                    if r > 0 and i == mid_idx:
+                        out = blk.mlp(y, sg_msg=sg_i, deep_mode=dm_r)
+                    else:
+                        skv = win.held_step(first + i, r, active) if use_fast_kv else None
+                        out = blk.step(y, cis, None if use_fast_kv else win.held(first + i, r, active), v0=v0, attn_mask=attn_mask, step_kv=skv, sg_msg=sg_i, deep_mode=dm_r)
                     if y_mid is not None and i < len(y_mid):
                         y = torch.where(on, out, y if y_mid[i] is None else y_mid[i])
                         y_mid[i] = y
@@ -1789,6 +1841,7 @@ class DecodeMixin:
         # are filed directly, without the attention and MLP work.
         if len(self.loop):
             P = win.kv[first].shape[1]
+            mid_idx = self._mid_mlp_idx()
             loop_fill = self.loop[:1] if win.sparse_mid else self.loop
             if last_r == 0 and D > 1:
                 # Zero-sync 1-pass fast path: every stream stopped after pass 0 (filed == 1). Compute unique passes 1..D-1
@@ -1797,26 +1850,26 @@ class DecodeMixin:
                     p_hi = min(P, D)
                     left_u = _m()._arange(1, p_hi, tok.device)
                     base_x = x if xa is None else x + xa
-                    rest = (base_x[:, None] + self.passes[left_u][None, :, None]).flatten(0, 1)
-                    v0_r = None if v0 is None else v0[:, None].expand(-1, len(left_u), -1, -1, -1).flatten(0, 1)
-                    cis_u = cis.repeat_interleave(len(left_u), dim=0) if win.rag else cis
+                    lifts_u = self.passes[left_u]
                     for i, blk in enumerate(loop_fill):
+                        if i == mid_idx:
+                            continue
                         if win.rag:
                             kv_p = win.kv[first + i].permute(0, 3, 2, 1, 4)  # (B, 2C, g, P, 2hd)
-                            if y_mid is not None and i > 0:
+                            if (y_mid is not None and i > 0) or (c.loop0_frozen_kv and i == 0):
                                 src0 = kv_p[win.b_all, win.n, :, 0]
                                 kv_p[win.b_all, win.n, :, 1:] = src0[:, :, None, :].expand(-1, -1, P - 1, -1)
                             else:
-                                kv_u = blk.kv(rest, cis_u, v0=v0_r).unflatten(0, (B, len(left_u)))
+                                kv_u = blk.kv_passes_factored(base_x, lifts_u, cis, v0=v0)
                                 kv_p[win.b_all, win.n, :, 1:p_hi] = kv_u[:, :, :, 0].transpose(1, 2).to(kv_p.dtype)
                                 if P > D:
                                     kv_p[win.b_all, win.n, :, D] = kv_p[win.b_all, win.n, :, D - 1]
                         else:
                             dst_k = win.kv[first + i][:, :, :, win.n]
-                            if y_mid is not None and i > 0:
+                            if (y_mid is not None and i > 0) or (c.loop0_frozen_kv and i == 0):
                                 dst_k[:, 1:] = dst_k[:, :1]
                             else:
-                                kv_u = blk.kv(rest, cis_u, v0=v0_r).unflatten(0, (B, len(left_u)))
+                                kv_u = blk.kv_passes_factored(base_x, lifts_u, cis, v0=v0)
                                 dst_k[:, 1:p_hi] = kv_u[:, :, :, 0].to(dst_k.dtype)
                                 if P > D:
                                     dst_k[:, D] = dst_k[:, D - 1]
@@ -1835,6 +1888,8 @@ class DecodeMixin:
                     v0_r = None if v0 is None else v0.index_select(0, row)
                     cis_r = cis.index_select(0, row) if win.rag else cis
                     for i, blk in enumerate(loop_fill):
+                        if i == mid_idx:
+                            continue
                         if y_mid is not None and i > 0:
                             if not ran_deep:
                                 if win.rag:
@@ -1846,6 +1901,28 @@ class DecodeMixin:
                                     dst_k[row, left] = dst_k[row, win.filed[row] - 1]
                             else:
                                 win.fill(first + i, row, left, blk.kv(y_mid[i - 1].index_select(0, row), cis_r, v0=v0_r))
+                        elif c.loop0_frozen_kv and i == 0:
+                            if (not ran_deep) or did_deep is None:
+                                if win.rag:
+                                    kv_p = win.kv[first + i].permute(0, 1, 3, 2, 4)
+                                    n_r = win.n.index_select(0, row)
+                                    kv_p[row, left, n_r] = kv_p[row, win.filed[row] - 1, n_r]
+                                else:
+                                    dst_k = win.kv[first + i][:, :, :, win.n]
+                                    dst_k[row, left] = dst_k[row, win.filed[row] - 1]
+                            else:
+                                m_d = did_deep[row]
+                                if (~m_d).any():
+                                    r_c, l_c = row[~m_d], left[~m_d]
+                                    if win.rag:
+                                        kv_p = win.kv[first + i].permute(0, 1, 3, 2, 4)
+                                        n_rc = win.n.index_select(0, r_c)
+                                        kv_p[r_c, l_c, n_rc] = kv_p[r_c, win.filed[r_c] - 1, n_rc]
+                                    else:
+                                        dst_k = win.kv[first + i][:, :, :, win.n]
+                                        dst_k[r_c, l_c] = dst_k[r_c, win.filed[r_c] - 1]
+                                if m_d.any():
+                                    win.fill(first + i, row[m_d], left[m_d], blk.kv(rest[m_d], cis_r[m_d] if win.rag else cis_r, v0=None if v0_r is None else v0_r[m_d]))
                         else:
                             win.fill(first + i, row, left, blk.kv(rest, cis_r, v0=v0_r))
                 if copy_d is not None:
@@ -1854,10 +1931,14 @@ class DecodeMixin:
                         if len(cd_idx):
                             n_cd = win.n.index_select(0, cd_idx)
                             for i in range(len(loop_fill)):
+                                if i == mid_idx:
+                                    continue
                                 kv_p = win.kv[first + i].permute(0, 1, 3, 2, 4)
                                 kv_p[cd_idx, D, n_cd] = kv_p[cd_idx, D - 1, n_cd]
                     else:
                         for i in range(len(loop_fill)):
+                            if i == mid_idx:
+                                continue
                             dst_k = win.kv[first + i][:, :, :, win.n]
                             dst_k[:, D] = torch.where(copy_d[:, None, None], dst_k[:, D - 1], dst_k[:, D])
         logits_coda = None
@@ -1891,9 +1972,9 @@ class DecodeMixin:
             out_l = logits_coda.index_select(0, head) if isinstance(head, torch.Tensor) else (logits_coda if reuse_logits else logits_coda.clone())
             return (out_l, -1) if pick is not None else out_l
         if isinstance(head, torch.Tensor):  # the streams that take the model's next token alone
-            out_l = F.linear(self.norm(x.index_select(0, head)), table)[:, 0]
+            out_l = F.linear(self.project_out(self.norm(x.index_select(0, head))), table, out_bias)[:, 0]
             return (out_l, -1) if pick is not None else out_l
-        out_l = F.linear(self.norm(x), table)[:, 0] if head else None
+        out_l = F.linear(self.project_out(self.norm(x)), table, out_bias)[:, 0] if head else None
         return (out_l, -1) if pick is not None else out_l
 
     @torch.no_grad()
@@ -1934,7 +2015,7 @@ class DecodeMixin:
         """`prefill` for a run inside one chunk: `step`'s work for tokens that run pass 0 alone, in its order."""
         c, first = self.c, len(self.pre)
         (B, L), C, D = tok.shape, c.chunk, c.max_loops
-        win = Window(st, B, C, D, c.top, first, len(self.loop), tok.device, L, sparse_mid=(c.loop_mid_kv and self.sparse_mid), kv_half=self.kv_half)  # the run's slots in every buffer of the window
+        win = Window(st, B, C, D, c.top, first, len(self.loop), tok.device, L, sparse_mid=(c.loop_mid_kv and self.sparse_mid and not c.loop_mid_mlp_only), kv_half=self.kv_half, skip_loop=self._mid_mlp_idx())  # the run's slots in every buffer of the window
         pend = Pending(self.mem, st, C, overlay, c.near)
         cis = rope(st["pos"], L, c.hd, tok.device, grown=True)  # (the table a conversation read as it comes keeps: `rope`)
         x = F.embedding(tok, self.table(read=True))
@@ -1994,15 +2075,17 @@ class DecodeMixin:
             p_hi = min(P, D)
             left = torch.arange(1, p_hi, device=tok.device)
             base_x = x if xa is None else x + xa
-            rest = (base_x[:, None] + self.passes[left][None, :, None]).flatten(0, 1) if len(left) else None
-            v0_rest = None if (v0 is None or not len(left)) else v0[:, None].expand(-1, len(left), -1, -1, -1).flatten(0, 1)
+            lifts_u = self.passes[left] if len(left) else None
+            mid_idx = self._mid_mlp_idx()
             for i, blk in enumerate(self.loop[:1] if win.sparse_mid else self.loop):
+                if i == mid_idx:
+                    continue
                 dst_k = win.kv[first + i][:, :, :, win.n:win.n + L]
-                if y_mid is not None and i > 0:
+                if (y_mid is not None and i > 0) or (c.loop0_frozen_kv and i == 0):
                     dst_k[:, 1:] = dst_k[:, :1]
                 else:
                     if len(left):
-                        kv_u = blk.kv(rest, cis, v0=v0_rest).unflatten(0, (B, len(left)))
+                        kv_u = blk.kv_passes_factored(base_x, lifts_u, cis, v0=v0)
                         dst_k[:, 1:p_hi] = kv_u.to(dst_k.dtype)
                     if P > D:
                         if D > 1:

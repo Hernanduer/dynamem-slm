@@ -13,6 +13,7 @@ closed-loop     the model drives the real harness: its own tool calls run, its o
 import argparse
 from collections import Counter
 import math
+import re
 
 import torch
 
@@ -21,10 +22,12 @@ from slm.harness import MemFS, Stream, run
 from slm.model import load
 import slm.tasks as tasks
 from slm.tasks import KINDS, TASKS, TRAIN, V2_NAMES, boosted, pack_sheets, task_name, unpack
-from slm.tok import END, THINK
+from slm.tok import APPEND, END, EOT, OPS, PAD, RES, THINK, WRITE
 
 ONE_LOOP, ALL_LOOPS = 0.0, 1.0  # halt thresholds that always / never fire
 NAMES = [t[0] for t in TASKS]
+_TOOL_ACK_NAMES = frozenset({"write", "append", "copy", "xform", "sum", "cond", "concat", "evalto", "recall_write"})
+_TOOL_ACK_TIDS = frozenset(i for i, k in enumerate(KINDS) if k.split("/")[0] in _TOOL_ACK_NAMES)
 GROUPS = {"logic": NAMES[:NAMES.index("passage")], "english": NAMES[NAMES.index("passage"):NAMES.index("write")],
           "tools": NAMES[NAMES.index("write"):NAMES.index("remember")],
           "memory": ["remember", "recall", "recall_write"], "memory/far": ["recall/far", "recall_write/far"],
@@ -78,8 +81,65 @@ def _think_span_mask(idx, turn):
     return torch.tensor(tm, dtype=torch.bool, device=idx.device)
 
 
+def _ack_tail_mask(idx, turn, tid):
+    """Boolean (B, T-1) mask: True at positions predicting the stochastic closing ack phrase
+    after `<write|append>...<end><res>...<end>` on file-writing tool tasks (`_TOOL_ACK_NAMES`).
+    Every deterministic tool call token (`<read>`, `<write>`, `<append>`, args, contents, latent chains)
+    remains strictly graded; non-writing `sum` turns (last op is `<read>`) are left untouched."""
+    out = torch.zeros((idx.shape[0], idx.shape[1] - 1), dtype=torch.bool, device=idx.device)
+    if not _TOOL_ACK_TIDS:
+        return out
+    idx_cpu = idx.cpu().tolist()
+    turn_cpu = turn.cpu().tolist()
+    tid_cpu = tid.cpu().tolist()
+    am = [[False] * (idx.shape[1] - 1) for _ in range(len(idx_cpu))]
+    any_hit = False
+    for bi, (row, trow, idrow) in enumerate(zip(idx_cpu, turn_cpu, tid_cpu)):
+        T = len(row)
+        j = 1
+        while j < T:
+            tr = trow[j]
+            if tr <= 0 or idrow[j] not in _TOOL_ACK_TIDS:
+                j += 1
+                continue
+            # Scan contiguous span of this turn
+            t_start = j
+            while j < T and trow[j] == tr:
+                j += 1
+            t_end = j
+            # Find the last tool op inside [t_start, t_end); only mask if it is WRITE or APPEND
+            last_op = -1
+            last_op_pos = -1
+            for p in range(t_start, t_end):
+                tok_p = row[p]
+                if tok_p in OPS:
+                    last_op = tok_p
+                    last_op_pos = p
+            if last_op not in (WRITE, APPEND):
+                continue
+            # Find the RES ... END response following that final WRITE/APPEND
+            res_end = -1
+            p = last_op_pos + 1
+            while p < t_end and row[p] != RES:
+                p += 1
+            if p < t_end and row[p] == RES:
+                p += 1
+                while p < t_end and row[p] != END:
+                    p += 1
+                if p < t_end and row[p] == END:
+                    res_end = p
+            if res_end >= 0:
+                # Positions predicting tokens strictly after res_end up through EOT are the stochastic ack
+                for p in range(res_end + 1, t_end):
+                    am[bi][p - 1] = True
+                    any_hit = True
+                    if row[p] == EOT:
+                        break
+    return torch.tensor(am, dtype=torch.bool, device=idx.device) if any_hit else out
+
+
 @torch.no_grad()
-def teacher_forced_many(model, data, columns, sweeps=1):
+def teacher_forced_many(model, data, columns, sweeps=1, mask_acks=True):
     """`teacher_forced` for several settings at once, columns: [{overlay, thr, chains, after_think}, ...] -> [(score, passes per token), ...]
     in their order. A batch's memory sets are written once for all the columns that read them (a column without the overlay
     reads none), and the columns that differ in `chains` / `after_think` alone are scored from one pass: collecting what a pass says does not
@@ -95,6 +155,7 @@ def teacher_forced_many(model, data, columns, sweeps=1):
         part = conv[s:s + batch].to(dev).long()
         idx, mask, tid, turn = part[:, :4].unbind(1)
         th_mask = _think_span_mask(idx, turn) if need_think_mask else None
+        ack_mask = _ack_tail_mask(idx, turn, tid) if mask_acks else None
         sets = model.write_sets(sheets[s:s + batch].to(dev).long(), sweeps) if any(overlay for overlay, _ in runs) else None
         for overlay, thr in runs:
             mine = [k for k, col in enumerate(columns) if (col["overlay"], col["thr"]) == (overlay, thr)]
@@ -118,6 +179,8 @@ def teacher_forced_many(model, data, columns, sweeps=1):
             for k in mine:
                 passes[k], tokens[k] = passes[k] + info["passes"].item(), tokens[k] + info["tokens"].item()
                 w = missed if columns[k]["chains"] and missed is not None else wrong
+                if ack_mask is not None:
+                    w = w & ~ack_mask
                 if columns[k]["after_think"] and th_mask is not None:
                     w = w & ~th_mask
                 bad = (torch.bincount(key[w], minlength=len(idx) * 32768) > 0).tolist()
@@ -167,9 +230,17 @@ def spoken(model, idx, mask, block=8192, **kw):
     what `forward` reports). Whole logits are (B, T, V) in 32 bits, 1.1 GB for a batch of 32,768 tokens and 8,464 words, and
     as much again for whatever is taken of them, on a CPU that scores beside other work; the positions to produce are
     a sixth of a batch of tasks. (18 November: a review, docs/reviews/2026-11-18-model-performance-opus.md, C6.)"""
-    states, info = model(idx, head=False, **kw)
+    T, C = idx.shape[1], model.c.chunk
+    rem = T % C
+    if rem and kw.get("thoughts") is None and kw.get("points") is None:
+        idx_in = torch.nn.functional.pad(idx, (0, C - rem), value=PAD)
+        states, info = model(idx_in, head=False, **kw)
+        states = states[:, :T]
+    else:
+        states, info = model(idx, head=False, **kw)
     at = (mask[:, 1:] > 0).nonzero()
-    blocks = (torch.nn.functional.linear(states[b, t], info["table"]) for b, t in zip(at[:, 0].split(block), at[:, 1].split(block)))
+    ob = info.get("out_bias")
+    blocks = (torch.nn.functional.linear(states[b, t], info["table"], ob) for b, t in zip(at[:, 0].split(block), at[:, 1].split(block)))
     return at, blocks, info
 
 
@@ -179,13 +250,55 @@ def text_loss(model, data, thr=0.5):
     exact match means nothing), and how many tokens that was."""
     dev = next(model.parameters()).device
     conv, sheets, load_at = data
-    total, count, batch = 0.0, 0, max(1, 32768 // conv.shape[-1])
+    total, count, batch = 0.0, 0, max(1, 32768 // max(conv.shape[-1], model.c.chunk))
     for s in range(0, len(conv), batch):
         idx, mask = conv[s:s + batch, :2].to(dev).long().unbind(1)
         at, blocks, _ = spoken(model, idx, mask, thr=thr)
         want = idx[at[:, 0], at[:, 1] + 1].split(8192)
         total, count = total + sum(torch.nn.functional.cross_entropy(b, w, reduction="sum").item() for b, w in zip(blocks, want)), count + len(at)
     return total, count
+
+
+_NUM_RE = re.compile(r"(?<![A-Za-z0-9_])-?\d+(?:\.\d+)?(?![A-Za-z0-9_])")
+_NEG_RE = re.compile(r"\b(?:not|no|neither|nor|never)\b", re.I)
+
+
+def _word_math_ok(pred, gold):
+    """Verify closed-loop `word_math` answer against pre-`<think>` equation gold (`84 + 2 = 86` or
+    `13 - 7 = 6, 6 + 3 = 9`). Accepts exact legacy equation OR concise `<think>` final answer
+    (`86`, `86.`, `86 bulbs.`, `Dennis has 86 bulbs.`, `There are 86 bulbs.`) containing strictly
+    the single matching final number and no negation."""
+    p, g = pred.strip(), gold.strip()
+    if not p:
+        return False
+    if p == g or re.sub(r"\s+", "", p) == re.sub(r"\s+", "", g):
+        return True
+    if "=" in p or "=" not in g or _NEG_RE.search(p):
+        return False
+    target = g.rsplit("=", 1)[-1].strip()
+    if not re.fullmatch(r"-?\d+", target) or len(p.split()) > 12:
+        return False
+    nums = _NUM_RE.findall(p)
+    return len(nums) == 1 and nums[0] == target
+
+
+def _mem_math_ok(pred, gold):
+    """Verify closed-loop `mem_math` answer against pre-`<think>` gold (`a + b = c`, `a < b, yes`,
+    or `a > b, word`). Accepts exact legacy string OR concise `<think>` final answer (`c`, `c.`,
+    `yes`, `no`, `word`, `word.`)."""
+    p, g = pred.strip(), gold.strip()
+    if not p:
+        return False
+    if p == g or re.sub(r"\s+", "", p) == re.sub(r"\s+", "", g):
+        return True
+    p_core = p.rstrip(".").strip()
+    if "=" in g:
+        target = g.rsplit("=", 1)[-1].strip()
+        return p_core == target
+    if ", " in g:
+        target = g.rsplit(", ", 1)[-1].strip()
+        return p_core.lower() == target.lower()
+    return False
 
 
 @torch.no_grad()
@@ -218,10 +331,22 @@ def closed_loop(model, convs, overlay=True, thr=0.5, carry=False, sets=None, eac
         if scored[i] < at[i]:  # a turn just ended
             t = turns[at[i] - 1]
             pred_s = model.tok.dec(s.answer)
-            ans_ok = (
-                (not s.proto_bad and tasks.verify_v2(task_name(t.tid), pred_s, t.answer, t.meta))
-                if t.meta else (pred_s == t.answer)
-            )
+            t_name = task_name(t.tid)
+            base_t = t_name.split("/")[0]
+            if t.meta:
+                ans_ok = not s.proto_bad and tasks.verify_v2(t_name, pred_s, t.answer, t.meta)
+            elif base_t == "remember":
+                ans_ok = (not s.proto_bad) and bool(pred_s.strip()) and not s.calls
+            elif base_t in _TOOL_ACK_NAMES and t.fs_after != t.fs_before:
+                # Resulting filesystem equality (`s.fs.files == t.fs_after`) verifies the exact file write/append;
+                # accept any clean diversified ack text (`L.gen_ack`).
+                ans_ok = (not s.proto_bad) and bool(pred_s.strip())
+            elif base_t == "word_math":
+                ans_ok = (not s.proto_bad) and _word_math_ok(pred_s, t.answer)
+            elif base_t == "mem_math":
+                ans_ok = (not s.proto_bad) and _mem_math_ok(pred_s, t.answer)
+            else:
+                ans_ok = (pred_s == t.answer)
             right = ans_ok and s.fs.files == t.fs_after and not s.truncated
             score[t.tid, 0] += right
             score[t.tid, 1] += 1
@@ -319,13 +444,15 @@ def main():
                     help="the words the questions are asked with (slm.tasks.SPLIT): as in training, every task's short list, "
                          "the long lists, or `held`: the one word in eight that training left out until 19 November and the pairs of numbers "
                          "it still leaves out (slm.tasks.aside)")
+    ap.add_argument("--gpu-gb", type=float, default=11.0,
+                    help="CUDA memory cap in GB (default 11.0 for shared local 16 GB card; 0 = uncapped)")
     a = ap.parse_args()
     tasks.SPLIT = a.split
     if a.reach > 0:
         tasks.REACH = a.reach
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    if dev == "cuda":  # the card is shared: fail at 11 GB rather than fill it (on 17 November a scoring run took all 16)
-        torch.cuda.set_per_process_memory_fraction(min(1.0, 11 * 2**30 / torch.cuda.get_device_properties(0).total_memory))
+    if dev == "cuda" and a.gpu_gb > 0:  # the card is shared: fail at --gpu-gb rather than fill it
+        torch.cuda.set_per_process_memory_fraction(min(1.0, a.gpu_gb * 2**30 / torch.cuda.get_device_properties(0).total_memory))
     model = load(a.ckpt, dev)
     if a.mix == "eval":
         convs = fixed_convs(a.n, a.len, model.c.chunk, a.seed, model.tok)

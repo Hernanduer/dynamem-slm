@@ -35,6 +35,7 @@ def eval_source(model, idx, mask, chars, batch=16):
     """Run pass-0..2 (through coda!) and gated inference on a held-out open-text tensor (N, T)."""
     c = model.c
     table = model.table()
+    ob = model._out_bias()
     ce0_all, ce1_all, ce2_all, ceg_all, ent0_all, p_all, logit0_all = [], [], [], [], [], [], []
     old_ml, old_cap = c.max_loops, c.cap
     for s in range(0, len(idx), batch):
@@ -65,7 +66,7 @@ def eval_source(model, idx, mask, chars, batch=16):
 
         ces = []
         for r in range(3):
-            lg = wide(F.linear(coda_h[r, :, :-1], table))
+            lg = wide(F.linear(coda_h[r, :, :-1], table, ob))
             ces.append(F.cross_entropy(lg.reshape(-1, lg.shape[-1]), y.reshape(-1), reduction="none").view(B, T - 1))
             if r == 0:
                 lp = F.log_softmax(lg, -1)

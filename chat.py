@@ -86,8 +86,8 @@ def main():
     ap.add_argument("--ngram", "--no-repeat-ngram", dest="ngram", type=int, default=4, help="block repeated word n-grams in an answer (0 disables)")
     ap.add_argument("--prior-ngram", "--no-repeat-prior-ngram", dest="prior_ngram", type=int, default=6,
                     help="block verbatim n-grams copied from prior assistant turns (0 disables)")
-    ap.add_argument("--max-gen", type=int, default=1280, help="max generated tokens per turn including <think>")
-    ap.add_argument("--max-think", type=int, default=512, help="max tokens inside a <think> block before auto-closing")
+    ap.add_argument("--max-gen", type=int, default=5120, help="max generated tokens per turn including <think>")
+    ap.add_argument("--max-think", type=int, default=4096, help="max tokens inside a <think> block before auto-closing")
     ap.add_argument("--wiki-db", default=str(DEFAULT_WIKI_DB),
                     help="offline SQLite Wikipedia index for grounded <load> lookups ('' disables)")
     ap.add_argument("--wiki-live", action="store_true",

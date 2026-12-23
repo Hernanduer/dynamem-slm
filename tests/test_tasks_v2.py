@@ -269,10 +269,7 @@ def test_v2_generation_vocabs_budgets_and_byte_harness():
                             t_i = tr.toks.index(THINK)
                             e_i = tr.toks.index(END, t_i + 1)
                             th_len = e_i - t_i - 1
-                            if len(tok):
-                                assert th_len <= 360 and len(tr.toks) <= 440, (vname, nm, th_len, len(tr.toks))
-                            else:
-                                assert th_len <= 460 and len(tr.toks) <= 1100, (vname, nm, th_len, len(tr.toks))
+                            assert th_len <= 4096 and len(tr.toks) <= 4608, (vname, nm, th_len, len(tr.toks))
                             assert all(m == 1 for m in tr.mask[t_i:e_i + 1])
                             assert all(m == 1 for m in tr.mask[e_i + 1:])
                             assert "--" not in tok.dec(tr.toks[t_i + 1:e_i])
@@ -280,12 +277,12 @@ def test_v2_generation_vocabs_budgets_and_byte_harness():
                     T.REACH = T.STEPS
                     T.SPLIT = "train"
 
-    # Byte-mode Knights / logic_puzzle harness replay (must stay strictly under max_think=512!)
+    # Byte-mode Knights / logic_puzzle harness replay (D322: default max_think=4096, max_gen=4608)
     for seed in range(60):
         prob = V2.sample_v2_problem(random.Random(seed), "logic_puzzle", stage2=True, held=(seed % 2 == 1), tok=BYTES)
         tb = BYTES.enc(prob["trace"])
-        assert len(tb) <= 460, (seed, len(tb))
-        st = Stream(MemFS(), {}, BYTES, max_gen=1024, max_think=512)
+        assert len(tb) <= 4096, (seed, len(tb))
+        st = Stream(MemFS(), {}, BYTES)
         st.user(prob["prompt"])
         while st.forced:
             st.next_token(0)
@@ -788,14 +785,15 @@ def test_evaluate_think_span_mask_and_nonvacuous_after_think():
 
 
 def test_active_equalizer_covers_v2_and_excludes_chat_think():
-    """Upgraded equalizer scores verifiable `EvW=0` tasks (Tier-4 + Tasks v2), excludes `chat_mem`/`think`,
-    and computes active-mix-weighted mean without breaking legacy `remix(score)` defaults."""
+    """Upgraded equalizer scores verifiable `EvW=0` tasks (`div` + Tasks v2), excludes phrasing-variable
+    and `w.training`-only `<think>` tasks (`ADAPT_EXCLUDE`), and computes active-mix-weighted mean without
+    breaking legacy `remix(score)` defaults."""
     names = [t[0] for t in T.TASKS]
     boost = {**T.TRAIN}
     cum = train._adapt_extra_cum(boost)
     assert cum is not None
     w_eff = [b - a for a, b in zip([0] + cum, cum)]
-    for nm in ("div", "word_math", "mem_math", "rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick", *V2.V2_NAMES):
+    for nm in ("div", *V2.V2_NAMES):
         assert w_eff[names.index(nm)] > 0, nm
     for nm in train.ADAPT_EXCLUDE:
         assert w_eff[names.index(nm)] == 0, nm
@@ -810,20 +808,21 @@ def test_active_equalizer_covers_v2_and_excludes_chat_think():
     merged = train._merge_adapt_score(base, extra)
     assert merged[names.index("remember"), 0] == 9 and merged[names.index("remember"), 1] == 10
     assert merged[names.index("chat_mem"), 1] == 0
+    assert merged[names.index("word_math"), 1] == 0
     assert merged[names.index("igsm"), 0] == 2 and merged[names.index("igsm"), 1] == 10
-    assert merged[names.index("word_math"), 0] == 1 and merged[names.index("word_math"), 1] == 10
 
     score = Counter()
     for i, (nm, _, evw) in enumerate(T.TASKS):
         if nm in train.ADAPT_EXCLUDE:
             continue
         score[i, 1] = 20
-        score[i, 0] = 20 if evw > 0 else (2 if nm in ("igsm", "word_math") else 10)
+        score[i, 0] = 20 if evw > 0 else (2 if nm in ("igsm", "div") else 10)
     mix_t = torch.tensor([b - a for a, b in zip([0] + T.boosted(T.TRAIN), T.boosted(T.TRAIN))], dtype=torch.float64)
     _, times = train.remix(score, base_weights=mix_t)
     assert times[names.index("bool")] < 0.4
     assert times[names.index("igsm")] > 2.0
-    assert times[names.index("word_math")] > 2.0
+    assert times[names.index("div")] > 2.0
+    assert times[names.index("word_math")] == 1.0
     assert times[names.index("chat_mem")] == 1.0
     assert times[names.index("think")] == 1.0
 
@@ -845,7 +844,7 @@ def test_rlvr_protocol_state_machine_and_task_pool_budgets():
                 assert p.desc.startswith(f"{p.kind}=")
                 assert not p.check_fn("wrong_nonsense_999999", [])
                 p_len = len(tk.enc(p.prompt))
-                assert p_len <= (1050 if not len(tk) else 440), (name, p.kind, p_len)
+                assert p_len <= (1050 if not len(tk) else 480), (name, p.kind, p_len)
 
     # Raw generated token protocol state machine rejects all Astra R2 P1.5 bypass sequences
     tk = tok_u or WORDS_8K

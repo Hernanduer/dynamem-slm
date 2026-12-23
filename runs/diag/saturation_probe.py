@@ -61,15 +61,17 @@ SUBSYSTEM_ORDER = (
 
 def classify_param(name):
     """Map any SLM parameter name into a canonical subsystem bucket (1D RMSNorm scales isolated in `norms`)."""
-    if name == "vocab":
+    if name in ("vocab", "vocab_bias"):
         return "vocab"
     if name == "vocab_in":
         return "vocab_in"
-    if name == "norm.w" or name.endswith((".n1.w", ".n2.w", ".norm.w", ".in_norm.w")):
+    if name in ("norm.w", "out_norm.w") or name.endswith((".n1.w", ".n2.w", ".norm.w", ".in_norm.w", ".feat_norm.w")):
         return "norms"
     if name.startswith(("word_in.", "emb.")):
         return "io.in"
-    if name.startswith(("word.", "says.")):
+    if name.startswith("spell."):
+        return "io.out" if (".proj_out." in name or ".scale_out" in name) else "io.in"
+    if name.startswith(("word.", "says.", "out_fc.", "emb_out.")) or name == "emb_bias":
         return "io.out"
     for blk in ("pre", "loop", "coda"):
         if name.startswith(f"{blk}."):
@@ -164,7 +166,7 @@ def analyze_weights(model):
         g = classify_param(name)
         groups[g]["params"] += p.numel()
         if p.ndim >= 2 and min(p.shape[0], p.numel() // p.shape[0]) >= 2:
-            st = matrix_spectral_stats(p, center=(name in ("vocab", "vocab_in", "emb.weight")))
+            st = matrix_spectral_stats(p, center=(name in ("vocab", "vocab_in", "emb.weight", "emb_out.weight")))
             if st is not None:
                 st["shape"] = list(p.shape)
                 st["numel"] = p.numel()
@@ -351,7 +353,7 @@ def analyze_activations(model, dev, prose_idx, reason_idx):
                     }
                     moe_stats[bname] = st
                 xf = x2.to(moe_mod.w_fc.dtype)
-                sc = torch.sigmoid(moe_mod.router(xf).float()) + moe_mod.router_bias
+                sc = torch.sigmoid(moe_mod.router(xf)[:, :E].float()) + moe_mod.router_bias
                 top_idx = sc.topk(K, dim=-1).indices  # (N, K)
                 st["total_slots"] += N * K
                 if moe_mod.sh_fc is not None:
@@ -405,6 +407,9 @@ def analyze_activations(model, dev, prose_idx, reason_idx):
             bs = 8
             for i in range(0, min(idx_all.shape[0], 32), bs):
                 x = idx_all[i:i + bs].to(dev)
+                rem = x.shape[1] % model.c.chunk
+                if rem:
+                    x = F.pad(x, (0, model.c.chunk - rem), value=PAD)
                 model(x, overlay=True)
         finally:
             for h in hooks:
@@ -481,8 +486,14 @@ def eval_nll_and_passes(model, dev, idx_all, mask_all=None, overlay=True, max_lo
     try:
         for i in range(0, idx_all.shape[0], bs):
             x = idx_all[i:i + bs].to(dev)
-            count = torch.zeros_like(x, dtype=torch.long)
-            logits, _ = model(x, overlay=overlay, thr=thr, count=count)
+            T_orig = x.shape[1]
+            rem = T_orig % model.c.chunk
+            x_in = F.pad(x, (0, model.c.chunk - rem), value=PAD) if rem else x
+            count = torch.zeros_like(x_in, dtype=torch.long)
+            logits, _ = model(x_in, overlay=overlay, thr=thr, count=count)
+            if rem:
+                logits = logits[:, :T_orig]
+                count = count[:, :T_orig]
             tgt = x[:, 1:]
             lg = logits[:, :-1].float()
             if mask_think:
@@ -533,8 +544,16 @@ def analyze_ablations(model, dev, prose_512_idx, prose_512_mask, chars_512, pros
         loop_reason[str(k)] = {"nll": round(nr_k, 4), "mean_passes": round(pr_sc, 2)}
         loop_reason_forced[str(k)] = {"nll": round(nf_k, 4), "mean_passes": round(pf_sc, 2)}
 
-    # Reasoning overlay ON vs OFF (THINK masked)
-    nr_off, _, _ = eval_nll_and_passes(model, dev, reason_idx, reason_mask, overlay=False, thr=0.5, bs=8, mask_think=True)
+    # Reasoning overlay ON vs OFF (THINK masked) at BOTH matched loop cap (`orig_loops`) and full default cap (`None`)
+    nr_off_matched, _, pr_off_m = eval_nll_and_passes(
+        model, dev, reason_idx, reason_mask, overlay=False, max_loops_cap=orig_loops, thr=0.5, bs=8, mask_think=True
+    )
+    nr_on_full, _, pr_on_f = eval_nll_and_passes(
+        model, dev, reason_idx, reason_mask, overlay=True, max_loops_cap=None, thr=0.5, bs=8, mask_think=True
+    )
+    nr_off_full, _, pr_off_f = eval_nll_and_passes(
+        model, dev, reason_idx, reason_mask, overlay=False, max_loops_cap=None, thr=0.5, bs=8, mask_think=True
+    )
 
     return {
         "valid_512": {
@@ -550,7 +569,22 @@ def analyze_ablations(model, dev, prose_512_idx, prose_512_mask, chars_512, pros
             "nll_off": round(nll_2048_off, 4),
             "overlay_nll_gain": round(nll_2048_off - nll_2048_on, 4),
         },
-        "reasoning_overlay_nll_gain": round(nr_off - loop_reason[str(orig_loops)]["nll"], 4),
+        "reasoning_overlay_nll_gain": round(nr_off_matched - loop_reason[str(orig_loops)]["nll"], 4),
+        "reasoning_overlay_matched_cap": {
+            "cap": int(orig_loops),
+            "nll_on": loop_reason[str(orig_loops)]["nll"],
+            "nll_off": round(nr_off_matched, 4),
+            "overlay_nll_gain": round(nr_off_matched - loop_reason[str(orig_loops)]["nll"], 4),
+            "mean_passes_on": loop_reason[str(orig_loops)]["mean_passes"],
+            "mean_passes_off": round(pr_off_m, 2),
+        },
+        "reasoning_overlay_full_cap": {
+            "nll_on": round(nr_on_full, 4),
+            "nll_off": round(nr_off_full, 4),
+            "overlay_nll_gain": round(nr_off_full - nr_on_full, 4),
+            "mean_passes_on": round(pr_on_f, 2),
+            "mean_passes_off": round(pr_off_f, 2),
+        },
         "loop_cap_prose": loop_prose,
         "loop_cap_reasoning_adaptive": loop_reason,
         "loop_cap_reasoning_forced": loop_reason_forced,
@@ -982,7 +1016,8 @@ def main():
     corp = Corpus(a.valid_file)
     (p512_conv, _, _), chars_512 = fixed_stories(corp, 256, 512, c.chunk, m.tok)
     prose_512_idx, prose_512_mask = p512_conv[:, 0].long(), p512_conv[:, 1].bool()
-    (p2048_conv, _, _), _ = fixed_stories(corp, 32, 2048, c.chunk, m.tok)
+    oow_len = max(2048, 3 * c.chunk)
+    (p2048_conv, _, _), _ = fixed_stories(corp, 32 if oow_len <= 2048 else 16, oow_len, c.chunk, m.tok)
     prose_2048_idx, prose_2048_mask = p2048_conv[:, 0].long(), p2048_conv[:, 1].bool()
     reason_idx, reason_mask = build_reasoning_batches(m, n_convs=24, seq_len=1024, seed=20261210)
 
