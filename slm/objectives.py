@@ -587,14 +587,17 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
         xs_src = (coda[0] if coda is not None else model._xs_halt) if c.halt_delta else None
         x_pre = model._x_pre.detach() if c.halt_delta else None
         do_q_ckpt = torch.is_grad_enabled() and bool(getattr(model, "coda_ckpt", False)) and not torch.compiler.is_compiling()
-        hfn = model.quick_halt_only if model.training and model.quick_halt_only is not None else model._halt
+        use_qh = model.training and model.quick_halt_only is not None and not torch.compiler.is_compiling()
 
         def _one(b_c, t_c):
             hk = _gather_all_passes(h, b_c, t_c, detach=True)
             if c.halt_delta:
                 x_cur = _gather_all_passes(xs_src, b_c, t_c, detach=True)
                 x_prev = torch.cat((x_pre[b_c, t_c][None], x_cur[:-1]), 0)
-                return wide(hfn(hk, x_cur, x_prev))
+                if use_qh and hk.numel() > hk.shape[-1]:
+                    d = hk.shape[-1]
+                    return wide(model.quick_halt_only(hk.reshape(-1, d), x_cur.reshape(-1, d), x_prev.reshape(-1, d)).view(hk.shape[:-1]))
+                return wide(model._halt(hk, x_cur, x_prev))
             return wide(model.halt(hk).squeeze(-1))
 
         K = len(ob)

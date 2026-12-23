@@ -2354,13 +2354,11 @@ class SLM(DecodeMixin, nn.Module):
             ps += list(self.halt_delta.parameters()) + list(self.halt_mag.parameters())
         return ps
 
-    def _halt(self, h, x_cur=None, x_prev=None):
-        """Stop gate logit; with `halt_delta` (U4c) adds relative step vector (x_cur - x_prev)/x_rms and its RMS magnitude."""
-        if (self.c.halt_delta and x_cur is not None and x_prev is not None
-                and not torch.is_grad_enabled() and on_triton(h) and h.shape[-1] <= 512 and not torch.compiler.is_compiling()):
-            sk = _step_kernels()
-            if sk is not None:
-                return sk.halt_delta_step(h, x_cur, x_prev, self.halt, self.halt_delta, self.halt_mag)
+    def _halt_2d(self, h, x_cur=None, x_prev=None):
+        """Flat-2D stop gate logit (`(N, d)` -> `(N,)`).
+
+        Rank-2 input keeps a single dynamic SymInt `N` so PyTorch 2.14's `FxGraphCache`
+        never emits multi-dim `L['h'].size()[1]*L['t0']` backward guards (`KeyError: 'h'`)."""
         s = self.halt(h).squeeze(-1)
         if self.c.halt_delta and x_cur is not None and x_prev is not None:
             xc = wide(x_cur)
@@ -2378,10 +2376,28 @@ class SLM(DecodeMixin, nn.Module):
             s = s + (self.halt_delta(rel) + self.halt_mag(rms)).squeeze(-1)
         return s
 
-    def _pass0_halt(self, x, x_prev):
-        """Fused pass-0 norm + halt_delta logit (compiles ~10 eager fp32 ops over (B, T, d) into 1 kernel)."""
+    def _halt(self, h, x_cur=None, x_prev=None):
+        """Stop gate logit; with `halt_delta` (U4c) adds relative step vector (x_cur - x_prev)/x_rms and its RMS magnitude."""
+        if (self.c.halt_delta and x_cur is not None and x_prev is not None
+                and not torch.is_grad_enabled() and on_triton(h) and h.shape[-1] <= 512 and not torch.compiler.is_compiling()):
+            sk = _step_kernels()
+            if sk is not None:
+                return sk.halt_delta_step(h, x_cur, x_prev, self.halt, self.halt_delta, self.halt_mag)
+        return self._halt_2d(h, x_cur, x_prev)
+
+    def _pass0_halt_2d(self, x, x_prev):
+        """Flat-2D fused pass-0 norm + halt_delta logit (`(N, d)` -> `(N, d), (N,)`)."""
         h = self.norm(x)
-        return h, self._halt(h, x, x_prev)
+        return h, self._halt_2d(h, x, x_prev)
+
+    def _pass0_halt(self, x, x_prev):
+        """Fused pass-0 norm + halt_delta logit; dispatches flat 2D `(N, d)` to `quick_pass0_halt` when compiled."""
+        if (self.quick_pass0_halt is not None and self.training and torch.is_grad_enabled()
+                and not torch.compiler.is_compiling() and x.numel() > x.shape[-1]):
+            d = x.shape[-1]
+            h, s = self.quick_pass0_halt(x.reshape(-1, d), x_prev.reshape(-1, d))
+            return h.view_as(x), s.view(x.shape[:-1])
+        return self._pass0_halt_2d(x, x_prev)
 
     def _step_gate_2d(self, h_in, dx=None, gd=None):
         """Flat 2D `step_gate` kernel (single rank-2 dynamic graph shared across dense & `_rows_tail`)."""
@@ -3861,7 +3877,7 @@ class SLM(DecodeMixin, nn.Module):
                     x_new = x + self._step_gate(hn_in, dx, gd) * dx
                 x = torch.where(on, x_new, x)
                 if not r and deep and self.quick_pass0_halt is not None:
-                    h, stop_new = self.quick_pass0_halt(x, x_prev)
+                    h, stop_new = self._pass0_halt(x, x_prev)
                 else:
                     h = self.norm(x)
                     stop_new = self._halt(h, x, x_prev)
@@ -6785,9 +6801,9 @@ class SLM(DecodeMixin, nn.Module):
                 self.quick_after_mhc = torch.compile(self._rows_after_mhc, dynamic=True)
             if self.c.explore_ent:  # U1-H: compiled pass-0 uncertainty chunk (entropy H(p0) or runner-up p_(2))
                 self.quick_ent = torch.compile(self._p2_chunk if self.c.explore_mode == "p2" else self._ent_chunk, fullgraph=True, dynamic=True)
-            if self.c.halt_delta:  # fuse ~10 eager fp32 halt_delta ops on pass 0 & calm _quiet_halt
-                self.quick_pass0_halt = torch.compile(self._pass0_halt, fullgraph=True, dynamic=True)
-                self.quick_halt_only = torch.compile(self._halt, fullgraph=True, dynamic=True)
+            if self.c.halt_delta:  # fuse ~10 eager fp32 halt_delta ops on pass 0 & calm _quiet_halt (flat 2D -> FXGraphCache-safe)
+                self.quick_pass0_halt = torch.compile(self._pass0_halt_2d, fullgraph=True, dynamic=True)
+                self.quick_halt_only = torch.compile(self._halt_2d, fullgraph=True, dynamic=True)
             if self.c.lex_ent:  # v14: batched prep + per-chunk fused fold/read (`_Lay` gives contiguous 0-offset slices -> 0 Dynamo recompiles)
                 self.quick_lex_prep = torch.compile(self.lex_ent._prep_batch, dynamic=True)
                 self.quick_lex_step = torch.compile(self.lex_ent._fold_and_read, dynamic=True)
@@ -6918,8 +6934,8 @@ class SLM(DecodeMixin, nn.Module):
         if self.c.pass_attn or self.c.infiloop:
             self.quick_ares_read = torch.compile(self._ares_read_2d, fullgraph=True, dynamic=True)
         if self.c.halt_delta:
-            self.quick_pass0_halt = torch.compile(self._pass0_halt, fullgraph=True, dynamic=True)
-            self.quick_halt_only = torch.compile(self._halt, fullgraph=True, dynamic=True)
+            self.quick_pass0_halt = torch.compile(self._pass0_halt_2d, fullgraph=True, dynamic=True)
+            self.quick_halt_only = torch.compile(self._halt_2d, fullgraph=True, dynamic=True)
         if self.c.step_gate:
             self.quick_step_gate = torch.compile(self._step_gate_2d, fullgraph=True, dynamic=True)
         from .layers import enable_fast_qk_rope

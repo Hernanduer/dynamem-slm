@@ -368,4 +368,106 @@ def test_preloop_beyond_cg_u_min_and_reset_sync_cpu(monkeypatch):
     assert next((u for u in bcg.U_TIERS if max(8192, u_min) <= u), bcg.U_MAX) == 32768
 
 
+def test_halt_2d_and_pass0_halt_2d_exact_fp64_parity_cpu():
+    """Verify flat-2D `_halt_2d` and `_pass0_halt_2d` match 3D `(R, K, d)` / `(B, T, d)` outputs & grads to machine precision."""
+    cfg = Mod.Config(
+        d=64, n_head=4, head=16, kv_heads=2, n_pre=1, n_loop=1, coda=1,
+        coda_n_head=4, coda_kv_heads=2, mlp=128, loop_mlp=128, coda_mlp=128,
+        halt_delta=True, halt_best=True,
+    )
+    torch.manual_seed(0)
+    m_ref = Mod.SLM(cfg).double().train()
+    m_2d = Mod.SLM(cfg).double().train()
+    m_2d.load_state_dict(m_ref.state_dict())
+
+    h = torch.randn(4, 17, 64, dtype=torch.float64)
+    xc = torch.randn(4, 17, 64, dtype=torch.float64)
+    xp = torch.randn(4, 17, 64, dtype=torch.float64)
+
+    s_ref = m_ref._halt(h, xc, xp)
+    s_ref.sum().backward()
+    s_2d = m_2d._halt_2d(h.reshape(-1, 64), xc.reshape(-1, 64), xp.reshape(-1, 64)).view(4, 17)
+    s_2d.sum().backward()
+    assert torch.allclose(s_ref, s_2d, atol=1e-13, rtol=1e-13)
+    for p_r, p_2 in zip(m_ref._halt_params(), m_2d._halt_params()):
+        assert torch.allclose(p_r.grad, p_2.grad, atol=1e-12, rtol=1e-12)
+
+    # Also verify _pass0_halt dispatch with a mock compiled quick_pass0_halt
+    m_ref.zero_grad(set_to_none=True)
+    m_2d.zero_grad(set_to_none=True)
+    m_2d.quick_pass0_halt = m_2d._pass0_halt_2d
+    x_r = xc.clone().requires_grad_(True)
+    x_2 = xc.clone().requires_grad_(True)
+    hr, sr = m_ref._pass0_halt(x_r, xp)
+    (hr.sum() + sr.sum()).backward()
+    h2, s2 = m_2d._pass0_halt(x_2, xp)
+    (h2.sum() + s2.sum()).backward()
+    assert torch.allclose(hr, h2, atol=1e-13, rtol=1e-13)
+    assert torch.allclose(sr, s2, atol=1e-13, rtol=1e-13)
+    assert torch.allclose(x_r.grad, x_2.grad, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_halt_2d_fx_graph_cache_cross_process_reload(tmp_path):
+    """Regression test for PyTorch 2.14 FxGraphCache `KeyError: 'h'` on `_halt` / `_pass0_halt` reload."""
+    import os, re, subprocess, sys
+    from pathlib import Path
+
+    cache_dir = tmp_path / "inductor_cache"
+    cache_dir.mkdir()
+    wt = str(Path(__file__).resolve().parent.parent)
+    env = os.environ.copy()
+    env.update({
+        "PYTHONPATH": wt,
+        "TORCHINDUCTOR_CACHE_DIR": str(cache_dir),
+        "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
+        "TORCHINDUCTOR_AUTOGRAD_CACHE": "1",
+        "TORCHINDUCTOR_COMPILE_THREADS": "1",
+    })
+    worker = (
+        "import sys, torch\n"
+        "import torch.fx.experimental._config as _fxc\n"
+        "if hasattr(_fxc, 'use_duck_shape'): _fxc.use_duck_shape = False\n"
+        "import torch._functorch.config as _fc\n"
+        "if hasattr(_fc, 'autograd_cache_allow_custom_autograd_functions'): _fc.autograd_cache_allow_custom_autograd_functions = True\n"
+        "from slm.model import Config, SLM\n"
+        "phase = sys.argv[1]\n"
+        "torch.manual_seed(0)\n"
+        "cfg = Config(d=128, n_head=4, head=32, kv_heads=2, n_pre=1, n_loop=1, coda=1,"
+        " coda_n_head=4, coda_kv_heads=2, mlp=256, loop_mlp=256, coda_mlp=256, halt_delta=True, halt_best=True)\n"
+        "m = SLM(cfg).cuda().train()\n"
+        "m.quick_halt_only = torch.compile(m._halt_2d, fullgraph=True, dynamic=True)\n"
+        "m.quick_pass0_halt = torch.compile(m._pass0_halt_2d, fullgraph=True, dynamic=True)\n"
+        "shapes = [(4, 64), (6, 96)] if phase == 'p1' else [(5, 80), (7, 112)]\n"
+        "for R, K in shapes:\n"
+        "    h = torch.randn(R, K, 128, device='cuda', dtype=torch.bfloat16)\n"
+        "    xc = torch.randn(R, K, 128, device='cuda', dtype=torch.bfloat16)\n"
+        "    xp = torch.randn(R, K, 128, device='cuda', dtype=torch.bfloat16)\n"
+        "    with torch.amp.autocast('cuda', dtype=torch.bfloat16):\n"
+        "        s = m.quick_halt_only(h.reshape(-1, 128), xc.reshape(-1, 128), xp.reshape(-1, 128)).view(R, K)\n"
+        "        ho, so = m._pass0_halt(xc.clone().requires_grad_(True), xp)\n"
+        "    (s.float().sum() + ho.float().sum() + so.float().sum()).backward()\n"
+        "torch.cuda.synchronize()\n"
+    )
+    for phase in ("p1", "p2"):
+        r = subprocess.run([sys.executable, "-c", worker, phase], cwd=wt, env=env, capture_output=True, text=True)
+        assert r.returncode == 0, f"{phase} failed:\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}"
+        if phase == "p1":
+            for sub in ("fxgraph", "aotautograd"):
+                d = cache_dir / sub
+                if not d.exists():
+                    continue
+                for p in d.rglob("*"):
+                    if not p.is_file():
+                        continue
+                    data = p.read_bytes()
+                    non_t = {
+                        m.decode()
+                        for m in re.findall(rb"L\['([a-zA-Z_][a-zA-Z0-9_]*)'\]", data)
+                        if not re.fullmatch(r"t\d+", m.decode())
+                    }
+                    assert not non_t, f"Leaked non-tN guard symbol(s) {non_t} in {p}"
+
+
+
 
