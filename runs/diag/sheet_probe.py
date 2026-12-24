@@ -122,10 +122,11 @@ def build_kv_cases(tok, n_facts, n_sheets=8, n_ask=10, n_miss=2, seed=42):
 
 
 def build_wiki_cases(tok, n_sections=24, max_qs=6, seed=77):
-    """Build held-out realistic Wikipedia section sheets from data/mix4-src/held/squad2.txt."""
-    held_p = ROOT / "data/mix17/held/squad_v2.txt"
-    if not held_p.exists():
-        held_p = ROOT / "data/mix4-src/held/squad2.txt"
+    """Build held-out realistic Wikipedia section sheets from consolidated mix22/held/squad_v2.txt."""
+    for rel in ("data/mix22/held/squad_v2.txt", "data/mix17/held/squad_v2.txt", "data/mix4-src/held/squad2.txt"):
+        held_p = ROOT / rel
+        if held_p.exists():
+            break
     c = Corpus(str(held_p), raw_utf8=True)
     cands = []
     for i in range(len(c) - 1):
