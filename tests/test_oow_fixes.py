@@ -65,7 +65,7 @@ def test_retro_write_cost_hinge_penalty():
     c = Config(
         d=32, n_head=2, kv_heads=2, head=16, mlp=64, n_pre=2, n_loop=2, coda=2,
         chunk=16, max_loops=3, expand=64, dk=16, dv=16, active=4,
-        mem_pre_loop=True, mem_gate=True, mem_read_heads=2,
+        mem_gate=True, mem_read_heads=2,
         retro_bind=16, retro_heads=1, lex_ent=64, lex_eta_min=0.6,
     )
     m = SLM(c)
@@ -109,7 +109,7 @@ def test_dv256_retro128_loss_write_sets_streaming_and_save_load():
     c = Config(
         d=64, n_head=2, kv_heads=2, head=32, mlp=128, n_pre=2, n_loop=2, coda=2,
         chunk=16, max_loops=3, expand=128, dk=32, dv=256, active=4,
-        mem_pre_loop=True, mem_gate=True, mem_read_heads=2,
+        mem_gate=True, mem_read_heads=2,
         retro_bind=128, retro_heads=1, lex_ent=128, lex_eta_min=0.6,
         block_attn_res=True, moe_experts=4, moe_top_k=2, moe_dim=64, moe_shared=64, moe_loop=True,
         loop_split_gates=16, step_gate=16, step_gate_dx=True, halt_delta=True, fed_once=True,

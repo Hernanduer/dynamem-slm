@@ -14,7 +14,7 @@ import torch
 import torch.nn.functional as F
 
 from .cache import Window
-from .layers import rope, wide
+from .layers import rope
 from .memory import Pending
 from .tok import ASST, PAD
 
@@ -27,9 +27,11 @@ def _m():
 class DecodeMixin:
     """Stateless inference/decode methods mixed into `SLM` (`init_state`, `step`, `prefill`, CUDA-graph step)."""
 
+    _prefill_cg_enabled = True
+
     def init_state(self, B, device):
         w_dt = self.emb.weight.dtype
-        dm_dt = w_dt if self.mem.half else torch.promote_types(w_dt, torch.float32)
+        dm_dt = self._dm_dtype(w_dt)
         return {
             "pos": 0,                                   # tokens consumed
             **Window.fresh(len(self.pre) + len(self.loop) + self.c.coda),  # the window's entries (slm/cache.py)
@@ -38,6 +40,79 @@ class DecodeMixin:
             "passes": torch.zeros((), dtype=torch.long, device=device),  # loop passes spent on real tokens, for reporting
             "tokens": torch.zeros((), dtype=torch.long, device=device),  # real (non-padding) tokens consumed
         }
+
+    def reset_state(self, st):
+        """Reset an existing non-ragged inference state to `pos=0` IN-PLACE, preserving tensor `data_ptr()`s
+        and captured CUDA Graphs (`st['_cg']` / `st['_cg_cache']`) so subsequent conversations start with 0ms CG capture."""
+        if isinstance(st.get("pos"), torch.Tensor):
+            return self.init_state(len(st["pos"]), st["dM"].device)
+        st["pos"] = 0
+        st["passes"].zero_()
+        st["tokens"].zero_()
+        if "each" in st and torch.is_tensor(st["each"]):
+            st["each"].zero_()
+        for k_t in st.get("kv", ()):
+            if k_t is not None:
+                k_t.zero_()
+        for opt_k in ("deep", "mid"):
+            if opt_k in st:
+                st[opt_k] = {}
+        if "mid_end" in st:
+            st["mid_end"] = []
+        if "recent" in st:
+            st["recent"].clear()
+        for opt_t in ("place", "spot", "dM", "retro_kv", "lex_dM"):
+            if st.get(opt_t) is not None:
+                st[opt_t].zero_()
+        if "dM" in st:
+            from .memory import mark_dm_zero
+            mark_dm_zero(st)
+        if st.get("lex_dM") is not None:
+            from .memory import mark_lex_zero
+            mark_lex_zero(st)
+        if st.get("canon") is not None:
+            for cb in st["canon"]:
+                if cb is not None:
+                    cb.zero_()
+        if "key" in st:
+            kq, kz = st["key"]
+            kq.zero_()
+            if isinstance(kz, tuple):
+                for part in kz:
+                    part.zero_()
+            else:
+                kz.zero_()
+        st["buf"] = []
+        if st.get("buf_rag") is not None:
+            for bt in st["buf_rag"]:
+                if bt is not None:
+                    bt.zero_()
+        if st.get("retro_buf_rag") is not None:
+            for bt in st["retro_buf_rag"]:
+                if bt is not None:
+                    bt.zero_()
+        if st.get("near") is not None:
+            for j in range(5):
+                st["near"][j].zero_()
+            st["near"][5] = 0
+        if "retro_n" in st:
+            st["retro_n"] = 0
+            st["retro_buf"] = []
+            st["retro_pos"] = None
+        if "lex_prev" in st:
+            st["lex_prev"].fill_(PAD)
+            st["lex_buf"] = []
+            st["lex_pend"] = None
+            st["lex_has"] = False
+            if st.get("lex_buf_rag") is not None:
+                for bt in st["lex_buf_rag"]:
+                    if bt is not None:
+                        bt.zero_()
+        if "turn" in st and torch.is_tensor(st["turn"]):
+            st["turn"].fill_(PAD)
+        if "res" in st and torch.is_tensor(st["res"]):
+            st["res"].fill_(PAD)
+        return st
 
     @staticmethod
     def _set_p0_src(cg, src_name, p0_d):
@@ -266,8 +341,6 @@ class DecodeMixin:
         if not bare:
             if not isinstance(st["key"][1], tuple):
                 return None
-            if c.near and overlay and st.get("near") is None:
-                return None
             if win.rag and overlay:
                 br = st.get("buf_rag")
                 if br is None or br[1] is None:
@@ -288,37 +361,58 @@ class DecodeMixin:
         out_bias = self.out_bias()
         qkva_ptrs = tuple(
             blk._qkva_weight().data_ptr()
-            for grp in (self.pre, self.loop, self.coda if c.coda else ())
+            for grp in (self.pre, self._all_loop_blocks(), self.coda if c.coda else ())
             for blk in grp
             if blk.agate is not None
         )
         mem_ptrs = (self.mem._w_q_all().data_ptr(), self.mem._w_o_all().data_ptr()) if self.mem.read_h > 1 else ()
         lb_ptr = self._loopback_bias(torch.float32).data_ptr() if c.loopback else 0
+        moe_cast_ptrs = tuple(
+            (m._w_fc_cast.data_ptr() if m._w_fc_cast is not None else 0,
+             m._w_out_cast.data_ptr() if m._w_out_cast is not None else 0)
+            for m in self.modules() if hasattr(m, "_w_fc_cast") and getattr(m, "_tied_src", None) is None
+        )
+        # Unify `dm_zero_flag` and `lex_has_flag` when linear projections are bias-free (`f(0) == 0` exact!):
+        # `st["dM"]` and `st["lex_dM"]` start at exact 0.0 and are updated in-place by `Pending.end()` / `LexEnt.end()`,
+        # so reading them unconditionally inside the graph is 100% bit-exact and eliminates the ~30-46 ms CG recaptures
+        # at chunk boundaries (`pos=1024` and `pos=2048`).
+        from .memory import is_lex_zero
+        lex_zero_safe = bool(
+            c.lex_ent and overlay and self.lex_ent.o_ent.bias is None
+            and (win.rag or bool(st.get("lex_has", False)) or is_lex_zero(st))
+        )
         lex_has_flag = (
-            (bool(st.get("_lex_has_any", False)) if win.rag else bool(st.get("lex_has", False)))
-            if (c.lex_ent and overlay)
-            else False
+            True if lex_zero_safe else (
+                (bool(st.get("_lex_has_any", False)) if win.rag else bool(st.get("lex_has", False)))
+                if (c.lex_ent and overlay)
+                else False
+            )
         )
         ac_on = torch.is_autocast_enabled("cuda")
         ac_dt = torch.get_autocast_dtype("cuda") if ac_on else None
-        dm_zero_flag = bool(pend.dm_zero)
-        near_on = bool(c.near and overlay)
+        dm_zero_safe = bool(
+            overlay and not bare
+            and self.mem.o.bias is None
+            and (getattr(self.mem, "o_extra", None) is None or self.mem.o_extra.bias is None)
+        )
+        dm_zero_flag = False if dm_zero_safe else bool(pend.dm_zero)
         has_each = "each" in st
         br_cur = st.get("buf_rag") if (overlay and not bare) else None
         rb_cur = st.get("retro_buf_rag") if (overlay and not bare and self.mem.retro_d) else None
         lb_cur = st.get("lex_buf_rag") if (c.lex_ent and overlay) else None
 
         key = (
-            B, win.rag, bool(win.sparse_mid), bool(overlay), bool(bare), dm_zero_flag, near_on, lex_has_flag, bool(has_pick),
+            B, len(self.loop), c.loop_regimes, win.rag, bool(win.sparse_mid), bool(overlay), bool(bare), dm_zero_flag, lex_has_flag, bool(has_pick),
             table.dtype, table.data_ptr(), tbl_read.data_ptr(), out_bias.data_ptr() if out_bias is not None else 0, ac_on, ac_dt,
             rope_tbl.data_ptr(),
-            tuple(k.data_ptr() for k in kv),
-            st["dM"].data_ptr(),
-            st["key"][0].data_ptr(), st["key"][1][0].data_ptr(), st["key"][1][1].data_ptr(),
+            tuple((k.data_ptr(), k.shape, k.dtype) for k in kv),
+            0 if bare else st["dM"].data_ptr(),
+            0 if bare else st["key"][0].data_ptr(),
+            0 if bare else st["key"][1][0].data_ptr(),
+            0 if bare else st["key"][1][1].data_ptr(),
             st["place"].data_ptr() if c.point else 0,
             st["spot"].data_ptr() if c.point else 0,
             tuple(cb.data_ptr() for cb in st["canon"]) if c.pre_canon else (),
-            st["near"][0].data_ptr() if near_on else 0,
             br_cur[0].data_ptr() if br_cur is not None else 0,
             rb_cur[0].data_ptr() if rb_cur is not None else 0,
             lb_cur[0].data_ptr() if lb_cur is not None else 0,
@@ -327,7 +421,7 @@ class DecodeMixin:
             st["res"].data_ptr() if c.fed_once else 0,
             st["tokens"].data_ptr(), st["passes"].data_ptr(),
             st["each"].data_ptr() if has_each else 0,
-            qkva_ptrs, mem_ptrs, lb_ptr,
+            qkva_ptrs, mem_ptrs, lb_ptr, moe_cast_ptrs,
         )
         cg = st.get("_cg")
         if cg is not None and cg["key"] == key:
@@ -386,12 +480,11 @@ class DecodeMixin:
         pr_x_t = torch.empty((B, 1, c.d), dtype=table.dtype, device=dev) if has_pr else None
         pr_active_t = torch.empty((B, 1), dtype=torch.bool, device=dev) if has_pr else None
         pr_lanes_t = torch.empty((B, 1, c.lanes - 1, c.d), dtype=table.dtype, device=dev) if (has_pr and c.lanes > 1) else None
-        if has_pr and (c.pass_attn or c.infiloop):
-            ph_h = 1 if c.infiloop else self.PASS_HIST
-            ph_w = (c.d + c.pass_attn_heads) if c.infiloop else (c.d + c.pass_attn)
-            pr_phist_t = torch.empty((B, 1, ph_h, ph_w), dtype=table.dtype, device=dev)
-        else:
-            pr_phist_t = None
+        pr_phist_t = (
+            torch.empty((B, 1, self.PASS_HIST, c.d + c.pass_attn), dtype=table.dtype, device=dev)
+            if (has_pr and c.pass_attn)
+            else None
+        )
         pr_ymid_t = (
             [torch.empty((B, 1, c.d), dtype=table.dtype, device=dev) for _ in range(max(0, len(self.loop) - 1))]
             if (has_pr and c.loop_mid_kv and len(self.loop) > 1)
@@ -400,11 +493,6 @@ class DecodeMixin:
         pr_sgmid_t = (
             torch.empty((B, 1, c.d), dtype=table.dtype, device=dev)
             if (has_pr and c.loop_split_gates and c.loop_mid_kv and len(self.loop) > 1)
-            else None
-        )
-        pr_kvl0_t = (
-            torch.empty((B, self.loop[0].g, 1, 2 * c.hd), dtype=table.dtype, device=dev)
-            if (has_pr and c.loop0_frozen_kv and len(self.loop) > 0)
             else None
         )
         cg = {
@@ -446,7 +534,9 @@ class DecodeMixin:
             "coda_st": 0, "coda_g": None, "coda_out": None,
             "pr_st": [0] * D, "pr_g": [None] * D, "pr_out": [None] * D,
             "fin_r_st": [0] * D, "fin_r_g": [None] * D, "fin_r_out": [None] * D,
-            "need_say_chk": bool(c.feed and 0 < top - 1 and not (0 >= D - 1 and top > D and (not c.silent_on or 0 >= D - 1 + c.silent_on))),
+            "need_say_chk": bool(c.feed and 0 < top - 1 and not (0 >= D - 1 and top > D)),
+            "pin_flags": torch.empty(B + (1 if (c.feed and 0 < top - 1 and not (0 >= D - 1 and top > D)) else 0), dtype=torch.bool, pin_memory=True),
+            "ev_p0": torch.cuda.Event(),
         }
 
         # Snapshot tensor refs so closures do NOT retain `st` (breaks st -> cg -> fn -> st cycle!)
@@ -461,7 +551,6 @@ class DecodeMixin:
         each_t = st["each"] if has_each else None
         dM_t = st["dM"]
         key_t = st["key"]
-        near_t = st["near"] if near_on else None
         br_t = br_cur
         rb_t = rb_cur
         lex_buf_rag_t = lb_cur
@@ -516,46 +605,19 @@ class DecodeMixin:
 
             begin = x if xa is None else x + xa
             y = begin + self.passes[0]
-            weigh_out = None
             def _p0_mem(yin):
-                nonlocal weigh_out
                 h_m, q_m, code_m = self.mem.query_heads(yin) if self.mem.read_h > 1 else self.mem.query(yin)
                 q_w = q_m[..., 0, :] if self.mem.read_h > 1 else q_m
                 c_w = self.mem.each(code_m, lambda part: part[..., 0, :]) if self.mem.read_h > 1 else code_m
                 v_f, g_f = self.mem.record(h_m, real)
                 kq_p, kz_p = key_t[0], key_t[1]
-                near_arg = None
-                if near_on:
-                    idx_k, val_k, g_k, err_k, bins_k = near_t[0], near_t[1], near_t[2], near_t[3], near_t[4]
-                    crowd = (bins_k.gather(1, idx_k.flatten(1).long()).view_as(val_k) * wide(val_k)).sum(-1, keepdim=True).clamp(min=1.0)
-                    weigh_out = (2 * torch.sigmoid(wide(self.mem.eta)) * g_k / crowd).transpose(1, 2)
-                    near_arg = ((idx_k, val_k), weigh_out, err_k)
                 if self.mem.read_h > 1 and code_m[0].ndim == 4:
                     if dm_zero_flag:
-                        if near_arg is None and not self.mem.slow:
-                            got = q_m.new_zeros(B, 1, self.mem.o.out_features, dtype=self.mem.o.weight.dtype)
-                        else:
-                            parts = [self.mem.nearby_now_heads(code_m, *near_arg)] if near_arg is not None else [q_m.new_zeros(*q_m.shape[:-1], dM_t.shape[-1], dtype=dM_t.dtype)]
-                            got = self.mem.out_heads(q_m, parts)
+                        got = q_m.new_zeros(B, 1, self.mem.o.out_features, dtype=self.mem.o.weight.dtype)
                     else:
-                        parts = [self.mem.recall_heads(code_m, dM_t)]
-                        if near_arg is not None:
-                            parts.append(self.mem.nearby_now_heads(code_m, *near_arg))
-                        got = self.mem.out_heads(q_m, parts)
+                        got = self.mem.out_heads(q_m, [self.mem.recall_heads(code_m, dM_t)])
                 else:
-                    if near_arg is None:
-                        got = q_m.new_zeros(B, 1, self.mem.o.out_features, dtype=self.mem.o.weight.dtype) if (dm_zero_flag and not self.mem.slow) else self.mem.read(q_m, code_m, dM_t)
-                    else:
-                        parts = ([] if dm_zero_flag else [self.mem.recall(code_m, dM_t)]) + [self.mem.nearby_now(code_m, *near_arg)]
-                        got = self.mem.out(q_m, parts)
-                if near_on:
-                    err = v_f if (dm_zero_flag and not self.mem.slow) else self.mem.miss(kq_p, kz_p, v_f, dM_t)
-                    idx_n, val_n = kz_p
-                    sk_step.vec_write_step(near_t[0], idx_n[:, 0].to(near_t[0].dtype), c_g)
-                    sk_step.vec_write_step(near_t[1], val_n[:, 0], c_g)
-                    sk_step.vec_write_step(near_t[2], wide(g_f[:, 0]), c_g)
-                    sk_step.vec_write_step(near_t[3], wide(err[:, 0]), c_g)
-                    near_t[4].scatter_add_(1, idx_n[:, 0].long(), wide(val_n[:, 0]) * wide(g_f[:, 0]))
+                    got = q_m.new_zeros(B, 1, self.mem.o.out_features, dtype=self.mem.o.weight.dtype) if dm_zero_flag else self.mem.read(q_m, code_m, dM_t)
                 if br_t is not None:
                     sk_step.vec_write_step(br_t[0], kq_p[:, 0], c_g)
                     if br_t[1] is not None:
@@ -574,17 +636,12 @@ class DecodeMixin:
                 key_t[1][1].copy_(c_w[1])
                 return yin + got.to(yin.dtype)
 
-            if c.mem_pre_loop and not bare:
+            if not bare:
                 y = _p0_mem(y)
             y_mid_list = [] if (c.loop_mid_kv and not sparse_mid) else None
-            kvl0_p0 = [None]
             for i, blk in enumerate(self.loop):
                 kv_pass = kv[first + i][:, 0]
-                def skv_loop(new, _kv=kv_pass, _i=i):
-                    if _i == 0 and c.loop0_frozen_kv:
-                        kvl0_p0[0] = new
-                        if pr_kvl0_t is not None:
-                            pr_kvl0_t.copy_(new)
+                def skv_loop(new, _kv=kv_pass):
                     sk_step.kv_write_step(_kv, new, n_g)
                     return _kv, n_g, None, W_static
                 y = blk.step(y, cis_g, None, v0=v0, step_kv=skv_loop)
@@ -593,7 +650,7 @@ class DecodeMixin:
                     if pr_ymid_t is not None:
                         pr_ymid_t[i].copy_(y)
 
-            x_new = y if (bare or c.mem_pre_loop) else _p0_mem(y)
+            x_new = y
             if pr_x_t is not None:
                 pr_x_t.copy_(x_new)
 
@@ -602,7 +659,7 @@ class DecodeMixin:
             need_say_chk = cg_d["need_say_chk"]
             gate = self.says(h) if (c.feed and ((0 >= D - 1 and top > D) or need_say_chk)) else None
             if 0 >= D - 1 and top > D:
-                active = self.onward(h, stop, cut_g, r=0, gate=gate) & real
+                active = self.onward(h, stop, cut_g, gate=gate) & real
             else:
                 active = ~(stop > cut_g)
             if once is not None:
@@ -611,27 +668,53 @@ class DecodeMixin:
             return {
                 "x": x_new, "x_pre": x_pre, "xa": xa, "v0": v0,
                 "cis": cis_g, "begin": begin, "h": h, "gate": gate, "real": real, "real_sum": real_sum,
-                "active": active, "flags": flags, "y_mid": y_mid_list, "kv_l0": kvl0_p0[0],
-                "weigh": weigh_out,
+                "active": active, "flags": flags, "y_mid": y_mid_list,
             }
 
-        def _fin_body(x_f, xa_f, v0_f, cis_g, n_g):
+        def _fill_unrun_loop_kv_cg(last_r, base_x, y_mid_src, sg_mid_src, v0_f, cis_g, n_g, use_sparse_mid=False):
             P = kv[first].shape[1]
-            mid_idx = self._mid_mlp_idx()
-            if D > 1 and P > 1:
-                p_hi = min(P, D)
-                left_u = _m()._arange(1, p_hi, dev)
-                base_x = x_f if xa_f is None else x_f + xa_f
-                lifts_u = self.passes[left_u]
-                for i, blk in enumerate(self.loop[:1] if sparse_mid else self.loop):
-                    if i == mid_idx:
-                        continue
-                    kv_blk = kv[first + i]
-                    if (c.loop_mid_kv and i > 0) or (c.loop0_frozen_kv and i == 0):
-                        sk_step.kv_copy_pass0_step(kv_blk, n_g)
+            p_start = last_r + 1
+            if P <= p_start:
+                return
+            p_hi = min(P, D)
+            n_blks = 1 if use_sparse_mid else len(self.loop)
+            for i in range(n_blks):
+                kv_blk = kv[first + i]
+                if c.loop_mid_kv and i > 0:
+                    src_reg = self._loop_regime(last_r)
+                    max_reg = self._loop_regime(P - 1)
+                    if src_reg == max_reg:
+                        sk_step.kv_copy_pass0_step(kv_blk, n_g, src_p=last_r, dst_start=p_start)
                     else:
-                        kv_u = blk.kv_passes_factored(base_x, lifts_u, cis_g, v0=v0_f)
-                        sk_step.kv_fill_1pass_step(kv_blk, kv_u, n_g, copy_d=(P > D))
+                        for reg in range(src_reg + 1, max_reg + 1):
+                            kv_r = self._loop_for(reg)[i].kv(y_mid_src[i - 1], cis_g, v0=v0_f, sg_msg=sg_mid_src)
+                            sk_step.kv_write_step(kv_blk[:, reg], kv_r, n_g)
+                            if reg == max_reg and reg + 1 < P:
+                                sk_step.kv_copy_pass0_step(kv_blk, n_g, src_p=reg, dst_start=reg + 1)
+                else:
+                    if p_start < p_hi:
+                        cur = p_start
+                        while cur < p_hi:
+                            reg = self._loop_regime(cur)
+                            pe_r = p_hi if reg == c.loop_regimes - 1 else min(p_hi, reg + 1)
+                            lifts_r = self.passes[_m()._arange(cur, pe_r, dev)]
+                            kv_u = self._loop_for(reg)[i].kv_passes_factored(base_x, lifts_r, cis_g, v0=v0_f)
+                            copy_d_r = (P > D) and (pe_r == D) and (self._loop_regime(D) == reg)
+                            sk_step.kv_fill_1pass_step(kv_blk, kv_u, n_g, copy_d=copy_d_r, p_start=cur)
+                            cur = pe_r
+                    if P > D:
+                        copied_d = (p_start < p_hi) and (self._loop_regime(D) == self._loop_regime(D - 1))
+                        for s in range(D, P):
+                            if s == D and copied_d:
+                                continue
+                            kv_s = self._loop_for(self._loop_regime(s))[i].kv(base_x + self.passes[D - 1], cis_g, v0=v0_f)
+                            sk_step.kv_write_step(kv_blk[:, s], kv_s, n_g)
+
+        def _fin_body(x_f, xa_f, v0_f, cis_g, n_g, y_mid_f=None):
+            P = kv[first].shape[1]
+            if P > 1:
+                base_x = x_f if xa_f is None else x_f + xa_f
+                _fill_unrun_loop_kv_cg(0, base_x, y_mid_f, None, v0_f, cis_g, n_g, use_sparse_mid=sparse_mid)
             xc = x_f
             if c.coda:
                 coda_base = first + len(self.loop)
@@ -658,7 +741,7 @@ class DecodeMixin:
 
         def run_fin(cg_d):
             p0 = cg_d["p0_cur"]
-            logits = _fin_body(p0["x"], p0["xa"], p0["v0"], p0["cis"], cg_d["n"])
+            logits = _fin_body(p0["x"], p0["xa"], p0["v0"], p0["cis"], cg_d["n"], y_mid_f=p0["y_mid"])
             if use_pick_g:
                 mi, ok = _pick_on_logits(logits)
                 return logits, torch.cat((mi, ok))
@@ -668,7 +751,7 @@ class DecodeMixin:
             """Single fused 1-pass CUDA Graph (`p0` + speculative `fin`): 1 graph launch & 0 mid-step sync bubble.
             Speculative KV writes at slot `n_g` for passes `1..P-1` and `coda` are 100% overwritten on multi-pass fallback."""
             p0 = run_p0(cg_d)
-            logits = _fin_body(p0["x"], p0["xa"], p0["v0"], p0["cis"], cg_d["n"])
+            logits = _fin_body(p0["x"], p0["xa"], p0["v0"], p0["cis"], cg_d["n"], y_mid_f=p0["y_mid"])
             p0["logits"] = logits
             if use_pick_g:
                 mi, ok = _pick_on_logits(logits)
@@ -687,23 +770,20 @@ class DecodeMixin:
             active = p0["active"]
             # Check pass-0 thought trigger (only active streams)
             any_say_ever = ((p0["gate"][..., 0] > 0) & active).any() if (c.feed and p0["gate"] is not None) else torch.zeros((), dtype=torch.bool, device=dev)
-            if 0 >= D - 1 and top > D and (not c.silent_on or 0 >= D - 1 + c.silent_on):
+            if 0 >= D - 1 and top > D:
                 any_say_ever = any_say_ever | active.any()
             lanes_cur = self._mhc_write(p0["h"], x - p0["begin"], None, first=True) if c.lanes > 1 else None
             phist_cur = (
                 self._phist_init(p0["x_pre"], p0["h"], delta0=(x - p0["begin"]) if c.loopback else None)
-                if (c.pass_attn or c.infiloop)
+                if c.pass_attn
                 else None
             )
             y_mid_cur = list(p0["y_mid"]) if p0["y_mid"] is not None else None
-            kvl0_cur = [p0["kv_l0"]] if c.loop0_frozen_kv else None
             sg_mid_cur = None
             extra_passes = torch.zeros((), dtype=torch.long, device=dev)
             extra_each = torch.zeros((B,), dtype=torch.long, device=dev) if has_each else None
             r_lim = min(D, top)
-            mid_idx = self._mid_mlp_idx()
             for r_idx in range(1, r_lim):
-                dm_r = self._is_deep_pass(r_idx)
                 on = active[..., None]
                 x_prev = x
                 begin = x if xa_f is None else x + xa_f
@@ -718,31 +798,22 @@ class DecodeMixin:
                 if sg_msg is not None and y_mid_cur is not None:
                     sg_mid_cur = sg_msg if sg_mid_cur is None else torch.where(on, sg_msg, sg_mid_cur)
                 y = begin + lift_r
-                if c.mem_pre_loop and not bare:
-                    y_m = _pr_mem_read(y, p0)
+                if not bare:
+                    y_m = _pr_mem_read(y)
                     y = torch.where(on, y_m, y)
-                for i, blk in enumerate(self.loop):
+                for i, blk in enumerate(self._loop_for(self._loop_regime(r_idx))):
                     sg_i = sg_mid_cur if (i > 0 and sg_mid_cur is not None) else sg_msg
-                    if i == mid_idx:
-                        out = blk.mlp(y, sg_msg=sg_i, deep_mode=dm_r)
-                    else:
-                        kv_pass = kv[first + i][:, r_idx]
-                        def skv_loop_a(new, _kv=kv_pass, _i=i):
-                            if _i == 0 and kvl0_cur is not None:
-                                new = torch.where(on[:, None, :, :], new, kvl0_cur[0].to(new.dtype))
-                                kvl0_cur[0] = new
-                            sk_step.kv_write_step(_kv, new, n_g)
-                            return _kv, n_g, None, W_static
-                        out = blk.step(y, cis_g, None, v0=v0_f, step_kv=skv_loop_a, sg_msg=sg_i, deep_mode=dm_r)
+                    kv_pass = kv[first + i][:, r_idx]
+                    def skv_loop_a(new, _kv=kv_pass):
+                        sk_step.kv_write_step(_kv, new, n_g)
+                        return _kv, n_g, None, W_static
+                    out = blk.step(y, cis_g, None, v0=v0_f, step_kv=skv_loop_a, sg_msg=sg_i)
                     if y_mid_cur is not None and i < len(y_mid_cur):
                         y = torch.where(on, out, y_mid_cur[i])
                         y_mid_cur[i] = y
                     else:
                         y = torch.where(on, out, y)
-                if c.mem_pre_loop or bare:
-                    x_new = y
-                else:
-                    x_new = _pr_mem_read(y, p0)
+                x_new = y
                 if c.step_gate:
                     x_new = self._step_gate_apply(hn_in, x_new, x_prev)
                 x = torch.where(on, x_new, x_prev)
@@ -752,11 +823,11 @@ class DecodeMixin:
                 extra_passes = extra_passes + act_real.sum()
                 if has_each:
                     extra_each = extra_each + act_real[:, 0]
-                must_say_r = (r_idx >= D - 1 and top > D and (not c.silent_on or r_idx >= D - 1 + c.silent_on))
+                must_say_r = (r_idx >= D - 1 and top > D)
                 need_say_r = bool(c.feed and r_idx < top - 1 and not must_say_r)
                 gate = self.says(h) if (c.feed and ((r_idx >= D - 1 and top > D) or need_say_r)) else None
                 if r_idx >= D - 1 and top > D:
-                    active = active & self.onward(h, stop, cut_g, r=r_idx, gate=gate) & real_g
+                    active = active & self.onward(h, stop, cut_g, gate=gate) & real_g
                 else:
                     active = active & ~(stop > cut_g)
                 if r_idx < r_lim - 1:
@@ -772,20 +843,24 @@ class DecodeMixin:
             pass_cnt.add_(torch.where(ok, extra_passes, 0))
             if has_each:
                 each_t[:, 0].add_(torch.where(ok, extra_each, 0))
-            # Fill pass D (slot D) when P > D
+            # Fill tail slots D..P-1 when P > D
             P = kv[first].shape[1]
             if P > D:
                 base_x = x if xa_f is None else x + xa_f
                 rest_d = base_x + self.passes[D - 1]
-                for i, blk in enumerate(self.loop):
-                    if i == mid_idx:
-                        continue
+                same_all = (self._loop_regime(D) == self._loop_regime(D - 1)) and (self._loop_regime(D) == self._loop_regime(P - 1))
+                for i in range(len(self.loop)):
                     kv_blk = kv[first + i]
-                    if (c.loop_mid_kv and i > 0) or (c.loop0_frozen_kv and i == 0):
+                    if c.loop_mid_kv and i > 0 and same_all:
                         sk_step.kv_copy_pass0_step(kv_blk, n_g, src_p=D - 1, dst_start=D)
-                    else:
-                        kv_d = blk.kv(rest_d, cis_g, v0=v0_f)
-                        sk_step.kv_write_step(kv_blk[:, D], kv_d, n_g)
+                        continue
+                    for s in range(D, P):
+                        blk_s = self._loop_for(self._loop_regime(s))[i]
+                        if c.loop_mid_kv and i > 0:
+                            kv_s = blk_s.kv(y_mid_cur[i - 1], cis_g, v0=v0_f, sg_msg=sg_mid_cur)
+                        else:
+                            kv_s = blk_s.kv(rest_d, cis_g, v0=v0_f)
+                        sk_step.kv_write_step(kv_blk[:, s], kv_s, n_g)
             xc = x
             if c.coda:
                 coda_base = first + len(self.loop)
@@ -829,38 +904,22 @@ class DecodeMixin:
                         xc = hi
             return F.linear(self.project_out(self.norm(xc)), table, out_bias)[:, 0]
 
-        def _pr_mem_read(yin, p0_d):
-            if bare or (dm_zero_flag and (not near_on) and (not self.mem.slow)):
+        def _pr_mem_read(yin):
+            if bare or dm_zero_flag:
                 return yin
             shut = self._read_gate(yin) if c.mem_gate else None
             h_m, q_m, code_m = self.mem.query_heads(yin) if self.mem.read_h > 1 else self.mem.query(yin)
-            near_arg = ((near_t[0], near_t[1]), p0_d["weigh"], near_t[3]) if near_on else None
             if self.mem.read_h > 1 and code_m[0].ndim == 4:
-                if dm_zero_flag:
-                    parts = (
-                        [self.mem.nearby_now_heads(code_m, *near_arg)]
-                        if near_arg is not None
-                        else [q_m.new_zeros(*q_m.shape[:-1], dM_t.shape[-1], dtype=dM_t.dtype)]
-                    )
-                    got = self.mem.out_heads(q_m, parts)
-                else:
-                    parts = [self.mem.recall_heads(code_m, dM_t)]
-                    if near_arg is not None:
-                        parts.append(self.mem.nearby_now_heads(code_m, *near_arg))
-                    got = self.mem.out_heads(q_m, parts)
+                got = self.mem.out_heads(q_m, [self.mem.recall_heads(code_m, dM_t)])
             else:
-                if near_arg is None:
-                    got = self.mem.read(q_m, code_m, dM_t)
-                else:
-                    parts = ([] if dm_zero_flag else [self.mem.recall(code_m, dM_t)]) + [self.mem.nearby_now(code_m, *near_arg)]
-                    got = self.mem.out(q_m, parts)
+                got = self.mem.read(q_m, code_m, dM_t)
             if shut is not None:
                 got = got * shut
             return yin + got.to(yin.dtype)
 
         def _make_run_pr(r_idx):
-            hm_r = None if (not (c.pass_attn or c.infiloop) or r_idx >= self.PASS_HIST - 1) else self._phist_mask(r_idx, dev)
-            must_say_r = (r_idx >= D - 1 and top > D and (not c.silent_on or r_idx >= D - 1 + c.silent_on))
+            hm_r = None if (not c.pass_attn or r_idx >= self.PASS_HIST - 1) else self._phist_mask(r_idx, dev)
+            must_say_r = (r_idx >= D - 1 and top > D)
             need_say_chk_r = bool(c.feed and r_idx < top - 1 and not must_say_r)
 
             def run_pr(cg_d):
@@ -875,7 +934,7 @@ class DecodeMixin:
                     lanes_cur = self._mhc_write(p0["h"], p0["x"] - p0["begin"], None, first=True) if c.lanes > 1 else None
                     phist_cur = (
                         self._phist_init(p0["x_pre"], p0["h"], delta0=(p0["x"] - p0["begin"]) if c.loopback else None)
-                        if (c.pass_attn or c.infiloop)
+                        if c.pass_attn
                         else None
                     )
                 else:
@@ -896,31 +955,22 @@ class DecodeMixin:
                     sg_mid_r = sg_msg if r_idx == 1 else torch.where(on, sg_msg, pr_sgmid_t)
                     pr_sgmid_t.copy_(sg_mid_r)
                 y = begin + lift_r
-                if c.mem_pre_loop and not bare:
-                    y = torch.where(on, _pr_mem_read(y, p0), y)
-                mid_idx = self._mid_mlp_idx()
-                dm_r = self._is_deep_pass(r_idx)
-                for i, blk in enumerate(self.loop):
+                if not bare:
+                    y = torch.where(on, _pr_mem_read(y), y)
+                for i, blk in enumerate(self._loop_for(self._loop_regime(r_idx))):
                     sg_i = sg_mid_r if (i > 0 and sg_mid_r is not None) else sg_msg
-                    if i == mid_idx:
-                        out = blk.mlp(y, sg_msg=sg_i, deep_mode=dm_r)
-                    else:
-                        kv_pass = kv[first + i][:, r_idx]
-                        def skv_loop_r(new, _kv=kv_pass, _i=i):
-                            if _i == 0 and pr_kvl0_t is not None:
-                                prev_kv0 = p0["kv_l0"] if r_idx == 1 else pr_kvl0_t
-                                new = torch.where(on[:, None, :, :], new, prev_kv0.to(new.dtype))
-                                pr_kvl0_t.copy_(new)
-                            sk_step.kv_write_step(_kv, new, n_g)
-                            return _kv, n_g, None, W_static
-                        out = blk.step(y, cis_g, None, v0=v0_f, step_kv=skv_loop_r, sg_msg=sg_i, deep_mode=dm_r)
+                    kv_pass = kv[first + i][:, r_idx]
+                    def skv_loop_r(new, _kv=kv_pass):
+                        sk_step.kv_write_step(_kv, new, n_g)
+                        return _kv, n_g, None, W_static
+                    out = blk.step(y, cis_g, None, v0=v0_f, step_kv=skv_loop_r, sg_msg=sg_i)
                     if pr_ymid_t is not None and i < len(pr_ymid_t):
                         prev_ym = p0["y_mid"][i] if r_idx == 1 else pr_ymid_t[i]
                         y = torch.where(on, out, prev_ym)
                         pr_ymid_t[i].copy_(y)
                     else:
                         y = torch.where(on, out, y)
-                x_new = y if (c.mem_pre_loop or bare) else _pr_mem_read(y, p0)
+                x_new = y
                 if c.step_gate:
                     x_new = self._step_gate_apply(hn_in, x_new, x_prev)
                 x_out = torch.where(on, x_new, x_prev)
@@ -932,7 +982,7 @@ class DecodeMixin:
                 if has_each:
                     each_t[:, 0].add_(act_real[:, 0])
                 if r_idx >= D - 1 and top > D:
-                    active = active_in & self.onward(h, stop, cut_g, r=r_idx, gate=gate) & real_g
+                    active = active_in & self.onward(h, stop, cut_g, gate=gate) & real_g
                 else:
                     active = active_in & ~(stop > cut_g)
                 flags = torch.cat((active[:, 0], ((gate[..., 0] > 0) & active).any().view(1))) if need_say_chk_r else active[:, 0]
@@ -951,37 +1001,8 @@ class DecodeMixin:
             def run_fin_r(cg_d):
                 p0 = cg_d["p0_cur"]
                 x_f, xa_f, v0_f, cis_g, n_g = pr_x_t, p0["xa"], p0["v0"], p0["cis"], cg_d["n"]
-                P = kv[first].shape[1]
-                mid_idx = self._mid_mlp_idx()
-                p_start = last_r + 1
-                if P > p_start:
-                    p_hi = min(P, D)
-                    base_x = x_f if xa_f is None else x_f + xa_f
-                    if p_start < p_hi:
-                        left_u = _m()._arange(p_start, p_hi, dev)
-                        lifts_u = self.passes[left_u]
-                        for i, blk in enumerate(self.loop):
-                            if i == mid_idx:
-                                continue
-                            kv_blk = kv[first + i]
-                            if (c.loop_mid_kv and i > 0) or (c.loop0_frozen_kv and i == 0):
-                                sk_step.kv_copy_pass0_step(kv_blk, n_g, src_p=last_r, dst_start=p_start)
-                            else:
-                                kv_u = blk.kv_passes_factored(base_x, lifts_u, cis_g, v0=v0_f)
-                                sk_step.kv_fill_1pass_step(kv_blk, kv_u, n_g, copy_d=(P > D), p_start=p_start)
-                    elif P > D:
-                        # All D passes ran (`last_r == D - 1`): pass D uses post-pass-(D-1) x for loop[0] (and non-mid loop[1:])
-                        # and copies pass D - 1 -> D for `loop_mid_kv` loop[1:] (and `loop0_frozen_kv` loop[0]).
-                        rest_d = base_x + self.passes[D - 1]
-                        for i, blk in enumerate(self.loop):
-                            if i == mid_idx:
-                                continue
-                            kv_blk = kv[first + i]
-                            if (c.loop_mid_kv and i > 0) or (c.loop0_frozen_kv and i == 0):
-                                sk_step.kv_copy_pass0_step(kv_blk, n_g, src_p=D - 1, dst_start=D)
-                            else:
-                                kv_d = blk.kv(rest_d, cis_g, v0=v0_f)
-                                sk_step.kv_write_step(kv_blk[:, D], kv_d, n_g)
+                base_x = x_f if xa_f is None else x_f + xa_f
+                _fill_unrun_loop_kv_cg(last_r, base_x, pr_ymid_t, pr_sgmid_t, v0_f, cis_g, n_g, use_sparse_mid=False)
                 xc = x_f
                 if c.coda:
                     coda_base = first + len(self.loop)
@@ -1049,19 +1070,19 @@ class DecodeMixin:
         kept in the state, a token a slot: `Window` (slm/cache.py) owns the slots, the passes
         after the first `max_loops` that a few tokens ran (`st["deep"]`), the keys|values of the
         passes a stream did not run, and the slide at a chunk's end. What a token reads and writes of the memory is kept in
-        the state too: `Pending` (slm/memory.py) owns the overlay, the chunk's writes so far, the read of them inside the
-        chunk (`Config.near`) and their fold into the overlay at the chunk's end; `step` keeps the order of the passes.
+        the state too: `Pending` (slm/memory.py) owns the overlay, the chunk's writes so far, and
+        their fold into the overlay at the chunk's end; `step` keeps the order of the passes.
         With a `coda` its blocks run once a token, on every stream's final state when the last
         stream has stopped, and keep one pass of keys|values each, after the loop's: a later
         token's coda reads this one's finished state, as `forward` reads it."""
         c, first, table, out_bias = self.c, len(self.pre), self.table(), self.out_bias()
         B, C, D, top = len(tok), c.chunk, c.max_loops, c.top
-        win = Window(st, B, C, D, top, first, len(self.loop), tok.device, sparse_mid=(c.loop_mid_kv and self.sparse_mid and not c.loop_mid_mlp_only), kv_half=self.kv_half, skip_loop=self._mid_mlp_idx())  # this token's slot in every buffer of the window: `win.n`
-        pend = Pending(self.mem, st, C, overlay, c.near)  # the overlay, the chunk's writes, and what this token reads of them
+        win = Window(st, B, C, D, top, first, len(self.loop), tok.device, sparse_mid=(c.loop_mid_kv and self.sparse_mid and c.loop_regimes == 1), kv_half=self.kv_half, regimes=c.loop_regimes)  # this token's slot in every buffer of the window: `win.n`
+        pend = Pending(self.mem, st, C, overlay)  # the overlay and the chunk's writes
 
         sk_step = _m()._step_kernels() if (not torch.is_grad_enabled() and tok.is_cuda) else None
         use_fast_kv = (sk_step is not None) and sk_step.can_triton_step(table, c.hd)
-        bare = not overlay and not self.mem.slow  # no overlay and no trained M: every read of the memory is zero, and nothing is written
+        bare = not overlay  # no overlay: every read of the memory is zero, and nothing is written
         heard, shown = len(said or ()), len(aimed or ())
         pos_b, pos_cpu = (st["pos"], st["_pos_cpu"]) if win.rag else (None, None)
         use_pick = bool(pick is not None and B == 1 and not win.rag and head is True)
@@ -1154,17 +1175,18 @@ class DecodeMixin:
                 cg["last_thr"] = None
                 cg["cut"].copy_(_m().stop_cut(thr, tok.device).reshape(-1, 1).expand(B, 1))
 
-            # Single-launch fused graph dispatch:
+            # Single-launch / overlapped graph dispatch:
             # - `thr == 0.0`: 1 launch (`p0_fin`), 0 D2H syncs (1 sync if `pick` reads token ID).
-            # - `0 < thr < 0.85` with `has_pick` (`Session.send()`) or `reuse_logits` (RLVR): 1 launch (`p0_fin`), 0 mid-step sync!
-            # - `0 < thr < 0.85` raw `step()`: `p0` -> sync -> async `fin` so `fin` overlaps next step.
+            # - `0 < thr < 0.85` with `has_pick` (`Session.send()`): 1 launch (`p0_fin`), 1 sync for token ID + flags.
+            # - `0 < thr < 0.85` without `has_pick` (raw `step()` / RLVR): early-event speculative `p0` -> async pinned
+            #   `pin_flags` -> `ev_p0.record()` -> immediate speculative `fin` -> `ev_p0.synchronize()`, hiding the
+            #   host-side sync & next-step launch completely behind `fin` on GPU!
             # - `thr_max >= 0.85` (scalar or mixed per-row list/tuple with any deep row): 1 launch (`p0_all`), 1 guard sync!
-            use_p0_fin = (thr_f is not None and (thr_f == 0.0 or (thr_f < 0.85 and (cg["has_pick"] or reuse_logits))))
+            use_p0_fin = (thr_f is not None and (thr_f == 0.0 or (thr_f < 0.85 and cg["has_pick"])))
             use_p0_all = (thr_max is not None and thr_max >= 0.85 and cg["has_pr"] and top > 1)
+            use_p0_overlap = (thr_f is not None and 0.0 < thr_f < 0.85 and not cg["has_pick"] and not use_p0_all)
             if use_p0_fin:
                 p0 = self._cg_run_stage(cg, "p0_fin", cg["run_p0_fin"])
-                if not win.rag and not bare and c.near and overlay:
-                    st["near"][5] += 1
                 if thr_f == 0.0:
                     if pad_thoughts:
                         if c.feed and 0 < top - 1:
@@ -1217,8 +1239,6 @@ class DecodeMixin:
                 self._set_p0_src(cg, "p0_fin", p0)
             elif use_p0_all:
                 p0 = self._cg_run_stage(cg, "p0_all", cg["run_p0_all"])
-                if not win.rag and not bare and c.near and overlay:
-                    st["near"][5] += 1
                 if cg["has_pick"]:
                     ap = p0["all_pick_pack"].tolist()
                     af = ap[:2]
@@ -1262,6 +1282,40 @@ class DecodeMixin:
                     if isinstance(head, torch.Tensor):
                         return logits_cg.index_select(0, head)
                     return logits_cg if reuse_logits else logits_cg.clone()
+            elif use_p0_overlap:
+                p0 = self._cg_run_stage(cg, "p0", cg["run_p0"])
+                self._set_p0_src(cg, "p0", p0)
+                cg["pin_flags"].copy_(p0["flags"], non_blocking=True)
+                cg["ev_p0"].record()
+                if cg["p0_src_st"] == 2 and cg["fin_st"] == 2:
+                    cg["fin_g"].replay()
+                    fin_spec = cg["fin_out"]
+                else:
+                    fin_spec = None
+                cg["ev_p0"].synchronize()
+                fl = cg["pin_flags"].tolist()
+                if cg["need_say_chk"]:
+                    any_say = bool(fl[-1])
+                    k_lst = fl[:-1]
+                else:
+                    any_say = True
+                    k_lst = fl
+                n_go = sum(k_lst)
+                if n_go == 0:
+                    if pad_thoughts:
+                        if c.feed and 0 < top - 1:
+                            if said is not None:
+                                said.append(torch.full((B, 1, c.slots), -1, device=tok.device))
+                            if c.point and aimed is not None:
+                                aimed.append(torch.full((B, 1, 2), -1, device=tok.device))
+                        for got, had in ((said, heard), (aimed, shown)):
+                            if got is not None and len(got) > had:
+                                got += [got[-1].new_full(got[-1].shape, -1)] * (top - 1 - (len(got) - had))
+                    logits_cg = fin_spec if fin_spec is not None else self._cg_run_stage(cg, "fin", cg["run_fin"])
+                    self._advance_pos(self, st, win, pend, pos_b, pos_cpu, overlay, tok.device)
+                    if isinstance(head, torch.Tensor):
+                        return logits_cg.index_select(0, head)
+                    return logits_cg if reuse_logits else logits_cg.clone()
             else:
                 p0 = self._cg_run_stage(cg, "p0", cg["run_p0"])
                 self._set_p0_src(cg, "p0", p0)
@@ -1272,8 +1326,6 @@ class DecodeMixin:
                 else:
                     any_say = True
                     k_lst = fl
-                if not win.rag and not bare and c.near and overlay:
-                    st["near"][5] += 1
                 n_go = sum(k_lst)
                 if n_go == 0:
                     if pad_thoughts:
@@ -1357,7 +1409,7 @@ class DecodeMixin:
 
             # Fast per-pass CUDA Graph loop for `r = 1..min(D, top)-1` for ANY active count `1 <= n_go <= B`!
             if cg["has_pr"] and top > 1:
-                must_say0 = (0 >= D - 1 and top > D and (not c.silent_on or 0 >= D - 1 + c.silent_on))
+                must_say0 = (0 >= D - 1 and top > D)
                 if c.feed and 0 < top - 1:
                     _apply_cg_thoughts(p0["h"], p0["gate"], p0["active"], must_say0, any_say, cg["pr_x"])
                 r_lim = min(D, top)
@@ -1407,9 +1459,6 @@ class DecodeMixin:
                 y_mid = [t.clone() for t in cg["pr_ymid"]] if cg["pr_ymid"] is not None else None
                 sg_mid = cg["pr_sgmid"].clone() if cg["pr_sgmid"] is not None else None
                 win.filed.fill_(r_done + 1)
-                if c.near and overlay and not bare:
-                    kept = st["near"]
-                    pend.near = ((kept[0], kept[1]), p0["weigh"], kept[3])
                 if c.point and place is None:
                     place, keys = st["place"][:, :win.W], st["spot"][:, :win.W]
                     origin = ((pos_b - win.n)[:, None, None]) if win.rag else (st["pos"] - win.n)
@@ -1437,9 +1486,6 @@ class DecodeMixin:
                 y_mid = [t.clone() for t in p0["y_mid"]] if p0["y_mid"] is not None else None
                 sg_mid = None
                 win.filed.fill_(1)
-                if c.near and overlay and not bare:
-                    kept = st["near"]
-                    pend.near = ((kept[0], kept[1]), p0["weigh"], kept[3])
                 if c.point:
                     place, keys = st["place"][:, :win.W], st["spot"][:, :win.W]
                     origin = ((pos_b - win.n)[:, None, None]) if win.rag else (st["pos"] - win.n)
@@ -1449,12 +1495,12 @@ class DecodeMixin:
                 lanes = None
                 phist = None
                 going = k_lst if n_go == B else torch.tensor([idx_k for idx_k, v_k in enumerate(k_lst) if v_k], dtype=torch.long, device=tok.device)
-                if 0 < top - 1 and (c.lanes > 1 or c.pass_attn or c.infiloop):
+                if 0 < top - 1 and (c.lanes > 1 or c.pass_attn):
                     if c.lanes > 1:
                         lanes = self._mhc_write(h, x - begin, None, first=True)
-                    if c.pass_attn or c.infiloop:
+                    if c.pass_attn:
                         phist = self._phist_init(x_pre, h, delta0=(x - begin) if c.loopback else None)
-                must_say0 = (0 >= D - 1 and top > D and (not c.silent_on or 0 >= D - 1 + c.silent_on))
+                must_say0 = (0 >= D - 1 and top > D)
                 if c.feed and 0 < top - 1:
                     _apply_cg_thoughts(h, gate, active, must_say0, any_say, x)
                 r_start = 1
@@ -1549,7 +1595,7 @@ class DecodeMixin:
                 if sg_f is not None and y_mid is not None:
                     sg_mid = (x.new_zeros(x.shape) if sg_mid is None else sg_mid).index_copy(0, few, sg_f.to(x.dtype))
                 y = begin_f + lift_r
-                if c.mem_pre_loop and not (bare or (pend.dm_zero and pend.near is None and not self.mem.slow)):
+                if not (bare or pend.dm_zero):
                     if c.mem_gate and len(few) <= 256:
                         shut_f = self._read_gate(y)
                         h_m, q, code = self.mem.query_heads(y) if self.mem.read_h > 1 else self.mem.query(y)
@@ -1561,32 +1607,13 @@ class DecodeMixin:
                             h_m, q, code = self.mem.query_heads(yr) if self.mem.read_h > 1 else self.mem.query(yr)
                             got = pend.pick(q, code, rd, h=h_m)
                             y = (yr + got if k is None else y.index_copy(0, k, (yr + got).to(y.dtype))).to(x.dtype)
-                mid_idx = self._mid_mlp_idx()
-                dm_r = self._is_deep_pass(r)
-                for i, blk in enumerate(self.loop):
-                    if i == mid_idx:
-                        y = blk.mlp(y, sg_msg=sg_f, deep_mode=dm_r)
-                    else:
-                        skv = win.held_step(first + i, r, active, few) if use_fast_kv else None
-                        y = blk.step(y, cis_f, None if use_fast_kv else win.held(first + i, r, active, few), v0=v0_f, attn_mask=mask_f, step_kv=skv, sg_msg=sg_f, deep_mode=dm_r)
+                for i, blk in enumerate(self._loop_for(self._loop_regime(r))):
+                    skv = win.held_step(first + i, r, active, few) if use_fast_kv else None
+                    y = blk.step(y, cis_f, None if use_fast_kv else win.held(first + i, r, active, few), v0=v0_f, attn_mask=mask_f, step_kv=skv, sg_msg=sg_f)
                     if y_mid is not None and i < len(y_mid):
                         y_mid[i] = y_mid[i].index_copy(0, few, y.to(y_mid[i].dtype))
                 win.ran(r, few)
-                if c.mem_pre_loop or bare or (pend.dm_zero and pend.near is None and not self.mem.slow):  # (the memory adds nothing: `y + 0`)
-                    x_new_f = y.to(x.dtype)
-                elif c.mem_gate and len(few) <= 256:
-                    shut_f = self._read_gate(y)
-                    h_m, q, code = self.mem.query_heads(y) if self.mem.read_h > 1 else self.mem.query(y)
-                    y = y + pend.pick(q, code, few, h=h_m) * shut_f
-                    x_new_f = y.to(x.dtype)
-                else:
-                    k = (self._read_gate(y)[:, 0, 0] > 0).nonzero()[:, 0] if c.mem_gate else None  # (E2) the streams whose gate opens
-                    rd, yr = (few, y) if k is None else (few.index_select(0, k), y.index_select(0, k))
-                    if len(rd):
-                        h_m, q, code = self.mem.query_heads(yr) if self.mem.read_h > 1 else self.mem.query(yr)
-                        got = pend.pick(q, code, rd, h=h_m)
-                        y = yr + got if k is None else y.index_copy(0, k, yr + got)
-                    x_new_f = y.to(x.dtype)
+                x_new_f = y.to(x.dtype)
                 if c.step_gate:
                     x_new_f = self._step_gate_apply(hnf, x_new_f, xf)
                 hf = self.norm(x_new_f)
@@ -1598,11 +1625,11 @@ class DecodeMixin:
                     st["each"][few, 0] += real_f[:, 0]
                 cut_f = cut if cut.shape[0] == 1 else cut.index_select(0, few)
                 if r >= D - 1 and top > D:
-                    keep_f = self.onward(hf, stop_f, cut_f, r=r, gate=gate_f) & real_f
+                    keep_f = self.onward(hf, stop_f, cut_f, gate=gate_f) & real_f
                 else:
                     keep_f = ~(stop_f > cut_f)
                 active.index_copy_(0, few, keep_f)
-                must_say_f = (r >= D - 1 and top > D and (not c.silent_on or r >= D - 1 + c.silent_on))
+                must_say_f = (r >= D - 1 and top > D)
                 need_say_chk_f = bool(c.feed and r < top - 1 and not must_say_f)
                 if need_say_chk_f:
                     flags_f = torch.cat((keep_f[:, 0], ((gate_f[..., 0] > 0) & keep_f).any().view(1))).tolist()
@@ -1618,10 +1645,10 @@ class DecodeMixin:
                     going = few
                 else:
                     going = few.index_select(0, torch.tensor([idx_k for idx_k, v_k in enumerate(k_lst_f) if v_k], dtype=torch.long, device=tok.device))
-                if n_go_f and r < top - 1 and (c.lanes > 1 or c.pass_attn or c.infiloop):
+                if n_go_f and r < top - 1 and (c.lanes > 1 or c.pass_attn):
                     if c.lanes > 1:
                         lanes = lanes.index_copy(0, few, self._mhc_write(hf, x_new_f - begin_f, lf))
-                    if c.pass_attn or c.infiloop:
+                    if c.pass_attn:
                         phist = phist.index_copy(0, few, self._phist_push(pf, hf, delta=(x_new_f - begin_f) if c.loopback else None))
                 if c.feed and r < top - 1:
                     if not n_go_f:
@@ -1699,9 +1726,9 @@ class DecodeMixin:
                 if sg_msg is not None and y_mid is not None:
                     sg_mid = sg_msg if sg_mid is None else torch.where(on, sg_msg, sg_mid)
                 y = begin + lift_r
-                if c.mem_pre_loop and not bare:
+                if not bare:
                     shut = None if not (r and c.mem_gate) else self._read_gate(y)
-                    no_mem = (r > 0 and pend.dm_zero and pend.near is None and not self.mem.slow)
+                    no_mem = (r > 0 and pend.dm_zero)
                     any_read = False if no_mem else (True if (shut is None or B <= 256) else bool(shut.any()))
                     if any_read:
                         h_m, q, code = self.mem.query_heads(y) if self.mem.read_h > 1 else self.mem.query(y)
@@ -1714,51 +1741,30 @@ class DecodeMixin:
                         if r:
                             got = torch.where(on, got, 0)
                         y = y + got.to(y.dtype)
-                mid_idx = self._mid_mlp_idx()
-                dm_r = self._is_deep_pass(r)
-                for i, blk in enumerate(self.loop):
+                for i, blk in enumerate(self._loop_for(self._loop_regime(r))):
                     sg_i = sg_mid if (i > 0 and sg_mid is not None) else sg_msg
-                    if r > 0 and i == mid_idx:
-                        out = blk.mlp(y, sg_msg=sg_i, deep_mode=dm_r)
-                    else:
-                        skv = win.held_step(first + i, r, active) if use_fast_kv else None
-                        out = blk.step(y, cis, None if use_fast_kv else win.held(first + i, r, active), v0=v0, attn_mask=attn_mask, step_kv=skv, sg_msg=sg_i, deep_mode=dm_r)
+                    skv = win.held_step(first + i, r, active) if use_fast_kv else None
+                    out = blk.step(y, cis, None if use_fast_kv else win.held(first + i, r, active), v0=v0, attn_mask=attn_mask, step_kv=skv, sg_msg=sg_i)
                     if y_mid is not None and i < len(y_mid):
                         y = torch.where(on, out, y if y_mid[i] is None else y_mid[i])
                         y_mid[i] = y
                     else:
                         y = torch.where(on, out, y)
                 win.ran(r)
-                if c.mem_pre_loop or bare:  # (mem_pre_loop already read/filed before loop[0]; bare has no overlay or M)
-                    x_new = y
-                else:
-                    shut = None if not (r and c.mem_gate) else self._read_gate(y)  # (E2) at a pass after the first: who reads
-                    no_mem = (r > 0 and pend.dm_zero and pend.near is None and not self.mem.slow)
-                    any_read = False if no_mem else (True if (shut is None or B <= 256) else bool(shut.any()))
-                    if any_read:
-                        h, q, code = self.mem.query_heads(y) if self.mem.read_h > 1 else self.mem.query(y)
-                    if r == 0:
-                        q_w = q[..., 0, :] if self.mem.read_h > 1 else q
-                        c_w = self.mem.each(code, lambda part: part[..., 0, :]) if self.mem.read_h > 1 else code
-                        pend.file(h, q_w, c_w, real, pos=st["pos"])  # this token's write, kept for the chunk's end
-                    if not any_read:
-                        x_new = y  # (E2) no stream reads at this pass
-                    else:
-                        got = pend.read(q, code, h=h)
-                        x_new = y + (got if shut is None else got * shut)
+                x_new = y
                 if r and c.step_gate:
                     x_new = self._step_gate_apply(hn_in, x_new, x)
                 x = torch.where(on, x_new, x)
                 h = self.norm(x)
                 stop = self._halt(h, x, x_prev)
-                must_say = (r >= D - 1 and top > D and (not c.silent_on or r >= D - 1 + c.silent_on))
+                must_say = (r >= D - 1 and top > D)
                 need_say_chk = bool(c.feed and r < top - 1 and not must_say)
                 gate = self.says(h) if (c.feed and ((r >= D - 1 and top > D) or need_say_chk)) else None
                 _m()._add_stat(st, "passes", (active & real).sum())
                 if "each" in st:
                     st["each"][:, 0] += (active & real)[:, 0]
                 if r >= D - 1 and top > D:  # going on past the first D passes: the gate's own word, and a thought said (`onward`); padding does not
-                    active = active & self.onward(h, stop, cut, r=r, gate=gate) & real
+                    active = active & self.onward(h, stop, cut, gate=gate) & real
                 else:
                     active = active & ~(stop > cut)
                 if not r and once is not None:
@@ -1777,13 +1783,13 @@ class DecodeMixin:
                     going = k_lst  # len(going) == B -> `few` stays None on next pass
                 else:
                     going = torch.tensor([idx_k for idx_k, v_k in enumerate(k_lst) if v_k], dtype=torch.long, device=tok.device)
-                if n_go and r < top - 1 and (c.lanes > 1 or c.pass_attn or c.infiloop):
+                if n_go and r < top - 1 and (c.lanes > 1 or c.pass_attn):
                     if c.lanes > 1:  # lazy pass-0 write: 1-pass tokens pay 0ms for mHC
                         if r == 0:
                             lanes = self._mhc_write(h, x_new - begin, None, first=True)
                         else:
                             lanes = self._mhc_write(h, x_new - begin, lanes, on=on[..., 0])
-                    if c.pass_attn or c.infiloop:  # lazy pass-0 ring/summary: 1-pass tokens pay 0ms
+                    if c.pass_attn:  # lazy pass-0 ring/summary: 1-pass tokens pay 0ms
                         if r == 0:
                             phist = self._phist_init(x_pre, h, delta0=(x_new - begin) if c.loopback else None)
                         else:
@@ -1841,44 +1847,77 @@ class DecodeMixin:
         # are filed directly, without the attention and MLP work.
         if len(self.loop):
             P = win.kv[first].shape[1]
-            mid_idx = self._mid_mlp_idx()
-            loop_fill = self.loop[:1] if win.sparse_mid else self.loop
-            if last_r == 0 and D > 1:
-                # Zero-sync 1-pass fast path: every stream stopped after pass 0 (filed == 1). Compute unique passes 1..D-1
-                # once for loop[0] (copy slot D-1 -> D when P > D); under sparse_mid loop[1:] keeps only pass 0!
-                if P > 1:
-                    p_hi = min(P, D)
-                    left_u = _m()._arange(1, p_hi, tok.device)
-                    base_x = x if xa is None else x + xa
-                    lifts_u = self.passes[left_u]
-                    for i, blk in enumerate(loop_fill):
-                        if i == mid_idx:
-                            continue
-                        if win.rag:
-                            kv_p = win.kv[first + i].permute(0, 3, 2, 1, 4)  # (B, 2C, g, P, 2hd)
-                            if (y_mid is not None and i > 0) or (c.loop0_frozen_kv and i == 0):
+            n_fill_blks = 1 if win.sparse_mid else len(self.loop)
+            if last_r == 0 and P > 1:
+                p_hi = min(P, D)
+                base_x = x if xa is None else x + xa
+                for i in range(n_fill_blks):
+                    if win.rag:
+                        kv_p = win.kv[first + i].permute(0, 3, 2, 1, 4)  # (B, 2C, g, P, 2hd)
+                        if y_mid is not None and i > 0:
+                            if c.loop_regimes == 1:
                                 src0 = kv_p[win.b_all, win.n, :, 0]
                                 kv_p[win.b_all, win.n, :, 1:] = src0[:, :, None, :].expand(-1, -1, P - 1, -1)
                             else:
-                                kv_u = blk.kv_passes_factored(base_x, lifts_u, cis, v0=v0)
-                                kv_p[win.b_all, win.n, :, 1:p_hi] = kv_u[:, :, :, 0].transpose(1, 2).to(kv_p.dtype)
-                                if P > D:
-                                    kv_p[win.b_all, win.n, :, D] = kv_p[win.b_all, win.n, :, D - 1]
+                                max_reg = self._loop_regime(P - 1)
+                                for reg in range(1, max_reg + 1):
+                                    kv_r = self._loop_for(reg)[i].kv(y_mid[i - 1], cis, v0=v0)[:, :, 0].to(kv_p.dtype)  # (B, g, 2hd)
+                                    if reg == max_reg and reg + 1 < P:
+                                        kv_p[win.b_all, win.n, :, reg:P] = kv_r[:, :, None, :].expand(-1, -1, P - reg, -1)
+                                    else:
+                                        kv_p[win.b_all, win.n, :, reg] = kv_r
                         else:
-                            dst_k = win.kv[first + i][:, :, :, win.n]
-                            if (y_mid is not None and i > 0) or (c.loop0_frozen_kv and i == 0):
+                            cur = 1
+                            while cur < p_hi:
+                                reg = self._loop_regime(cur)
+                                pe_r = p_hi if reg == c.loop_regimes - 1 else min(p_hi, reg + 1)
+                                lifts_r = self.passes[_m()._arange(cur, pe_r, tok.device)]
+                                kv_u = self._loop_for(reg)[i].kv_passes_factored(base_x, lifts_r, cis, v0=v0)
+                                kv_p[win.b_all, win.n, :, cur:pe_r] = kv_u[:, :, :, 0].transpose(1, 2).to(kv_p.dtype)
+                                cur = pe_r
+                            if P > D:
+                                for s in range(D, P):
+                                    if s == D and D > 1 and self._loop_regime(D) == self._loop_regime(D - 1):
+                                        kv_p[win.b_all, win.n, :, D] = kv_p[win.b_all, win.n, :, D - 1]
+                                    else:
+                                        kv_s = self._loop_for(self._loop_regime(s))[i].kv(base_x + self.passes[D - 1], cis, v0=v0)[:, :, 0].to(kv_p.dtype)
+                                        kv_p[win.b_all, win.n, :, s] = kv_s
+                    else:
+                        dst_k = win.kv[first + i][:, :, :, win.n]
+                        if y_mid is not None and i > 0:
+                            if c.loop_regimes == 1:
                                 dst_k[:, 1:] = dst_k[:, :1]
                             else:
-                                kv_u = blk.kv_passes_factored(base_x, lifts_u, cis, v0=v0)
-                                dst_k[:, 1:p_hi] = kv_u[:, :, :, 0].to(dst_k.dtype)
-                                if P > D:
-                                    dst_k[:, D] = dst_k[:, D - 1]
-            else:
+                                max_reg = self._loop_regime(P - 1)
+                                for reg in range(1, max_reg + 1):
+                                    kv_r = self._loop_for(reg)[i].kv(y_mid[i - 1], cis, v0=v0)[:, :, 0].to(dst_k.dtype)
+                                    if reg == max_reg and reg + 1 < P:
+                                        dst_k[:, reg:P] = kv_r[:, None]
+                                    else:
+                                        dst_k[:, reg] = kv_r
+                        else:
+                            cur = 1
+                            while cur < p_hi:
+                                reg = self._loop_regime(cur)
+                                pe_r = p_hi if reg == c.loop_regimes - 1 else min(p_hi, reg + 1)
+                                lifts_r = self.passes[_m()._arange(cur, pe_r, tok.device)]
+                                kv_u = self._loop_for(reg)[i].kv_passes_factored(base_x, lifts_r, cis, v0=v0)
+                                dst_k[:, cur:pe_r] = kv_u[:, :, :, 0].to(dst_k.dtype)
+                                cur = pe_r
+                            if P > D:
+                                for s in range(D, P):
+                                    if s == D and D > 1 and self._loop_regime(D) == self._loop_regime(D - 1):
+                                        dst_k[:, D] = dst_k[:, D - 1]
+                                    else:
+                                        kv_s = self._loop_for(self._loop_regime(s))[i].kv(base_x + self.passes[D - 1], cis, v0=v0)[:, :, 0].to(dst_k.dtype)
+                                        dst_k[:, s] = kv_s
+            elif last_r != 0:
                 if win.sparse_mid:
                     win.commit_mid_end()
                 ran_deep = last_r >= D
                 need = torch.arange(P, device=tok.device) >= win.filed[:, None]
-                copy_d = (win.filed < D) if P > D else None
+                same_d_reg = (D > 1 and self._loop_regime(D) == self._loop_regime(D - 1))
+                copy_d = (win.filed < D) if (P > D and same_d_reg) else None
                 if copy_d is not None:
                     need[:, D] &= ~copy_d
                 row, left = need.nonzero(as_tuple=True)
@@ -1887,58 +1926,49 @@ class DecodeMixin:
                     rest = (xr if xa is None else xr + xa.index_select(0, row)) + self.passes[left.clamp(max=D - 1), None]
                     v0_r = None if v0 is None else v0.index_select(0, row)
                     cis_r = cis.index_select(0, row) if win.rag else cis
-                    for i, blk in enumerate(loop_fill):
-                        if i == mid_idx:
-                            continue
-                        if y_mid is not None and i > 0:
-                            if not ran_deep:
-                                if win.rag:
-                                    kv_p = win.kv[first + i].permute(0, 1, 3, 2, 4)
-                                    n_r = win.n.index_select(0, row)
-                                    kv_p[row, left, n_r] = kv_p[row, win.filed[row] - 1, n_r]
-                                else:
-                                    dst_k = win.kv[first + i][:, :, :, win.n]
-                                    dst_k[row, left] = dst_k[row, win.filed[row] - 1]
-                            else:
-                                win.fill(first + i, row, left, blk.kv(y_mid[i - 1].index_select(0, row), cis_r, v0=v0_r))
-                        elif c.loop0_frozen_kv and i == 0:
-                            if (not ran_deep) or did_deep is None:
-                                if win.rag:
-                                    kv_p = win.kv[first + i].permute(0, 1, 3, 2, 4)
-                                    n_r = win.n.index_select(0, row)
-                                    kv_p[row, left, n_r] = kv_p[row, win.filed[row] - 1, n_r]
-                                else:
-                                    dst_k = win.kv[first + i][:, :, :, win.n]
-                                    dst_k[row, left] = dst_k[row, win.filed[row] - 1]
-                            else:
-                                m_d = did_deep[row]
-                                if (~m_d).any():
-                                    r_c, l_c = row[~m_d], left[~m_d]
+                    if c.loop_regimes == 1:
+                        for i, blk in enumerate(self.loop[:n_fill_blks]):
+                            if y_mid is not None and i > 0:
+                                if not ran_deep:
                                     if win.rag:
                                         kv_p = win.kv[first + i].permute(0, 1, 3, 2, 4)
-                                        n_rc = win.n.index_select(0, r_c)
-                                        kv_p[r_c, l_c, n_rc] = kv_p[r_c, win.filed[r_c] - 1, n_rc]
+                                        n_r = win.n.index_select(0, row)
+                                        kv_p[row, left, n_r] = kv_p[row, win.filed[row] - 1, n_r]
                                     else:
                                         dst_k = win.kv[first + i][:, :, :, win.n]
-                                        dst_k[r_c, l_c] = dst_k[r_c, win.filed[r_c] - 1]
-                                if m_d.any():
-                                    win.fill(first + i, row[m_d], left[m_d], blk.kv(rest[m_d], cis_r[m_d] if win.rag else cis_r, v0=None if v0_r is None else v0_r[m_d]))
-                        else:
-                            win.fill(first + i, row, left, blk.kv(rest, cis_r, v0=v0_r))
+                                        dst_k[row, left] = dst_k[row, win.filed[row] - 1]
+                                else:
+                                    sg_r = None if sg_mid is None else sg_mid.index_select(0, row)
+                                    win.fill(first + i, row, left, blk.kv(y_mid[i - 1].index_select(0, row), cis_r, v0=v0_r, sg_msg=sg_r))
+                            else:
+                                win.fill(first + i, row, left, blk.kv(rest, cis_r, v0=v0_r))
+                    else:
+                        left_reg = left.clamp(max=c.loop_regimes - 1)
+                        for reg_g in range(c.loop_regimes):
+                            idx_g = (left_reg == reg_g).nonzero(as_tuple=True)[0]
+                            if not len(idx_g):
+                                continue
+                            row_g = row.index_select(0, idx_g)
+                            left_g = left.index_select(0, idx_g)
+                            rest_g = rest.index_select(0, idx_g)
+                            v0_g = None if v0_r is None else v0_r.index_select(0, idx_g)
+                            cis_g = cis_r.index_select(0, idx_g) if win.rag else cis_r
+                            sg_g = None if sg_mid is None else sg_mid.index_select(0, row_g)
+                            for i, blk in enumerate(self._loop_for(reg_g)[:n_fill_blks]):
+                                if y_mid is not None and i > 0:
+                                    win.fill(first + i, row_g, left_g, blk.kv(y_mid[i - 1].index_select(0, row_g), cis_g, v0=v0_g, sg_msg=sg_g))
+                                else:
+                                    win.fill(first + i, row_g, left_g, blk.kv(rest_g, cis_g, v0=v0_g))
                 if copy_d is not None:
                     if win.rag:
                         cd_idx = copy_d.nonzero()[:, 0]
                         if len(cd_idx):
                             n_cd = win.n.index_select(0, cd_idx)
-                            for i in range(len(loop_fill)):
-                                if i == mid_idx:
-                                    continue
+                            for i in range(n_fill_blks):
                                 kv_p = win.kv[first + i].permute(0, 1, 3, 2, 4)
                                 kv_p[cd_idx, D, n_cd] = kv_p[cd_idx, D - 1, n_cd]
                     else:
-                        for i in range(len(loop_fill)):
-                            if i == mid_idx:
-                                continue
+                        for i in range(n_fill_blks):
                             dst_k = win.kv[first + i][:, :, :, win.n]
                             dst_k[:, D] = torch.where(copy_d[:, None, None], dst_k[:, D - 1], dst_k[:, D])
         logits_coda = None
@@ -2011,12 +2041,311 @@ class DecodeMixin:
             a = b
         return n
 
+    def _prefill_chunk_cg(self, tok, st):
+        """CUDA-graphed full-chunk (`B==1, L==C, pos>=2*C, pos%C==0, overlay=True`) prefill + `Pending.end` +
+        `LexEntOverlay.end` + `Window.slide` in ONE graph replay."""
+        c, first = self.c, len(self.pre)
+        B, C, D, dev = 1, c.chunk, c.max_loops, tok.device
+        tbl_read = self.table(read=True)
+        has_each = "each" in st and torch.is_tensor(st["each"])
+        ac_on = torch.is_autocast_enabled("cuda")
+        ac_dt = torch.get_autocast_dtype("cuda") if ac_on else None
+        qkva_ptrs = tuple(
+            blk._qkva_weight().data_ptr()
+            for grp in (self.pre, self._all_loop_blocks(), self.coda if c.coda else ())
+            for blk in grp
+            if blk.agate is not None
+        )
+        mem_ptrs = (self.mem._w_q_all().data_ptr(), self.mem._w_o_all().data_ptr()) if self.mem.read_h > 1 else ()
+        moe_cast_ptrs = tuple(
+            (m._w_fc_cast.data_ptr() if m._w_fc_cast is not None else 0,
+             m._w_out_cast.data_ptr() if m._w_out_cast is not None else 0)
+            for m in self.modules() if hasattr(m, "_w_fc_cast") and getattr(m, "_tied_src", None) is None
+        )
+        k1 = st["key"][1]
+        k1_ptrs = (k1[0].data_ptr(), k1[1].data_ptr()) if isinstance(k1, tuple) else (k1.data_ptr(), 0)
+        key = (
+            B, C, D, len(self.loop), c.loop_regimes, has_each,
+            tbl_read.dtype, tbl_read.data_ptr(), ac_on, ac_dt,
+            tuple((k.data_ptr(), k.shape, k.dtype) for k in st["kv"]),
+            st["dM"].data_ptr(), st["key"][0].data_ptr(), k1_ptrs,
+            st["place"].data_ptr() if c.point else 0,
+            st["spot"].data_ptr() if c.point else 0,
+            tuple(cb.data_ptr() for cb in st["canon"]) if c.pre_canon else (),
+            st["retro_kv"].data_ptr() if self.mem.retro_d else 0,
+            st["lex_dM"].data_ptr() if c.lex_ent else 0,
+            st["lex_prev"].data_ptr() if c.lex_ent else 0,
+            st["tokens"].data_ptr(), st["passes"].data_ptr(),
+            st["each"].data_ptr() if has_each else 0,
+            qkva_ptrs, mem_ptrs, moe_cast_ptrs,
+        )
+        pf_cache = st.setdefault("_pf_cg_cache", {})
+        pf_cg = pf_cache.get(key)
+        if pf_cg is None:
+            cg_pools = _m()._CG_POOLS
+            pool_key = str(dev)
+            if pool_key not in cg_pools:
+                shared_pool = torch.cuda.graph_pool_handle()
+                shared_stream = torch.cuda.Stream(device=dev)
+                g_keep = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g_keep, pool=shared_pool, capture_error_mode="thread_local"):
+                    _keep_t = torch.zeros(1, device=dev)
+                cg_pools[pool_key] = (shared_pool, shared_stream, g_keep, _keep_t)
+            shared_pool, shared_stream = cg_pools[pool_key][0], cg_pools[pool_key][1]
+            tok_g = torch.empty((1, C), dtype=torch.long, device=dev)
+            cis_g = torch.empty((C, 1, 1, c.hd // 2, 2), dtype=torch.float32, device=dev)
+            cis_r_g = torch.empty((C, 1, 1, self.mem.retro_d // 2, 2), dtype=torch.float32, device=dev) if self.mem.retro_d else None
+            if c.lex_ent:
+                p0_0, p1_0, px_0 = st["lex_pend"]
+                lex_p_id0 = torch.empty_like(p0_0)
+                lex_p_id1 = torch.empty_like(p1_0)
+                lex_p_x = torch.empty_like(px_0)
+                lex_pend_tuple = (lex_p_id0, lex_p_id1, lex_p_x)
+            else:
+                lex_p_id0 = lex_p_id1 = lex_p_x = lex_pend_tuple = None
+
+            kv = tuple(st["kv"])
+            canon_t = tuple(st["canon"]) if c.pre_canon else None
+            place_t = st["place"] if c.point else None
+            spot_t = st["spot"] if c.point else None
+            dM_t = st["dM"]
+            key_t = st["key"]
+            retro_kv_t = st["retro_kv"] if self.mem.retro_d else None
+            lex_dM_t = st["lex_dM"] if c.lex_ent else None
+            lex_prev_t = st["lex_prev"] if c.lex_ent else None
+            tok_cnt, pass_cnt = st["tokens"], st["passes"]
+            each_t = st["each"] if has_each else None
+            sparse_mid = bool(c.loop_mid_kv and self.sparse_mid and c.loop_regimes == 1)
+            P = min(c.top, max(D + 1, c.loop_regimes))
+            p_hi = min(P, D)
+            left_u = torch.arange(1, p_hi, device=dev) if (P > 1 and p_hi > 1) else None
+            from .memory import _lex_kernels
+            lk_mod = _lex_kernels() if c.lex_ent else None
+
+            def _win_run_c(b_idx):
+                kv_b = kv[b_idx]
+                def _add(new):
+                    kv_b[:, 0, :, C:2 * C] = new.to(kv_b.dtype)
+                    return kv_b[:, 0, :, :2 * C].to(new.dtype)
+                return _add
+
+            def _pf_body():
+                x = F.embedding(tok_g, tbl_read)
+                v0 = None
+                vs_p = [x] if (c.block_attn_res and len(self.pre)) else None
+                for b, blk in enumerate(self.pre):
+                    cbuf = canon_t[b] if canon_t is not None else None
+                    if c.v_res and b == 0:
+                        hi, v0 = blk.step(x, cis_g, _win_run_c(b), keep_v=True, canon_buf=cbuf)
+                    else:
+                        hi = blk.step(x, cis_g, _win_run_c(b), v0=v0, canon_buf=cbuf)
+                    if vs_p is not None:
+                        vs_p.append(hi - x)
+                        x = self._block_ar(vs_p, self.pre_ar_q[b])
+                    else:
+                        x = hi
+                x_pre_lex = x
+                if c.lex_ent:
+                    le = self.lex_ent
+                    with torch.autocast("cuda", enabled=False):
+                        if lk_mod is not None and lex_dM_t.dtype == torch.float32:
+                            out_l = lk_mod.lex_ent_read_triton(tok_g, lex_dM_t, le._h_mul1, le._h_mul2, le._h_add, le._h_off, le.blk, le.vocab_lo)
+                        else:
+                            li0, lv0 = le._hash(tok_g, lex_dM_t.dtype)
+                            got0 = (lex_dM_t.reshape(le.K, le.dv).index_select(0, li0.reshape(-1)).view(1, C, le.A, le.dv) * lv0.unsqueeze(-1)).sum(dim=2)
+                            out_l = got0 * le._is_key(tok_g)[..., None].to(lex_dM_t.dtype)
+                        delta_l = le.o_ent(out_l.to(le.o_ent.weight.dtype))
+                    x = x_pre_lex + delta_l.to(x_pre_lex.dtype)
+                xa = self.anchor * x if c.anchor else None
+                if c.point:
+                    here = F.rms_norm(x, x.shape[-1:])
+                    place_t[:, C:2 * C] = here.to(place_t.dtype)
+                    spot_t[:, C:2 * C] = self.spots(here).to(spot_t.dtype)
+                real = tok_g != PAD
+                rs = real.sum()
+                tok_cnt.add_(rs)
+                if each_t is not None:
+                    r1 = real.sum(1)
+                    each_t[:, 1].add_(r1)
+                y = (x if xa is None else x + xa) + self.passes[0]
+                h, q, code = self.mem.query_heads(y) if self.mem.read_h > 1 else self.mem.query(y)
+                q_w = q[..., 0, :] if self.mem.read_h > 1 else q
+                c_w = self.mem.each(code, lambda part: part[..., 0, :]) if self.mem.read_h > 1 else code
+                kq_prev, kz_prev = key_t
+                shift = lambda was, now: torch.cat((was, now[:, :-1]), 1)
+                v_f, g_f = self.mem.record(h, real)
+                kq_c = shift(kq_prev, q_w)
+                kz_c = tuple(map(shift, kz_prev, c_w)) if isinstance(c_w, tuple) else shift(kz_prev, c_w)
+                kq_prev.copy_(q_w[:, -1:])
+                if isinstance(c_w, tuple):
+                    kz_prev[0].copy_(c_w[0][:, -1:])
+                    kz_prev[1].copy_(c_w[1][:, -1:])
+                else:
+                    kz_prev.copy_(c_w[:, -1:])
+                if self.mem.read_h > 1 and (code[0].ndim == 4 if isinstance(code, tuple) else code.ndim == 4):
+                    got = self.mem.out_heads(q, [self.mem.recall_heads(code, dM_t)])
+                else:
+                    got = self.mem.read(q, code, dM_t)
+                    if self.mem.read_h > 1:
+                        q_ex, p_ex = [], []
+                        for qe, ze in self.mem.query_extra(h):
+                            q_ex.append(qe)
+                            p_ex.append([self.mem.recall(ze, dM_t)])
+                        got = got + self.mem.out_extra(q_ex, p_ex)
+                y = y + got.to(y.dtype)
+                y_mid = [] if (c.loop_mid_kv and not sparse_mid and len(self.loop) > 1) else None
+                for i, blk in enumerate(self.loop):
+                    y = blk.step(y, cis_g, _win_run_c(first + i), v0=v0)
+                    if y_mid is not None and i < len(self.loop) - 1:
+                        y_mid.append(y)
+                x = y
+                pass_cnt.add_(rs)
+                if each_t is not None:
+                    each_t[:, 0].add_(r1)
+                if P > 1:
+                    base_x = x if xa is None else x + xa
+                    n_fill_blks = 1 if sparse_mid else len(self.loop)
+                    for i in range(n_fill_blks):
+                        dst_k = kv[first + i][:, :, :, C:2 * C]
+                        if y_mid is not None and i > 0:
+                            if c.loop_regimes == 1:
+                                dst_k[:, 1:] = dst_k[:, :1]
+                            else:
+                                max_reg = self._loop_regime(P - 1)
+                                for reg in range(1, max_reg + 1):
+                                    kv_r = self._loop_for(reg)[i].kv(y_mid[i - 1], cis_g, v0=v0).to(dst_k.dtype)
+                                    if reg == max_reg and reg + 1 < P:
+                                        dst_k[:, reg:P] = kv_r[:, None]
+                                    else:
+                                        dst_k[:, reg] = kv_r
+                        else:
+                            cur = 1
+                            while cur < p_hi:
+                                reg = self._loop_regime(cur)
+                                pe_r = p_hi if reg == c.loop_regimes - 1 else min(p_hi, reg + 1)
+                                lifts_r = self.passes[_m()._arange(cur, pe_r, dev)]
+                                kv_u = self._loop_for(reg)[i].kv_passes_factored(base_x, lifts_r, cis_g, v0=v0)
+                                dst_k[:, cur:pe_r] = kv_u.to(dst_k.dtype)
+                                cur = pe_r
+                            if P > D:
+                                for s in range(D, P):
+                                    if s == D and D > 1 and self._loop_regime(D) == self._loop_regime(D - 1):
+                                        dst_k[:, D] = dst_k[:, D - 1]
+                                    else:
+                                        dst_k[:, s] = self._loop_for(self._loop_regime(s))[i].kv(base_x + self.passes[D - 1], cis_g, v0=v0).to(dst_k.dtype)
+                if c.coda:
+                    last = first + len(self.loop) + c.coda - 1
+                    vs_c = [x] if c.block_attn_res else None
+                    for ci_b, (b, blk) in enumerate(enumerate(self.coda, first + len(self.loop))):
+                        if b == last:
+                            _win_run_c(b)(blk.kv(x, cis_g))
+                        else:
+                            hi = blk.step(x, cis_g, _win_run_c(b))
+                            if vs_c is not None:
+                                vs_c.append(hi - x)
+                                x = self._block_ar(vs_c, self.coda_ar_q[ci_b])
+                            else:
+                                x = hi
+                # Inline Pending.end()
+                if self.mem.retro_d:
+                    retro, _ = self.mem.retro_step(h, v_f, real, cis_r_g, retro_kv_t, C)
+                    retro_kv_t[:, :, :C].copy_(retro_kv_t[:, :, C:])
+                    kq_c, kz_c, v_f, g_f = self.mem.join_writes((kq_c, kz_c, v_f, g_f), retro, dim=1)
+                if self.mem.chunk_gamma != 1.0:
+                    dM_t.mul_(self.mem.chunk_gamma)
+                rows_p, scale_p = self.mem._plan_core(kz_c[0].unsqueeze(1), kz_c[1].unsqueeze(1), g_f.unsqueeze(1))
+                self.mem.write_gathered_ng(dM_t, rows_p[:, 0], kz_c[1], None, v_f, scale_p[:, 0])
+                # Inline LexEntOverlay.end()
+                if c.lex_ent:
+                    le = self.lex_ent
+                    id1_cur = torch.cat((lex_prev_t.unsqueeze(1), tok_g[:, :-1]), dim=1)
+                    lex_prev_t.copy_(tok_g[:, -1])
+                    with torch.autocast("cuda", enabled=False):
+                        v0_l, g0_l, v1_l, g1_l = le._project_writes(lex_p_x, lex_dM_t.dtype)
+                        new_lex = le._consolidate_chunk(lex_dM_t, lex_p_id0, lex_p_id1, v0_l, g0_l, v1_l, g1_l)
+                    lex_dM_t.copy_(new_lex)
+                    lex_p_id0.copy_(tok_g)
+                    lex_p_id1.copy_(id1_cur)
+                    lex_p_x.copy_(x_pre_lex)
+                # Inline Window.slide()
+                for w in (*kv, place_t, spot_t):
+                    if w is not None:
+                        w[..., :C, :].copy_(w[..., C:, :])
+
+            pf_cg = {
+                "st": 0, "g": None, "pool": shared_pool, "stream": shared_stream, "dev": dev,
+                "tok": tok_g, "cis": cis_g, "cis_r": cis_r_g,
+                "lex_p_id0": lex_p_id0, "lex_p_id1": lex_p_id1, "lex_p_x": lex_p_x,
+                "lex_pend_tuple": lex_pend_tuple, "body": _pf_body,
+            }
+            if len(pf_cache) >= 2:
+                pf_cache.pop(next(iter(pf_cache)))
+            pf_cache[key] = pf_cg
+
+        pf_cg["tok"].copy_(tok)
+        pf_cg["cis"].copy_(rope(st["pos"], C, c.hd, dev, grown=True))
+        if pf_cg["cis_r"] is not None:
+            pf_cg["cis_r"].copy_(rope(st["pos"], C, self.mem.retro_d, dev, grown=True))
+        if c.lex_ent and st["lex_pend"] is not pf_cg["lex_pend_tuple"]:
+            p0_c, p1_c, px_c = st["lex_pend"]
+            pf_cg["lex_p_id0"].copy_(p0_c)
+            pf_cg["lex_p_id1"].copy_(p1_c)
+            pf_cg["lex_p_x"].copy_(px_c)
+            st["lex_pend"] = pf_cg["lex_pend_tuple"]
+
+        if pf_cg["st"] == 2:
+            pf_cg["g"].replay()
+        elif pf_cg["st"] == 0 and not getattr(self, "_pf_cg_warmed", False):
+            s = pf_cg["stream"]
+            cur = torch.cuda.current_stream(dev)
+            s.wait_stream(cur)
+            with torch.cuda.stream(s):
+                pf_cg["body"]()
+            cur.wait_stream(s)
+            pf_cg["st"] = 1
+            self._pf_cg_warmed = True
+        else:
+            import gc
+            gc_was = gc.isenabled()
+            if gc_was:
+                gc.disable()
+            try:
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=pf_cg["pool"], capture_error_mode="thread_local"):
+                    pf_cg["body"]()
+            finally:
+                if gc_was:
+                    gc.enable()
+            pf_cg["g"] = g
+            pf_cg["st"] = 2
+            g.replay()
+
+        st["pos"] += C
+        from .memory import clear_dm_zero, clear_lex_zero
+        clear_dm_zero(st)
+        if c.lex_ent:
+            clear_lex_zero(st)
+
     def _prefill(self, tok, st, overlay):
         """`prefill` for a run inside one chunk: `step`'s work for tokens that run pass 0 alone, in its order."""
         c, first = self.c, len(self.pre)
         (B, L), C, D = tok.shape, c.chunk, c.max_loops
-        win = Window(st, B, C, D, c.top, first, len(self.loop), tok.device, L, sparse_mid=(c.loop_mid_kv and self.sparse_mid and not c.loop_mid_mlp_only), kv_half=self.kv_half, skip_loop=self._mid_mlp_idx())  # the run's slots in every buffer of the window
-        pend = Pending(self.mem, st, C, overlay, c.near)
+        if (self._prefill_cg_enabled and os.environ.get("SLM_NO_CUDA_GRAPH", "0") != "1"
+                and not torch.is_grad_enabled() and tok.is_cuda and overlay
+                and B == 1 and L == C and not isinstance(st["pos"], torch.Tensor)
+                and st["pos"] >= 2 * C and st["pos"] % C == 0
+                and st["kv"][0] is not None
+                and not st.get("deep") and not st.get("mid") and not st.get("mid_end")
+                and not st.get("buf") and not st.get("lex_buf") and not st.get("retro_buf")
+                and (not c.lex_ent or (st.get("lex_has") and st.get("lex_pend") is not None))
+                and (not self.mem.retro_d or st.get("retro_n") == C)
+                and not st["dM"].requires_grad and st["dM"].dtype == torch.float32 and st["dM"].is_contiguous()
+                and torch.is_tensor(st["tokens"]) and torch.is_tensor(st["passes"])
+                and c.expand > 0):
+            self._prefill_chunk_cg(tok, st)
+            return
+        win = Window(st, B, C, D, c.top, first, len(self.loop), tok.device, L, sparse_mid=(c.loop_mid_kv and self.sparse_mid and c.loop_regimes == 1), kv_half=self.kv_half, regimes=c.loop_regimes)  # the run's slots in every buffer of the window
+        pend = Pending(self.mem, st, C, overlay)
         cis = rope(st["pos"], L, c.hd, tok.device, grown=True)  # (the table a conversation read as it comes keeps: `rope`)
         x = F.embedding(tok, self.table(read=True))
         v0 = None
@@ -2048,7 +2377,7 @@ class DecodeMixin:
         if "each" in st:
             st["each"][:, 1] += real.sum(1)
         y = (x if xa is None else x + xa) + self.passes[0]
-        if c.mem_pre_loop and (overlay or self.mem.slow):
+        if overlay:
             h, q, code = self.mem.query_heads(y) if self.mem.read_h > 1 else self.mem.query(y)
             q_w = q[..., 0, :] if self.mem.read_h > 1 else q
             c_w = self.mem.each(code, lambda part: part[..., 0, :]) if self.mem.read_h > 1 else code
@@ -2059,39 +2388,43 @@ class DecodeMixin:
             y = blk.step(y, cis, win.run(first + i), v0=v0)
             if y_mid is not None and i < len(self.loop) - 1:
                 y_mid.append(y)
-        if c.mem_pre_loop or (not overlay and not self.mem.slow):  # no overlay and no trained M: every read of the memory is zero, and nothing is written
-            x = y
-        else:
-            h, q, code = self.mem.query_heads(y) if self.mem.read_h > 1 else self.mem.query(y)
-            q_w = q[..., 0, :] if self.mem.read_h > 1 else q
-            c_w = self.mem.each(code, lambda part: part[..., 0, :]) if self.mem.read_h > 1 else code
-            pend.file_run(h, q_w, c_w, real, pos=st["pos"])
-            x = y + pend.read_run(q, code, h=h)
+        x = y
         _m()._add_stat(st, "passes", real.sum())  # (pass 0 of every token: the halt gate's word is not asked, `fed_once` stops them)
         if "each" in st:
             st["each"][:, 0] += real.sum(1)
-        P = min(c.top, D + 1)  # the passes of keys|values a loop block keeps for a token (`Window`)
+        P = min(c.top, max(D + 1, c.loop_regimes))  # the passes of keys|values a loop block keeps for a token (`Window`)
         if P > 1:  # the passes they did not run show their state after pass 0 (`Window.unfiled`, `Window.fill`)
             p_hi = min(P, D)
-            left = torch.arange(1, p_hi, device=tok.device)
             base_x = x if xa is None else x + xa
-            lifts_u = self.passes[left] if len(left) else None
-            mid_idx = self._mid_mlp_idx()
-            for i, blk in enumerate(self.loop[:1] if win.sparse_mid else self.loop):
-                if i == mid_idx:
-                    continue
+            n_fill_blks = 1 if win.sparse_mid else len(self.loop)
+            for i in range(n_fill_blks):
                 dst_k = win.kv[first + i][:, :, :, win.n:win.n + L]
-                if (y_mid is not None and i > 0) or (c.loop0_frozen_kv and i == 0):
-                    dst_k[:, 1:] = dst_k[:, :1]
+                if y_mid is not None and i > 0:
+                    if c.loop_regimes == 1:
+                        dst_k[:, 1:] = dst_k[:, :1]
+                    else:
+                        max_reg = self._loop_regime(P - 1)
+                        for reg in range(1, max_reg + 1):
+                            kv_r = self._loop_for(reg)[i].kv(y_mid[i - 1], cis, v0=v0).to(dst_k.dtype)
+                            if reg == max_reg and reg + 1 < P:
+                                dst_k[:, reg:P] = kv_r[:, None]
+                            else:
+                                dst_k[:, reg] = kv_r
                 else:
-                    if len(left):
-                        kv_u = blk.kv_passes_factored(base_x, lifts_u, cis, v0=v0)
-                        dst_k[:, 1:p_hi] = kv_u.to(dst_k.dtype)
+                    cur = 1
+                    while cur < p_hi:
+                        reg = self._loop_regime(cur)
+                        pe_r = p_hi if reg == c.loop_regimes - 1 else min(p_hi, reg + 1)
+                        lifts_r = self.passes[torch.arange(cur, pe_r, device=tok.device)]
+                        kv_u = self._loop_for(reg)[i].kv_passes_factored(base_x, lifts_r, cis, v0=v0)
+                        dst_k[:, cur:pe_r] = kv_u.to(dst_k.dtype)
+                        cur = pe_r
                     if P > D:
-                        if D > 1:
-                            dst_k[:, D] = dst_k[:, D - 1]
-                        else:
-                            dst_k[:, D] = blk.kv(base_x + self.passes[0], cis, v0=v0).to(dst_k.dtype)
+                        for s in range(D, P):
+                            if s == D and D > 1 and self._loop_regime(D) == self._loop_regime(D - 1):
+                                dst_k[:, D] = dst_k[:, D - 1]
+                            else:
+                                dst_k[:, s] = self._loop_for(self._loop_regime(s))[i].kv(base_x + self.passes[D - 1], cis, v0=v0).to(dst_k.dtype)
         if c.coda:  # no logits wanted: the last block files its keys|values alone
             last = first + len(self.loop) + c.coda - 1
             vs_c = [x] if c.block_attn_res else None

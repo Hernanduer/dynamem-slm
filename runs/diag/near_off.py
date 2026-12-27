@@ -17,7 +17,10 @@ import torch
 import evaluate as E
 import slm.tasks as T
 from slm.data import as_tensor, fixed_convs
-from slm.model import load
+from slm.model import Config, load
+
+if "near" not in Config.__dataclass_fields__:
+    raise SystemExit("Config.near was retired; run this historical diagnostic from its frozen code snapshot (e.g. runs/diag/code-nf3).")
 
 CKPT, TASKS, N = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else "who,color").split(","), int(sys.argv[3]) if len(sys.argv) > 3 else 256
 dev = "cuda"

@@ -10,7 +10,7 @@ def _cfg(**kw):
     base = dict(
         d=32, n_head=4, kv_heads=2, mlp=64,
         n_pre=1, n_loop=1, coda=1, chunk=8, max_loops=3, cap=6,
-        dk=16, dv=16, expand=32, active=4, near=False, mem_pre_loop=True,
+        dk=16, dv=16, expand=32, active=4,
         words=16, dw=32, id_dim=8, in_proj=True, small_emb=True,
         untied_vocab=True, feed=True, slots=2, point=8, ahead=True, nowhere=True,
         fed_once=True, qk_norm=True,

@@ -1782,7 +1782,8 @@ def _expand_state_indices(state, idx_list, dev, consume=False):
     """Gather/replicate rows `idx_list` (may repeat indices) from scalar or ragged inference `state`.
     When `consume=True`, frees each `state['kv'][b]` immediately after expansion so peak KV memory never doubles."""
     idx_t = torch.tensor(idx_list, dtype=torch.long, device=dev)
-    was_zero = (state.get("_dM_zero_ref") is state["dM"] and state["dM"]._version == 0)
+    from .memory import is_dm_zero, mark_dm_zero
+    was_zero = is_dm_zero(state)
     out = {"passes": 0, "tokens": 0}
     if isinstance(state.get("pos"), torch.Tensor):
         out["pos"] = state["pos"].index_select(0, idx_t)
@@ -1818,12 +1819,7 @@ def _expand_state_indices(state, idx_list, dev, consume=False):
     if "_lex_has_any" in state:
         out["_lex_has_any"] = bool(out["lex_has"].any().item()) if torch.is_tensor(out.get("lex_has")) else state["_lex_has_any"]
     if was_zero:
-        out["_dM_zero_ref"] = out["dM"]
-    if state.get("near") is not None:
-        nr = state["near"]
-        out["near"] = [_sel0(nr[i], idx_t) for i in range(5)] + [nr[5]]
-    else:
-        out["near"] = None
+        mark_dm_zero(out)
     if state.get("deep") or state.get("mid") or state.get("mid_end"):
         by_old = defaultdict(list)
         for new_r, old_r in enumerate(idx_list):
@@ -1925,16 +1921,30 @@ class RolloutPool:
     @torch.no_grad()
     def sync_from(self, src_model):
         """Sync updated training weights into the rollout model in-place (preserves every `data_ptr()`)."""
+        dst_ps = list(self.model.named_parameters())
+        src_ps = list(src_model.named_parameters())
+        if len(dst_ps) != len(src_ps):
+            raise ValueError(f"sync_from parameter count mismatch: rollout has {len(dst_ps)}, source has {len(src_ps)}")
+        for (dn, dp), (sn, sp) in zip(dst_ps, src_ps):
+            if dn != sn or dp.shape != sp.shape:
+                raise ValueError(f"sync_from parameter mismatch: rollout {dn} {tuple(dp.shape)} vs source {sn} {tuple(sp.shape)}")
+        dst_bs = list(self.model.named_buffers())
+        src_bs = list(src_model.named_buffers())
+        if len(dst_bs) != len(src_bs):
+            raise ValueError(f"sync_from buffer count mismatch: rollout has {len(dst_bs)}, source has {len(src_bs)}")
+        for (dn, db), (sn, sb) in zip(dst_bs, src_bs):
+            if dn != sn or db.shape != sb.shape:
+                raise ValueError(f"sync_from buffer mismatch: rollout {dn} {tuple(db.shape)} vs source {sn} {tuple(sb.shape)}")
         if self.use_bf16:
-            for dst_p, src_p in zip(self.model.parameters(), src_model.parameters()):
+            for (_, dst_p), (_, src_p) in zip(dst_ps, src_ps):
                 dst_p.copy_(src_p)
-            for dst_b, src_b in zip(self.model.buffers(), src_model.buffers()):
+            for (_, dst_b), (_, src_b) in zip(dst_bs, src_bs):
                 dst_b.copy_(src_b)
         self.model.eval()
         # Refresh all versioned inference weight caches IN-PLACE before graph replay.
         self.model.table(read=True)
         self.model.table(read=False)
-        for grp in (self.model.pre, self.model.loop, self.model.coda if self.model.c.coda else ()):
+        for grp in (self.model.pre, self.model._all_loop_blocks(), self.model.coda if self.model.c.coda else ()):
             for blk in grp:
                 if blk.agate is not None:
                     blk._qkva_weight()
@@ -2027,11 +2037,6 @@ class RolloutPool:
                 out[k] = None
         if "_lex_has_any" in template:
             out["_lex_has_any"] = False
-        if template.get("near") is not None:
-            nr = template["near"]
-            out["near"] = [_alloc_like0(nr[i], B_max) for i in range(5)] + [nr[5]]
-        else:
-            out["near"] = None
         if "mid" in template:
             out["mid"] = {}
         if "mid_end" in template:
@@ -2070,7 +2075,6 @@ class RolloutPool:
                 dst[k] = None
         if "_lex_has_any" in m:
             dst["_lex_has_any"] = False
-        dst["near"] = None if m["near"] is None else ([_view_prefix0(m["near"][i], B_cap) for i in range(5)] + [m["near"][5]])
         if "mid" in m:
             dst["mid"] = {}
         if "mid_end" in m:
@@ -2145,11 +2149,8 @@ class RolloutPool:
                 dst["lex_pend_rag"][0][n_alive:] = False
         if "_lex_has_any" in dst:
             dst["_lex_has_any"] = bool(dst["lex_has"][:n_alive].any().item()) if torch.is_tensor(dst.get("lex_has")) else bool(src.get("_lex_has_any", False))
-        dst.pop("_dM_zero_ref", None)
-        if dst.get("near") is not None and src.get("near") is not None:
-            for i in range(5):
-                _copy_sel0_into(src["near"][i], idx_t, dst["near"][i], n_alive)
-            dst["near"][5] = src["near"][5]
+        from .memory import clear_dm_zero
+        clear_dm_zero(dst)
         return dst
 
 

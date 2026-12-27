@@ -81,7 +81,7 @@ def _topk_2hist_chunked_kernel(
     K_COLS: tl.constexpr, TILE_K: tl.constexpr, K_OUT: tl.constexpr, G: tl.constexpr, K_PAD: tl.constexpr,
 ):
     """Exact chunked-K 2-pass histogram + tiled 2D scan top-k for BF16 scores at large K (16384, 32768).
-    Loops in L2-resident `TILE_K=4096` tiles (8 KB/tile, 0 register spills) with bit-exact parity to `_topk_2hist_kernel`."""
+    Loops in `TILE_K` tiles (e.g. 8192 bf16 elements = 16 KiB/tile) with bit-exact parity to `_topk_2hist_kernel`."""
     N_TILES: tl.constexpr = K_COLS // TILE_K
     M: tl.constexpr = TILE_K // G
     row = tl.program_id(0)
@@ -161,11 +161,17 @@ def _topk_bf16_op(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Ten
     didx = dev_idx(scores.device)
     al = ((scores.data_ptr() | top_v.data_ptr() | top_i.data_ptr()) & 15) == 0
     sn = scores.stride(0)
-    if K >= 16384:
+    if K >= 32768:
         run_ck(
             ("tk2c", didx, scores.dtype, al, s_sig(sn), K, k, k_pad),
             _topk_2hist_chunked_kernel, N, 1, 1, cur_stream(didx),
-            (scores, top_v, top_i, sn), dict(K_COLS=K, TILE_K=4096, K_OUT=k, G=32, K_PAD=k_pad, num_warps=4, maxnreg=128),
+            (scores, top_v, top_i, sn), dict(K_COLS=K, TILE_K=8192, K_OUT=k, G=32, K_PAD=k_pad, num_warps=8, maxnreg=128),
+        )
+    elif K == 16384:
+        run_ck(
+            ("tk2_16k", didx, scores.dtype, al, s_sig(sn), K, k, k_pad),
+            _topk_2hist_kernel, N, 1, 1, cur_stream(didx),
+            (scores, top_v, top_i, sn), dict(K_COLS=K, K_OUT=k, G=64, K_PAD=k_pad, num_warps=16, maxnreg=128),
         )
     else:
         kw = {"num_warps": 8, "maxnreg": 128} if K >= 8192 else ({"num_warps": 4, "maxnreg": 128} if K == 4096 else {"num_warps": 4})
@@ -210,7 +216,8 @@ def _top_tiled_bf16_op(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -
     if N == 0:
         return top_v, top_i
     k_pad = 32 if k <= 32 else 64
-    chunked = K >= 16384
+    chunked = K >= 32768
+    single_16k = (K == 16384)
     kw = {"num_warps": 8, "maxnreg": 128} if K == 8192 else ({"num_warps": 4, "maxnreg": 128} if K == 4096 else {"num_warps": 4})
     didx = dev_idx(q2.device)
     stream = cur_stream(didx)
@@ -222,7 +229,13 @@ def _top_tiled_bf16_op(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -
             run_ck(
                 ("tk2c", didx, sc.dtype, al, s_sig(sn), K, k, k_pad),
                 _topk_2hist_chunked_kernel, N, 1, 1, stream,
-                (sc, top_v, top_i, sn), dict(K_COLS=K, TILE_K=4096, K_OUT=k, G=32, K_PAD=k_pad, num_warps=4, maxnreg=128),
+                (sc, top_v, top_i, sn), dict(K_COLS=K, TILE_K=8192, K_OUT=k, G=32, K_PAD=k_pad, num_warps=8, maxnreg=128),
+            )
+        elif single_16k:
+            run_ck(
+                ("tk2_16k", didx, sc.dtype, al, s_sig(sn), K, k, k_pad),
+                _topk_2hist_kernel, N, 1, 1, stream,
+                (sc, top_v, top_i, sn), dict(K_COLS=K, K_OUT=k, G=64, K_PAD=k_pad, num_warps=16, maxnreg=128),
             )
         else:
             run_ck(
@@ -243,7 +256,13 @@ def _top_tiled_bf16_op(q2: torch.Tensor, Rt: torch.Tensor, k: int, block: int) -
             run_ck(
                 ("tk2c", didx, buf.dtype, al, s_sig(stride_n), K, k, k_pad),
                 _topk_2hist_chunked_kernel, m, 1, 1, stream,
-                (buf, tv_s, ti_s, stride_n), dict(K_COLS=K, TILE_K=4096, K_OUT=k, G=32, K_PAD=k_pad, num_warps=4, maxnreg=128),
+                (buf, tv_s, ti_s, stride_n), dict(K_COLS=K, TILE_K=8192, K_OUT=k, G=32, K_PAD=k_pad, num_warps=8, maxnreg=128),
+            )
+        elif single_16k:
+            run_ck(
+                ("tk2_16k", didx, buf.dtype, al, s_sig(stride_n), K, k, k_pad),
+                _topk_2hist_kernel, m, 1, 1, stream,
+                (buf, tv_s, ti_s, stride_n), dict(K_COLS=K, K_OUT=k, G=64, K_PAD=k_pad, num_warps=16, maxnreg=128),
             )
         else:
             run_ck(

@@ -50,13 +50,13 @@ from torch.optim.optimizer import _to_scalar
 from collections import Counter
 
 from evaluate import ALL_LOOPS, ONE_LOOP, by_name, grouped, teacher_forced, teacher_forced_many, text_loss
-from slm.data import Scan, as_tensor, fixed_convs, fixed_convs_mix, fixed_stories, loader
-from slm.model import HEAD, SLM, Config, Overlay, grow, load, save
+from slm.data import Scan, as_tensor, fixed_convs, fixed_convs_mix, fixed_sheets, fixed_stories, loader
+from slm.model import HEAD, SLM, Config, grow, load, save
 from slm.stories import Corpus, WikiSheets, pairs as story_pairs
 from slm.swap import draw, standing
 import slm.memory as memory
 import slm.tasks as tasks
-from slm.tasks import KINDS, OVERLAY_ONLY, SLOTS, STEPS, TASKS, TRAIN, V2_NAMES, boosted, unpack
+from slm.tasks import KINDS, OVERLAY_ONLY, SHEET_MODES, SLOTS, STEPS, TASKS, TRAIN, V2_NAMES, boosted, unpack
 from slm.tok import END, LOAD, PAD, SYMBOLS, THINK, VOCAB, Vocab
 
 
@@ -94,12 +94,14 @@ def oow_loss_weights(conv, hard, ctx_weight, chunk, oow_weight, oow_ctx_norm, st
 
 
 # Tasks excluded from teacher-forced `--adapt` error scaling (stay at clean 1.0x multiplier, subject to
-# `s2_min` floors): phrasing-variable ack tasks (`chat_mem`, `think`, `remember`) plus `w.training`-only
-# `<think>` tasks (`word_math`, `mem_math`, Tier-4) whose frozen `w.training=False` eval strips `<think>`,
-# causing token-0 `<think>` misses (90%+ of world_track misses, ~100% of word_math/mem_math) even at 94-100% CL.
+# `s2_min` floors): phrasing-variable ack tasks (`chat_mem`, `think`, `remember`), `w.training`-only
+# `<think>` tasks (`word_math`, `mem_math`, `div`, Tier-4) whose frozen `w.training=False` eval strips `<think>`,
+# and OOW English core (`passage`, `who`, `color`, `where`) whose 99.7% in-window eval would otherwise crush
+# strictly-OOW 4k..32k training down to 0.30x!
 ADAPT_EXCLUDE = frozenset({
     "chat_mem", "think", "remember",
-    "word_math", "mem_math",
+    "word_math", "mem_math", "div",
+    "passage", "who", "color", "where",
     "rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick",
 })
 _EVW0_ADAPT_NAMES = frozenset(name for name, _, w in TASKS if w == 0 and name not in ADAPT_EXCLUDE)
@@ -166,6 +168,126 @@ def remix(score, before=None, lo=0.3, hi=5.0, base_weights=None):
     return errors, torch.where(n > 0, ((errors + 0.01) / (mean + 0.01)).clamp(lo, hi), 1.0)
 
 
+def task_weighted_err(score, base_weights):
+    """Single-eval weighted mean error rate in `[0, 1]` across active scored tasks (no EMA; used by `remix_streams`)."""
+    right, n = torch.zeros(len(TASKS), dtype=torch.float64), torch.zeros(len(TASKS), dtype=torch.float64)
+    names = [t[0] for t in TASKS]
+    for (kind, col), count in score.items():
+        base_nm = KINDS[kind].split("/")[0]
+        if base_nm in names and base_nm not in ADAPT_EXCLUDE:
+            (n if col else right)[names.index(base_nm)] += count
+    errs = 1.0 - right / n.clamp(min=1)
+    weight = torch.as_tensor(base_weights, dtype=torch.float64, device="cpu")
+    w_act = torch.where((n > 0) & (weight > 0), weight, 0.0)
+    if float(w_act.sum().item()) <= 0.0:
+        return 0.0
+    return float(((errs * w_act).sum() / w_act.sum()).item())
+
+
+def score_sheets(model, held_sheets):
+    """Score fixed per-mode sheet eval batches -> `{mode: (right, total)}` using teacher-forced answer accuracy
+    (`after_think=True` so `<think>` modes like `dm_compute`/`hop2`/`wiki_grounded` are graded on their final answer,
+    not free-form rationale phrasing; non-`<think>` modes are identical)."""
+    out = {}
+    for mode, data_m in held_sheets.items():
+        sc, _ = teacher_forced(model, data_m, chains=False, after_think=True)
+        right = sum(v for (_, col), v in sc.items() if col == 0)
+        total = sum(v for (_, col), v in sc.items() if col == 1)
+        out[mode] = (int(right), int(total))
+    return out
+
+
+def remix_sheet(mode_scores, base_weights, before=None, lo=0.4, hi=3.0):
+    """Error-driven balancing across the `len(SHEET_MODES)` fact-sheet sub-modes.
+    -> `(errors_t, mult_t, raw_mean_err)` where `raw_mean_err` is this eval's weighted sheet error in `[0, 1]`."""
+    right = torch.zeros(len(SHEET_MODES), dtype=torch.float64)
+    n = torch.zeros(len(SHEET_MODES), dtype=torch.float64)
+    for i, nm in enumerate(SHEET_MODES):
+        if nm in mode_scores:
+            r_i, t_i = mode_scores[nm]
+            right[i], n[i] = float(r_i), float(t_i)
+    raw_errs = 1.0 - right / n.clamp(min=1)
+    w = torch.as_tensor(base_weights, dtype=torch.float64, device="cpu")
+    w_act = torch.where((n > 0) & (w > 0), w, 0.0)
+    raw_mean = float(((raw_errs * w_act).sum() / w_act.sum()).item()) if float(w_act.sum().item()) > 0.0 else 0.0
+    errors = raw_errs if before is None else (raw_errs + before) / 2.0
+    mean = (errors * w_act).sum() / w_act.sum().clamp(min=1e-9)
+    mult = torch.where((n > 0) & (w > 0), ((errors + 0.02) / (mean + 0.02)).clamp(lo, hi), 1.0)
+    return errors, mult, raw_mean
+
+
+def remix_streams(task_err, sheet_err, base_p, before_err=None, err_ref=0.20, task_floor=None, anneal=False):
+    """Bounded dynamic stream balancer across `(p_story, p_sheet, p_task)` (`--adapt-streams`).
+    Balances `task` vs `sheet` directly by their true `[0, 1]` error rates and flows surplus budget into `story`
+    as both converge, while enforcing hard floors/ceilings so neither prose nor tasks/sheets can ever be starved.
+    During LR anneal (`anneal=True`), task/sheet floors tighten (`>=38%` / `0.91x` task, `>=8%` / `0.70x` sheet)
+    and story caps at `<=54%` / `1.18x` so low late-anneal task error cannot starve reasoning updates."""
+    p_st0, p_sh0, p_tk0 = (float(x) for x in base_p)
+    cur = torch.tensor([float(task_err), float(sheet_err)], dtype=torch.float64)
+    ema = cur if before_err is None else (cur + torch.as_tensor(before_err, dtype=torch.float64)) / 2.0
+    e_tk, e_sh = float(ema[0].item()), float(ema[1].item())
+
+    if anneal:
+        sh_lo = min(p_sh0, max(0.08, 0.70 * p_sh0)) if p_sh0 > 0.0 else 0.0
+        sh_hi = max(p_sh0, min(0.22, 1.85 * p_sh0)) if p_sh0 > 0.0 else 0.0
+        tk_lo_def = min(p_tk0, max(0.38, 0.91 * p_tk0)) if p_tk0 > 0.0 else 0.0
+        st_lo = min(p_st0, max(0.36, 0.88 * p_st0)) if p_st0 > 0.0 else 0.0
+        st_hi = max(p_st0, min(0.54, 1.18 * p_st0)) if p_st0 > 0.0 else 0.0
+    else:
+        sh_lo = min(p_sh0, max(0.06, 0.55 * p_sh0)) if p_sh0 > 0.0 else 0.0
+        sh_hi = max(p_sh0, min(0.22, 1.85 * p_sh0)) if p_sh0 > 0.0 else 0.0
+        tk_lo_def = min(p_tk0, max(0.24, 0.85 * p_tk0)) if p_tk0 > 0.0 else 0.0
+        st_lo = min(p_st0, max(0.36, 0.88 * p_st0)) if p_st0 > 0.0 else 0.0
+        st_hi = max(p_st0, min(0.60, 1.35 * p_st0)) if p_st0 > 0.0 else 0.0
+
+    if p_tk0 > 0.0:
+        tk_lo = min(p_tk0, max(0.0, float(task_floor))) if task_floor is not None else tk_lo_def
+        tk_hi = max(p_tk0, min(0.56, 1.30 * p_tk0))
+    else:
+        tk_lo, tk_hi = 0.0, 0.0
+
+    d_tk = max(0.55, min(1.35, (e_tk + 0.05) / (err_ref + 0.05)))
+    d_sh = max(0.50, min(2.00, (e_sh + 0.05) / (err_ref + 0.05)))
+    p_tk = max(tk_lo, min(tk_hi, p_tk0 * d_tk)) if p_tk0 > 0.0 else 0.0
+    p_sh = max(sh_lo, min(sh_hi, p_sh0 * d_sh)) if p_sh0 > 0.0 else 0.0
+
+    non_st = p_tk + p_sh
+    max_non_st = 1.0 - st_lo
+    min_non_st = 1.0 - st_hi
+    if p_st0 > 0.0:
+        if non_st > max_non_st and non_st > 0.0:
+            # Trim proportionally above floors so story never drops below `st_lo`
+            slack_tk = max(0.0, p_tk - tk_lo)
+            slack_sh = max(0.0, p_sh - sh_lo)
+            slack = slack_tk + slack_sh
+            excess = non_st - max_non_st
+            if slack > 1e-9:
+                cut = min(1.0, excess / slack)
+                p_tk -= cut * slack_tk
+                p_sh -= cut * slack_sh
+            else:
+                s = max_non_st / non_st
+                p_tk *= s
+                p_sh *= s
+        elif non_st < min_non_st:
+            # Top up proportionally toward ceilings so story never exceeds `st_hi`
+            room_tk = max(0.0, tk_hi - p_tk)
+            room_sh = max(0.0, sh_hi - p_sh)
+            room = room_tk + room_sh
+            need = min_non_st - non_st
+            if room > 1e-9:
+                add = min(1.0, need / room)
+                p_tk += add * room_tk
+                p_sh += add * room_sh
+        p_st = max(0.0, 1.0 - p_tk - p_sh)
+    else:
+        tot = p_tk + p_sh
+        if tot > 0.0:
+            p_tk, p_sh = p_tk / tot, p_sh / tot
+        p_st = 0.0
+    return ema, torch.tensor([p_st, p_sh, p_tk], dtype=torch.float64)
+
+
 HERE = Path(__file__).resolve().parent
 # What a new model is built with beside `Config`'s own values (the user, 18 November: "yes" to the two-block prelude and
 # the four savings as the base). A second block before the loop; the memory's query 168 wide and no trained matrix beside
@@ -186,7 +308,7 @@ HERE = Path(__file__).resolve().parent
 # docs/designs/2026-11-20-design-192.md): 192 wide, memory keys of 160, the squared ReLU in every block's MLP; two blocks
 # before the loop (6 query heads over 2 of keys and values, 32 wide, MLPs of 384: --mlp), two looped (MLPs of 512) and one
 # block of its own added after the loop (2 / 1 heads, MLP 384; `Config.coda`, gated): 1,400,104 base weights with the word list.
-BASE = dict(n_pre=2, dk=160, no_m=True, after_spot=True, qk_norm=True, fed_once=True, mem_gate=True,
+BASE = dict(n_pre=2, dk=160, after_spot=True, qk_norm=True, fed_once=True, mem_gate=True,
             d=192, relu2=True, loop_mlp=512, coda=1, coda_mlp=384, coda_n_head=2, coda_kv_heads=1)
 # The split table and swap training (the user, 19 November, on exp-mxh-sf-g0: "Yeah we should keep a variant of this"; D109).
 # A word's row is a learned idea of 48 numbers followed by a name tag of 32 made from its spelling (`slm.model.hash_id`), of a
@@ -269,38 +391,33 @@ def build_config(a, tok, old=None, second=False, default_swap=SWAP):
                 old_v = getattr(old.c, k_mlp) or old.c.mlp
                 assert v_mlp >= old_v, f"--{k_mlp.replace('_', '-')} ({v_mlp}) must be >= checkpoint's ({old_v})"
             setattr(cfg, k_mlp, v_mlp)
-    cfg.near = reads_inside(a.near, cfg.expand, second, cfg.near)
-    for name in ("chunk", "anchor", "lanes", "lane_k", "simple_hc", "mem_pre_loop", "pass_attn", "pass_attn_heads", "infiloop", "loopback",
-                 "step_drop", "whole_drop", "self_feed", "silent_on", "silent_explore",
+    for name in ("chunk", "anchor", "lanes", "lane_k", "pass_attn", "pass_attn_heads", "loopback",
+                 "step_drop", "whole_drop", "self_feed",
                  "ponder_calm", "explore_ent", "explore_rand", "calm_later",
                  "halt_best", "halt_delta", "step_gate", "attn_gate", "v_res", "explore_mode", "loop_mid_kv", "pre_canon",
                  "step_gate_dx", "calm_focus", "rand_is", "gate_drop", "point_mid", "point_ctx", "aim_mlp",
-                 "point_pos", "point_pos_cap", "point_rope", "point_span", "point_span_mono", "point_vis", "point_vis_cap", "lex_ent", "lex_eta_min", "retro_bind", "retro_heads", "dv", "mem_read_heads",
+                 "point_pos", "point_pos_cap", "point_span", "point_span_mono", "point_vis", "point_vis_cap", "lex_ent", "lex_eta_min", "retro_bind", "retro_heads", "dv", "mem_read_heads",
                  "set_decay", "mem_decay", "lex_decay",
                  "block_attn_res", "moe_experts", "moe_top_k", "moe_dim", "moe_shared", "moe_pre0", "moe_loop", "loop_split_gates",
-                 "loop_mid_mlp_only", "loop0_frozen_kv", "loop_deep_experts", "loop_deep_from",
-                 "spell_dim", "spell_out"):
+                 "sg_pre_norm", "moe_center_logits", "loop_regimes",
+                 "spell_dim", "spell_out", "spell_slots"):
         if getattr(a, name) is not None:
             setattr(cfg, name, getattr(a, name))
+    assert cfg.loop_regimes >= 1, f"--loop-regimes ({cfg.loop_regimes}) must be >= 1"
+    if old and a.loop_regimes is not None:
+        assert a.loop_regimes >= old.c.loop_regimes, f"--loop-regimes ({a.loop_regimes}) must be >= checkpoint's ({old.c.loop_regimes})"
     if old:
         for k_s in ("block_attn_res", "moe_experts", "moe_top_k", "moe_dim", "moe_shared", "moe_pre0", "moe_loop", "loop_split_gates",
-                    "loop_mid_mlp_only", "loop0_frozen_kv", "loop_deep_experts", "loop_deep_from",
-                    "spell_dim", "spell_out"):
+                    "sg_pre_norm", "moe_center_logits",
+                    "spell_dim", "spell_out", "spell_slots"):
             if getattr(a, k_s) is not None:
                 assert getattr(cfg, k_s) == getattr(old.c, k_s), f"--{k_s.replace('_', '-')} cannot change on --resume (old {getattr(old.c, k_s)})"
-    if old and a.mem_pre_loop is not None:
-        assert a.mem_pre_loop == old.c.mem_pre_loop, f"--mem-pre-loop ({a.mem_pre_loop}) cannot change on --resume (old {old.c.mem_pre_loop})"
     if old and a.lex_eta_min is not None:
         assert a.lex_eta_min == old.c.lex_eta_min, f"--lex-eta-min ({a.lex_eta_min}) cannot change on --resume (old {old.c.lex_eta_min})"
-    if cfg.mem_pre_loop:
-        a.near = False
-        cfg.near = False
     if not old and a.ponder_calm is None and cfg.explore_ent > 0:
         cfg.ponder_calm = 0.005
     if a.pass0_full is not None:
         cfg.pass0_full = {"stories": 1, "calm": 2}[a.pass0_full]
-    if cfg.infiloop and cfg.pass_attn:
-        cfg.pass_attn = 0
     return cfg
 
 
@@ -308,25 +425,25 @@ def configure_model(model, a, dev, compile_model=True):
     """Apply `train.py` runtime fast-path flags and compilation from parsed args `a` (single source of truth)."""
     model.mem.half = a.bf16
     model.mem.fast_crowd = True
-    model.mem.fast_near = True
     model.alone, model.split, model.mem.one_back, model.alone_fed, model.thin_fed, model.thin_mlp = (
         a.alone, a.split_rows, a.one_back, a.alone_fed, a.thin_fed, a.thin_mlp,
     )
     model.thin_once = a.thin_once
     model.HARD_PASSES = int(a.hard_passes)
-    model.mem.near_half, model.mem.near_reuse, model.back_reuse = a.near_half, a.near_reuse, a.back_reuse
     model.multi_sweep = a.multi_sweep
-    memory.TRITON, model.thin_near_step = a.triton_overlap, a.thin_near_step
+    memory.TRITON = a.triton_overlap
     if dev == "cuda" and float(getattr(a, "gpu_gb", 0) or 0) >= 24.0:
         # High-VRAM GPUs (e.g. 24-96 GB Colab G4/A100/H100): disable exact activation checkpointing while keeping compact KV
         model.pre_ckpt = False
         model.thin_ckpt = False
         model.coda_ckpt = False
         model.think_ckpt_p0 = False
+        model.coda_row_chunk = 65536 if float(getattr(a, "gpu_gb", 0) or 0) >= 40.0 else 32768
         model.beyond_cg_u_min = min(int(getattr(a, "batch_tokens", 0) or 0), 65536)
         model._SHEET_UNCKPT_TOKENS = 131072
         model._SHEET_CKPT_TOKENS = 65536
         model._SHEET_UNCKPT_SWEEPS = 4
+        memory.TOP_MEM_ELEMS = 2048 * 16384  # blk=2048 @ K=16384 (proven optimal L2 tile on Blackwell G4)
     HEAD.update(block=a.head_block, fold=a.head_fold)
     assert not (model.c.mem_gate and dev == "cuda" and a.compile == "whole"), "a read gate (Config.mem_gate) counts its reads in Python: not in the whole pass compiled"
     compile_sig = (a.compile == "whole", a.compile_rows, True if a.compile_dynamic else None, a.compile_prelude, a.compile_graphs, a.compile_coda, a.doc_mask)
@@ -374,25 +491,6 @@ def build_optimizer(model, a, dev):
     return opt, opt_names, lr_adam, wd_muon
 
 
-def reads_inside(near, expand, second, has=False):
-    """Whether the model reads inside a chunk (`Config.near`: a token also reads what its own chunk's earlier tokens
-    wrote to the memory, which is otherwise read only from the next chunk on; no weights; the user, 18 November: "Yes
-    keep it").
-
-    It comes in with the second stage (the user, 18 November, on "whether the in-chunk read should come in with the
-    second stage instead of from the first step": "All 4 of those seem fine to me"). A second stage of 2,000 steps
-    with it recalls a fact told and asked for in one chunk 92-93% of the time against 35-56%, and the test sets are
-    as without it or a point higher (README, "A token reads what its own chunk has written"). Trained with it from
-    the first step, a model comes to look everything up through it and not by attention: with the read turned off
-    its file tasks fell from 89-94% to 26-53%, and on the mixed text `who` was 44-48% against 92% (README, "When the
-    read comes in matters").
-
-    near: `--near` (the default; `--no-near`: never). expand: the read is written for expanded keys. second: the
-    second stage has begun (a fine-tune is in it from its first step). has: the model has it already, and keeps it:
-    a checkpoint from before the option runs without it until a second stage begins."""
-    return bool(has or (near and expand and second))
-
-
 def word_table(dw=None, id_dim=None, id_scale=None, swap=None, old=None, words=True, default_swap=SWAP):
     """A run's word table and swap training -> (dw, id_dim, id_scale, swap), from the options (None: not given).
 
@@ -415,7 +513,7 @@ def word_table(dw=None, id_dim=None, id_scale=None, swap=None, old=None, words=T
 
 # The hidden matrices Muon trains (the user's design, 20 November): the blocks' four, the memory's three, the pointer's
 # three. NOT word, word_in, emb, vocab, the pass vectors or the gates, which have two dimensions too: AdamW trains those.
-MUON = re.compile(r"(pre|loop|coda)\.\d+\.(qkv|proj|fc|out)\.weight|(pre|loop|coda)\.\d+\.moe\.(sh_fc\.weight|sh_out\.weight|w_fc|w_out|w_fc_deep|w_out_deep)|mem\.(q|q_extra|v|o|o_extra|retro_qp|retro_kp|retro_k)\.weight|(spot|aim|after|out_fc)\.weight|lex_ent\.(v_self|v_sh1|o_ent)\.weight")
+MUON = re.compile(r"(pre|loop|coda)\.\d+\.(qkv|proj|fc|out)\.weight|loop_extra\.\d+\.\d+\.(qkv|proj)\.weight|(pre|loop|coda)\.\d+\.moe\.(sh_fc\.weight|sh_out\.weight|w_fc|w_out)|mem\.(q|q_extra|v|o|o_extra|retro_qp|retro_kp|retro_k)\.weight|(spot|aim|after|out_fc)\.weight|lex_ent\.(v_self|v_sh1|o_ent)\.weight")
 
 
 class Both:
@@ -682,6 +780,11 @@ class Muon(torch.optim.Optimizer):
                 torch._foreach_add_([ps[i] for i in ix], [mine[i] for i in ix], alpha=-(lr * mult))
 
 
+def _normuon_v_shape(p):
+    """Exact reduced second-moment shape for NorMuon (`(rows, 1)` for 2D, `(E, 1, cols)` for 3D expert stacks)."""
+    return (p.shape[0], 1) if p.ndim == 2 else (p.shape[0], 1, p.shape[2])
+
+
 def fits(opt, saved):
     """(a second stage, --carry-optim) Why the optimizer state `saved` (optim.pt's "opt") is not this run's optimizer's, or None
     where it fits: AdamW and Muon, each of its kind, the same groups of the same numbers of weights, every running average of its
@@ -699,7 +802,7 @@ def fits(opt, saved):
             for k, v in s["state"].get(i, {}).items():
                 if torch.is_tensor(v) and v.ndim:
                     if k == "normuon_v":
-                        if v.ndim != p.ndim or not all(vd in (1, pd) for vd, pd in zip(v.shape, p.shape)):
+                        if v.shape != _normuon_v_shape(p):
                             return f"its {name}'s {k} is of shape {tuple(v.shape)} for a weight of shape {tuple(p.shape)}"
                     elif v.shape != p.shape:
                         return f"its {name}'s {k} is of shape {tuple(v.shape)} for a weight of shape {tuple(p.shape)}"
@@ -718,14 +821,27 @@ def carry(opt, saved):
     opt.load_state_dict([{**s, "param_groups": mine(o, s)} for o, s in zip(opt.opts, saved, strict=True)])
 
 
-def carry_partial(opt, saved, names, saved_names=None):
+def carry_partial(opt, saved, names, saved_names=None, clone_loop_from=None):
     """Carry optimizer state for every parameter that existed in `saved` (matched by exact name when `saved_names` is present,
     else by dropping newly-added optional v4/delib params whose prefixes are known and verifying every remaining shape 1-to-1).
-    Newly added weights start with fresh zero momentum while all existing Muon + AdamW momentum stays warm (no cold-reset shock).
-    Returns number of carried tensors, or 0 if structure does not align cleanly."""
+    When `clone_loop_from` is set (e.g. `"loop."` on `loop_regimes` growth), deep-clones independent optimizer moments from the
+    source regime into newly added `loop_extra.*` params; otherwise new weights start with fresh zero momentum while all
+    existing Muon + AdamW momentum stays warm. Returns number of carried tensors, or 0 if structure does not align cleanly."""
     if not isinstance(saved, list) or len(saved) != len(opt.opts):
         return 0
-    _NEW = ("step_dx.", "aimed_mid", "ares_", "aim_span.", "aim_vis.")
+    _NEW = ("step_dx.", "aimed_mid", "ares_", "aim_span.", "aim_vis.", "loop_extra.")
+
+    def _target_st_shape(sk, p):
+        return _normuon_v_shape(p) if sk == "normuon_v" else p.shape
+
+    def _st_val_fits(sk, sv, p):
+        if not torch.is_tensor(sv) or sv.ndim == 0:
+            return True
+        return sv.shape == _target_st_shape(sk, p)
+
+    def _clone_st(st):
+        return {sk: (sv.detach().clone() if torch.is_tensor(sv) else sv) for sk, sv in st.items()}
+
     carried, built = 0, []
     for oi, (o, s) in enumerate(zip(opt.opts, saved)):
         if not all(set(g) - {"lr_scale"} == set(o.param_groups[0]) - {"lr_scale"} for g in s["param_groups"]):
@@ -752,28 +868,36 @@ def carry_partial(opt, saved, names, saved_names=None):
                 idx_next += 1
                 pg_ids.append(pid)
                 oid = old_map.get(n)
+                if oid is None and clone_loop_from is not None and n.startswith("loop_extra."):
+                    parts = n.split(".", 2)
+                    if len(parts) == 3:
+                        oid = old_map.get(clone_loop_from + parts[2])
                 if oid is not None and oid in s["state"]:
                     st = s["state"][oid]
-                    if any(torch.is_tensor(v) and v.ndim and v.shape != p.shape for v in st.values()):
+                    if any(not _st_val_fits(sk, sv, p) for sk, sv in st.items()):
                         # Allow widening MLP fc/out weights (zero-pad new neurons) or mHC lanes (fresh momentum on mhc_* only)
                         if n.startswith("mhc_") or n == "none":
                             continue
                         if (n in ("vocab", "vocab_in", "vocab_bias") or n.endswith((".fc.weight", ".out.weight"))) and all(
-                            (not torch.is_tensor(v)) or (v.ndim == 0) or (
-                                v.ndim == p.ndim and all(a <= b for a, b in zip(v.shape, p.shape))
-                            ) for v in st.values()
+                            _st_val_fits(sk, sv, p) or (
+                                torch.is_tensor(sv) and sv.ndim == len(_target_st_shape(sk, p))
+                                and all(a <= b for a, b in zip(sv.shape, _target_st_shape(sk, p)))
+                            ) for sk, sv in st.items()
                         ):
                             padded = {}
                             for sk, sv in st.items():
-                                if torch.is_tensor(sv) and sv.ndim and sv.shape != p.shape:
-                                    buf = torch.zeros(p.shape, dtype=sv.dtype, device=sv.device)
+                                if not _st_val_fits(sk, sv, p):
+                                    tgt = _target_st_shape(sk, p)
+                                    buf = torch.zeros(tgt, dtype=sv.dtype, device=sv.device)
                                     buf[tuple(slice(0, m) for m in sv.shape)] = sv
                                     padded[sk] = buf
                                 else:
-                                    padded[sk] = sv
+                                    padded[sk] = sv.detach().clone() if torch.is_tensor(sv) else sv
                             st = padded
                         else:
                             return 0
+                    else:
+                        st = _clone_st(st)
                     new_state[pid] = st
                     carried += 1
             new_pgs.append({**{k: v for k, v in g.items() if k != "params"}, "params": pg_ids})
@@ -813,6 +937,10 @@ def save_swa(model, swa_sum, swa_n, folder, **extra):
     avg = {k: ((swa_sum[k] / swa_n).to(v.dtype) if v.is_floating_point() else v.detach().cpu()) for k, v in sd.items()}
     cfg = asdict(model.c)
     del cfg["id_scale"]
+    cfg["mem_pre_loop"] = True
+    cfg["no_m"] = True
+    cfg["pass_emb"] = True
+    cfg["simple_hc"] = True
     torch.save({"cfg": cfg, "model": {k: v for k, v in avg.items() if k not in ("vocab", "vocab_in", "vocab_bias")}, "swa_n": swa_n, **extra}, folder / "model.pt")
     if model.c.words:
         vdata = {**model.tok.to_dict(), "vectors": avg["vocab"]}
@@ -937,9 +1065,6 @@ def build_parser():
     ap.add_argument("--n-loop", type=int, default=None, help="number of weight-tied loop blocks (default Config.n_loop=2; with --resume may add >= old zero-init residual layers)")
     ap.add_argument("--coda", type=int, default=None, help="new model: coda blocks after the loop (default BASE 1)")
     ap.add_argument("--head", type=int, default=32, help="new model: width of an attention head (a multiple of 8 keeps 16-bit attention fast)")
-    ap.add_argument("--near", action=argparse.BooleanOptionalAction, default=True,
-                    help="from the second stage on a token also reads what the earlier tokens of its own chunk wrote to the memory (no weights; "
-                         "`reads_inside`). --no-near: never. A model that has it keeps it")
     ap.add_argument("--kv-heads", type=int, default=2,
                     help="new model: heads of keys and values shared by the 6 query heads (default 2: 1,400,104 base weights with the other defaults; 3 works "
                          "too; 0 = one for each query head)")
@@ -966,6 +1091,12 @@ def build_parser():
                     help="D320: folded byte/positional-char spelling encoder hidden width added to word ideas (0 = off; 128 = +94,561 base weights)")
     ap.add_argument("--spell-out", action=argparse.BooleanOptionalAction, default=None,
                     help="D320: also project spelling encoder features into output `vocab` (+71,681 base weights at d=dw=384, id_dim=64, spell_dim=128)")
+    ap.add_argument("--spell-slots", type=int, default=None, metavar="S",
+                    help="N649: proportional positional pooling slots in SpellEncoder (1 = legacy global sum; 4 = prefix/early-mid/late-mid/suffix)")
+    ap.add_argument("--sg-pre-norm", action=argparse.BooleanOptionalAction, default=None,
+                    help="N660 Fix 1: apply SplitCondGates mlp_delta before n2 (`n2(x + sg_m)`, residual x untouched) to bound r>=1 |xn|")
+    ap.add_argument("--moe-center-logits", action=argparse.BooleanOptionalAction, default=None,
+                    help="N660 Fix 2: mean-center MoE router logits before sigmoid (`lg - mean(lg)`) to prevent dead top_w saturation")
     ap.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True,
                     help="train in 16-bit floats on a GPU (weights stay 32-bit), the memory's products and top-k included")
     ap.add_argument("--calm-cost", type=float, default=0.02, metavar="NATS",
@@ -990,6 +1121,12 @@ def build_parser():
                          "a task whose answers can be had without its chain then looks learned and gets a third of its share")
     ap.add_argument("--adapt-max", type=float, default=5.0,
                     help="with --adapt: the most a task's weight is multiplied by. A skill that needs two things learned at once does not start at a few turns in a hundred")
+    ap.add_argument("--adapt-streams", action=argparse.BooleanOptionalAction, default=False,
+                    help="dynamically balance top-level Stage-2 stream shares (story/sheet/task) and fact-sheet sub-modes at each --eval-every using inline task & sheet error rates")
+    ap.add_argument("--stream-err-ref", type=float, default=0.20,
+                    help="with --adapt-streams: calibration error rate (default 0.20) where task/sheet keep baseline share; lower errors shed surplus into story")
+    ap.add_argument("--stream-task-floor", type=float, default=None,
+                    help="with --adapt-streams: optional explicit lower floor on task stream share (default: 0.85x base, tightening to >=0.38 / 0.91x base during LR anneal)")
     ap.add_argument("--stories", default=str(HERE / "data" / "tinystories" / "TinyStoriesV2-GPT4-train.txt"),
                     help="text corpus of stories to train on next to the tasks (default: data/tinystories/TinyStoriesV2-GPT4-train.txt); '' = the tasks alone")
     ap.add_argument("--stories-eval", help="held-out stories (default: the corpus path with 'train' replaced by 'valid')")
@@ -1058,23 +1195,8 @@ def build_parser():
     ap.add_argument("--one-back", action=argparse.BooleanOptionalAction, default=True,
                     help="every read of a step's overlays shares one backward (Overlay.one_back via compiled-safe slm::bag_hook): "
                          "eliminates ~20 full 100 MB overlay gradient zero+add passes per step, the same numbers")
-    # The read inside a chunk (Config.near, the second stage), 21 November (a review's T4, build/speedv2/near-VERIFY.md): on unless turned off.
-    ap.add_argument("--near-half", action=argparse.BooleanOptionalAction, default=Overlay.near_half,
-                    help="the overlaps of a chunk's writes with one another found for each with the writes before it, the rest by symmetry "
-                         "(Overlay.near_half): half the pairs, the same numbers to rounding")
-    ap.add_argument("--near-reuse", action=argparse.BooleanOptionalAction, default=Overlay.near_reuse,
-                    help="pass 0 reads its chunk's writes from those overlaps (a token's pass-0 code is the next write's key: "
-                         "Overlay.nearby_first), not found again: the same numbers, their gradients to rounding")
-    ap.add_argument("--back-reuse", action=argparse.BooleanOptionalAction, default=SLM.back_reuse,
-                    help="what the write keys read from the overlay, for the read inside a chunk, taken from each chunk's write (SLM.back_reuse, "
-                         "Overlay.written_back), not read again for every token: the same numbers to rounding")
     ap.add_argument("--triton-overlap", action=argparse.BooleanOptionalAction, default=memory.TRITON,
-                    help="on a GPU with Triton: the pairs of a read inside a chunk summed by Triton kernels the host does not wait for "
-                         "(slm/overlap_kernel.py; memory.TRITON, SLM_TRITON=0 in the environment: off), not by _Pairs: the same numbers to rounding")
-    ap.add_argument("--thin-near-step", action=argparse.BooleanOptionalAction, default=SLM.thin_near_step,
-                    help="with --thin-fed, --triton-overlap and a read inside a chunk: a pass's blocks, the read of the chunk's own writes "
-                         "and the rest of the read compiled as one graph (SLM.quick_thin_near), not two with the read between them: the "
-                         "same numbers to rounding (on since 21 November: N333, D181)")
+                    help="on a GPU with Triton: enable custom Triton kernels (memory.TRITON, SLM_TRITON=0 in the environment: off)")
     ap.add_argument("--compile-rows", action=argparse.BooleanOptionalAction, default=True,
                     help="on a GPU: compile the pass of tokens run by themselves in training (`beyond`, the later passes of a batch of "
                          "stories) for any number of them (SLM.quick_rows; the same numbers to rounding, timed 20 November)")
@@ -1136,10 +1258,6 @@ def build_parser():
                     help="N313 #3: from Stage 2 on, withhold every step of a multi-step chain with chance P (chain runs as long, graded on final answer)")
     ap.add_argument("--self-feed", type=float, metavar="P",
                     help="U2(b): from Stage 2 on, this share of chains read back their own argmax thought/place straight-through")
-    ap.add_argument("--silent-on", type=int, metavar="N",
-                    help="U2(c): allow up to N silent passes past max_loops without saying a thought (training and inference)")
-    ap.add_argument("--silent-explore", type=float, metavar="SHARE",
-                    help="U2(c): with --silent-on, force this share of explored produced task tokens through all N silent passes")
     # U1-H (N334): observable pass-0 entropy exploration + calm-only PonderNet on open text (off unless given).
     ap.add_argument("--ponder-calm", type=float, metavar="BETA",
                     help="U1-H: PonderNet price (nats/pass) on calm/open-text tokens (task halt untouched); default 0.005 when --explore-ent > 0 on a new model, else 0 (off)")
@@ -1183,14 +1301,10 @@ def build_parser():
                     help="v5: span-mean pointer readback over [p0..p1] (+d weights, exact 0.0 identity warm-start)")
     ap.add_argument("--lane-k", type=int, metavar="K",
                     help="v6 xHC sparse-update lanes: 0 = dense update of all lanes-1 private lanes; 0 < K < lanes-1 = top-K sparse write (dense read)")
-    ap.add_argument("--simple-hc", action=argparse.BooleanOptionalAction, default=None,
-                    help="SimpleHC (arXiv:2611.05984): Sinkhorn-free mHC (identity lane persistence + sparse write/read gates, no SxS mixing)")
     ap.add_argument("--pass-attn", type=int, metavar="R",
                     help="v6 Pass-AttnRes: low-rank dim R softmax depth attention over x_pre + last 3 passes (0 = off; 32 = +12,480 weights at d=192)")
     ap.add_argument("--pass-attn-heads", type=int, metavar="H",
-                    help="MHAR (arXiv:2607.27230): H per-subspace depth-attention heads for Pass-AttnRes / Loopback / InfiLoop (+0 weights; default 1)")
-    ap.add_argument("--infiloop", action=argparse.BooleanOptionalAction, default=None,
-                    help="InfiLoop (Oct 2026): O(d) streaming decayed attention residual replacing 4-slot Pass-AttnRes ring (set --pass-attn 0)")
+                    help="MHAR (arXiv:2607.27230): H per-subspace depth-attention heads for Pass-AttnRes / Loopback (+0 weights; default 1)")
     ap.add_argument("--loopback", action=argparse.BooleanOptionalAction, default=None,
                     help="Loopback (arXiv:2611.07226): delta-decoupled Pass-AttnRes over norm(delta) with learned geometric decay + prelude bias")
     ap.add_argument("--chunk", type=int, metavar="C",
@@ -1203,12 +1317,8 @@ def build_parser():
                     help="v10: query-conditioned 8-band log+linear relative-distance bias in `SLM.aims` (+16*d+16 weights, exact 0.0 at init)")
     ap.add_argument("--point-pos-cap", type=float, metavar="C",
                     help="v10: zero-mean + `C * tanh(pb / C)` + re-center on `aim_pos` over valid window (0 = unbounded)")
-    ap.add_argument("--point-rope", type=int, metavar="R",
-                    help="v10: DeepSeek MLA-style decoupled relative RoPE on last R dims of pointer key/query (0 <= R < point, R even)")
     ap.add_argument("--point-pos-drop", type=float, default=0.0, metavar="P",
                     help="v10: training-only stochastic dropout of `aim_pos` bias per query (0.0 at eval)")
-    ap.add_argument("--point-rope-drop", type=float, default=0.0, metavar="P",
-                    help="v10: training-only stochastic dropout of `point_rope` rotated dims per query (0.0 at eval)")
     ap.add_argument("--point-span", action=argparse.BooleanOptionalAction, default=None,
                     help="v11: query-conditioned 8-band log+linear span-length bias on `w - first` in `score[:, 1]` (+8*d+8 weights, exact 0.0 at init)")
     ap.add_argument("--point-span-mono", action=argparse.BooleanOptionalAction, default=None,
@@ -1255,8 +1365,6 @@ def build_parser():
                     help="v18 (D235): number of independent retrospective pointer heads (default 1; 2 x 64 = +55,617 over v17)")
     ap.add_argument("--mem-read-heads", type=int, default=None, metavar="H",
                     help="v19: parallel dM read query heads (default 1; 2 = +q_extra/+o_extra decoupled read head, zero write gate)")
-    ap.add_argument("--mem-pre-loop", action=argparse.BooleanOptionalAction, default=None,
-                    help="D293: move Overlay (dM) read & pass-0 write to entrance of loop[0] and disable within-chunk near (+0 base weights)")
     ap.add_argument("--multi-sweep", action="store_true",
                     help="v19/v26: train sheet `compact_sets` across sweeps in {1 (75%), 2 (12.5%), 4 (12.5%)} (reuses `plan`, +0 weights)")
     ap.add_argument("--set-decay", type=float, default=None, metavar="D",
@@ -1295,14 +1403,10 @@ def build_parser():
                     help="if set, also make loop[:] MoE blocks when --moe-experts > 0 (Inkling-style per-pass re-routing)")
     ap.add_argument("--loop-split-gates", type=int, default=None, metavar="R",
                     help="Inkling-style low-rank split cross-pass conditioning gates (Q, K, V, MLP) on loop passes r >= 1 (0 = off; e.g. 64)")
-    ap.add_argument("--loop-mid-mlp-only", action=argparse.BooleanOptionalAction, default=None,
-                    help="make the middle loop block (loop[n_loop//2], n_loop>=3) MLP-only on passes r >= 1 (full Attn+MoE on pass 0)")
-    ap.add_argument("--loop0-frozen-kv", action=argparse.BooleanOptionalAction, default=None,
-                    help="freeze stopped tokens' loop[0] KV at their last active pass (requires --loop-mid-kv; +0 weights)")
-    ap.add_argument("--loop-deep-experts", type=int, default=None, metavar="K",
-                    help="dedicate K existing routed experts per loop MoE layer to deep passes r >= --loop-deep-from alongside shared expert with learned mixing (0 = off; e.g. 2)")
-    ap.add_argument("--loop-deep-from", type=int, default=None, metavar="R",
-                    help="first 0-based loop pass index using dedicated deep experts when --loop-deep-experts > 0 (default: 8)")
+    ap.add_argument("--loop-regimes", type=int, default=None, metavar="R",
+                    help="MiMiMo expert-tied untied loop pass regimes: 1 = standard tied loop (default), 3 = untied attention/norms/routers for passes 0, 1, 2+ with 100%% tied MoE/FFN experts")
+    ap.add_argument("--no-clone-loop-optim", action="store_true",
+                    help="when growing --loop-regimes on --resume, leave extra-regime optimizer moments cold instead of cloning independent copies from the source regime")
     ap.add_argument("--aux-sample", type=float, default=1.0, metavar="P",
                     help="unbiased subsampling share of pass-0 prompt-auxiliary targets (0 < w <= 0.15) with 1/P weight scaling; retains 100%% of answer/reasoning/prose targets (default: 1.0)")
     ap.add_argument("--sparse-coda", action=argparse.BooleanOptionalAction, default=False,
@@ -1416,29 +1520,20 @@ def main(argv=None, carried=None):
     assert not cfg.point_vis or cfg.point > 0, "--point-vis requires --point > 0"
     assert cfg.point_vis_cap >= 0.0, "--point-vis-cap must be >= 0"
     assert cfg.point_pos_cap >= 0.0 and (not cfg.point_pos_cap or cfg.point_pos or cfg.point_span), "--point-pos-cap >= 0 and requires --point-pos or --point-span"
-    assert cfg.point_rope >= 0 and cfg.point_rope % 2 == 0 and (not cfg.point_rope or cfg.point_rope < cfg.point), "--point-rope must be even and in [0, --point)"
     assert cfg.lex_ent == 0 or (cfg.lex_ent > 0 and cfg.lex_ent % 8 == 0 and ((cfg.lex_ent // 8) & ((cfg.lex_ent // 8) - 1)) == 0), \
         "--lex-ent must be 0 or a positive multiple of 8 with power-of-2 block size (e.g. 1024)"
     assert cfg.lanes >= 1, "--lanes: at least 1"
     assert cfg.lane_k == 0 or (cfg.lanes > 1 and 0 < cfg.lane_k < cfg.lanes - 1), "--lane-k: 0 or in 1..lanes-2"
-    assert not cfg.simple_hc or cfg.lanes > 1, "--simple-hc requires --lanes > 1"
     assert cfg.pass_attn >= 0, "--pass-attn: >= 0"
     assert cfg.pass_attn_heads >= 1 and cfg.d % cfg.pass_attn_heads == 0, "--pass-attn-heads must be >= 1 and divide --d"
-    assert not (cfg.infiloop and cfg.loopback), "--infiloop and --loopback are mutually exclusive"
     assert not cfg.loopback or cfg.pass_attn > 0, "--loopback requires --pass-attn > 0"
     assert not cfg.pass_attn or cfg.pass_attn % cfg.pass_attn_heads == 0, "--pass-attn must be divisible by --pass-attn-heads"
     assert cfg.loop_split_gates >= 0, "--loop-split-gates must be >= 0"
     assert not cfg.moe_loop or cfg.moe_experts > 0, "--moe-loop requires --moe-experts > 0"
-    assert not cfg.loop_mid_mlp_only or cfg.n_loop >= 3, "--loop-mid-mlp-only requires --n-loop >= 3"
-    assert not cfg.loop0_frozen_kv or cfg.loop_mid_kv, "--loop0-frozen-kv requires --loop-mid-kv"
-    assert cfg.loop_deep_experts >= 0, "--loop-deep-experts must be >= 0"
-    if cfg.loop_deep_experts > 0:
-        assert cfg.moe_experts > 0 and cfg.moe_loop, "--loop-deep-experts requires --moe-experts > 0 and --moe-loop"
-        assert cfg.moe_experts - cfg.loop_deep_experts >= cfg.moe_top_k, "--moe-experts - --loop-deep-experts must be >= --moe-top-k"
-        assert cfg.loop_deep_from >= 1, "--loop-deep-from must be >= 1"
     assert 0.0 < a.aux_sample <= 1.0, "--aux-sample must be in (0, 1]"
     assert cfg.spell_dim >= 0, "--spell-dim must be >= 0"
     assert not cfg.spell_out or cfg.spell_dim > 0, "--spell-out requires --spell-dim > 0"
+    assert cfg.spell_slots >= 1, "--spell-slots must be >= 1"
     assert cfg.step_gate >= 0 and cfg.rand_is >= 0 and 0 <= cfg.gate_drop <= 1, "--step-gate, --rand-is: >= 0; --gate-drop in [0, 1]"
     assert not cfg.step_gate_dx or cfg.step_gate > 0, "--step-gate-dx requires --step-gate > 0"
     assert not cfg.point_mid or cfg.point > 0, "--point-mid requires --point > 0"
@@ -1446,13 +1541,11 @@ def main(argv=None, carried=None):
     assert a.swa_from >= 0 and a.swa_every >= 1, "--swa-from >= 0, --swa-every >= 1"
     assert not a.swa_cooldown or a.swa_from or fall > 0, "--swa-cooldown requires --fall > 0 (or give --swa-from STEP)"
     swa_from = a.swa_from or (max(1, a.steps - fall // 2) if a.swa_cooldown else 0)
-    assert 0 <= cfg.step_drop < 1 and 0 <= cfg.whole_drop < 1 and 0 <= cfg.self_feed <= 1 and cfg.silent_on >= 0 and 0 <= cfg.silent_explore <= 1, \
-        "--step-drop, --whole-drop, --self-feed, --silent-explore: shares; --silent-on: passes"
+    assert 0 <= cfg.step_drop < 1 and 0 <= cfg.whole_drop < 1 and 0 <= cfg.self_feed <= 1, \
+        "--step-drop, --whole-drop, --self-feed: shares"
     assert cfg.ponder_calm >= 0 and 0 <= cfg.explore_ent < 1 and 0 <= cfg.explore_rand < 1 and cfg.calm_later >= 0, \
         "--ponder-calm, --calm-later: >= 0; --explore-ent, --explore-rand: shares in [0, 1)"
     assert not ((cfg.explore_ent or cfg.explore_rand) and a.compile == "whole" and dev == "cuda"), "--explore-ent/--explore-rand: not with --compile whole"
-    assert not cfg.silent_explore or cfg.silent_on, "--silent-explore explores the passes --silent-on opens"
-    assert not cfg.silent_on or cfg.max_loops + cfg.silent_on <= cfg.top, "--silent-on: the passes past the eighth have to fit under the cap (--cap)"
     assert not old or old.c.max_loops <= cfg.max_loops
     model = SLM(cfg).to(dev)
     model.tok = tok
@@ -1504,10 +1597,6 @@ def main(argv=None, carried=None):
                 w_new = torch.zeros_like(v)
                 w_new[:S_old] = w_old[:S_old]
                 w_new[S_new:S_new + S_old] = w_old[S_old:2 * S_old]
-                if w_old.shape[0] > 2 * S_old and v.shape[0] > 2 * S_new:
-                    h_old = w_old[2 * S_old:].view(S_old, S_old, -1)
-                    h_new = w_new[2 * S_new:].view(S_new, S_new, -1)
-                    h_new[:S_old, :S_old] = h_old
                 merged[k] = w_new
             elif k == "mhc_gate.bias" and k in state and S_old > 0 and S_new > S_old:
                 b_old = state[k]
@@ -1517,11 +1606,6 @@ def main(argv=None, carried=None):
                 if cfg.lane_k > 0:
                     # Non-destructive sparse xHC warm-start: keep trained old lanes in top-k at step 0 while new lanes wake smoothly
                     b_new[S_new + S_old:2 * S_new] = -2.0
-                if b_old.shape[0] > 2 * S_old and v.shape[0] > 2 * S_new:
-                    hb_new = torch.full((S_new, S_new), -4.0, dtype=v.dtype, device=v.device)
-                    hb_new[:S_old, :S_old] = b_old[2 * S_old:].view(S_old, S_old)
-                    hb_new[S_old:, S_old:] = 2.0 * torch.eye(S_new - S_old, dtype=v.dtype, device=v.device)
-                    b_new[2 * S_new:] = hb_new.flatten()
                 merged[k] = b_new
             elif k in ("ares_q.weight", "ares_k.weight") and k in state and state[k].ndim == 2 and state[k].shape[0] < v.shape[0] and state[k].shape[1] == v.shape[1]:
                 # N569: widen pass_attn per head with exact 0.0 logit parity ((hd_new/hd_old)**0.25 scale, zero-init new k dims)
@@ -1603,12 +1687,29 @@ def main(argv=None, carried=None):
                     for hi_new in range(h_old, h_new):
                         w_new[hi_new * sz_new : hi_new * sz_new + dk0] = state["mem.q.weight"]
                 merged[k] = w_new
-            elif k not in state and cfg.n_loop > old.c.n_loop and k.startswith("loop.") and k.endswith((".proj.weight", ".out.weight")):
-                # Exact 0.0 identity warm-start on added loop blocks (`loop[old.c.n_loop:]`)
+            elif k not in state and cfg.n_loop > old.c.n_loop and (
+                (k.startswith("loop.") and len(k.split(".", 2)) >= 3 and k.split(".", 2)[1].isdigit() and int(k.split(".", 2)[1]) >= old.c.n_loop)
+                or (k.startswith("loop_extra.") and len(k.split(".", 3)) >= 4 and k.split(".", 3)[2].isdigit() and int(k.split(".", 3)[2]) >= old.c.n_loop)
+            ) and k.endswith((".proj.weight", ".out.weight", ".moe.w_out", ".moe.sh_out.weight")):
+                # Exact 0.0 identity warm-start on added loop blocks (`[old.c.n_loop:]`) across all regimes & dense/MoE outputs
                 merged[k] = torch.zeros_like(v)
             else:
                 merged[k] = v
+        if cfg.loop_regimes > old.c.loop_regimes:
+            # Warm-start clone newly added untied loop regimes from last existing regime (after new loop blocks are zero-init)
+            src_prefix = "loop." if old.c.loop_regimes <= 1 else f"loop_extra.{old.c.loop_regimes - 2}."
+            first_new_ri = max(0, old.c.loop_regimes - 1)
+            for k in list(merged):
+                if k not in state and k.startswith("loop_extra."):
+                    parts = k.split(".", 2)
+                    if len(parts) == 3 and parts[1].isdigit() and int(parts[1]) >= first_new_ri:
+                        src_k = src_prefix + parts[2]
+                        if src_k in merged and merged[src_k].shape == merged[k].shape:
+                            merged[k] = merged[src_k].clone()
         model.load_state_dict(merged)
+        if cfg.loop_regimes > old.c.loop_regimes:
+            le_w = sum(p.numel() for n, p in model.named_parameters() if n.startswith("loop_extra."))
+            print(f"MiMiMo loop_regimes warm-start cloned {old.c.loop_regimes} -> {cfg.loop_regimes} (exact step-0 parity; +{le_w:,} base weights, total {model.n_params():,})", flush=True)
         if cfg.n_loop > old.c.n_loop:
             print(f"added {cfg.n_loop - old.c.n_loop} loop block(s) with exact 0.0 residual warm-start (n_loop {old.c.n_loop} -> {cfg.n_loop}; {model.n_params():,} base weights)", flush=True)
         if widened:
@@ -1631,15 +1732,22 @@ def main(argv=None, carried=None):
             model.emb.weight[THINK].copy_(vec * (target_norm / vec.norm().clamp(min=1e-6)))
         print(f"hybrid-think: initialized emb.weight[THINK={THINK}] to protocol norm {model.emb.weight[THINK].norm().item():.3f}", flush=True)
     if carried is not None:  # (`--then`): the carried model, as the one just built: the same weights, the same settings
-        assert old and all(torch.equal(v, carried.state_dict()[k]) for k, v in old.state_dict().items()), "--then: --resume must be the run's own last checkpoint"
-        carried.load_state_dict(model.state_dict())
-        carried.c, carried.tok, model = model.c, tok, carried
+        carried_sd = carried.state_dict()
+        old_sd = old.state_dict() if old else {}
+        assert old and set(old_sd) == set(carried_sd) and all(torch.equal(v.detach().cpu(), carried_sd[k].detach().cpu()) for k, v in old_sd.items()), "--then: --resume must be the run's own last checkpoint"
+        new_sd = model.state_dict()
+        if set(carried_sd) == set(new_sd) and all(carried_sd[k].shape == new_sd[k].shape for k in new_sd):
+            carried.load_state_dict(new_sd)
+            carried.c, carried.tok, model = model.c, tok, carried
+        else:
+            print("  --then: model topology changed; using newly constructed model instead of carried instance", flush=True)
+            del carried
     configure_model(model, a, dev)
     from slm import fastpaths
     if dev == "cuda":
         print(fastpaths.describe_config(model), flush=True)
     fp_logged = set()
-    if a.mlp is None and a.loop_mlp is None and a.coda_mlp is None and a.n_pre is None and a.n_loop is None and a.coda is None and a.d is None and a.n_head is None and a.coda_n_head is None and a.coda_kv_heads is None and not a.d_out:
+    if a.mlp is None and a.loop_mlp is None and a.coda_mlp is None and a.n_pre is None and a.n_loop is None and a.coda is None and a.d is None and a.n_head is None and a.coda_n_head is None and a.coda_kv_heads is None and not a.d_out and a.loop_regimes is None:
         assert model.n_params() <= 1_500_000, model.n_params()  # default architecture guard (design-192: 1,400,104; explicit --mlp/--loop-mlp/--coda-mlp/--n-loop/--d may scale wider)
     print(f"{model.n_params():,} base weights, {len(tok):,} word tokens, on {dev}")
     if cfg.anchor:
@@ -1647,9 +1755,8 @@ def main(argv=None, carried=None):
     if cfg.lanes > 1:
         mhc_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("mhc_"))
         print(f"N325: mHC {cfg.lanes} loop lanes ({cfg.lanes - 1} private scratchpad lanes, +{mhc_n:,} weights)", flush=True)
-    if cfg.step_drop or cfg.whole_drop or cfg.self_feed or cfg.silent_on or cfg.silent_explore:
-        print(f"U2 (Stage 2+): step_drop={cfg.step_drop:g} whole_drop={cfg.whole_drop:g} self_feed={cfg.self_feed:g} "
-              f"silent_on={cfg.silent_on} silent_explore={cfg.silent_explore:g}", flush=True)
+    if cfg.step_drop or cfg.whole_drop or cfg.self_feed:
+        print(f"U2 (Stage 2+): step_drop={cfg.step_drop:g} whole_drop={cfg.whole_drop:g} self_feed={cfg.self_feed:g}", flush=True)
     if cfg.ponder_calm or cfg.explore_ent or cfg.explore_rand or cfg.pass0_full or cfg.calm_later:
         p0s = ("off", "stories", "calm")[cfg.pass0_full]
         print(f"U1-H (open text): ponder_calm={cfg.ponder_calm:g} explore_ent={cfg.explore_ent:g} explore_rand={cfg.explore_rand:g} pass0_full={p0s} calm_later={cfg.calm_later:g}", flush=True)
@@ -1662,24 +1769,21 @@ def main(argv=None, carried=None):
         print(f"v4/delib: step_gate_dx={cfg.step_gate_dx} calm_focus={cfg.calm_focus} rand_is={cfg.rand_is:g} gate_drop={cfg.gate_drop:g} (+{d_n:,} weights)", flush=True)
     if cfg.point_mid:
         print(f"v5/reasoning: point_mid=True (+{cfg.d} weights)", flush=True)
-    if cfg.mem_pre_loop:
-        print("D293: mem_pre_loop=True (Overlay dM read & pass-0 write at entrance of loop[0], near=False, +0 weights)", flush=True)
-    if cfg.lane_k or cfg.pass_attn or cfg.infiloop or cfg.simple_hc or cfg.point_ctx or cfg.aim_mlp:
-        a_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("ares_", "infiloop_", "lb_")))
+    if cfg.lane_k or cfg.pass_attn or cfg.lanes > 1 or cfg.point_ctx or cfg.aim_mlp:
+        a_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("ares_", "lb_")))
         c_n = sum(p.numel() for n, p in model.named_parameters() if n == "aimed_ctx")
         m_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("aim_up.", "aim_down.")))
         res_tags = []
-        if cfg.simple_hc: res_tags.append("SimpleHC")
-        if cfg.infiloop: res_tags.append(f"InfiLoop(H={cfg.pass_attn_heads})")
-        elif cfg.loopback: res_tags.append(f"Loopback(H={cfg.pass_attn_heads})")
+        if cfg.lanes > 1: res_tags.append("SimpleHC")
+        if cfg.loopback: res_tags.append(f"Loopback(H={cfg.pass_attn_heads})")
         elif cfg.pass_attn_heads > 1: res_tags.append(f"MHAR(H={cfg.pass_attn_heads})")
         r_str = (" [" + "+".join(res_tags) + "]") if res_tags else ""
         print(f"v6/v7/v8/arch: chunk={cfg.chunk} lanes={cfg.lanes} lane_k={cfg.lane_k} pass_attn={cfg.pass_attn} point_ctx={cfg.point_ctx} aim_mlp={cfg.aim_mlp}{r_str} (+{a_n:,} ares/res, +{c_n:,} ctx, +{m_n:,} aim_mlp weights)", flush=True)
     if cfg.explore_ent > 0 or cfg.explore_rand > 0 or a.hard_passes != SLM.HARD_PASSES:
         print(f"U1-H hard_passes={a.hard_passes} (open-text forced passes 1..{a.hard_passes}, +0 base weights)", flush=True)
-    if cfg.point_pos or cfg.point_rope or cfg.point_span:
+    if cfg.point_pos or cfg.point_span:
         pp_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith(("aim_pos.", "aim_span.")))
-        print(f"v10/v11/v13/point: point={cfg.point} rope={cfg.point_rope} (nope={cfg.point - cfg.point_rope}) pos={cfg.point_pos} span={cfg.point_span} span_mono={cfg.point_span_mono} cap={cfg.point_pos_cap:g} pos_drop={a.point_pos_drop:g} rope_drop={a.point_rope_drop:g} (+{pp_n:,} pos/span weights)", flush=True)
+        print(f"v10/v11/v13/point: point={cfg.point} pos={cfg.point_pos} span={cfg.point_span} span_mono={cfg.point_span_mono} cap={cfg.point_pos_cap:g} pos_drop={a.point_pos_drop:g} (+{pp_n:,} pos/span weights)", flush=True)
     if cfg.point_vis:
         vis_n = sum(p.numel() for n, p in model.named_parameters() if n.startswith("aim_vis."))
         print(f"v23/point_vis: point_vis=True cap={cfg.point_vis_cap:g} (+{vis_n:,} aim_vis weights, 2-ch signed [v_prev, v_hist])", flush=True)
@@ -1699,7 +1803,7 @@ def main(argv=None, carried=None):
         print(f"long-ctx/decay: expand={cfg.expand} lex_ent={cfg.lex_ent} set_decay={cfg.set_decay:g} mem_decay={cfg.mem_decay:g} lex_decay={cfg.lex_decay:g} story_max={a.story_max} (+0 base weights)", flush=True)
     if a.multi_sweep:
         print("v19/v26 multi_sweep: compact_sets training across sweeps in {1 (75%), 2 (12.5%), 4 (12.5%)} (+0 weights)", flush=True)
-    assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.task_zloss and (a.task_zloss_s1 is None or a.task_zloss_s1 >= 0.0) and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0 and 0.0 <= a.point_pos_drop < 1.0 and 0.0 <= a.point_rope_drop < 1.0, "--task-ls, --point-ls, --aim-drop, --point-pos-drop, --point-rope-drop must be in [0, 1) and --task-zloss/--task-zloss-s1 >= 0"
+    assert 0.0 <= a.task_ls < 1.0 and 0.0 <= a.task_zloss and (a.task_zloss_s1 is None or a.task_zloss_s1 >= 0.0) and 0.0 <= a.point_ls < 1.0 and 0.0 <= a.aim_drop < 1.0 and 0.0 <= a.point_pos_drop < 1.0, "--task-ls, --point-ls, --aim-drop, --point-pos-drop must be in [0, 1) and --task-zloss/--task-zloss-s1 >= 0"
     if a.task_ls or a.task_zloss or a.task_zloss_s1 or a.point_ls or a.aim_drop:
         zs1 = f" task_zloss_s1={a.task_zloss_s1:g}" if a.task_zloss_s1 is not None else ""
         print(f"v9/v12/v16 reg: task_ls={a.task_ls:g} task_zloss={a.task_zloss:g}{zs1} point_ls={a.point_ls:g} aim_drop={a.aim_drop:g} (0 extra weights, 0 on open text)", flush=True)
@@ -1712,7 +1816,9 @@ def main(argv=None, carried=None):
               f"{float(model.id_scale):.4g}", flush=True)
     if cfg.spell_dim:
         sp_w = sum(p.numel() for p in model.spell.parameters())
-        print(f"D320 spell_proj: spell_dim={cfg.spell_dim} spell_out={cfg.spell_out} (+{sp_w:,} base weights, 0 decode overhead)", flush=True)
+        print(f"D320/N649 spell_proj: spell_dim={cfg.spell_dim} spell_out={cfg.spell_out} spell_slots={cfg.spell_slots} (+{sp_w:,} base weights, 0 decode overhead)", flush=True)
+    if cfg.sg_pre_norm or cfg.moe_center_logits:
+        print(f"N660 MoE stability: sg_pre_norm={cfg.sg_pre_norm} moe_center_logits={cfg.moe_center_logits} (+0 base weights)", flush=True)
     if a.swap:  # swap training (slm/swap.py): no weights; the fresh rows are made for each batch and gone after its loss
         lo, hi = map(float, a.swap_a.split(","))
         assert cfg.words and cfg.small_emb, "--swap: every table the model reads has to go through SLM.vectors (a word list and small_emb)"
@@ -1729,7 +1835,7 @@ def main(argv=None, carried=None):
         print(f"swap training: {a.swap} fresh rows a batch, a in [{lo}, {hi}], " + ("the words asked for first" if a.swap_asked else "--no-swap-asked"), flush=True)
 
     opt, opt_names, lr_adam, wd_muon = build_optimizer(model, a, dev)
-    if a.normuon or a.doc_mask or cfg.block_attn_res or cfg.moe_experts or cfg.loop_split_gates:
+    if a.normuon or a.doc_mask or cfg.block_attn_res or cfg.moe_experts or cfg.loop_split_gates or cfg.loop_regimes > 1:
         ptb = []
         if a.normuon:
             ptb.append(f"NorMuon(b2={a.normuon_beta2:g}, +0w)")
@@ -1739,20 +1845,18 @@ def main(argv=None, carried=None):
             ar_w = sum(p.numel() for n, p in model.named_parameters() if n in ("pre_ar_q", "coda_ar_q"))
             ptb.append(f"BlockAttnRes(+{ar_w:,}w)")
         if cfg.moe_experts:
-            moe_n = sum(1 for b in (*model.pre, *model.loop, *(model.coda if cfg.coda else ())) if b.moe is not None)
+            moe_n = sum(1 for b in (*model.pre, *model.loop, *(model.coda if cfg.coda else ())) if b.moe is not None and b.moe._tied_src is None)
             moe_w = sum(p.numel() for n, p in model.named_parameters() if ".moe." in n)
             act_w = cfg.moe_shared + cfg.moe_top_k * cfg.moe_dim
             tot_w = cfg.moe_shared + cfg.moe_experts * cfg.moe_dim
-            ptb.append(f"MoE({moe_n}blks{'+loop' if cfg.moe_loop else ''}, sh={cfg.moe_shared}+{cfg.moe_experts}x{cfg.moe_dim}@top{cfg.moe_top_k} [act={act_w}/tot={tot_w}], {moe_w:,}w, bias_r={a.moe_bias_rate:g})")
+            ltag = f"+loop[{cfg.loop_regimes}reg]" if (cfg.moe_loop and cfg.loop_regimes > 1) else ("+loop" if cfg.moe_loop else "")
+            ptb.append(f"MoE({moe_n}blks{ltag}, sh={cfg.moe_shared}+{cfg.moe_experts}x{cfg.moe_dim}@top{cfg.moe_top_k} [act={act_w}/tot={tot_w}], {moe_w:,}w, bias_r={a.moe_bias_rate:g})")
+        if cfg.loop_regimes > 1:
+            lr_w = sum(p.numel() for n, p in model.named_parameters() if n.startswith("loop_extra."))
+            ptb.append(f"LoopRegimes(R={cfg.loop_regimes}, +{lr_w:,}w)")
         if cfg.loop_split_gates:
             sg_w = sum(p.numel() for n, p in model.named_parameters() if ".sg." in n)
             ptb.append(f"SplitGates(r={cfg.loop_split_gates}, +{sg_w:,}w)")
-        if cfg.loop_mid_mlp_only:
-            ptb.append(f"LoopMidMLPOnly(loop[{cfg.n_loop // 2}] r>=1)")
-        if cfg.loop0_frozen_kv:
-            ptb.append("Loop0FrozenKV(loop[0] r>=1, +0w)")
-        if cfg.loop_deep_experts:
-            ptb.append(f"LoopDeepMoE({cfg.moe_experts - cfg.loop_deep_experts}gen+{cfg.loop_deep_experts}deep@r>={cfg.loop_deep_from}, +0w)")
         if a.aux_sample < 1.0 or a.sparse_coda:
             ptb.append(f"SparseAux(p={a.aux_sample:g}, sparse_coda={a.sparse_coda})")
         print("ptb upgrades: " + " | ".join(ptb), flush=True)
@@ -1778,9 +1882,18 @@ def main(argv=None, carried=None):
                         sub.state.pop(p, None)
                 print("v13: reset aim_span weights & optimizer state for Fourier -> monotonic span basis switch", flush=True)
             restored = True
-        elif saved is not None and saved["step"] == at and carry_partial(opt, saved["opt"], opt_names, saved.get("opt_names")):
-            restored = partial = True
-            print(f"partially carried existing optimizer state from {kept} (step {at}; fresh momentum for new params only)", flush=True)
+        elif saved is not None and saved["step"] == at:
+            clone_loop_from = (
+                ("loop." if old.c.loop_regimes <= 1 else f"loop_extra.{old.c.loop_regimes - 2}.")
+                if (old and cfg.loop_regimes > old.c.loop_regimes and not a.no_clone_loop_optim)
+                else None
+            )
+            if carry_partial(opt, saved["opt"], opt_names, saved.get("opt_names"), clone_loop_from=clone_loop_from):
+                restored = partial = True
+                if clone_loop_from is not None:
+                    print(f"partially carried existing optimizer state from {kept} (step {at}; cloned independent moments from {clone_loop_from} into loop_extra.*)", flush=True)
+                else:
+                    print(f"partially carried existing optimizer state from {kept} (step {at}; fresh momentum for new params only)", flush=True)
         if a.init_think and restored:
             st_emb = opt.opts[0].state.get(model.emb.weight)
             if st_emb:
@@ -1923,9 +2036,22 @@ def main(argv=None, carried=None):
     # The batches of the steps from --start-step + 1 on, each drawn by the seed and its micro-step (`Batches`, 21 November)
     batches = loader(a.seed, a.batch_tokens, a.lens, cfg.chunk, tok, a.workers, stories, a.p_story, boost, scan, start=a.start_step * grad_accum,
                      mix_chat=a.mix_chat, wiki_sheets=wiki_sheets, p_sheet=a.p_sheet, p_oov_task=p_oov_task, story_max=a.story_max,
-                     think_story=a.think_story, doc_mask=a.doc_mask)
+                     think_story=a.think_story, doc_mask=a.doc_mask, adapt_streams=a.adapt_streams)
     data = batches.dataset  # (what the workers read: shared memory, or set here before they start)
     mix, errors = data.mix.clone(), None  # the mix the run was given, and each task's error rate so far
+    base_stream_p, base_sheet_mix = data.stream_p.clone(), data.sheet_mix.clone()
+    stream_err = sheet_err = None
+    held_sheets = None
+    _tf_note = f", task_floor={a.stream_task_floor:g}" if a.stream_task_floor is not None else ""
+    if a.adapt_streams and a.p_sheet > 0.0:
+        sh_len = max(512, cfg.chunk)
+        held_sheets = fixed_sheets(8, sh_len, cfg.chunk, tok, wiki_sheets)
+        print(f"dynamic stream balancing (--adapt-streams, err_ref={a.stream_err_ref:g}{_tf_note}): "
+              f"base story/sheet/task = {100*base_stream_p[0]:.1f}%/{100*base_stream_p[1]:.1f}%/{100*base_stream_p[2]:.1f}% | "
+              f"sheet_eval: {len(held_sheets)} modes x 8 @ {sh_len}", flush=True)
+    elif a.adapt_streams:
+        print(f"dynamic stream balancing (--adapt-streams, err_ref={a.stream_err_ref:g}{_tf_note}, no sheet stream): "
+              f"base story/task = {100*base_stream_p[0]:.1f}%/{100*base_stream_p[2]:.1f}%", flush=True)
     if a.flex and a.reach and cfg.cap > cfg.max_loops and has_first:
         # The first stage's chains are kept whole up to the second stage's reach, its problems drawn by REACH as before (19 November).
         # Only the workers read it, as they read the reach: every conversation of the evaluation above was made without it, and from the
@@ -1936,8 +2062,8 @@ def main(argv=None, carried=None):
         data.stage2 = (0 if second else second_at * grad_accum, a.reach)  # the batches of the steps after it have the second stage's chains
         if second:
             held_out = held_long
-    if a.adapt:
-        data.every = a.eval_every * grad_accum  # a batch is drawn with the mix of the evaluation before its step
+    if (a.adapt or a.adapt_streams) and a.eval_every > 0:
+        data.every = a.eval_every * grad_accum  # a batch is drawn with the mix/stream shares of the evaluation before its step
     # A run carried on (--start-step) takes up the run that did not stop: the mix and error rates its last evaluation left, and the
     # state of the trainer's random generators (with the batches, drawn by their steps, and the optimizer above). `exact`: why not.
     exact = why_mix = None
@@ -1965,34 +2091,101 @@ def main(argv=None, carried=None):
             elif nm in V2_NAMES:
                 s2_min[i] = 1.00 * mix[i]
         data.stage2_min = s2_min
-    if a.adapt and old:
+    if (a.adapt or a.adapt_streams) and old:
         why_mix = mix_fits(saved, mix, a.adapt_by) if a.start_step and exact is None else None
-        if a.start_step and exact is None and why_mix is None:
-            errors = saved["errors"]
-            data.mix.copy_(saved["mix"])
-        else:  # a trained model's mix is set before the first step, not at the first evaluation
-            model.eval()
-            init_score = teacher_forced(model, held_out if held_out is not None else held_long, chains=a.adapt_by == "chains")[0]
-            init_adapt = adapt_extra if adapt_extra is not None else adapt_extra_long
-            if init_adapt is not None:
-                init_extra = teacher_forced_many(
-                    model, init_adapt,
-                    [dict(chains=a.adapt_by == "chains", after_think=a.adapt_by == "answers")],
-                )[0][0]
-                init_score = _merge_adapt_score(init_score, init_extra)
-            errors, times = remix(init_score, hi=a.adapt_max, base_weights=mix)
-            model.train()
-            data.mix.copy_(mix * times)
+        init_score = None
+        if a.adapt:
+            if a.start_step and exact is None and why_mix is None:
+                errors = saved["errors"]
+                data.mix.copy_(saved["mix"])
+            else:  # a trained model's mix is set before the first step, not at the first evaluation
+                model.eval()
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
+                    init_score = teacher_forced(model, held_out if held_out is not None else held_long, chains=a.adapt_by == "chains")[0]
+                    init_adapt = adapt_extra if adapt_extra is not None else adapt_extra_long
+                    if init_adapt is not None:
+                        init_extra = teacher_forced_many(
+                            model, init_adapt,
+                            [dict(chains=a.adapt_by == "chains", after_think=a.adapt_by == "answers")],
+                        )[0][0]
+                        init_score = _merge_adapt_score(init_score, init_extra)
+                errors, times = remix(init_score, hi=a.adapt_max, base_weights=mix)
+                model.train()
+                data.mix.copy_(mix * times)
+        if a.adapt_streams:
+            if (a.start_step and exact is None and saved is not None and "stream_p" in saved
+                    and saved.get("base_stream_p") is not None and torch.allclose(saved["base_stream_p"], base_stream_p)):
+                data.stream_p.copy_(saved["stream_p"])
+                stream_err = saved.get("stream_err")
+                if "sheet_mix" in saved and saved["sheet_mix"].shape == base_sheet_mix.shape:
+                    data.sheet_mix.copy_(saved["sheet_mix"])
+                    sheet_err = saved.get("sheet_err")
+            else:
+                model.eval()
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
+                    if init_score is None:
+                        init_score = teacher_forced(model, held_out if held_out is not None else held_long, chains=a.adapt_by == "chains")[0]
+                        init_adapt = adapt_extra if adapt_extra is not None else adapt_extra_long
+                        if init_adapt is not None:
+                            init_extra = teacher_forced_many(
+                                model, init_adapt,
+                                [dict(chains=a.adapt_by == "chains", after_think=a.adapt_by == "answers")],
+                            )[0][0]
+                            init_score = _merge_adapt_score(init_score, init_extra)
+                    init_sh_scores = score_sheets(model, held_sheets) if held_sheets else {}
+                model.train()
+                tk_e0 = task_weighted_err(init_score, mix)
+                sh_e0 = 0.0
+                if held_sheets:
+                    sheet_err, sh_mult, sh_e0 = remix_sheet(init_sh_scores, base_sheet_mix)
+                    data.sheet_mix.copy_(base_sheet_mix * sh_mult)
+                in_anneal0 = bool(fall > 0 and a.start_step >= a.steps - fall)
+                stream_err, new_sp = remix_streams(tk_e0, sh_e0, base_stream_p, err_ref=a.stream_err_ref,
+                                                   task_floor=a.stream_task_floor, anneal=in_anneal0)
+                data.stream_p.copy_(new_sp)
+                print(f"  init streams (task_err={tk_e0:.1%}, sheet_err={sh_e0:.1%}{', anneal' if in_anneal0 else ''}): "
+                      f"story {100*new_sp[0]:.1f}% / sheet {100*new_sp[1]:.1f}% / task {100*new_sp[2]:.1f}%", flush=True)
     swa_sum, swa_n = None, 0
     if swa_from:
+        swa_note = ""
         if a.start_step and exact is None and saved is not None and "swa" in saved:
             sw = saved["swa"]
             sd = model.state_dict()
-            if (sw.get("from") == swa_from and sw.get("every") == a.swa_every and sw.get("n", 0) > 0
-                    and all(k in sw["sum"] and sw["sum"][k].shape == v.shape for k, v in sd.items() if v.is_floating_point())):
-                swa_sum, swa_n = {k: v.float().clone() for k, v in sw["sum"].items()}, int(sw["n"])
-        print(f"SWA: averaging every {a.swa_every} steps from step {swa_from} -> {out / 'swa'}"
-              + (f" (carried {swa_n} snapshots)" if swa_n else ""), flush=True)
+            if sw.get("from") == swa_from and sw.get("every") == a.swa_every and sw.get("n", 0) > 0:
+                if all(k in sw["sum"] and sw["sum"][k].shape == v.shape for k, v in sd.items() if v.is_floating_point()):
+                    swa_sum, swa_n = {k: v.float().clone() for k, v in sw["sum"].items()}, int(sw["n"])
+                    swa_note = f" (carried {swa_n} snapshots)"
+                elif old and cfg.loop_regimes > old.c.loop_regimes:
+                    src_prefix = "loop." if old.c.loop_regimes <= 1 else f"loop_extra.{old.c.loop_regimes - 2}."
+                    first_new_ri = max(0, old.c.loop_regimes - 1)
+                    mig = {}
+                    ok_mig = True
+                    for k, v in sd.items():
+                        if not v.is_floating_point():
+                            continue
+                        if k in sw["sum"] and sw["sum"][k].shape == v.shape:
+                            mig[k] = sw["sum"][k].float().clone()
+                        elif k.startswith("loop_extra."):
+                            parts = k.split(".", 2)
+                            src_k = src_prefix + parts[2] if (len(parts) == 3 and parts[1].isdigit() and int(parts[1]) >= first_new_ri) else None
+                            if src_k is not None and src_k in sw["sum"] and sw["sum"][src_k].shape == v.shape:
+                                mig[k] = sw["sum"][src_k].float().clone()
+                            else:
+                                ok_mig = False
+                                break
+                        else:
+                            ok_mig = False
+                            break
+                    if ok_mig:
+                        swa_sum, swa_n = mig, int(sw["n"])
+                        swa_note = f" (carried {swa_n} snapshots, migrated loop_extra)"
+                    else:
+                        swa_sum, swa_n = None, 0
+                        swa_note = " (topology changed; restarting SWA accumulator)"
+                else:
+                    swa_sum, swa_n = None, 0
+                    swa_note = " (topology changed; restarting SWA accumulator)"
+        print(f"SWA: averaging every {a.swa_every} steps from step {swa_from} -> {out / 'swa'}{swa_note}", flush=True)
     it = iter(batches)  # (the loader's start draws a number from the CPU's generator: before the state below is put back)
     try:
         if a.start_step:
@@ -2008,8 +2201,7 @@ def main(argv=None, carried=None):
                   else f"the batches of the run that did not stop, but not its other draws: {exact}"), flush=True)
         for step in range(a.start_step + 1, last + 1):
             if not second and step > second_at:
-                second, had = True, model.c.near
-                model.c.near = reads_inside(a.near, cfg.expand, second, had)  # (read by `forward` at every call: nothing is built for it)
+                second = True
                 had_lex = model._lex_active
                 if cfg.lex_ent and not had_lex:
                     model._lex_active = True
@@ -2019,7 +2211,6 @@ def main(argv=None, carried=None):
                         adapt_extra = adapt_extra_long
                 print(f"step {step}: the second stage." + f" Chains of thought of up to {a.reach} steps from here on, "
                       f"and the evaluation is of conversations that have them." * bool(a.reach)
-                      + " A token reads what its own chunk has written from here on." * (model.c.near and not had)
                       + " LexEnt overlay active from here on." * (cfg.lex_ent and not had_lex), flush=True)
             # the warm-up, or the ease back in of a run carried on without its optimizer's state (above)
             ramp = min(1.0, (step - a.start_step) / ease) if ease else min(1.0, step / warm) if warm else 1.0
@@ -2031,6 +2222,7 @@ def main(argv=None, carried=None):
             fresh = not tune  # a run carried on keeps its curriculum; a new run on old weights (a fine-tune, carried on or not) has none
             p_seq = curriculum(step, second_at, a.p_seq) if fresh else a.p_seq
             opt.zero_grad(set_to_none=True)
+            model.reset_regime_usage()
             step_stats = [] if (grad_accum > 1 and step % 100 == 0) else None
             for micro in range(grad_accum):
                 mstep = (step - 1) * grad_accum + micro + 1
@@ -2098,7 +2290,7 @@ def main(argv=None, carried=None):
                                              points=points if cfg.point else None, point_rows=rows, point_weight=a.point_weight, calm=calm,
                                              regret=a.halt_regret, rest=rest, far=far, loads=held, calm_cost=a.calm_cost, fed_rows=feeding, read_cost=a.read_cost,
                                              task_ls=a.task_ls, task_zloss=(a.task_zloss if (second or a.task_zloss_s1 is None) else a.task_zloss_s1), point_ls=a.point_ls, aim_drop=a.aim_drop,
-                                             point_pos_drop=a.point_pos_drop, point_rope_drop=a.point_rope_drop, no_says=no_says, doc_id=doc_id,
+                                             point_pos_drop=a.point_pos_drop, no_says=no_says, doc_id=doc_id,
                                              retro_write_cost=a.retro_write_cost, retro_write_target=a.retro_write_target,
                                              aux_sample=a.aux_sample, sparse_coda=a.sparse_coda,
                                              **({"step_drop": model.c.step_drop, "whole_drop": model.c.whole_drop, "self_feed": model.c.self_feed}
@@ -2114,7 +2306,7 @@ def main(argv=None, carried=None):
                     step_stats.append(stats)
             if step_stats:
                 mean_k = ("tok", "halt", "says", "write", "retro_write", "reads")
-                sum_k = ("silent", "silent_pushed", "silent_run", "u1_ent", "u1_rand", "u1_open")
+                sum_k = ("u1_ent", "u1_rand", "u1_open")
                 merged = {}
                 for k in mean_k:
                     vs = [s[k] for s in step_stats if k in s]
@@ -2125,6 +2317,7 @@ def main(argv=None, carried=None):
                     if vs:
                         merged[k] = sum(vs)
                 stats = merged
+            model.clear_unused_regime_grads()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             if cfg.moe_experts:
@@ -2149,8 +2342,6 @@ def main(argv=None, carried=None):
                       + (f"reads {stats['reads']:.3f}  " if "reads" in stats else "")
                       + f"{seen / (now - t0) / 1e3:.0f}k tok/s, {(seen - lap[1]) / (now - lap[0]) / 1e3:.0f}k over the last 100"
                       + (f", peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GB" if dev == "cuda" else "")
-                      + (f"  | silent: {int(stats['silent'])} asked, {int(stats['silent_pushed'])} pushed, {int(stats['silent_run'])} run"
-                         if "silent" in stats else "")
                       + (f"  | u1: {int(stats['u1_ent'])} ent, {int(stats['u1_rand'])} rand, {int(stats['u1_open'])} open"
                          if "u1_ent" in stats else ""), flush=True)
                 lap = (now, seen)
@@ -2164,21 +2355,23 @@ def main(argv=None, carried=None):
                 # The five columns in one call: the sets written once a batch, the turns with their chains counted from the pass that
                 # scores them without (the same numbers as a call a column; 19 November, build/es1)
                 chains = a.adapt and a.adapt_by == "chains"
-                got = teacher_forced_many(model, held_out, [dict(), dict(overlay=False), dict(thr=ONE_LOOP), dict(thr=ALL_LOOPS)] + [dict(chains=True)] * chains)
-                (score, loops), blind, one, full = got[0], *(grouped(r[0]) for r in got[1:4])
-                strict = got[4][0] if chains else score  # what the mix goes by
-                ex_strict = ex_ans = None
-                if adapt_extra is not None:
-                    ex_cols = [dict(chains=chains), dict(after_think=True)]
-                    ex_got = teacher_forced_many(model, adapt_extra, ex_cols)
-                    ex_strict, ex_ans = ex_got[0][0], ex_got[1][0]
-                new = grouped(teacher_forced(model, unseen)[0]) if unseen else None
-                if stories:
-                    nats, n = text_loss(model, held_stories)
-                    print(f"  eval stories: {nats / n:.3f} nats/token, {nats / story_chars / math.log(2):.3f} bits/character", flush=True)
-                if held_sets:
-                    print("  eval held-out bits/character: " + "  ".join(f"{name} {text_loss(model, d)[0] / c / math.log(2):.3f}"
-                                                                        for name, d, c in held_sets), flush=True)
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16 and dev == "cuda"):
+                    got = teacher_forced_many(model, held_out, [dict(), dict(overlay=False), dict(thr=ONE_LOOP), dict(thr=ALL_LOOPS)] + [dict(chains=True)] * chains)
+                    (score, loops), blind, one, full = got[0], *(grouped(r[0]) for r in got[1:4])
+                    strict = got[4][0] if chains else score  # what the mix goes by
+                    ex_strict = ex_ans = None
+                    if adapt_extra is not None:
+                        ex_cols = [dict(chains=chains), dict(after_think=True)]
+                        ex_got = teacher_forced_many(model, adapt_extra, ex_cols)
+                        ex_strict, ex_ans = ex_got[0][0], ex_got[1][0]
+                    new = grouped(teacher_forced(model, unseen)[0]) if unseen else None
+                    sh_scores = score_sheets(model, held_sheets) if held_sheets else None
+                    if stories:
+                        nats, n = text_loss(model, held_stories)
+                        print(f"  eval stories: {nats / n:.3f} nats/token, {nats / story_chars / math.log(2):.3f} bits/character", flush=True)
+                    if held_sets:
+                        print("  eval held-out bits/character: " + "  ".join(f"{name} {text_loss(model, d)[0] / c / math.log(2):.3f}"
+                                                                            for name, d, c in held_sets), flush=True)
                 model.train()
                 set_rng_state(drawn, dev)
                 print("  eval turns correct: " + "  ".join(f"{k} {v:.1%}" for k, v in grouped(score).items())
@@ -2195,19 +2388,45 @@ def main(argv=None, carried=None):
                           + (f"  [{v2_bits}]" if v2_bits else ""), flush=True)
                 # The mix moves at the evaluations every --eval-every steps alone: one at a --stop-at between them leaves it, so that a
                 # run carried on from there is given what the run that did not stop had
-                if a.adapt and a.eval_every > 0 and step % a.eval_every == 0:
+                if (a.adapt or a.adapt_streams) and a.eval_every > 0 and step % a.eval_every == 0:
                     ex_for_mix = ex_strict if chains else ex_ans
                     strict_all = _merge_adapt_score(strict, ex_for_mix) if ex_for_mix is not None else strict
-                    errors, times = remix(strict_all, errors, hi=a.adapt_max, base_weights=mix)
-                    data.mix.copy_(mix * times)  # the workers read it from shared memory ...
+                    if a.adapt:
+                        errors, times = remix(strict_all, errors, hi=a.adapt_max, base_weights=mix)
+                        data.mix.copy_(mix * times)  # the workers read it from shared memory ...
+                        print("  mix: " + "  ".join(f"{TASKS[i][0]} x{times[i]:.1f}" for i in times.argsort(descending=True)[:8].tolist())
+                              + f"  | {int((times < 0.5).sum())} tasks under x0.5", flush=True)
+                    if a.adapt_streams:
+                        tk_e = task_weighted_err(strict_all, mix)
+                        sh_e = 0.0
+                        sh_mult = None
+                        if held_sheets and sh_scores is not None:
+                            sheet_err, sh_mult, sh_e = remix_sheet(sh_scores, base_sheet_mix, before=sheet_err)
+                            data.sheet_mix.copy_(base_sheet_mix * sh_mult)
+                            sh_bits = " ".join(f"{nm}:{r_i/max(1,t_i):.0%}" for nm, (r_i, t_i) in sh_scores.items() if t_i > 0)
+                            print(f"  eval sheets: {1.0 - sh_e:.1%}  [{sh_bits}]", flush=True)
+                        in_anneal = bool(fall > 0 and step >= a.steps - fall)
+                        stream_err, new_sp = remix_streams(tk_e, sh_e, base_stream_p, before_err=stream_err, err_ref=a.stream_err_ref,
+                                                           task_floor=a.stream_task_floor, anneal=in_anneal)
+                        data.stream_p.copy_(new_sp)
+                        sh_top = ("  | sheet_mix: " + " ".join(
+                            f"{SHEET_MODES[i]} x{sh_mult[i]:.1f}" for i in sh_mult.argsort(descending=True)[:4].tolist() if base_sheet_mix[i] > 0
+                        )) if sh_mult is not None else ""
+                        print(f"  streams: story {100*new_sp[0]:.1f}% (base {100*base_stream_p[0]:.1f}%)  "
+                              f"sheet {100*new_sp[1]:.1f}% (base {100*base_stream_p[1]:.1f}%)  "
+                              f"task {100*new_sp[2]:.1f}% (base {100*base_stream_p[2]:.1f}%)  "
+                              f"[err tk={tk_e:.1%} sh={sh_e:.1%}]{' [anneal]' if in_anneal else ''}{sh_top}", flush=True)
                     data.mix_at.fill_(step * grad_accum)  # ... for the batches of the steps after this one, which wait for it
-                    print("  mix: " + "  ".join(f"{TASKS[i][0]} x{times[i]:.1f}" for i in times.argsort(descending=True)[:8].tolist())
-                          + f"  | {int((times < 0.5).sum())} tasks under x0.5", flush=True)
                 save(model, out, step=step, tune=tune)  # (tune: a fine-tune, for --start-step)
                 # what --start-step needs to carry on exactly: the optimizer, the random generators, the mix, the error rates, the warm-up
                 opt_ckpt = {"step": step, "opt": opt.state_dict(), "opt_names": opt_names, "rng": rng_state(dev), "mix": data.mix.clone(),
                             "base_mix": mix.clone(), "errors": errors, "warm": warm, "adapt_by": a.adapt_by,
                             "sweep_ctr": int(getattr(model, "_sweep_ctr", 0)), "grad_accum": grad_accum}
+                if a.adapt_streams:
+                    opt_ckpt.update({
+                        "stream_p": data.stream_p.clone(), "base_stream_p": base_stream_p.clone(), "stream_err": stream_err,
+                        "sheet_mix": data.sheet_mix.clone(), "base_sheet_mix": base_sheet_mix.clone(), "sheet_err": sheet_err,
+                    })
                 if swa_n:
                     save_swa(model, swa_sum, swa_n, out / "swa", step=step, tune=tune)
                     opt_ckpt["swa"] = {"sum": swa_sum, "n": swa_n, "from": swa_from, "every": a.swa_every}

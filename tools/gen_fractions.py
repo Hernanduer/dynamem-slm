@@ -78,6 +78,12 @@ _VESSEL_DOMAINS = (
     ("flask", "broth", ("copper", "iron", "clay", "dark", "pale")),
     ("jar", "syrup", ("gold", "brown", "round", "wide", "red")),
     ("tank", "oil", ("north", "south", "east", "west", "main")),
+    ("kettle", "tea", ("brass", "ivory", "cobalt", "green", "matte")),
+    ("bucket", "paint", ("crimson", "teal", "ochre", "slate", "white")),
+    ("beaker", "solution", ("first", "second", "third", "narrow", "wide")),
+    ("carafe", "juice", ("ruby", "amber", "clear", "frosted", "gold")),
+    ("canteen", "milk", ("olive", "navy", "silver", "tan", "steel")),
+    ("barrel", "vinegar", ("oak", "cedar", "pine", "dark", "light")),
 )
 
 _QTY_ITEMS = (
@@ -91,10 +97,34 @@ _QTY_ITEMS = (
     ("crate", "oranges"),
     ("team", "players"),
     ("trail", "miles"),
+    ("basket", "peaches"),
+    ("jar", "marbles"),
+    ("roll", "stickers"),
+    ("garden", "tulips"),
+    ("bin", "blocks"),
+    ("carton", "eggs"),
+    ("pack", "cards"),
+    ("orchard", "trees"),
+    ("fleet", "boats"),
+    ("album", "photos"),
+    ("notebook", "pages"),
+    ("spool", "yards of ribbon"),
+    ("pouch", "coins"),
+    ("warehouse", "crates"),
 )
 
-_FOOD_ITEMS = ("pizza", "cake", "pie", "loaf of bread", "bar of chocolate", "pan of brownies")
-_PEOPLE = ("Mia", "Sam", "Leo", "Nora", "Eli", "Zoe", "Owen", "Maya", "Ben", "Eva")
+_FOOD_ITEMS = (
+    "pizza", "cake", "pie", "loaf of bread", "bar of chocolate", "pan of brownies",
+    "tart", "quiche", "focaccia", "lasagna", "flatbread", "cheesecake",
+    "wheel of cheese", "sheet cake", "cinnamon roll tray", "cornbread pan",
+)
+_PEOPLE = (
+    "Mia", "Sam", "Leo", "Nora", "Eli", "Zoe", "Owen", "Maya", "Ben", "Eva",
+    "Clara", "Devon", "Priya", "Mateo", "Hannah", "Victor", "Tessa", "Julian",
+    "Naomi", "Felix", "Nadia", "Caleb", "Iris", "Miles", "Stella", "Arthur",
+    "Leila", "Simon", "Eliza", "Grant", "Lucas", "Chloe", "Peter", "Audrey",
+    "Henry", "Diana",
+)
 
 
 def fmt_frac(f: Fraction) -> str:
@@ -151,9 +181,99 @@ def _pick_check(r: random.Random, rate: float = 0.35) -> bool:
     return r.random() < rate
 
 
+def _reduce_steps(num: int, den: int) -> tuple[str, int, int]:
+    """Build zero-teleport step-by-step prime/Euclid reduction of `num/den` -> `(steps_text, rn, rd)`."""
+    n, d = num, den
+    g = math.gcd(n, d)
+    if g == 1:
+        return f"no common factor between {n} and {d}", n, d
+    # Try small prime factor steps first (very transparent to read/compute!)
+    chain = []
+    cn, cd = n, d
+    for p in (2, 3, 5, 7, 11, 13):
+        while cn % p == 0 and cd % p == 0:
+            cn //= p
+            cd //= p
+            chain.append(f"divide by {p} to get {cn}/{cd}" if cd > 1 else f"divide by {p} to get {cn}")
+            if len(chain) >= 4:
+                break
+        if len(chain) >= 4:
+            break
+    if math.gcd(cn, cd) == 1 and chain:
+        return "; ".join(chain), cn, cd
+    # Fall back to short Euclidean remainder steps for larger prime gcd
+    a, b = max(n, d), min(n, d)
+    eu = []
+    while b:
+        q, rem = divmod(a, b)
+        eu.append(f"{a}={q}*{b}+{rem}")
+        a, b = b, rem
+        if len(eu) >= 4:
+            break
+    rn, rd = n // g, d // g
+    res_s = str(rn) if rd == 1 else f"{rn}/{rd}"
+    return f"Euclid ({', '.join(eu)}) gives gcd={g}; {n}/{g}={rn}, {d}/{g}={rd}, so {res_s}", rn, rd
+
+
+def _mul_decomp(a: int, b: int) -> str:
+    """Explicit decomposed multiplication whenever both factors are >= 6 and at least one is >= 10."""
+    prod = a * b
+    if a >= 10 and b >= 2:
+        t, u = divmod(a, 10)
+        if u:
+            return f"{a}*{b} = {t*10}*{b}+{u}*{b} = {t*10*b}+{u*b} = {prod}"
+    elif b >= 10 and a >= 2:
+        t, u = divmod(b, 10)
+        if u:
+            return f"{a}*{b} = {a}*{t*10}+{a}*{u} = {a*t*10}+{a*u} = {prod}"
+    return f"{a}*{b} = {prod}"
+
+
+def _frac_add_sub_step(f_old: Fraction, delta: Fraction, op: str) -> str:
+    """Explicit common-denominator add/sub step for exact fraction pouring."""
+    res = (f_old + delta) if op == "+" else (f_old - delta)
+    if f_old == 0:
+        return f"0 {op} {fmt_frac(delta)} = {fmt_frac(res)}"
+    if f_old.denominator == delta.denominator:
+        d = f_old.denominator
+        raw_n = (f_old.numerator + delta.numerator) if op == "+" else (f_old.numerator - delta.numerator)
+        s = f"{f_old.numerator}/{d} {op} {delta.numerator}/{d} = {raw_n}/{d}"
+        if f"{raw_n}/{d}" != fmt_frac(res):
+            s += f" = {fmt_frac(res)}"
+        return s
+    lcm = math.lcm(f_old.denominator, delta.denominator)
+    s1 = f_old.numerator * (lcm // f_old.denominator)
+    s2 = delta.numerator * (lcm // delta.denominator)
+    raw_n = (s1 + s2) if op == "+" else (s1 - s2)
+    s = f"{fmt_frac(f_old)} {op} {fmt_frac(delta)} = {s1}/{lcm} {op} {s2}/{lcm} = {raw_n}/{lcm}"
+    if f"{raw_n}/{lcm}" != fmt_frac(res):
+        s += f" = {fmt_frac(res)}"
+    return s
+
+
+def _coprime_check_text(n: int, d: int) -> str:
+    """Explicit prime-factor non-divisibility check with remainder proof so coprime results like 81/70 or 9/8 are NEVER fake-reduced."""
+    checks = []
+    for p in (2, 3, 5, 7):
+        if p > min(n, d):
+            break
+        rn, rd = n % p, d % p
+        if rn != 0 and rd != 0:
+            checks.append(f"{p} divides neither")
+        elif rn != 0:
+            checks.append(f"{p} does not divide {n} ({n}={p}*{n // p}+{rn})")
+        else:
+            checks.append(f"{p} does not divide {d} ({d}={p}*{d // p}+{rd})")
+        if len(checks) >= 3:
+            break
+    if checks:
+        return f"Test primes ({', '.join(checks)}); gcd({n}, {d}) = 1, keep {n}/{d}."
+    return f"gcd({n}, {d}) = 1, keep {n}/{d}."
+
+
 def _gen_simplify(r: random.Random, stage: int) -> tuple[str, dict]:
     dens = _DENS_S2 if stage >= 2 else _DENS_S1
-    kind = r.choices(("reducible", "already_reduced", "whole"), weights=(72, 16, 12))[0]
+    kind = r.choices(("reducible", "already_reduced", "whole"), weights=(64, 24, 12))[0]
     if kind == "whole":
         den = r.choice(dens[:8])
         q = r.randint(2, 9 if stage >= 2 else 6)
@@ -166,15 +286,14 @@ def _gen_simplify(r: random.Random, stage: int) -> tuple[str, dict]:
             f"What is {num}/{den} in simplest form?",
         ))
         trivial = den <= 4 and q <= 4
-        if trivial and r.random() < 0.55:
+        if trivial and r.random() < 0.45:
             think = ""
         else:
             lead = r.choice((
                 f"Reduce {num}/{den}.",
-                f"Divide numerator and denominator of {num}/{den}.",
                 f"Check if {den} divides {num} evenly.",
             ))
-            think = f"{lead} {num} / {den} = {q} with no remainder. So {num}/{den} = {q}."
+            think = f"{lead} {den}*{q} = {num}, so {num}/{den} = {q}."
         return key, dict(
             subkind="simplify", prompt=prompt, think=think, answer=str(q),
             meta={"type": "frac", "canonical": fmt_frac(f), "trivial": trivial},
@@ -185,7 +304,14 @@ def _gen_simplify(r: random.Random, stage: int) -> tuple[str, dict]:
     while math.gcd(num0, den0) != 1 or num0 % den0 == 0:
         num0 = r.randint(1, den0 * (2 if stage >= 2 else 1) - 1)
     if kind == "already_reduced":
-        num, den = num0, den0
+        if stage >= 2 and r.random() < 0.35:
+            # Larger 2-digit coprime pairs (e.g. 81/70, 2/45, 35/48) to cure fake-reduction traps!
+            den = r.choice((15, 20, 24, 28, 30, 35, 36, 40, 42, 45, 48, 50, 56, 60, 63, 70, 72))
+            num = r.randint(2, den + 15)
+            while math.gcd(num, den) != 1 or num % den == 0:
+                num = r.randint(2, den + 15)
+        else:
+            num, den = num0, den0
         g = 1
     else:
         g = r.randint(2, 9 if stage >= 2 else 6)
@@ -198,29 +324,26 @@ def _gen_simplify(r: random.Random, stage: int) -> tuple[str, dict]:
         f"Reduce {num}/{den} to lowest terms.",
         f"Write {num}/{den} as a reduced fraction.",
         f"What is {num}/{den} simplified?",
+        f"Express {num}/{den} in simplest form.",
     ))
-    trivial = (g <= 2 and den <= 8) or (g == 1 and den <= 5)
-    if trivial and r.random() < 0.45:
+    trivial = (g <= 2 and den <= 6) or (g == 1 and den <= 5)
+    if trivial and r.random() < 0.35:
         think = ""
     elif g == 1:
         lead = r.choice((
             f"Check common factors of {num} and {den}.",
-            f"Goal: reduce {num}/{den} to lowest terms.",
+            f"Reduce {num}/{den} to lowest terms.",
+            f"See whether {num}/{den} can be reduced.",
         ))
-        think = f"{lead} gcd({num}, {den}) = 1, so {num}/{den} is already in lowest terms."
+        think = f"{lead} {_coprime_check_text(num, den)}"
     else:
+        red_s, _, _ = _reduce_steps(num, den)
         lead = r.choice((
-            f"The user is asking to simplify the fraction {num}/{den}. First find",
-            f"Reduce {num}/{den} by finding",
-            f"Find the greatest common factor of {num} and {den}:",
-            f"Goal: simplify {num}/{den}.",
+            f"Reduce {num}/{den} step by step:",
+            f"Simplify {num}/{den}:",
+            f"Find common factors of {num} and {den}:",
         ))
-        bits = [f"{lead} gcd({num}, {den}) = {g}."]
-        if _pick_retry(r) and g >= 4 and g % 2 == 0:
-            half_n, half_d = num // 2, den // 2
-            bits.append(f"Dividing by 2 gives {half_n}/{half_d}, which still shares {g // 2}; divide by {g // 2} to get {ans}.")
-        else:
-            bits.append(f"Divide top and bottom by {g}: {num}/{g} = {f.numerator} and {den}/{g} = {f.denominator}, giving {ans}.")
+        bits = [f"{lead} {red_s}."]
         if _pick_check(r):
             bits.append(f"Check: {f.numerator}*{g}={num} and {f.denominator}*{g}={den}, gcd({f.numerator}, {f.denominator})=1.")
         think = " ".join(bits)
@@ -254,7 +377,7 @@ def _gen_arith_add_sub(r: random.Random, stage: int) -> tuple[str, dict]:
         f"Solve: {expr} =",
     ))
     trivial = same_den and d1 <= 6 and n1 <= d1 and n2 <= d2 and math.gcd(n1 + n2 if op == "+" else n1 - n2, d1) == 1
-    if trivial and r.random() < 0.50:
+    if trivial and r.random() < 0.40:
         think = ""
     elif d1 == d2:
         raw_n = n1 + n2 if op == "+" else n1 - n2
@@ -266,8 +389,8 @@ def _gen_arith_add_sub(r: random.Random, stage: int) -> tuple[str, dict]:
         if raw_n == 0:
             bits.append("Zero over any nonzero denominator is 0.")
         elif f"{raw_n}/{d1}" != ans:
-            g = math.gcd(abs(raw_n), d1)
-            bits.append(f"Divide by gcd({abs(raw_n)}, {d1}) = {g}, giving {ans}.")
+            red_s, _, _ = _reduce_steps(abs(raw_n), d1)
+            bits.append(f"Reduce {raw_n}/{d1}: {red_s}.")
         think = " ".join(bits)
     else:
         lcm = math.lcm(d1, d2)
@@ -283,13 +406,16 @@ def _gen_arith_add_sub(r: random.Random, stage: int) -> tuple[str, dict]:
         if _pick_retry(r) and op == "+":
             wrong_n, wrong_d = n1 + n2, d1 + d2
             bits.append(f"Wait, do not add denominators ({wrong_n}/{wrong_d} is wrong); convert both to /{lcm}.")
-        bits.append(f"{n1}/{d1} = {s1}/{lcm} and {n2}/{d2} = {s2}/{lcm}.")
-        bits.append(f"Combine: {s1} {op} {s2} = {raw_n}, so {raw_n}/{lcm}.")
+        # Show explicit scale factors & decomposed products whenever scaling > 1
+        sc1 = f"{n1}/{d1} = {s1}/{lcm}" if m1 == 1 else f"{lcm}/{d1}={m1}, {_mul_decomp(n1, m1)}, so {n1}/{d1}={s1}/{lcm}"
+        sc2 = f"{n2}/{d2} = {s2}/{lcm}" if m2 == 1 else f"{lcm}/{d2}={m2}, {_mul_decomp(n2, m2)}, so {n2}/{d2}={s2}/{lcm}"
+        bits.append(f"Scale: {sc1}; {sc2}.")
+        bits.append(f"Combine: {s1} {op} {s2} = {raw_n}, giving {raw_n}/{lcm}.")
         if raw_n == 0:
             bits.append("Result is 0.")
         elif f"{raw_n}/{lcm}" != ans:
-            g = math.gcd(abs(raw_n), lcm)
-            bits.append(f"Reduce by {g}: {ans}.")
+            red_s, _, _ = _reduce_steps(abs(raw_n), lcm)
+            bits.append(f"Reduce: {red_s}.")
         elif _pick_check(r) and res.denominator > 1:
             bits.append(f"Check: gcd({res.numerator}, {res.denominator}) = 1, so {ans} is reduced.")
         think = " ".join(bits)
@@ -324,36 +450,25 @@ def _gen_arith_mul_div(r: random.Random, stage: int) -> tuple[str, dict]:
         f"Evaluate {expr} (simplified).",
     ))
     trivial = op == "*" and n1 == 1 and n2 == 1 and d1 <= 5 and d2 <= 5
-    if trivial and r.random() < 0.45:
+    if trivial and r.random() < 0.35:
         think = ""
-    elif op == "*":
-        rn, rd = n1 * n2, d1 * d2
-        g = math.gcd(rn, rd)
-        lead = r.choice((
-            f"Multiply {n1}/{d1} by {n2}/{d2}.",
-            f"Goal: multiply numerators and denominators of {n1}/{d1} and {n2}/{d2}.",
-        ))
-        bits = [f"{lead} Top: {n1}*{n2} = {rn}. Bottom: {d1}*{d2} = {rd}. Raw product: {rn}/{rd}."]
-        if g > 1:
-            bits.append(f"Reduce by gcd({rn}, {rd}) = {g}: {ans}.")
-        elif _pick_check(r):
-            bits.append(f"gcd({rn}, {rd}) = 1, already reduced: {ans}.")
-        think = " ".join(bits)
     else:
-        rn, rd = n1 * d2, d1 * n2
-        g = math.gcd(rn, rd)
-        lead = r.choice((
-            f"Divide {n1}/{d1} by {n2}/{d2} by multiplying by the reciprocal {d2}/{n2}.",
-            f"Division flips the second fraction: {n1}/{d1} * {d2}/{n2}.",
-        ))
-        bits = [lead]
-        if _pick_retry(r) and n2 != d2:
-            bits.append(f"Wait, make sure to flip {n2}/{d2} to {d2}/{n2}, not {n1}/{d1}.")
-        bits.append(f"Top: {n1}*{d2} = {rn}. Bottom: {d1}*{n2} = {rd}, giving {rn}/{rd}.")
-        if g > 1:
-            bits.append(f"Reduce by gcd({rn}, {rd}) = {g}: {ans}.")
+        # M24-03: ALWAYS multiply straight across then reduce by gcd (ELIMINATES bogus cross-cancellation on coprime pairs!)
+        a_n, a_d, b_n, b_d = (n1, d1, n2, d2) if op == "*" else (n1, d1, d2, n2)
+        if op == "*":
+            bits = [f"Multiply {n1}/{d1} by {n2}/{d2} straight across."]
         else:
-            bits.append(f"Reduced form: {ans}.")
+            bits = [f"Divide {n1}/{d1} by {n2}/{d2} by flipping to {n1}/{d1} * {d2}/{n2}."]
+            if _pick_retry(r) and n2 != d2:
+                bits.append(f"Wait, flip the second fraction {n2}/{d2} to {d2}/{n2}, not {n1}/{d1}.")
+        rn, rd = a_n * b_n, a_d * b_d
+        bits.append(f"Top: {_mul_decomp(a_n, b_n)}. Bottom: {_mul_decomp(a_d, b_d)}, giving {rn}/{rd}.")
+        g = math.gcd(rn, rd)
+        if g > 1:
+            red_s, _, _ = _reduce_steps(rn, rd)
+            bits.append(f"Reduce {rn}/{rd}: {red_s}.")
+        else:
+            bits.append(_coprime_check_text(rn, rd))
         think = " ".join(bits)
     return key, dict(
         subkind="arith_mul_div", prompt=prompt, think=think, answer=ans,
@@ -376,10 +491,9 @@ def _gen_frac_to_dec(r: random.Random, stage: int) -> tuple[str, dict]:
         f"What is {num}/{den} in decimal form?",
     ))
     trivial = (num, den) in ((1, 2), (1, 4), (3, 4), (1, 5), (1, 10))
-    if trivial and r.random() < 0.45:
+    if trivial and r.random() < 0.35:
         think = ""
     else:
-        # Express via power-of-10 scaling
         d = den
         a = b = 0
         while d % 2 == 0:
@@ -391,19 +505,27 @@ def _gen_frac_to_dec(r: random.Random, stage: int) -> tuple[str, dict]:
         k = max(a, b)
         scale = 10 ** k
         mult = scale // den
-        scaled_n = num * mult
-        lead = r.choice((
-            f"Convert {num}/{den} to decimal.",
-            f"Scale {num}/{den} to denominator {scale}.",
-        ))
         if mult == 1:
-            think = f"{lead} Denominator is already {scale}, so {num}/{den} = {dec}."
+            think = f"Convert {num}/{den} to decimal. Denominator is already {scale}, so {num}/{den} = {dec}."
+        elif mult <= 5:
+            scaled_n = num * mult
+            think = (
+                f"Scale {num}/{den} to denominator {scale} by multiplying by {mult}: "
+                f"{_mul_decomp(num, mult)} over {den}*{mult} = {scale}, so {scaled_n}/{scale} = {dec}."
+            )
         else:
-            bits = [f"{lead} Multiply top and bottom by {mult}: {num}*{mult} = {scaled_n} over {den}*{mult} = {scale}."]
-            bits.append(f"{scaled_n}/{scale} = {dec}.")
-            if _pick_check(r):
-                bits.append(f"Check: {dec} * {den} = {num}.")
-            think = " ".join(bits)
+            # Explicit step-by-step long division (zero teleporting `13*625=8125`!)
+            q0, rem = divmod(num, den)
+            steps = [f"Long divide {num} by {den}: {num} = {q0}*{den} + {rem} (whole {q0}, rem {rem})."]
+            cur = rem
+            digs = []
+            while cur:
+                val = cur * 10
+                dg, cur = divmod(val, den)
+                digs.append(str(dg))
+                steps.append(f"{val}/{den}={dg} rem {cur}")
+            steps.append(f"Combine digits: {q0}.{''.join(digs)} = {dec}.")
+            think = " ".join(steps)
     return key, dict(
         subkind="frac_to_dec", prompt=prompt, think=think, answer=dec,
         meta={"type": "dec", "canonical": dec, "trivial": trivial},
@@ -419,7 +541,6 @@ def _gen_dec_to_frac(r: random.Random, stage: int) -> tuple[str, dict]:
     f = Fraction(num, den)
     dec = fmt_decimal_exact(f)
     ans = fmt_frac(f)
-    # Occasionally show leading-dot notation like `.875` matching Studio exemplar
     disp_dec = dec[1:] if dec.startswith("0.") and r.random() < 0.25 else dec
     key = f"d2f:{dec}"
     prompt = r.choice((
@@ -428,7 +549,7 @@ def _gen_dec_to_frac(r: random.Random, stage: int) -> tuple[str, dict]:
         f"What is {disp_dec} as a simplified fraction?",
     ))
     trivial = dec in ("0.5", "0.25", "0.75", "0.2", "0.1")
-    if trivial and r.random() < 0.45:
+    if trivial and r.random() < 0.35:
         think = ""
     else:
         frac_part = dec.split(".")[1]
@@ -437,12 +558,13 @@ def _gen_dec_to_frac(r: random.Random, stage: int) -> tuple[str, dict]:
         raw_n = int(Decimal(dec) * scale)
         g = math.gcd(raw_n, scale)
         lead = r.choice((
-            f"Write {disp_dec} over a power of 10.",
-            f"Convert {disp_dec} to a fraction: {places} decimal place{'s' if places > 1 else ''} means denominator {scale}.",
+            f"Write {disp_dec} over a power of 10 ({places} decimal place{'s' if places > 1 else ''}): {raw_n}/{scale}.",
+            f"Convert {disp_dec} to denominator {scale}: {raw_n}/{scale}.",
         ))
-        bits = [f"{lead} {disp_dec} = {raw_n}/{scale}."]
+        bits = [lead]
         if g > 1:
-            bits.append(f"Divide top and bottom by gcd({raw_n}, {scale}) = {g}: {raw_n}/{g} = {f.numerator}, {scale}/{g} = {f.denominator}, giving {ans}.")
+            red_s, _, _ = _reduce_steps(raw_n, scale)
+            bits.append(f"Reduce step by step: {red_s}.")
         else:
             bits.append(f"gcd({raw_n}, {scale}) = 1, so {ans} is already reduced.")
         if _pick_check(r):
@@ -456,8 +578,7 @@ def _gen_dec_to_frac(r: random.Random, stage: int) -> tuple[str, dict]:
 
 def _gen_compare(r: random.Random, stage: int) -> tuple[str, dict]:
     dens = _DENS_S2 if stage >= 2 else _DENS_S1
-    if stage >= 2 and r.random() < 0.35:
-        # Order 3 distinct reduced fractions
+    if stage >= 2 and r.random() < 0.55:
         fracs: list[Fraction] = []
         while len(fracs) < 3:
             d = r.choice(dens[:12])
@@ -465,26 +586,27 @@ def _gen_compare(r: random.Random, stage: int) -> tuple[str, dict]:
             f = Fraction(n, d)
             if f not in fracs:
                 fracs.append(f)
-        asc = r.random() < 0.7
+        asc = r.random() < 0.55
         ordered = sorted(fracs, reverse=not asc)
         disp = ", ".join(fmt_frac(f) for f in fracs)
         ans = ", ".join(fmt_frac(f) for f in ordered)
         dir_w = "smallest to largest" if asc else "largest to smallest"
+        cmp_op = " < " if asc else " > "
         key = f"ord:{dir_w}:{disp}"
         prompt = f"Order these fractions from {dir_w}: {disp}."
         lcm = math.lcm(*(f.denominator for f in fracs))
         conv = ", ".join(f"{fmt_frac(f)}={f.numerator * (lcm // f.denominator)}/{lcm}" for f in fracs)
+        ord_paired = cmp_op.join(f"{f.numerator * (lcm // f.denominator)} ({fmt_frac(f)})" for f in ordered)
         think = (
-            f"Compare {disp} using common denominator {lcm}. "
-            f"{conv}. "
-            f"Ordered {dir_w}: {ans}."
+            f"Compare {disp} with common denominator {lcm}: {conv}. "
+            f"Sort numerators ({dir_w}) paired with originals: {ord_paired}. "
+            f"Order: {ans}."
         )
         return key, dict(
             subkind="compare", prompt=prompt, think=think, answer=ans,
             meta={"type": "frac_list", "canonical": ans, "trivial": False},
         )
 
-    # Compare 2 fractions
     while True:
         d1, d2 = r.choice(dens), r.choice(dens)
         n1, n2 = r.randint(1, d1 - 1), r.randint(1, d2 - 1)
@@ -500,19 +622,31 @@ def _gen_compare(r: random.Random, stage: int) -> tuple[str, dict]:
     prompt = r.choice((
         f"Which fraction is {adj}: {s1} or {s2}?",
         f"Compare {s1} and {s2}. Which one is {adj}?",
+        f"Between {s1} and {s2}, which is {adj}?",
+        f"Pick the {adj} fraction: {s1} or {s2}.",
     ))
     c1, c2 = f1.numerator * f2.denominator, f2.numerator * f1.denominator
     rel = ">" if c1 > c2 else "<"
+    diff_c = abs(c1 - c2)
+    cmp_why = (
+        f"{c1} - {c2} = {diff_c} > 0, so {c1} > {c2}"
+        if c1 > c2
+        else f"{c2} - {c1} = {diff_c} > 0, so {c1} < {c2}"
+    )
     trivial = d1 == d2 and d1 <= 8
-    if trivial and r.random() < 0.45:
+    if trivial and r.random() < 0.35:
         think = ""
     elif d1 == d2:
         think = f"Compare {s1} and {s2}. Same denominator {d1}, and {n1} {rel} {n2}, so the {adj} fraction is {ans}."
     else:
-        bits = [f"Compare {s1} and {s2} by cross-multiplying: {n1}*{d2} = {c1} vs {n2}*{d1} = {c2}."]
+        lead_c = r.choice((
+            f"Compare {s1} and {s2} by cross-multiplying: {_mul_decomp(n1, d2)} vs {_mul_decomp(n2, d1)}.",
+            f"Cross-multiply {s1} and {s2}: {_mul_decomp(n1, d2)} compared with {_mul_decomp(n2, d1)}.",
+        ))
+        bits = [lead_c]
         if _pick_retry(r) and d1 != d2:
-            bits.append(f"Note: larger denominator does not mean larger fraction; check {c1} {rel} {c2}.")
-        bits.append(f"Since {c1} {rel} {c2}, {s1} {rel} {s2}, so the {adj} fraction is {ans}.")
+            bits.append(f"Note: larger denominator does not mean larger fraction; compare products {c1} and {c2}.")
+        bits.append(f"Check order: {cmp_why}; thus {s1} {rel} {s2}, so the {adj} fraction is {ans}.")
         think = " ".join(bits)
     return key, dict(
         subkind="compare", prompt=prompt, think=think, answer=ans,
@@ -523,24 +657,27 @@ def _gen_compare(r: random.Random, stage: int) -> tuple[str, dict]:
 def _gen_mixed(r: random.Random, stage: int) -> tuple[str, dict]:
     dens = _DENS_S2[:12] if stage >= 2 else _DENS_S1[:7]
     den = r.choice(dens)
-    whole = r.randint(1, 7 if stage >= 2 else 4)
+    whole = r.randint(1, 9 if stage >= 2 else 4)
     rem = r.randint(1, den - 1)
     while math.gcd(rem, den) != 1:
         rem = r.randint(1, den - 1)
     imp_n = whole * den + rem
     f = Fraction(imp_n, den)
-    to_mixed = r.random() < 0.5
+    to_mixed = r.random() < 0.55
     if to_mixed:
         ans = fmt_mixed(f)
         key = f"mix_to:{imp_n}/{den}"
         prompt = r.choice((
             f"Convert {imp_n}/{den} to a mixed number.",
             f"Write the improper fraction {imp_n}/{den} as a mixed number.",
+            f"What is {imp_n}/{den} as a mixed number?",
+            f"Express {imp_n}/{den} as a mixed number.",
+            f"Rewrite {imp_n}/{den} as a mixed fraction.",
         ))
-        think = (
-            f"Divide {imp_n} by {den}: {den}*{whole} = {whole * den}, remainder {imp_n} - {whole * den} = {rem}. "
-            f"So {imp_n}/{den} = {ans}."
-        )
+        think = r.choice((
+            f"Divide {imp_n} by {den}: {den}*{whole}={whole * den} <= {imp_n} < {(whole + 1) * den}={den}*{whole + 1}. Remainder: {imp_n}-{whole * den}={rem} (0 < {rem} < {den}). So {imp_n}/{den} = {ans}.",
+            f"Bracket {imp_n} by multiples of {den}: {den}*{whole}={whole * den} fits without going over ({den}*{whole + 1}={(whole + 1) * den} is too big), leaving remainder {imp_n}-{whole * den}={rem}. Result: {ans}.",
+        ))
         return key, dict(
             subkind="mixed", prompt=prompt, think=think, answer=ans,
             meta={"type": "mixed", "canonical": ans, "trivial": False},
@@ -552,11 +689,13 @@ def _gen_mixed(r: random.Random, stage: int) -> tuple[str, dict]:
         prompt = r.choice((
             f"Convert the mixed number {mixed_s} to an improper fraction.",
             f"Write {mixed_s} as an improper fraction.",
+            f"Express {mixed_s} as an improper fraction.",
+            f"Turn {mixed_s} into an improper fraction.",
         ))
-        think = (
-            f"Convert {mixed_s} to denominator {den}: {whole}*{den} + {rem} = {whole * den} + {rem} = {imp_n}. "
-            f"Result: {ans}."
-        )
+        think = r.choice((
+            f"Convert {mixed_s} to denominator {den}: {_mul_decomp(whole, den)}, then {whole * den} + {rem} = {imp_n}. Result: {ans}.",
+            f"Rewrite {mixed_s} over {den}: whole part {_mul_decomp(whole, den)}, add numerator {rem} to get {imp_n}. Answer: {ans}.",
+        ))
         return key, dict(
             subkind="mixed", prompt=prompt, think=think, answer=ans,
             meta={"type": "frac", "canonical": ans, "trivial": False},
@@ -564,7 +703,7 @@ def _gen_mixed(r: random.Random, stage: int) -> tuple[str, dict]:
 
 
 def _gen_word_transfer(r: random.Random, stage: int) -> tuple[str, dict]:
-    mode = r.choices(("qty", "remainder", "pour"), weights=(35, 30, 35))[0]
+    mode = r.choices(("qty", "remainder", "pour"), weights=(30, 28, 42))[0]
     if mode == "qty":
         den = r.choice((2, 3, 4, 5, 6, 8, 10, 12) if stage >= 2 else (2, 3, 4, 5, 6, 8))
         num = r.randint(1, den - 1)
@@ -580,12 +719,12 @@ def _gen_word_transfer(r: random.Random, stage: int) -> tuple[str, dict]:
             f"A {container} has {total} {unit}. How many {unit} is {num}/{den} of it?",
         ))
         trivial = num == 1 and den == 2 and total <= 20
-        if trivial and r.random() < 0.45:
+        if trivial and r.random() < 0.35:
             think = ""
         else:
             bits = [f"Find {num}/{den} of {total}. Divide {total} by {den}: {total}/{den} = {mult}."]
             if num > 1:
-                bits.append(f"Multiply by {num}: {mult}*{num} = {ans_val}.")
+                bits.append(f"Multiply by {num}: {_mul_decomp(mult, num)}.")
             if _pick_check(r) and num > 1:
                 bits.append(f"Check: {ans_val}/{total} reduces to {num}/{den}.")
             think = " ".join(bits)
@@ -618,38 +757,31 @@ def _gen_word_transfer(r: random.Random, stage: int) -> tuple[str, dict]:
         left = lcm - used
         bits = [
             f"Find fraction of {item} remaining after {n1}/{d1} and {n2}/{d2}.",
-            f"Common denominator {lcm}: {n1}/{d1} = {s1}/{lcm} and {n2}/{d2} = {s2}/{lcm}.",
-            f"Total eaten = ({s1}+{s2})/{lcm} = {used}/{lcm}. Left = ({lcm}-{used})/{lcm} = {left}/{lcm}.",
+            f"Common denominator {lcm}: {n1}/{d1}={s1}/{lcm} and {n2}/{d2}={s2}/{lcm}.",
+            f"Total eaten: ({s1}+{s2})/{lcm}={used}/{lcm}. Left: ({lcm}-{used})/{lcm}={left}/{lcm}.",
         ]
         if f"{left}/{lcm}" != ans:
-            bits.append(f"Reduce {left}/{lcm} to {ans}.")
+            red_s, _, _ = _reduce_steps(left, lcm)
+            bits.append(f"Reduce {left}/{lcm}: {red_s}.")
         think = " ".join(bits)
         return key, dict(
             subkind="word_transfer", prompt=prompt, think=think, answer=ans,
             meta={"type": "frac", "canonical": ans, "trivial": False},
         )
 
-    # Pouring transfer chain (exact Fraction + decimal bridge for binary denominators)
+    # Pouring transfer chain: ALWAYS exact fraction arithmetic with explicit common-denominator updates!
     vessel, liq, colors = r.choice(_VESSEL_DOMAINS)
     n_v = 3
     picked = list(r.sample(colors, n_v))
     state = {c: Fraction(0) for c in picked}
     state[picked[0]] = Fraction(1)
-    use_dec_bridge = r.random() < 0.45
-    if use_dec_bridge:
-        frac_opts = ((Fraction(1, 2), "half"), (Fraction(1, 4), "a quarter"))
-    else:
-        frac_opts = ((Fraction(1, 2), "half"), (Fraction(1, 4), "a quarter"), (Fraction(1, 3), "a third"))
-    n_ops = 3 if (stage >= 2 and r.random() < 0.45) else 2
+    frac_opts = ((Fraction(1, 2), "half"), (Fraction(1, 4), "a quarter"), (Fraction(1, 3), "a third"))
+    n_ops = 3 if (stage >= 2 and r.random() < 0.55) else 2
     stmts = [
         f"There are 3 equal-sized {vessel}s ({picked[0]}, {picked[1]}, and {picked[2]}). "
         f"Initially, the {picked[0]} {vessel} holds 1 full unit of {liq}, while the {picked[1]} and {picked[2]} {vessel}s are empty."
     ]
-    lead = r.choice((
-        f"User is asking about {liq} in the {picked[0]}, {picked[1]}, and {picked[2]} {vessel}s. Initial state: {picked[0]}=1, {picked[1]}=0, {picked[2]}=0.",
-        f"Initial state ({vessel}s): {picked[0]}=1, {picked[1]}=0, {picked[2]}=0.",
-    ))
-    steps_txt = [lead]
+    steps_txt = [f"Track {liq} in {vessel}s as exact fractions. Start: {picked[0]}=1, {picked[1]}=0, {picked[2]}=0."]
     ops_sig = []
     for i in range(n_ops):
         nonempty = [c for c in picked if state[c] > 0]
@@ -657,27 +789,21 @@ def _gen_word_transfer(r: random.Random, stage: int) -> tuple[str, dict]:
         dst = r.choice([c for c in picked if c != src])
         fr, fr_w = r.choice(frac_opts)
         before_s = state[src]
+        before_d = state[dst]
         amt = before_s * fr
         state[src] -= amt
         state[dst] += amt
         ops_sig.append(f"{src}>{dst}:{fmt_frac(fr)}")
         stmts.append(f"Pour {fr_w} of the {liq} in the {src} {vessel} into the {dst} {vessel}.")
-        if use_dec_bridge:
-            steps_txt.append(
-                f"Step {i+1}: pour {fmt_decimal_exact(fr)}*{fmt_decimal_exact(before_s)}={fmt_decimal_exact(amt)} "
-                f"from {src} to {dst} ({src}={fmt_decimal_exact(state[src])}; {dst}={fmt_decimal_exact(state[dst])})."
-            )
-        else:
-            steps_txt.append(
-                f"Step {i+1}: pour {fmt_frac(fr)}*{fmt_frac(before_s)}={fmt_frac(amt)} "
-                f"from {src} to {dst} ({src}={fmt_frac(state[src])}; {dst}={fmt_frac(state[dst])})."
-            )
+        sub_s = _frac_add_sub_step(before_s, amt, "-")
+        add_s = _frac_add_sub_step(before_d, amt, "+")
+        steps_txt.append(
+            f"Step {i+1}: {src} has {fmt_frac(before_s)}; pour ({fmt_frac(fr)})*({fmt_frac(before_s)})={fmt_frac(amt)} to {dst}; "
+            f"{src}={fmt_frac(state[src])}, {dst}={fmt_frac(state[dst])}."
+        )
     tgt = picked[0] if r.random() < 0.45 else r.choice(picked)
     ans = fmt_frac(state[tgt])
-    if use_dec_bridge and state[tgt].denominator > 1:
-        steps_txt.append(f"Target {tgt} = {fmt_decimal_exact(state[tgt])} = {ans}.")
-    else:
-        steps_txt.append(f"Target {tgt} = {ans}.")
+    steps_txt.append(f"Final {tgt} = {ans}.")
     prompt = " ".join(stmts) + f" What fraction of the original {liq} is in the {tgt} {vessel} now? (Reply as a reduced fraction like 1/2, or 0.)"
     key = f"pour:{vessel}:{n_ops}:{'|'.join(ops_sig)}:{tgt}"
     return key, dict(

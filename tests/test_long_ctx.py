@@ -11,11 +11,11 @@ from slm.model import Config, SLM
 from slm.tok import ASST, BOS, BYTES, EOT, PAD, USER
 
 
-def _make_model(seed=0, set_decay=0.0, mem_decay=0.0, lex_decay=0.0, read_h=2, near=True, retro_bind=0, lex_ent=32, thin_fed=False, back_reuse=False):
+def _make_model(seed=0, set_decay=0.0, mem_decay=0.0, lex_decay=0.0, read_h=2, retro_bind=0, lex_ent=32, thin_fed=False):
     torch.manual_seed(seed)
     c = Config(
         d=32, n_head=4, head=8, kv_heads=2, mlp=64, n_pre=1, n_loop=2, max_loops=3,
-        chunk=8, dk=16, dv=12, expand=64, active=4, no_m=True, near=near, qk_norm=True,
+        chunk=8, dk=16, dv=12, expand=64, active=4, qk_norm=True,
         relu2=True, coda=1, coda_mlp=48, coda_n_head=2, coda_kv_heads=1,
         fed_once=True, mem_gate=True, mem_read_heads=read_h,
         lex_ent=lex_ent, retro_bind=retro_bind, retro_heads=1 if retro_bind else 1,
@@ -23,10 +23,8 @@ def _make_model(seed=0, set_decay=0.0, mem_decay=0.0, lex_decay=0.0, read_h=2, n
     )
     m = SLM(c).double().eval()
     m.mem.fast_crowd = True
-    m.mem.fast_near = True
     m.thin_fed = thin_fed
     m.thin_once = thin_fed
-    m.back_reuse = back_reuse
     if m.c.lex_ent:
         # Give non-zero o_ent so lex_decay actually changes logits!
         with torch.no_grad():
@@ -81,13 +79,13 @@ def test_zero_decay_matches_default_bit_exact():
 @pytest.mark.parametrize("read_h", [1, 2])
 @pytest.mark.parametrize("retro_bind", [0, 8])
 def test_decay_forward_loaded_dense_step_fp64_parity(read_h, retro_bind):
-    """Exact fp64 parity across dense sets, Loaded, back_reuse, thin_fed, and token-by-token step
+    """Exact fp64 parity across dense sets, Loaded, thin_fed, and token-by-token step
     including TWO sets loaded inside the same chunk (chunks 0 and 1) and a set in the final chunk."""
     m = _make_model(
         seed=7 + read_h + retro_bind,
         set_decay=0.12, mem_decay=0.02, lex_decay=0.03,
-        read_h=read_h, near=True, retro_bind=retro_bind, lex_ent=32,
-        thin_fed=False, back_reuse=False,
+        read_h=read_h, retro_bind=retro_bind, lex_ent=32,
+        thin_fed=False,
     )
     # Build realistic token sequence with fed & non-fed positions spanning 4 chunks (32 tok)
     idx = torch.randint(32, 120, (2, 32))
@@ -111,18 +109,18 @@ def test_decay_forward_loaded_dense_step_fp64_parity(read_h, retro_bind):
         out_loaded, _ = m(idx, sets=loaded_sets, load_at=load_at, thr=0.5)
         out_step, st = _step_with_sets(m, idx, dense_sets, load_at, thr=0.5)
 
-        # Also check `thin_fed=True` + `back_reuse=True` in deep=True mode against reference
-        m.thin_fed = m.thin_once = m.back_reuse = True
+        # Also check `thin_fed=True` in deep=True mode against reference
+        m.thin_fed = m.thin_once = True
         explore = torch.zeros_like(idx, dtype=torch.bool)
         explore[:, 7:11] = True
         explore[:, 21:27] = True
         r_fast = m(idx, explore=explore, deep=True, sets=loaded_sets, load_at=load_at, thr=0.5)
-        m.thin_fed = m.thin_once = m.back_reuse = False
+        m.thin_fed = m.thin_once = False
         r_ref = m(idx, explore=explore, deep=True, sets=dense_sets, load_at=load_at, thr=0.5)
 
         # Verify decay actually changed logits vs zero-decay model (non-vacuous test!)
         m_nd = _make_model(seed=7 + read_h + retro_bind, set_decay=0.0, mem_decay=0.0, lex_decay=0.0,
-                           read_h=read_h, near=True, retro_bind=retro_bind, lex_ent=32)
+                           read_h=read_h, retro_bind=retro_bind, lex_ent=32)
         out_nd, _ = m_nd(idx, sets=m_nd.write_sets(sheets), load_at=load_at, thr=0.5)
 
     assert (out_dense - out_nd).abs().max().item() > 1e-4, "decay must visibly affect outputs"
@@ -141,8 +139,8 @@ def test_write_set_unaffected_by_mem_decay():
         assert torch.equal(m0.write_set(sh, sweeps=3), m1.write_set(sh, sweeps=3))
 
 
-def test_decay_backward_back_reuse_fp64_parity():
-    """Training gradients with `set_decay + mem_decay + lex_decay` match between `Loaded+back_reuse` and `dense`."""
+def test_decay_backward_loaded_fp64_parity():
+    """Training gradients with `set_decay + mem_decay + lex_decay` match between `Loaded+thin_fed` and `dense`."""
     idx = torch.randint(32, 120, (2, 32))
     idx[:, 0] = BOS; idx[:, 1] = USER; idx[:, 6] = ASST; idx[:, 14] = USER; idx[:, 21] = ASST
     sheets = torch.randint(32, 120, (2, 3, 8))
@@ -151,9 +149,9 @@ def test_decay_backward_back_reuse_fp64_parity():
     think = torch.zeros_like(idx, dtype=torch.bool)
     think[:, 6:14] = True; think[:, 21:] = True
 
-    def _run(back_reuse, use_loaded):
+    def _run(use_loaded):
         m = _make_model(seed=19, set_decay=0.10, mem_decay=0.02, lex_decay=0.02,
-                        read_h=2, near=True, lex_ent=32, thin_fed=use_loaded, back_reuse=back_reuse)
+                        read_h=2, lex_ent=32, thin_fed=use_loaded)
         m.train()
         sets = compact_sets(m, sheets, load_at, None, None) if use_loaded else m.write_sets(sheets)
         r = m(idx, explore=think, deep=True, sets=sets, load_at=load_at)
@@ -161,8 +159,8 @@ def test_decay_backward_back_reuse_fp64_parity():
         loss.backward()
         return loss.item(), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
 
-    l_ref, g_ref = _run(back_reuse=False, use_loaded=False)
-    l_fast, g_fast = _run(back_reuse=True, use_loaded=True)
+    l_ref, g_ref = _run(use_loaded=False)
+    l_fast, g_fast = _run(use_loaded=True)
     assert abs(l_ref - l_fast) < 1e-13
     assert set(g_ref) == set(g_fast)
     for k in g_ref:

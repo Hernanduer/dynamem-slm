@@ -1,4 +1,4 @@
-"""Tests for U4b (--anchor) and U2 (--step-drop, --whole-drop, --self-feed, --silent-on, --silent-explore) on main."""
+"""Tests for U4b (--anchor) and U2 (--step-drop, --whole-drop, --self-feed) on main."""
 import copy
 import random
 
@@ -13,9 +13,8 @@ from slm.tok import ASST, EOT, PAD, USER, VOCAB, Vocab
 def _mini(**kw):
     base = dict(d=48, n_head=4, kv_heads=2, head=12, mlp=96, n_pre=2, n_loop=2, max_loops=6, cap=14, chunk=16,
                 dk=32, dv=16, expand=256, active=8, words=40, dw=24, id_dim=8, small_emb=True, in_proj=True,
-                slots=2, feed=True, point=16, ahead=True, nowhere=True, no_m=True, after_spot=True, qk_norm=True,
-                fed_once=True, mem_gate=True, relu2=True, loop_mlp=128, coda=1, coda_mlp=96, coda_n_head=2, coda_kv_heads=1,
-                near=True)
+                slots=2, feed=True, point=16, ahead=True, nowhere=True, after_spot=True, qk_norm=True,
+                fed_once=True, mem_gate=True, relu2=True, loop_mlp=128, coda=1, coda_mlp=96, coda_n_head=2, coda_kv_heads=1)
     base.update(kw)
     torch.manual_seed(0)
     m = SLM(Config(**base)).double()
@@ -144,7 +143,7 @@ def test_step_drop_and_whole_drop_mask_loss_and_keep_chain_length():
 
 
 def test_self_feed_passes_gradients_to_thought_and_pointer():
-    m = _mini(max_loops=4, cap=10, near=False)
+    m = _mini(max_loops=4, cap=10)
     B, T = 2, 32
     idx = torch.full((B, T), ord("a"), dtype=torch.long)
     idx[:, 0] = USER
@@ -169,65 +168,6 @@ def test_self_feed_passes_gradients_to_thought_and_pointer():
     assert m.fed.grad is not None and m.fed.grad.abs().max() > 1e-8
 
 
-def test_pushed_silent_tokens_match_step_through_gated_coda():
-    """U2(c) (`silent_on` + `silent_explore`) with `coda`: training's gated coda matches `step()` to <1e-10 in fp64."""
-    torch.manual_seed(0)
-    D, N, T = 6, 4, 48
-    m = _mini(max_loops=D, cap=D + N, chunk=16, silent_on=N, fed_once=False, near=False)
-    with torch.no_grad():
-        m.says.bias.fill_(-30.0)  # no thought said: silent passes only
-    stops = torch.tensor([D + N] * 12 + [D + 2] * 12 + [D] * 12 + [2] * 12)
-    sched = torch.where(torch.arange(D + N)[None] >= stops[:, None], 10.0, -10.0).double()
-
-    class Forced(torch.nn.Module):
-        at, r = None, 0
-
-        def forward(self, h):
-            r, self.r = self.r, self.r + 1
-            return (sched[:, r].view(*h.shape[:-1], 1) if self.at is None else sched[self.at, r].expand(*h.shape[:-1], 1)).to(h.dtype)
-
-    orig_halt = m.halt
-    m.halt = Forced()
-    idx = torch.randint(0, 256 + 40, (1, T))
-    idx[idx >= 256] += VOCAB - 256
-    cis = rope(0, T, m.c.hd, idx.device)
-    none = torch.full((1, D - 1, 2, T), -1)
-    with torch.no_grad():
-        h, stop, ran, table, keys, late, (xs, fin) = m(
-            idx, explore=torch.ones(1, T, dtype=torch.bool), deep=True, thoughts=none, points=none,
-            far=torch.zeros((0, 2), dtype=torch.long), pushed=torch.ones(1, T, dtype=torch.bool), cis=cis,
-        )
-        lb, lt, _, lstop, lran, lx = late
-        assert ran.all() and lran.all() and torch.equal(lt, torch.arange(T)) and m.halt.r == D + N
-        s, b, t = stops.clamp(max=D + N - 1), torch.zeros(T, dtype=torch.long), torch.arange(T)
-
-        held = m._coda_held(xs, fin, stop, ran, late=(lb, lt, lstop, lran, lx))
-        kvs = m._coda_finals(held, cis)
-        early = s < D
-        said = torch.empty(T, m.c.d, dtype=xs.dtype)
-        said[early] = m.norm(m._coda_rows(xs[s[early], 0, t[early]], kvs, cis, b[early], t[early]))
-        said[~early] = m.norm(m._coda_rows(lx[s[~early] - D, t[~early]], kvs, cis, lb[~early], lt[~early]))
-        trained_logits = said @ table.T
-
-        st, stepped = m.init_state(1, "cpu"), []
-        for k in range(T):
-            m.halt.at, m.halt.r = k, 0
-            stepped.append(m.step(idx[:, k], st, thr=0.5)[0])
-        stepped = torch.stack(stepped).reshape(T, -1)
-        assert int(st["passes"]) == int((s + 1).sum())
-        assert (trained_logits - stepped).abs().max() < 1e-10
-
-        # Also check forward(thr=0.5) inference matches step() on silent passes past D with real halt gate
-        m.halt = orig_halt
-        m.halt.bias.fill_(-5.0)  # drive tokens past D silently (says.bias = -30 -> no thoughts)
-        fwd_out, info = m(idx, thr=0.5)
-        st2 = m.init_state(1, "cpu")
-        stepped2 = torch.stack([m.step(idx[:, k], st2, thr=0.5)[0] for k in range(T)]).reshape(T, -1)
-        assert int(info["passes"]) > D * T  # actually ran silent passes past D!
-        assert int(info["passes"]) == int(st2["passes"])
-        assert (fwd_out[0] - stepped2).abs().max() < 1e-10
-
-
 def test_train_cli_u2_u4b_roundtrip(tmp_path, monkeypatch):
     import slm.tasks as T
     import train
@@ -239,20 +179,17 @@ def test_train_cli_u2_u4b_roundtrip(tmp_path, monkeypatch):
     train.main(["--out", str(out), "--steps", "2", "--second-at", "1", "--eval-every", "2",
                 "--batch-tokens", "512", "--lens", "256", "--workers", "1", "--stories", "", "--words", "",
                 "--no-compile", "--seed", "0",
-                "--anchor", "--step-drop", "0.25", "--whole-drop", "0.15", "--self-feed", "0.5",
-                "--silent-on", "4", "--silent-explore", "0.1"])
+                "--anchor", "--step-drop", "0.25", "--whole-drop", "0.15", "--self-feed", "0.5"])
     m = load(str(out / "model.pt"), "cpu")
     assert m.c.anchor is True
     assert m.c.step_drop == pytest.approx(0.25)
     assert m.c.whole_drop == pytest.approx(0.15)
     assert m.c.self_feed == pytest.approx(0.5)
-    assert m.c.silent_on == 4
-    assert m.c.silent_explore == pytest.approx(0.1)
 
 
 def test_all_u2_u4b_combined_task_and_story_batches():
     """All U4b + U2 features active together on both task (with >max_loops chain + pointing) and story (rest=True) batches."""
-    m = _mini(max_loops=4, cap=12, anchor=True, step_drop=0.25, whole_drop=0.15, self_feed=0.5, silent_on=4, silent_explore=0.5)
+    m = _mini(max_loops=4, cap=12, anchor=True, step_drop=0.25, whole_drop=0.15, self_feed=0.5)
     B, T = 2, 32
     idx = torch.full((B, T), ord("a"), dtype=torch.long)
     idx[:, 0] = USER
@@ -278,12 +215,11 @@ def test_all_u2_u4b_combined_task_and_story_batches():
     loss, st = m.loss(idx, mask, think, thoughts=thoughts, points=points, p_seq=1.0, p_think=1.0,
                       step_drop=0.25, whole_drop=0.15, self_feed=0.5)
     assert torch.isfinite(loss)
-    assert "silent" in st and "silent_pushed" in st and "silent_run" in st
     loss.backward()
     assert m.anchor.grad is not None and torch.isfinite(m.anchor.grad).all()
     assert all(p.grad is None or torch.isfinite(p.grad).all() for p in m.parameters())
 
-    # Story batch (rest=True, calm=all True, no thoughts) with silent_on active
+    # Story batch (rest=True, calm=all True, no thoughts)
     m.zero_grad()
     calm = torch.ones(B, T, dtype=torch.bool)
     w = torch.ones(B, T, dtype=torch.float64)
@@ -294,7 +230,7 @@ def test_all_u2_u4b_combined_task_and_story_batches():
 
 
 def test_flags_off_invariants():
-    """With all U4b/U2 flags off, no anchor param exists, no silent stats are emitted, and step_drop/whole_drop/self_feed=0 match default."""
+    """With all U4b/U2 flags off, no anchor param exists, and step_drop/whole_drop/self_feed=0 match default."""
     m = _mini(max_loops=4, cap=10)
     assert not hasattr(m, "anchor")
     B, T = 2, 32

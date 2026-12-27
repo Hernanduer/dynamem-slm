@@ -313,10 +313,7 @@ class PickTF:
                 pointing_go = pointing_go & has_go[:, 0]
 
             if late:
-                if c.silent_on and r < D - 1 + c.silent_on:
-                    need_go = torch.ones(len(idx_go), dtype=torch.bool, device=dev)
-                else:
-                    need_go = has_go[:, 0]
+                need_go = has_go[:, 0]
                 go[idx_go] = need_go
                 has_go = has_go & need_go[:, None]
                 if c.point:
@@ -400,8 +397,7 @@ class PickTF:
                         lp.index_add_(0, rows_p[is_m], lp_pt)
                 first[rows_p], last[rows_p] = f_out, l_out
         elif late and hgo.any():
-            if not (c.silent_on and r < D - 1 + c.silent_on):
-                go = torch.zeros_like(go)
+            go = torch.zeros_like(go)
 
         # Record compact feed state (for replay `thoughts`/`points` on real going positions)
         if c.feed and r < top - 1:

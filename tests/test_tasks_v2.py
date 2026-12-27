@@ -785,15 +785,15 @@ def test_evaluate_think_span_mask_and_nonvacuous_after_think():
 
 
 def test_active_equalizer_covers_v2_and_excludes_chat_think():
-    """Upgraded equalizer scores verifiable `EvW=0` tasks (`div` + Tasks v2), excludes phrasing-variable
-    and `w.training`-only `<think>` tasks (`ADAPT_EXCLUDE`), and computes active-mix-weighted mean without
-    breaking legacy `remix(score)` defaults."""
+    """Upgraded equalizer scores verifiable `EvW=0` tasks (Tasks v2), excludes phrasing-variable,
+    OOW-protected (`passage/who/color/where`), and `w.training`-only `<think>` tasks (`div`, `ADAPT_EXCLUDE`),
+    and computes active-mix-weighted mean without breaking legacy `remix(score)` defaults."""
     names = [t[0] for t in T.TASKS]
     boost = {**T.TRAIN}
     cum = train._adapt_extra_cum(boost)
     assert cum is not None
     w_eff = [b - a for a, b in zip([0] + cum, cum)]
-    for nm in ("div", *V2.V2_NAMES):
+    for nm in V2.V2_NAMES:
         assert w_eff[names.index(nm)] > 0, nm
     for nm in train.ADAPT_EXCLUDE:
         assert w_eff[names.index(nm)] == 0, nm
@@ -816,12 +816,14 @@ def test_active_equalizer_covers_v2_and_excludes_chat_think():
         if nm in train.ADAPT_EXCLUDE:
             continue
         score[i, 1] = 20
-        score[i, 0] = 20 if evw > 0 else (2 if nm in ("igsm", "div") else 10)
+        score[i, 0] = 20 if evw > 0 else (2 if nm in ("igsm", "clrs_algo") else 10)
     mix_t = torch.tensor([b - a for a, b in zip([0] + T.boosted(T.TRAIN), T.boosted(T.TRAIN))], dtype=torch.float64)
     _, times = train.remix(score, base_weights=mix_t)
     assert times[names.index("bool")] < 0.4
     assert times[names.index("igsm")] > 2.0
-    assert times[names.index("div")] > 2.0
+    assert times[names.index("clrs_algo")] > 2.0
+    assert times[names.index("div")] == 1.0
+    assert times[names.index("passage")] == 1.0
     assert times[names.index("word_math")] == 1.0
     assert times[names.index("chat_mem")] == 1.0
     assert times[names.index("think")] == 1.0
@@ -885,7 +887,7 @@ def test_n569_loop_ctrl_widening_parity():
     torch.manual_seed(569)
     base_kw = dict(
         d=64, n_head=4, kv_heads=2, mlp=128, loop_mlp=128, n_pre=1, n_loop=1, coda=1,
-        chunk=16, max_loops=3, cap=3, simple_hc=True, loopback=True, pass_attn_heads=4,
+        chunk=16, max_loops=3, cap=3, loopback=True, pass_attn_heads=4,
         step_gate_dx=True, anchor=True,
     )
     m_old = SLM(Config(**base_kw, lanes=8, lane_k=4, pass_attn=32, step_gate=32)).eval()

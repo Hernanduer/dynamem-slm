@@ -1,5 +1,5 @@
-"""Exact fp64, CUDA, compile, and step/prefill parity tests for `Config.mem_pre_loop` (D293:
-Overlay `dM` read & pass-0 write moved to the entrance of `loop[0]`, within-chunk `near` dropped)."""
+"""Exact fp64, CUDA, compile, and step/prefill parity tests for pre-loop Overlay `dM`
+(read & pass-0 write at the entrance of `loop[0]`) and legacy-checkpoint load guards."""
 import copy
 from dataclasses import replace
 import pytest
@@ -12,15 +12,15 @@ def _cfg(**over):
     kw = dict(
         vocab=272, d=64, n_head=4, head=16, kv_heads=4, mlp=128, loop_mlp=128, coda_mlp=128,
         n_pre=2, n_loop=3, chunk=8, max_loops=4, cap=10, dk=32, dv=32, expand=128, active=8,
-        near=False, mem_pre_loop=True, coda=1, coda_n_head=4, coda_kv_heads=4,
+        coda=1, coda_n_head=4, coda_kv_heads=4,
         feed=True, slots=2, point=16, ahead=True, nowhere=True,
         point_mid=True, point_ctx=True, point_pos=True, point_pos_cap=1.5, point_span=True,
         point_span_mono=True, point_vis=True, aim_mlp=32,
         qk_norm=True, v_res=True, pre_canon=True, anchor=True,
-        lanes=4, lane_k=2, simple_hc=True, pass_attn=16, pass_attn_heads=2, loopback=True,
+        lanes=4, lane_k=2, pass_attn=16, pass_attn_heads=2, loopback=True,
         step_gate=16, step_gate_dx=True, halt_delta=True, mem_gate=True,
         loop_mid_kv=True, attn_gate=True, mem_read_heads=2, retro_bind=16, retro_heads=1,
-        lex_ent=64, set_decay=0.08, fed_once=True, no_m=True,
+        lex_ent=64, set_decay=0.08, fed_once=True,
     )
     kw.update(over)
     return Config(**kw)
@@ -42,42 +42,282 @@ def _init_nontrivial(m):
             m.lex_ent.o_ent.weight.normal_(0, 0.25)
 
 
-def test_mem_pre_loop_guards_and_zero_weight_delta(tmp_path):
-    with pytest.raises(AssertionError, match="near"):
-        SLM(_cfg(mem_pre_loop=True, near=True))
-    m_pre = SLM(_cfg(mem_pre_loop=True, near=False))
-    m_post = SLM(_cfg(mem_pre_loop=False, near=False))
-    assert m_pre.n_params() == m_post.n_params()
+def test_mem_pre_loop_save_load_and_legacy_gone_guards(tmp_path):
+    """Active checkpoints (including E333-era cfg keys, save_swa, and single-lane simple_hc=False) load
+    with exact logits & dM parity; unmarked pre-D293 and retired legacy flags raise ValueError (even under -O)."""
+    import subprocess
+    import sys
+    from train import save_swa
+
+    torch.manual_seed(17)
+    m_pre = SLM(_cfg()).eval()
+    _init_nontrivial(m_pre)
+    idx = torch.randint(10, 50, (2, 16))
+    with torch.no_grad():
+        ref_lg, ref_info = m_pre(idx, overlay=True, thr=0.5)
+
     save(m_pre, str(tmp_path))
     m_loaded = load(str(tmp_path / "model.pt"))
-    assert m_loaded.c.mem_pre_loop is True and m_loaded.c.near is False
+    assert m_loaded.n_params() == m_pre.n_params()
+    with torch.no_grad():
+        got_lg, got_info = m_loaded(idx, overlay=True, thr=0.5)
+    assert torch.equal(got_lg, ref_lg)
+    assert torch.equal(got_info["dM"], ref_info["dM"])
+
+    # Verify save_swa also preserves explicit format markers and exact parity
+    swa_dir = tmp_path / "swa"
+    sd_cpu = {k: v.detach().cpu().clone() for k, v in m_pre.state_dict().items()}
+    save_swa(m_pre, sd_cpu, 1, swa_dir)
+    m_swa = load(str(swa_dir / "model.pt"))
+    with torch.no_grad():
+        swa_lg, swa_info = m_swa(idx, overlay=True, thr=0.5)
+    assert torch.equal(swa_lg, ref_lg)
+    assert torch.equal(swa_info["dM"], ref_info["dM"])
+
+    # Simulate an E333-era checkpoint carrying retired-but-active default keys
+    ck = torch.load(str(tmp_path / "model.pt"), map_location="cpu")
+    ck["cfg"].update(mem_pre_loop=True, no_m=True, pass_emb=True, simple_hc=True, near=False,
+                     infiloop=False, loop_deep_experts=0, loop_deep_from=8,
+                     loop0_frozen_kv=False, loop_mid_mlp_only=False, point_rope=0, silent_on=0, silent_explore=0.0)
+    torch.save(ck, str(tmp_path / "e333_like.pt"))
+    m_e333 = load(str(tmp_path / "e333_like.pt"))
+    with torch.no_grad():
+        e_lg, e_info = m_e333(idx, overlay=True, thr=0.5)
+    assert torch.equal(e_lg, ref_lg)
+    assert torch.equal(e_info["dM"], ref_info["dM"])
+
+    # Single-lane checkpoint with simple_hc=False must load with exact logits & dM parity
+    m_l1 = SLM(_cfg(lanes=1, lane_k=0)).eval()
+    _init_nontrivial(m_l1)
+    with torch.no_grad():
+        l1_lg, l1_info = m_l1(idx, overlay=True, thr=0.5)
+    l1_dir = tmp_path / "l1"
+    l1_dir.mkdir()
+    save(m_l1, str(l1_dir))
+    ck_l1 = torch.load(str(l1_dir / "model.pt"), map_location="cpu")
+    ck_l1["cfg"]["simple_hc"] = False
+    torch.save(ck_l1, str(l1_dir / "l1_simple_false.pt"))
+    m_l1_loaded = load(str(l1_dir / "l1_simple_false.pt"))
+    with torch.no_grad():
+        l1_lg2, l1_info2 = m_l1_loaded(idx, overlay=True, thr=0.5)
+    assert torch.equal(l1_lg2, l1_lg)
+    assert torch.equal(l1_info2["dM"], l1_info["dM"])
+
+    # Unmarked historical checkpoints (missing mem_pre_loop, no_m, or simple_hc with lanes > 1) must raise ValueError
+    unmarked_paths = []
+    for drop_key in ("mem_pre_loop", "no_m", "simple_hc"):
+        ck_old = copy.deepcopy(ck)
+        del ck_old["cfg"][drop_key]
+        p_old = tmp_path / f"unmarked_{drop_key}.pt"
+        torch.save(ck_old, str(p_old))
+        unmarked_paths.append(str(p_old))
+        with pytest.raises(ValueError, match=drop_key):
+            load(str(p_old))
+
+    # Retired non-default values must raise ValueError on load (full coverage of all retired flags)
+    bad_paths = []
+    for bad_key, bad_val in (
+        ("mem_pre_loop", False), ("no_m", False), ("pass_emb", False), ("simple_hc", False),
+        ("near", True), ("infiloop", True), ("loop_deep_experts", 2),
+        ("loop0_frozen_kv", True), ("loop_mid_mlp_only", True),
+        ("point_rope", 4), ("silent_on", 2), ("silent_explore", 0.1),
+    ):
+        ck_bad = copy.deepcopy(ck)
+        ck_bad["cfg"][bad_key] = bad_val
+        p_bad = tmp_path / f"bad_{bad_key}.pt"
+        torch.save(ck_bad, str(p_bad))
+        bad_paths.append(str(p_bad))
+        with pytest.raises(ValueError):
+            load(str(p_bad))
+
+    # Optimized Python (`python -O`) must NOT disable checkpoint rejection
+    check_code = (
+        "import sys; from slm.model import load\n"
+        "for p in sys.argv[1:]:\n"
+        "    try:\n"
+        "        load(p)\n"
+        "    except ValueError:\n"
+        "        continue\n"
+        "    raise RuntimeError(f'accepted {p} under -O')\n"
+    )
+    probe_paths = [unmarked_paths[0], bad_paths[0], bad_paths[4], bad_paths[7]]
+    res = subprocess.run([sys.executable, "-O", "-c", check_code, *probe_paths], capture_output=True, text=True)
+    assert res.returncode == 0, f"python -O failed: {res.stderr}"
+
+
+def test_pre_loop_beyond_cg_part_a_and_part_b_cpu_signature():
+    """CPU signature & autograd regression test for `PreLoopBeyondCGPool._part_a` and `_part_b` (guards CUDA-only pool calls)."""
+    from slm.beyond_cg import PreLoopBeyondCGPool
+
+    torch.manual_seed(31)
+    m = SLM(_cfg(chunk=8, max_loops=4, cap=6, mem_read_heads=2, loop_split_gates=True)).train()
+    _init_nontrivial(m)
+    pool = PreLoopBeyondCGPool(m)
+    K, U, C = 3, 8, m.c.chunk
+    C2 = 2 * C
+    d = m.c.d
+    S_l = m.c.lanes - 1
+    P_h, P_d = m.PASS_HIST, d + m.c.pass_attn
+    n_loop = len(m.loop)
+    g, hd = m.loop[0].g, m.loop[0].hd
+
+    xk = torch.randn(K, d, requires_grad=True)
+    sk = torch.randn(K, S_l, d, requires_grad=True)
+    phk = torch.randn(K, P_h, P_d, requires_grad=True)
+    on = torch.tensor([True, True, False])
+    lift = torch.randn(d, requires_grad=True)
+    xak = torch.randn(K, d, requires_grad=True)
+    hm = torch.ones(P_h, dtype=torch.bool)
+
+    y_in, h_m, z_idx, z_val, hnk, xk_in = pool._part_a(xk, sk, phk, on, lift, xak, hm)
+    assert y_in.shape == (K, d) and z_idx.shape == (K, m.mem.read_h, m.c.active)
+
+    back = torch.randn(K, d, requires_grad=True)
+    got_mem = torch.randn(K, m.mem.read_h, m.c.dv, requires_grad=True)
+    gd = torch.ones(K, 1, dtype=torch.bool)
+    from slm.layers import rope
+    ck = rope(0, K, m.c.hd, xk.device)
+    sees = torch.zeros(K, 1, 1, C2, dtype=torch.bool)
+    sees[:, :, :, 0] = True
+    wi = torch.zeros(1, dtype=torch.long)
+    wj = torch.zeros(1, dtype=torch.long)
+    ww = torch.zeros(1, dtype=torch.long)
+    tlim = torch.zeros(K, dtype=torch.int32)
+    bounds = torch.zeros(K + 1, dtype=torch.int32)
+    wj32 = torch.zeros(1, dtype=torch.int32)
+    ww32 = torch.zeros(1, dtype=torch.int32)
+    back_2d = torch.zeros(K, C2, dtype=torch.int32)
+    v0k = torch.randn(1, g, K, hd, requires_grad=True)
+    kv_u = [torch.randn(U, g, 2 * hd) for _ in range(n_loop)]
+    kv_toks = [torch.zeros((), requires_grad=True) for _ in range(n_loop)]
+    kv_bids = [torch.zeros((), dtype=torch.int64) for _ in range(n_loop)]
+    midk = [torch.randn(K, d, requires_grad=True) for _ in range(n_loop - 1)]
+    mem_ok = torch.ones(K, dtype=torch.bool)
+    sg_midk = [torch.randn(K, d, requires_grad=True)] if (m.c.loop_split_gates and m.c.loop_mid_kv and n_loop > 1) else []
+
+    # Call _part_b directly with gradients enabled (same contract as PreLoopBeyondCGPool.get_bucket parameter discovery)
+    ob = pool._part_b(
+        xk, sk, phk, on, back, got_mem, gd, y_in, h_m, hnk, xk_in,
+        lift, ck, sees, wi, wj, ww, tlim, bounds, wj32, ww32, back_2d, v0k, on, mem_ok,
+        *kv_u, *kv_toks, *kv_bids, *midk, *sg_midk,
+    )
+    assert len(ob) == 7 + (n_loop - 1) + len(sg_midk)
+    assert ob[4].shape == (K, S_l, d)
+    loss = sum(t.float().pow(2).mean() for t in ob)
+    loss.backward()
+    assert m.mhc_gate.weight.grad is not None and torch.isfinite(m.mhc_gate.weight.grad).all()
+    assert m.loop[0].qkv.weight.grad is not None and torch.isfinite(m.loop[0].qkv.weight.grad).all()
+
+
+@pytest.mark.parametrize("thin_once", [True, False])
+@pytest.mark.parametrize("lanes,pass_attn", [(4, 0), (1, 16), (4, 16)])
+@pytest.mark.parametrize("thin_ckpt", [False, True])
+def test_single_loop_block_compact_thin_parity(thin_once, lanes, pass_attn, thin_ckpt):
+    """Regression test for H2: `n_loop=1` with compact thin training (`thin_mlp=True`, factored `use_fkv0`)
+    must match dense forward and backward gradients exactly in fp64 across `thin_once`, `lanes`, `pass_attn`, `thin_ckpt`."""
+    torch.manual_seed(101 + int(thin_once) + lanes + pass_attn + int(thin_ckpt))
+    cfg = _cfg(
+        n_loop=1, chunk=8, max_loops=4, cap=6,
+        lanes=lanes, lane_k=2 if lanes > 1 else 0,
+        pass_attn=pass_attn, pass_attn_heads=2 if pass_attn else 1,
+        loopback=bool(pass_attn), loop_mid_kv=False, pre_canon=False,
+    )
+    m_dense = SLM(cfg).double().train()
+    _init_nontrivial(m_dense)
+    with torch.no_grad():
+        m_dense.halt.bias.fill_(0.5)
+    m_dense.alone = m_dense.alone_fed = 0.0
+    m_dense.thin_fed = m_dense.thin_mlp = m_dense.split = False
+
+    m_thin = copy.deepcopy(m_dense)
+    m_thin.thin_fed = True
+    m_thin.thin_mlp = True
+    m_thin.thin_once = thin_once
+    m_thin.thin_ckpt = thin_ckpt
+
+    B, T = 2, 16
+    idx = torch.randint(10, 50, (B, T))
+    idx[:, 4] = ASST
+    w = torch.ones(B, T, dtype=torch.float64)
+    think = torch.zeros(B, T, dtype=torch.bool)
+    think[:, 4:14] = True
+
+    torch.manual_seed(777)
+    l_d, _ = m_dense.loss(idx, w, think, p_seq=0.5, p_think=0.5)
+    l_d.backward()
+    torch.manual_seed(777)
+    l_t, _ = m_thin.loss(idx, w, think, p_seq=0.5, p_think=0.5)
+    l_t.backward()
+
+    assert abs(l_t.item() - l_d.item()) < 1e-10, f"loss diff {abs(l_t.item() - l_d.item())}"
+    for (n, pd), (_, pt) in zip(m_dense.named_parameters(), m_thin.named_parameters()):
+        if pd.grad is None:
+            assert pt.grad is None, f"unexpected grad on {n}"
+        else:
+            assert pt.grad is not None, f"missing grad on {n}"
+            assert (pt.grad - pd.grad).abs().max().item() < 1e-9, f"grad diff on {n}"
+
+
+def test_decode_bare_expand0_b1_cg_key_and_parity(monkeypatch):
+    """Regression test for M3: `expand=0`, `overlay=False`, `B=1` must match forward==step exactly and
+    build a CUDA-Graph cache key in `_get_step_cg` without indexing dense `st['key'][1]` as a tuple."""
+    from slm.cache import Window
+    from slm.memory import Pending
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    torch.manual_seed(53)
+    m = SLM(_cfg(expand=0, active=0, retro_bind=0, lex_ent=0, chunk=4, max_loops=3, cap=4)).double().eval()
+    _init_nontrivial(m)
+    idx = torch.randint(10, 50, (1, 12))
+    idx[:, 3] = ASST
+    with torch.no_grad():
+        fwd_l, _ = m.forward(idx, overlay=False, thr=0.5)
+        st = m.init_state(1, idx.device)
+        step_l = torch.stack([m.step(idx[:, p], st, overlay=False, thr=0.5) for p in range(12)], 1)
+    assert (step_l - fwd_l).abs().max().item() < 1e-10
+
+    # Exercise `_get_step_cg` eligibility + cache-key construction directly on CPU with a capturing cache sentinel
+    assert not isinstance(st["key"][1], tuple) and st["key"][1].shape[0] == 1
+    captured = {}
+
+    class _CaptureCache(dict):
+        def __contains__(self, k):
+            captured["key"] = k
+            return True
+
+        def __getitem__(self, k):
+            return {"sentinel": True}
+
+    st["_cg_cache"] = _CaptureCache()
+    win = Window(st, 1, m.c.chunk, m.c.max_loops, m.c.top, len(m.pre), len(m.loop), idx.device, sparse_mid=False, kv_half=False)
+    pend = Pending(m.mem, st, m.c.chunk, overlay=False)
+    got = m._get_step_cg(idx[:, 0], st, win, pend, overlay=False, bare=True, table=m.table(), sk_step=None, has_pick=False)
+    assert got == {"sentinel": True}
+    assert "key" in captured
 
 
 def test_mem_pre_loop_causal_loop0_sees_dm_on_pass0():
-    """Verify `dM` read actually enters `loop[0]` on pass 0 under `mem_pre_loop=True` (unlike `False`)."""
+    """Verify `dM` read enters `loop[0]` on pass 0."""
     torch.manual_seed(7)
-    for pre_flag in (True, False):
-        m = SLM(_cfg(mem_pre_loop=pre_flag, lex_ent=0, mem_read_heads=2)).double().eval()
-        _init_nontrivial(m)
-        B, T = 1, 16
-        idx = torch.randint(10, 50, (B, T))
-        seen_in = []
-        hook = m.loop[0].register_forward_pre_hook(lambda mod, args: seen_in.append(args[0].detach().clone()))
-        try:
-            sheet = torch.randint(10, 50, (B, 1, 8))
-            sets = m.write_sets(sheet)
-            load_at = torch.tensor([[0]])
-            m.forward(idx, overlay=True, sets=sets, load_at=load_at, thr=0.9999)
-            in_with = seen_in.pop()
-            m.forward(idx, overlay=True, sets=None, load_at=None, thr=0.9999)
-            in_without = seen_in.pop()
-        finally:
-            hook.remove()
-        diff = (in_with - in_without).abs().max().item()
-        if pre_flag:
-            assert diff > 1e-4, f"loop[0] input did not see dM read on pass 0 (diff={diff})"
-        else:
-            assert diff < 1e-12, f"post-loop model unexpectedly leaked dM into pass-0 loop[0] (diff={diff})"
+    m = SLM(_cfg(lex_ent=0, mem_read_heads=2)).double().eval()
+    _init_nontrivial(m)
+    B, T = 1, 16
+    idx = torch.randint(10, 50, (B, T))
+    seen_in = []
+    hook = m.loop[0].register_forward_pre_hook(lambda mod, args: seen_in.append(args[0].detach().clone()))
+    try:
+        sheet = torch.randint(10, 50, (B, 1, 8))
+        sets = m.write_sets(sheet)
+        load_at = torch.tensor([[0]])
+        m.forward(idx, overlay=True, sets=sets, load_at=load_at, thr=0.9999)
+        in_with = seen_in.pop()
+        m.forward(idx, overlay=True, sets=None, load_at=None, thr=0.9999)
+        in_without = seen_in.pop()
+    finally:
+        hook.remove()
+    diff = (in_with - in_without).abs().max().item()
+    assert diff > 1e-4, f"loop[0] input did not see dM read on pass 0 (diff={diff})"
 
 
 def test_mem_pre_loop_write_set_matches_forward_dm_fp64():
@@ -96,11 +336,11 @@ def test_mem_pre_loop_write_set_matches_forward_dm_fp64():
     from slm.model import rope
     cis = rope(0, idx.shape[1], m.c.hd, idx.device).double()
     cis_r = rope(0, idx.shape[1], m.mem.retro_d, idx.device).double()
-    rows, val_z, v, scale, sp, slow = m._sheet_encode(x_emb, idx != 0, cis, cis_r)
+    rows, val_z, v, scale, sp = m._sheet_encode(x_emb, idx != 0, cis, cis_r)
     dM = val_z.new_zeros(len(idx), m.c.expand, m.c.dv)
     for s in range(rows.shape[1]):
         dM = (m.mem.write_first_gathered if s == 0 else m.mem.write_gathered)(
-            dM, rows[:, s], val_z[:, s], None if slow is None else slow[:, s], v[:, s], scale[:, s],
+            dM, rows[:, s], val_z[:, s], None, v[:, s], scale[:, s],
         )
     assert (dM - dm_ws).abs().max().item() < 1e-12
 
@@ -226,7 +466,6 @@ def test_mem_pre_loop_cuda_compiled_and_step_cg_target_arch():
         mlp=512, loop_mlp=512, coda_mlp=512, chunk=64, words=64, dw=192, id_dim=64,
         small_emb=True, in_proj=True, dk=160, dv=128, expand=512, active=16,
         lanes=8, lane_k=4, pass_attn=32, pass_attn_heads=4, lex_ent=256, retro_bind=64,
-        mem_pre_loop=True, near=False,
     )
     m_c = SLM(cfg).to(dev).train()
     _init_nontrivial(m_c)
@@ -316,9 +555,8 @@ def test_mem_pre_loop_harness_ragged_matches_single_fp64():
     assert [list(s.answer) for s in streams] == ref_outs
 
 
-def test_mem_pre_loop_train_cli_forces_no_near(tmp_path, monkeypatch):
-    """Verify `train.py --mem-pre-loop --second-at 0` forces `cfg.near=False` even in Stage 2,
-    runs cleanly end-to-end, and blocks flipping `--mem-pre-loop` on `--resume`."""
+def test_mem_pre_loop_train_cli_smoke(tmp_path, monkeypatch):
+    """Verify `train.py` runs cleanly end-to-end with pre-loop Overlay and SimpleHC."""
     import train as train_mod
     Vocab = train_mod.Vocab
 
@@ -336,29 +574,27 @@ def test_mem_pre_loop_train_cli_forces_no_near(tmp_path, monkeypatch):
         "--n-loop", "3", "--chunk", "16", "--lens", "32", "--story-max", "32",
         "--batch-tokens", "64", "--grad-accum", "1",
         "--expand", "128", "--dv", "32", "--mem-read-heads", "2",
-        "--retro-bind", "16", "--lex-ent", "64", "--lanes", "4", "--lane-k", "2", "--simple-hc",
+        "--retro-bind", "16", "--lex-ent", "64", "--lanes", "4", "--lane-k", "2",
         "--pass-attn", "16", "--pass-attn-heads", "2", "--loopback",
-        "--near", "--second-at", "0", "--steps", "2", "--stop-at", "1", "--eval-every", "4",
+        "--second-at", "0", "--steps", "2", "--stop-at", "1", "--eval-every", "4",
     ]
-    train_mod.main(common + ["--mem-pre-loop"])
+    prev_prec = torch.get_float32_matmul_precision()
+    try:
+        train_mod.main(common)
+    finally:
+        torch.set_float32_matmul_precision(prev_prec)
     m = load(str(out_dir / "model.pt"))
-    assert m.c.mem_pre_loop is True
-    assert m.c.near is False
-    # Resuming with conflicting --no-mem-pre-loop must fail loudly
-    with pytest.raises(AssertionError, match="mem-pre-loop"):
-        train_mod.main(common + ["--resume", str(out_dir / "model.pt"), "--start-step", "1", "--stop-at", "2", "--no-mem-pre-loop"])
+    assert m.c.lanes == 4 and m.c.loopback is True
 
 
-@pytest.mark.parametrize("mem_pre_loop", [True, False])
 @pytest.mark.parametrize("thin_once", [True, False])
-def test_thin_ckpt_compact_kv_mid_parity(mem_pre_loop, thin_once):
+def test_thin_ckpt_compact_kv_mid_parity(thin_once):
     """D299: activation-checkpointed `_thin_blocks_ckpt` + compact `kv_mid` must match uncheckpointed
-    dense-`kv_mid` thin passes in loss, `reads` count, and every parameter gradient across both
-    `mem_pre_loop` modes and both `thin_once=True/False`."""
+    dense-`kv_mid` thin passes in loss, `reads` count, and every parameter gradient across both `thin_once=True/False`."""
     from slm.tok import ASST, BOS, END, EOT, LOAD, PAD, RES, USER
 
     torch.manual_seed(299)
-    cfg = _cfg(chunk=8, max_loops=4, cap=6, mem_pre_loop=mem_pre_loop, near=False,
+    cfg = _cfg(chunk=8, max_loops=4, cap=6,
                mem_read_heads=2, mem_gate=True, step_gate=16, step_gate_dx=True,
                loop_mid_kv=True, fed_once=True, halt_best=True)
     m = SLM(cfg).train()
@@ -409,7 +645,7 @@ def test_thin_ckpt_compact_kv_mid_parity(mem_pre_loop, thin_once):
 
     l0, r0, g0 = outs[False]
     l1, r1, g1 = outs[True]
-    assert abs(l0 - l1) < 1e-5, f"loss mismatch ({mem_pre_loop}, {thin_once}): {l0} vs {l1}"
+    assert abs(l0 - l1) < 1e-5, f"loss mismatch ({thin_once}): {l0} vs {l1}"
     assert abs(r0 - r1) < 1e-6, f"reads mismatch: {r0} vs {r1}"
     assert set(g0.keys()) == set(g1.keys())
     for n in g0:
@@ -431,20 +667,23 @@ def test_n_pre_and_coda_cli_and_8layer_parity(tmp_path, monkeypatch):
     common = [
         "--out", str(out), "--words", "", "--d", "64", "--n-head", "4", "--head", "16", "--kv-heads", "4",
         "--coda-n-head", "4", "--coda-kv-heads", "4", "--n-pre", "3", "--n-loop", "3", "--coda", "2",
-        "--mlp", "128", "--loop-mlp", "128", "--coda-mlp", "128", "--mem-pre-loop",
+        "--mlp", "128", "--loop-mlp", "128", "--coda-mlp", "128",
         "--chunk", "16", "--lens", "32", "--batch-tokens", "64", "--grad-accum", "1",
         "--expand", "128", "--dv", "32", "--stories", "", "--held", "",
         "--second-at", "0", "--steps", "2", "--stop-at", "1", "--eval-every", "4",
         "--workers", "1", "--compile", "off", "--no-bf16", "--seed", "19",
     ]
-    T.main(common)
-    m_cli = load(str(out / "model.pt"))
-    assert (m_cli.c.n_pre, m_cli.c.n_loop, m_cli.c.coda) == (3, 3, 2)
-    assert m_cli.c.mem_pre_loop is True and m_cli.c.near is False
-    with pytest.raises(AssertionError, match="n-pre"):
-        T.main(common + ["--resume", str(out / "model.pt"), "--start-step", "1", "--stop-at", "2", "--n-pre", "2"])
-    with pytest.raises(AssertionError, match="coda"):
-        T.main(common + ["--resume", str(out / "model.pt"), "--start-step", "1", "--stop-at", "2", "--coda", "1"])
+    prev_prec = torch.get_float32_matmul_precision()
+    try:
+        T.main(common)
+        m_cli = load(str(out / "model.pt"))
+        assert (m_cli.c.n_pre, m_cli.c.n_loop, m_cli.c.coda) == (3, 3, 2)
+        with pytest.raises(AssertionError, match="n-pre"):
+            T.main(common + ["--resume", str(out / "model.pt"), "--start-step", "1", "--stop-at", "2", "--n-pre", "2"])
+        with pytest.raises(AssertionError, match="coda"):
+            T.main(common + ["--resume", str(out / "model.pt"), "--start-step", "1", "--stop-at", "2", "--coda", "1"])
+    finally:
+        torch.set_float32_matmul_precision(prev_prec)
 
     torch.manual_seed(404)
     m = SLM(_cfg(n_pre=3, n_loop=3, coda=2, chunk=4, max_loops=4, cap=7, mem_read_heads=2)).double().eval()

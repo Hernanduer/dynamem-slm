@@ -518,13 +518,53 @@ def _fmt_term_dec(f, max_places=4):
     return s
 
 
-def _gen_transfer(r, stage2, held):
+def _fmt_frac_op(a, op, b, res):
+    """Explicit exact fraction addition/subtraction trace with common denominator."""
+    if op == "+" and a == 0:
+        return f"0+{_fmt_frac(b)}={_fmt_frac(res)}"
+    if op == "+" and b == 0:
+        return f"{_fmt_frac(a)}+0={_fmt_frac(res)}"
+    if op == "-" and b == 0:
+        return f"{_fmt_frac(a)}-0={_fmt_frac(res)}"
+    sa, sb, sr = _fmt_frac(a), _fmt_frac(b), _fmt_frac(res)
+    lcd = math.lcm(a.denominator, b.denominator)
+    if lcd == 1:
+        return f"{sa}{op}{sb}={sr}"
+    na = a.numerator * (lcd // a.denominator)
+    nb = b.numerator * (lcd // b.denominator)
+    raw = na + nb if op == "+" else na - nb
+    if a.denominator == lcd and b.denominator == lcd:
+        if raw == 0 or (res.denominator == lcd and res.numerator == raw):
+            return f"{sa}{op}{sb}={sr}"
+        return f"{sa}{op}{sb}={raw}/{lcd}={sr}"
+    lhs = f"{na}/{lcd}{op}{nb}/{lcd}"
+    if raw == 0 or (res.denominator == lcd and res.numerator == raw):
+        return f"{sa}{op}{sb}={lhs}={sr}"
+    return f"{sa}{op}{sb}={lhs}={raw}/{lcd}={sr}"
+
+
+def _gen_transfer(r, stage2, held, training=False, tok=None):
     """Domain-matched equal-capacity fractional liquid-transfer state tracking."""
     dom = r.choice(L.LIQUID_DOMAINS_HE if held else L.LIQUID_DOMAINS_TR)
-    vessel_kind = r.choice(dom["vessels"])
-    liq = r.choice(dom["liquids"])
     n_v = 4 if stage2 and r.random() < 0.45 else 3
-    colors = list(r.sample(dom["colors"], n_v))
+    if training and not held and r.random() < 0.40:
+        dyn = _draw_open_words(r, n_v + 2, tok=tok, p_novel=0.35)
+        if len(dyn) == n_v + 2:
+            colors = list(dyn[:n_v])
+            cand_v = dyn[n_v]
+            vessel_kind = cand_v if not cand_v.endswith(("s", "x", "z", "ch", "sh", "y")) else r.choice(dom["vessels"])
+            liq = dyn[n_v + 1]
+            dom_name = "open"
+        else:
+            vessel_kind = r.choice(dom["vessels"])
+            liq = r.choice(dom["liquids"])
+            colors = list(r.sample(dom["colors"], n_v))
+            dom_name = dom["name"]
+    else:
+        vessel_kind = r.choice(dom["vessels"])
+        liq = r.choice(dom["liquids"])
+        colors = list(r.sample(dom["colors"], n_v))
+        dom_name = dom["name"]
     vessels = [f"{c} {vessel_kind}" for c in colors]
     short = {v: c for v, c in zip(vessels, colors)}
 
@@ -559,14 +599,14 @@ def _gen_transfer(r, stage2, held):
     ans = _fmt_frac(state[tgt])
     prompt = " ".join(stmts) + f" What fraction of the original {liq} is in the {tgt} now? (Reply as a reduced fraction like 1/2, or 0.)"
 
-    # Use decimal-bridge trace when every intermediate quantity terminates cleanly (<=4 decimal places),
-    # otherwise fall back to exact fractions (e.g., whenever thirds appear).
+    # Prefer exact common-denominator fraction arithmetic (85%+); keep decimal bridge at 15% only on simple 2-step halves
     all_term = all(
         _fmt_term_dec(x) is not None
         for _, _, fr, bs, bd, amt, asrc, adst in ops_log
         for x in (fr, bs, bd, amt, asrc, adst)
     ) and _fmt_term_dec(state[tgt]) is not None
-    use_dec = all_term and r.random() < 0.60
+    simple_halves = len(ops_log) <= 2 and all(fr == Fraction(1, 2) for _, _, fr, *_ in ops_log)
+    use_dec = all_term and simple_halves and r.random() < 0.15
 
     empty_s = _join_and(colors[1:])
     if use_dec:
@@ -589,18 +629,31 @@ def _gen_transfer(r, stage2, held):
             steps.append(f"Result for {short[tgt]}: {ans}.")
         plan = " ".join(steps)
     else:
-        steps = [
-            f"Find {liq} in the {tgt}. Start: {colors[0]}=1, "
-            + ", ".join(f"{c}=0" for c in colors[1:]) + "."
-        ]
-        for idx, (sc, dc, fr, bs, _bd, amt, asrc, adst) in enumerate(ops_log, 1):
-            steps.append(
-                f"Step {idx}: pour {_fmt_frac_factor(fr)}*{_fmt_frac_factor(bs)}={_fmt_frac(amt)} "
-                f"from {sc} to {dc} ({sc}={_fmt_frac(asrc)}, {dc}={_fmt_frac(adst)})."
-            )
-        steps.append(f"Target {short[tgt]}={ans}.")
-        plan = " ".join(steps)
-    meta = {"type": "frac", "sub": "transfer", "domain": dom["name"]}
+        def _build_frac_plan(detailed=True):
+            steps_f = [
+                f"Find {liq} in the {tgt}. Start: {colors[0]} = 1, "
+                + ", ".join(f"{c} = 0" for c in colors[1:]) + "."
+            ]
+            for idx, (sc, dc, fr, bs, bd, amt, asrc, adst) in enumerate(ops_log, 1):
+                if detailed:
+                    src_eq = _fmt_frac_op(bs, "-", amt, asrc)
+                    dst_eq = _fmt_frac_op(bd, "+", amt, adst)
+                    steps_f.append(
+                        f"Step {idx}: {sc} has {_fmt_frac(bs)}; pour {_fmt_frac_factor(fr)}*{_fmt_frac_factor(bs)}={_fmt_frac(amt)} "
+                        f"from {sc} to {dc} ({sc}: {src_eq}; {dc}: {dst_eq})."
+                    )
+                else:
+                    steps_f.append(
+                        f"Step {idx}: {sc} has {_fmt_frac(bs)}; pour {_fmt_frac_factor(fr)}*{_fmt_frac_factor(bs)}={_fmt_frac(amt)} "
+                        f"from {sc} to {dc} ({sc}={_fmt_frac(asrc)}, {dc}={_fmt_frac(adst)})."
+                    )
+            steps_f.append(f"Target {short[tgt]} = {ans}.")
+            return " ".join(steps_f)
+
+        plan = _build_frac_plan(detailed=True)
+        if len(plan) > 420:
+            plan = _build_frac_plan(detailed=False)
+    meta = {"type": "frac", "sub": "transfer", "domain": dom_name}
     return prompt, plan, ans, ("Pour", "fraction"), meta
 
 
@@ -608,7 +661,7 @@ def t_igsm(w):
     """iGSM / GSM-Infinite dependency-DAG word math + domain-matched liquid transfers."""
     for _ in range(16):
         if w.r.random() < 0.20:
-            prompt, plan, ans, cues, meta = _gen_transfer(w.r, _is_stage2(), _is_held())
+            prompt, plan, ans, cues, meta = _gen_transfer(w.r, _is_stage2(), _is_held(), training=w.training, tok=w.tok)
         else:
             prompt, plan, ans, cues, meta = _gen_igsm(w.r, _is_stage2(), _is_held(), w.training, tok=w.tok)
         if _fits_budget(w, prompt, plan, ans):
@@ -675,15 +728,22 @@ def _bfs_dist(adj, src, dst):
     return -1
 
 
-def _gen_bfs(r, stage2, held):
-    pool = L.GRAPH_NODES_HE if held else L.GRAPH_NODES_TR
+_BFS_TRAIN_CODES = tuple(f"{c}{d}" for c in "abcdefgh" for d in "123456")
+
+
+def _gen_bfs(r, stage2, held, training=False):
+    if training and not held and r.random() < 0.30:
+        pool = _BFS_TRAIN_CODES
+    else:
+        pool = L.GRAPH_NODES_HE if held else L.GRAPH_NODES_TR
     n = r.randint(6, 8) if stage2 else r.randint(5, 6)
     nodes = list(r.sample(pool, n))
     src, dst = nodes[0], nodes[-1]
 
     adj = {u: set() for u in nodes}
     edges = []
-    want_reach = r.random() < 0.85
+    # M25-11: Raise unreachable (`gold=-1`) rate in training 15%->25% (all 4 E333 clrs_algo misses were disconnected BFS!)
+    want_reach = r.random() < (0.75 if (training and not held) else 0.85)
     if want_reach:
         # Balanced target shortest distances (Stage 1: 1/2/3; Stage 2: 1..min(n-1, 5))
         max_d = min(n - 1, 5 if stage2 else 3)
@@ -728,27 +788,42 @@ def _gen_bfs(r, stage2, held):
     r.shuffle(edges)
     dist = {src: 0}
     frontier = [src]
-    levels = [f"Find shortest BFS distance from {src} to {dst}. L0: {src}"]
+    levels_det = [f"Find shortest BFS distance from {src} to {dst}. L0: {src}"]
+    levels_cmp = [f"Find shortest BFS distance from {src} to {dst}. L0: {src}"]
     step = 0
     while frontier and dst not in dist:
         step += 1
-        nxt = sorted({v for u in frontier for v in adj[u] if v not in dist})
+        exp_parts = []
+        nxt_seen = set()
+        for u in frontier:
+            all_nbrs = sorted(adj[u])
+            new_v = [v for v in all_nbrs if v not in dist and v not in nxt_seen]
+            if new_v:
+                nxt_seen.update(new_v)
+                exp_parts.append(f"{u} neighbors [{','.join(all_nbrs)}] give {', '.join(new_v)}")
+        nxt = sorted(nxt_seen)
         if not nxt:
             break
         for v in nxt:
             dist[v] = step
-        levels.append(f"L{step}: {', '.join(nxt)}")
+        levels_det.append(f"L{step}: {', '.join(nxt)} ({'; '.join(exp_parts)})")
+        levels_cmp.append(f"L{step}: {', '.join(nxt)}")
         frontier = nxt
 
     ans_val = dist.get(dst, -1)
     if ans_val >= 0:
-        levels.append(f"dist({dst})={ans_val}")
+        tail = f"dist({dst})={ans_val}"
     else:
-        levels.append(f"{dst} unreachable, answer -1")
+        vis_s = ", ".join(sorted(dist))
+        tail = f"Queue exhausted: visited {{{vis_s}}}, no path to {dst}, answer -1"
+    levels_det.append(tail)
+    levels_cmp.append(tail)
 
     edge_s = ", ".join(f"{u}-{v}" for u, v in edges)
     prompt = f"Undirected graph edges: {edge_s}. What is the shortest BFS distance from {src} to {dst}? Give -1 if unreachable."
-    plan = "; ".join(levels) + "."
+    plan = "; ".join(levels_det) + "."
+    if len(plan) > 420:
+        plan = "; ".join(levels_cmp) + "."
     return prompt, plan, str(ans_val), ("BFS", "shortest", "graph"), {"type": "int", "sub": "bfs"}
 
 
@@ -837,8 +912,21 @@ def _gen_stack_eval(r, stage2, held):
                 res = _eval_op(v1, op3, v2)
                 tree = (op3, (op1, a, b), (op2, c, d))
                 expr = f"({a} {op1} {b}) {op3} ({c} {op2} {d})"
-                # Explicit left/right labels prevent repetition flag even on symmetric `(3 - 13) + (3 - 13)`!
-                plan = f"left: {a}{op1}{b}={v1}; right: {c}{op2}{d}={v2}; total: {v1}{op3}{_fmt_rhs(v2)}={res}."
+                # M24-06: Decompose 2-digit multiplications via tens+ones (kills 25*13=365, 6*19=124 slips!)
+                if op3 == "*" and max(abs(v1), abs(v2)) >= 11 and min(abs(v1), abs(v2)) >= 2:
+                    sgn_m = -1 if (v1 < 0) ^ (v2 < 0) else 1
+                    p_big, p_sm = (abs(v1), abs(v2)) if abs(v1) >= abs(v2) else (abs(v2), abs(v1))
+                    tens_m, ones_m = (p_big // 10) * 10, p_big % 10
+                    if ones_m > 0:
+                        mul_s = f"{v1}*{_fmt_rhs(v2)}: {p_sm}*{tens_m}+{p_sm}*{ones_m}={p_sm*tens_m}+{p_sm*ones_m}={abs(res)}"
+                        if sgn_m < 0:
+                            mul_s += f" -> {res}"
+                    else:
+                        mul_s = f"{v1}*{_fmt_rhs(v2)}={res}"
+                    plan = f"left: {a}{op1}{b}={v1}; right: {c}{op2}{d}={v2}; total: {mul_s}."
+                else:
+                    # Explicit left/right labels prevent repetition flag even on symmetric `(3 - 13) + (3 - 13)`!
+                    plan = f"left: {a}{op1}{b}={v1}; right: {c}{op2}{d}={v2}; total: {v1}{op3}{_fmt_rhs(v2)}={res}."
             else:
                 a, b, c = (r.randint(2, 14) for _ in range(3))
                 op1 = r.choice(ops_lin)
@@ -927,7 +1015,7 @@ def t_clrs_algo(w):
     gens = (_gen_bsearch, _gen_bfs, _gen_dp, _gen_stack_eval)
     for _ in range(24):
         fn = w.r.choice(gens)
-        out = fn(w.r, _is_stage2(), _is_held())
+        out = fn(w.r, _is_stage2(), _is_held(), training=w.training) if fn is _gen_bfs else fn(w.r, _is_stage2(), _is_held())
         if out is None:
             continue
         prompt, plan, ans, cues, meta = out
@@ -943,8 +1031,8 @@ def t_clrs_algo(w):
 def _gen_courier_pddl(r, stage2, held, training=False, tok=None):
     # Allow 2..4 rooms in Stage 1 (so optimal lengths span 2..7!) and 4..5 in Stage 2
     n_rooms = r.randint(4, 5) if stage2 else r.choice((2, 3, 3, 4))
-    if training and not held and r.random() < 0.45:
-        dyn = _draw_open_words(r, n_rooms + 3, tok=tok, p_novel=0.35)
+    if training and not held and r.random() < 0.55:
+        dyn = _draw_open_words(r, n_rooms + 3, tok=tok, p_novel=0.50)
         if len(dyn) == n_rooms + 3:
             btype = f"{dyn[0]} {r.choice(('depot', 'facility', 'hub', 'station', 'wing'))}"
             key_id = dyn[1]
@@ -1091,22 +1179,27 @@ def _gen_courier_pddl(r, stage2, held, training=False, tok=None):
                 loc = dst
                 batt -= 1
                 note = f"b={batt}" if compact else f"batt={batt}"
+                pre = f"to {dst}: " if compact else f"go to {dst}: "
+                step_lines.append(f"{idx_s}: {pre}{act} [{note}]")
             elif act == "charge":
                 batt = max_batt
                 note = f"b={batt}" if compact else f"batt={batt}"
+                step_lines.append(f"{idx_s}: {act} [{note}]")
             elif act.startswith("unlock("):
-                note = "open" if compact else f"{goal_r} open"
+                rm = act[7:-1]
+                note = "open" if compact else f"{rm} open"
+                pre = "" if compact else f"open {rm}: "
+                step_lines.append(f"{idx_s}: {pre}{act} [{note}]")
             elif act.startswith("take("):
                 got = act[5:-1]
-                note = "" if compact else f"got {got}"
+                step_lines.append(f"{idx_s}: {act}" if compact else f"{idx_s}: get {got}: {act}")
             else:
-                note = ""
-            step_lines.append(f"{idx_s}: {act} [{note}]" if note else f"{idx_s}: {act}")
+                step_lines.append(f"{idx_s}: {act}")
         sep = "; " if compact else ". "
         return f"{hdr} {sep.join(step_lines)}. Total={len(best)}."
 
     plan = _sim_courier(compact=False)
-    if len(plan) > 360 or (len(prompt) + len(plan) + len(ans)) > 980:
+    if len(plan) > 400 or (len(prompt) + len(plan) + len(ans)) > 1000:
         plan = _sim_courier(compact=True)
     return prompt, plan, ans, ("courier", "battery", "minimum"), meta
 
@@ -1184,14 +1277,14 @@ def _craft_explain_impossible(inv, shown, target):
                 ok_b, av2, mb = _diagnose(b, av1, visiting | {item}, depth + 1)
                 if ok_b:
                     return True, av2, []
-                miss = [f"{a}+{b} lacks {', '.join(mb)}"]
+                miss = [f"{a} + {b} lacks {', '.join(mb)}"]
             else:
                 # Also check b against original avail so both missing sides or shared shortages are clear
                 ok_b, _, mb = _diagnose(b, avail, visiting | {item}, depth + 1)
                 if ok_b:
-                    miss = [f"{a}+{b} lacks {', '.join(ma)}"]
+                    miss = [f"{a} + {b} lacks {', '.join(ma)}"]
                 else:
-                    miss = [f"{a}+{b} lacks {', '.join(dict.fromkeys(ma + mb))}"]
+                    miss = [f"{a} + {b} lacks {', '.join(dict.fromkeys(ma + mb))}"]
             if best_miss is None or len(miss[0]) < len(best_miss[0]):
                 best_miss = miss
         return False, avail, best_miss or [f"{item} (short)"]
@@ -1202,27 +1295,30 @@ def _craft_explain_impossible(inv, shown, target):
         if ok_a:
             ok_b, _, mb = _diagnose(b, av1, {target}, 1)
             if not ok_b:
-                # Distinguish true zero-availability vs shared-input shortage (used by `a` already)
                 if inv.get(b, 0) > 0 and av1.get(b, 0) == 0:
-                    clauses.append(f"Rule {a}+{b}: {a} uses {b}, leaving 0 {b} (have {inv.get(b, 0)} total).")
+                    clauses.append(
+                        f"{target} needs {a} + {b}: crafting {a} uses {b}, leaving 0 {b} (have {inv.get(b, 0)} total)."
+                    )
                 else:
-                    a_have = f"have {a}={inv[a]}" if inv.get(a, 0) > 0 else f"can craft {a}"
-                    clauses.append(f"Rule {a}+{b}: {a_have}, but need {'; '.join(mb)}.")
+                    a_have = f"have {a} = {inv[a]}" if inv.get(a, 0) > 0 else f"craft {a}"
+                    clauses.append(f"{target} needs {a} + {b} ({a_have}), short on {'; '.join(mb)}.")
         else:
             ok_b, _, mb = _diagnose(b, inv, {target}, 1)
             if ok_b:
-                clauses.append(f"Rule {a}+{b}: need {'; '.join(ma)}.")
+                b_have = f"have {b} = {inv[b]}" if inv.get(b, 0) > 0 else f"craft {b}"
+                clauses.append(f"{target} needs {a} + {b} ({b_have}), short on {'; '.join(ma)}.")
             else:
-                clauses.append(f"Rule {a}+{b}: need {'; '.join(dict.fromkeys(ma + mb))}.")
+                clauses.append(f"{target} needs {a} + {b}, short on {'; '.join(dict.fromkeys(ma + mb))}.")
     if not clauses:
         return f"Target: {target}. Every recipe path runs short on inputs from inventory, so impossible."
+    # M24-04: Unify opening `<target> needs A + B` with solvable branch so token-4 never prematurely locks into impossible!
     plan = f"Target: {target}. " + " ".join(clauses) + " All paths short, so impossible."
     if len(plan) > 420:
         # Compact fallback preserving exact failing top-level rules
         short_c = []
         for a, b in by_out[target][:2]:
             ha, hb = inv.get(a, 0), inv.get(b, 0)
-            short_c.append(f"{a}({ha})+{b}({hb})")
+            short_c.append(f"{a} ({ha}) + {b} ({hb})")
         plan = f"Target: {target}. Checked {', '.join(short_c)}: required inputs cannot all be satisfied from inventory, so impossible."
     return plan
 
@@ -1251,14 +1347,14 @@ def _craft_explain_solvable(inv, best, target):
                 parts_ab.append(f"craft {x}")
                 q_b.append(x)
             elif x in used_for:
-                parts_ab.append(f"have {x}={inv[x]}")
+                parts_ab.append(f"have {x} = {inv[x]}")
                 q_b.append(x)
             else:
-                parts_ab.append(f"have {x}={inv.get(x, 0)}")
-        back_full.append(f"{cur} needs {a}+{b} ({', '.join(parts_ab)}).")
-        back_compact.append(f"{cur}={a}+{b}")
+                parts_ab.append(f"have {x} = {inv.get(x, 0)}")
+        back_full.append(f"{cur} needs {a} + {b} ({', '.join(parts_ab)}).")
+        back_compact.append(f"{cur} = {a} + {b}")
 
-    # 2. Forward execution updating inventory counts
+    # 2. Forward execution updating inventory counts with explicit remaining counts
     def _build(mode=0):
         cur_inv = dict(inv)
         fwd = []
@@ -1267,17 +1363,22 @@ def _craft_explain_solvable(inv, best, target):
             cur_inv[b] = cur_inv.get(b, 0) - 1
             cur_inv[o] = cur_inv.get(o, 0) + 1
             if mode == 0:
+                note = "done" if o == target else f"now {cur_inv[o]}"
+                fwd.append(f"{idx_s}: {a} (left {cur_inv[a]}) + {b} (left {cur_inv[b]}) makes {o} ({note}).")
+            elif mode == 1:
                 note = "done" if o == target else f"{o}={cur_inv[o]}"
-                fwd.append(f"{idx_s}: {a}+{b} makes {o} ({note}).")
+                fwd.append(f"{idx_s}: {a} + {b} makes {o} ({note}).")
             else:
-                fwd.append(f"{idx_s}: {a}+{b} makes {o}")
+                fwd.append(f"{idx_s}: {a} + {b} makes {o}")
         if mode == 0:
-            return f"Target: {target}. {' '.join(back_full)} Run: {' '.join(fwd)} Total={len(best)}."
+            return f"Target: {target}. {' '.join(back_full)} Verify rules (no self-loop) and run: {' '.join(fwd)} Total={len(best)}."
         if mode == 1:
+            return f"Target: {target}. Chain: {'; '.join(back_compact)}. Run: {' '.join(fwd)} Total={len(best)}."
+        if mode == 2:
             return f"Target: {target}. Chain: {'; '.join(back_compact)}. Run: {'; '.join(fwd)}. Total={len(best)}."
         return f"Target: {target}. Need {back_compact[0]}. Run: {'; '.join(fwd)}. Total={len(best)}."
 
-    for m in (0, 1, 2):
+    for m in (0, 1, 2, 3):
         plan = _build(mode=m)
         if len(plan) <= 420:
             break
@@ -1287,8 +1388,8 @@ def _craft_explain_solvable(inv, best, target):
 def _gen_craft_pddl(r, stage2, held, training=False, tok=None):
     """Inventory-state BFS crafting with pre-stocked intermediates & alternative paths
     (breaks target-name memorization shortcuts!)."""
-    if training and not held and r.random() < 0.45:
-        dyn = _draw_open_words(r, 15, tok=tok, p_novel=0.35)
+    if training and not held and r.random() < 0.55:
+        dyn = _draw_open_words(r, 15, tok=tok, p_novel=0.45)
         if len(dyn) == 15:
             domain_name = f"{dyn[0]} workshop"
             base_items = tuple(dyn[1:6])
@@ -1863,7 +1964,8 @@ def _gen_causal(r, stage2, held):
             desc.add(nm)
 
     env = {}
-    steps = [f"Sever parents of {do_nm}, set {do_nm}={do_val}"]
+    root_s = ", ".join(f"{vnames[j]}={exo[vnames[j]]}" for j in range(n_roots))
+    steps = [f"Base: {root_s}; do({do_nm}={do_val}) overrides {do_nm} only"]
     for i, (nm, (_, fn, ff)) in enumerate(zip(vnames, eq_fn)):
         if i == do_idx:
             env[nm] = do_val
@@ -1872,7 +1974,7 @@ def _gen_causal(r, stage2, held):
             env[nm] = fn(env)
             steps.append(ff(env))
         if i == tgt_idx and target not in desc:
-            steps.append(f"{target} is unaffected by do({do_nm}={do_val}), stays {env[target]}")
+            steps.append(f"{target} is upstream of {do_nm}, unaffected by do({do_nm}={do_val}), stays {env[target]}")
             break
 
     prompt = f"{hdr}: {'; '.join(eq_desc)}. If we intervene with do({do_nm}={do_val}), what is {target}?"
@@ -1980,9 +2082,13 @@ def _solve_knights_trace(people, claims, all_asg, sol, ask_count=False):
         return best_res[3], best_res[0]
 
     sol_s = ", ".join(f"{people[i]} is a {'knight' if sol[i] else 'knave'}" for i in range(n))
-    tail = f"Only one assignment satisfies all statements: {sol_s}."
+    k_names = [people[i] for i in range(n) if sol[i]]
+    k_list = ", ".join(k_names) if k_names else "none"
+    ver_s = ", ".join(f"{people[i]}({'K=T' if sol[i] else 'V=F'})" for i in range(n))
+    # M24-17 / M25-11: Explicit per-speaker claim verification + knight count before answering
+    tail = f"Verify all {n} claims ({ver_s}) hold. Only one assignment satisfies all statements: {sol_s}."
     if ask_count:
-        tail += f" Knights={sum(sol)}."
+        tail += f" Knights: {k_list} (count = {sum(sol)})."
 
     def _build(compact=False):
         st0, p0, steps0 = _propagate({}, compact=compact)
@@ -2001,10 +2107,14 @@ def _solve_knights_trace(people, claims, all_asg, sol, ask_count=False):
     return plan
 
 
-def _gen_knights(r, stage2, held):
+def _gen_knights(r, stage2, held, training=False, tok=None):
     pool = L.PEOPLE_HE if held else L.PEOPLE_TR
     n = r.randint(3, 4) if stage2 else r.randint(2, 3)
-    people = list(r.sample(pool, n))
+    if training and not held and r.random() < 0.45:
+        dyn = _draw_open_words(r, n, tok=tok, p_novel=0.45)
+        people = [w.capitalize() for w in dyn] if len(dyn) == n else list(r.sample(pool, n))
+    else:
+        people = list(r.sample(pool, n))
 
     def _rand_claim(speaker_i):
         others = [j for j in range(n) if j != speaker_i]
@@ -2062,7 +2172,7 @@ def _gen_knights(r, stage2, held):
     return None
 
 
-def _solve_ordering_trace(people, chosen, all_perms, true_ord):
+def _solve_ordering_trace(people, chosen, all_perms, true_ord, q_info=None):
     """Constructive domain-propagation & constraint-elimination trace for 1D Mini-Zebra ordering."""
     n = len(people)
     dom = {p: set(range(1, n + 1)) for p in people}
@@ -2071,7 +2181,7 @@ def _solve_ordering_trace(people, chosen, all_perms, true_ord):
 
     def _fmt_set(s):
         vals = sorted(s)
-        return str(vals[0]) if len(vals) == 1 else "{" + ",".join(map(str, vals)) + "}"
+        return str(vals[0]) if len(vals) == 1 else "{" + ", ".join(map(str, vals)) + "}"
 
     def _lock_singles():
         added = []
@@ -2082,7 +2192,7 @@ def _solve_ordering_trace(people, chosen, all_perms, true_ord):
                 if p not in locked and len(dom[p]) == 1:
                     s = next(iter(dom[p]))
                     locked[p] = s
-                    added.append(f"{p}={s}")
+                    added.append(f"{p} = {s}")
                     for q in people:
                         if q != p and s in dom[q]:
                             dom[q].discard(s)
@@ -2107,7 +2217,7 @@ def _solve_ordering_trace(people, chosen, all_perms, true_ord):
         if kind == "eq":
             _, u, k = tag
             dom[u] &= {k}
-            unary_notes.append(f"{u}={k}")
+            unary_notes.append(f"{u} = {k}")
         elif kind == "mid":
             _, u = tag
             dom[u] &= set(range(2, n))
@@ -2115,7 +2225,7 @@ def _solve_ordering_trace(people, chosen, all_perms, true_ord):
         elif kind == "neq":
             _, u, k = tag
             dom[u].discard(k)
-            unary_notes.append(f"{u}!={k} (so {_fmt_set(dom[u])})")
+            unary_notes.append(f"{u} != {k} (so {_fmt_set(dom[u])})")
         else:
             rel_clues.append((txt, pred, tag))
     if unary_notes:
@@ -2139,10 +2249,10 @@ def _solve_ordering_trace(people, chosen, all_perms, true_ord):
                 dom[v] = {b for _, b in pairs}
                 if dom[u] != old_u or dom[v] != old_v:
                     progressed = True
-                    p_str = ",".join(f"({a},{b})" for a, b in pairs)
+                    p_str = ", ".join(f"({a}, {b})" for a, b in pairs)
                     got = _lock_singles()
                     extra = f", fixing {', '.join(got)}" if got else ""
-                    steps.append(f"{u} next-left of {v}: ({u},{v}) in {{{p_str}}}{extra}.")
+                    steps.append(f"{u} next-left of {v}: ({u}, {v}) in {{{p_str}}}{extra}.")
             else:  # lt
                 if dom[u] and dom[v]:
                     max_v, min_u = max(dom[v]), min(dom[u])
@@ -2169,29 +2279,40 @@ def _solve_ordering_trace(people, chosen, all_perms, true_ord):
             if list(perm) == true_ord:
                 continue
             bad_clue = next((txt[:-1] for txt, pred, _ in chosen if not pred(perm)), None)
-            p_lbl = "/".join(perm)
+            p_lbl = " / ".join(perm)
             rejs.append(f"({p_lbl}) fails '{bad_clue}'" if bad_clue else f"({p_lbl}) fails")
         if rejs:
             steps.append("Check remaining: " + "; ".join(rejs[:3]) + ".")
 
-    sol_s = ", ".join(f"{i + 1}:{p}" for i, p in enumerate(true_ord))
-    plan = f"Slots 1..{n} ({', '.join(sorted(people))}). " + " ".join(steps) + f" Order: {sol_s}."
+    sol_s = ", ".join(f"{i + 1}: {p}" for i, p in enumerate(true_ord))
+    readout = ""
+    if q_info is not None:
+        q_kind, q_key, q_ans = q_info
+        if q_kind == "slot":
+            readout = f" So slot {q_key} is {q_ans}."
+        else:
+            readout = f" So {q_key} is in slot {q_ans}."
+    plan = f"Slots 1..{n} ({', '.join(sorted(people))}). " + " ".join(steps) + f" Order: {sol_s}.{readout}"
     if len(plan) > 420:
         kept = []
-        base_len = len(f"Slots 1..{n}.  Order: {sol_s}.")
+        base_len = len(f"Slots 1..{n}.  Order: {sol_s}.{readout}")
         for st in steps:
             if base_len + sum(len(x) + 1 for x in kept) + len(st) <= 420:
                 kept.append(st)
             else:
                 break
-        plan = f"Slots 1..{n}. " + (" ".join(kept) + " " if kept else "") + f"Order: {sol_s}."
+        plan = f"Slots 1..{n}. " + (" ".join(kept) + " " if kept else "") + f"Order: {sol_s}.{readout}"
     return plan
 
 
-def _gen_ordering(r, stage2, held):
+def _gen_ordering(r, stage2, held, training=False, tok=None):
     pool = L.PEOPLE_HE if held else L.PEOPLE_TR
     n = 4 if stage2 else 3
-    people = list(r.sample(pool, n))
+    if training and not held and r.random() < 0.45:
+        dyn = _draw_open_words(r, n, tok=tok, p_novel=0.45)
+        people = [w.capitalize() for w in dyn] if len(dyn) == n else list(r.sample(pool, n))
+    else:
+        people = list(r.sample(pool, n))
     true_ord = list(people)
     r.shuffle(true_ord)
     pos_of = {p: i for i, p in enumerate(true_ord)}
@@ -2255,8 +2376,6 @@ def _gen_ordering(r, stage2, held):
     if not inferred_who and not inferred_slots:
         return None
 
-    plan = _solve_ordering_trace(people, chosen, all_perms, true_ord)
-
     clue_s = " ".join(txt for txt, _, _ in chosen)
     ask_slot_owner = (bool(inferred_slots) and (not inferred_who or r.random() < 0.55))
     if ask_slot_owner:
@@ -2264,11 +2383,14 @@ def _gen_ordering(r, stage2, held):
         ans = true_ord[q_pos]
         q_str = f"Who is in slot {q_pos + 1}?"
         meta = {"type": "str", "sub": "ordering"}
+        q_info = ("slot", q_pos + 1, ans)
     else:
         q_who = r.choice(inferred_who)
         ans = str(pos_of[q_who] + 1)
         q_str = f"Which slot number (1 to {n}) is {q_who} in?"
         meta = {"type": "int", "sub": "ordering"}
+        q_info = ("who", q_who, ans)
+    plan = _solve_ordering_trace(people, chosen, all_perms, true_ord, q_info=q_info)
     prompt = f"{n} people ({', '.join(sorted(people))}) sit in slots 1 to {n} from left to right. {clue_s} {q_str}"
     return prompt, plan, ans, ("slots", "left"), meta
 
@@ -2358,7 +2480,9 @@ def _gen_modular(r, stage2, held):
     ans = "".join(out_chars)
     dir_w = "backward" if back else "forward"
     prompt = f"Shift each letter of {code} {dir_w} by {shift} in the alphabet (wrapping A-Z)."
-    plan = "; ".join(steps) + f", giving {ans}."
+    # M24-17: Echo exact input letter order before shifting (kills NWOZ -> RIJU position-1/2 swap!)
+    in_echo = " ".join(f"{pi}:{ch}" for pi, ch in enumerate(code, 1))
+    plan = f"Input {code} = {in_echo}. " + "; ".join(steps) + f", giving {ans}."
     return prompt, plan, ans, ("Shift", "alphabet"), {"type": "str", "sub": "caesar"}
 
 
@@ -2367,7 +2491,10 @@ def t_logic_puzzle(w):
     gens = (_gen_knights, _gen_ordering, _gen_modular)
     for _ in range(24):
         fn = w.r.choice(gens)
-        out = fn(w.r, _is_stage2(), _is_held())
+        if fn in (_gen_knights, _gen_ordering):
+            out = fn(w.r, _is_stage2(), _is_held(), training=w.training, tok=w.tok)
+        else:
+            out = fn(w.r, _is_stage2(), _is_held())
         if out is None:
             continue
         prompt, plan, ans, cues, meta = out
@@ -2530,15 +2657,17 @@ def sample_v2_problem(r, task_name=None, stage2=True, held=False, training=False
     name = task_name or r.choice(V2_NAMES)
     for _ in range(96):
         if name == "igsm":
-            out = _gen_transfer(r, stage2, held) if r.random() < 0.20 else _gen_igsm(r, stage2, held, training, tok=tok)
+            out = _gen_transfer(r, stage2, held, training=training, tok=tok) if r.random() < 0.20 else _gen_igsm(r, stage2, held, training, tok=tok)
         elif name == "clrs_algo":
-            out = r.choice((_gen_bsearch, _gen_bfs, _gen_dp, _gen_stack_eval))(r, stage2, held)
+            fn_c = r.choice((_gen_bsearch, _gen_bfs, _gen_dp, _gen_stack_eval))
+            out = fn_c(r, stage2, held, training=training) if fn_c is _gen_bfs else fn_c(r, stage2, held)
         elif name == "pddl_plan":
             out = r.choice((_gen_courier_pddl, _gen_craft_pddl, _gen_ferry_pddl))(r, stage2, held, training=training, tok=tok)
         elif name == "causal_graph":
             out = _gen_causal(r, stage2, held)
         elif name == "logic_puzzle":
-            out = r.choice((_gen_knights, _gen_ordering, _gen_modular))(r, stage2, held)
+            fn_l = r.choice((_gen_knights, _gen_ordering, _gen_modular))
+            out = fn_l(r, stage2, held, training=training, tok=tok) if fn_l in (_gen_knights, _gen_ordering) else fn_l(r, stage2, held)
         else:
             raise ValueError(f"unknown tasks_v2 task: {name}")
         if out is None:

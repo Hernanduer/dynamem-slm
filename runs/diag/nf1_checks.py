@@ -15,7 +15,10 @@ import torch.nn.functional as F
 
 import slm.data as D
 import slm.tasks as T
-from slm.model import Overlay, load
+from slm.model import Config, Overlay, load
+
+if "near" not in Config.__dataclass_fields__:
+    raise SystemExit("Config.near was retired; run this historical diagnostic from its frozen code snapshot (e.g. runs/diag/code-nf1).")
 from slm.tok import PAD
 
 CKPT = sys.argv[1] if len(sys.argv) > 1 else "/home/lucas/agents/slm/runs/exp-g2-near-g0/model.pt"

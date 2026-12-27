@@ -65,5 +65,5 @@ def test_shared_train_builders_match_canonical_json():
     train.configure_model(m, a, "cpu", compile_model=False)
     opt, _, lr_adam, wd_muon = train.build_optimizer(m, a, "cpu")
     assert m.mem.one_back is True and m.thin_mlp is True and m.thin_fed is True and m.mem.half is True
-    assert m.mem.fast_crowd is True and m.mem.fast_near is True and m.HARD_PASSES == a.hard_passes
+    assert m.mem.fast_crowd is True and m.HARD_PASSES == a.hard_passes
     assert lr_adam == pytest.approx(a.lr_adam) and wd_muon == pytest.approx(a.wd_muon) and opt is not None

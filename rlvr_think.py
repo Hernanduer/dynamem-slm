@@ -260,13 +260,10 @@ def main(argv=None):
     if dev == "cuda":
         # Match train.py's VRAM-efficient overlay & sparse-pass settings (`thin_*` also accelerates `sft_anchor_step`)
         model.mem.one_back = True
-        model.mem.fast_near = True
         model.mem.half = bool(a.bf16)
-        model.mem.near_half = bool(a.bf16)
         model.thin_fed = True
         model.thin_mlp = True
         model.thin_once = True
-        model.back_reuse = True
     tok = model.tok
     ref_model = None
     if a.kl > 0.0:

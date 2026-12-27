@@ -10,9 +10,9 @@ def _tiny_cfg(**kw):
         d=32, n_head=4, kv_heads=2, mlp=64, loop_mlp=64,
         n_pre=1, n_loop=1, coda=1, coda_mlp=64, coda_n_head=2, coda_kv_heads=1,
         chunk=8, max_loops=4, cap=10, dk=16, dv=16, expand=64, active=8,
-        no_m=True, feed=True, slots=2, point=8, ahead=True, after_spot=True,
-        nowhere=True, qk_norm=True, fed_once=True, mem_gate=True, near=True,
-        relu2=True, anchor=True, silent_on=3,
+        feed=True, slots=2, point=8, ahead=True, after_spot=True,
+        nowhere=True, qk_norm=True, fed_once=True, mem_gate=True,
+        relu2=True, anchor=True,
     )
     base.update(kw)
     return Config(**base)
@@ -41,22 +41,8 @@ def _randomize_mhc(m, seed=123):
         m.says.bias.fill_(0.5)
 
 
-def test_sinkhorn_doubly_stochastic():
-    g = torch.Generator().manual_seed(7)
-    logits = torch.randn(5, 3, 3, generator=g) + 2.0 * torch.eye(3)
-    M = SLM._sinkhorn(logits)
-    assert torch.allclose(M.sum(-1), torch.ones(5, 3), atol=0.05)
-    assert torch.allclose(M.sum(-2), torch.ones(5, 3), atol=1e-4)
-    M20 = SLM._sinkhorn(logits, iters=20)
-    assert torch.allclose(M20.sum(-1), torch.ones(5, 3), atol=1e-4)
-    assert torch.allclose(M20.sum(-2), torch.ones(5, 3), atol=1e-4)
-    assert (M >= 0).all()
-    sv = torch.linalg.svdvals(M20)
-    assert sv.max().item() <= 1.0 + 1e-4
-
-
 def test_mhc_param_count_and_identity_warmstart():
-    # Exact parameter count on design-192 (BASE + TABLE + mlp=384, kv_heads=2, expand=4096, feed/point/STEPS/SLOTS)
+    # Exact parameter count on design-192 (SimpleHC: 2*S*d + 2*S*d + 2*S = 2310 for S=3, d=192)
     from train import BASE, TABLE
     from slm.tasks import SLOTS, STEPS
     common = dict(**BASE, **TABLE, mlp=384, kv_heads=2, head=32, expand=4096, words=16384, small_emb=True,
@@ -65,8 +51,8 @@ def test_mhc_param_count_and_identity_warmstart():
     m1 = SLM(Config(**common, lanes=1))
     torch.manual_seed(0)
     m4 = SLM(Config(**common, lanes=4))
-    assert m4.n_params() - m1.n_params() == 4047
-    assert m4.n_params() == 1_404_343
+    assert m4.n_params() - m1.n_params() == 2310
+    assert m4.n_params() == 1_402_606
 
     # Exact fp64 identity warm-start: forward, loss, and step match lanes=1 to < 1e-12
     torch.manual_seed(42)
@@ -96,7 +82,7 @@ def test_mhc_param_count_and_identity_warmstart():
 
 
 def test_mhc_forward_paths_and_step_prefill_exact():
-    """With non-zero mHC + anchor + coda + near + silent_on + beyond:
+    """With non-zero SimpleHC + anchor + coda + beyond:
     dense forward == _rows_pass == _thin_go == _split_pass == step == prefill+step in fp64."""
     torch.manual_seed(11)
     m = SLM(_tiny_cfg(lanes=4)).double().eval()
@@ -141,7 +127,6 @@ def test_mhc_forward_paths_and_step_prefill_exact():
 
     # 5. Training deep paths: dense vs thin_fed (thin_once True/False) vs split vs alone_fed
     m.train()
-    m.mem.fast_near = True
     explore = torch.zeros_like(idx, dtype=torch.bool)
     explore[0] = True  # row 0 explores whole, row 1 does not -> tests _split_pass!
     explore[1, 5] = True
@@ -170,15 +155,15 @@ def test_mhc_forward_paths_and_step_prefill_exact():
         assert (x_got - x_ref).abs().max().item() < 1e-10, f"{name} final x mismatch"
 
 
-def test_mhc_beyond_with_silent_drop_and_save_load(tmp_path):
-    """Test beyond() with both far chains and silent_on rows (exercising dropped=True sk[:free] slice) and save/load."""
+def test_mhc_beyond_and_save_load(tmp_path):
+    """Test SimpleHC through beyond() forced chains and save/load roundtrip."""
     torch.manual_seed(23)
-    m = SLM(_tiny_cfg(lanes=4, cap=12, max_loops=4, silent_on=2, silent_explore=0.5, words=0, small_emb=False, in_proj=False))
+    m = SLM(_tiny_cfg(lanes=4, cap=12, max_loops=4, words=0, small_emb=False, in_proj=False))
     _randomize_mhc(m, seed=77)
     idx = _sample_conv()
     weight = torch.ones_like(idx, dtype=torch.float32)
     think = torch.ones_like(idx, dtype=torch.bool)
-    # Build a synthetic 7-step chain (> max_loops + silent_on = 6) so dropped=True triggers at r == 6!
+    # Build a synthetic 7-step chain (> max_loops = 4) to exercise beyond() passes 0..7
     thoughts = torch.full((2, 8, 2, 16), -1, dtype=torch.long)
     thoughts[0, :7, 0, 5] = 65  # 7-step chain at (0, 5) -> runs passes 0..7
     far = torch.tensor([[0, 5]], dtype=torch.long)

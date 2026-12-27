@@ -19,9 +19,9 @@ def _tiny_cfg(**kw):
         d=32, n_head=4, kv_heads=2, head=8, mlp=64, loop_mlp=64, coda_mlp=64,
         n_pre=2, n_loop=2, coda=1, max_loops=3, cap=8, chunk=8,
         dk=16, dv=16, expand=32, active=4, slots=2, feed=True, point=8,
-        ahead=True, nowhere=True, no_m=True, small_emb=True, in_proj=True,
+        ahead=True, nowhere=True, small_emb=True, in_proj=True,
         words=32, dw=16, id_dim=8, qk_norm=True, fed_once=True, mem_gate=True,
-        near=True, relu2=True, anchor=True, lanes=4,
+        relu2=True, anchor=True, lanes=4,
     )
     base.update(kw)
     return Config(**base)
@@ -42,7 +42,7 @@ def test_loop2_param_counts_and_exact_identity_warmstart():
         feed=True, point=32, ahead=True, nowhere=True, anchor=True, lanes=4,
     )
     m0 = SLM(base_cfg)
-    assert m0.n_params() == 1_404_343
+    assert m0.n_params() == 1_402_606
 
     m_hd = SLM(replace(base_cfg, halt_delta=True))
     assert m_hd.n_params() - m0.n_params() == 193  # d + 1
@@ -60,7 +60,7 @@ def test_loop2_param_counts_and_exact_identity_warmstart():
     assert m_pc.n_params() - m0.n_params() == 2 * 4 * 192  # 1,536 (width-4 depthwise conv in 2 prelude blocks)
 
     m_all = SLM(replace(base_cfg, halt_best=True, halt_delta=True, step_gate=16, attn_gate=True, v_res=True, loop_mid_kv=True, pre_canon=True))
-    assert m_all.n_params() == 1_404_343 + 193 + 6_336 + 5_018 + 6 + 1_536 == 1_417_432
+    assert m_all.n_params() == 1_402_606 + 193 + 6_336 + 5_018 + 6 + 1_536 == 1_415_695
     assert m_all.n_params() <= 1_500_000
 
     # Exact 0.0 identity warm-start for halt_delta, v_res, and pre_canon (step_gate starts at sigmoid(3.0)=0.953)
@@ -83,7 +83,7 @@ def test_loop2_all_paths_and_step_prefill_exact_fp64(loop_mid_kv):
     torch.manual_seed(11)
     cfg = _tiny_cfg(halt_best=True, halt_delta=True, step_gate=8, attn_gate=True, v_res=True, pre_canon=True, loop_mid_kv=loop_mid_kv)
     m = SLM(cfg).double()
-    m.mem.fast_crowd = m.mem.fast_near = True
+    m.mem.fast_crowd = True
     _rand_nonzero(m, seed=13)
     m.eval()
 

@@ -40,8 +40,8 @@ class FastPathTrace:
         if not on_cuda:
             return warns
 
-        # 1. PreLoopBeyondCGPool expected on forced mem_pre_loop=True, near=False CUDA runs
-        if c.mem_pre_loop and not c.near and getattr(model, "beyond_cg", False):
+        # 1. PreLoopBeyondCGPool expected on forced CUDA runs
+        if getattr(model, "beyond_cg", False):
             for status, info in self.events.get("beyond_pre_cg", ()):
                 if status == "fallback":
                     warns.append(f"beyond_pre_cg unexpected fallback ({info.get('reason', 'unknown')}) {info}")
@@ -126,11 +126,7 @@ def describe_config(model) -> str:
         if (tk is not None and smem.TOP_BLOCK > 0 and k_top <= 64 and c.expand in (8192, 16384, 32768))
         else "untiled/torch"
     )
-    cg_mode = (
-        "PreLoopBeyondCGPool"
-        if (c.mem_pre_loop and not c.near and getattr(model, "beyond_cg", False))
-        else ("BeyondCGPool" if (not c.mem_pre_loop and getattr(model, "beyond_cg", False)) else "off")
-    )
+    cg_mode = "PreLoopBeyondCGPool" if getattr(model, "beyond_cg", False) else "off"
     thin_kv = "frozen_shared" if (c.n_loop >= 3 and (getattr(model, "thin_ckpt", False) or getattr(model, "thin_compact_kv", False)) and model.mem.one_back) else "plain"
     return (
         f"fastpaths config: cg={cg_mode}, thin_kv={thin_kv}, "

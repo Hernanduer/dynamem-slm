@@ -1,9 +1,10 @@
-"""Fused Triton inference kernels for `Block.step` / `Block.kv` (`no_grad`, `n == 1` token-a-call decode).
+"""Fused Triton inference kernels for `Block.step` / `Block.kv` (`no_grad` decode & `L > 1` prefill).
 
 Eliminates ~25 eager tiny CUDA launches per block (125+/tok on 1p, 275+/tok on 4p) with ZERO `torch.compile`
 warmup:
-- `qkv_rope_v_step`: fuses `qk_norm` (exact fp32) + RoPE + ResFormer `v_res` + pack `(q, kv)` into 1 launch.
+- `qkv_rope_v_step`: fuses `qk_norm` (exact fp32) + RoPE + ResFormer `v_res` + pack `(q, kv)` into 1 launch (`n == 1`).
 - `kv_rope_v_step`: same for keys|values alone (`Block.kv` at `n == 1`, e.g. `unfiled` in `SLM.step`).
+- `qkv_rope_v_prefill` / `gate_flat_prefill`: zero-copy fused prefill QKV+RoPE+`v_res`+pack and output gate+flatten (`L > 1`).
 - `canon_step`: fuses Canon-A width-4 causal conv + in-place ring shift into 1 launch.
 """
 import torch
@@ -141,23 +142,35 @@ def can_triton_step(x: torch.Tensor, hd: int = 32) -> bool:
 def qkv_rope_v_step(qkv: torch.Tensor, cis: torch.Tensor, gq, gk, v0, v_lam, h: int, g: int, hd: int):
     """Fused `qk_norm + RoPE + v_res` for `n == 1` step: qkv (B, 1, (h+2g)*hd) -> q (B, h, 1, hd), kv (B, g, 1, 2*hd)."""
     B = qkv.shape[0]
-    qkv2 = qkv.reshape(B, (h + 2 * g) * hd).contiguous()
+    exp_w = (h + 2 * g) * hd
+    if qkv.ndim == 3 and qkv.shape[1] == 1 and qkv.shape[2] == exp_w and qkv.stride(-1) == 1:
+        qkv2 = qkv[:, 0]
+    else:
+        qkv2 = qkv.reshape(B, exp_w).contiguous()
     if cis.numel() == hd:
         cis_f = cis.reshape(hd).contiguous()
         stride_cis_b = 0
     else:
         cis_f = cis.reshape(B, hd).contiguous()
         stride_cis_b = hd
-    q_out = torch.empty((B, h, 1, hd), dtype=qkv.dtype, device=qkv.device)
-    kv_out = torch.empty((B, g, 1, 2 * hd), dtype=qkv.dtype, device=qkv.device)
+    q_out = torch.empty((B, h, 1, hd), dtype=qkv2.dtype, device=qkv2.device)
+    kv_out = torch.empty((B, g, 1, 2 * hd), dtype=qkv2.dtype, device=qkv2.device)
     has_qk = gq is not None
     has_vres = v0 is not None and v_lam is not None
     dummy = qkv2
-    v0_t = (v0 if v0.stride(-1) == 1 else v0.contiguous()) if has_vres else dummy
-    v0_sb, v0_sg = (v0_t.stride(0), v0_t.stride(1)) if has_vres else (0, 0)
+    gq_t = gq.contiguous() if has_qk else dummy
+    gk_t = gk.contiguous() if has_qk else dummy
+    if has_vres:
+        v0_e = v0.expand(B, g, 1, hd) if v0.ndim == 4 else v0.reshape(B, g, 1, hd)
+        v0_t = v0_e if v0_e.stride(-1) == 1 else v0_e.contiguous()
+        vlam_t = v_lam.contiguous()
+        v0_sb, v0_sg = v0_t.stride(0), v0_t.stride(1)
+    else:
+        v0_t = vlam_t = dummy
+        v0_sb = v0_sg = 0
     _qkv_rope_v_step_kernel[(B, h + g)](
-        qkv2, cis_f, gq if has_qk else dummy, gk if has_qk else dummy,
-        v0_t, v_lam if has_vres else dummy, q_out, kv_out,
+        qkv2, cis_f, gq_t, gk_t,
+        v0_t, vlam_t, q_out, kv_out,
         qkv2.stride(0), stride_cis_b, v0_sb, v0_sg,
         H=h, G=g, HD=hd, HALF_HD=hd // 2, HAS_QK=has_qk, HAS_VRES=has_vres,
         num_warps=1,
@@ -189,6 +202,158 @@ def kv_rope_v_step(kv_in: torch.Tensor, cis: torch.Tensor, gk, v0, v_lam, g: int
         num_warps=1,
     )
     return kv_out
+
+
+@triton.jit
+def _qkv_rope_v_prefill_kernel(
+    qkv_ptr, cis_ptr, gq_ptr, gk_ptr, v0_ptr, vlam_ptr, q_out_ptr, kv_out_ptr,
+    stride_qkv_b, stride_qkv_l, stride_cis_b, stride_cis_l,
+    stride_v0_b, stride_v0_g, stride_v0_l,
+    L, H: tl.constexpr, G: tl.constexpr, HD: tl.constexpr, HALF_HD: tl.constexpr,
+    HAS_QK: tl.constexpr, HAS_VRES: tl.constexpr,
+):
+    """Fused `qk_norm + RoPE + v_res + transpose + pack` for `n = L > 1` prefill:
+    reads strided `qkv (B, L, (H+2G)*HD)` with zero copy and writes `q (B, H, L, HD)` & `kv (B, G, L, 2*HD)` directly."""
+    bl = tl.program_id(0)
+    hi = tl.program_id(1)
+    bi = bl // L
+    li = bl - bi * L
+    pair = tl.arange(0, HALF_HD)
+    cis_l = cis_ptr + bi * stride_cis_b + li * stride_cis_l
+    cos = tl.load(cis_l + pair * 2).to(tl.float32)
+    sin = tl.load(cis_l + pair * 2 + 1).to(tl.float32)
+    row_base = qkv_ptr + bi * stride_qkv_b + li * stride_qkv_l
+
+    if hi < H:
+        base = row_base + hi * HD
+        x0 = tl.load(base + pair * 2).to(tl.float32)
+        x1 = tl.load(base + pair * 2 + 1).to(tl.float32)
+        if HAS_QK:
+            ms = (tl.sum(x0 * x0 + x1 * x1, axis=0) / HD) + 1e-6
+            inv = tl.rsqrt(ms)
+            g0 = tl.load(gq_ptr + pair * 2).to(tl.float32)
+            g1 = tl.load(gq_ptr + pair * 2 + 1).to(tl.float32)
+            x0 = x0 * inv * g0
+            x1 = x1 * inv * g1
+        r0 = x0 * cos - x1 * sin
+        r1 = x0 * sin + x1 * cos
+        ob = q_out_ptr + ((bi * H + hi) * L + li) * HD
+        tl.store(ob + pair * 2, r0.to(q_out_ptr.dtype.element_ty))
+        tl.store(ob + pair * 2 + 1, r1.to(q_out_ptr.dtype.element_ty))
+    else:
+        gi = hi - H
+        kbase = row_base + (H + gi) * HD
+        k0 = tl.load(kbase + pair * 2).to(tl.float32)
+        k1 = tl.load(kbase + pair * 2 + 1).to(tl.float32)
+        if HAS_QK:
+            ms = (tl.sum(k0 * k0 + k1 * k1, axis=0) / HD) + 1e-6
+            inv = tl.rsqrt(ms)
+            g0 = tl.load(gk_ptr + pair * 2).to(tl.float32)
+            g1 = tl.load(gk_ptr + pair * 2 + 1).to(tl.float32)
+            k0 = k0 * inv * g0
+            k1 = k1 * inv * g1
+        rk0 = k0 * cos - k1 * sin
+        rk1 = k0 * sin + k1 * cos
+        ob = kv_out_ptr + ((bi * G + gi) * L + li) * (2 * HD)
+        tl.store(ob + pair * 2, rk0.to(kv_out_ptr.dtype.element_ty))
+        tl.store(ob + pair * 2 + 1, rk1.to(kv_out_ptr.dtype.element_ty))
+
+        offs = tl.arange(0, HD)
+        vbase = row_base + (H + G + gi) * HD
+        v = tl.load(vbase + offs)
+        if HAS_VRES:
+            lam = tl.load(vlam_ptr + gi).to(v.dtype)
+            v0 = tl.load(v0_ptr + bi * stride_v0_b + gi * stride_v0_g + li * stride_v0_l + offs).to(v.dtype)
+            v = v + lam * (v0 - v)
+        tl.store(ob + HD + offs, v)
+
+
+def qkv_rope_v_prefill(qkv: torch.Tensor, cis: torch.Tensor, gq, gk, v0, v_lam, h: int, g: int, hd: int):
+    """Fused `qk_norm + RoPE + v_res + transpose + pack` for `n = L > 1` prefill (zero copy on strided `qkv`)."""
+    B, L, W = qkv.shape
+    exp_w = (h + 2 * g) * hd
+    if W != exp_w:
+        raise ValueError(f"qkv_rope_v_prefill expected last dim {exp_w}, got {W}")
+    qkv_t = qkv if qkv.stride(-1) == 1 else qkv.contiguous()
+    if cis.numel() == L * hd:
+        cis_f = cis.reshape(L, hd).contiguous()
+        stride_cis_b, stride_cis_l = 0, cis_f.stride(0)
+    elif cis.numel() == B * L * hd:
+        cis_f = cis.reshape(B, L, hd).contiguous()
+        stride_cis_b, stride_cis_l = cis_f.stride(0), cis_f.stride(1)
+    else:
+        raise ValueError(f"qkv_rope_v_prefill unexpected cis numel {cis.numel()} for B={B}, L={L}, hd={hd}")
+    q_out = torch.empty((B, h, L, hd), dtype=qkv_t.dtype, device=qkv_t.device)
+    kv_out = torch.empty((B, g, L, 2 * hd), dtype=qkv_t.dtype, device=qkv_t.device)
+    has_qk = gq is not None
+    has_vres = v0 is not None and v_lam is not None
+    dummy = qkv_t
+    gq_t = gq.contiguous() if has_qk else dummy
+    gk_t = gk.contiguous() if has_qk else dummy
+    if has_vres:
+        v0_e = v0.expand(B, g, L, hd)
+        v0_t = v0_e if v0_e.stride(-1) == 1 else v0_e.contiguous()
+        vlam_t = v_lam.contiguous()
+        v0_sb, v0_sg, v0_sl = v0_t.stride(0), v0_t.stride(1), v0_t.stride(2)
+    else:
+        v0_t = vlam_t = dummy
+        v0_sb = v0_sg = v0_sl = 0
+    if B * L > 0:
+        _qkv_rope_v_prefill_kernel[(B * L, h + g)](
+            qkv_t, cis_f, gq_t, gk_t,
+            v0_t, vlam_t, q_out, kv_out,
+            qkv_t.stride(0), qkv_t.stride(1), stride_cis_b, stride_cis_l,
+            v0_sb, v0_sg, v0_sl,
+            L, H=h, G=g, HD=hd, HALF_HD=hd // 2, HAS_QK=has_qk, HAS_VRES=has_vres,
+            num_warps=1,
+        )
+    return q_out, kv_out
+
+
+@triton.jit
+def _gate_flat_prefill_kernel(
+    att_ptr, g_ptr, gb_ptr, out_ptr,
+    stride_ab, stride_ah, stride_al,
+    stride_gb, stride_gl,
+    L, H: tl.constexpr, HD: tl.constexpr, HAS_GATE: tl.constexpr, HAS_BIAS: tl.constexpr,
+):
+    """Fused `sigmoid(g_raw + g_bias) * att` + `transpose(1, 2).flatten(2)` for `n = L > 1` prefill."""
+    bl = tl.program_id(0)
+    hi = tl.program_id(1)
+    bi = bl // L
+    li = bl - bi * L
+    offs = tl.arange(0, HD)
+    av = tl.load(att_ptr + bi * stride_ab + hi * stride_ah + li * stride_al + offs)
+    if HAS_GATE:
+        gv = tl.load(g_ptr + bi * stride_gb + li * stride_gl + hi).to(tl.float32)
+        if HAS_BIAS:
+            gv += tl.load(gb_ptr + hi).to(tl.float32)
+        av = (av.to(tl.float32) * tl.sigmoid(gv)).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + bl * (H * HD) + hi * HD + offs, av)
+
+
+def gate_flat_prefill(att: torch.Tensor, g_raw: torch.Tensor | None, g_bias: torch.Tensor | None) -> torch.Tensor:
+    """Fused SDPA output attention-gate + `(B, H, L, HD) -> (B, L, H*HD)` flatten (1 launch, zero transpose copy)."""
+    B, H, L, HD = att.shape
+    att_t = att if att.stride(-1) == 1 else att.contiguous()
+    out = torch.empty((B, L, H * HD), dtype=att_t.dtype, device=att_t.device)
+    has_g = g_raw is not None
+    has_b = has_g and g_bias is not None
+    if has_g:
+        g_e = g_raw.expand(B, L, H)
+        g_t = g_e if g_e.stride(-1) == 1 else g_e.contiguous()
+    else:
+        g_t = att_t
+    gb_t = g_bias.reshape(H).contiguous() if has_b else att_t
+    if B * L > 0:
+        _gate_flat_prefill_kernel[(B * L, H)](
+            att_t, g_t, gb_t, out,
+            att_t.stride(0), att_t.stride(1), att_t.stride(2),
+            g_t.stride(0) if has_g else 0, g_t.stride(1) if has_g else 0,
+            L, H=H, HD=HD, HAS_GATE=has_g, HAS_BIAS=has_b,
+            num_warps=1,
+        )
+    return out
 
 
 def canon_step_inplace(x: torch.Tensor, buf: torch.Tensor, canon_w: torch.Tensor) -> torch.Tensor:
@@ -420,6 +585,77 @@ def _decode_sdpa_gate_step_kernel(
     tl.store(out_ptr + ki * (H * HD) + hi * HD + di, out_h.to(out_ptr.dtype.element_ty))
 
 
+@triton.jit
+def _decode_sdpa_gate_step_gqa2_kernel(
+    q_ptr, kv_ptr, n_ptr, row_ptr, graw_ptr, gbias_ptr, out_ptr,
+    stride_qb, stride_qh,
+    stride_kvb, stride_kvg, stride_kvn,
+    stride_gb,
+    N_SCALAR, W,
+    H: tl.constexpr, G: tl.constexpr, HD: tl.constexpr,
+    BLOCK_N: tl.constexpr, INV_SQRT_HD_LOG2: tl.constexpr,
+    HAS_NPTR: tl.constexpr, HAS_ROWPTR: tl.constexpr, HAS_GATE: tl.constexpr, HAS_GBIAS: tl.constexpr,
+):
+    """Spill-free 2-head GQA decode SDPA (`H == 2 * G`): reads each KV group once for both query heads `(2g, 2g+1)`."""
+    ki = tl.program_id(0).to(tl.int64)
+    gi = tl.program_id(1).to(tl.int64)
+    h0 = gi * 2
+    h1 = h0 + 1
+    row = (tl.load(row_ptr + ki) if HAS_ROWPTR else ki).to(tl.int64)
+    n_lim = tl.load(n_ptr + ki) if HAS_NPTR else N_SCALAR
+    n_lim = tl.minimum(n_lim, W - 1)
+
+    di = tl.arange(0, HD).to(tl.int64)
+    q0 = tl.load(q_ptr + ki * stride_qb + h0 * stride_qh + di).to(tl.float32)
+    q1 = tl.load(q_ptr + ki * stride_qb + h1 * stride_qh + di).to(tl.float32)
+
+    m0 = -1e30
+    l0 = 0.0
+    a0 = tl.zeros((HD,), dtype=tl.float32)
+    m1 = -1e30
+    l1 = 0.0
+    a1 = tl.zeros((HD,), dtype=tl.float32)
+
+    kv_base = kv_ptr + row * stride_kvb + gi * stride_kvg
+    offs_n0 = tl.arange(0, BLOCK_N)
+    for start_n in range(0, n_lim + 1, BLOCK_N):
+        offs_n = start_n + offs_n0
+        mask_n = offs_n <= n_lim
+        offs_n64 = offs_n.to(tl.int64)
+        k = tl.load(kv_base + offs_n64[:, None] * stride_kvn + di[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32)
+        qk0 = tl.where(mask_n, tl.sum(k * q0[None, :], axis=1) * INV_SQRT_HD_LOG2, -1e30)
+        qk1 = tl.where(mask_n, tl.sum(k * q1[None, :], axis=1) * INV_SQRT_HD_LOG2, -1e30)
+
+        m0_new = tl.maximum(m0, tl.max(qk0, axis=0))
+        al0 = tl.math.exp2(m0 - m0_new)
+        p0 = tl.where(mask_n, tl.math.exp2(qk0 - m0_new), 0.0)
+        l0 = l0 * al0 + tl.sum(p0, axis=0)
+
+        m1_new = tl.maximum(m1, tl.max(qk1, axis=0))
+        al1 = tl.math.exp2(m1 - m1_new)
+        p1 = tl.where(mask_n, tl.math.exp2(qk1 - m1_new), 0.0)
+        l1 = l1 * al1 + tl.sum(p1, axis=0)
+
+        v = tl.load(kv_base + offs_n64[:, None] * stride_kvn + HD + di[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32)
+        a0 = a0 * al0 + tl.sum(p0[:, None] * v, axis=0)
+        a1 = a1 * al1 + tl.sum(p1[:, None] * v, axis=0)
+        m0 = m0_new
+        m1 = m1_new
+
+    o0 = tl.where(l0 > 0.0, a0 / l0, 0.0)
+    o1 = tl.where(l1 > 0.0, a1 / l1, 0.0)
+    if HAS_GATE:
+        gr0 = tl.load(graw_ptr + ki * stride_gb + h0).to(tl.float32)
+        gr1 = tl.load(graw_ptr + ki * stride_gb + h1).to(tl.float32)
+        if HAS_GBIAS:
+            gr0 = gr0 + tl.load(gbias_ptr + h0).to(tl.float32)
+            gr1 = gr1 + tl.load(gbias_ptr + h1).to(tl.float32)
+        o0 = o0 * tl.sigmoid(gr0)
+        o1 = o1 * tl.sigmoid(gr1)
+    tl.store(out_ptr + ki * (H * HD) + h0 * HD + di, o0.to(out_ptr.dtype.element_ty))
+    tl.store(out_ptr + ki * (H * HD) + h1 * HD + di, o1.to(out_ptr.dtype.element_ty))
+
+
 def decode_sdpa_gate_step(
     q: torch.Tensor, kv: torch.Tensor, n_bound, gate_raw=None, gate_bias=None,
     row_idx=None, W: int = 0,
@@ -445,18 +681,30 @@ def decode_sdpa_gate_step(
     r_t = row_idx.contiguous() if has_row else dummy_i
     gr_t = gate_raw.reshape(K, H).contiguous() if has_gate else qc
     gb_t = gate_bias.contiguous() if has_gbias else qc
-    block_n = 64
     inv_sqrt_log2 = (1.0 / math.sqrt(HD)) * 1.4426950408889634
-    _decode_sdpa_gate_step_kernel[(K, H)](
-        qc, kv, n_t, r_t, gr_t, gb_t, out,
-        qc.stride(0), qc.stride(1),
-        kv.stride(0), kv.stride(1), kv.stride(2),
-        gr_t.stride(0) if has_gate else 0,
-        n_sc, int(W), H=H, G=G, HD=HD, BLOCK_N=block_n,
-        INV_SQRT_HD_LOG2=inv_sqrt_log2,
-        HAS_NPTR=has_nptr, HAS_ROWPTR=has_row, HAS_GATE=has_gate, HAS_GBIAS=has_gbias,
-        num_warps=2,
-    )
+    if H == 2 * G and K >= 16:
+        block_n, nw = (128, 4) if K <= 64 else (64, 2)
+        _decode_sdpa_gate_step_gqa2_kernel[(K, G)](
+            qc, kv, n_t, r_t, gr_t, gb_t, out,
+            qc.stride(0), qc.stride(1),
+            kv.stride(0), kv.stride(1), kv.stride(2),
+            gr_t.stride(0) if has_gate else 0,
+            n_sc, int(W), H=H, G=G, HD=HD, BLOCK_N=block_n,
+            INV_SQRT_HD_LOG2=inv_sqrt_log2,
+            HAS_NPTR=has_nptr, HAS_ROWPTR=has_row, HAS_GATE=has_gate, HAS_GBIAS=has_gbias,
+            num_warps=nw, num_stages=2,
+        )
+    else:
+        _decode_sdpa_gate_step_kernel[(K, H)](
+            qc, kv, n_t, r_t, gr_t, gb_t, out,
+            qc.stride(0), qc.stride(1),
+            kv.stride(0), kv.stride(1), kv.stride(2),
+            gr_t.stride(0) if has_gate else 0,
+            n_sc, int(W), H=H, G=G, HD=HD, BLOCK_N=128,
+            INV_SQRT_HD_LOG2=inv_sqrt_log2,
+            HAS_NPTR=has_nptr, HAS_ROWPTR=has_row, HAS_GATE=has_gate, HAS_GBIAS=has_gbias,
+            num_warps=4, num_stages=2,
+        )
     return out
 
 
@@ -676,8 +924,8 @@ def _deep_overlay_scatter_kernel(
     idx = tl.program_id(0).to(tl.int64)
     row = tl.load(rows_ptr + idx).to(tl.int64)
     dst_row = (tl.load(where_ptr + row) if HAS_WHERE else row).to(tl.int64)
-    slot = (tl.load(slots_ptr + idx) if HAS_SLOTS_T else SLOT_SCALAR).to(tl.int64)
-    n_lim = (tl.load(ncur_ptr + row) if HAS_NCUR_T else NCUR_SCALAR).to(tl.int64)
+    slot = tl.load(slots_ptr + idx).to(tl.int64) if HAS_SLOTS_T else (tl.zeros([], dtype=tl.int64) + SLOT_SCALAR)
+    n_lim = tl.load(ncur_ptr + row).to(tl.int64) if HAS_NCUR_T else (tl.zeros([], dtype=tl.int64) + NCUR_SCALAR)
     f_ok = (tl.load(fend_ptr + idx) <= CUR_R) if HAS_FEND else True
     if (dst_row >= 0) and (slot < n_lim) and f_ok:
         offs = tl.arange(0, BLOCK_2HD).to(tl.int64)

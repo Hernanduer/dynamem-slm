@@ -1,6 +1,6 @@
 {
-  "_comment": "Canonical training baseline for slm (A7 full_4kv: complete 8Q/4KV@128 pre+loop+coda, d_out=768+out_bias, dv=256, lex_eta_min=0.25, retro_write_cost=0.02, all-block MoE 8x768@top2+768sh, D320 spell_dim=128+spell_out, SplitCondGates r=64, NorMuon, doc_mask, BlockAttnRes, sparse_coda, speed-r3 [58,160,478 base / 29,848,926 active] on mix22). Stack configs/train_ctx32k.json for 32k context.",
-  "stories": "data/mix/mix22-train.json",
+  "_comment": "Canonical training baseline for slm (A7 full_4kv + N649 spell_slots=4 + N660 sg_pre_norm/moe_center_logits: complete 8Q/4KV@128 pre+loop+coda, d_out=768+out_bias, dv=256, lex_eta_min=0.25, retro_write_cost=0.02, all-block MoE 8x768@top2+768sh, D320/N649 spell_dim=128+spell_out+spell_slots=4, SplitCondGates r=64 pre-norm, NorMuon, doc_mask, BlockAttnRes, sparse_coda, speed-r5b [58,554,078 base / 30,242,526 active]). Stack configs/train_ctx32k.json for 32k context.",
+  "stories": "data/mix/mix26-train.json",
   "stories_eval": "data/mix/mix17-valid.txt",
   "unigram": "runs/diag/words/unigram24k-mix18.json",
   "held": "",
@@ -40,9 +40,8 @@
   "out_bias": true,
   "spell_dim": 128,
   "spell_out": true,
-  "mem_pre_loop": true,
+  "spell_slots": 4,
 
-  "simple_hc": true,
   "loopback": true,
   "pass_attn": 64,
   "pass_attn_heads": 4,
@@ -52,7 +51,6 @@
 
   "chunk": 512,
   "point": 64,
-  "point_rope": 0,
   "point_pos": true,
   "point_pos_cap": 1.5,
   "point_pos_drop": 0.2,
@@ -135,6 +133,8 @@
   "moe_shared": 768,
   "moe_loop": true,
   "loop_split_gates": 64,
+  "sg_pre_norm": true,
+  "moe_center_logits": true,
   "head_block": 2048,
   "sparse_coda": true
 }

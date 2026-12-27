@@ -17,9 +17,9 @@ def _tiny_cfg(**kw):
         d=32, n_head=4, kv_heads=2, head=8, mlp=64, loop_mlp=64, coda_mlp=64,
         n_pre=2, n_loop=2, coda=1, max_loops=3, cap=8, chunk=8,
         dk=16, dv=16, expand=32, active=4, slots=2, feed=True, point=8,
-        ahead=True, nowhere=True, no_m=True, small_emb=True, in_proj=True,
+        ahead=True, nowhere=True, small_emb=True, in_proj=True,
         words=32, dw=16, id_dim=8, qk_norm=True, fed_once=True, mem_gate=True,
-        near=True, relu2=True, anchor=True, lanes=4,
+        relu2=True, anchor=True, lanes=4,
         halt_best=True, halt_delta=True, step_gate=8, attn_gate=True,
         v_res=True, loop_mid_kv=True, pre_canon=True, explore_mode="p2",
     )
@@ -44,13 +44,13 @@ def test_v4_delib_param_counts_and_exact_identity_warmstart():
         halt_best=True, halt_delta=True, step_gate=16, attn_gate=True, v_res=True, loop_mid_kv=True, pre_canon=True,
     )
     m0 = SLM(base_cfg)
-    assert m0.n_params() == 1_417_432
+    assert m0.n_params() == 1_415_695
 
     m_dx = SLM(replace(base_cfg, step_gate_dx=True))
     assert m_dx.n_params() - m0.n_params() == 192 * 16  # 3,072
 
     m_all = SLM(replace(base_cfg, step_gate_dx=True, calm_focus=True, rand_is=8.0, gate_drop=0.5))
-    assert m_all.n_params() == 1_417_432 + 3_072 == 1_420_504
+    assert m_all.n_params() == 1_415_695 + 3_072 == 1_418_767
     assert m_all.n_params() <= 1_500_000
 
     # Exact 0.0 identity warm-start from existing Loop-3 checkpoint weights
@@ -75,7 +75,7 @@ def test_v4_delib_all_paths_and_step_prefill_exact_fp64(halt_delta):
     torch.manual_seed(23)
     cfg = _tiny_cfg(halt_delta=halt_delta, step_gate_dx=True)
     m = SLM(cfg).double()
-    m.mem.fast_crowd = m.mem.fast_near = True
+    m.mem.fast_crowd = True
     _rand_nonzero(m, seed=29)
     m.eval()
 
@@ -238,7 +238,7 @@ def test_legacy_halt_mlp_zero_checkpoint_loads(tmp_path):
 
     ck["cfg"]["halt_mlp"] = 16
     torch.save(ck, p)
-    with pytest.raises(AssertionError, match="halt_mlp"):
+    with pytest.raises(ValueError, match="halt_mlp"):
         load(str(p), "cpu")
 
 

@@ -19,7 +19,7 @@ def _tiny_cfg(**kw):
         d=32, n_pre=2, n_loop=2, coda=1, n_head=4, kv_heads=2, head=8, mlp=64,
         chunk=16, max_loops=4, cap=10, expand=32, active=4, dk=16, dv=16,
         slots=2, feed=True, point=8, ahead=True, nowhere=True, qk_norm=True,
-        no_m=True, near=True, fed_once=True, mem_gate=True, relu2=True,
+        fed_once=True, mem_gate=True, relu2=True,
         anchor=True, lanes=4, lane_k=2, pass_attn=8, halt_best=True,
         halt_delta=True, step_gate=8, step_gate_dx=True, attn_gate=True,
         v_res=True, loop_mid_kv=True, pre_canon=True, point_mid=True,
@@ -380,10 +380,10 @@ def test_v10_point_64_rope_and_relative_pos_bias():
     with torch.no_grad():
         assert (lg0 - m_pos(idx, thr=0.9)[0]).abs().max().item() < 1e-13
 
-    # 2. Combined wider point + decoupled relative RoPE + relative distance bias across sliding windows (T=32, chunk=8)
-    c_full = replace(c0, point=24, point_rope=8, point_pos=True)
+    # 2. Combined wider point + relative distance bias across sliding windows (T=32, chunk=8)
+    c_full = replace(c0, point=24, point_pos=True)
     m = SLM(c_full).double().eval()
-    assert m.none.shape == (16,)
+    assert m.none.shape == (24,)
     with torch.no_grad():
         m.aimed.normal_(0, 0.2)
         m.aimed_mid.normal_(0, 0.2)
@@ -468,21 +468,20 @@ def test_v10_point_64_rope_and_relative_pos_bias():
         lg_cp = torch.stack([mc_p.step(idx_p[:, t], st_cp, thr=0.9) for t in range(mid_t, idx.shape[1])], 1)
         assert (lg_cr - lg_cp).abs().max().item() < 1e-10
 
-        # Eval determinism unaffected by _point_pos_drop / _point_rope_drop
+        # Eval determinism unaffected by _point_pos_drop
         mc2._point_pos_drop = 0.5
-        mc2._point_rope_drop = 0.5
         d1 = mc2(idx, thr=0.9)[0]
         d2 = mc2(idx, thr=0.9)[0]
-        mc2._point_pos_drop = mc2._point_rope_drop = 0.0
+        mc2._point_pos_drop = 0.0
         assert (d1 - d2).abs().max().item() == 0.0
 
-    # Live finite grads with point_pos_cap + point_pos_drop + point_rope_drop
+    # Live finite grads with point_pos_cap + point_pos_drop
     mc.train()
     torch.manual_seed(103)
     loss_c, _ = mc.loss(idx, weight, think, thoughts=thoughts, points=points, p_seq=1.0, p_think=1.0, p_chain=1.0,
-                        point_weight=8.0, point_ls=0.05, aim_drop=0.1, point_pos_drop=0.25, point_rope_drop=0.35)
+                        point_weight=8.0, point_ls=0.05, aim_drop=0.1, point_pos_drop=0.25)
     assert torch.isfinite(loss_c)
-    assert mc._point_pos_drop == 0.0 and mc._point_rope_drop == 0.0
+    assert mc._point_pos_drop == 0.0
     loss_c.backward()
     for nm in ("spot.weight", "after.weight", "aim.weight", "none", "aim_pos.weight", "aim_pos.bias"):
         assert dict(mc.named_parameters())[nm].grad.abs().sum().item() > 0.0, nm

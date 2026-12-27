@@ -8,7 +8,7 @@ from slm.head import _Head
 from slm.tok import ASST, EOT, USER
 
 
-def _make_model(slots=3, coda=2, ponder_calm=0.0, explore_ent=0.0, explore_rand=0.0, point=8, silent_on=0):
+def _make_model(slots=3, coda=2, ponder_calm=0.0, explore_ent=0.0, explore_rand=0.0, point=8):
     torch.manual_seed(42)
     c = M.Config(
         d=24, n_head=4, head=6, kv_heads=2,
@@ -19,7 +19,7 @@ def _make_model(slots=3, coda=2, ponder_calm=0.0, explore_ent=0.0, explore_rand=
         halt_best=True, halt_delta=True,
         ponder_calm=ponder_calm, explore_ent=explore_ent, explore_rand=explore_rand,
         pass0_full=1 if ponder_calm else 0, calm_later=1.0 if ponder_calm else 0.0,
-        calm_focus=bool(ponder_calm), silent_on=silent_on,
+        calm_focus=bool(ponder_calm),
     )
     return M.SLM(c).double()
 

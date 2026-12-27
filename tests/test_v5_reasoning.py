@@ -15,9 +15,9 @@ def _tiny_cfg(**kw):
         d=32, n_head=4, kv_heads=2, head=8, mlp=64, loop_mlp=64, coda_mlp=64,
         n_pre=2, n_loop=2, coda=1, max_loops=3, cap=8, chunk=8,
         dk=16, dv=16, expand=32, active=4, slots=2, feed=True, point=8,
-        ahead=True, nowhere=True, no_m=True, small_emb=True, in_proj=True,
+        ahead=True, nowhere=True, small_emb=True, in_proj=True,
         words=32, dw=16, id_dim=8, qk_norm=True, fed_once=True, mem_gate=True,
-        near=True, relu2=True, anchor=True, lanes=4,
+        relu2=True, anchor=True, lanes=4,
         halt_best=True, halt_delta=True, step_gate=8, step_gate_dx=True,
         attn_gate=True, v_res=True, loop_mid_kv=True, pre_canon=True,
         explore_mode="p2", calm_focus=True, rand_is=8.0, gate_drop=0.5,
@@ -45,11 +45,11 @@ def test_point_mid_param_count_and_exact_identity_warmstart():
         calm_focus=True, rand_is=8.0, gate_drop=0.5,
     )
     m0 = SLM(base_cfg)
-    assert m0.n_params() == 1_420_504
+    assert m0.n_params() == 1_418_767
 
     m1 = SLM(replace(base_cfg, point_mid=True))
     assert m1.n_params() - m0.n_params() == 192
-    assert m1.n_params() == 1_420_696
+    assert m1.n_params() == 1_418_959
     assert m1.n_params() <= 1_500_000
 
     # Exact 0.0 identity warm-start from v4 checkpoint weights
@@ -106,7 +106,7 @@ def test_point_mid_all_paths_and_step_prefill_exact_fp64(self_feed):
     torch.manual_seed(37)
     cfg = _tiny_cfg(point_mid=True, self_feed=self_feed)
     m = SLM(cfg).double()
-    m.mem.fast_crowd = m.mem.fast_near = True
+    m.mem.fast_crowd = True
     _rand_nonzero(m, seed=43)
     with torch.no_grad():
         m.says.bias.fill_(2.0)  # encourage pointing during eval so repoint() actually fires spans!

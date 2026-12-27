@@ -17,7 +17,10 @@ import torch.nn.functional as F
 
 import slm.data as D
 import slm.tasks as T
-from slm.model import load
+from slm.model import Config, load
+
+if "near" not in Config.__dataclass_fields__:
+    raise SystemExit("Config.near was retired; run this historical diagnostic from its frozen code snapshot (e.g. runs/diag/code-nf2).")
 from slm.tok import PAD
 
 CKPT, B, LAPS = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 16, int(sys.argv[3]) if len(sys.argv) > 3 else 8

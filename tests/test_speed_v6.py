@@ -23,9 +23,9 @@ def _v6_tiny_cfg(**kw):
         d=32, n_head=4, kv_heads=2, head=8, mlp=64, loop_mlp=64, coda_mlp=64,
         n_pre=2, n_loop=2, coda=1, max_loops=4, cap=8, chunk=8,
         dk=16, dv=16, expand=32, active=4, slots=2, feed=True, point=8, point_mid=True,
-        ahead=True, nowhere=True, no_m=True, small_emb=True, in_proj=True,
+        ahead=True, nowhere=True, small_emb=True, in_proj=True,
         words=32, dw=16, id_dim=8, qk_norm=True, fed_once=True, mem_gate=True,
-        near=True, relu2=True, anchor=True, lanes=8, lane_k=4, pass_attn=8,
+        relu2=True, anchor=True, lanes=8, lane_k=4, pass_attn=8,
         halt_best=True, halt_delta=True, step_gate=8, step_gate_dx=True,
         attn_gate=True, v_res=True, loop_mid_kv=True, pre_canon=True,
         ponder_calm=0.010, explore_ent=0.25, explore_rand=0.10, pass0_full=1, calm_later=1.0,
@@ -99,14 +99,13 @@ def test_speed_v6_rows_gqa_lq1_exact_fp64():
 
 
 @pytest.mark.parametrize("is_story", [False, True])
-@pytest.mark.parametrize("near", [False, True])
-def test_speed_v6_full_stack_fp64_parity(is_story, near):
+def test_speed_v6_full_stack_fp64_parity(is_story):
     """Verify full v6 stack (lanes=8, lane_k=4, pass_attn=8, point_mid, loop_mid_kv, frozen kv_mid,
     GQA L_q=1, pairwise rank, bmm) matches dense pass-by-pass < 1e-10 in fp64 on loss and every gradient."""
     torch.manual_seed(23)
-    cfg = _v6_tiny_cfg(near=near)
+    cfg = _v6_tiny_cfg()
     m = SLM(cfg).double().train()
-    m.mem.fast_crowd = m.mem.fast_near = True
+    m.mem.fast_crowd = True
     _rand_nonzero(m, seed=29)
     with torch.no_grad():
         if is_story:
@@ -199,15 +198,15 @@ def test_speed_v6_no_dynamo_recompile_limit_hit():
     """Verify full v6 config with frozen `kv_mid`, pairwise-rank `xHC`, and cached Pass-AttnRes stays under Dynamo's recompile limit."""
     dynamo.reset()
     cfg = _v6_tiny_cfg(d=48, n_head=6, kv_heads=2, head=8, mlp=96, loop_mlp=96, coda_mlp=96,
-                       chunk=16, max_loops=6, words=128, dw=32, id_dim=16, near=False)
+                       chunk=16, max_loops=6, words=128, dw=32, id_dim=16)
     m = SLM(cfg).train()
-    m.mem.fast_crowd = m.mem.fast_near = m.mem.one_back = True
+    m.mem.fast_crowd = m.mem.one_back = True
     m.thin_fed = m.thin_once = m.thin_mlp = True
 
     def wrap(fn, **kw):
         return torch.compile(fn, backend="eager", **kw)
 
-    m.quick = wrap(m.think, fullgraph=True)
+    m.quick_loop = wrap(m.loop_blocks, fullgraph=True)
     m.quick_thin_mhc = wrap(m._thin_step_mhc, fullgraph=True, dynamic=True)
     m.quick_write = wrap(m.mem.write_gathered, dynamic=True)
     m.quick_fed = wrap(m.fed_into, dynamic=True)
@@ -312,7 +311,7 @@ def test_speed_v6_triton_kernels_cuda_exact():
 
 
 def test_top_block_default_and_nloop3_ckpt_fp64_parity():
-    """Verify TOP_BLOCK=4096 default is exact on CPU fp64 and n_loop=3 r>=0 _think_ckpt matches uncheckpointed think."""
+    """Verify TOP_BLOCK=4096 default is exact on CPU fp64 and n_loop=3 r>=0 _loop_ckpt matches uncheckpointed loop_blocks."""
     import slm.memory as smem
     from slm.model import Config, SLM
 
@@ -322,15 +321,15 @@ def test_top_block_default_and_nloop3_ckpt_fp64_parity():
         d=32, n_head=2, kv_heads=1, mlp=64, loop_mlp=64, coda_mlp=64,
         n_pre=1, n_loop=3, chunk=16, max_loops=3, cap=3,
         dk=16, dv=16, expand=64, active=4, words=False, small_emb=False,
-        simple_hc=True, lanes=4, lane_k=2, loopback=True, pass_attn=8, pass_attn_heads=2,
+        lanes=4, lane_k=2, loopback=True, pass_attn=8, pass_attn_heads=2,
         loop_mid_kv=True, v_res=True, mem_read_heads=2, halt_delta=True, step_gate=8,
-        coda=1, near=True, feed=False, point=0,
+        coda=1, feed=False, point=0,
     )
     m_ckpt = SLM(c).double().train()
     m_ref = SLM(c).double().train()
     m_ref.load_state_dict(m_ckpt.state_dict())
-    # Bypass _think_ckpt on m_ref to compare r>=0 checkpointing against direct think()
-    m_ref._think_ckpt = lambda bx, lx, ox, cx, v0=None, mid=None: m_ref.think(bx, lx, ox, cx, v0=v0, mid=mid)
+    # Bypass _loop_ckpt on m_ref to compare r>=0 checkpointing against direct loop_blocks()
+    m_ref._loop_ckpt = lambda *a, **kw: m_ref.loop_blocks(*a, **kw)
 
     idx = torch.randint(4, 32, (2, 32))
     weight = torch.ones(2, 32, dtype=torch.float64)
@@ -467,7 +466,6 @@ def test_shared_overlay_retained_graph_second_backward_and_exact_code_ids():
         smem.Overlay.write_gathered,
         smem.Overlay.write_first_gathered,
         smem.Overlay._plan_core,
-        smem.Overlay._inside_tail,
         smem.Overlay.retro_record,
     ]
     code_ids = [m.__code__ for m in methods]
@@ -590,14 +588,11 @@ def test_s2_sheet_encode_and_inplace_ng_fp64_parity():
     from slm.tok import PAD
 
     torch.manual_seed(19)
-    for no_m, retro_bind in [(True, 8), (False, 0)]:
+    for retro_bind in (8, 0):
         c = Config(d=32, n_head=2, head=16, kv_heads=1, mlp=64, n_pre=1, n_loop=3, max_loops=4,
                    chunk=8, dk=16, dv=16, expand=64, active=4, words=32, dw=16, small_emb=True,
-                   mem_read_heads=2, retro_bind=retro_bind, retro_heads=1, v_res=True, anchor=True, no_m=no_m)
+                   mem_read_heads=2, retro_bind=retro_bind, retro_heads=1, v_res=True, anchor=True)
         m = SLM(c).double().train()
-        if not no_m:
-            with torch.no_grad():
-                m.mem.M.normal_(0, 0.1)
         sh = torch.full((4, 1, 24), PAD, dtype=torch.long)
         sh[0, 0, :8] = torch.randint(4, 200, (8,))    # singleton n=1
         sh[1, 0, :16] = torch.randint(4, 200, (16,))  # pair n=2
@@ -620,7 +615,7 @@ def test_s2_sheet_encode_and_inplace_ng_fp64_parity():
             assert (sum(spa) - sum(spb)).abs().item() < 1e-12
             for k, p in m.named_parameters():
                 if p.grad is not None:
-                    assert (p.grad - ga[k]).abs().max().item() < 1e-12, f"grad mismatch {k} no_m={no_m} sw={sw}"
+                    assert (p.grad - ga[k]).abs().max().item() < 1e-12, f"grad mismatch {k} retro_bind={retro_bind} sw={sw}"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for compiled write_sets check")
@@ -633,7 +628,7 @@ def test_s2_compiled_write_sets_cuda_no_graph_break():
     dev = "cuda"
     c = Config(d=64, n_head=2, head=32, kv_heads=1, mlp=128, n_pre=1, n_loop=3, max_loops=4,
                chunk=16, dk=32, dv=32, expand=128, active=4, words=64, dw=32, small_emb=True,
-               mem_read_heads=2, retro_bind=16, retro_heads=1, v_res=True, anchor=True, no_m=True)
+               mem_read_heads=2, retro_bind=16, retro_heads=1, v_res=True, anchor=True)
     m = SLM(c).to(dev).train()
     m.mem.half = True
     m.compile_conv(workers=1, rows=False, coda=False)
@@ -856,7 +851,7 @@ def test_s11_write_delta_triton_cuda_parity_and_compile():
 
     dev = "cuda"
     torch.manual_seed(29)
-    ov = Overlay(Config(d=64, dk=32, dv=64, expand=128, active=8, no_m=True)).to(dev)
+    ov = Overlay(Config(d=64, dk=32, dv=64, expand=128, active=8)).to(dev)
 
     # Reject non-fp32 dM and fp16/fp64 inputs
     r_ok = torch.zeros(1, 4, 8, device=dev, dtype=torch.int64)
@@ -952,8 +947,8 @@ def test_s11_write_delta_triton_cuda_parity_and_compile():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_v6_int32_overlay_indices_cuda_parity():
-    """V-6: Triton topk emits int32; Overlay keyed/plan/recall/picked/near_add/near_run/scatter paths handle int32 identically to int64."""
-    from slm.memory import Overlay, nearby_rows_scatter, nearby_rows_scatter_heads
+    """V-6: Triton topk emits int32; Overlay plan/recall/picked paths handle int32 identically to int64."""
+    from slm.memory import Overlay
     from slm.model import Config
     from slm.topk_kernel import top_tiled_bf16, topk_bf16
 
@@ -965,8 +960,7 @@ def test_v6_int32_overlay_indices_cuda_parity():
     _, ti2 = top_tiled_bf16(q, R, 9, block=8)
     assert ti1.dtype == torch.int32 and ti2.dtype == torch.int32 and torch.equal(ti1, ti2)
 
-    ov = Overlay(Config(d=32, dk=32, dv=16, expand=1024, active=8, mem_read_heads=2, no_m=True)).to(dev)
-    ov.fast_near = True
+    ov = Overlay(Config(d=32, dk=32, dv=16, expand=1024, active=8, mem_read_heads=2)).to(dev)
     ov.fast_crowd = True
     B, n, C, A, K, dv, H = 2, 2, 16, 8, 1024, 16, 2
     idx64 = torch.randint(0, K, (B, n, C, A), device=dev, dtype=torch.int64)
@@ -996,26 +990,6 @@ def test_v6_int32_overlay_indices_cuda_parity():
     qvh = val[0, 0, :4, None].expand(4, H, A).contiguous()
     assert torch.allclose(ov.picked_heads((qih32, qvh), dM, own), ov.picked_heads((qih64, qvh), dM, own), atol=1e-6)
 
-    # keyed + overlap
-    k32 = ov.keyed((idx32.flatten(0, 1), val.flatten(0, 1)))
-    assert k32[0].dtype == torch.int32 and k32[1].dtype == torch.int32 and k32[2].dtype == torch.int32
-    at = torch.tensor([3, 7, 11, 15], device=dev)
-    assert torch.allclose(ov.overlap(qi32, qv, own, k32, at), ov.overlap(qi64, qv, own, k32, at), atol=1e-6)
-
-    # step/prefill near_add / near_now / nearby_now* / near_run / nearby_run* / nearby_rows_scatter*
-    kept = ov.near_add(None, (idx32[:, 0, :1], val[:, 0, :1]), g[:, 0, :1], v[:, 0, :1], C)
-    kept = ov.near_add(kept, (idx32[:, 0, 1:2], val[:, 0, 1:2]), g[:, 0, 1:2], v[:, 0, 1:2], C)
-    wr, wg, we = ov.near_now(kept)
-    out_n = ov.nearby_now((idx32[:, 0, 2:3], val[:, 0, 2:3]), wr, wg, we)
-    out_nh = ov.nearby_now_heads((idx32[:, 0, 2:3, None].expand(B, 1, H, A), val[:, 0, 2:3, None].expand(B, 1, H, A)), wr, wg, we)
-    assert torch.isfinite(out_n).all() and torch.isfinite(out_nh).all()
-    kept_r, (n0, bef) = ov.near_run(None, (idx32[:, 0, :4], val[:, 0, :4]), g[:, 0, :4], v[:, 0, :4], C)
-    assert torch.isfinite(ov.nearby_run((idx32[:, 0, :4], val[:, 0, :4]), kept_r, n0, bef)).all()
-    assert torch.isfinite(ov.nearby_run_heads((idx32[:, 0, :4, None].expand(B, 4, H, A), val[:, 0, :4, None].expand(B, 4, H, A)), kept_r, n0, bef)).all()
-    cut = (torch.rand(4, C, device=dev), v[0, 0][None].expand(4, C, dv), idx32[0, 0][None].expand(4, C, A), val[0, 0][None].expand(4, C, A))
-    assert torch.isfinite(nearby_rows_scatter(ov, (qi32, qv), cut)).all()
-    assert torch.isfinite(nearby_rows_scatter_heads(ov, (qih32, qvh), cut)).all()
-
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_b8_b9_write_sets_mixed_n_reentrant_and_dval_race_cuda():
@@ -1036,7 +1010,7 @@ def test_b8_b9_write_sets_mixed_n_reentrant_and_dval_race_cuda():
         # B-9: repeat dval checks for BLOCK_A==A (8,32) and d=256 (32,128) + HAS_GN=False back-only grad
         torch.manual_seed(51)
         for A, dv in ((8, 32), (32, 128)):
-            ov = Overlay(Config(d=64, dk=32, dv=dv, expand=128, active=A, no_m=True)).to(dev)
+            ov = Overlay(Config(d=64, dk=32, dv=dv, expand=128, active=A)).to(dev)
             B, K, C = 2, 128, 32
             dm0 = torch.randn(B, K, dv, device=dev) * 0.2
             rows = torch.randint(0, K, (B, C, A), device=dev) + torch.arange(B, device=dev).view(B, 1, 1) * K
@@ -1073,9 +1047,9 @@ def test_b8_b9_write_sets_mixed_n_reentrant_and_dval_race_cuda():
         cfg = Config(d=64, n_head=4, head=16, kv_heads=2, mlp=128, n_pre=2, n_loop=3, max_loops=3,
                      chunk=32, dk=32, dv=32, expand=128, active=8, words=64, dw=32, small_emb=True,
                      feed=True, slots=2, anchor=True, v_res=True, attn_gate=True, pre_canon=True,
-                     retro_bind=32, retro_heads=1, mem_read_heads=2, no_m=True)
+                     retro_bind=32, retro_heads=1, mem_read_heads=2)
         m = SLM(cfg).to(dev).train()
-        m.mem.half = True; m.mem.fast_crowd = True; m.mem.fast_near = True
+        m.mem.half = True; m.mem.fast_crowd = True
         sh = torch.full((7, 1, 96), PAD, device=dev, dtype=torch.long)
         sh[0:4, 0, :28] = torch.randint(4, 200, (4, 28), device=dev)
         sh[4:6, 0, :60] = torch.randint(4, 200, (2, 60), device=dev)
@@ -1091,9 +1065,9 @@ def test_b8_b9_write_sets_mixed_n_reentrant_and_dval_race_cuda():
         m.compile_conv(workers=1, rows=True, coda=True)
         modes = []
         orig = m._write_set_pair
-        def _spy(idx, x_emb, sweeps, use_compiled=True):
+        def _spy(*args, **kwargs):
             modes.append(torch.is_grad_enabled())
-            return orig(idx, x_emb, sweeps, use_compiled)
+            return orig(*args, **kwargs)
         m._write_set_pair = _spy
         m.zero_grad(set_to_none=True); sp_t = []
         o_t = m.write_sets(sh, sweeps=2, spent=sp_t, used=used)
@@ -1104,11 +1078,16 @@ def test_b8_b9_write_sets_mixed_n_reentrant_and_dval_race_cuda():
 
         for p in (m.emb.weight, m.vocab, m.word.weight):
             p.requires_grad_(False)
+        m._SHEET_UNCKPT_TOKENS = 0  # force frozen-embedding use_reentrant=False checkpoint fallback
         m.zero_grad(set_to_none=True); sp_f = []
         with torch.autocast("cuda", dtype=torch.bfloat16):
             o_f = m.write_sets(sh, sweeps=1, spent=sp_f, used=used)
             ((o_f.float() * go).sum() + sum(sp_f).float() * 1e-3).backward()
-        assert m.loop[0].qkv.weight.grad is not None and torch.isfinite(m.loop[0].qkv.weight.grad).all()
+        assert m.pre[0].qkv.weight.grad is not None and torch.isfinite(m.pre[0].qkv.weight.grad).all()
+        assert m.pre[0].qkv.weight.grad.abs().max().item() > 0
+        assert m.mem.q.weight.grad is not None and torch.isfinite(m.mem.q.weight.grad).all()
+        assert m.mem.q.weight.grad.abs().max().item() > 0
+        assert m.loop[0].qkv.weight.grad is None
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_tf32
         smem._WRITE_KERNELS = prev_wk
@@ -1119,7 +1098,7 @@ def test_write_sets_ckpt_group_cap_fp64_parity():
     torch.manual_seed(43)
     c = Config(d=32, n_head=2, head=16, kv_heads=1, mlp=64, n_pre=1, n_loop=3, max_loops=3,
                chunk=8, dk=16, dv=16, expand=64, active=4, words=32, dw=16, small_emb=True,
-               mem_read_heads=2, retro_bind=8, retro_heads=1, v_res=True, anchor=True, no_m=True)
+               mem_read_heads=2, retro_bind=8, retro_heads=1, v_res=True, anchor=True)
     m = SLM(c).double().train()
     m.quick_sheet_enc = m._sheet_encode
     m.quick_sheet_enc_ng = m._sheet_encode_ng

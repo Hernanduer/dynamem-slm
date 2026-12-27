@@ -21,7 +21,7 @@ def _tiny_cfg(**kw):
         max_loops=2, chunk=16, dk=16, dv=16, expand=64, active=8,
         words=40, dw=32, id_dim=8, small_emb=True, in_proj=True, untied_vocab=True,
         slots=2, feed=True, point=16, ahead=True, nowhere=True,
-        qk_norm=True, fed_once=True, mem_gate=True, mem_pre_loop=True,
+        qk_norm=True, fed_once=True, mem_gate=True,
         moe_experts=4, moe_top_k=2, moe_dim=32, moe_shared=32, moe_loop=True,
     )
     base.update(kw)

@@ -36,17 +36,24 @@ class Batches(IterableDataset):
     worker drew one stream seeded by the seed plus --start-step, so a run carried on saw other batches; --workers changed
     them; and a new mix or the second stage's reach began a few batches late, at whatever batch the workers had reached.)"""
 
-    def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0, p_oov_task=0.0, story_max=4096, think_story=0.0, doc_mask=False):
+    def __init__(self, seed, tokens, lens, chunk, tok, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0, p_oov_task=0.0, story_max=4096, think_story=0.0, doc_mask=False, adapt_streams=False):
         self.seed, self.tokens, self.lens, self.chunk, self.tok, self.scan, self.start = seed, tokens, lens, chunk, tok, scan, start
         assert self.tokens >= max(self.lens), f"batch tokens ({self.tokens}) must be >= max(lens) ({max(self.lens)})"
         self.story_max = int(story_max)
         self.think_story = float(think_story)
         self.doc_mask = bool(doc_mask)
+        self.adapt_streams = bool(adapt_streams)
         cum = boosted(boost) if boost else CUM
         self.mix = torch.tensor([b - a for a, b in zip([0] + cum, cum)], dtype=torch.float64).share_memory_()
         self.stories, self.p_story = stories, p_story if stories is not None else 0.0
         self.mix_chat = float(mix_chat) if stories is not None else 0.0
         self.wiki_sheets, self.p_sheet, self.p_oov_task = wiki_sheets, float(p_sheet), float(p_oov_task)
+        p_st0 = max(0.0, self.p_story - 0.5 * self.p_sheet) if self.p_story > 0 else 0.0
+        p_tk0 = max(0.0, 1.0 - p_st0 - self.p_sheet)
+        self.stream_p = torch.tensor([p_st0, self.p_sheet, p_tk0], dtype=torch.float64).share_memory_()
+        has_wiki = wiki_sheets is not None and len(wiki_sheets) >= 2
+        has_oov = len(getattr(wiki_sheets, "oov_defs", ())) >= 40 if wiki_sheets is not None else False
+        self.sheet_mix = torch.tensor(tasks.sheet_mode_weights(has_wiki, has_oov), dtype=torch.float64).share_memory_()
         self.reach = torch.tensor([tasks.REACH]).share_memory_()
         self.fit = torch.tensor([tasks.FIT or 0]).share_memory_()
         self.mix_at = torch.tensor([start], dtype=torch.int64).share_memory_()
@@ -68,8 +75,14 @@ class Batches(IterableDataset):
             second = self.stage2 is not None and step > self.stage2[0]
             tasks.REACH, tasks.FIT = self.stage2[1] if second else int(self.reach), int(self.fit) or None
             # Split p_sheet 50/50 from stories and tasks (v17-t3) so Stage-2 task volume is never starved.
-            p_sh = self.p_sheet if (self.p_sheet > 0 and (self.stage2 is None or second)) else 0.0
-            p_st = max(0.0, self.p_story - 0.5 * p_sh) if self.p_story > 0 else 0.0
+            if self.adapt_streams and (self.stage2 is None or second):
+                sp = self.stream_p.tolist()
+                p_st, p_sh = float(sp[0]), float(sp[1])
+                sh_w = self.sheet_mix.tolist()
+            else:
+                p_sh = self.p_sheet if (self.p_sheet > 0 and (self.stage2 is None or second)) else 0.0
+                p_st = max(0.0, self.p_story - 0.5 * p_sh) if self.p_story > 0 else 0.0
+                sh_w = None
             u = r.random()
             is_story = False
             if u < p_st:
@@ -78,7 +91,7 @@ class Batches(IterableDataset):
                 convs = [story_conv(r, self.stories, n, self.tok, think_story=self.think_story) for _ in range(self.tokens // n)]
             elif u < p_st + p_sh:
                 n = min(n, max(512, self.chunk))  # cleared-context fact-sheet recall: S <= 2, pass-0 write_sets
-                convs = [tasks.sheet_conv(r, n, self.chunk, self.tok, self.wiki_sheets) for _ in range(self.tokens // n)]
+                convs = [tasks.sheet_conv(r, n, self.chunk, self.tok, self.wiki_sheets, sheet_weights=sh_w) for _ in range(self.tokens // n)]
             elif (self.p_oov_task > 0 and (self.stage2 is None or second)
                   and self.wiki_sheets is not None and len(getattr(self.wiki_sheets, "oov_defs", ())) >= 40
                   and r.random() < self.p_oov_task):
@@ -136,12 +149,26 @@ def most_sheets(max_len):
     return min(32, max(2, max_len // 256))
 
 
-def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0, p_oov_task=0.0, story_max=4096, think_story=0.0, doc_mask=False):
+def loader(seed, tokens, lens, chunk, tok=BYTES, workers=4, stories=None, p_story=0.0, boost=None, scan=None, start=0, mix_chat=0.0, wiki_sheets=None, p_sheet=0.0, p_oov_task=0.0, story_max=4096, think_story=0.0, doc_mask=False, adapt_streams=False):
     """Yields batches as `as_tensor` builds them, encoded in vocabulary `tok`, those of the steps from `start` + 1 on (`Batches`).
     `boost` replaces the sampling weight of some tasks for this stream, as in {"chain": 24}. With `scan` (a `Scan`), each
     batch comes with what it reads from it, a fourth entry, and its step."""
-    return DataLoader(Batches(seed, tokens, lens, chunk, tok, stories, p_story, boost, scan, start, mix_chat=mix_chat, wiki_sheets=wiki_sheets, p_sheet=p_sheet, p_oov_task=p_oov_task, story_max=story_max, think_story=think_story, doc_mask=doc_mask), batch_size=None, num_workers=workers,
+    return DataLoader(Batches(seed, tokens, lens, chunk, tok, stories, p_story, boost, scan, start, mix_chat=mix_chat, wiki_sheets=wiki_sheets, p_sheet=p_sheet, p_oov_task=p_oov_task, story_max=story_max, think_story=think_story, doc_mask=doc_mask, adapt_streams=adapt_streams), batch_size=None, num_workers=workers,
                       pin_memory=True, prefetch_factor=4, persistent_workers=True)
+
+
+def fixed_sheets(n_per_mode, max_len, chunk, tok=BYTES, wiki_sheets=None, seed="eval-sheets"):
+    """Fixed per-mode fact-sheet evaluation batches `{mode: as_tensor(...)}` for dynamic stream balancing (`--adapt-streams`)."""
+    has_wiki = wiki_sheets is not None and len(wiki_sheets) >= 2
+    has_oov = len(getattr(wiki_sheets, "oov_defs", ())) >= 40 if wiki_sheets is not None else False
+    base_w = tasks.sheet_mode_weights(has_wiki, has_oov)
+    out = {}
+    for mode, w in zip(tasks.SHEET_MODES, base_w):
+        if w <= 0.0:
+            continue
+        convs = [tasks.sheet_conv(random.Random(f"{seed}-{mode}-{i}"), max_len, chunk, tok, wiki_sheets, force_mode=mode) for i in range(n_per_mode)]
+        out[mode] = as_tensor(convs, max_len, chunk)
+    return out
 
 
 def fixed_convs(n, max_len, chunk, seed="eval", tok=BYTES):

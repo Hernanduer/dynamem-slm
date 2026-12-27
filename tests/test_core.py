@@ -19,13 +19,11 @@ def small(**kw):
 
 
 def lively(cfg):
-    """A small model in which the halt gate, the overlay and its slow weights all matter."""
+    """A small model in which the halt gate and the overlay both matter."""
     m = SLM(cfg).double().eval()
     with torch.no_grad():
         m.halt.weight.normal_(std=0.5)
         m.halt.bias.zero_()
-        if m.mem.slow:  # a model without the trained matrix has the overlay alone
-            m.mem.M.normal_(std=0.1)
         m.mem.o.weight.mul_(20)
         m.passes.normal_(std=0.03)
     return m
@@ -104,8 +102,10 @@ def test_a_model_takes_more_words_and_keeps_the_ones_it_has(tmp_path):
 def test_chunked_and_token_by_token_agree(expand, words, in_proj, head):
     """Training (whole conversations at once) and inference (a token per call) must compute the same
     thing, including which tokens stop looping early and what gets written to the overlay."""
-    torch.manual_seed(0)
+    torch.manual_seed(1)
     m = lively(small(expand=expand, active=8, words=words, in_proj=in_proj, head=head))
+    with torch.no_grad():
+        m.halt.weight.normal_(std=1.5)
     idx = torch.randint(0, 256 + words, (3, 64))
     idx[idx >= 256] += VOCAB - 256  # word ids start after the base vocabulary
     with torch.no_grad():
@@ -853,34 +853,29 @@ def test_grouped_keys_and_values_are_shared_by_groups_of_query_heads():
     assert all(kv.shape[2] == g for kv in st["kv"])  # the window keeps g heads a token
 
     built = dict(expand=4096, words=len(WORDS), in_proj=True, head=32, max_loops=8, slots=2, feed=True, point=32, ahead=True, nowhere=True)  # what train.py built on 17 November, with --kv-heads 0
-    assert SLM(Config(**built)).n_params() == 1_074_318 == 1_063_534 + 2 * 32 * 168 + 32  # the pointer's keys for what follows a place, and its "nowhere"
+    assert SLM(Config(**built)).n_params() == 1_057_934 == 1_047_150 + 2 * 32 * 168 + 32  # the pointer's keys for what follows a place, and its "nowhere"
     assert SLM(Config(**built)).n_params() - SLM(Config(**built, kv_heads=2)).n_params() == 3 * 2 * (6 - 2) * 32 * 168 == 129_024
 
 
 def test_the_base_model_has_two_blocks_before_the_loop_and_four_savings():
     """What `train.py` builds from 18 November (the user: "yes"): a second block before the loop,
-    MLPs 408 wide, and the four savings: the memory's query 168 wide and no trained matrix
-    beside the overlay, byte and protocol vectors as wide as the words' and projected like
+    MLPs 408 wide, and the savings: the memory's query 168 wide (overlay only, no trained M),
+    byte and protocol vectors as wide as the words' and projected like
     them, and what follows a place worked out from its pointer key. The weights each takes
     or gives; and the model still runs the same over whole conversations and a token a call:
     outputs, passes, overlay, thoughts, places."""
-    from train import BASE, reads_inside
-    assert BASE == dict(n_pre=2, dk=160, no_m=True, after_spot=True, qk_norm=True, fed_once=True, mem_gate=True, d=192, relu2=True, loop_mlp=512, coda=1,
+    from train import BASE
+    assert BASE == dict(n_pre=2, dk=160, after_spot=True, qk_norm=True, fed_once=True, mem_gate=True, d=192, relu2=True, loop_mlp=512, coda=1,
                         coda_mlp=384, coda_n_head=2, coda_kv_heads=1)  # normed attention from the night of 18 November: its own test is below
-    before = dict(n_pre=2, dk=168, no_m=True, after_spot=True, qk_norm=True)  # E1, E2 and the design of 20 November: their own tests are at the end
-    # The read inside a chunk (`Config.near`, no weights: its own test is below) is not in what a new model is built with: it
-    # comes in when the second stage begins (the user, 18 November), where there are expanded keys and unless --no-near;
-    # a model that has it keeps it.
-    assert not reads_inside(True, 4096, False) and reads_inside(True, 4096, True) and not reads_inside(False, 4096, True) and not reads_inside(True, 0, True)
-    assert reads_inside(False, 4096, False, has=True) and reads_inside(True, 4096, False, has=True)
+    before = dict(n_pre=2, dk=168, after_spot=True, qk_norm=True)  # E1, E2 and the design of 20 November: their own tests are at the end
     built = dict(expand=4096, words=len(WORDS), in_proj=True, head=32, max_loops=8, slots=2, feed=True, point=32, ahead=True, nowhere=True, kv_heads=2)
     n = lambda **kw: SLM(Config(**{**built, **kw})).n_params()
-    assert n() == 945_294                                                           # the base until then: one block, MLPs 504 wide
-    assert n() - n(dk=168, no_m=True) == 64 * 256 + (256 - 168) * 168 == 31_168     # the matrix, and 88 units of the query
+    assert n() == 928_910                                                           # one block, MLPs 504 wide, overlay only
+    assert n() - n(dk=168) == (256 - 168) * 168 == 14_784                           # 88 units of the query
     assert n() - n(small_emb=True) == VOCAB * (168 - 64) == 28_288                  # 104 units of each byte and protocol vector
     assert n() - n(after_spot=True) == 2 * 32 * (168 - 32) == 8_704                 # read from a key of 32, not a state of 168
-    assert n(dk=168, no_m=True, small_emb=True, after_spot=True) == 877_134         # the savings alone (3.8 points worse from scratch)
-    assert n(n_pre=2, mlp=408) == 1_071_966                                         # the second block alone (1.1 better)
+    assert n(dk=168, small_emb=True, after_spot=True) == 877_134                    # the savings alone (3.8 points worse from scratch)
+    assert n(n_pre=2, mlp=408) == 1_055_582                                         # the second block alone (1.1 better)
     assert n(**{**before, "qk_norm": False}, small_emb=True, mlp=408) == 1_003_806  # both: what train.py built until the evening of 18 November
     assert n(**before, small_emb=True, mlp=408) == 1_003_806 + 4 * 2 * 32 + 2 * 32 + 1 == 1_004_127  # with normed attention: what train.py built until 19 November (then the split table: tests/test_split.py)
     with pytest.raises(AssertionError):
@@ -889,9 +884,9 @@ def test_the_base_model_has_two_blocks_before_the_loop_and_four_savings():
     kw = dict(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, kv_heads=2)
     old = SLM(small(**kw))
     torch.manual_seed(4)  # a draw in which many passes say a thought and some point
-    m = thoughtful(small(**kw, n_pre=2, no_m=True, small_emb=True, after_spot=True))
+    m = thoughtful(small(**kw, n_pre=2, small_emb=True, after_spot=True))
     assert not hasattr(m.mem, "M") and len(m.pre) == 2 and m.emb.weight.shape == (VOCAB, m.c.dw) and m.after.in_features == m.c.point
-    assert old.mem.M.shape == (16, 32) and len(old.pre) == 1 and old.emb.weight.shape == (VOCAB, 48) and old.after.in_features == 48  # a checkpoint from before loads as it was
+    assert len(old.pre) == 1 and old.emb.weight.shape == (VOCAB, 48) and old.after.in_features == 48
     assert m.table().shape == m.table(read=True).shape == (VOCAB + 50, 48)
     with torch.no_grad():
         m.says.bias[-1] = 1.0  # most passes that say a thought point as well
@@ -912,199 +907,13 @@ def test_the_base_model_has_two_blocks_before_the_loop_and_four_savings():
     assert (aimed[..., 0] >= 0).sum() > 5 and (said[..., 0] >= 0).sum() > 5
 
 
-def test_a_token_reads_what_its_own_chunk_has_written_so_far(tmp_path):
-    """`Config.near`, which `train.py` turns on when a model's second stage begins (the user, 18
-    November: "Yes keep it", and that evening from the second stage on, `train.reads_inside`):
-    the memory is written when a chunk ends, and a token also reads what the tokens
-    before it in its own chunk would write (`Overlay.inside`). No weights. Held here: what a
-    token reads is what the overlay would return had its chunk ended just before it
-    (`consolidate` over the writes before it alone), so nothing comes from itself or from a
-    later token, and a key written earlier in the chunk returns its value; a whole
-    conversation and a token a call give the same outputs, overlay, passes, thoughts and
-    places, also with sets loaded inside a chunk and where tokens go past `max_loops` and are
-    run alone (`beyond`); and a checkpoint saved before the option existed runs without it."""
-    from torch.nn.functional import cosine_similarity, normalize
-    kw = dict(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, kv_heads=2,
-              n_pre=2, no_m=True, small_emb=True, after_spot=True)
-
-    def built(seed=4, **more):
-        torch.manual_seed(seed)
-        m = thoughtful(small(**kw, **more))
-        with torch.no_grad():
-            m.says.bias[-1] = 1.0  # most passes that say a thought point as well
-            m.after.weight.normal_(std=0.3)
-            m.none.normal_(std=0.3)
-            m.mem.gate.bias.fill_(1.0)  # most tokens write
-        return m
-
-    assert SLM(small(**kw, near=True)).n_params() == SLM(small(**kw)).n_params()
-    with pytest.raises(AssertionError):
-        SLM(small(near=True))  # written for expanded keys
-    m, far = built(near=True), built()
-    assert all(torch.equal(a, b) for a, b in zip(m.state_dict().values(), far.state_dict().values()))
-    torch.manual_seed(0)
-    idx = torch.where(torch.rand(3, 64) < 0.3, VOCAB + torch.randint(0, 50, (3, 64)), torch.randint(0, 256, (3, 64)))  # bytes and words
-
-    # the read itself, on keys and values written by hand
-    mem = m.mem
-    with torch.no_grad():
-        q = normalize(torch.randn(2, 16, 32, dtype=torch.double), dim=-1)
-        q[:, 9] = q[:, 3]  # token 9 has the key of write 3
-        z = mem.code(q)
-        v, g, dM = torch.randn(2, 16, 16, dtype=torch.double), torch.rand(2, 16, 1, dtype=torch.double), torch.randn(2, 256, 16, dtype=torch.double) * 0.1
-        table, weigh, err = mem.inside(q, z, v, g, mem.recall(z, dM))
-        got = mem.nearby(z, table, weigh, err)
-        assert not got[:, 0].any()  # the first token of a chunk has nothing before it
-        for t in (1, 5, 9, 15):  # by hand: the writes before t alone are consolidated, and t's code reads what they added
-            new = mem.consolidate(dM, q[:, :t], mem.each(z, lambda x: x[:, :t]), v[:, :t], g[:, :t])
-            assert torch.allclose(got[:, t], mem.recall(mem.each(z, lambda x: x[:, t:t + 1]), new - dM)[:, 0], atol=1e-9)
-        assert cosine_similarity(got[:, 9], err[:, 3] * g[:, 3], dim=-1).min() > 0.9  # ... nearly write 3's value: other writes share a few units
-
-    # a whole conversation = a token a call; and what a token computes does not move with a later token
-    said, heard, aimed, pointed = [], [], [], []
-    with torch.no_grad():
-        whole, info = m(idx, said=said, aimed=aimed)
-        plain = far(idx)[0]
-        other = idx.clone()
-        other[:, 40] = (other[:, 40] + 1) % 256
-        moved = m(other)[0]
-        st = m.init_state(3, "cpu")
-        stepped = torch.stack([m.step(idx[:, t], st, said=heard, aimed=pointed) for t in range(64)], 1)
-    assert torch.allclose(whole, stepped, atol=1e-9) and torch.allclose(info["dM"], st["dM"], atol=1e-9) and info["passes"] == st["passes"]
-    aimed, said = torch.stack(aimed), torch.stack(said)
-    assert torch.equal(aimed, torch.cat([torch.stack(pointed[t * len(aimed):(t + 1) * len(aimed)]) for t in range(64)], 2))
-    assert torch.equal(said, torch.cat([torch.stack(heard[t * len(said):(t + 1) * len(said)]) for t in range(64)], 2))
-    assert (aimed[..., 0] >= 0).sum() >= 3 and (said[..., 0] >= 0).sum() > 5
-    assert torch.equal(whole[:, :40], moved[:, :40]) and not torch.allclose(whole[:, 40:], moved[:, 40:])
-    whole_near = whole
-    assert torch.allclose(whole[:, :1], plain[:, :1], atol=1e-9) and not torch.allclose(whole[:, 2:16], plain[:, 2:16], atol=1e-6)  # it is read inside the first chunk already
-
-    # with sets loaded inside a chunk (a write's error is taken against the overlay with the sets that are in by then)
-    load_at = torch.tensor([[5, 9], [20, -1], [37, 5]])
-    with torch.no_grad():
-        sheets = torch.randint(0, 256, (3, 2, 48))
-        sheets[0, 1, 20:], sheets[1, 1] = PAD, PAD
-        sets = m.write_sets(sheets)
-        whole = m(idx, sets=sets, load_at=load_at)[0]
-        st, stepped = m.init_state(3, "cpu"), []
-        for t in range(64):
-            for b, s in (load_at == t).nonzero().tolist():
-                st["dM"][b] += sets[b, s]
-            stepped.append(m.step(idx[:, t], st))
-    assert torch.allclose(whole, torch.stack(stepped, 1), atol=1e-9)
-
-    # the passes after the first `max_loops`, run for the tokens that take them alone
-    few = built(near=True, cap=7)
-    ran, inner = [], few.beyond
-    few.beyond = lambda x, rows, *args, **kws: (ran.append(len(rows)), inner(x, rows, *args, **kws))[1]
-    with torch.no_grad():
-        few.halt.bias.fill_(0.4)  # some tokens go on, few enough for `forward` to run them apart
-        whole, info = few(idx)
-        st = few.init_state(3, "cpu")
-        stepped = torch.stack([few.step(idx[:, t], st) for t in range(64)], 1)
-    assert torch.allclose(whole, stepped, atol=1e-9) and info["passes"] == st["passes"] and ran and 2 <= ran[0] <= 64
-
-    # a checkpoint from before the option: no `near` in what it saved, and it runs as it did
-    far.tok = Vocab([chr(97 + i // 26) + chr(97 + i % 26) for i in range(50)])
-    save(far, tmp_path)
-    ck = torch.load(tmp_path / "model.pt")
-    assert ck["cfg"].pop("near") is False
-    torch.save(ck, tmp_path / "model.pt")
-    back = load(tmp_path / "model.pt")  # in 32 bits, as a checkpoint is kept
-    assert not back.c.near and torch.allclose(back(idx)[0].double(), plain, atol=1e-4) and not torch.allclose(whole_near, plain, atol=1e-2)
-
-
-def test_the_read_inside_a_chunk_by_keys_is_the_same_number():
-    """`Overlay.fast_near`, which training sets (the user, 18 November: "Take the improved findings
-    yes"): what a token reads of its chunk's own writes, found by matching its keys with the list
-    of the chunk's writes (`overlap`) and not read off a table of every write's code. In 64
-    bits: `inside`, `nearby` and `nearby_rows` give the table's numbers and gradients on codes
-    that share keys (the case that matters: without shared keys nothing is read); a whole model
-    gives the same outputs, overlay and gradients, also where tokens go past `max_loops` and are
-    run alone (`beyond`, `nearby_rows`); and the pairs made a few at a time (`_Pairs`, `BLOCK`)
-    give the same numbers, with nothing kept for a pair until the backward pass, which is what
-    the form was adopted with ("Work to reduce the memory usage")."""
-    import slm.memory as code
-    from torch.nn.functional import normalize
-    kw = dict(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, kv_heads=2,
-              n_pre=2, no_m=True, small_emb=True, after_spot=True, near=True)
-
-    def built(**more):
-        torch.manual_seed(4)
-        m = thoughtful(small(**kw, **more))
-        with torch.no_grad():
-            m.mem.gate.bias.fill_(1.0)  # most tokens write
-        return m
-
-    m = built()
-    mem = m.mem
-    assert not mem.fast_near  # a model as it is loaded reads the table: only training sets it
-    torch.manual_seed(1)
-    q = normalize(torch.randn(3, 16, 32, dtype=torch.double), dim=-1)
-    q[:, 9], q[:, 12] = q[:, 3], q[:, 3] + 0.05 * torch.randn(3, 32, dtype=torch.double)  # a key written again, and one close to it
-    (idx, val), (ridx, rval) = mem.code(q), mem.code(normalize(q + 0.1 * torch.randn_like(q), dim=-1))
-    val, rval = val.detach().requires_grad_(), rval.detach().requires_grad_()
-    v, g, dM = torch.randn(3, 16, 16, dtype=torch.double, requires_grad=True), torch.rand(3, 16, 1, dtype=torch.double), torch.randn(3, 256, 16, dtype=torch.double) * 0.1
-    g[:, -3:] = 0  # padding writes nothing
-    g.requires_grad_()
-    own, at = torch.tensor([0, 2, 2, 1, 0]), torch.tensor([5, 15, 0, 9, 12])
-    block = code.BLOCK
-
-    def read(fast):
-        mem.fast_near = fast
-        near = mem.inside(q, (idx, val), v, g, mem.recall((idx, val), dM))
-        whole = mem.nearby((ridx, rval), *near)
-        rows = mem.nearby_rows((ridx[own, at], rval[own, at]), *near, own, at)
-        assert isinstance(near[0], tuple) == fast and torch.allclose(rows, whole[own, at], atol=1e-12)
-        loss = (whole * torch.arange(whole.numel(), dtype=torch.double).view_as(whole).cos()).sum() + rows.pow(2).sum()
-        return near[1], near[2], whole, rows, *torch.autograd.grad(loss, (val, rval, v, g))
-
-    try:
-        out = {fast: read(fast) for fast in (False, True)}
-        assert all(torch.allclose(a, b, atol=1e-12) for a, b in zip(out[False], out[True]))
-        assert out[True][2].abs().max() > 1e-3 and all(x.abs().max() > 1e-6 for x in out[True][4:])  # something is read, and every gradient is there
-
-        tokens = torch.where(torch.rand(3, 64) < 0.3, VOCAB + torch.randint(0, 50, (3, 64)), torch.randint(0, 256, (3, 64)))
-        for more in ({}, {"cap": 7}):
-            m = built(**more)
-            ran, beyond = [], m.beyond
-            m.beyond = lambda x, rows, *args, **kws: (ran.append(len(rows)), beyond(x, rows, *args, **kws))[1]
-            if more:
-                with torch.no_grad():
-                    m.halt.bias.fill_(0.4)  # some tokens go on past `max_loops`, few enough to be run apart
-            outs = {}
-            for fast in (False, True):
-                m.mem.fast_near = fast
-                m.zero_grad()
-                got, st = m(tokens)
-                (got.double().pow(2).mean() + st["dM"].pow(2).sum()).backward()
-                outs[fast] = got.detach(), st["dM"].detach(), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
-            (a, da, ga), (b, db, gb) = outs[False], outs[True]
-            assert torch.allclose(a, b, atol=1e-9) and torch.allclose(da, db, atol=1e-9) and ga.keys() == gb.keys()
-            assert all(torch.allclose(ga[k], gb[k], atol=1e-9) for k in ga) and bool(ran) == bool(more)
-
-        # the pairs 37 at a time, in many runs: the same numbers and gradients. And what a pass keeps for the backward
-        # pass: for each of the tokens' keys a place and a count, and the runs; nothing for a pair
-        code.BLOCK = 37
-        assert all(torch.allclose(a, b, atol=1e-12) for a, b in zip(out[False], read(True)))
-        got = mem.overlap(ridx.flatten(0, 1), rval.flatten(0, 1), torch.arange(3).repeat_interleave(16), mem.keyed((idx, val)))
-        node = got.grad_fn.next_functions[0][0]  # under the view: `_Pairs`
-        start, n, runs = node.kept[:3]
-        assert type(node).__name__ == "_PairsBackward" and (start.dtype, n.dtype) == (torch.int32, torch.int16) and len(start) == len(n) == 3 * 16 * 8
-        assert len(runs) > 3 and all(0 < size < 37 + 16 for *_, size in runs)
-        assert sum(size for *_, size in runs) == int(n.sum()) > 3 * 16 * 8  # more pairs than the tokens have keys: keys are shared
-        assert not any(torch.is_tensor(x) and len(x) > 3 * 16 * 8 for x in node.kept)
-    finally:
-        mem.fast_near, code.BLOCK = False, block
-
-
 def test_crowding_as_one_sum_a_key_is_the_same_number():
     """`Overlay.fast_crowd`, which training sets: how crowded each write's key direction is,
     summed a key instead of read off a table of every token's code. The same crowding, the
     same overlay written and the same gradients, in 64 bits; and it is not the trivial case
     (some keys are shared by several writes of a chunk, so some crowding is above 1)."""
     torch.manual_seed(3)
-    m = lively(small(expand=256, active=8, words=50, in_proj=True, no_m=True, small_emb=True))
+    m = lively(small(expand=256, active=8, words=50, in_proj=True, small_emb=True))
     mem = m.mem
     with torch.no_grad():
         mem.gate.bias.fill_(1.0)  # most tokens write
@@ -1653,8 +1462,8 @@ def test_scoring_stops_once_every_token_has_stopped():
     report a thought, said or not, for every pass."""
     torch.manual_seed(2)
     m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16))
-    idx, think, calls, ran = torch.randint(0, 256, (3, 64)), m.think, [], {}
-    m.think = lambda *a: calls.append(1) or think(*a)
+    idx, loop_blocks, calls, ran = torch.randint(0, 256, (3, 64)), m.loop_blocks, [], {}
+    m.loop_blocks = lambda *a, **kw: calls.append(1) or loop_blocks(*a, **kw)
     for thr in (0.0, 0.5):  # at 0 every gate fires after the first pass
         said, aimed, heard = [], [], []
         del calls[:]
@@ -1800,8 +1609,8 @@ def test_a_batch_in_which_nothing_is_forced_ends_when_every_token_has_stopped():
     idx[2, 40:] = PAD
     weight, nowhere = torch.rand(3, 64, dtype=torch.double) * (idx != PAD), torch.zeros(3, 64, dtype=torch.bool)
     thoughts = torch.full((3, m.c.max_loops - 1, 2, 64), -1)
-    think, calls, got = m.think, [], []
-    m.think = lambda *a: calls.append(1) or think(*a)
+    loop_blocks, calls, got = m.loop_blocks, [], []
+    m.loop_blocks = lambda *a, **kw: calls.append(1) or loop_blocks(*a, **kw)
     for rest in (False, True):
         m.zero_grad()
         torch.manual_seed(1)
@@ -2440,7 +2249,7 @@ def test_the_passes_past_max_loops_are_the_same_run_for_a_few_tokens_or_for_all(
     for p in few.parameters():  # a model that does something everywhere: thoughts read back, places pointed at, a gate that differs by token
         if p.ndim >= 1:
             torch.nn.init.normal_(p, std=0.3 if p.ndim == 1 else 0.6 / p.shape[-1] ** 0.5)
-    few.halt.bias.data += gate
+    few.halt.bias.data += gate - 0.4
     few.says.bias.data[0] += 50
     state = few.state_dict()
     state["passes"] = torch.cat((state["passes"], state["passes"][-1:].expand(top - D, -1)))
@@ -2804,7 +2613,7 @@ def test_attention_scores_normed_queries_and_keys(tmp_path):
     from train import BASE
     assert BASE["qk_norm"]
     kw = dict(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, kv_heads=2,
-              n_pre=2, no_m=True, small_emb=True, after_spot=True)
+              n_pre=2, small_emb=True, after_spot=True)
     plain = SLM(small(**kw))
     torch.manual_seed(7)  # a draw in which many passes say a thought and point
     m = thoughtful(small(**kw, qk_norm=True))
@@ -2862,8 +2671,8 @@ def test_a_training_batch_carries_only_the_sets_it_loads():
     from slm.data import loads
     torch.manual_seed(0)
     m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, kv_heads=2,
-                         n_pre=2, no_m=True, small_emb=True, after_spot=True, qk_norm=True, cap=12, near=True))
-    m.mem.fast_crowd = m.mem.fast_near = True  # as train.py sets them
+                         n_pre=2, small_emb=True, after_spot=True, qk_norm=True, cap=12))
+    m.mem.fast_crowd = True  # as train.py sets it
     R = m.c.max_loops - 1
     idx = torch.randint(0, 256 + 50, (4, 64))
     idx[idx >= 256] += VOCAB - 256
@@ -2900,7 +2709,7 @@ def test_scoring_runs_only_what_it_needs():
     from evaluate import spoken
     torch.manual_seed(4)
     m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, kv_heads=2,
-                         n_pre=2, no_m=True, small_emb=True, after_spot=True, qk_norm=True, cap=12, near=True))
+                         n_pre=2, small_emb=True, after_spot=True, qk_norm=True, cap=12))
     idx = torch.where(torch.rand(5, 64) < 0.3, VOCAB + torch.randint(0, 50, (5, 64)), torch.randint(0, 256, (5, 64)))
     rows, run = [], m.loop[0].step
     m.loop[0].step = lambda x, *a, **k: (rows.append(len(x)), run(x, *a, **k))[1]
@@ -3054,7 +2863,7 @@ def test_the_stop_gate_learns_on_story_tokens_from_the_passes_it_let_them_run():
     import torch.nn.functional as F
     torch.manual_seed(0)
     m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, kv_heads=2,
-                         n_pre=2, no_m=True, small_emb=True, after_spot=True, qk_norm=True))
+                         n_pre=2, small_emb=True, after_spot=True, qk_norm=True))
     B, T, delta, cost, regret = 4, 64, 0.1, 0.02, 4.0
     idx = torch.randint(0, 256 + 50, (B, T))
     idx[idx >= 256] += VOCAB - 256
@@ -3130,8 +2939,8 @@ def test_a_position_whose_next_token_is_given_is_told_from_the_tokens_alone():
         assert torch.equal(torch.stack([given_now(idx[:, t], st) for t in range(idx.shape[1])], 1), fed_next(idx))
 
 
-@pytest.mark.parametrize("cap, near, gate", [(0, False, 0.0), (0, True, 0.0), (8, False, 0.0), (0, False, 50.0)])
-def test_fed_once_and_the_read_gate_agree_between_training_and_inference(cap, near, gate):
+@pytest.mark.parametrize("cap, gate", [(0, 0.0), (8, 0.0), (0, 50.0)])
+def test_fed_once_and_the_read_gate_agree_between_training_and_inference(cap, gate):
     """E1 and E2 (`Config.fed_once`, `Config.mem_gate`), a new model's from 20 November. Whole conversations and a token a
     call give the same outputs and passes; a given position runs one pass (`count`), others more; with the gate's weights
     drawn (`gate` 0: some tokens read at a later pass, some not) the reads matter, and a gate held open (`gate` 50) reads
@@ -3140,9 +2949,12 @@ def test_fed_once_and_the_read_gate_agree_between_training_and_inference(cap, ne
 
     from slm.model import fed_next
     torch.manual_seed(0)
-    cfg = small(expand=256, active=8, words=50, in_proj=True, slots=1, feed=True, near=near, cap=cap, fed_once=True, mem_gate=True)
+    cfg = small(expand=256, active=8, words=50, in_proj=True, slots=1, feed=True, cap=cap, fed_once=True, mem_gate=True)
     m = thoughtful(cfg)
     with torch.no_grad():
+        m.halt.bias.fill_(-2.5 if cap else -1.5)
+        if cap:
+            m.says.bias.fill_(2.0)
         m.reads.weight.normal_(std=0.5)
         m.reads.bias.fill_(gate)
     idx = prompted(3, 64)
@@ -3303,8 +3115,8 @@ def test_a_gated_coda_at_mixed_stops_says_in_training_what_step_says():
         assert (trained(fin) - stepped).abs().max() > 1e-4
 
 
-@pytest.mark.parametrize("coda, cap, near", [(1, 0, False), (1, 12, True), (2, 12, False)])
-def test_a_coda_reads_the_finished_states_and_training_equals_inference(coda, cap, near):
+@pytest.mark.parametrize("coda, cap", [(1, 0), (1, 12), (2, 12)])
+def test_a_coda_reads_the_finished_states_and_training_equals_inference(coda, cap):
     """Blocks after the loop: of the prelude's sizes the same weights as blocks before it; a token a call reads the final states of the tokens
     before it, as the whole conversation does; and what a pass would say through them is the same whichever way it is run."""
     from train import BASE, TABLE
@@ -3314,7 +3126,7 @@ def test_a_coda_reads_the_finished_states_and_training_equals_inference(coda, ca
     assert SLM(Config(**dict(BASE, n_pre=2 - coda, coda=coda, **same), **big)).n_params() == SLM(Config(**dict(BASE, coda=0), **big)).n_params()
     torch.manual_seed(0)
     m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, ahead=True, nowhere=True, cap=cap, coda=coda,
-                         n_pre=2 - coda, near=near))
+                         n_pre=2 - coda))
     with torch.no_grad():
         m.halt.bias.fill_(-1.0 if cap else 0.0)
         m.says.bias[-1] = -2.0
@@ -3469,7 +3281,7 @@ def test_muons_matrices_and_the_flat_then_falling_rate():
     the tables, pass vectors or gates; the rate's factor is 1 until the last share of the steps, then a line down to 0.1."""
     import train
     m = SLM(small(expand=256, active=8, words=50, in_proj=True, small_emb=True, dw=16, id_dim=8, slots=2, feed=True, point=16, ahead=True, nowhere=True,
-                  after_spot=True, no_m=True, n_pre=2, coda=1, fed_once=True, mem_gate=True))
+                  after_spot=True, n_pre=2, coda=1, fed_once=True, mem_gate=True))
     names = [name for name, p in m.named_parameters() if train.MUON.fullmatch(name)]
     blocks = [f"{g}.{i}.{w}.weight" for g, n in (("pre", 2), ("loop", 2), ("coda", 1)) for i in range(n) for w in ("qkv", "proj", "fc", "out")]
     assert sorted(names) == sorted(blocks + ["mem.q.weight", "mem.v.weight", "mem.o.weight", "spot.weight", "aim.weight", "after.weight"])
@@ -3696,7 +3508,7 @@ def test_a_test_copys_checkpoint_loads_where_it_holds_the_adopted_coda(tmp_path)
             with torch.no_grad():
                 assert torch.equal(load(str(tmp_path / "model.pt"))(idx)[0], want)
         else:
-            with pytest.raises(AssertionError):
+            with pytest.raises(ValueError):
                 load(str(tmp_path / "model.pt"))
     plain = SLM(small(expand=256, active=8))  # a test copy's model without a coda: `coda_gated` off
     (tmp_path / "plain").mkdir()
@@ -3710,7 +3522,7 @@ def test_a_test_copys_checkpoint_loads_where_it_holds_the_adopted_coda(tmp_path)
             with torch.no_grad():
                 assert torch.equal(load(str(tmp_path / "plain" / "model.pt"))(idx)[0], want)
         else:
-            with pytest.raises(AssertionError):
+            with pytest.raises(ValueError):
                 load(str(tmp_path / "plain" / "model.pt"))
 
 
@@ -3722,7 +3534,7 @@ def test_a_coda_s_finals_its_calm_batches_and_its_chain_rows_take_less_work_for_
     without a gradient) is still the plain computation (`test_the_loss_with_a_coda_is_the_plain_computation`)."""
     torch.manual_seed(0)
     m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, n_pre=2, kv_heads=2, coda=2,
-                         coda_mlp=64, coda_n_head=2, coda_kv_heads=1, relu2=True, no_m=True, fed_once=True))
+                         coda_mlp=64, coda_n_head=2, coda_kv_heads=1, relu2=True, fed_once=True))
     x, cis = torch.randn(2, 64, 48, dtype=torch.double), rope(0, 64, m.c.hd, "cpu")
     want, y = [], x
     for blk in m.coda:
@@ -3765,7 +3577,7 @@ def test_a_batch_of_stories_that_stops_early_gives_the_passes_that_ran_for_the_s
     passes padded as before, nothing run in them, to rounding. Without a cap the passes stand padded, as before."""
     from slm.tok import ASST
     torch.manual_seed(0)
-    kw = dict(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, nowhere=True, n_pre=2, kv_heads=2, relu2=True, no_m=True,
+    kw = dict(expand=256, active=8, words=50, in_proj=True, slots=2, feed=True, point=16, nowhere=True, n_pre=2, kv_heads=2, relu2=True,
               fed_once=True, **(dict(coda=coda, coda_mlp=64, coda_n_head=2, coda_kv_heads=1) if coda else {}))
     m = thoughtful(small(cap=8, **kw))
     with torch.no_grad():
@@ -4012,7 +3824,7 @@ def test_the_pointers_matrices_get_no_gradient_where_nothing_is_pointed_at():
     from slm.tok import ASST, USER
     torch.manual_seed(0)
     m = thoughtful(small(expand=256, active=8, words=50, in_proj=True, small_emb=True, dw=16, id_dim=8, slots=2, feed=True, point=16, ahead=True,
-                         nowhere=True, after_spot=True, no_m=True, n_pre=2, coda=1, fed_once=True, mem_gate=True))
+                         nowhere=True, after_spot=True, n_pre=2, coda=1, fed_once=True, mem_gate=True))
     muon = [(name, p) for name, p in m.named_parameters() if train.MUON.fullmatch(name)]
     pointer = {"spot.weight", "aim.weight", "after.weight"}
     idx = torch.randint(0, 256 + 50, (3, 64))
@@ -4035,16 +3847,13 @@ def test_the_pointers_matrices_get_no_gradient_where_nothing_is_pointed_at():
         assert adamw and all(p.grad is not None and bool(p.grad.any()) == (kind == "task") for p in adamw), kind
 
 
-@pytest.mark.parametrize("no_m, coda, one_back", [(True, 1, True), (False, 0, False)])
-def test_the_thin_passes_read_for_their_running_tokens_what_the_pass_over_everything_reads(no_m, coda, one_back, monkeypatch):
-    """(slm/model.py `_thin_go`, `_thin_read`, `_thin_query`, `_read_gate_parts(h=...)`, slm/memory.py `Overlay.nearby_at`; 20
-    November, a second review's part 2, item 2, and finding 8; the third review's item A) With `thin_fed` a training batch of
+@pytest.mark.parametrize("coda, one_back", [(1, True), (0, False)])
+def test_the_thin_passes_read_for_their_running_tokens_what_the_pass_over_everything_reads(coda, one_back, monkeypatch):
+    """(slm/model.py `_thin_go`, `_thin_step`, `_thin_query`, `_read_gate_parts(h=...)`) With `thin_fed` a training batch of
     tasks reads the memory at its later passes for the running tokens alone (more than 64 of them: not `alone_fed`'s rows):
-    their overlays, the sets loaded in their chunk (`Loaded.pairs`, read in `_thin_read`), their chunk's own writes
-    (`nearby_at`), the read gate from the norm `_thin_query` made; their norm and stop logit alone after it.
-    In 64 bits, with M and without (the overlays read with one backward, `one_back`, and not), the chunk's writes by key, as a table and not read, the sets loaded (`Loaded`), dense
-    (`forward`'s sets) and none: the loss, the statistics and every gradient (the dense sets' among them) are those of the
-    pass over every token."""
+    their overlays, the sets loaded in their chunk (`Loaded.pairs`), the read gate from the norm `_thin_query` made; their
+    norm and stop logit alone after it. In 64 bits (with `one_back` and without, sets `Loaded`, dense, and none): the loss,
+    the statistics and every gradient (the dense sets' among them) are those of the pass over every token."""
     from slm.tok import ASST, USER
     calls, inside = Counter(), [0]
 
@@ -4055,65 +3864,59 @@ def test_the_thin_passes_read_for_their_running_tokens_what_the_pass_over_everyt
             calls[name] += 1 if name == "_thin_go" else inside[0]  # (the others: their calls inside `_thin_go`)
             if name == "_read_gate_parts":
                 calls["gate with h"] += inside[0] and (a[2] if len(a) > 2 else kw.get("h")) is not None
-            if name == "_thin_read":
-                calls["loaded pairs"] += a[13] is not None  # (pk: the rows that read a loaded set)
+            if name == "_thin_mem_read":
+                calls["loaded pairs"] += a[9] is not None  # (pk: the rows that read a loaded set)
             inside[0] += name == "_thin_go"
             try:
                 return f(self, *a, **kw)
             finally:
                 inside[0] -= name == "_thin_go"
         monkeypatch.setattr(cls, name, counted)
-    for cls, name in ((SLM, "_thin_go"), (SLM, "_thin_read"), (Overlay, "nearby_at"), (SLM, "_read_gate_parts")):
+    for cls, name in ((SLM, "_thin_go"), (SLM, "_thin_mem_read"), (SLM, "_read_gate_parts")):
         spy(cls, name)
     B, T = 4, 64
     idx = torch.randint(10, 50, (B, T), generator=torch.Generator().manual_seed(0))
     idx[:, 0], idx[:, 1] = USER, ASST  # (every token after the prompt is the model's own: about 250 run on)
     weight, think = torch.rand(B, T, dtype=torch.double), torch.ones(B, T, dtype=torch.bool)
     sheets, load_at = torch.randint(10, 50, (B, 2, 16)), torch.tensor([[3, 18], [3, 40], [20, -1], [-1, -1]])
-    for near in ("fast", "table", None):
-        torch.manual_seed(0)
-        m = SLM(Config(d=32, n_head=4, mlp=64, n_pre=1, max_loops=4, chunk=16, dk=24, dv=16, expand=64, active=8, fed_once=True, no_m=no_m,
-                       near=near is not None, mem_gate=True, coda=coda)).double()
-        m.mem.fast_near, m.mem.one_back, m.alone_fed = near == "fast", one_back, 0.0
-        with torch.no_grad():
-            m.halt.weight.normal_(0, 0.5), m.halt.bias.fill_(-0.5)
-            m.reads.weight.normal_(0, 0.5), m.reads.bias.fill_(0.2)
-            if m.mem.slow:
-                m.mem.M.normal_(std=0.1)
-        for sets in ("loaded", "dense", None):
-            dense = torch.randn(B, 2, 64, 16, dtype=torch.double)
-            got = []
-            for thin in (True, False):
-                m.thin_fed, d = thin, dense.clone().requires_grad_()
-                m.zero_grad()
-                calls.clear()
-                torch.manual_seed(1)
-                if sets == "dense":
-                    out = m(idx, explore=torch.rand(B, T) < 0.5, deep=True, sets=d, load_at=load_at)
-                    loss, stats = out[0].square().mean() + out[1].square().mean(), {}
-                else:
-                    loss, stats = m.loss(idx, weight, think, *((sheets, load_at) if sets else (None, None)), 0.5, p_think=0.25, read_cost=1e-3)
-                loss.backward()
-                grads = {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
-                got.append((loss.item(), {k: float(v) for k, v in stats.items()}, {**grads, **({"sets": d.grad} if sets == "dense" else {})}))
-                case = (near, sets, thin)
-                assert (calls["_thin_go"] > 0) == thin and calls["gate with h"] == calls["_read_gate_parts"] == calls["_thin_read"] == calls["_thin_go"], (case, calls)
-                assert calls["nearby_at"] == (calls["_thin_go"] if near else 0), (case, calls)
-                assert (calls["loaded pairs"] > 0) == (thin and sets == "loaded"), (case, calls)
-            (x, s, g), (x1, s1, g1) = got[1], got[0]
-            assert x1 == pytest.approx(x, abs=1e-12) and s1.keys() == s.keys() and g1.keys() == g.keys(), (near, sets)
-            assert all(s1[k] == pytest.approx(v, abs=1e-12) for k, v in s.items()), (near, sets)
-            assert all(torch.allclose(g1[k], v, atol=1e-11 * max(1.0, v.abs().max().item())) for k, v in g.items()), (near, sets)
+    torch.manual_seed(0)
+    m = SLM(Config(d=32, n_head=4, mlp=64, n_pre=1, max_loops=4, chunk=16, dk=24, dv=16, expand=64, active=8, fed_once=True,
+                   mem_gate=True, coda=coda)).double()
+    m.mem.one_back, m.alone_fed = one_back, 0.0
+    with torch.no_grad():
+        m.halt.weight.normal_(0, 0.5), m.halt.bias.fill_(-0.5)
+        m.reads.weight.normal_(0, 0.5), m.reads.bias.fill_(0.2)
+    for sets in ("loaded", "dense", None):
+        dense = torch.randn(B, 2, 64, 16, dtype=torch.double)
+        got = []
+        for thin in (True, False):
+            m.thin_fed, d = thin, dense.clone().requires_grad_()
+            m.zero_grad()
+            calls.clear()
+            torch.manual_seed(1)
+            if sets == "dense":
+                out = m(idx, explore=torch.rand(B, T) < 0.5, deep=True, sets=d, load_at=load_at)
+                loss, stats = out[0].square().mean() + out[1].square().mean(), {}
+            else:
+                loss, stats = m.loss(idx, weight, think, *((sheets, load_at) if sets else (None, None)), 0.5, p_think=0.25, read_cost=1e-3)
+            loss.backward()
+            grads = {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
+            got.append((loss.item(), {k: float(v) for k, v in stats.items()}, {**grads, **({"sets": d.grad} if sets == "dense" else {})}))
+            case = (sets, thin)
+            assert (calls["_thin_go"] > 0) == thin and calls["gate with h"] == calls["_read_gate_parts"] == calls["_thin_mem_read"] == calls["_thin_go"], (case, calls)
+            assert (calls["loaded pairs"] > 0) == (thin and sets == "loaded"), (case, calls)
+        (x, s, g), (x1, s1, g1) = got[1], got[0]
+        assert x1 == pytest.approx(x, abs=1e-12) and s1.keys() == s.keys() and g1.keys() == g.keys(), sets
+        assert all(s1[k] == pytest.approx(v, abs=1e-12) for k, v in s.items()), sets
+        assert all(torch.allclose(g1[k], v, atol=1e-11 * max(1.0, v.abs().max().item())) for k, v in g.items()), sets
 
 
 def test_the_thin_passes_compiled_give_the_pass_over_everything(monkeypatch):
-    """(slm/model.py `_thin_go`, `quick_thin_step`, `quick_thin_read`, `_two_up`; 20 November, the third review's item A, and a
-    review of that round's patches, part 2) Compiled as training compiles them (open sizes; traced here, each graph counted), a
-    pass after the first with `thin_fed` is one graph without a read inside a chunk (`_thin_step`: the blocks, the query, the
-    read, the norm and the stop of the running tokens) and two with one (`thin_pass`, then `_thin_read` after `nearby_at`),
-    with no break, one graph each for the batches of any number of running tokens (with sets read and without), one sheet
-    loaded and one token reading it among them (`_two_up`: no size of 1); the loss, the statistics and every gradient are those
-    of the pass over every token."""
+    """(slm/model.py `_thin_go`, `quick_thin_step`, `_two_up`) Compiled as training compiles it (open sizes; traced here,
+    each graph counted), a pass after the first with `thin_fed` is one graph (`_thin_step`: the query, read, blocks, norm
+    and stop of the running tokens) with no break, two graphs total (with sets read and without), one sheet loaded and one
+    token reading it among them (`_two_up`: no size of 1); the loss, the statistics and every gradient are those of the pass
+    over every token."""
     from slm.tok import ASST, USER
     B, T = 4, 64
     idx = torch.randint(10, 50, (B, T), generator=torch.Generator().manual_seed(0))
@@ -4124,43 +3927,41 @@ def test_the_thin_passes_compiled_give_the_pass_over_everything(monkeypatch):
     lone = torch.tensor([[3, -1], [-1, -1], [-1, -1], [-1, -1]])  # one sheet, read by the tokens of its chunk after place 3
     padded, two_up = [], SLM._two_up
     monkeypatch.setattr(SLM, "_two_up", staticmethod(lambda compact, pk, pl: padded.append((len(compact), len(pk))) or two_up(compact, pk, pl)))
-    for near in (False, True):
-        torch.manual_seed(0)
-        m = SLM(Config(d=32, n_head=4, mlp=64, n_pre=1, max_loops=4, chunk=16, dk=24, dv=16, expand=64, active=8, fed_once=True,
-                       near=near, mem_gate=True)).double()
-        m.mem.fast_near, m.alone_fed, m.thin_mlp = True, 0.0, True
-        with torch.no_grad():
-            m.halt.weight.normal_(0, 0.5), m.halt.bias.fill_(-0.5)
-            m.reads.weight.normal_(0, 0.5), m.reads.bias.fill_(0.2)
-        graphs = Counter()
+    torch.manual_seed(0)
+    m = SLM(Config(d=32, n_head=4, mlp=64, n_pre=1, max_loops=4, chunk=16, dk=24, dv=16, expand=64, active=8, fed_once=True,
+                   mem_gate=True)).double()
+    m.alone_fed, m.thin_mlp = 0.0, True
+    with torch.no_grad():
+        m.halt.weight.normal_(0, 0.5), m.halt.bias.fill_(-0.5)
+        m.reads.weight.normal_(0, 0.5), m.reads.bias.fill_(0.2)
+    graphs = Counter()
 
-        def count(name):
-            def backend(gm, example):
-                graphs[name] += 1
-                return gm.forward
-            return backend
-        torch._dynamo.reset()
-        quick = {name: torch.compile(getattr(m, f), backend=count(name), dynamic=True, fullgraph=True)
-                 for name, f in (("quick_thin", "thin_pass"), ("quick_thin_read", "_thin_read"), ("quick_thin_step", "_thin_step"))}
-        padded.clear()
-        for seed, sets in ((1, load_at), (2, load_at), (3, None), (4, one), (5, lone)):  # (the second batch: other tokens running)
-            got = []
-            for slim in (True, False):
-                m.thin_fed = slim
-                for name, f in quick.items():
-                    setattr(m, name, f)
-                m.zero_grad()
-                torch.manual_seed(seed)
-                loss, stats = m.loss(idx, weight, think, *((sheets, sets) if sets is not None else (None, None)), 0.5, p_think=0.25, read_cost=1e-3)
-                loss.backward()
-                got.append((loss.item(), {k: float(v) for k, v in stats.items()}, {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}))
-            (x, s, g), (x1, s1, g1) = got[1], got[0]
-            assert x1 == pytest.approx(x, abs=1e-12) and s1.keys() == s.keys() and g1.keys() == g.keys(), (near, seed)
-            assert all(s1[k] == pytest.approx(v, abs=1e-12) for k, v in s.items()), (near, seed)
-            assert all(torch.allclose(g1[k], v, atol=1e-11 * max(1.0, v.abs().max().item())) for k, v in g.items()), (near, seed)
-        torch._dynamo.reset()
-        assert graphs == (Counter(quick_thin=1, quick_thin_read=2) if near else Counter(quick_thin_step=2)), (near, graphs)  # (the read: a graph with sets read, one without)
-        assert (1, 1) in padded and any(L == 1 and P > 1 for L, P in padded), (near, padded)  # (one sheet and one pair; one sheet and many)
+    def count(name):
+        def backend(gm, example):
+            graphs[name] += 1
+            return gm.forward
+        return backend
+    torch._dynamo.reset()
+    quick = {"quick_thin_step": torch.compile(m._thin_step, backend=count("quick_thin_step"), dynamic=True, fullgraph=True)}
+    padded.clear()
+    for seed, sets in ((1, load_at), (2, load_at), (3, None), (4, one), (5, lone)):  # (the second batch: other tokens running)
+        got = []
+        for slim in (True, False):
+            m.thin_fed = slim
+            for name, f in quick.items():
+                setattr(m, name, f)
+            m.zero_grad()
+            torch.manual_seed(seed)
+            loss, stats = m.loss(idx, weight, think, *((sheets, sets) if sets is not None else (None, None)), 0.5, p_think=0.25, read_cost=1e-3)
+            loss.backward()
+            got.append((loss.item(), {k: float(v) for k, v in stats.items()}, {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}))
+        (x, s, g), (x1, s1, g1) = got[1], got[0]
+        assert x1 == pytest.approx(x, abs=1e-12) and s1.keys() == s.keys() and g1.keys() == g.keys(), seed
+        assert all(s1[k] == pytest.approx(v, abs=1e-12) for k, v in s.items()), seed
+        assert all(torch.allclose(g1[k], v, atol=1e-11 * max(1.0, v.abs().max().item())) for k, v in g.items()), seed
+    torch._dynamo.reset()
+    assert graphs == Counter(quick_thin_step=2), graphs  # (a graph with sets read, one without)
+    assert (1, 1) in padded and any(L == 1 and P > 1 for L, P in padded), padded  # (one sheet and one pair; one sheet and many)
 
 
 def test_a_second_stage_carries_the_optimizer_where_it_fits():
@@ -4176,7 +3977,7 @@ def test_a_second_stage_carries_the_optimizer_where_it_fits():
         rest = [p for name, p in model.named_parameters() if p.ndim < 2 or name == "vocab"]
         opt = torch.optim.AdamW([{"params": decay, "weight_decay": wd}, {"params": rest, "weight_decay": 0.0}], lr=2e-3, betas=(0.9, 0.95))
         return train.Both(opt, train.Muon(hidden, lr=2e-3, weight_decay=wd, adjust_lr_fn="match_rms_adamw"))
-    kw = dict(words=50, in_proj=True, small_emb=True, dw=16, id_dim=8, slots=2, feed=True, point=16, after_spot=True, no_m=True, n_pre=2, coda=1)
+    kw = dict(words=50, in_proj=True, small_emb=True, dw=16, id_dim=8, slots=2, feed=True, point=16, after_spot=True, n_pre=2, coda=1)
     first = SLM(small(**kw))
     opt = build(first)
     for _ in range(2):
@@ -4205,7 +4006,7 @@ def test_the_first_write_into_zeros_and_the_plan_laid_out_alike():
     write, `quick_write`, then has one graph for them), and without M (`slow`) takes nothing from it (None)."""
     import torch.nn.functional as F
     torch.manual_seed(5)
-    m = lively(small(expand=256, active=8, words=50, in_proj=True, no_m=True, small_emb=True))
+    m = lively(small(expand=256, active=8, words=50, in_proj=True, small_emb=True))
     mem = m.mem
     B, n, C = 3, 4, 16
     q = F.normalize(torch.randn(B, n, C, 32, dtype=torch.double), dim=-1)
@@ -4237,45 +4038,44 @@ def test_the_plan_copied_out_at_once_is_the_plan_cloned_a_chunk_at_a_time():
     written and not (training's: a review of that round's patches, part 4)."""
     import torch.nn.functional as F
     cloned = lambda t: [x.clone(memory_format=torch.contiguous_format) for x in t.unbind(1)]
-    for no_m in (False, True):
-        torch.manual_seed(7)
-        mem = lively(small(expand=256, active=8, words=50, in_proj=True, no_m=no_m, small_emb=True)).mem
-        for B, n in ((3, 4), (1, 3), (2, 1)):
-            q = F.normalize(torch.randn(B, n, 16, 32, dtype=torch.double), dim=-1).requires_grad_()
-            idx, val = mem.code(q)
-            v = torch.randn(B, n, 16, 16, dtype=torch.double, requires_grad=True)
-            g = torch.rand(B, n, 16, 1, dtype=torch.double, requires_grad=True)
-            got = mem.plan(q, (idx, val), v, g)
-            # as `plan` made them until then: the same sums, each chunk's slices cloned
-            crowd = mem.crowding(idx.flatten(0, 1), val.flatten(0, 1), g.flatten(0, 1))
-            scale = (2 * torch.sigmoid(mem.eta) * g.flatten(0, 1) / crowd).unflatten(0, (B, n))
-            rows = idx + torch.arange(B).view(B, 1, 1, 1) * len(mem.R)
-            want = list(zip(*map(cloned, (rows, val)), cloned(q @ mem.M.T) if mem.slow else (None,) * n, *map(cloned, (v, scale))))
-            assert len(got) == len(want) == n
-            for p, w in zip(got, want):
-                for a, b in zip(p, w):
-                    assert (a is None) == (b is None)
-                    if a is not None:
-                        assert torch.equal(a, b) and a.dtype == b.dtype and a.stride() == b.stride() and a._base is None and a.storage_offset() == 0
-            for upto in {n, n - 1} - {0}:  # (training writes no last chunk, `SLM.forward`: its slices get no gradient, zeros as unbind's)
-                outs = []
-                for plan in (got, want):
-                    dM = torch.zeros(B, 256, 16, dtype=torch.double)
-                    for s in range(upto):
-                        dM = (mem.write_first if s == 0 else mem.write_gathered)(dM, *plan[s])
-                    outs.append((dM, torch.autograd.grad(dM.pow(2).sum(), (q, val, v, g), retain_graph=True)))
-                assert torch.equal(outs[0][0], outs[1][0]) and float(outs[0][0].detach().abs().sum()) > 0
-                for a, b in zip(outs[0][1], outs[1][1]):
-                    assert torch.equal(a, b) and a.stride() == b.stride(), (no_m, B, n, upto)
-                assert float(outs[0][1][0].abs().sum()) > 0 and float(outs[0][1][2].abs().sum()) > 0
-                assert upto == n or not outs[0][1][2][:, n - 1].any(), (no_m, B, n)  # (the last chunk's values: no gradient)
+    torch.manual_seed(7)
+    mem = lively(small(expand=256, active=8, words=50, in_proj=True, small_emb=True)).mem
+    for B, n in ((3, 4), (1, 3), (2, 1)):
+        q = F.normalize(torch.randn(B, n, 16, 32, dtype=torch.double), dim=-1).requires_grad_()
+        idx, val = mem.code(q)
+        v = torch.randn(B, n, 16, 16, dtype=torch.double, requires_grad=True)
+        g = torch.rand(B, n, 16, 1, dtype=torch.double, requires_grad=True)
+        got = mem.plan(q, (idx, val), v, g)
+        # as `plan` made them until then: the same sums, each chunk's slices cloned
+        crowd = mem.crowding(idx.flatten(0, 1), val.flatten(0, 1), g.flatten(0, 1))
+        scale = (2 * torch.sigmoid(mem.eta) * g.flatten(0, 1) / crowd).unflatten(0, (B, n))
+        rows = idx + torch.arange(B).view(B, 1, 1, 1) * len(mem.R)
+        want = list(zip(*map(cloned, (rows, val)), (None,) * n, *map(cloned, (v, scale))))
+        assert len(got) == len(want) == n
+        for p, w in zip(got, want):
+            for a, b in zip(p, w):
+                assert (a is None) == (b is None)
+                if a is not None:
+                    assert torch.equal(a, b) and a.dtype == b.dtype and a.stride() == b.stride() and a._base is None and a.storage_offset() == 0
+        for upto in {n, n - 1} - {0}:  # (training writes no last chunk, `SLM.forward`: its slices get no gradient, zeros as unbind's)
+            outs = []
+            for plan in (got, want):
+                dM = torch.zeros(B, 256, 16, dtype=torch.double)
+                for s in range(upto):
+                    dM = (mem.write_first if s == 0 else mem.write_gathered)(dM, *plan[s])
+                outs.append((dM, torch.autograd.grad(dM.pow(2).sum(), (q, val, v, g), retain_graph=True)))
+            assert torch.equal(outs[0][0], outs[1][0]) and float(outs[0][0].detach().abs().sum()) > 0
+            for a, b in zip(outs[0][1], outs[1][1]):
+                assert torch.equal(a, b) and a.stride() == b.stride(), (B, n, upto)
+            assert float(outs[0][1][0].abs().sum()) > 0 and float(outs[0][1][2].abs().sum()) > 0
+            assert upto == n or not outs[0][1][2][:, n - 1].any(), (B, n)  # (the last chunk's values: no gradient)
 
 
 def test_the_read_and_write_gates_take_their_sigmoid_in_32_bits():
     """(20 November, a second review's part 1, item 3) Under 16-bit autocast the read gate's probability (`_read_gate_parts`,
     E2) and the write gate (`Overlay.record`) are taken in 32 bits, as `halt` and `says` take theirs: in bfloat16 a logit of
     6.5 is a probability of exactly 1, with no gradient, and the read cost would stop pushing on it."""
-    m = SLM(small(expand=256, active=8, no_m=True, mem_gate=True))
+    m = SLM(small(expand=256, active=8, mem_gate=True))
     with torch.no_grad():
         for lin in (m.reads, m.mem.gate):
             lin.weight.zero_()
@@ -4507,7 +4307,7 @@ def test_a_model_in_16_bits_without_autocast_runs():
     for dt in (torch.bfloat16, torch.float16):
         for expand in (64, 0):
             torch.manual_seed(0)
-            m = SLM(small(expand=expand, active=4, no_m=True)).to(dt).eval()
+            m = SLM(small(expand=expand, active=4)).to(dt).eval()
             m.mem.half = True
             idx = torch.randint(10, 50, (2, 32))
             with torch.no_grad():
@@ -4592,11 +4392,11 @@ def _near_state(a, b, tol):
     return a == b
 
 
-def _prefill_model(coda, near, cap, no_m, fed_once=True):
+def _prefill_model(coda, cap, fed_once=True):
     torch.manual_seed(0)
     m = SLM(Config(d=48, n_head=4, kv_heads=2, mlp=96, chunk=16, dk=32, dv=16, slots=2, feed=True, point=16, ahead=True, nowhere=True,
                    expand=256, active=8, words=50, in_proj=True, coda=coda, max_loops=4, cap=cap, n_pre=2, fed_once=fed_once,
-                   mem_gate=True, near=near, no_m=no_m)).double().eval()
+                   mem_gate=True)).double().eval()
     with torch.no_grad():
         for p in m.parameters():
             if p.ndim >= 1:
@@ -4621,18 +4421,18 @@ def _fed_conv(B, T):
     return idx
 
 
-@pytest.mark.parametrize("coda, near, cap, no_m", [(1, True, 12, True), (2, True, 12, False), (0, False, 0, True)])
-def test_a_run_of_given_tokens_fed_in_one_call_leaves_the_state_of_a_token_a_call(coda, near, cap, no_m):
+@pytest.mark.parametrize("coda, cap", [(1, 12), (2, 12), (0, 0)])
+def test_a_run_of_given_tokens_fed_in_one_call_leaves_the_state_of_a_token_a_call(coda, cap):
     """(slm/model.py `SLM.prefill`; 20 November, a review's item F: docs/reviews/2026-11-20-design-perf-3.md) With `fed_once`
     a token whose next token is given (a prompt, a tool's result) runs pass 0 alone, so a run of them is fed in one call. In
-    64 bits the state it leaves (the window's keys|values of every pass, the places, the memory's pending writes and the
-    reads of them inside the chunk, the overlay after a chunk's end, the passes and tokens counted, the turn and result
+    64 bits the state it leaves (the window's keys|values of every pass, the places, the memory's pending writes, the overlay
+    after a chunk's end, the passes and tokens counted, the turn and result
     tokens kept) and the logits of the tokens after are those of `step` a token a call (head=False, as the harness feeds
     them) to 1e-13 of the largest, and a run of one token's to the bit: runs inside a chunk, across a chunk's end, of one
     token, after the model's own tokens, of a tool's result, whole and in pieces. It takes the tokens before the first after
     which some stream's next token is not given, and none without `fed_once`."""
     from slm.model import fed_next
-    m, idx = _prefill_model(coda, near, cap, no_m), _fed_conv(3, 64)
+    m, idx = _prefill_model(coda, cap), _fed_conv(3, 64)
     given = fed_next(idx).all(0).tolist()
     for piece in (64, 3, 1):
         one, run = m.init_state(3, "cpu"), m.init_state(3, "cpu")
@@ -4656,7 +4456,7 @@ def test_a_run_of_given_tokens_fed_in_one_call_leaves_the_state_of_a_token_a_cal
     assert runs == [(0, 25), (30, 35), (40, 48), (50, 52)]  # (the call's <end> is given its next; the first run crosses a chunk's end, the third ends at one)
     st = m.init_state(3, "cpu")
     assert m.prefill(idx[:, :40], st) == 25 and st["pos"] == 25  # (<asst> at 25: the model's next token is not given)
-    plain = _prefill_model(coda, near, cap, no_m, fed_once=False)
+    plain = _prefill_model(coda, cap, fed_once=False)
     st, fresh = plain.init_state(3, "cpu"), plain.init_state(3, "cpu")
     assert plain.prefill(idx[:, :25], st) == 0 and _same_state(st, fresh)
 
@@ -4665,7 +4465,7 @@ def test_the_harness_feeds_queued_tokens_in_one_call_and_the_conversations_go_th
     """(slm/harness.py `run`, `SLM.prefill`) While every stream has tokens queued (a prompt, a tool's result) the harness feeds
     them, all but each stream's last, in one call: the conversations go as they go a token a step (the same answers, calls,
     thoughts and window of tokens), the state is the same to rounding, and the runs fed so are the prompts' common part."""
-    m = _prefill_model(1, True, 12, True)
+    m = _prefill_model(1, 12)
     prompts = [["ab", "what is in f now"], ["a longer first question", "c"], ["where is the file named x", "ls"]]
 
     def go(batched):
@@ -4699,7 +4499,7 @@ def test_the_harness_feeds_queued_tokens_in_one_call_beside_streams_that_have_en
     (until then a run was taken over the idle streams too, and none was fed once one conversation had ended), and a set that
     `on_idle` queues as it starts a turn is live from the turn's first token, as a token a step has it. The conversations go
     the same, the state to rounding; a run of no tokens takes none."""
-    m = _prefill_model(1, True, 12, True)
+    m = _prefill_model(1, 12)
     prompts = [[], ["ab"], ["a longer first question", "c"], ["where is the file named x", "ls", "what is in f now"]]
     shape = m.init_state(1, "cpu")["dM"].shape[1:]
     sets = 0.1 * torch.randn(len(prompts), *shape, dtype=torch.double, generator=torch.Generator().manual_seed(1))
@@ -5012,7 +4812,7 @@ def test_lex_ent_overlay_zero_init_parity_and_swap():
     from slm.tok import ASST, USER
 
     torch.manual_seed(14)
-    base = small(expand=256, active=8, words=40, in_proj=True, head=16, fed_once=True, near=True)
+    base = small(expand=256, active=8, words=40, in_proj=True, head=16, fed_once=True)
     m0 = lively(base)
     m = SLM(replace(base, lex_ent=64)).double().eval()
     expected_delta = base.d + 3 * base.d * base.dv + 2 * (base.d + 1) + 2

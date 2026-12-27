@@ -343,14 +343,46 @@ def _auto_prompt(r, topic, q):
     return r.choice(prefixes)
 
 
+def _find_supp_sent(sheet_txt, ans, q=""):
+    """Find the most relevant supporting sentence inside `sheet_txt` quoting `ans` (clipped <=175 chars)."""
+    sents = split_sentences(clean_ascii(sheet_txt or ""))
+    if not sents:
+        return ""
+    al = (ans or "").strip().lower()
+    q_toks = {
+        w for w in re.findall(r"[a-z0-9]{4,}", (q or "").lower())
+        if w not in ("what", "which", "where", "when", "does", "were", "that", "this", "with", "from", "have", "about")
+    }
+    if al and al not in ("it does not say", "unknown", "yes", "no"):
+        hits = [s for s in sents if al in s.lower() and 12 <= len(s) <= 210]
+        if hits:
+            best = max(hits, key=lambda s: sum(1 for qt in q_toks if qt in s.lower()))
+            return best[:175]
+    cands = [s for s in sents if 12 <= len(s) <= 210]
+    if not cands:
+        return sents[0][:175]
+    return max(cands, key=lambda s: sum(1 for qt in q_toks if qt in s.lower()))[:175]
+
+
 def _preload_think(r, goal, slug):
-    forms = (
-        f"Need {goal} -> load {slug}.",
-        f"Look up {goal}: load {slug}.",
-        f"Check reference set {slug} for {goal}.",
-        f"No local details on {goal}; load {slug}.",
-        f"Goal: {goal}. Load {slug}.",
-    )
+    if "_" in slug:
+        forms = (
+            f"Need {goal} -> keep full slug {slug} -> load {slug}.",
+            f"Look up {goal}: load full slug {slug}.",
+            f"Check reference set {slug} for {goal}.",
+            f"No local details on {goal}; load {slug}.",
+            f"Closed-book factual query on {goal}; load {slug}.",
+            f"Retrieve notes for {goal} using full slug {slug}.",
+        )
+    else:
+        forms = (
+            f"Need {goal} -> load {slug}.",
+            f"Look up {goal}: load {slug}.",
+            f"Check reference set {slug} for {goal}.",
+            f"No local details on {goal}; load {slug}.",
+            f"Closed-book query on {goal}; retrieve {slug}.",
+            f"Goal: {goal}. Load {slug}.",
+        )
     return r.choice(forms)
 
 
@@ -372,7 +404,28 @@ def _found_prefix(r, slug=None):
     return r.choice(forms)
 
 
-def _postload_think(r, slug, goal, has_lead=False):
+def _postload_think(r, slug, goal, has_lead=False, supp_sent=None, ans=None):
+    """M25-06: Quote exact supporting sentence from loaded `sheet_txt` before extracting `ans` across 8+ diverse styles."""
+    if supp_sent and ans and ans.strip().lower() != "it does not say":
+        s_q = supp_sent.strip()
+        a_q = ans.strip()
+        if has_lead:
+            forms = (
+                f'Not in the preview lead; loaded {slug} states: "{s_q}" Extracting the answer: {a_q}.',
+                f'Lead lacks this detail; from loaded {slug}: "{s_q}" That gives {a_q}.',
+                f'Checking full loaded {slug} facts beyond lead: "{s_q}" So the answer is {a_q}.',
+                f'Loaded {slug} body says: "{s_q}" Matching the question gives {a_q}.',
+            )
+        else:
+            forms = (
+                f'From loaded {slug}: "{s_q}" That directly gives {a_q}.',
+                f'Loaded {slug} states: "{s_q}" Extracting the exact detail: {a_q}.',
+                f'Checked loaded {slug} facts: "{s_q}" So the answer is {a_q}.',
+                f'In the loaded {slug} notes: "{s_q}" Answering the question gives {a_q}.',
+                f'Supporting sentence in {slug}: "{s_q}" Verified answer: {a_q}.',
+                f'Read loaded {slug}: "{s_q}" Pulling out what is asked gives {a_q}.',
+            )
+        return r.choice(forms)
     if has_lead:
         forms = (
             f"Lead lacks the detail; after dynamic fact loading, check the full {slug} facts for {goal}.",
@@ -388,26 +441,42 @@ def _postload_think(r, slug, goal, has_lead=False):
     return r.choice(forms)
 
 
-def _followup_think(r, slug, is_miss=False):
+def _followup_think(r, slug, is_miss=False, supp_sent=None, ans=None):
     if is_miss:
+        if supp_sent:
+            forms = (
+                f'Checked loaded {slug} facts ("{supp_sent}"); the asked detail is not stated.',
+                f'{slug} is already loaded; closest line ("{supp_sent}") does not answer this.',
+                f'Searched loaded {slug} notes: not mentioned there.',
+            )
+        else:
+            forms = (
+                f"Checked the loaded {slug} facts; not stated there.",
+                f"{slug} is already loaded; no matching fact found.",
+                f"Searched the loaded {slug} set: not mentioned.",
+            )
+        return r.choice(forms)
+    if supp_sent and ans:
+        s_q = supp_sent.strip()
+        a_q = ans.strip()
         forms = (
-            f"Checked the loaded {slug} facts; not stated there.",
-            f"{slug} is already loaded; no matching fact found.",
-            f"Searched the loaded {slug} set: not mentioned.",
+            f'{slug} is already loaded; matching sentence: "{s_q}" -> {a_q}.',
+            f'Already loaded {slug}. Notes state: "{s_q}" So the answer is {a_q}.',
+            f'From already-loaded {slug}: "{s_q}" Exact answer: {a_q}.',
         )
-    else:
-        forms = (
-            f"{slug} is already loaded; read the fact directly.",
-            f"Already loaded {slug}; check the loaded facts.",
-            f"Check the loaded {slug} facts.",
-        )
+        return r.choice(forms)
+    forms = (
+        f"{slug} is already loaded; read the fact directly.",
+        f"Already loaded {slug}; check the loaded facts.",
+        f"Check the loaded {slug} facts.",
+    )
     return r.choice(forms)
 
 
 def _no_load_turn(r, tok, tid, turn_cls):
-    """Short in-conversation turn requiring NO `<load>` (prevents reflexive `<load>` over-triggering on math, chat, and in-context stories)."""
+    """Short in-conversation turn requiring NO `<load>` (prevents reflexive `<load>` over-triggering on math, chat, everyday knowledge, and in-context stories)."""
     u = r.random()
-    if u < 0.30:
+    if u < 0.22:
         a, b = r.randint(4, 29), r.randint(3, 24)
         if r.random() < 0.5:
             q = r.choice((f"Quick side math: what is {a} + {b}?", f"Wait, what is {a}+{b}?"))
@@ -419,39 +488,79 @@ def _no_load_turn(r, tok, tid, turn_cls):
             ans = str(hi - lo)
             steps = (("think", f"{hi}-{lo}={hi-lo}; no load needed."),) if r.random() < 0.45 else ()
         return build_grounded_turn(tok, tid, q, steps, ans, turn_cls)
-    if u < 0.58:
-        # In-context mini-story / kinship question -> ALL facts sit in the prompt; NEVER fire `<load>` on story characters!
-        names = r.sample(("Clara", "Owen", "Nora", "Miles", "Tessa", "Gavin", "Elena", "Peter", "Ruby", "Caleb"), 3)
+    if u < 0.64:
+        # In-context mini-story / kinship / room-tracking question -> ALL facts sit in the prompt; NEVER fire `<load>` on story characters!
+        names = r.sample(("Clara", "Owen", "Nora", "Miles", "Tessa", "Gavin", "Elena", "Peter", "Ruby", "Caleb", "Hector", "Priya"), 3)
         a, b, c = names
+        flavor = r.choice((" They had a wonderful time.", " It was a lovely afternoon.", " Everyone laughed together.", ""))
+        # M25-06: Diverse natural no-load story openings (breaks single robotic boilerplate bleed into bAbI qa1!)
+        nl_open = r.choice((
+            "All facts are in the story; no load needed.",
+            "The story gives everything needed here.",
+            "Trace the relationships directly from the prompt.",
+            "Read the stated events carefully; everything is in context.",
+            "No lookup required; follow the people and events given above.",
+            "Follow the facts stated in the passage directly.",
+        ))
         story_cases = (
             (
-                f"{b} is {a}'s father. {c} is {b}'s mother. How is {c} related to {a}?",
-                f"All facts are in the story; no load needed. {b} is {a}'s father and {c} is {b}'s mother, so {c} is {a}'s grandmother.",
+                f"{b} is {a}'s father. {c} is {b}'s mother.{flavor} who is {c} to {a}?",
+                f"{nl_open} {b} is {a}'s father and {c} is {b}'s mother, so {c} is {a}'s grandmother.",
                 "grandmother",
             ),
             (
-                f"{b} is {a}'s mother. {c} is {b}'s brother. How is {c} related to {a}?",
-                f"All facts are in the story; no load needed. {b} is {a}'s mother and {c} is {b}'s brother, so {c} is {a}'s uncle.",
+                f"{b} is {a}'s mother. {c} is {b}'s brother.{flavor} How is {c} related to {a}?",
+                f"{nl_open} {b} is {a}'s mother and {c} is {b}'s brother, so {c} is {a}'s uncle.",
                 "uncle",
             ),
             (
-                f"{b} is {a}'s sister. {c} is {b}'s daughter. How is {c} related to {a}?",
-                f"All facts are in the story; no load needed. {b} is {a}'s sister and {c} is {b}'s daughter, so {c} is {a}'s niece.",
+                f"{a} and his wife {b} went to the park.{flavor} {a} baked a cake for {c}, his daughter. who is {c} to {b}?",
+                f"{nl_open} {a} is {b}'s husband and {c} is {a}'s daughter, so {c} is {b}'s daughter.",
+                "daughter",
+            ),
+            (
+                f"{b} is {a}'s sister. {c} is {b}'s daughter.{flavor} who is {c} to {a}?",
+                f"{nl_open} {b} is {a}'s sister and {c} is {b}'s daughter, so {c} is {a}'s niece.",
                 "niece",
             ),
             (
-                f"{b} is {a}'s brother. {c} is {b}'s son. How is {c} related to {a}?",
-                f"All facts are in the story; no load needed. {b} is {a}'s brother and {c} is {b}'s son, so {c} is {a}'s nephew.",
+                f"{b} is {a}'s brother. {c} is {b}'s son.{flavor} How is {c} related to {a}?",
+                f"{nl_open} {b} is {a}'s brother and {c} is {b}'s son, so {c} is {a}'s nephew.",
                 "nephew",
             ),
             (
+                f"{a} invited his grandson {b} skating. {b} brought his brother {c}.{flavor} who is {c} to {a}?",
+                f"{nl_open} {b} is {a}'s grandson and {c} is {b}'s brother, so {c} is {a}'s grandson.",
+                "grandson",
+            ),
+            (
                 f"{a} handed the red key to {b}. Later, {b} gave the red key to {c}. Who has the red key now?",
-                f"All facts are in the story; no load needed. The red key moved from {a} to {b} to {c}, so {c} has it.",
+                f"{nl_open} The red key moved from {a} to {b} to {c}, so {c} has it.",
                 c,
+            ),
+            (
+                f"{a} went to the kitchen. {b} moved to the hallway. {a} then walked to the garden. Is {a} in the garden?",
+                f"{nl_open} {a} started in the kitchen and moved to the garden, so yes.",
+                "yes",
+            ),
+            (
+                f"{a} picked up the brass coin in the attic. {b} stayed in the study. {a} dropped the brass coin in the attic and walked to the porch. Who is holding the brass coin now?",
+                f"{nl_open} {a} dropped the brass coin in the attic and nobody else picked it up, so no one.",
+                "no one",
+            ),
+            (
+                f"{b} is {a}'s husband. {c} is {b}'s mother.{flavor} who is {c} to {a}?",
+                f"{nl_open} {b} is {a}'s husband and {c} is {b}'s mother, so {c} is {a}'s mother-in-law.",
+                "mother-in-law",
             ),
         )
         q, th, ans = r.choice(story_cases)
         return build_grounded_turn(tok, tid, q, (("think", th),), ans, turn_cls)
+    if u < 0.80:
+        # Everyday general-knowledge question -> answer directly with 0 loads!
+        _, q, ans = r.choice(_GENERAL_FALLBACK_QAS)
+        steps = (("think", "I can answer this general question directly without loading a set."),) if r.random() < 0.45 else ()
+        return build_grounded_turn(tok, tid, q, steps, ans, turn_cls)
     pairs = (
         ("Thanks, that helps.", "You're welcome! Let me know if you have another question."),
         ("Got it, thanks.", "Happy to help. Ask whenever you want to check another detail."),
@@ -525,15 +634,22 @@ def _retry_steps(r, topic, slug, lead_arg, post_th, suf=None):
 
 
 def _miss_refusal_turn(r, tok, tid, topic, bad_slug, turn_cls):
-    """Attempt `<load>bad_slug<end><err>no set<end>` -> stop (or at most 1 distinct alternate slug) -> honest refusal."""
-    q = r.choice((
-        f"Also, what can you tell me about {topic}?",
-        f"Do you have notes on {topic} too?",
-        f"Can you check {topic} for me as well?",
-        f"What happened with {topic}?",
-        f"What does {topic} mean?",
-        f"What is {topic}?",
-    ))
+    """Attempt `<load>bad_slug<end><err>no set<end>` -> stop -> honest refusal ONLY for explicit note/reference lookup."""
+    is_single = "_" not in bad_slug
+    if is_single:
+        attr = r.choice(("code", "value", "status", "record", "details"))
+        q = r.choice((
+            f"Also, load {bad_slug} and check its {attr}.",
+            f"Do you have a reference set for {topic} too?",
+            f"Can you check your notes for {topic} as well?",
+        ))
+    else:
+        q = r.choice((
+            f"Also, what can you tell me about {topic}?",
+            f"Do you have notes on {topic} too?",
+            f"Can you check {topic} for me as well?",
+            f"What happened with {topic}?",
+        ))
     th1 = r.choice((
         f"{topic} is not in the loaded set -> try load {bad_slug}.",
         f"Need facts on {topic}; try loading {bad_slug}.",
@@ -543,7 +659,6 @@ def _miss_refusal_turn(r, tok, tid, topic, bad_slug, turn_cls):
         f"I don't have a reference set for {topic}.",
         f"I don't have notes loaded for {topic}, so I can't check that.",
         f"No reference set is available for {topic}.",
-        f"I don't know what {topic} is, and no reference set is loaded for it.",
     ))
     parts = [p for p in bad_slug.split("_") if p]
     broader = parts[0] if (len(parts) >= 2 and len(parts[0]) >= 4 and parts[0] not in _STOP_TOPICS and parts[0] != bad_slug) else None
@@ -577,7 +692,11 @@ def _miss_refusal_turn(r, tok, tid, topic, bad_slug, turn_cls):
     return build_grounded_turn(tok, tid, q, steps, ans, turn_cls)
 
 
-_RETRY_SUFFIXES = ("history", "notes", "details", "facts", "info", "bio", "summary")
+_RETRY_SUFFIXES = (
+    "history", "notes", "details", "facts", "info", "bio", "summary",
+    "river", "planet", "mission", "desert", "star", "tower", "book",
+    "war", "island", "city", "country", "mountain", "sea", "2024", "2025", "overview",
+)
 _MISSING_TOPICS = (
     ("Alder Harbor", "alder_harbor"),
     ("Bramble Observatory", "bramble_observatory"),
@@ -599,6 +718,11 @@ _MISSING_TOPICS = (
     ("Zentrix", "zentrix"),
     ("Brelin", "brelin"),
     ("Tovak", "tovak"),
+)
+_NOVEL_INVENTED_WORDS = (
+    "Vornix", "Blimpet", "Kestrin", "Dravel", "Thalor", "Nuvra", "Quoril", "Zentrix",
+    "Brelin", "Tovak", "Melnor", "Plintak", "Sornel", "Grivex", "Wemble", "Faldor",
+    "Trundlewick", "Crenshaw", "Snorble", "Klavern", "Drixel", "Yorvick", "Belstrix", "Pelnor",
 )
 
 # Everyday general-knowledge / definition QA pairs for Turn-0 miss->fallback and 0-load restraint:
@@ -742,7 +866,8 @@ def gen_wiki_grounded_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_ag
                 is_miss = False
             else:
                 break
-            steps = (("think", _followup_think(r, slug, is_miss=is_miss)),) if r.random() < 0.60 else ()
+            supp_fu = _find_supp_sent(sheet_txt, a, q)
+            steps = (("think", _followup_think(r, slug, is_miss=is_miss, supp_sent=supp_fu, ans=(None if is_miss else a))),) if r.random() < 0.65 else ()
             t = build_grounded_turn(tok, tid, q, steps, a, turn_cls)
             if n + len(t.toks) > max_len:
                 break
@@ -758,6 +883,8 @@ def gen_wiki_grounded_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_ag
     use_lead = bool(body_only and (q0, a0) == body_only[0] and r.random() < 0.45)
     lead_arg = sent1 if use_lead else None
 
+    supp_q0 = _find_supp_sent(sheet_txt, a0, q0)
+    post_q0 = _postload_think(r, slug, "the answer", has_lead=use_lead, supp_sent=supp_q0, ans=a0)
     if is_retry:
         suf = r.choice(_RETRY_SUFFIXES)
         p0 = r.choice((
@@ -765,14 +892,14 @@ def gen_wiki_grounded_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_ag
             f"I'm looking at {topic} {suf}. {q0}",
             f"From {topic} {suf}, {q0[0].lower() + q0[1:] if len(q0) > 1 and not q0[:2].isupper() else q0}",
         ))
-        steps0 = _retry_steps(r, topic, slug, lead_arg, _postload_think(r, slug, "the answer", has_lead=use_lead), suf=suf)
+        steps0 = _retry_steps(r, topic, slug, lead_arg, post_q0, suf=suf)
         subkind = "wiki_miss_retry"
     else:
         p0 = _auto_prompt(r, topic, q0)
         steps0 = (
             ("think", _preload_think(r, f"{topic} facts", slug)),
             ("load_ok", slug, lead_arg),
-            ("think", _postload_think(r, slug, "the answer", has_lead=use_lead)),
+            ("think", post_q0),
         )
         subkind = "wiki_auto_load"
 
@@ -814,7 +941,8 @@ def gen_wiki_grounded_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_ag
             is_miss = False
         else:
             break
-        steps = (("think", _followup_think(r, slug, is_miss=is_miss)),) if r.random() < 0.50 else ()
+        supp_fu2 = _find_supp_sent(sheet_txt, a, q)
+        steps = (("think", _followup_think(r, slug, is_miss=is_miss, supp_sent=supp_fu2, ans=(None if is_miss else a))),) if r.random() < 0.60 else ()
         t = build_grounded_turn(tok, tid, q, steps, a, turn_cls)
         if n + len(t.toks) > max_len:
             break
@@ -995,6 +1123,8 @@ def gen_hop2_load_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_again,
         kind, t1, s1, b1, t2, s2, b2, q0, a0 = r.choice(hotpot)
         sh1 = b1 if len(tok.enc(b1)) <= max_per else tok.dec(tok.enc(b1)[:max_per], specials=False)
         sh2 = b2 if len(tok.enc(b2)) <= max_per else tok.dec(tok.enc(b2)[:max_per], specials=False)
+        supp_h2 = _find_supp_sent(sh2, a0, q0)
+        post_h2 = _postload_think(r, s2, "the answer", has_lead=False, supp_sent=supp_h2, ans=a0)
         if kind == "bridge":
             retry_s1 = ("_" in s1) and (r.random() < 0.07)
             if retry_s1:
@@ -1002,7 +1132,7 @@ def gen_hop2_load_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_again,
                 steps0 = first_part + (
                     ("think", f"{_found_prefix(r, s1)} mentions {t2}; load {s2} for the answer."),
                     ("load_ok", s2, None),
-                    ("think", _postload_think(r, s2, "the answer", has_lead=False)),
+                    ("think", post_h2),
                 )
             else:
                 pre_b = r.choice((
@@ -1015,7 +1145,7 @@ def gen_hop2_load_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_again,
                     ("load_ok", s1, None),
                     ("think", f"{_found_prefix(r, s1)} mentions {t2}; load {s2} for the answer."),
                     ("load_ok", s2, None),
-                    ("think", _postload_think(r, s2, "the answer", has_lead=False)),
+                    ("think", post_h2),
                 )
             subkind = "hotpot_bridge"
         else:
@@ -1214,57 +1344,37 @@ def gen_dm_compute_conv(r, max_len, chunk, tok, tid_load, tid_again, tid_miss, t
 # ---------------------------------------------------------------------------
 
 def gen_turn0_miss_stop_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_again, tid_miss, turn_cls, conv_cls):
-    """Turn 0 directly trains stopping after 1-2 `<load>...<err>no set<end>` misses on fresh prompts
-    (unknown/invented terms -> honest refusal; everyday general knowledge -> parametric answer OR 0-load
-    restraint), followed on Turn 1+ by one real loaded sheet so `1 <= len(c.loads) <= 2` always holds."""
+    """Turn 0 directly trains stopping after 1-2 `<load>...<err>no set<end>` misses on explicit load/archive
+    prompts while keeping 0-load restraint on everyday general knowledge and capitalized invented/unknown words,
+    followed on Turn 1+ by one real loaded sheet so `1 <= len(c.loads) <= 2` always holds."""
     u0 = r.random()
-    if u0 < 0.45:
-        # Unknown / invented single-word or 2-word topic -> 1 miss (65%) or 2 distinct misses (35%) -> honest refusal
+    if u0 < 0.34:
+        # Explicit imperative `load <slug>` OR 2-word named place/archive -> 1 miss -> honest refusal!
         topic, slug = r.choice(_MISSING_TOPICS)
         is_single = "_" not in slug
         if is_single:
             imp_attr = r.choice(("code", "value", "status", "summary", "record", "details"))
             q0 = r.choice((
-                f"What does {topic} mean?",
-                f"Give me a definition for {topic}.",
-                f"What is a {topic}?",
-                f"Can you define {topic}?",
-                f"Tell me about {topic}.",
                 f"load {slug} and tell me its {imp_attr}.",
                 f"Load {slug} and check its {imp_attr}.",
+                f"load {slug} and check its {imp_attr}.",
+                f"Check your memory set for {slug} {imp_attr}.",
             ))
-            if q0.lower().startswith("load "):
-                ans0 = r.choice((
-                    f"I don't have a memory set named {slug}, so I can't look up its {imp_attr}.",
-                    f"There is no memory set for {slug} available.",
-                    f"No set named {slug} exists, so I cannot retrieve its {imp_attr}.",
-                ))
-            else:
-                ans0 = r.choice((
-                    f"I don't know what {topic} means, and no reference entry is loaded for it.",
-                    f"I don't recognize '{topic}' and I don't have a reference set for it.",
-                    f"I don't have a definition or reference notes for {topic}.",
-                ))
-            if (not q0.lower().startswith("load ")) and len(slug) >= 2 and r.random() < 0.35:
-                pref = f"def_{slug[0]}_{slug[1]}"
-                steps0 = (
-                    ("think", f"Check dictionary set {pref} for {topic}."),
-                    ("load_err", pref, "no set"),
-                    ("think", f"No set for {pref}; try {slug} once."),
-                    ("load_err", slug, "no set"),
-                    ("think", f"Neither {pref} nor {slug} exists. Stop loading and answer honestly instead of retrying."),
-                )
-            else:
-                steps0 = (
-                    ("think", f"Check if memory set {slug} is available."),
-                    ("load_err", slug, "no set"),
-                    ("think", f"No memory set for {slug}; stop loading and answer honestly instead of retrying."),
-                )
+            ans0 = r.choice((
+                f"I don't have a memory set named {slug}, so I can't look up its {imp_attr}.",
+                f"There is no memory set for {slug} available.",
+                f"No set named {slug} exists, so I cannot retrieve its {imp_attr}.",
+            ))
+            steps0 = (
+                ("think", f"Check if memory set {slug} is available."),
+                ("load_err", slug, "no set"),
+                ("think", f"No memory set for {slug}; stop loading and answer honestly instead of retrying."),
+            )
         else:
             q0 = r.choice((
                 f"What can you tell me about {topic}?",
                 f"Do you have notes on {topic}?",
-                f"What is {topic}?",
+                f"Check your notes for {topic}.",
             ))
             ans0 = r.choice((
                 f"I don't have a reference set for {topic}.",
@@ -1288,32 +1398,44 @@ def gen_turn0_miss_stop_conv(r, max_len, chunk, tok, wiki_sheets, tid_load, tid_
                 )
         t0 = build_grounded_turn(tok, tid_miss, q0, steps0, ans0, turn_cls)
         subkind = "turn0_miss_refuse"
-    elif u0 < 0.80:
-        # Everyday general knowledge / definition -> 1 miss (or 2 distinct misses on defs) -> STOP and answer from general knowledge!
-        slug, q0, ans0 = r.choice(_GENERAL_FALLBACK_QAS)
-        if "definition" in q0.lower() and r.random() < 0.45:
-            alt = f"dict_{slug}"
-            steps0 = (
-                ("think", f"Try loading {alt} for a definition."),
-                ("load_err", alt, "no set"),
-                ("think", f"No set for {alt}; try {slug} once."),
-                ("load_err", slug, "no set"),
-                ("think", f"Neither {alt} nor {slug} is in the store; stop loading and answer directly from general knowledge."),
-            )
-        else:
-            steps0 = (
-                ("think", f"Check if reference set {slug} is available."),
-                ("load_err", slug, "no set"),
-                ("think", f"No set for {slug}; stop retrying and answer directly from general knowledge."),
-            )
+    elif u0 < 0.56:
+        # FF-02: Capitalized novel/invented word -> ZERO `<load>` tokens, honest unknown response!
+        word = r.choice(_NOVEL_INVENTED_WORDS)
+        q0 = r.choice((
+            f"What is a {word}?",
+            f"What does {word} mean?",
+            f"Can you define {word}?",
+            f"Do you know what a {word} is?",
+            f"Tell me what {word} means.",
+        ))
+        ans0 = r.choice((
+            f"I don't know what a {word} is — it's not a word I recognize. It might be a made-up word or a niche term; feel free to tell me what it means!",
+            f"I don't recognize '{word}' and I'm not familiar with that word. If you invented it or have a definition in mind, let me know.",
+            f"I'm not familiar with '{word}' — it isn't a word I recognize. Could it be a typo or an invented term?",
+        ))
+        steps0 = (
+            ("think", f"'{word}' is not a word I recognize and no memory set was requested; answer honestly without loading."),
+        )
         t0 = build_grounded_turn(tok, tid_again, q0, steps0, ans0, turn_cls)
-        subkind = "turn0_miss_fallback"
-    else:
-        # Everyday general knowledge -> 0 loads! Restraint so general questions don't over-trigger `<load>`.
+        subkind = "turn0_unknown_word_noload"
+    elif u0 < 0.72:
+        # FF-02: Everyday general knowledge -> ZERO `<load>` tokens! (Never fire `<load>rainbow` on "How do rainbows form?")
         _, q0, ans0 = r.choice(_GENERAL_FALLBACK_QAS)
         steps0 = (("think", "I can answer this general question directly without loading a set."),) if r.random() < 0.45 else ()
         t0 = build_grounded_turn(tok, tid_again, q0, steps0, ans0, turn_cls)
         subkind = "turn0_direct_noload"
+    else:
+        # Explicit definition-lookup miss -> 1 miss -> stop and answer directly from general knowledge!
+        def_qas = [qa for qa in _GENERAL_FALLBACK_QAS if "definition" in qa[1].lower()]
+        slug, q0, ans0 = r.choice(def_qas or list(_GENERAL_FALLBACK_QAS))
+        alt = f"dict_{slug}"
+        steps0 = (
+            ("think", f"Try loading {alt} for a definition."),
+            ("load_err", alt, "no set"),
+            ("think", f"No set for {alt}; stop loading and answer directly from general knowledge."),
+        )
+        t0 = build_grounded_turn(tok, tid_again, q0, steps0, ans0, turn_cls)
+        subkind = "turn0_miss_fallback"
 
     # Follow with a real sheet conversation on Turn 1+ so `1 <= len(c.loads) <= 2` always holds cleanly
     rem = max_len - (1 + len(t0.toks))

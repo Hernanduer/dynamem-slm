@@ -141,7 +141,7 @@ def _small_cuda_cfg(n_head=8, kv_heads=8, head=32, **over):
         vocab=64, d=128, n_head=n_head, head=head, kv_heads=kv_heads,
         mlp=256, loop_mlp=256, coda_mlp=256, n_pre=1, n_loop=3, chunk=64,
         max_loops=4, cap=10, dk=32, dv=32, expand=256, active=8,
-        near=False, coda=1, coda_n_head=n_head, coda_kv_heads=kv_heads,
+        coda=1, coda_n_head=n_head, coda_kv_heads=kv_heads,
         feed=True, slots=2, point=16, ahead=True, nowhere=True,
         point_mid=True, point_ctx=True, point_pos=True, point_pos_cap=1.5, point_span=True,
         aim_mlp=32, qk_norm=True, v_res=True, pre_canon=True, anchor=True,

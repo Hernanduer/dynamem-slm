@@ -38,7 +38,7 @@ def _tiny_model(double=False, seed=11, full=False):
     )
     if full:
         kw.update(
-            cap=6, loopback=True, lanes=4, lane_k=2, simple_hc=True, pass_attn=8, pass_attn_heads=2,
+            cap=6, loopback=True, lanes=4, lane_k=2, pass_attn=8, pass_attn_heads=2,
             step_gate=8, step_gate_dx=True, attn_gate=True, v_res=True,
             loop_mid_kv=True, pre_canon=True, qk_norm=True,
             point_pos=True, point_span=True, point_mid=True, point_ctx=True,
@@ -216,7 +216,7 @@ def test_split_think_answer_and_task_pool():
     assert th2 == ["still thinking"] and ans2 == "" and unc2
 
     pool = ThinkTaskPool(tok, mode="tier4", hard_p=0.5)
-    probs = pool.sample(200, seed=42)
+    probs = pool.sample(350, seed=42)
     kinds = {p.kind for p in probs}
     assert {"grid_steps", "rel_compose", "rules_branch", "world_track", "word_math", "reasoning", "meta_reset", "fast_path"} <= kinds
     assert all(not p.check_fn("", []) for p in probs)
@@ -648,7 +648,7 @@ def test_fixed_cot_generators_invariants():
                 sg_th.append(i1 - i0)
         assert sg_th and (sum(sg_th) / len(sg_th)) < 215, f"StepGame <think> too bloated: avg={sum(sg_th)/len(sg_th):.1f}t"
 
-        # 2. CLUTRR: zero gender contradictions in training, compact <think> (<120 avg toks)
+        # 2. CLUTRR: zero unintended gender contradictions in training (explicit text-over-gender uses '(stated as ...)'), compact <think> (<115 avg toks)
         cl_idx = [x[0] for x in T.TASKS].index("rel_compose")
         cl_th = []
         for _ in range(80):
@@ -659,10 +659,11 @@ def test_fixed_cot_generators_invariants():
                 i0 = turn.toks.index(THINK) + 1; i1 = turn.toks.index(END, i0)
                 cl_th.append(i1 - i0)
                 th_s = tok.dec(turn.toks[i0:i1])
-                for mn in T.T4_MALE:
-                    assert not re.search(rf"\b{mn.capitalize()} is (?:mother|daughter|sister|wife|aunt|niece|grandmother|granddaughter)\b", th_s), th_s
-                for fnm in T.T4_FEMALE:
-                    assert not re.search(rf"\b{fnm.capitalize()} is (?:father|son|brother|husband|uncle|nephew|grandfather|grandson)\b", th_s), th_s
+                if "(stated as " not in th_s:
+                    for mn in T.T4_MALE:
+                        assert not re.search(rf"\b{mn.capitalize()} is (?:mother|daughter|sister|wife|aunt|niece|grandmother|granddaughter)\b", th_s), th_s
+                    for fnm in T.T4_FEMALE:
+                        assert not re.search(rf"\b{fnm.capitalize()} is (?:father|son|brother|husband|uncle|nephew|grandfather|grandson)\b", th_s), th_s
         assert cl_th and (sum(cl_th) / len(cl_th)) < 115, f"CLUTRR <think> too bloated: avg={sum(cl_th)/len(cl_th):.1f}t"
 
         # 3. ProofWriter: explicit match/contradict polarity check & grammatical verb phrases
@@ -815,8 +816,8 @@ def test_length_bucket_trimming_defer_sync_and_rollout_pool_parity():
             d=128, n_head=4, kv_heads=2, mlp=256, n_pre=1, n_loop=2, coda=1,
             chunk=16, max_loops=3, cap=0, dk=16, dv=16, expand=32, active=4,
             words=32, small_emb=True, in_proj=True, untied_vocab=True,
-            mem_pre_loop=True, near=False, feed=True, point=16, mem_read_heads=2,
-            lanes=4, lane_k=2, simple_hc=True, pass_attn=16, pass_attn_heads=2,
+            feed=True, point=16, mem_read_heads=2,
+            lanes=4, lane_k=2, pass_attn=16, pass_attn_heads=2,
             loopback=True, step_gate=8, step_gate_dx=True, attn_gate=True,
             v_res=True, pre_canon=True, loop_mid_kv=True, halt_delta=True,
             lex_ent=32, retro_bind=16, retro_heads=1, fed_once=True,

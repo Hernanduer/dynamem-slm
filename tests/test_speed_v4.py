@@ -18,9 +18,9 @@ def _v4_tiny_cfg(**kw):
         d=32, n_head=4, kv_heads=2, head=8, mlp=64, loop_mlp=64, coda_mlp=64,
         n_pre=2, n_loop=2, coda=1, max_loops=4, cap=8, chunk=8,
         dk=16, dv=16, expand=32, active=4, slots=2, feed=True, point=8,
-        ahead=True, nowhere=True, no_m=True, small_emb=True, in_proj=True,
+        ahead=True, nowhere=True, small_emb=True, in_proj=True,
         words=32, dw=16, id_dim=8, qk_norm=True, fed_once=True, mem_gate=True,
-        near=True, relu2=True, anchor=True, lanes=4,
+        relu2=True, anchor=True, lanes=4,
         halt_best=True, halt_delta=True, step_gate=8, step_gate_dx=True,
         attn_gate=True, v_res=True, loop_mid_kv=True, pre_canon=True,
         ponder_calm=0.010, explore_ent=0.25, explore_rand=0.10, pass0_full=1, calm_later=1.0,
@@ -40,14 +40,13 @@ def _rand_nonzero(m, seed=53):
 
 
 @pytest.mark.parametrize("is_story", [False, True])
-@pytest.mark.parametrize("near", [False, True])
-def test_speed_v4_thin_kv_mid_and_attn_rows_exact_fp64(is_story, near):
+def test_speed_v4_thin_kv_mid_and_attn_rows_exact_fp64(is_story):
     """Verify dense == thin(thin_mlp=True, kv_mid cached) == thin(thin_mlp=False) == rows < 1e-10 in fp64
     for both task batches (with sheets, thoughts, points, beyond) and story batches (with gate_drop=0.5)."""
     torch.manual_seed(17)
-    cfg = _v4_tiny_cfg(near=near)
+    cfg = _v4_tiny_cfg()
     m = SLM(cfg).double().train()
-    m.mem.fast_crowd = m.mem.fast_near = True
+    m.mem.fast_crowd = True
     _rand_nonzero(m, seed=19)
     with torch.no_grad():
         if is_story:
@@ -115,9 +114,9 @@ def test_speed_v4_rows_tail_multi_pass_exact_fp64():
     """Verify story `_rows_tail` across passes r=3..7 with tokens halting at different passes (including down to K=1
     and gate_drop=0.5) matches dense pass-by-pass execution < 1e-10 in fp64 for loss AND every gradient."""
     torch.manual_seed(29)
-    cfg = _v4_tiny_cfg(max_loops=6, cap=10, near=True)
+    cfg = _v4_tiny_cfg(max_loops=6, cap=10)
     m = SLM(cfg).double().train()
-    m.mem.fast_crowd = m.mem.fast_near = True
+    m.mem.fast_crowd = True
     _rand_nonzero(m, seed=31)
     with torch.no_grad():
         m.halt.bias.fill_(1.0)  # mixed halting across passes 0..5 so r=3..5 enters _rows_tail and drops tokens pass by pass!
@@ -158,15 +157,15 @@ def test_speed_v4_no_dynamo_recompile_limit_hit():
     under Dynamo's default recompile_limit=8 across mixed task/story batches of varying shapes and sheet counts."""
     dynamo.reset()
     cfg = _v4_tiny_cfg(d=48, n_head=6, kv_heads=2, head=8, mlp=96, loop_mlp=96, coda_mlp=96,
-                       chunk=16, max_loops=6, words=128, dw=32, id_dim=16, near=False)
+                       chunk=16, max_loops=6, words=128, dw=32, id_dim=16)
     m = SLM(cfg).train()
-    m.mem.fast_crowd = m.mem.fast_near = m.mem.one_back = True
+    m.mem.fast_crowd = m.mem.one_back = True
     m.thin_fed = m.thin_once = m.thin_mlp = True
 
     def wrap(fn, **kw):
         return torch.compile(fn, backend="eager", **kw)
 
-    m.quick = wrap(m.think, fullgraph=True)
+    m.quick_loop = wrap(m.loop_blocks, fullgraph=True)
     m.quick_thin_mhc = wrap(m._thin_step_mhc, fullgraph=True, dynamic=True)
     m.quick_write = wrap(m.mem.write_gathered, dynamic=True)
     m.quick_fed = wrap(m.fed_into, dynamic=True)

@@ -581,8 +581,9 @@ def _compact_state(state, keep_list, dev):
     state.pop("_cg", None)
     B_old = state["dM"].shape[0]
     keep_t = torch.tensor(keep_list, dtype=torch.long, device=dev)
-    was_zero = (state.get("_dM_zero_ref") is state["dM"] and state["dM"]._version == 0)
-    state.pop("_dM_zero_ref", None)
+    from .memory import clear_dm_zero, is_dm_zero, mark_dm_zero
+    was_zero = is_dm_zero(state)
+    clear_dm_zero(state)
     if isinstance(state.get("pos"), torch.Tensor):
         state["pos"] = state["pos"].index_select(0, keep_t)
         state["_pos_cpu"] = [state["_pos_cpu"][j] for j in keep_list]
@@ -606,10 +607,7 @@ def _compact_state(state, keep_list, dev):
     if "_lex_has_any" in state and torch.is_tensor(state.get("lex_has")):
         state["_lex_has_any"] = bool(state["lex_has"].any().item())
     if was_zero:
-        state["_dM_zero_ref"] = state["dM"]
-    if state.get("near") is not None:
-        nr = state["near"]
-        state["near"] = [_sel0(nr[i], keep_t) for i in range(5)] + [nr[5]]
+        mark_dm_zero(state)
     if state.get("deep") or state.get("mid") or state.get("mid_end"):
         old_to_new = keep_t.new_full((B_old,), -1)
         old_to_new.index_copy_(0, keep_t, torch.arange(len(keep_list), device=dev))
@@ -659,7 +657,8 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr
     base_pos = int(state["pos"])
     tot_passes = state["passes"].clone() if torch.is_tensor(state["passes"]) else state["passes"]
     tot_tokens = state["tokens"].clone() if torch.is_tensor(state["tokens"]) else state["tokens"]
-    was_zero_all = (state.get("_dM_zero_ref") is state["dM"] and state["dM"]._version == 0)
+    from .memory import clear_dm_zero, is_dm_zero, mark_dm_zero
+    was_zero_all = is_dm_zero(state)
 
     # Group sorted streams by exact prompt length.
     groups = []
@@ -675,7 +674,6 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr
     out_key_q = out_key_i = out_key_v = None
     out_turn = out_res = None
     out_buf_rag = None
-    out_near = None
     out_retro_n = [0] * B if model.mem.retro_d else None
     out_retro_buf = None
     out_lex_has = [False] * B if model.c.lex_ent else None
@@ -741,7 +739,7 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr
                         fc[act_off:] = cb
                         state["canon"].append(fc)
                         st_act["canon"][ci_b] = fc[act_off:]
-        if not (st_act.get("_dM_zero_ref") is st_act["dM"] and st_act["dM"]._version == 0):
+        if not is_dm_zero(st_act):
             was_zero_all = False
 
         # Snapshot ONLY the tiny ephemeral fields for finished group `[act_off : act_off + cnt]`.
@@ -790,18 +788,6 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr
                 out_buf_rag[2][act_off:hi, :cl] = torch.cat([z[:cnt] for z in kz_l], 1)
             out_buf_rag[3][act_off:hi, :cl] = v_c
             out_buf_rag[4][act_off:hi, :cl] = g_c
-
-        if overlay and model.c.near:
-            nr = st_act.get("near")
-            if nr is not None and nr[5] > 0:
-                nc = nr[5]
-                if out_near is None:
-                    out_near = [nr[0].new_zeros(B, C, nr[0].shape[-1]), nr[1].new_zeros(B, C, nr[1].shape[-1]),
-                                nr[2].new_zeros(B, C, 1), nr[3].new_zeros(B, C, nr[3].shape[-1]),
-                                nr[4].new_zeros(B, nr[4].shape[-1]), None]
-                for j in range(4):
-                    out_near[j][act_off:hi, :nc] = nr[j][:cnt, :nc].to(out_near[j].dtype)
-                out_near[4][act_off:hi] = nr[4][:cnt]
 
         if model.mem.retro_d:
             for k in range(act_off, hi):
@@ -863,8 +849,8 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr
                 "buf": _view_slice(st_act["buf"], cnt, n_act),
                 "deep": {},
             }
-            if st_act.get("_dM_zero_ref") is st_act["dM"] and st_act["dM"]._version == 0:
-                next_st["_dM_zero_ref"] = next_st["dM"]
+            if is_dm_zero(st_act):
+                mark_dm_zero(next_st)
             for k_v in ("place", "spot", "canon", "turn", "res", "each", "retro_kv", "retro_buf",
                         "lex_dM", "lex_prev", "lex_buf", "lex_pend"):
                 if k_v in st_act:
@@ -872,8 +858,6 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr
             for k_s in ("retro_n", "retro_pos", "lex_has"):
                 if k_s in st_act:
                     next_st[k_s] = st_act[k_s]
-            nr = st_act.get("near")
-            next_st["near"] = None if nr is None else ([nr[j][cnt:] for j in range(5)] + [nr[5]])
             for dkey in ("deep", "mid"):
                 if st_act.get(dkey):
                     nd = {}
@@ -917,17 +901,13 @@ def _prefill_aligned(model, streams, state, overlay, dev, want_recent=False, thr
     else:
         state["tokens"] = tot_tokens
     if was_zero_all:
-        state["_dM_zero_ref"] = state["dM"]
+        mark_dm_zero(state)
     else:
-        state.pop("_dM_zero_ref", None)
+        clear_dm_zero(state)
     state["key"] = (out_key_q, (out_key_i, out_key_v) if out_key_i is not None else out_key_v)
     state["buf"] = []
     if out_buf_rag is not None:
         state["buf_rag"] = out_buf_rag
-    if out_near is not None:
-        state["near"] = out_near
-    else:
-        state.pop("near", None)
     if out_turn is not None:
         state["turn"], state["res"] = out_turn, out_res
     if model.mem.retro_d:
@@ -1150,6 +1130,9 @@ def run(model, streams, state, on_idle=None, overlay=True, thr=0.5, temp=0.0, ma
                 guess = (torch.multinomial(torch.softmax(logits / temp, -1), 1)[:, 0] if temp else logits.argmax(-1)).tolist()
 
 
+_KEEP = object()
+
+
 class Session:
     """One live conversation: the tool sandbox plus the model's memory state (KV window + overlay)."""
 
@@ -1162,6 +1145,22 @@ class Session:
         self.stream = Stream(fs, sets, model.tok, bos=state is None, max_gen=max_gen, max_think=max_think)
         self.state = state or model.init_state(1, next(model.parameters()).device)
         self.think_blocks = []
+
+    def reset(self, fs=None, sets=_KEEP):
+        """Start a fresh conversation reusing this Session's allocated state & captured CUDA Graphs (0ms recapture).
+        Omit `sets` to retain the current memory library; pass `sets=None` to clear it or a dict to replace it."""
+        if fs is not None:
+            self.fs = fs
+        cur_sets = self.stream.sets if sets is _KEEP else sets
+        self.state = self.model.reset_state(self.state)
+        if self.state["dM"].shape[0] != 1:
+            self.state = self.model.init_state(1, self.state["dM"].device)
+        self.stream = Stream(self.fs, cur_sets, self.model.tok, bos=True,
+                             max_gen=self.stream.max_gen, max_think=self.stream.max_think)
+        self.think_blocks = []
+        self.thoughts = []
+        self.events = []
+        return self
 
     def send(self, prompt):
         """Returns (answer text, [(op, args, ok, result text), ...])."""

@@ -441,6 +441,8 @@ def _fwd_tile_cfg(C: int, hd: int, use_bf16: bool):
         return 32, 64, block_d, 2, 2
     if use_bf16 and block_d <= 64 and C >= 64:
         return 64, 64, block_d, 4, 2
+    if use_bf16 and block_d <= 128 and C >= 128:
+        return 128, 32, block_d, 4, 2
     if use_bf16 and block_d <= 128 and C >= 32:
         return 32, 32, block_d, 4, 2
     if block_d <= 64 and C >= 32:
@@ -459,6 +461,30 @@ def _tile_cfg(C: int, hd: int, use_bf16: bool):
     if block_d <= 64 and C >= 32:
         return 32, 32, block_d, 4, 2
     return 16, 32 if C >= 32 else 16, block_d, 4, 2
+
+
+def _dkv_tile_cfg(C: int, hd: int, use_bf16: bool):
+    block_d = max(16, triton.next_power_of_2(hd))
+    if use_bf16 and block_d == 128 and C >= 64:
+        return 32, 32, block_d, 4, 1
+    _, _, bd, warps, stages = _tile_cfg(C, hd, use_bf16)
+    bm_k = 32 if (C >= 32 and bd <= 64) else 16
+    bn_k = 64 if (use_bf16 and C >= 64 and bd <= 64) else (32 if C >= 32 else 16)
+    return bm_k, bn_k, bd, warps, stages
+
+
+def _coda_fwd_tile_cfg(C: int, hd: int, use_bf16: bool, K: int):
+    block_d = max(16, triton.next_power_of_2(hd))
+    if use_bf16 and block_d == 128 and C >= 128 and K >= 16384:
+        return 128, 64, block_d, 8, 2
+    return _tile_cfg(C, hd, use_bf16)
+
+
+def _coda_dq_tile_cfg(C: int, hd: int, use_bf16: bool, K: int):
+    block_d = max(16, triton.next_power_of_2(hd))
+    if use_bf16 and block_d == 128 and C >= 128 and K >= 16384:
+        return 32, 64, block_d, 4, 1
+    return _tile_cfg(C, hd, use_bf16)
 
 
 def _launch_thin_fwd(q, kv, at, bounds, out, lse, n, N, C, h, g, hd, bm, bn, bd, warps, stages, use_bf16, sm_scale_log2):
@@ -582,9 +608,8 @@ def _thin_sdpa_bwd_op(
     else:
         delta = (go.to(torch.float32) * out.to(torch.float32)).sum(dim=-1).contiguous()
     if need_kv:
-        bm_k = 32 if (C >= 32 and bd <= 64) else 16
-        bn_k = 64 if (use_bf16 and C >= 64 and bd <= 64) else (32 if C >= 32 else 16)
-        _launch_thin_bwd_dkv(q, kv, go, lse, delta, at, bounds, dkv, n, N, C, h, g, hd, bm_k, bn_k, bd, warps, stages, use_bf16, False, sm_scale, sm_scale_log2)
+        bm_k, bn_k, bd_k, w_k, st_k = _dkv_tile_cfg(C, hd, use_bf16)
+        _launch_thin_bwd_dkv(q, kv, go, lse, delta, at, bounds, dkv, n, N, C, h, g, hd, bm_k, bn_k, bd_k, w_k, st_k, use_bf16, False, sm_scale, sm_scale_log2)
     return dq, dkv
 
 
@@ -857,8 +882,7 @@ def _thin_sdpa_frozen_bwd_op(
         delta = (go.to(torch.float32) * out.to(torch.float32)).sum(dim=-1).contiguous()
     dkv_k = kv_base.new_empty(1)
     if need_kv:
-        bm_k = 32 if (C >= 32 and bd <= 64) else 16
-        bn_k = 64 if (use_bf16 and C >= 64 and bd <= 64) else (32 if C >= 32 else 16)
+        bm_k, bn_k, bd_k, w_k, st_k = _dkv_tile_cfg(C, hd, use_bf16)
         if need_base:
             slot = _THIN_KV_REG.require(bid_i)
             _THIN_KV_REG.arm_cleanup(bid_i, _reset_thin_slot)
@@ -875,7 +899,7 @@ def _thin_sdpa_frozen_bwd_op(
                     slot[0] = dkv_acc
                     _launch_thin_bwd_dkv(
                         q, kv_full, go, lse, delta, at, bounds, dkv_acc, n, N, C, h, g, hd,
-                        bm_k, bn_k, bd, warps, stages, use_bf16, False, sm_scale, sm_scale_log2,
+                        bm_k, bn_k, bd_k, w_k, st_k, use_bf16, False, sm_scale, sm_scale_log2,
                         slot_map=sm_2d, dkv_k=dkv_k, need_dkv_k=need_k,
                     )
                     slot[5] = (weakref.ref(b), weakref.ref(t))
@@ -884,7 +908,7 @@ def _thin_sdpa_frozen_bwd_op(
                     same_z = z_bt is not None and z_bt[0]() is b and z_bt[1]() is t
                     _launch_thin_bwd_dkv(
                         q, kv_full, go, lse, delta, at, bounds, dkv_acc, n, N, C, h, g, hd,
-                        bm_k, bn_k, bd, warps, stages, use_bf16, True, sm_scale, sm_scale_log2,
+                        bm_k, bn_k, bd_k, w_k, st_k, use_bf16, True, sm_scale, sm_scale_log2,
                         slot_map=sm_2d, dkv_k=dkv_k, need_dkv_k=need_k,
                     )
                     if not same_z:
@@ -892,7 +916,7 @@ def _thin_sdpa_frozen_bwd_op(
             elif dkv_acc is None:
                 dkv_acc = torch.empty((B, g, T, 2 * hd), dtype=kv_full.dtype, device=kv_full.device)
                 slot[0] = dkv_acc
-                _launch_thin_bwd_dkv(q, kv_full, go, lse, delta, at, bounds, dkv_acc, n, N, C, h, g, hd, bm_k, bn_k, bd, warps, stages, use_bf16, False, sm_scale, sm_scale_log2)
+                _launch_thin_bwd_dkv(q, kv_full, go, lse, delta, at, bounds, dkv_acc, n, N, C, h, g, hd, bm_k, bn_k, bd_k, w_k, st_k, use_bf16, False, sm_scale, sm_scale_log2)
                 dkv_k = _extract_and_zero_kv(dkv_acc, b, t, need_k, kv_base.dtype)
                 slot[5] = (weakref.ref(b), weakref.ref(t))
             else:
@@ -902,7 +926,7 @@ def _thin_sdpa_frozen_bwd_op(
                     dkv_bt = dkv_acc.transpose(1, 2)
                     old_k = dkv_bt[b, t]
                     dkv_bt.index_put_((b, t), old_k.new_zeros(()).expand_as(old_k))
-                _launch_thin_bwd_dkv(q, kv_full, go, lse, delta, at, bounds, dkv_acc, n, N, C, h, g, hd, bm_k, bn_k, bd, warps, stages, use_bf16, True, sm_scale, sm_scale_log2)
+                _launch_thin_bwd_dkv(q, kv_full, go, lse, delta, at, bounds, dkv_acc, n, N, C, h, g, hd, bm_k, bn_k, bd_k, w_k, st_k, use_bf16, True, sm_scale, sm_scale_log2)
                 if same_z:
                     dkv_k = _extract_and_zero_kv(dkv_acc, b, t, need_k, kv_base.dtype)
                 else:
@@ -912,7 +936,7 @@ def _thin_sdpa_frozen_bwd_op(
                     slot[5] = None
         elif need_k:
             dkv_tmp = torch.empty((B, g, T, 2 * hd), dtype=kv_full.dtype, device=kv_full.device)
-            _launch_thin_bwd_dkv(q, kv_full, go, lse, delta, at, bounds, dkv_tmp, n, N, C, h, g, hd, bm_k, bn_k, bd, warps, stages, use_bf16, False, sm_scale, sm_scale_log2)
+            _launch_thin_bwd_dkv(q, kv_full, go, lse, delta, at, bounds, dkv_tmp, n, N, C, h, g, hd, bm_k, bn_k, bd_k, w_k, st_k, use_bf16, False, sm_scale, sm_scale_log2)
             dkv_k = dkv_tmp.transpose(1, 2)[b, t].contiguous()
     return dq, dkv_k, tok_g
 
@@ -1336,7 +1360,7 @@ def _coda_sdpa_fwd_op(
     if kv.stride(-1) != 1:
         kv = kv.contiguous()
     use_bf16 = q.dtype == torch.bfloat16
-    bm, bn, bd, warps, stages = _tile_cfg(C, hd, use_bf16)
+    bm, bn, bd, warps, stages = _coda_fwd_tile_cfg(C, hd, use_bf16, K)
     n_tiles_m = max(triton.cdiv(C, bm), min(64, triton.cdiv(K, max(1, N) * bm) * 2))
     sm_scale_log2 = (1.0 / math.sqrt(hd)) * _LOG2E
     didx = dev_idx(q.device)
@@ -1388,7 +1412,7 @@ def _coda_sdpa_bwd_op(
     if need_kv and dkv.stride(-1) != 1:
         dkv = torch.empty((B, g, T, 2 * hd), dtype=kv.dtype, device=kv.device)
     use_bf16 = q.dtype == torch.bfloat16
-    bm, bn, bd, warps, stages = _tile_cfg(C, hd, use_bf16)
+    bm, bn, bd, warps, stages = _coda_dq_tile_cfg(C, hd, use_bf16, K)
     n_tiles_m = max(triton.cdiv(C, bm), min(64, triton.cdiv(K, max(1, N) * bm) * 2))
     sm_scale = 1.0 / math.sqrt(hd)
     sm_scale_log2 = sm_scale * _LOG2E
@@ -1414,19 +1438,18 @@ def _coda_sdpa_bwd_op(
     else:
         delta = (go.to(torch.float32) * out.to(torch.float32)).sum(dim=-1).contiguous()
     if need_kv:
-        bm_k = 32 if (C >= 32 and bd <= 64) else 16
-        bn_k = 64 if (use_bf16 and C >= 64 and bd <= 64) else (32 if C >= 32 else 16)
+        bm_k, bn_k, bd_k, w_k, st_k = _dkv_tile_cfg(C, hd, use_bf16)
         al_dkv = ((q.data_ptr() | kv.data_ptr() | go.data_ptr() | lse.data_ptr() | delta.data_ptr() | at.data_ptr() | bounds.data_ptr() | dkv.data_ptr()) & 15) == 0
         st_dkv = (n, q.stride(0), q.stride(1), kv.stride(0), kv.stride(1), kv.stride(2),
                   go.stride(0), go.stride(1), lse.stride(0), lse.stride(1),
                   dkv.stride(0), dkv.stride(1), dkv.stride(2))
         run_ck(
             ("csd_dkv", didx, q.dtype, kv.dtype, go.dtype, at.dtype, bounds.dtype, dkv.dtype,
-             al_dkv, s_sig(*st_dkv), C, hd, h // g, bm_k, bn_k, bd, use_bf16, warps, stages),
+             al_dkv, s_sig(*st_dkv), C, hd, h // g, bm_k, bn_k, bd_k, use_bf16, w_k, st_k),
             _coda_sdpa_bwd_dkv_kernel, g, triton.cdiv(C, bn_k), N, stream,
             (q, kv, go, lse, delta, at, bounds, dkv, *st_dkv, sm_scale, sm_scale_log2),
-            dict(C=C, HD=hd, G_MUL=h // g, BLOCK_M=bm_k, BLOCK_N=bn_k, BLOCK_D=bd,
-                 USE_BF16=use_bf16, num_warps=warps, num_stages=stages),
+            dict(C=C, HD=hd, G_MUL=h // g, BLOCK_M=bm_k, BLOCK_N=bn_k, BLOCK_D=bd_k,
+                 USE_BF16=use_bf16, num_warps=w_k, num_stages=st_k),
         )
     return dq, dkv_own, dkv
 

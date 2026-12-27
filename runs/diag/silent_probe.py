@@ -4,9 +4,9 @@ Draws a deterministic set of conversations from `slm.data.fixed_convs` and score
   1. Normal (spoken thoughts enabled): 1p, gated (avg_p, >1p%, >8p%, max_p), and forced 8p.
   2. Silent (spoken thoughts muted by setting `says.bias -= 100`, so `reread` and `repoint` feed zero and all
      multi-pass work must stay in the loop's hidden state): 1p, gated (avg_p, >1p%, >8p%, max_p), forced 4p,
-     forced 8p, and (if `silent_on > 0`) forced 8+silent_on passes.
+     and forced 8p passes.
 
-This directly measures whether U2 (`step_drop` + `whole_drop` + `self_feed` + `silent_on`) and U4b (`anchor`)
+This directly measures whether U2 (`step_drop` + `whole_drop` + `self_feed`) and U4b (`anchor`)
 teach genuine silent multi-pass computation rather than relying solely on teacher-forced spoken thoughts.
 
 Usage:
@@ -87,7 +87,7 @@ def main():
         finally:
             T.REACH = old_reach
         conv, _, _ = as_tensor(convs, 1024, model.c.chunk)
-        print(f"=== {'/'.join(ckpt.split('/')[-2:])} ({model.n_params():,}, anchor={model.c.anchor}, silent_on={model.c.silent_on}) | {a.n} convs ===")
+        print(f"=== {'/'.join(ckpt.split('/')[-2:])} ({model.n_params():,}, anchor={model.c.anchor}, lanes={model.c.lanes}) | {a.n} convs ===")
 
         for label, mute, modes in (
             ("NORMAL (thoughts enabled)", False, ["1p", "gated", "8p"]),

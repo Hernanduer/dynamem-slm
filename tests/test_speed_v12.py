@@ -22,7 +22,7 @@ def _v12_cfg(**over):
     kw = dict(
         vocab=64, d=64, n_head=4, kv_heads=2, mlp=128, n_pre=2, n_loop=2, chunk=8,
         max_loops=4, cap=12, dk=32, dv=32, expand=128, active=8,
-        near=True, coda=1, feed=True, slots=2, point=16, ahead=True, nowhere=True,
+        coda=1, feed=True, slots=2, point=16, ahead=True, nowhere=True,
         point_mid=True, point_ctx=True, point_pos=True, point_pos_cap=4.0, point_span=True,
         aim_mlp=64, qk_norm=True, v_res=True, pre_canon=True, anchor=True,
         lanes=5, lane_k=2, pass_attn=8, step_gate=16, step_gate_dx=True,
@@ -261,7 +261,6 @@ def test_phist_mask_zero_offset_and_distinct_coda_eval():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_cuda_triton_kernels_and_step_parity():
     import slm.layers as layers_mod
-    from slm.mhc_kernel import mhc_write_fused
     from slm.span_kernel import shared as span_shared, span_pent_read_shared
 
     dev = torch.device("cuda")
@@ -293,36 +292,7 @@ def test_cuda_triton_kernels_and_step_parity():
     sum((a * w).sum() for a, w in zip((r0, r1, rm, rl, rr), ws)).backward()
     assert (place1.grad - place2.grad).abs().max().item() < 1e-4
 
-    # 2. mhc_write_fused (k=4 and k=0, on=None and masked)
-    N, S, dm = 37, 7, 192
-    for lane_k in (4, 0):
-        for use_on in (False, True):
-            raw1 = torch.randn(N, S + S * S, device=dev, dtype=torch.float32, requires_grad=True)
-            del1 = torch.randn(N, dm, device=dev, dtype=torch.float32, requires_grad=True)
-            s1 = torch.randn(N, S, dm, device=dev, dtype=torch.float32, requires_grad=True)
-            mo1 = torch.randn(S, dm, device=dev, dtype=torch.float32, requires_grad=True)
-            on = (torch.rand(N, device=dev) > 0.4) if use_on else None
-            out1 = mhc_write_fused(raw1, del1, s1, mo1, lane_k, on)
-
-            raw2, del2, s2, mo2 = [t_.detach().clone().requires_grad_(True) for t_ in (raw1, del1, s1, mo1)]
-            rw = raw2[:, :S]
-            gw = torch.sigmoid(rw)
-            if 0 < lane_k < S:
-                tie = torch.arange(S, device=dev)[None, :] < torch.arange(S, device=dev)[:, None]
-                rk = ((rw[:, None, :] > rw[:, :, None]) | ((rw[:, None, :] == rw[:, :, None]) & tie)).sum(-1)
-                p = torch.softmax(rw, -1)
-                gw = gw * ((rk < lane_k).float() + (p - p.detach()))
-            M = SLM._sinkhorn(raw2[:, S:].unflatten(-1, (S, S)))
-            out2 = (1.0 - gw)[:, :, None] * torch.bmm(M, s2) + gw[:, :, None] * (del2[:, None, :] * mo2)
-            if on is not None:
-                out2 = torch.where(on[:, None, None], out2, s2)
-            assert (out1 - out2).abs().max().item() < 1e-5
-            g = torch.randn_like(out1)
-            (out1 * g).sum().backward(); (out2 * g).sum().backward()
-            for a, b_ in ((raw1.grad, raw2.grad), (del1.grad, del2.grad), (s1.grad, s2.grad), (mo1.grad, mo2.grad)):
-                assert (a - b_).abs().max().item() < 1e-4
-
-    # 3. Full SLM.step() on CUDA with Triton step_kernel (layers + model) vs PyTorch fallback (fp32)
+    # 2. Full SLM.step() on CUDA with Triton step_kernel (layers + model) vs PyTorch fallback (fp32)
     # CRITICAL: initialize EVERY per-lane/per-head/per-dim weight with non-constant random values
     # (never `.fill_(c)`!) so lane/head/dim indexing bugs like `(S, D)` vs `(D,)` are always caught!
     import slm.model as model_mod
@@ -349,17 +319,15 @@ def test_cuda_triton_kernels_and_step_parity():
         st_triton = m.init_state(4, dev)
         out_triton = torch.stack([m.step(idx[:, p], st_triton, thr=thr_s) for p in range(20)], 1)
 
-        orig_sk, orig_msk, orig_mk = layers_mod._step_kernels, model_mod._step_kernels, model_mod._mhc_kernels
+        orig_sk, orig_msk = layers_mod._step_kernels, model_mod._step_kernels
         layers_mod._step_kernels = lambda: None
         model_mod._step_kernels = lambda: None
-        model_mod._mhc_kernels = lambda: None
         try:
             st_ref = m.init_state(4, dev)
             out_ref = torch.stack([m.step(idx[:, p], st_ref, thr=thr_s) for p in range(20)], 1)
         finally:
             layers_mod._step_kernels = orig_sk
             model_mod._step_kernels = orig_msk
-            model_mod._mhc_kernels = orig_mk
         assert int(st_triton["passes"]) == int(st_ref["passes"]), f"{mode_s}: pass count mismatch"
         diff_s = (out_triton - out_ref).abs().max().item()
         assert diff_s < 1e-4, f"{mode_s}: CUDA step_kernel vs fallback max_diff={diff_s:.3e}"

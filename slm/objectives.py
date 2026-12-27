@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _grad_ckpt
 
 from .head import HEAD, _Head
-from .layers import block_mask_2chunk, wide
+from .layers import block_mask_2chunk, varlen_mask_2chunk, wide
 from .tok import PAD
 
 
@@ -244,12 +244,20 @@ def said(model, coda, hs, rows, slot, step, stop, ran, cis, bare, late, lstep, l
                         out, kvs = model.quick_coda_kv_doc(held, cis, bm_doc) if use_qck else model._coda_kv(held, cis, bm=bm_doc)
                 elif do_ck:
                     use_qck = model.quick_coda_kv_ckpt is not None
-                    bm_c = block_mask_2chunk(held.shape[1], model.c.chunk, held.device) if use_qck else None
-                    out, kvs = model.quick_coda_kv_ckpt(held, cis, bm_c) if use_qck else model._coda_kv_ckpt(held, cis)
+                    bm_c = varlen_mask_2chunk(held.shape[0], held.shape[1], model.c.chunk, held.device) if use_qck else None
+                    if use_qck:
+                        cfn = (model.quick_coda_kv_ckpt_vl or model.quick_coda_kv_ckpt) if bm_c is not None else model.quick_coda_kv_ckpt
+                        out, kvs = cfn(held, cis, bm_c) if bm_c is not None else cfn(held, cis)
+                    else:
+                        out, kvs = model._coda_kv_ckpt(held, cis)
                 else:
                     use_qck = quick and model.quick_coda_kv is not None
-                    bm_c = block_mask_2chunk(held.shape[1], model.c.chunk, held.device) if use_qck else None
-                    out, kvs = model.quick_coda_kv(held, cis, bm_c) if use_qck else model._coda_kv(held, cis)
+                    bm_c = varlen_mask_2chunk(held.shape[0], held.shape[1], model.c.chunk, held.device) if use_qck else None
+                    if use_qck:
+                        cfn = (model.quick_coda_kv_vl or model.quick_coda_kv) if bm_c is not None else model.quick_coda_kv
+                        out, kvs = cfn(held, cis, bm_c) if bm_c is not None else cfn(held, cis)
+                    else:
+                        out, kvs = model._coda_kv(held, cis)
             with torch.set_grad_enabled(quick and bool(n[2])):
                 out = model.norm(out).to(hs.dtype).flatten(0, 1)  # (B * T, d)
     elif n[0] + n[1]:  # (no row's pass is the one its token is held at, which is rare: the keys|values alone, the last block not run)
@@ -293,15 +301,14 @@ def _ponder(logits, cost, ran, weight):
 
 
 def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm, sheets, spent, idle, points, point_rows, keyed, bare, rest,
-              delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=None, nf=0, u1_rand=None, u1_score=None, u1_gdrop=None,
+              delta, regret, calm_cost, halt_weight, says_weight, slot_weight, point_weight, write_cost, block, drop=None, u1_rand=None, u1_score=None, u1_gdrop=None,
               task_ls=0.0, point_ls=0.0, task_zloss=0.0, no_says=None, retro_spent=None, retro_write_cost=0.0, retro_write_target=0.08,
               aux_sample=1.0, sparse_coda=False):
     """The loss of a training batch and its statistics, from what the pass gave (`run`, a `Passes`), the batch's targets
     (`targets`; `cis`: the rotary table the pass had) and `SLM.loss`'s settings, each term as `SLM.loss` describes it.
     spent: every write gate's sum, of the sets and of the pass; idle: weights that only parts not run here use (a gradient
     of zero for each); bare: nothing in the batch is read back (`fed_rows` empty).
-    drop (B, steps, T) bool or None: passes withheld by U2(a) step_drop / whole_drop (scored on nothing, says not asked).
-    nf: number of chain rows at the front of `late` (rows from `nf` on are U2(c) silent passes)."""
+    drop (B, steps, T) bool or None: passes withheld by U2(a) step_drop / whole_drop (scored on nothing, says not asked)."""
     c, dev = model.c, idx.device
     opened = c.top > c.max_loops
     h, stop, ran, coda, late = run.h, run.stop, run.ran, run.coda, run.late
@@ -323,8 +330,6 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
     used = (ran & (w > 0)) | (explore & real)  # (R, B, T): where the loss looks
     token = ran.to(w.dtype) * ~steps           # ... and the passes that say the token itself, which share one weight
     count = token.sum(0)
-    if late is not None and len(late[0]) > nf:  # U2(c): silent passes past R share the token's weight with the passes before
-        count = count.index_put((late[0][nf:], late[1][nf:]), late[4][:, nf:].sum(0).to(count.dtype), accumulate=True)
     coef = torch.where(steps, 1.0, token / count.clamp(min=1)) * w / w_denom  # d tok / d (that pass's loss there)
     if c.pass0_full and calm is not None and (rest or c.pass0_full > 1):  # U1-H: pass 0 keeps full weight on calm tokens
         keep0 = calm & real & (w > 0) & ~steps.any(0) & ~explore
@@ -365,8 +370,6 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
         after = lambda g: F.pad(g[lb, R:, :, lt], (0, 0, 0, max(0, S - (g.shape[1] - R))), value=-1)[:, :S].transpose(0, 1)
         lstep, lw = after(given), w[lb, lt]
         lcoef = lran * lw / w_denom
-        if K > nf:  # U2(c): silent rows share their token's one weight
-            lcoef = torch.where(torch.arange(K, device=dev) >= nf, lcoef / count[lb, lt].clamp(min=1), lcoef)
         if drop is not None:
             llost = after(drop[:, :, None].to(torch.int8))[..., 0] == 1
             lcoef = lcoef * ~llost
@@ -728,7 +731,5 @@ def objective(model, run, idx, weight, cis, explore, at, given, aim, once, calm,
     return (tok + halt_weight * halt + says_weight * says + write_cost * write + retro_pen,
             {"tok": tok.detach(), "halt": halt.detach(), "says": says.detach(), "write": write.detach(),
              **({"retro_write": retro_write.detach()} if retro_write is not None else {}),
-             **({"silent": model.silent_seen[0], "silent_pushed": model.silent_seen[1], "silent_run": model.silent_seen[2]}
-                if model.silent_seen is not None else {}),
              **({"u1_ent": model.u1_seen[0], "u1_rand": model.u1_seen[1], "u1_open": model.u1_seen[2]}
                 if model.u1_seen is not None else {})})

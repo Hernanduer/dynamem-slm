@@ -55,7 +55,6 @@ def _flagship_cfg(n_loop=3, point_vis=True, words=16384):
         nowhere=True,
         chunk=256,
         dv=128,
-        near=True,
         anchor=True,
         lanes=8,
         lane_k=4,
@@ -84,7 +83,6 @@ def _flagship_cfg(n_loop=3, point_vis=True, words=16384):
         aim_mlp=64,
         point_pos=True,
         point_pos_cap=1.5,
-        point_rope=0,
         point_span=True,
         point_span_mono=True,
         point_vis=point_vis,
@@ -117,7 +115,6 @@ def _tiny_cfg(n_loop=3, point_vis=True, chunk=16, max_loops=3, cap=8):
         dv=32,
         expand=64,
         active=8,
-        no_m=True,
         after_spot=True,
         qk_norm=True,
         fed_once=True,
@@ -128,7 +125,6 @@ def _tiny_cfg(n_loop=3, point_vis=True, chunk=16, max_loops=3, cap=8):
         point=16,
         ahead=True,
         nowhere=True,
-        near=True,
         anchor=True,
         lanes=4,
         lane_k=2,
@@ -176,8 +172,8 @@ def _enable_rich_weights(m, seed=7):
 def test_weight_counts_and_muon_partition():
     m_base = SLM(_flagship_cfg(n_loop=2, point_vis=False))
     m_v23 = SLM(_flagship_cfg(n_loop=3, point_vis=True))
-    assert m_base.n_params() == 2_568_325, m_base.n_params()
-    assert m_v23.n_params() == 3_062_225, m_v23.n_params()
+    assert m_base.n_params() == 2_558_868, m_base.n_params()
+    assert m_v23.n_params() == 3_052_768, m_v23.n_params()
 
     loop2_n = sum(p.numel() for n, p in m_v23.named_parameters() if n.startswith("loop.2."))
     vis_n = sum(p.numel() for n, p in m_v23.named_parameters() if n.startswith("aim_vis."))
@@ -222,7 +218,7 @@ def test_loop3_blocks_rows_frozen_kv_fp64_parity():
     v0 = torch.randn(B, m.c.kv_heads, T, m.c.hd, dtype=torch.float64)
     on0 = torch.ones(B, T, 1, dtype=torch.bool)
     lift0 = m.passes[0].double()
-    y0, _, _, _, mid0, kv_mid0 = m.think(x, lift0, on0, cis, v0=v0)
+    y0, mid0, kv_mid0 = m.loop_blocks(x + lift0, on0, cis, v0=v0)
     assert len(mid0) == 2 and len(kv_mid0) == 2
 
     # Pass 1: subset of tokens still active; compare dense `blocks` vs `blocks_rows(..., kv_mid=kv_mid0)`
@@ -463,7 +459,6 @@ def test_res26_simple_hc_loopback_point_vis_parity():
     """Verify `SimpleHC + Loopback H=4` (`res26`) + `point_vis=True (cap=1.0)` exact weight count,
     fp64 `forward/beyond == step` parity, and RLVR `PickTF == replay` parity."""
     c_r6 = _flagship_cfg(n_loop=3, point_vis=False)
-    c_r6.simple_hc = True
     c_r6.loopback = True
     c_r6.pass_attn_heads = 4
     c_v25 = copy.deepcopy(c_r6)
@@ -476,7 +471,6 @@ def test_res26_simple_hc_loopback_point_vis_parity():
     assert m_v25.n_params() - m_r6.n_params() == 772
 
     cfg = _tiny_cfg(n_loop=3, point_vis=True, chunk=16, max_loops=3, cap=8)
-    cfg.simple_hc = True
     cfg.loopback = True
     cfg.pass_attn_heads = 4
     cfg.point_vis_cap = 1.0

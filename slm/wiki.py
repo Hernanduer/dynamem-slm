@@ -518,6 +518,26 @@ class LocalWikiIndex:
                 return dict(rows[0])
         except sqlite3.OperationalError:
             pass
+        # 3b) M24-15 suffix-strip fallback (`nile_river` -> `nile`, `penicillin_notes` -> `penicillin`, `sahara_desert` -> `sahara`)
+        # Only fires AFTER exact slug + exact dict + full FTS5 all-token match miss!
+        _STRIP_SFX = (
+            "_notes", "_facts", "_info", "_summary", "_article", "_bio", "_page", "_history",
+            "_guide", "_details", "_overview", "_river", "_desert", "_planet", "_mountain",
+            "_island", "_city", "_country", "_ocean", "_continent", "_element", "_star", "_mission",
+        )
+        for sfx in _STRIP_SFX:
+            if sl.endswith(sfx) and len(sl) - len(sfx) >= 3:
+                stem_sl = sl[:-len(sfx)].rstrip("_")
+                if stem_sl and stem_sl not in _LOAD_STOPWORDS:
+                    row = con.execute(
+                        "SELECT slug, title, source, brief, lead, res_lead, body, body_len FROM articles WHERE slug = ?",
+                        (stem_sl,),
+                    ).fetchone()
+                    if row is not None:
+                        return dict(row)
+                    hit_d = self._lookup_dict(con, stem_sl)
+                    if hit_d is not None:
+                        return hit_d
         return None
 
     def sample_dict_pool(self, max_items=25000):

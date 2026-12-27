@@ -51,7 +51,7 @@ def test_a_new_model_has_the_split_table_and_swap_training():
             word_table(old=had, **bad)
     with pytest.raises(AssertionError):
         word_table(old=before, id_scale=1.0)
-    built = dict(n_pre=2, dk=168, no_m=True, after_spot=True, qk_norm=True, fed_once=True, small_emb=True, expand=4096, words=len(WORDS), in_proj=True, head=32, kv_heads=2, mlp=408, max_loops=STEPS + 1, cap=100,
+    built = dict(n_pre=2, dk=168, after_spot=True, qk_norm=True, fed_once=True, small_emb=True, expand=4096, words=len(WORDS), in_proj=True, head=32, kv_heads=2, mlp=408, max_loops=STEPS + 1, cap=100,
                  slots=SLOTS, feed=True, point=32, ahead=True, nowhere=True)
     new, old = SLM(Config(**built, **SPLIT)), SLM(Config(**built))
     assert old.n_params() == 1_004_127 and new.n_params() == 1_013_855 == 1_004_127 + VOCAB * 16 + 2 * 16 * 168

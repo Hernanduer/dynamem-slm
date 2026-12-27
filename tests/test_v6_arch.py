@@ -21,9 +21,9 @@ def _tiny_cfg(**kw):
         d=32, n_head=4, kv_heads=2, head=8, mlp=64, loop_mlp=64, coda_mlp=64,
         n_pre=2, n_loop=2, coda=1, max_loops=3, cap=10, chunk=8,
         dk=16, dv=16, expand=32, active=4, slots=2, feed=True, point=8,
-        ahead=True, nowhere=True, no_m=True, small_emb=True, in_proj=True,
+        ahead=True, nowhere=True, small_emb=True, in_proj=True,
         words=32, dw=16, id_dim=8, qk_norm=True, fed_once=True, mem_gate=True,
-        near=True, relu2=True, anchor=True, lanes=4,
+        relu2=True, anchor=True, lanes=4,
         halt_best=True, halt_delta=True, step_gate=8, step_gate_dx=True,
         attn_gate=True, v_res=True, loop_mid_kv=True, pre_canon=True,
         explore_mode="p2", calm_focus=True, rand_is=8.0, gate_drop=0.5,
@@ -53,22 +53,22 @@ def test_v6_param_counts_and_exact_identity_warmstart():
         calm_focus=True, rand_is=8.0, gate_drop=0.5, point_mid=True,
     )
     m_v5 = SLM(v5_base)
-    assert m_v5.n_params() == 1_420_696
+    assert m_v5.n_params() == 1_418_959
 
-    # xHC lanes=8, lane_k=3: +10,800 over lanes=4, 0 extra for lane_k
+    # SimpleHC lanes=8, lane_k=3: +3,080 over lanes=4, 0 extra for lane_k
     m_l8 = SLM(replace(v5_base, lanes=8, lane_k=0))
     m_xhc = SLM(replace(v5_base, lanes=8, lane_k=3))
-    assert m_l8.n_params() == m_xhc.n_params() == 1_420_696 + 10_800 == 1_431_496
+    assert m_l8.n_params() == m_xhc.n_params() == 1_418_959 + 3_080 == 1_422_039
 
     # Pass-AttnRes R=32: +2*192*32 + 192 = +12,480
     m_ares = SLM(replace(v5_base, pass_attn=32))
-    assert m_ares.n_params() == 1_420_696 + 12_480 == 1_433_176
+    assert m_ares.n_params() == 1_418_959 + 12_480 == 1_431_439
 
     # 2x MLPs + xHC + Pass-AttnRes exact count
     m_2x = SLM(replace(v5_base, mlp=768, loop_mlp=1024, coda_mlp=768))
-    assert m_2x.n_params() == 2_256_280
+    assert m_2x.n_params() == 2_254_543
     m_2x_v6 = SLM(replace(v5_base, mlp=768, loop_mlp=1024, coda_mlp=768, lanes=8, lane_k=3, pass_attn=32))
-    assert m_2x_v6.n_params() == 2_256_280 + 10_800 + 12_480 == 2_279_560
+    assert m_2x_v6.n_params() == 2_254_543 + 3_080 + 12_480 == 2_270_103
 
     # Exact 0.0 identity warm-start from v5 -> Pass-AttnRes
     torch.manual_seed(0)
@@ -153,7 +153,7 @@ def test_v6_all_paths_and_step_prefill_exact_fp64(lanes, lane_k, pass_attn):
     torch.manual_seed(41)
     cfg = _tiny_cfg(lanes=lanes, lane_k=lane_k, pass_attn=pass_attn)
     m = SLM(cfg).double()
-    m.mem.fast_crowd = m.mem.fast_near = True
+    m.mem.fast_crowd = True
     _rand_nonzero(m, seed=53)
     with torch.no_grad():
         m.says.bias.fill_(1.5)

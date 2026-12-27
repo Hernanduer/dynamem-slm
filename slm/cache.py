@@ -163,14 +163,14 @@ class Window:
         carried on (`chat.py`'s /load)."""
         return any(isinstance(kv, list) for kv in st["kv"])
 
-    def __init__(self, st, B, C, D, top, first, loops, device, L=1, sparse_mid=False, kv_half=False, skip_loop=-1):
+    def __init__(self, st, B, C, D, top, first, loops, device, L=1, sparse_mid=False, kv_half=False, regimes=1):
         """st: the state; B: the streams; C: the chunk; D: `max_loops`; top: the most passes a token can take; first, loops:
         the number of the first loop block among the blocks, and how many there are; device: the tokens'. L: the tokens of
         this call a stream, in slots n..n+L-1 of one chunk (`SLM.prefill`'s run: `run`, `kept`, `rest`, `slide`); else one."""
         self.st, self.kv, self.deep = st, st["kv"], st.setdefault("deep", {})
         self.B, self.C, self.D, self.top, self.first, self.loops, self.L = B, C, D, top, first, loops, L
-        self.skip_loop = int(skip_loop)
-        sm = bool(sparse_mid and loops > 1 and self.skip_loop < 0)
+        self.R = max(1, int(regimes))
+        sm = bool(sparse_mid and loops > 1)
         # Preserve compatibility with pre-existing dense loop[1:] states (e.g. loaded from an older `/save` file)
         if sm and first + 1 < len(self.kv) and self.kv[first + 1] is not None and self.kv[first + 1].shape[1] > 1:
             sm = False
@@ -217,8 +217,7 @@ class Window:
         return self.sparse_mid and (self.first < b < self.first + self.loops)
 
     def _deep_bi(self, b):
-        bi = b - self.first
-        return bi - 1 if (self.skip_loop >= 0 and bi > self.skip_loop) else bi
+        return b - self.first
 
     @property
     def attn_mask(self):
@@ -343,11 +342,12 @@ class Window:
                     kv[b][:, r].transpose(1, 2)[some, n_s] = new[:, :, 0].to(kv[b].dtype)
                     return kv[b][:, r], n_s, some, W
                 kdt = kv[b].dtype
+                ts = min(max(D, min(r, self.R - 1)), kv[b].shape[1] - 1)
                 entries = deep.get(r)
                 if entries and len(entries) >= 16 and b == first:
                     _coalesce_entries(entries, has_fend=False)
                 if some is None:
-                    win = kv[b][:, D, :, :W].clone()
+                    win = kv[b][:, ts, :, :W].clone()
                     if entries:
                         bi = self._deep_bi(b)
                         for rows, slots, mine in entries:
@@ -360,7 +360,7 @@ class Window:
                     deep[r][-1][2].append(new[deep[r][-1][0], :, 0].to(kdt))
                     return win, n, None, W
                 n_s = n.index_select(0, some)
-                win = kv[b][:, D, :, :W].index_select(0, some)
+                win = kv[b][:, ts, :, :W].index_select(0, some)
                 if entries:
                     bi = self._deep_bi(b)
                     where = some.new_full((B,), -1).index_copy_(0, some, torch.arange(len(some), device=some.device))
@@ -384,18 +384,19 @@ class Window:
                 kv[b][:, r, :, n].index_copy_(0, some, new[:, :, 0].to(kv[b].dtype))
                 return kv[b][:, r], n, some, W
             kdt = kv[b].dtype
+            ts = min(max(D, min(r, self.R - 1)), kv[b].shape[1] - 1)
             entries = deep.get(r)
             if entries and len(entries) >= 16 and b == first:
                 _coalesce_entries(entries, has_fend=False)
             if some is None:
-                win = kv[b][:, D, :, :W].clone()
+                win = kv[b][:, ts, :, :W].clone()
                 if entries:
                     bi = self._deep_bi(b)
                     for rows, slot, mine in entries:
                         if bi < len(mine):
                             sk.deep_overlay_scatter(win, rows, slot, mine[bi], n, None)
             else:
-                win = kv[b][:, D, :, :W].index_select(0, some)
+                win = kv[b][:, ts, :, :W].index_select(0, some)
                 if entries:
                     bi = self._deep_bi(b)
                     where = some.new_full((B,), -1).index_copy_(0, some, torch.arange(len(some), device=some.device))
@@ -415,8 +416,7 @@ class Window:
         if kv[b] is None:
             is_loop0 = (b == first and self.loops > 0)
             is_loop_mid = (first < b < first + self.loops)
-            is_skipped = (self.skip_loop >= 0 and b == first + self.skip_loop)
-            passes = min(self.top, D + 1) if (is_loop0 or (is_loop_mid and not self.sparse_mid and not is_skipped)) else 1
+            passes = min(self.top, max(D + 1, self.R)) if (is_loop0 or (is_loop_mid and not self.sparse_mid)) else 1
             kv[b] = new.new_zeros(self.B, passes, new.shape[1], 2 * self.C, new.shape[-1], dtype=self._kv_dtype(new))
         return kv[b]
 
@@ -519,8 +519,9 @@ class Window:
                     n_s = n.index_select(0, some)
                     kv[b][:, r].transpose(1, 2)[some, n_s] = new[:, :, 0].to(kdt)
                     return kv[b][:, r, :, :W].index_select(0, some).to(new.dtype)
+                ts = min(max(D, min(r, self.R - 1)), kv[b].shape[1] - 1)
                 if some is None:
-                    win = kv[b][:, D, :, :W].clone().to(new.dtype)
+                    win = kv[b][:, ts, :, :W].clone().to(new.dtype)
                     bi = self._deep_bi(b)
                     for rows, slots, mine in deep.get(r, ()):
                         hit = slots < n[rows]
@@ -533,7 +534,7 @@ class Window:
                         deep.setdefault(r, []).append((r_act, n[r_act].clone(), []))
                     deep[r][-1][2].append(new[deep[r][-1][0], :, 0].to(kdt))
                     return win
-                win = kv[b][:, D, :, :W].index_select(0, some).to(new.dtype)
+                win = kv[b][:, ts, :, :W].index_select(0, some).to(new.dtype)
                 entries = deep.get(r)
                 if entries:
                     bi = self._deep_bi(b)
@@ -560,8 +561,9 @@ class Window:
                     return kv[b][:, r, :, :n + 1].to(new.dtype)
                 kv[b][:, r, :, n].index_copy_(0, some, new[:, :, 0].to(kdt))
                 return kv[b][:, r, :, :n + 1].index_select(0, some).to(new.dtype)
+            ts = min(max(D, min(r, self.R - 1)), kv[b].shape[1] - 1)
             if some is None:
-                win = kv[b][:, D, :, :n + 1].clone().to(new.dtype)  # a pass after the first D: what stopped tokens show it (a copy) ...
+                win = kv[b][:, ts, :, :n + 1].clone().to(new.dtype)  # a pass after the first D: what stopped tokens show it (a copy) ...
                 bi = self._deep_bi(b)
                 for rows, slot, mine in deep.get(r, ()):            # ... the earlier tokens that ran it themselves ...
                     if torch.is_tensor(slot):
@@ -571,7 +573,7 @@ class Window:
                     elif slot < n:
                         win[rows, :, slot] = mine[bi].to(new.dtype)
             else:  # the same for these streams alone: a stream of an earlier token stands at `where` among them, or not at all
-                win = kv[b][:, D, :, :n + 1].index_select(0, some).to(new.dtype)
+                win = kv[b][:, ts, :, :n + 1].index_select(0, some).to(new.dtype)
                 entries = deep.get(r)
                 if entries:
                     bi = self._deep_bi(b)

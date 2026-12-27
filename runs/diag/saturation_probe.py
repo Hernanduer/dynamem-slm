@@ -73,6 +73,12 @@ def classify_param(name):
         return "io.out" if (".proj_out." in name or ".scale_out" in name) else "io.in"
     if name.startswith(("word.", "says.", "out_fc.", "emb_out.")) or name == "emb_bias":
         return "io.out"
+    if name.startswith("loop_extra."):
+        if ".sg." in name:
+            return "loop_ctrl"
+        if any(k in name for k in (".fc.", ".out.", ".moe.")):
+            return "loop.mlp"
+        return "loop.attn"
     for blk in ("pre", "loop", "coda"):
         if name.startswith(f"{blk}."):
             if ".sg." in name:
@@ -140,8 +146,12 @@ def matrix_spectral_stats(t, center=False):
 
 def iter_attn_slices(model):
     """Yield `(key, weight_tensor, grad_or_none)` for each block group's Q, K, V, and O projections."""
-    for grp in ("pre", "loop", "coda"):
-        seq = getattr(model, grp, None)
+    seqs = [(grp, getattr(model, grp, None)) for grp in ("pre", "loop", "coda")]
+    loop_extra = getattr(model, "loop_extra", None)
+    if loop_extra is not None:
+        for ri, rseq in enumerate(loop_extra):
+            seqs.append((f"loop.r{ri + 1}", rseq))
+    for grp, seq in seqs:
         if seq is None:
             continue
         for blk in seq:
@@ -211,10 +221,15 @@ def analyze_weights(model):
             qkv_groups[kname]["mats"].append(st)
     attn_qkv = {k: _summarize(qkv_groups[k]) for k in qkv_order}
 
-    # Per-expert MoE weight spectral breakdown (shared + each routed expert e=0..E-1)
+    # Per-expert MoE weight spectral breakdown (once per physical owner; tied extra regimes record tied_to + router_bias)
     moe_weights = {}
-    for grp in ("pre", "loop", "coda"):
-        seq = getattr(model, grp, None)
+    owner_name_by_id = {}
+    moe_seqs = [(grp, getattr(model, grp, None)) for grp in ("pre", "loop", "coda")]
+    loop_extra = getattr(model, "loop_extra", None)
+    if loop_extra is not None:
+        for ri, rseq in enumerate(loop_extra):
+            moe_seqs.append((f"loop.r{ri + 1}", rseq))
+    for grp, seq in moe_seqs:
         if seq is None:
             continue
         for bi, blk in enumerate(seq):
@@ -222,6 +237,26 @@ def analyze_weights(model):
             if moe is None:
                 continue
             bname = f"{grp}.{bi}"
+            is_tied = getattr(moe, "_tied_src", None) is not None
+            if is_tied:
+                owner = moe._src()
+                moe_weights[bname] = {
+                    "tied_to": owner_name_by_id.get(id(owner), f"loop.{bi}"),
+                    "n_experts": moe.n_experts,
+                    "top_k": moe.top_k,
+                    "expert_dim": moe.expert_dim,
+                    "shared_dim": moe.shared_dim,
+                    "shared": None,
+                    "experts": [
+                        {
+                            "e": e,
+                            "router_bias": round(float(moe.router_bias[e].detach().cpu()), 4),
+                        }
+                        for e in range(moe.n_experts)
+                    ],
+                }
+                continue
+            owner_name_by_id[id(moe)] = bname
             sh_info = None
             if getattr(moe, "sh_fc", None) is not None and getattr(moe, "sh_out", None) is not None:
                 sfc = matrix_spectral_stats(moe.sh_fc.weight)
@@ -343,8 +378,20 @@ def analyze_activations(model, dev, prose_idx, reason_idx):
                 st = moe_stats.get(bname)
                 if st is None:
                     st = {
+                        "n_experts": E,
+                        "top_k": K,
                         "total_slots": 0,
+                        "total_tokens": 0,
+                        "n_all_calls": 0,
+                        "dead_tw_tokens": 0,
+                        "xn_norm_sum": 0.0,
+                        "xn_norm_max": 0.0,
+                        "lg_min_sum": 0.0,
+                        "lg_max_sum": 0.0,
+                        "lg_max_tok_min": float("inf"),
                         "counts": [0] * E,
+                        "call_imbs": [],
+                        "call_sat": [],
                         "fired_per_unit": [torch.zeros(moe_mod.expert_dim, dtype=torch.long, device=x2.device) for _ in range(E)],
                         "act_samples": [[] for _ in range(E)],
                         "sh_count": 0,
@@ -353,9 +400,39 @@ def analyze_activations(model, dev, prose_idx, reason_idx):
                     }
                     moe_stats[bname] = st
                 xf = x2.to(moe_mod.w_fc.dtype)
-                sc = torch.sigmoid(moe_mod.router(xf)[:, :E].float()) + moe_mod.router_bias
-                top_idx = sc.topk(K, dim=-1).indices  # (N, K)
+                lg = moe_mod.router(xf)[:, :E].float()
+                if getattr(moe_mod, "center_logits", False):
+                    lg = lg - lg.mean(dim=-1, keepdim=True)
+                raw_sc = torch.sigmoid(lg)
+                sc = raw_sc + moe_mod.router_bias
+                if K == 2 and E <= 16:
+                    i0 = sc.argmax(dim=-1, keepdim=True)
+                    i1 = sc.scatter(-1, i0, float("-inf")).argmax(dim=-1, keepdim=True)
+                    top_idx = torch.cat((i0, i1), dim=-1)  # matches MoEMLP two-argmax tie-breaking
+                else:
+                    top_idx = sc.topk(K, dim=-1).indices  # (N, K)
+                tw_sum = raw_sc.gather(-1, top_idx).sum(dim=-1)
+                n_dead_tw = int((tw_sum < 1e-6).sum().item())
+                xn_norms = xf.float().norm(dim=-1)
+                xn_norm = float(xn_norms.mean().item())
+                xn_max = float(xn_norms.max().item())
+                lg_min = float(lg.min(dim=-1).values.mean().item())
+                lg_max_tok = lg.max(dim=-1).values
+                lg_max = float(lg_max_tok.mean().item())
+                lg_max_min = float(lg_max_tok.min().item())
                 st["total_slots"] += N * K
+                st["total_tokens"] += N
+                st["n_all_calls"] += 1
+                st["dead_tw_tokens"] += n_dead_tw
+                st["xn_norm_sum"] += xn_norm * N
+                if xn_max > st["xn_norm_max"]:
+                    st["xn_norm_max"] = xn_max
+                st["lg_min_sum"] += lg_min * N
+                st["lg_max_sum"] += lg_max * N
+                if lg_max_min < st["lg_max_tok_min"]:
+                    st["lg_max_tok_min"] = lg_max_min
+                if N >= 4:
+                    st["call_sat"].append((100.0 * n_dead_tw / N, xn_norm, lg_min, lg_max, N))
                 if moe_mod.sh_fc is not None:
                     sh_pre = moe_mod.sh_fc(xf)
                     st["sh_count"] += N
@@ -364,9 +441,11 @@ def analyze_activations(model, dev, prose_idx, reason_idx):
                     if len(st["sh_samples"]) < 8:
                         sub = sh_y if sh_y.shape[0] <= 256 else sh_y[::max(1, sh_y.shape[0] // 256)][:256]
                         st["sh_samples"].append(sub.float().cpu())
+                call_counts = []
                 for e in range(E):
                     tok_e = (top_idx == e).any(dim=-1).nonzero(as_tuple=True)[0]
                     ne = int(tok_e.numel())
+                    call_counts.append(ne)
                     if ne == 0:
                         continue
                     xe = xf.index_select(0, tok_e)
@@ -377,6 +456,9 @@ def analyze_activations(model, dev, prose_idx, reason_idx):
                         ye = moe_mod.act(pre_e) @ moe_mod.w_out[e]
                         sub = ye if ne <= 256 else ye[::max(1, ne // 256)][:256]
                         st["act_samples"][e].append(sub.float().cpu())
+                if N >= 32 and E > 0:
+                    call_imb = max(call_counts) / max((N * K) / float(E), 1e-9)
+                    st["call_imbs"].append((call_imb, N))
             return _hook
 
         def _make_blk_hook(bname):
@@ -389,18 +471,22 @@ def analyze_activations(model, dev, prose_idx, reason_idx):
                 act_samples[bname].append(flat.float().cpu())
             return _hook
 
-        for grp in ("pre", "loop", "coda"):
-            seq = getattr(model, grp, None)
+        act_seqs = [(grp, getattr(model, grp, None)) for grp in ("pre", "loop", "coda")]
+        loop_extra = getattr(model, "loop_extra", None)
+        if loop_extra is not None:
+            for ri, rseq in enumerate(loop_extra):
+                act_seqs.append((f"loop.r{ri + 1}", rseq))
+        moe_bnames = []
+        for grp, seq in act_seqs:
             if seq is None:
                 continue
             for bi, blk in enumerate(seq):
                 bname = f"{grp}.{bi}"
-                if getattr(blk, "fc", None) is not None:
-                    hooks.append(blk.fc.register_forward_hook(_make_fc_hook(bname)))
-                elif getattr(blk, "moe", None) is not None:
-                    if getattr(blk.moe, "sh_fc", None) is not None:
-                        hooks.append(blk.moe.sh_fc.register_forward_hook(_make_fc_hook(bname)))
+                if getattr(blk, "moe", None) is not None:
+                    moe_bnames.append(bname)
                     hooks.append(blk.moe.register_forward_hook(_make_moe_hook(bname, blk.moe)))
+                elif getattr(blk, "_tied_ffn_src", None) is None and getattr(blk, "fc", None) is not None:
+                    hooks.append(blk.fc.register_forward_hook(_make_fc_hook(bname)))
                 hooks.append(blk.register_forward_hook(_make_blk_hook(bname)))
 
         try:
@@ -431,11 +517,38 @@ def analyze_activations(model, dev, prose_idx, reason_idx):
                 "act_erank_pct": round(er_pct, 1),
                 "calls": st["calls"],
             }
+        # Populate per-regime shared-FFN utilization for MoE blocks directly from isolated per-regime moe_stats
+        for bname in moe_bnames:
+            st = moe_stats.get(bname)
+            if st is None or st["sh_fired"] is None or st["sh_count"] <= 0:
+                continue
+            srate = st["sh_fired"].float().cpu() / st["sh_count"]
+            acts = torch.cat(act_samples[bname], dim=0) if act_samples[bname] else None
+            dom_out[bname] = {
+                "width": int(srate.numel()),
+                "dead_pct": round(float((srate < 0.005).float().mean() * 100.0), 2),
+                "active_pct": round(float(srate.mean() * 100.0), 1),
+                "hyper_pct": round(float((srate > 0.50).float().mean() * 100.0), 1),
+                "act_erank_pct": round(activation_erank_pct(acts) if acts is not None else 0.0, 1),
+                "calls": st["n_all_calls"],
+            }
         results[domain] = dom_out
 
-        if moe_stats:
+        if moe_bnames:
             dom_moe = {}
-            for bname, st in moe_stats.items():
+            for bname in moe_bnames:
+                st = moe_stats.get(bname)
+                if st is None or st["total_tokens"] == 0:
+                    dom_moe[bname] = {
+                        "observed": False,
+                        "total_tokens": 0,
+                        "n_all_calls": 0,
+                        "n_calls": 0,
+                        "shared": None,
+                        "experts": None,
+                        "routing": None,
+                    }
+                    continue
                 tot_s = max(st["total_slots"], 1)
                 sh_info = None
                 if st["sh_fired"] is not None and st["sh_count"] > 0:
@@ -467,7 +580,87 @@ def analyze_activations(model, dev, prose_idx, reason_idx):
                         "hyper_pct": round(hyp_e, 1),
                         "act_erank_pct": round(er_e, 1),
                     })
-                dom_moe[bname] = {"shared": sh_info, "experts": exps}
+                E_b = max(len(st["counts"]), 1)
+                K_b = max(int(st.get("top_k", 1)), 1)
+                mean_c = tot_s / float(E_b)
+                probs = [cnt / float(tot_s) for cnt in st["counts"]]
+                load_pcts = [100.0 * p for p in probs]
+                max_imb = max(st["counts"]) / max(mean_c, 1e-9)
+                min_imb = min(st["counts"]) / max(mean_c, 1e-9)
+                hot_e = max(range(E_b), key=lambda e_i: st["counts"][e_i])
+                mean_p = 1.0 / E_b
+                cv = math.sqrt(sum((p - mean_p) ** 2 for p in probs) / E_b) / mean_p
+                ent = -sum(p * math.log(p) for p in probs if p > 1e-18)
+                eff_experts = math.exp(ent) if st["total_slots"] > 0 else 0.0
+                dead_experts = sum(1 for lp in load_pcts if lp < 1.0)
+                if st["call_imbs"]:
+                    peak_call_imb, peak_call_n = max(st["call_imbs"], key=lambda x: x[0])
+                    imbs_s = sorted(x[0] for x in st["call_imbs"])
+                    median_call_imb = round(imbs_s[len(imbs_s) // 2], 2)
+                    p90_call_imb = round(imbs_s[min(len(imbs_s) - 1, int(0.9 * len(imbs_s)))], 2)
+                else:
+                    peak_call_imb, peak_call_n = max_imb, 0
+                    median_call_imb = None
+                    p90_call_imb = None
+                tot_tok = max(st["total_tokens"], 1)
+                dead_tw_pct = 100.0 * st["dead_tw_tokens"] / tot_tok
+                xn_norm_mean = st["xn_norm_sum"] / tot_tok
+                lg_min_mean = st["lg_min_sum"] / tot_tok
+                lg_max_mean = st["lg_max_sum"] / tot_tok
+                if st["call_sat"]:
+                    peak_dead_tw_pct, _, _, _, peak_dead_tw_n = max(st["call_sat"], key=lambda x: (x[0], x[4]))
+                    peak_xn_norm = max(x[1] for x in st["call_sat"])
+                    worst_lg_min = min(x[2] for x in st["call_sat"])
+                    worst_lg_max = min(x[3] for x in st["call_sat"])
+                else:
+                    peak_dead_tw_pct, peak_dead_tw_n = dead_tw_pct, 0
+                    peak_xn_norm = xn_norm_mean
+                    worst_lg_min = lg_min_mean
+                    worst_lg_max = lg_max_mean
+                tok_max_xn = st["xn_norm_max"]
+                tok_min_lg_max = st["lg_max_tok_min"] if math.isfinite(st["lg_max_tok_min"]) else lg_max_mean
+                routing = {
+                    "n_experts": E_b,
+                    "top_k": K_b,
+                    "total_tokens": int(st["total_tokens"]),
+                    "max_possible_imb": round(float(E_b) / K_b, 2),
+                    "uniform_load_pct": round(100.0 / E_b, 2),
+                    "max_imb": round(max_imb, 2),
+                    "min_imb": round(min_imb, 2),
+                    "max_load_pct": round(max(load_pcts), 1),
+                    "min_load_pct": round(min(load_pcts), 1),
+                    "cv": round(cv, 3),
+                    "eff_experts": round(eff_experts, 2),
+                    "eff_pct": round(100.0 * eff_experts / E_b, 1),
+                    "hot_expert": int(hot_e),
+                    "dead_experts": int(dead_experts),
+                    "peak_call_imb": round(peak_call_imb, 2),
+                    "peak_call_n": int(peak_call_n),
+                    "median_call_imb": median_call_imb,
+                    "p90_call_imb": p90_call_imb,
+                    "n_all_calls": int(st["n_all_calls"]),
+                    "n_calls": len(st["call_imbs"]),
+                    "dead_tw_pct": round(dead_tw_pct, 2),
+                    "peak_dead_tw_pct": round(peak_dead_tw_pct, 1),
+                    "peak_dead_tw_n": int(peak_dead_tw_n),
+                    "xn_norm_mean": round(xn_norm_mean, 2),
+                    "peak_xn_norm": round(peak_xn_norm, 2),
+                    "max_xn_norm": round(tok_max_xn, 2),
+                    "logit_min_mean": round(lg_min_mean, 2),
+                    "logit_max_mean": round(lg_max_mean, 2),
+                    "worst_logit_min": round(worst_lg_min, 2),
+                    "worst_logit_max": round(worst_lg_max, 2),
+                    "min_logit_max": round(tok_min_lg_max, 2),
+                }
+                dom_moe[bname] = {
+                    "observed": True,
+                    "total_tokens": int(st["total_tokens"]),
+                    "n_all_calls": int(st["n_all_calls"]),
+                    "n_calls": len(st["call_imbs"]),
+                    "shared": sh_info,
+                    "experts": exps,
+                    "routing": routing,
+                }
             results[f"{domain}_moe"] = dom_moe
     return results
 
@@ -598,32 +791,6 @@ def analyze_gradient_pressure(model, dev, prose_idx, prose_mask, reason_idx, rea
         ("prose", prose_idx, prose_mask, min(16, prose_idx.shape[0]), 2),
         ("reasoning", reason_idx, reason_mask, min(24, reason_idx.shape[0]), 4),
     ):
-        moe_grad_agg = {}
-        for grp in ("pre", "loop", "coda"):
-            seq = getattr(model, grp, None)
-            if seq is None:
-                continue
-            for bi, blk in enumerate(seq):
-                moe = getattr(blk, "moe", None)
-                if moe is None or moe.w_fc.grad is None or moe.w_out.grad is None:
-                    continue
-                bname = f"{grp}.{bi}"
-                gfc = moe.w_fc.grad.detach().float() / max(n_batches, 1)
-                gout = moe.w_out.grad.detach().float() / max(n_batches, 1)
-                wfc = moe.w_fc.detach().float()
-                wout = moe.w_out.detach().float()
-                sh_t = sh_n = 0
-                if getattr(moe, "sh_fc", None) is not None and moe.sh_fc.weight.grad is not None and moe.sh_out.weight.grad is not None:
-                    gsf = moe.sh_fc.weight.grad.detach().float() / max(n_batches, 1)
-                    gso = moe.sh_out.weight.grad.detach().float() / max(n_batches, 1)
-                    sh_t = float((gsf * moe.sh_fc.weight.detach().float()).abs().sum().item() + (gso * moe.sh_out.weight.detach().float()).abs().sum().item())
-                    sh_n = moe.sh_fc.weight.numel() + moe.sh_out.weight.numel()
-                e_rows = []
-                for e in range(moe.n_experts):
-                    et = float((gfc[e] * wfc[e]).abs().sum().item() + (gout[e] * wout[e]).abs().sum().item())
-                    en = wfc[e].numel() + wout[e].numel()
-                    e_rows.append((e, et, en))
-                moe_grad_agg[bname] = (sh_t, sh_n, e_rows)
         model.zero_grad(set_to_none=True)
         n_batches = 0
         # Accumulate mean loss gradient across held-out batches (read-only: never steps optimizer!)
@@ -671,7 +838,7 @@ def analyze_gradient_pressure(model, dev, prose_idx, prose_mask, reason_idx, rea
                 continue
             for bi, blk in enumerate(seq):
                 moe = getattr(blk, "moe", None)
-                if moe is None or moe.w_fc.grad is None or moe.w_out.grad is None:
+                if moe is None or getattr(moe, "_tied_src", None) is not None or moe.w_fc.grad is None or moe.w_out.grad is None:
                     continue
                 bname = f"{grp}.{bi}"
                 gfc = moe.w_fc.grad.detach().float() / max(n_batches, 1)
@@ -815,8 +982,9 @@ def parse_training_logs(log_paths, base_params, batch_tokens=49152):
 def print_report(rep):
     m = rep["meta"]
     print(f"\n=== SATURATION & BOTTLENECK PROFILE: {m['ckpt']} ===")
+    reg_s = f" reg={m['loop_regimes']}" if m.get("loop_regimes", 1) > 1 else ""
     print(
-        f"  Arch: d={m['d']} n_pre={m['n_pre']} n_loop={m['n_loop']}x{m['max_loops']} coda={m['coda']} "
+        f"  Arch: d={m['d']} n_pre={m['n_pre']} n_loop={m['n_loop']}x{m['max_loops']}{reg_s} coda={m['coda']} "
         f"mlp={m['mlp']}/{m['loop_mlp']}/{m['coda_mlp']} K={m['expand']} lex={m['lex_ent']} | "
         f"base={m['base_params']:,} (total={m['total_params']:,}, vocab={m['vocab_size']:,})"
     )
@@ -861,11 +1029,15 @@ def print_report(rep):
     print(f"  {'Block':8s} {'Width':>5s} | {'Prose dead/act/hyp':>20s} {'eRank':>6s} | {'Reas dead/act/hyp':>20s} {'eRank':>6s}")
     ap = rep["activations"]["prose"]
     ar = rep["activations"]["reasoning"]
-    for b in ap:
-        p, r = ap[b], ar[b]
-        p_s = f"{p['dead_pct']:4.1f}/{p['active_pct']:4.1f}/{p['hyper_pct']:4.1f}%"
-        r_s = f"{r['dead_pct']:4.1f}/{r['active_pct']:4.1f}/{r['hyper_pct']:4.1f}%"
-        print(f"  {b:8s} {p['width']:5d} | {p_s:>20s} {p['act_erank_pct']:5.1f}% | {r_s:>20s} {r['act_erank_pct']:5.1f}%")
+    act_keys = list(ap) + [b for b in ar if b not in ap]
+    for b in act_keys:
+        p, r = ap.get(b), ar.get(b)
+        w_val = p["width"] if p is not None else r["width"]
+        p_s = f"{p['dead_pct']:4.1f}/{p['active_pct']:4.1f}/{p['hyper_pct']:4.1f}%" if p is not None else "n/a"
+        p_e = f"{p['act_erank_pct']:5.1f}%" if p is not None else "   n/a"
+        r_s = f"{r['dead_pct']:4.1f}/{r['active_pct']:4.1f}/{r['hyper_pct']:4.1f}%" if r is not None else "n/a"
+        r_e = f"{r['act_erank_pct']:5.1f}%" if r is not None else "   n/a"
+        print(f"  {b:8s} {w_val:5d} | {p_s:>20s} {p_e:>6s} | {r_s:>20s} {r_e:>6s}")
 
     wmoe = rep["weights"].get("moe_experts")
     amoe_p = rep["activations"].get("prose_moe", {})
@@ -879,33 +1051,142 @@ def print_report(rep):
             ar_b = amoe_r.get(bname, {})
             gp_b = gmoe_p.get(bname, {})
             gr_b = gmoe_r.get(bname, {})
-            print(f"  [{bname}] sh={wb['shared_dim']} + {wb['n_experts']}x{wb['expert_dim']}@top{wb['top_k']}")
+            rp = ap_b.get("routing")
+            rr = ar_b.get("routing")
+            tied_to = wb.get("tied_to")
+            p_imb_lbl = f"{rp['max_imb']:.2f}x(pk={rp['peak_call_imb']:.2f}x)" if rp else "n/a"
+            r_imb_lbl = f"{rr['max_imb']:.2f}x(pk={rr['peak_call_imb']:.2f}x)" if rr else "n/a"
+            imb_s = f" | imb P={p_imb_lbl} R={r_imb_lbl}"
+            tied_s = f" (tied->{tied_to})" if tied_to else ""
+            print(f"  [{bname}]{tied_s} sh={wb['shared_dim']} + {wb['n_experts']}x{wb['expert_dim']}@top{wb['top_k']}{imb_s}")
             print(f"    {'Unit':6s} {'wER%':>5s} {'bias':>6s} | {'P:ld%':>5s} {'dead/act/hyp%':>17s} {'aER%':>5s} {'stP':>5s} | {'R:ld%':>5s} {'dead/act/hyp%':>17s} {'aER%':>5s} {'stR':>5s}")
             if wb.get("shared") is not None:
                 ws = wb["shared"]
-                ps = ap_b.get("shared") or {}
-                rs = ar_b.get("shared") or {}
-                p_u = f"{ps.get('dead_pct', 0):4.1f}/{ps.get('active_pct', 0):4.1f}/{ps.get('hyper_pct', 0):4.1f}%"
-                r_u = f"{rs.get('dead_pct', 0):4.1f}/{rs.get('active_pct', 0):4.1f}/{rs.get('hyper_pct', 0):4.1f}%"
+                ps = ap_b.get("shared")
+                rs = ar_b.get("shared")
+                p_u = f"{ps['dead_pct']:4.1f}/{ps['active_pct']:4.1f}/{ps['hyper_pct']:4.1f}%" if ps else "n/a"
+                r_u = f"{rs['dead_pct']:4.1f}/{rs['active_pct']:4.1f}/{rs['hyper_pct']:4.1f}%" if rs else "n/a"
+                p_ae = f"{ps['act_erank_pct']:5.1f}" if ps else "  n/a"
+                r_ae = f"{rs['act_erank_pct']:5.1f}" if rs else "  n/a"
                 print(
                     f"    {'shared':6s} {ws['erank_pct']:5.1f} {'   -  ':>6s} | "
-                    f"{'100.0':>5s} {p_u:>17s} {ps.get('act_erank_pct', 0):5.1f} {gp_b.get('shared_starv', 0):4.2f}x | "
-                    f"{'100.0':>5s} {r_u:>17s} {rs.get('act_erank_pct', 0):5.1f} {gr_b.get('shared_starv', 0):4.2f}x"
+                    f"{'100.0' if ps else '  n/a':>5s} {p_u:>17s} {p_ae:>5s} {gp_b.get('shared_starv', 0):4.2f}x | "
+                    f"{'100.0' if rs else '  n/a':>5s} {r_u:>17s} {r_ae:>5s} {gr_b.get('shared_starv', 0):4.2f}x"
                 )
-            p_ex = {x["e"]: x for x in ap_b.get("experts", [])}
-            r_ex = {x["e"]: x for x in ar_b.get("experts", [])}
+            p_ex = {x["e"]: x for x in (ap_b.get("experts") or [])}
+            r_ex = {x["e"]: x for x in (ar_b.get("experts") or [])}
             gp_ex = {x["e"]: x for x in gp_b.get("experts", [])}
             gr_ex = {x["e"]: x for x in gr_b.get("experts", [])}
             for we in wb["experts"]:
                 e = we["e"]
-                pe = p_ex.get(e, {})
-                re_ = r_ex.get(e, {})
-                p_u = f"{pe.get('dead_pct', 0):4.1f}/{pe.get('active_pct', 0):4.1f}/{pe.get('hyper_pct', 0):4.1f}%"
-                r_u = f"{re_.get('dead_pct', 0):4.1f}/{re_.get('active_pct', 0):4.1f}/{re_.get('hyper_pct', 0):4.1f}%"
+                pe = p_ex.get(e)
+                re_ = r_ex.get(e)
+                wer_s = f"{we['erank_pct']:5.1f}" if "erank_pct" in we else " tied"
+                p_ld = f"{pe['load_pct']:5.1f}" if pe is not None else "  n/a"
+                p_u = f"{pe['dead_pct']:4.1f}/{pe['active_pct']:4.1f}/{pe['hyper_pct']:4.1f}%" if pe is not None else "n/a"
+                p_ae = f"{pe['act_erank_pct']:5.1f}" if pe is not None else "  n/a"
+                p_st = " tied" if tied_to else f"{gp_ex.get(e, {}).get('starvation_idx', 0):4.2f}x"
+                r_ld = f"{re_['load_pct']:5.1f}" if re_ is not None else "  n/a"
+                r_u = f"{re_['dead_pct']:4.1f}/{re_['active_pct']:4.1f}/{re_['hyper_pct']:4.1f}%" if re_ is not None else "n/a"
+                r_ae = f"{re_['act_erank_pct']:5.1f}" if re_ is not None else "  n/a"
+                r_st = " tied" if tied_to else f"{gr_ex.get(e, {}).get('starvation_idx', 0):4.2f}x"
                 print(
-                    f"    {'e' + str(e):6s} {we['erank_pct']:5.1f} {we['router_bias']:+6.3f} | "
-                    f"{pe.get('load_pct', 0):5.1f} {p_u:>17s} {pe.get('act_erank_pct', 0):5.1f} {gp_ex.get(e, {}).get('starvation_idx', 0):4.2f}x | "
-                    f"{re_.get('load_pct', 0):5.1f} {r_u:>17s} {re_.get('act_erank_pct', 0):5.1f} {gr_ex.get(e, {}).get('starvation_idx', 0):4.2f}x"
+                    f"    {'e' + str(e):6s} {wer_s:>5s} {we['router_bias']:+6.3f} | "
+                    f"{p_ld:>5s} {p_u:>17s} {p_ae:>5s} {p_st:>5s} | "
+                    f"{r_ld:>5s} {r_u:>17s} {r_ae:>5s} {r_st:>5s}"
+                )
+
+        print("\n--- [2c] MoE Routing Split-Imbalance (uniform=1.00x, max=E/K) ---")
+        print(
+            f"  {'Block':8s} {'Cfg':9s} | {'Prose imb (pk@N)':>18s} {'eff/E':>6s} {'min..max%':>11s} {'hot':>3s} | "
+            f"{'Reas  imb (pk@N)':>18s} {'eff/E':>6s} {'min..max%':>11s} {'hot':>3s} | Status"
+        )
+        for bname, wb in wmoe.items():
+            rp = amoe_p.get(bname, {}).get("routing")
+            rr = amoe_r.get(bname, {}).get("routing")
+            E_b = wb["n_experts"]
+            K_b = wb["top_k"]
+            cfg_s = f"{E_b}x{wb['expert_dim']}@t{K_b}"
+            if not (rp or rr):
+                print(
+                    f"  {bname:8s} {cfg_s:9s} | {'n/a':>18s} {'n/a':>6s} {'n/a':>11s} {'-':>3s} | "
+                    f"{'n/a':>18s} {'n/a':>6s} {'n/a':>11s} {'-':>3s} | UNOBSERVED"
+                )
+                continue
+            p_imb_s = f"{rp['max_imb']:.2f}x({rp['peak_call_imb']:.2f}x@{rp['peak_call_n']})" if rp else "n/a"
+            r_imb_s = f"{rr['max_imb']:.2f}x({rr['peak_call_imb']:.2f}x@{rr['peak_call_n']})" if rr else "n/a"
+            p_eff = f"{rp['eff_experts']:.1f}/{E_b}" if rp else "n/a"
+            r_eff = f"{rr['eff_experts']:.1f}/{E_b}" if rr else "n/a"
+            p_mm = f"{rp['min_load_pct']:.1f}..{rp['max_load_pct']:.1f}%" if rp else "n/a"
+            r_mm = f"{rr['min_load_pct']:.1f}..{rr['max_load_pct']:.1f}%" if rr else "n/a"
+            p_hot = f"e{rp['hot_expert']}" if rp else "-"
+            r_hot = f"e{rr['hot_expert']}" if rr else "-"
+            max_poss = max(
+                (rp or {}).get("max_possible_imb", float(E_b) / max(K_b, 1)),
+                (rr or {}).get("max_possible_imb", float(E_b) / max(K_b, 1)),
+            )
+            obs_r = [x for x in (rp, rr) if x is not None]
+            worst = max(max(x.get("max_imb", 0.0), x.get("peak_call_imb", 0.0)) for x in obs_r)
+            dead = max(x.get("dead_experts", 0) for x in obs_r)
+            agg_dtw = max(x.get("dead_tw_pct", 0.0) for x in obs_r)
+            pk_dtw = max(x.get("peak_dead_tw_pct", 0.0) for x in obs_r)
+            if worst >= 0.75 * max_poss or dead > 0:
+                status = f"<-- SEVERE IMB (pk {worst:.2f}/{max_poss:.1f}x" + (f", dead={dead})" if dead > 0 else ")")
+            elif worst >= 0.50 * max_poss:
+                status = f"<-- IMBALANCED (pk {worst:.2f}/{max_poss:.1f}x)"
+            else:
+                status = "OK"
+            if pk_dtw >= 25.0 or agg_dtw >= 5.0:
+                sat_tag = f"SATURATED(deadTW pk {pk_dtw:.1f}%)"
+                status = f"<-- {sat_tag}" if status == "OK" else f"{status} + {sat_tag}"
+            print(
+                f"  {bname:8s} {cfg_s:9s} | {p_imb_s:>18s} {p_eff:>6s} {p_mm:>11s} {p_hot:>3s} | "
+                f"{r_imb_s:>18s} {r_eff:>6s} {r_mm:>11s} {r_hot:>3s} | {status}"
+            )
+
+        has_sat = any(
+            "dead_tw_pct" in (amoe_p.get(b, {}).get("routing") or {}) or "dead_tw_pct" in (amoe_r.get(b, {}).get("routing") or {})
+            for b in wmoe
+        )
+        if has_sat:
+            print("\n--- [2d] MoE Router Saturation & Input Norm (deadTW = sum(top_w) < 1e-6) ---")
+            print(
+                f"  {'Block':8s} | {'P:|xn|(max)':>11s} {'P:lg[min..max](tMin)':>21s} {'P:deadTW%(pk@N)':>18s} | "
+                f"{'R:|xn|(max)':>11s} {'R:lg[min..max](tMin)':>21s} {'R:deadTW%(pk@N)':>18s} | Status"
+            )
+            for bname in wmoe:
+                rp = amoe_p.get(bname, {}).get("routing")
+                rr = amoe_r.get(bname, {}).get("routing")
+                has_p = bool(rp and "dead_tw_pct" in rp)
+                has_r = bool(rr and "dead_tw_pct" in rr)
+                if not (has_p or has_r):
+                    print(
+                        f"  {bname:8s} | {'n/a':>11s} {'n/a':>21s} {'n/a':>18s} | "
+                        f"{'n/a':>11s} {'n/a':>21s} {'n/a':>18s} | UNOBSERVED"
+                    )
+                    continue
+                p_xn = f"{rp['xn_norm_mean']:4.1f}({rp.get('max_xn_norm', rp.get('peak_xn_norm', 0)):4.1f})" if has_p else "n/a"
+                r_xn = f"{rr['xn_norm_mean']:4.1f}({rr.get('max_xn_norm', rr.get('peak_xn_norm', 0)):4.1f})" if has_r else "n/a"
+                p_lg = f"{rp['logit_min_mean']:+5.1f}..{rp['logit_max_mean']:+5.1f}({rp.get('min_logit_max', rp.get('worst_logit_max', 0)):+5.1f})" if has_p else "n/a"
+                r_lg = f"{rr['logit_min_mean']:+5.1f}..{rr['logit_max_mean']:+5.1f}({rr.get('min_logit_max', rr.get('worst_logit_max', 0)):+5.1f})" if has_r else "n/a"
+                p_dtw = f"{rp['dead_tw_pct']:4.1f}%({rp['peak_dead_tw_pct']:5.1f}%@{rp['peak_dead_tw_n']})" if has_p else "n/a"
+                r_dtw = f"{rr['dead_tw_pct']:4.1f}%({rr['peak_dead_tw_pct']:5.1f}%@{rr['peak_dead_tw_n']})" if has_r else "n/a"
+                obs_s = [x for ok, x in ((has_p, rp), (has_r, rr)) if ok]
+                agg_dtw = max(x["dead_tw_pct"] for x in obs_s)
+                pk_dtw = max(x["peak_dead_tw_pct"] for x in obs_s)
+                max_xn = max(x.get("max_xn_norm", x.get("peak_xn_norm", 0.0)) for x in obs_s)
+                mean_xn = max(min(x["xn_norm_mean"] for x in obs_s), 1e-6)
+                if pk_dtw >= 25.0 or agg_dtw >= 5.0:
+                    s_st = f"<-- SATURATED (agg {agg_dtw:.1f}%, pk {pk_dtw:.1f}%, |xn| max {max_xn:.1f})"
+                elif pk_dtw >= 1.0 or agg_dtw >= 0.5:
+                    s_st = f"<-- WARN deadTW (pk {pk_dtw:.1f}%)"
+                elif max_xn >= 15.0 and max_xn / mean_xn >= 2.5:
+                    s_st = f"<-- WARN |xn| spike (max {max_xn:.1f})"
+                else:
+                    s_st = "OK"
+                print(
+                    f"  {bname:8s} | {p_xn:>11s} {p_lg:>21s} {p_dtw:>18s} | "
+                    f"{r_xn:>11s} {r_lg:>21s} {r_dtw:>18s} | {s_st}"
                 )
 
     print("\n--- [3] Depth (Loop Passes) & Memory Overlay Utility ---")
@@ -959,16 +1240,25 @@ def print_compare(paths):
             f"{r['gradients']['prose'].get(g, {}).get('starvation_idx', 0):.2f}/"
             f"{r['gradients']['reasoning'].get(g, {}).get('starvation_idx', 0):.2f}x"
         ))
-    for k in ("pre.Q", "pre.K", "pre.V", "pre.O", "loop.Q", "loop.K", "loop.V", "loop.O", "coda.Q", "coda.K", "coda.V", "coda.O"):
-        if any(k in r["weights"].get("attn_qkv", {}) for r in reps):
-            row(f"{k} eRank | st(P/R)", lambda r, k=k: (
-                f"{r['weights'].get('attn_qkv', {}).get(k, {}).get('erank_pct', 0):4.1f}% "
-                f"{r['gradients'].get('prose_qkv', {}).get(k, {}).get('starvation_idx', 0):.1f}/"
-                f"{r['gradients'].get('reasoning_qkv', {}).get(k, {}).get('starvation_idx', 0):.1f}x"
-            ))
+    qkv_keys = []
+    for r in reps:
+        for k in r["weights"].get("attn_qkv", {}):
+            if k not in qkv_keys:
+                qkv_keys.append(k)
+    for k in qkv_keys:
+        def _qkv_cell(r, k=k):
+            w_k = r["weights"].get("attn_qkv", {}).get(k)
+            if w_k is None:
+                return "-"
+            gp_k = r["gradients"].get("prose_qkv", {}).get(k)
+            gr_k = r["gradients"].get("reasoning_qkv", {}).get(k)
+            ps = f"{gp_k['starvation_idx']:.1f}" if gp_k is not None else "n/a"
+            rs = f"{gr_k['starvation_idx']:.1f}" if gr_k is not None else "n/a"
+            return f"{w_k['erank_pct']:4.1f}% {ps}/{rs}x"
+        row(f"{k} eRank | st(P/R)", _qkv_cell)
     row("loop.0 dead/act% (P)", lambda r: (
-        lambda a: f"{a['dead_pct']:.1f}/{a['active_pct']:.1f}%"
-    )(r["activations"]["prose"].get("loop.0", {"dead_pct": 0, "active_pct": 0})))
+        lambda a: f"{a['dead_pct']:.1f}/{a['active_pct']:.1f}%" if a is not None else "n/a"
+    )(r["activations"]["prose"].get("loop.0")))
     row("loop.0 act eRank% (P/R)", lambda r: (
         f"{r['activations']['prose'].get('loop.0', {}).get('act_erank_pct', 0):.1f}/"
         f"{r['activations']['reasoning'].get('loop.0', {}).get('act_erank_pct', 0):.1f}%"
@@ -980,11 +1270,55 @@ def print_compare(paths):
                 wb = r["weights"].get("moe_experts", {}).get(b)
                 if not wb:
                     return "-"
-                ers = [x["erank_pct"] for x in wb["experts"]]
-                pe = r["activations"].get("prose_moe", {}).get(b, {}).get("experts", [])
-                hyps = [x["hyper_pct"] for x in pe] if pe else [0.0]
-                return f"eR {min(ers):.0f}-{max(ers):.0f}% h {max(hyps):.0f}%"
+                ers = [x["erank_pct"] for x in wb["experts"] if "erank_pct" in x]
+                pe = r["activations"].get("prose_moe", {}).get(b, {}).get("experts")
+                er_s = f"{min(ers):.0f}-{max(ers):.0f}%" if ers else "tied"
+                hyp_s = f"{max(x['hyper_pct'] for x in pe):.0f}%" if pe else "n/a"
+                return f"eR {er_s} h {hyp_s}"
+            def _moe_imb(r, b=b):
+                wb = r["weights"].get("moe_experts", {}).get(b)
+                if not wb:
+                    return "-"
+                p_b = r["activations"].get("prose_moe", {}).get(b, {})
+                r_b = r["activations"].get("reasoning_moe", {}).get(b, {})
+                rp = p_b.get("routing")
+                rr = r_b.get("routing")
+                if rp or rr:
+                    pi = f"{rp['max_imb']:.2f}" if rp else "n/a"
+                    ri = f"{rr['max_imb']:.2f}" if rr else "n/a"
+                    pk = max(rp.get("peak_call_imb", 0.0) if rp else 0.0, rr.get("peak_call_imb", 0.0) if rr else 0.0)
+                    return f"{pi}/{ri}x(pk{pk:.1f})"
+                if p_b.get("observed") is False or r_b.get("observed") is False:
+                    return "n/a"
+                # Fallback for older saturation JSONs without "routing"
+                pe = p_b.get("experts") or []
+                re_ = r_b.get("experts") or []
+                if not (pe or re_):
+                    return "n/a"
+                pi = (max(x["load_pct"] for x in pe) / (100.0 / len(pe))) if pe else 0.0
+                ri = (max(x["load_pct"] for x in re_) / (100.0 / len(re_))) if re_ else 0.0
+                return f"{pi:.2f}/{ri:.2f}x"
             row(f"moe[{b}] eR / maxHyp", _moe_sum)
+            row(f"moe[{b}] imb (P/R)", _moe_imb)
+            if any(
+                "dead_tw_pct" in (r["activations"].get("prose_moe", {}).get(b, {}).get("routing") or {})
+                or "dead_tw_pct" in (r["activations"].get("reasoning_moe", {}).get(b, {}).get("routing") or {})
+                for r in reps
+            ):
+                def _moe_sat(r, b=b):
+                    rp = r["activations"].get("prose_moe", {}).get(b, {}).get("routing")
+                    rr = r["activations"].get("reasoning_moe", {}).get(b, {}).get("routing")
+                    has_p = bool(rp and "dead_tw_pct" in rp)
+                    has_r = bool(rr and "dead_tw_pct" in rr)
+                    if not (has_p or has_r):
+                        return "n/a" if b in r["weights"].get("moe_experts", {}) else "-"
+                    pd = f"{rp['dead_tw_pct']:.0f}" if has_p else "n/a"
+                    rd = f"{rr['dead_tw_pct']:.0f}" if has_r else "n/a"
+                    obs_s = [x for ok, x in ((has_p, rp), (has_r, rr)) if ok]
+                    pk = max(x["peak_dead_tw_pct"] for x in obs_s)
+                    xn = max(x.get("max_xn_norm", x.get("peak_xn_norm", 0.0)) for x in obs_s)
+                    return f"{pd}/{rd}%(p{pk:.0f}) x{xn:.0f}"
+                row(f"moe[{b}] dTW% |xn|", _moe_sat)
 
 
 def main():
@@ -1045,6 +1379,7 @@ def main():
             "d": c.d,
             "n_pre": c.n_pre,
             "n_loop": c.n_loop,
+            "loop_regimes": getattr(c, "loop_regimes", 1),
             "max_loops": c.max_loops,
             "coda": c.coda,
             "mlp": c.mlp,

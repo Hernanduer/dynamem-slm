@@ -24,11 +24,11 @@ def _make_a7_mini(chunk=128, expand=256, lex_ent=128, max_loops=5, cap=8):
         chunk=chunk, max_loops=max_loops, cap=cap,
         slots=2, feed=True, point=32, point_pos=True, point_span=True, point_span_mono=True,
         point_mid=True, point_ctx=True, aim_mlp=32, point_vis=True,
-        qk_norm=True, relu2=True, no_m=True, fed_once=True,
+        qk_norm=True, relu2=True, fed_once=True,
         mem_gate=True, attn_gate=True, v_res=True, pre_canon=True,
-        mem_pre_loop=True, near=False, expand=expand, dk=64, dv=64, lex_ent=lex_ent,
+        expand=expand, dk=64, dv=64, lex_ent=lex_ent,
         mem_read_heads=2, set_decay=0.08, retro_bind=32, retro_heads=1,
-        lanes=4, simple_hc=True, pass_attn=32, pass_attn_heads=2,
+        lanes=4, pass_attn=32, pass_attn_heads=2,
         loopback=True, anchor=True, step_gate=32, step_gate_dx=True,
         halt_best=True, halt_delta=True, loop_mid_kv=True,
         block_attn_res=True, moe_experts=4, moe_top_k=2, moe_dim=128, moe_shared=128,
@@ -180,7 +180,6 @@ def test_hoisted_thin_idx_exact_parity():
     for m in (m_ref, m_new):
         m.mem.half = False
         m.mem.fast_crowd = True
-        m.mem.fast_near = True
         m.mem.one_back = True
         m.thin_fed = True
         m.thin_once = True

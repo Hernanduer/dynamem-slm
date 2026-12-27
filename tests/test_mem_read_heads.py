@@ -10,7 +10,7 @@ from slm.tok import BOS, PAD, USER, ASST, EOT, LOAD, END, RES
 def _make_cfg(**kw):
     base = dict(
         d=48, n_head=3, head=16, mlp=96, n_pre=1, n_loop=2, max_loops=3, cap=6,
-        chunk=16, dk=32, dv=32, expand=128, active=8, no_m=True, near=True,
+        chunk=16, dk=32, dv=32, expand=128, active=8,
         qk_norm=True, fed_once=True, mem_gate=True, relu2=True, coda=1,
         anchor=True, lanes=4, lane_k=2, pass_attn=16, feed=True, point=16, ahead=True,
         nowhere=True, point_mid=True, point_ctx=True, aim_mlp=16, point_pos=True,
@@ -22,11 +22,11 @@ def _make_cfg(**kw):
     return Config(**base)
 
 
-@pytest.mark.parametrize("expand,slow,read_h", [(128, False, 2), (128, True, 2), (0, False, 2), (128, False, 3)])
-def test_mem_read_heads_forward_step_prefill_parity(expand, slow, read_h):
-    """fp64 parity across forward == step == prefill, thin_fed, alone, sets, and near."""
+@pytest.mark.parametrize("expand,read_h", [(128, 2), (0, 2), (128, 3)])
+def test_mem_read_heads_forward_step_prefill_parity(expand, read_h):
+    """fp64 parity across forward == step == prefill, thin_fed, alone, and sets."""
     torch.manual_seed(19)
-    cfg = _make_cfg(expand=expand, near=bool(expand), no_m=not slow, mem_read_heads=read_h)
+    cfg = _make_cfg(expand=expand, mem_read_heads=read_h)
     m = SLM(cfg).double().eval()
     with torch.no_grad():
         m.mem.o_extra.weight.normal_(0, 0.2)
@@ -99,7 +99,6 @@ def test_mem_read_heads_training_grads_and_param_count():
     cfg = _make_cfg(mem_read_heads=2)
     m = SLM(cfg).train()
     m.mem.fast_crowd = True
-    m.mem.fast_near = True
     m.mem.one_back = True
     m.thin_fed = True
     B, C = 2, cfg.chunk

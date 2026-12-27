@@ -71,7 +71,7 @@ def lex_ent_read_triton(id0, dM, mul1, mul2, add, off, blk, vocab_lo):
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("M",))
 def _lex_fold_fwd_kernel(
     dm_ptr, new_ptr,
     r0_ptr, lv0_ptr, s0_ptr, v0_ptr, err0_ptr,
@@ -135,7 +135,7 @@ def _lex_fold_fwd_kernel(
         tl.store(err1_ptr + m * DV + di, v1 - 0.5 * acc1, mask=dm)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("M",))
 def _lex_read_rows_fwd_kernel(
     dm_ptr, rr_ptr, lvr_ptr, out_ptr,
     M, A: tl.constexpr, DV: tl.constexpr, BLOCK_D: tl.constexpr,
@@ -153,7 +153,7 @@ def _lex_read_rows_fwd_kernel(
     tl.store(out_ptr + m * DV + di, acc, mask=dm)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("M",))
 def _lex_read_rows_bwd_kernel(
     ggot_ptr, rr_ptr, lvr_ptr, gdm_ptr,
     M, A: tl.constexpr, DV: tl.constexpr, BLOCK_D: tl.constexpr,
@@ -170,7 +170,7 @@ def _lex_read_rows_bwd_kernel(
         tl.atomic_add(gdm_ptr + r * DV + di, w * g, mask=dm)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("M",))
 def _lex_fold_bwd_kernel(
     gdm_tot_ptr, gdm_in_ptr,
     r0_ptr, lv0_ptr, s0_ptr, err0_ptr, ds0_ptr, dv0_ptr,
@@ -245,7 +245,7 @@ class _LexFoldReadFn(torch.autograd.Function):
             al = ((dm_c.data_ptr() | new_dm.data_ptr() | r0.data_ptr() | l0.data_ptr() | sc0.data_ptr() | vv0.data_ptr()
                    | err0.data_ptr() | r1.data_ptr() | l1.data_ptr() | sc1.data_ptr() | vv1.data_ptr() | err1.data_ptr()) & 15) == 0
             run_ck(
-                ("lex_ff", didx, r0.dtype, al, A, dv, bd, need_bwd, nw),
+                ("lex_ff", didx, r0.dtype, al, s_sig(M), A, dv, bd, need_bwd, nw),
                 _lex_fold_fwd_kernel, M, 1, 1, stream,
                 (dm_c, new_dm, r0, l0, sc0, vv0, err0, r1, l1, sc1, vv1, err1, M),
                 dict(A=A, DV=dv, BLOCK_D=bd, SAVE_ERR=need_bwd, num_warps=nw),
@@ -258,7 +258,7 @@ class _LexFoldReadFn(torch.autograd.Function):
             if M:
                 al_r = ((new_dm.data_ptr() | rr.data_ptr() | lr.data_ptr() | got_r.data_ptr()) & 15) == 0
                 run_ck(
-                    ("lex_rf", didx, rr.dtype, al_r, A, dv, bd, nw),
+                    ("lex_rf", didx, rr.dtype, al_r, s_sig(M), A, dv, bd, nw),
                     _lex_read_rows_fwd_kernel, M, 1, 1, stream,
                     (new_dm, rr, lr, got_r, M),
                     dict(A=A, DV=dv, BLOCK_D=bd, num_warps=nw),
@@ -285,7 +285,7 @@ class _LexFoldReadFn(torch.autograd.Function):
             gg = ggot_r.contiguous()
             al_rb = ((gg.data_ptr() | rr.data_ptr() | lr.data_ptr() | gdm_tot.data_ptr()) & 15) == 0
             run_ck(
-                ("lex_rb", didx, rr.dtype, al_rb, A, dv, bd, nw),
+                ("lex_rb", didx, rr.dtype, al_rb, s_sig(M), A, dv, bd, nw),
                 _lex_read_rows_bwd_kernel, M, 1, 1, stream,
                 (gg, rr, lr, gdm_tot, M),
                 dict(A=A, DV=dv, BLOCK_D=bd, num_warps=nw),
@@ -301,7 +301,7 @@ class _LexFoldReadFn(torch.autograd.Function):
                       | ds0.data_ptr() | dv0.data_ptr() | r1.data_ptr() | l1.data_ptr() | sc1.data_ptr() | err1.data_ptr()
                       | ds1.data_ptr() | dv1.data_ptr()) & 15) == 0
             run_ck(
-                ("lex_fb", didx, r0.dtype, al_fb, A, dv, bd, need_dm, nw),
+                ("lex_fb", didx, r0.dtype, al_fb, s_sig(M), A, dv, bd, need_dm, nw),
                 _lex_fold_bwd_kernel, M, 1, 1, stream,
                 (gdm_tot, gdm_in, r0, l0, sc0, err0, ds0, dv0, r1, l1, sc1, err1, ds1, dv1, M),
                 dict(A=A, DV=dv, BLOCK_D=bd, NEED_DM=need_dm, num_warps=nw),

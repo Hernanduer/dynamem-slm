@@ -78,14 +78,18 @@ def _s_sig(s: int) -> int:
 def _moe_top2_route_kernel(
     logits_ptr, bias_ptr, idx_ptr, w_ptr, s_ptr,
     stride_ln, N, E: tl.constexpr, E_PAD: tl.constexpr, BLOCK_N: tl.constexpr,
+    CENTER_LOGITS: tl.constexpr,
 ):
-    """Fused sigmoid + bias + exact top-2 argmax (left tie-break) + unbiased renorm in 1 launch."""
+    """Fused (optional mean-centering) + sigmoid + bias + exact top-2 argmax (left tie-break) + unbiased renorm in 1 launch."""
     pid = tl.program_id(0)
     offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
     valid = offs_n < N
     offs_e = tl.arange(0, E_PAD)
     e_mask = offs_e < E
     x = tl.load(logits_ptr + offs_n[:, None] * stride_ln + offs_e[None, :], mask=valid[:, None] & e_mask[None, :], other=0.0).to(tl.float32)
+    if CENTER_LOGITS:
+        x_mean = tl.sum(tl.where(e_mask[None, :], x, 0.0), axis=1) * (1.0 / E)
+        x = x - x_mean[:, None]
     s = tl.sigmoid(x)
     bias = tl.load(bias_ptr + offs_e, mask=e_mask, other=0.0).to(tl.float32)
     sel = tl.where(e_mask[None, :], s + bias[None, :], -float("inf"))
@@ -111,6 +115,7 @@ def _moe_dlogits_readonly_kernel(
     stride_dyn, stride_ysm, stride_dln,
     N, D: tl.constexpr, E: tl.constexpr, E_PAD: tl.constexpr,
     BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr,
+    CENTER_LOGITS: tl.constexpr,
 ):
     """Read-only exact router backward `d_logits (N, E)` directly from `(dy, y_s, top_idx, top_s)` with ZERO `dy_s`."""
     pid = tl.program_id(0)
@@ -143,6 +148,9 @@ def _moe_dlogits_readonly_kernel(
     offs_e = tl.arange(0, E_PAD)
     e_mask = offs_e < E
     out = tl.where(offs_e[None, :] == i0[:, None], dl0[:, None], tl.where(offs_e[None, :] == i1[:, None], dl1[:, None], 0.0))
+    if CENTER_LOGITS:
+        dl_mean = (dl0 + dl1) * (1.0 / E)
+        out = out - dl_mean[:, None]
     tl.store(dl_ptr + offs_n[:, None] * stride_dln + offs_e[None, :], out.to(dl_ptr.dtype.element_ty), mask=valid[:, None] & e_mask[None, :])
 
 
@@ -766,7 +774,8 @@ def _grouped_gemm_dw_kernel(
                 tl.store(c_ptrs, z, mask=(offs_k[:, None] < K_DIM) & n_mask)
         return
     if SPLIT_M > 1:
-        chunk = tl.cdiv(m_len, SPLIT_M)
+        n_tiles = tl.cdiv(m_len, BLOCK_M)
+        chunk = tl.cdiv(n_tiles, SPLIT_M) * BLOCK_M
         s0 = sp * chunk
         s1 = tl.minimum(s0 + chunk, m_len)
         if s0 >= s1:
@@ -944,6 +953,7 @@ def _tile_cfg(M: int, N_DIM: int):
 
 def _launch_top2_route(
     logits: torch.Tensor, bias: torch.Tensor, w_dtype: torch.dtype, E: int, stream: int, dev_idx: int,
+    center_logits: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     N = logits.shape[0]
     dev = logits.device
@@ -957,10 +967,10 @@ def _launch_top2_route(
     s_ln = logits.stride(0)
     al = ((logits.data_ptr() | bias.data_ptr()) & 15) == 0
     _run_ck(
-        ("rt2", dev_idx, logits.dtype, w_dtype, al, _s_sig(s_ln), E, e_pad, bn),
+        ("rt2", dev_idx, logits.dtype, bias.dtype, w_dtype, al, _s_sig(s_ln), E, e_pad, bn, bool(center_logits)),
         _moe_top2_route_kernel, triton.cdiv(N, bn), 1, 1, stream,
         (logits, bias, top_idx, top_w, top_s, s_ln, N),
-        dict(E=E, E_PAD=e_pad, BLOCK_N=bn, num_warps=4),
+        dict(E=E, E_PAD=e_pad, BLOCK_N=bn, CENTER_LOGITS=bool(center_logits), num_warps=4),
     )
     return top_idx, top_w, top_s
 
@@ -968,6 +978,7 @@ def _launch_top2_route(
 def _launch_dlogits_readonly(
     dy: torch.Tensor, y_s: torch.Tensor, top_idx: torch.Tensor, top_s: torch.Tensor, inv_order: torch.Tensor,
     d_logits: torch.Tensor, N: int, D: int, E: int, stream: int, dev_idx: int,
+    center_logits: bool = False,
 ):
     bd = triton.next_power_of_2(D)
     e_pad = triton.next_power_of_2(E)
@@ -976,10 +987,10 @@ def _launch_dlogits_readonly(
     s_dy, s_ys, s_dl = dy.stride(0), y_s.stride(0), d_logits.stride(0)
     al = ((dy.data_ptr() | y_s.data_ptr() | top_idx.data_ptr() | top_s.data_ptr() | inv_order.data_ptr()) & 15) == 0
     _run_ck(
-        ("dl_ro", dev_idx, dy.dtype, y_s.dtype, d_logits.dtype, al, _s_sig(s_dy), _s_sig(s_ys), _s_sig(s_dl), D, E, e_pad, bn, bd, nw),
+        ("dl_ro", dev_idx, dy.dtype, y_s.dtype, d_logits.dtype, al, _s_sig(s_dy), _s_sig(s_ys), _s_sig(s_dl), D, E, e_pad, bn, bd, nw, bool(center_logits)),
         _moe_dlogits_readonly_kernel, triton.cdiv(N, bn), 1, 1, stream,
         (dy, y_s, top_idx, top_s, inv_order, d_logits, s_dy, s_ys, s_dl, N),
-        dict(D=D, E=E, E_PAD=e_pad, BLOCK_N=bn, BLOCK_D=bd, num_warps=nw),
+        dict(D=D, E=E, E_PAD=e_pad, BLOCK_N=bn, BLOCK_D=bd, CENTER_LOGITS=bool(center_logits), num_warps=nw),
     )
 
 
@@ -1008,10 +1019,10 @@ def _launch_fwd(
     ssig = (_s_sig(s_a0), _s_sig(s_a1), _s_sig(s_b0), _s_sig(s_b1), _s_sig(s_b2), _s_sig(s_o0), _s_sig(s_o1))
     args = (a, b, out, offs, ord_arg, s_a0, s_a1, s_b0, s_b1, s_b2, s_o0, s_o1)
     if M <= 512:
-        bm, bn, bk, nw, ns = 16, 64, 64, 4, 1
+        bm, bn, bk, nw, ns = (32, 32, 64, 4, 3) if M >= 128 else (16, 32, 64, 2, 3)
         ek, en = (K_DIM % bk == 0), (N_DIM % bn == 0)
         _run_ck(
-            ("fwd_sm", dev_idx, a.dtype, b.dtype, al, ssig, N_DIM, K_DIM, k_top, gather_a, act_relu2, ek, en),
+            ("fwd_sm", dev_idx, a.dtype, b.dtype, al, ssig, N_DIM, K_DIM, k_top, gather_a, act_relu2, ek, en, bm, bn, nw, ns),
             _grouped_gemm_fwd_small_kernel, E, triton.cdiv(N_DIM, bn), 1, stream, args,
             dict(N_DIM=N_DIM, K_DIM=K_DIM, K_TOP=k_top, GATHER_A=gather_a, ACT_RELU2=act_relu2,
                  EVEN_K=ek, EVEN_N=en, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, num_warps=nw, num_stages=ns),
@@ -1131,9 +1142,20 @@ def _launch_dw(
     ord_arg = order if (gather_a or gather_b_w) else offs
     w_arg = top_w.reshape(-1) if gather_b_w else offs
 
-    # 4-way split-M on large M >= 16384 (saturates RTX 4080 76 SMs & Blackwell 188 SMs: 1.09-1.37x faster!)
-    use_split = (M >= 16384 and (accum_out.dtype if accum else out_dtype) == torch.float32)
-    sp = 4 if use_split else 1
+    # Adaptive imbalance-resilient split-M on fp32 dW (2.7-3.5x faster at 4x expert imbalance on mid M, 1.5-1.85x on large M)
+    fp32_out = (accum_out.dtype if accum else out_dtype) == torch.float32
+    if fp32_out and M > 512:
+        sms = _num_sms(dev_idx)
+        if M >= 24576:
+            sp = 32 if sms >= 120 else 16
+        elif M >= 12288:
+            sp = 16
+        elif M >= 2048:
+            sp = 8
+        else:
+            sp = 4
+    else:
+        sp = 1
 
     if accum:
         out = accum_out
@@ -1149,8 +1171,6 @@ def _launch_dw(
 
     if M <= 512:
         bk, bn, bm, nw, ns = 64, 64, 16, 4, 1
-    elif sp > 1 and N_DIM >= 128 and N_DIM % 128 == 0:
-        bk, bn, bm, nw, ns = 64, 128, 64, 4, 3
     elif sp > 1:
         bk, bn, bm, nw, ns = 64, 64, 64, 4, 3
     elif N_DIM >= 128 and N_DIM % 128 == 0:
@@ -1251,7 +1271,7 @@ def _moe_routed_top2_fwd_op(
     x2: torch.Tensor, logits: torch.Tensor, router_bias: torch.Tensor, y_sh: torch.Tensor,
     w_fc: torch.Tensor, w_out: torch.Tensor,
     w_fc_cast: torch.Tensor, w_out_cast: torch.Tensor,
-    E: int,
+    E: int, center_logits: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     if not x2.is_contiguous():
         x2 = x2.contiguous()
@@ -1268,7 +1288,7 @@ def _moe_routed_top2_fwd_op(
     dev_idx = _dev_idx(x2.device)
     stream = _cur_stream(dev_idx)
 
-    top_idx, top_w, top_s = _launch_top2_route(logits, router_bias, dt, E, stream, dev_idx)
+    top_idx, top_w, top_s = _launch_top2_route(logits, router_bias, dt, E, stream, dev_idx, center_logits=center_logits)
     counts, offs, order, inv_order = _run_route_sort(top_idx.reshape(-1), E, stream=stream, dev_idx=dev_idx)
     wfc_b = _weight_cast(w_fc, w_fc_cast, dt)
     wout_b = _weight_cast(w_out, w_out_cast, dt)
@@ -1281,7 +1301,7 @@ def _moe_routed_top2_fwd_op(
 
 
 @_moe_routed_top2_fwd_op.register_fake
-def _(x2, logits, router_bias, y_sh, w_fc, w_out, w_fc_cast, w_out_cast, E):
+def _(x2, logits, router_bias, y_sh, w_fc, w_out, w_fc_cast, w_out_cast, E, center_logits):
     N, D = x2.shape
     M = N * 2
     DE = w_fc.shape[2]
@@ -1308,7 +1328,7 @@ def _moe_routed_top2_bwd_op(
     w_fc: torch.Tensor, w_out: torch.Tensor,
     w_fc_cast: torch.Tensor, w_out_cast: torch.Tensor,
     order: torch.Tensor, inv_order: torch.Tensor, offs: torch.Tensor,
-    logits_dtype_code: int, E: int,
+    logits_dtype_code: int, E: int, center_logits: bool,
     need_x: bool, need_l: bool, need_fc: bool, need_out: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     dt = x2.dtype
@@ -1325,7 +1345,7 @@ def _moe_routed_top2_bwd_op(
     if need_l:
         d_logits = torch.empty((N, E), device=dev, dtype=l_dt)
         if N > 0:
-            _launch_dlogits_readonly(dy, y_s, top_idx, top_s, inv_order, d_logits, N, D, E, stream, dev_idx)
+            _launch_dlogits_readonly(dy, y_s, top_idx, top_s, inv_order, d_logits, N, D, E, stream, dev_idx, center_logits=center_logits)
     else:
         d_logits = torch.empty(1, device=dev, dtype=l_dt)
 
@@ -1356,7 +1376,7 @@ def _moe_routed_top2_bwd_op(
 
 @_moe_routed_top2_bwd_op.register_fake
 def _(dy, x2, top_idx, top_w, top_s, h, y_s, w_fc, w_out, w_fc_cast, w_out_cast, order, inv_order, offs,
-      logits_dtype_code, E, need_x, need_l, need_fc, need_out):
+      logits_dtype_code, E, center_logits, need_x, need_l, need_fc, need_out):
     l_dt = torch.bfloat16 if logits_dtype_code == 0 else (torch.float16 if logits_dtype_code == 1 else torch.float32)
     return (
         x2.new_empty(x2.shape) if need_x else x2.new_empty(1),
@@ -1371,10 +1391,11 @@ def _dtype_code(dt: torch.dtype) -> int:
 
 
 def _top2_setup(ctx, inputs, output):
-    x2, logits, _bias, y_sh, w_fc, w_out, w_fc_cast, w_out_cast, E = inputs
+    x2, logits, _bias, y_sh, w_fc, w_out, w_fc_cast, w_out_cast, E, center_logits = inputs
     _y_out, _counts, top_idx, top_w, top_s, h, y_s, order, inv_order, offs = output
     ctx.l_code = _dtype_code(logits.dtype)
     ctx.E = E
+    ctx.center_logits = bool(center_logits)
     ctx.sh_dtype = y_sh.dtype
     ctx.save_for_backward(x2, top_idx, top_w, top_s, h, y_s, w_fc, w_out, w_fc_cast, w_out_cast, order, inv_order, offs)
 
@@ -1384,7 +1405,7 @@ def _top2_bwd(ctx, grad_y, *_unused):
     nx, nl, _, nsh, nfc, nout = ctx.needs_input_grad[:6]
     dx2, d_logits, dw_fc, dw_out = _moe_routed_top2_bwd_op(
         grad_y, x2, top_idx, top_w, top_s, h, y_s, w_fc, w_out, w_fc_cast, w_out_cast,
-        order, inv_order, offs, ctx.l_code, ctx.E, nx, nl, nfc, nout,
+        order, inv_order, offs, ctx.l_code, ctx.E, ctx.center_logits, nx, nl, nfc, nout,
     )
     g_sh = (grad_y if grad_y.dtype == ctx.sh_dtype else grad_y.to(ctx.sh_dtype)) if nsh else None
     return (
@@ -1394,7 +1415,7 @@ def _top2_bwd(ctx, grad_y, *_unused):
         g_sh,
         dw_fc if nfc else None,
         dw_out if nout else None,
-        None, None, None,
+        None, None, None, None,
     )
 
 
@@ -1406,13 +1427,13 @@ def _moe_routed_top2_fwd_shared_op(
     x2: torch.Tensor, logits: torch.Tensor, router_bias: torch.Tensor, y_sh: torch.Tensor,
     w_fc: torch.Tensor, w_out: torch.Tensor,
     w_fc_cast: torch.Tensor, w_out_cast: torch.Tensor,
-    E: int, acc_tok: torch.Tensor, bid: torch.Tensor,
+    E: int, center_logits: bool, acc_tok: torch.Tensor, bid: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    return _moe_routed_top2_fwd_op(x2, logits, router_bias, y_sh, w_fc, w_out, w_fc_cast, w_out_cast, E)
+    return _moe_routed_top2_fwd_op(x2, logits, router_bias, y_sh, w_fc, w_out, w_fc_cast, w_out_cast, E, center_logits)
 
 
 @_moe_routed_top2_fwd_shared_op.register_fake
-def _(x2, logits, router_bias, y_sh, w_fc, w_out, w_fc_cast, w_out_cast, E, acc_tok, bid):
+def _(x2, logits, router_bias, y_sh, w_fc, w_out, w_fc_cast, w_out_cast, E, center_logits, acc_tok, bid):
     N, D = x2.shape
     M = N * 2
     DE = w_fc.shape[2]
@@ -1439,7 +1460,7 @@ def _moe_routed_top2_bwd_shared_op(
     w_fc: torch.Tensor, w_out: torch.Tensor,
     w_fc_cast: torch.Tensor, w_out_cast: torch.Tensor,
     order: torch.Tensor, inv_order: torch.Tensor, offs: torch.Tensor,
-    bid: torch.Tensor, logits_dtype_code: int, E: int,
+    bid: torch.Tensor, logits_dtype_code: int, E: int, center_logits: bool,
     need_x: bool, need_l: bool, need_acc: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     dt = x2.dtype
@@ -1456,7 +1477,7 @@ def _moe_routed_top2_bwd_shared_op(
     if need_l:
         d_logits = torch.empty((N, E), device=dev, dtype=l_dt)
         if N > 0:
-            _launch_dlogits_readonly(dy, y_s, top_idx, top_s, inv_order, d_logits, N, D, E, stream, dev_idx)
+            _launch_dlogits_readonly(dy, y_s, top_idx, top_s, inv_order, d_logits, N, D, E, stream, dev_idx, center_logits=center_logits)
     else:
         d_logits = torch.empty(1, device=dev, dtype=l_dt)
 
@@ -1500,7 +1521,7 @@ def _moe_routed_top2_bwd_shared_op(
 
 @_moe_routed_top2_bwd_shared_op.register_fake
 def _(dy, x2, top_idx, top_w, top_s, h, y_s, w_fc, w_out, w_fc_cast, w_out_cast, order, inv_order, offs,
-      bid, logits_dtype_code, E, need_x, need_l, need_acc):
+      bid, logits_dtype_code, E, center_logits, need_x, need_l, need_acc):
     l_dt = torch.bfloat16 if logits_dtype_code == 0 else (torch.float16 if logits_dtype_code == 1 else torch.float32)
     return (
         x2.new_empty(x2.shape) if need_x else x2.new_empty(1),
@@ -1510,10 +1531,11 @@ def _(dy, x2, top_idx, top_w, top_s, h, y_s, w_fc, w_out, w_fc_cast, w_out_cast,
 
 
 def _top2_shared_setup(ctx, inputs, output):
-    x2, logits, _bias, y_sh, w_fc, w_out, w_fc_cast, w_out_cast, E, _tok, bid = inputs
+    x2, logits, _bias, y_sh, w_fc, w_out, w_fc_cast, w_out_cast, E, center_logits, _tok, bid = inputs
     _y_out, _counts, top_idx, top_w, top_s, h, y_s, order, inv_order, offs = output
     ctx.l_code = _dtype_code(logits.dtype)
     ctx.E = E
+    ctx.center_logits = bool(center_logits)
     ctx.sh_dtype = y_sh.dtype
     ctx.save_for_backward(x2, top_idx, top_w, top_s, h, y_s, w_fc, w_out, w_fc_cast, w_out_cast, order, inv_order, offs, bid)
 
@@ -1521,10 +1543,10 @@ def _top2_shared_setup(ctx, inputs, output):
 def _top2_shared_bwd(ctx, grad_y, *_unused):
     x2, top_idx, top_w, top_s, h, y_s, w_fc, w_out, w_fc_cast, w_out_cast, order, inv_order, offs, bid = ctx.saved_tensors
     nx, nl, _, nsh = ctx.needs_input_grad[:4]
-    nacc = ctx.needs_input_grad[9]
+    nacc = ctx.needs_input_grad[10]
     dx2, d_logits, g_tok = _moe_routed_top2_bwd_shared_op(
         grad_y, x2, top_idx, top_w, top_s, h, y_s, w_fc, w_out, w_fc_cast, w_out_cast,
-        order, inv_order, offs, bid, ctx.l_code, ctx.E, nx, nl, nacc,
+        order, inv_order, offs, bid, ctx.l_code, ctx.E, ctx.center_logits, nx, nl, nacc,
     )
     g_sh = (grad_y if grad_y.dtype == ctx.sh_dtype else grad_y.to(ctx.sh_dtype)) if nsh else None
     return (
@@ -1532,7 +1554,7 @@ def _top2_shared_bwd(ctx, grad_y, *_unused):
         d_logits if nl else None,
         None,
         g_sh,
-        None, None, None, None, None,
+        None, None, None, None, None, None,
         g_tok if nacc else None,
         None,
     )
@@ -1920,7 +1942,9 @@ def moe_routed_top2_relu2(
     w_fc: torch.Tensor, w_out: torch.Tensor, E: int,
     w_fc_cast: torch.Tensor | None = None, w_out_cast: torch.Tensor | None = None,
     dw_shared=None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_idx: bool = False,
+    center_logits: bool = False,
+):
     """Single-op fused Top-2 router + sort + ReLU^2 MoE + shared-expert add + zero-`dy_s` backward."""
     empty = x2.new_empty(0)
     wfc_c = empty if w_fc_cast is None else w_fc_cast
@@ -1928,14 +1952,14 @@ def moe_routed_top2_relu2(
     sh_in = empty if y_sh is None else y_sh
     if dw_shared is not None:
         acc_tok, bid = dw_shared
-        y_out, counts = _moe_routed_top2_fwd_shared_op(
-            x2, logits, router_bias, sh_in, w_fc.detach(), w_out.detach(), wfc_c, wout_c, E, acc_tok, bid,
-        )[:2]
-        return y_out, counts
-    y_out, counts = _moe_routed_top2_fwd_op(
-        x2, logits, router_bias, sh_in, w_fc, w_out, wfc_c, wout_c, E,
-    )[:2]
-    return y_out, counts
+        out = _moe_routed_top2_fwd_shared_op(
+            x2, logits, router_bias, sh_in, w_fc.detach(), w_out.detach(), wfc_c, wout_c, E, bool(center_logits), acc_tok, bid,
+        )
+        return (out[0], out[1], out[2]) if return_idx else (out[0], out[1])
+    out = _moe_routed_top2_fwd_op(
+        x2, logits, router_bias, sh_in, w_fc, w_out, wfc_c, wout_c, E, bool(center_logits),
+    )
+    return (out[0], out[1], out[2]) if return_idx else (out[0], out[1])
 
 
 def moe_routed_combine_relu2(

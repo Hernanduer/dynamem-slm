@@ -159,7 +159,7 @@ def test_model_chunk1024_expand16k_forward_step_parity_cpu():
         d=64, n_head=4, head=16, kv_heads=2, n_pre=1, n_loop=1, coda=1,
         coda_n_head=4, coda_kv_heads=2, mlp=128, loop_mlp=128, coda_mlp=128,
         chunk=1024, dk=32, dv=32, expand=16384, active=16, lex_ent=8192,
-        mem_pre_loop=True, near=False, mem_read_heads=2, fed_once=True,
+        mem_read_heads=2, fed_once=True,
         point=16, feed=True, point_pos=True, point_span=True, point_span_mono=True,
         max_loops=2, cap=2,
     )
@@ -282,7 +282,7 @@ def test_cuda_end_to_end_32k_chunk1024_expand16k_fwd_bwd():
         d=128, n_head=4, head=32, kv_heads=2, n_pre=1, n_loop=1, coda=1,
         coda_n_head=4, coda_kv_heads=2, mlp=256, loop_mlp=256, coda_mlp=256,
         chunk=1024, dk=64, dv=256, expand=16384, active=32, lex_ent=8192,
-        mem_pre_loop=True, near=False, mem_read_heads=2, retro_bind=64, retro_heads=1,
+        mem_read_heads=2, retro_bind=64, retro_heads=1,
         point=32, feed=True, point_pos=True, point_span=True, point_span_mono=True,
         max_loops=2, cap=2,
     )
@@ -308,7 +308,7 @@ def test_resume_grow_chunk_expand_lex_ent_cpu():
     base_kw = dict(
         d=64, n_head=4, head=16, kv_heads=2, n_pre=1, n_loop=1, coda=1,
         coda_n_head=4, coda_kv_heads=2, mlp=128, loop_mlp=128, coda_mlp=128,
-        dk=32, dv=32, active=16, mem_pre_loop=True, near=False, mem_read_heads=2,
+        dk=32, dv=32, active=16, mem_read_heads=2,
         point=16, feed=True, point_pos=True, point_span=True, point_span_mono=True,
         max_loops=2, cap=2,
     )
@@ -328,7 +328,7 @@ def test_text_loss_chunk1024_on_512_len_cpu():
         d=64, n_head=4, head=16, kv_heads=2, n_pre=1, n_loop=1, coda=1,
         coda_n_head=4, coda_kv_heads=2, mlp=128, loop_mlp=128, coda_mlp=128,
         chunk=1024, dk=32, dv=32, expand=4096, active=16, lex_ent=1024,
-        mem_pre_loop=True, near=False, mem_read_heads=2, fed_once=True,
+        mem_read_heads=2, fed_once=True,
         max_loops=2, cap=2,
     )
     torch.manual_seed(0)
@@ -349,8 +349,8 @@ def test_preloop_beyond_cg_u_min_and_reset_sync_cpu(monkeypatch):
     cfg = Mod.Config(
         d=64, n_head=4, head=16, kv_heads=2, n_pre=1, n_loop=1, coda=1,
         coda_n_head=4, coda_kv_heads=2, mlp=128, loop_mlp=128, coda_mlp=128,
-        chunk=1024, dk=32, dv=32, expand=4096, active=16, mem_pre_loop=True,
-        near=False, mem_read_heads=2, max_loops=2, cap=2,
+        chunk=1024, dk=32, dv=32, expand=4096, active=16,
+        mem_read_heads=2, max_loops=2, cap=2,
     )
     m = Mod.SLM(cfg)
     calls = []
@@ -358,10 +358,8 @@ def test_preloop_beyond_cg_u_min_and_reset_sync_cpu(monkeypatch):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: calls.append("sync"))
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: ("pool", len(calls)))
     p1 = bcg.PreLoopBeyondCGPool(m)
-    p2 = bcg.BeyondCGPool(m)
     p1.reset()
-    p2.reset()
-    assert calls == ["sync", "sync"], f"expected CUDA sync on both CG pool resets, got {calls}"
+    assert calls == ["sync"], f"expected CUDA sync on CG pool reset, got {calls}"
     # Check U_TIERS floor lookup
     m.beyond_cg_u_min = 32768
     u_min = int(getattr(m, "beyond_cg_u_min", 0) or 0)

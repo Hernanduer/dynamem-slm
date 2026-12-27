@@ -138,22 +138,13 @@ ends of the question.
 
 ## How the memory works
 
-Each token issues a query `q` and reads `(M + dM) q` at the end of every loop pass (a model
-built from 18 November has no trained `M`, `Config.no_m`: it reads what the conversation wrote
-and nothing else, and where nothing was written, nothing). When a
-128-token chunk fills, every token in it is written into `dM`: the key is the query of the token
-before it, the value is a projection of the token itself, so a later position in a similar context
-retrieves what came next last time. The write is a delta-rule step (it stores the error, so a new
-value for an old key replaces it) scaled by a learned gate. A token's write is fixed by its first
-loop pass, before it has read the memory.
-
-From its second stage on a model also reads its own chunk as it goes (`Config.near`,
-`Overlay.inside`; `train.reads_inside`): on every pass a token is given what the overlay would
-return if its chunk had ended just before it, that is, the writes of the tokens before it in
-the chunk. Without that, a fact told and asked for inside one chunk was not in the memory yet.
-It has no weights, reads nothing from a later token, and is the same over a whole conversation
-and a token a call. See "A token reads what its own chunk has written" and "When the read comes
-in matters" below.
+Each token issues a query `q` and reads `dM q` at the entrance of every loop pass (there is no
+trained `M`: the memory holds what the conversation and loaded sets wrote, and where nothing was
+written, zero). When a chunk fills, every token in it is written into `dM`: the key is the query
+of the token before it, the value is a projection of the token itself, so a later position in a
+similar context retrieves what came next last time. The write is a delta-rule step (it stores the
+error, so a new value for an old key replaces it) scaled by a learned gate. A token's write is
+fixed by its prelude state, before it enters the loop.
 
 `dM` is state, not parameters, like the KV cache. With `--expand`, keys are spread over a much
 larger space by a fixed random projection that keeps only the 32 strongest units, which lets one
@@ -265,7 +256,6 @@ Other `train.py` options (`train.py --help` has all of them with their defaults)
 | `--second-at N`, `--fall N`, `--floor F` | The second stage after step N (default 14,000 of 26,000); the rate's fall over the last N steps (4,000), down to F of it (0.05) |
 | `--cap 100` | The most passes a token can take, a backstop (0 = eight and no more) |
 | `--reach 24`, `--reach-from 0.54` | The second stage: chains of up to this many steps (0 = one stage), from that share of the steps on (7/13; `--second-at` gives the step) |
-| `--near`, `--no-near` | The read inside a chunk comes in with the second stage unless `--no-near` |
 | `--explore story=0` | The share of its forced passes a task keeps (stories keep none: a story token runs only the passes its gate lets it) |
 | `--halt-regret 4` | How much more a stop that costs counts in the stop gate's loss |
 | `--calm-cost 0.02` | The stop gate learns on story tokens from the passes it let them run: going on was right if it bought more than 0.1 nats and this many for each further pass. Nothing is forced, and the term's gradient stays out of the layers. 0 = the gate learns nothing from stories |

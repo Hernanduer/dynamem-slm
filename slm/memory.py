@@ -1,10 +1,9 @@
 """The overlay memory, `SLM.mem` of `slm.model` (registered there as `mem`, so a checkpoint's keys are those of before):
-`Overlay`, which owns addressing (`query`, `code`), recall (`read`, `pick`, `out`, the read inside a chunk: `inside`,
-`nearby`) and consolidation (`consolidate`, `plan`, `write`); the memory sets as training loads them (`Loaded`,
-`compact_sets`, `nearby_rows_scatter`); the memory of `SLM.step`, a token a call (`Pending`); and the custom autograd
-operations the memory uses (`_Top`, `_Shared`, `_Pairs`; on the card `_Pairs`' sum by the Triton kernels of slm/overlap_kernel.py).
-Moved here unchanged from slm/model.py (20 November: docs/reviews/2026-11-20-cleanup-astra.md, item 1); every name is
-still importable from `slm.model`. `BLOCK` is read here: a test that changes it changes `slm.memory.BLOCK`."""
+`Overlay`, which owns addressing (`query`, `code`), recall (`read`, `pick`, `out`) and consolidation (`consolidate`,
+`plan`, `write`); the memory sets as training loads them (`Loaded`, `compact_sets`); the memory of `SLM.step`, a token
+a call (`Pending`); and the custom autograd operations the memory uses (`_Top`, `_Shared`).
+Moved here from slm/model.py (20 November: docs/reviews/2026-11-20-cleanup-astra.md, item 1); every name is still
+importable from `slm.model`."""
 import functools
 import math
 import os
@@ -18,29 +17,12 @@ from .layers import QK_TOP, RMSNorm, _flash_on, rope, wide
 from .shared_bwd import BucketRegistry
 from .tok import PAD, VOCAB
 
-# `Overlay.overlap` on the card by the Triton kernels of slm/overlap_kernel.py where Triton is there, which nothing waits for
-# (21 November: a review's T4, part B); `_Pairs` on the CPU, and on the card with SLM_TRITON=0 or train.py --no-triton-overlap
-# (a test that changes it changes `slm.memory.TRITON`).
+# Triton kernel switch (SLM_TRITON=0 in the environment disables Triton kernels; tests toggle `slm.memory.TRITON`).
 TRITON = os.environ.get("SLM_TRITON", "1") != "0"
-_KERNELS = None  # slm.overlap_kernel once imported (`kernels`), False without Triton
+_HAS_TRITON = None
 _TOPK_KERNELS = None  # slm.topk_kernel once imported, False without Triton
 _LEX_KERNELS = None  # slm.lex_kernel once imported, False without Triton
 _WRITE_KERNELS = None  # slm.write_kernel once imported, False without Triton
-
-
-def kernels():
-    """slm.overlap_kernel, imported at the first call (Triton is imported with it), or None where Triton is not there or
-    `TRITON` is off."""
-    global _KERNELS
-    if not TRITON:
-        return None
-    if _KERNELS is None:
-        try:
-            from . import overlap_kernel
-        except ImportError:
-            overlap_kernel = False
-        _KERNELS = overlap_kernel
-    return _KERNELS or None
 
 
 def _topk_kernels():
@@ -83,8 +65,17 @@ def _lex_kernels():
 
 
 def on_triton(t):
-    """Whether `Overlay.overlap` sums the pairs of tensors like t by the Triton kernels (t on the card, `TRITON`, Triton there)."""
-    return t.is_cuda and kernels() is not None
+    """Whether Triton kernels can run for tensors like `t` (`t.is_cuda`, `TRITON`, and `triton` importable)."""
+    global _HAS_TRITON
+    if not (t.is_cuda and TRITON):
+        return False
+    if _HAS_TRITON is None:
+        try:
+            import triton  # noqa: F401
+            _HAS_TRITON = True
+        except ImportError:
+            _HAS_TRITON = False
+    return _HAS_TRITON
 
 
 def exact(f):
@@ -102,6 +93,7 @@ def exact(f):
 
 
 TOP_BLOCK = 4096  # row-tile `_Top.forward` into an L2-resident (TOP_BLOCK, K) bf16 buffer (32 MiB @ K=4096; 0 = dense)
+TOP_MEM_ELEMS = 4096 * 4096  # element budget per `_Top` tile (raised on high-L2/high-VRAM GPUs in `train.configure_model`)
 
 
 class _Top(torch.autograd.Function):
@@ -115,7 +107,7 @@ class _Top(torch.autograd.Function):
         tb = TOP_BLOCK
         if tb > 0 and tk and tk.can_triton_top_tiled(q, R, k):
             K_r = int(R.shape[0])
-            blk = min(tb, max(512, (4096 * 4096) // max(K_r, 4096)))
+            blk = min(tb, max(512, TOP_MEM_ELEMS // max(K_r, 4096)))
             top, idx = tk.top_tiled_bf16(q, R, k, blk)
         elif tb > 0 and tk and tk.can_triton_top_tiled_fp32(q, R, k):
             K_r = int(R.shape[0])
@@ -253,85 +245,12 @@ class _Shared(torch.autograd.Function):
             return torch.autograd.grad(got, table, grad.to(got.dtype))[0]
 
 
-BLOCK = 1 << 22  # `_Pairs`: the pairs worked on at a time
-
-
-class _Pairs(torch.autograd.Function):
-    """`Overlay.overlap`'s sum over the pairs of a token's key and a write of its chunk that shares it.
-
-    val (K * active,): the tokens' code values; written (L,): the chunk's writes' values, listed by key (`keyed`);
-    start, n (K * active,): for each of the tokens' keys, where its writes begin in that list and how many are
-    wanted; listed (L,): the list's entries, whose remainder by C is the write's place. -> (K * C,).
-
-    How many pairs there are is the model's doing: 3-5 million a call at training's batch once codes have
-    spread, and 28 million in the first hundred steps of a training, when codes share most keys. As plain
-    operations the sum keeps three 64-bit indices and two values for every pair of every pass until the
-    backward pass (32 bytes a pair: a peak of 7.8 GB against the table's 6.6, `runs/colab/speed-near2`), and
-    even with two 32-bit indices a pair a training from scratch peaked above the table (7.3 GB against 6.8,
-    `runs/speed/near-tree`): the largest call needs 40-50 bytes a pair while it is worked out. So the pairs
-    are made BLOCK at a time, in the forward pass and again in the backward pass, and nothing is kept for a
-    pair: what a call costs does not depend on how many pairs it has. Their number is asked of the card once,
-    in the forward pass (`blocks`); the backward pass has it from there and does not wait."""
-
-    @staticmethod
-    def blocks(n, C):
-        """The tokens' keys cut into runs of about BLOCK pairs -> (the first key, the one after the last, the pairs
-        before the run, its pairs) for each run that has any. n <= C: a key has one write a token at most."""
-        ends = n.cumsum(0)
-        stop = (torch.searchsorted(ends, torch.arange(BLOCK, len(n) * C + BLOCK, BLOCK, device=n.device)) + 1).clamp(max=len(n))
-        if not len(stop):
-            return []
-        out, a, base = [], 0, 0
-        for b, upto in zip(*torch.stack((stop, ends.index_select(0, stop - 1))).tolist()):  # the one wait for the card
-            if upto > base:
-                out.append((a, b, base, upto - base))
-            a, base = b, upto
-        return out
-
-    @staticmethod
-    def run(block, first, n, listed, C, A):
-        """A run's pairs -> for each the token's key, its write's place in the list, and the place it adds to.
-        first: `start` less the pairs before each key, so that a pair's number plus it is its write's place."""
-        a, b, base, size = block
-        e = torch.repeat_interleave(torch.arange(a, b, device=n.device), n[a:b], output_size=size)
-        j = torch.arange(base, base + size, device=n.device) + first.index_select(0, e)
-        return e, j, torch.div(e, A, rounding_mode="floor") * C + listed.index_select(0, j) % C
-
-    @staticmethod
-    def forward(ctx, val, written, start, n, listed, C, A):
-        blocks, first = _Pairs.blocks(n, C), start - n.cumsum(0) + n
-        out = val.new_zeros(len(val) // A * C)
-        for block in blocks:
-            e, j, cell = _Pairs.run(block, first, n, listed, C, A)
-            out.index_add_(0, cell, val.index_select(0, e) * written.index_select(0, j))
-        ctx.save_for_backward(val, written, listed)
-        ctx.kept = start.int(), n.short(), blocks, C, A  # 6 bytes a key of a token: a list's place and a count are small numbers
-        return out
-
-    @staticmethod
-    @torch.autograd.function.once_differentiable
-    def backward(ctx, grad):
-        (val, written, listed), (start, n, blocks, C, A) = ctx.saved_tensors, ctx.kept
-        n = n.long()
-        first = start - n.cumsum(0) + n
-        to_val = torch.zeros_like(val) if ctx.needs_input_grad[0] else None
-        to_written = torch.zeros_like(written) if ctx.needs_input_grad[1] else None
-        for block in blocks:
-            e, j, cell = _Pairs.run(block, first, n, listed, C, A)
-            g = grad.index_select(0, cell)
-            if to_val is not None:
-                to_val.index_add_(0, e, g * written.index_select(0, j))
-            if to_written is not None:
-                to_written.index_add_(0, j, g * val.index_select(0, e))
-        return to_val, to_written, None, None, None, None, None
-
-
 class Overlay(nn.Module):
-    """Associative memory: a trained matrix M plus an overlay dM written during the conversation.
+    """Associative memory: an ephemeral overlay dM written during the conversation.
 
-    Read:  r_t = M q_t + dM z_t, added to the residual stream at the end of every loop pass. q is
-           the token's query; z is its key code, which is q itself or, with `expand`, a sparse
-           expansion of q (see `code`). dM is stored transposed, (keys, dv): one row per key unit.
+    Read:  r_t = dM z_t, added to the residual stream before the loop blocks. q is the token's
+           query; z is its key code, which is q itself or, with `expand`, a sparse expansion of q
+           (see `code`). dM is stored transposed, (keys, dv): one row per key unit.
     Write: at a chunk boundary, each token t of the chunk binds the key of the token before it
            (taken on that token's first pass) to value v_t. A later position in a similar context
            then retrieves what followed last time. A learned gate scales each write.
@@ -362,9 +281,6 @@ class Overlay(nn.Module):
             self.q_extra = nn.Linear(c.d, (self.read_h - 1) * c.dk, bias=False)
             self.o_extra = nn.Linear((self.read_h - 1) * c.dv, c.d, bias=False)
             nn.init.normal_(self.o_extra.weight, std=1e-3)
-        self.slow = not c.no_m  # without M a read is what the conversation wrote and nothing else: a written key returns its value
-        if self.slow:           # either way (the write stores v - M q, the read adds M q back), so M only speaks where nothing was written
-            self.M = nn.Parameter(torch.zeros(c.dv, c.dk))
         self.eta = nn.Parameter(torch.zeros(()))  # write step size = 2 * sigmoid(eta)
         nn.init.constant_(self.gate.bias, -1.0)
         # v17 (`Config.retro_bind`, D230): causal retrospective pointer-gathered binder writing into the same dM.
@@ -404,15 +320,8 @@ class Overlay(nn.Module):
 
     @exact
     def out_extra(self, q_list, parts_list):
-        """Project extra read heads through `o_extra`: q_list (H-1 tensors of (..., dk)),
-        parts_list (H-1 lists of (..., dv)) -> (..., d)."""
-        vals = []
-        for q_i, parts_i in zip(q_list, parts_list):
-            g_i = sum(parts_i[1:], parts_i[0])
-            if self.slow:
-                slow = q_i.to(self.M.dtype) @ self.M.T
-                g_i = slow.to(g_i.dtype) + g_i
-            vals.append(g_i)
+        """Project extra read heads through `o_extra`: parts_list (H-1 lists of (..., dv)) -> (..., d)."""
+        vals = [sum(parts_i[1:], parts_i[0]) for parts_i in parts_list]
         return self.o_extra(torch.cat(vals, dim=-1).to(self.o_extra.weight.dtype))
 
     @exact
@@ -459,9 +368,6 @@ class Overlay(nn.Module):
     def out_heads(self, qs, parts):
         """Fused multi-head output projection (`mem_read_heads > 1`): sums parts (..., H, dv) and runs ONE GEMM `[o, o_extra]`."""
         got = sum(parts[1:], parts[0])
-        if self.slow:
-            slow = qs.to(self.M.dtype) @ self.M.T
-            got = slow.to(got.dtype) + got
         w_o = self._w_o_all()
         return F.linear(got.flatten(-2).to(w_o.dtype), w_o)
 
@@ -565,8 +471,6 @@ class Overlay(nn.Module):
     @exact
     def read(self, q, z, dM):
         got = self.recall(z, dM)
-        if self.slow:
-            got = (q.to(self.M.dtype) @ self.M.T).to(got.dtype) + got
         return self.o(got.to(self.o.weight.dtype))
 
     @exact
@@ -574,8 +478,6 @@ class Overlay(nn.Module):
         """`read` for single tokens, each with an overlay of its own among dM (N, keys, dv):
         q (K, dk), codes (K, .), own (K,) which overlay -> (K, d)."""
         got = self.picked(z, dM, own)
-        if self.slow:
-            got = (q.to(self.M.dtype) @ self.M.T).to(got.dtype) + got
         return self.o(got.to(self.o.weight.dtype))
 
     def picked(self, z, dM, own, shared=None):
@@ -588,12 +490,9 @@ class Overlay(nn.Module):
 
     @exact
     def out(self, q, parts):
-        """`read` of several reads at once: what a token reads from the overlay, the sets loaded in its chunk and its chunk's
-        own writes, (..., dv) each, summed before the one output layer `o` (it has no bias: the same numbers to rounding as `o`
-        of each, added). Until 19 November `o` was taken of each (19 November, build/es1: a review's T9)."""
+        """`read` of several reads at once: what a token reads from the overlay and the sets loaded in its chunk,
+        (..., dv) each, summed before the one output layer `o`."""
         got = sum(parts[1:], parts[0])
-        if self.slow:
-            got = (q.to(self.M.dtype) @ self.M.T).to(got.dtype) + got
         return self.o(got.to(self.o.weight.dtype))
 
     fast_crowd = False  # set by training (train.py): `crowding` as one sum a key
@@ -623,366 +522,6 @@ class Overlay(nn.Module):
         # autocast the product of the two failed (20 November, evening: a review of the second review's changes, finding 1)
         return (wide(self.recall((idx, val), codes)).abs() @ wide(g)).clamp(min=1.0)
 
-    fast_near = False  # set by training (train.py): `inside` and `nearby` by matching keys (`overlap`)
-    near_half = True   # with `fast_near`: `inside` finds the overlaps of each write with the writes before it alone, and the rest
-                       # by symmetry (train.py --no-near-half: every pair found, as until 21 November)
-
-    def keyed(self, z):
-        """The writes of every chunk listed by key, for `overlap`. z: sparse codes (N, C, active).
-        -> the code entries as one number each (chunk, key, place in the chunk), in order; for
-        every (chunk, key) where its first entry stands in that order and how many it has; the
-        entries' values in that order; C and active."""
-        idx, val = z
-        N, C, A = idx.shape
-        K = len(self.R)
-        kdt = torch.int32 if (N * K * C < (1 << 31) and N * C * A < (1 << 31)) else torch.int64
-        key = (idx.to(kdt) + torch.arange(N, device=idx.device, dtype=kdt).view(N, 1, 1) * K) * C + torch.arange(C, device=idx.device, dtype=kdt).view(1, C, 1)
-        key, order = key.flatten().sort()  # a token's keys are all different, so no two entries are the same number
-        bucket = torch.div(key, C, rounding_mode="floor")
-        counts = bucket.new_zeros(N * K).scatter_add_(0, bucket.long(), bucket.new_ones(bucket.shape))
-        return key, counts.cumsum(0, dtype=kdt) - counts, counts, wide(val).flatten().index_select(0, order), C, A
-
-    def overlap(self, idx, val, own, keyed, at=None):
-        """z_t . k_s of tokens t with the writes s of their chunk, found key by key.
-        idx, val (K, active): the tokens' codes; own (K,): the chunk of each; at (K,): the place
-        of each in its chunk, when only the writes before it are wanted (the others come back
-        as zeros). -> (K, C).
-
-        The numbers `recall(z, table)` reads from the table of `inside` (4,096 keys by 128
-        writes a chunk, nearly all of it zeros: a token reads 32 rows of 128 and four or five
-        in a hundred of what it reads is a write). Here a token's keys are looked up in the
-        list of its chunk's writes by key, and only the pairs that share a key are multiplied:
-        17,000-24,000 a chunk against 524,288 numbers read (the test set's conversations, a
-        model trained with the read), and half of that where only the writes before the token
-        count. The same products, added in another order (tests/test_core.py holds the two forms
-        against each other in 64 bits). Training uses it from 18 November (the user: "Take the
-        improved findings yes"); scoring and `step` keep the table, which is no slower there, so
-        that no score of an earlier checkpoint moves by a rounding. On the card the pairs are
-        summed by Triton kernels (slm/overlap_kernel.py, `on_triton`; 21 November), which the host
-        does not wait for, elsewhere by `_Pairs`: the same numbers to rounding."""
-        listed, first, counts, written, C, A = keyed
-        kdt = listed.dtype
-        key = (idx.to(kdt) + own.to(kdt)[:, None] * len(self.R)).flatten()
-        start = first.index_select(0, key)
-        if at is None:
-            n = counts.index_select(0, key)  # the writes that share each of the tokens' keys
-        else:                                # ... those of them that stand before the token: a key's writes are listed by place
-            n = torch.searchsorted(listed, key * C + at.to(kdt).repeat_interleave(A)) - start
-        val = wide(val).flatten()
-        if on_triton(val):
-            return kernels().overlap(val, written, start, n, listed, C, A).view(len(idx), C)
-        return _Pairs.apply(val, written, start, n, listed, C, A).view(len(idx), C)
-
-    @exact
-    def _inside_tail(self, kq, val, v, g, back, lower):
-        """Post-`overlap` body of `inside` (`fast_near` & `near_half`): compiled as `SLM.quick_inside` during training
-        to fuse ~15 eager fp32 `(N, C, C)` ops (`both`, `abs`, `cumsum`, `pad`, `clamp`, `sigmoid`, `tril`, `err`)."""
-        err = v - (kq @ self.M.T + back if self.slow else back)
-        g = wide(g)
-        w = wide(val)
-        both = lower + lower.transpose(1, 2) + torch.diag_embed((w * w).sum(-1))  # (each cell one term and zeros: no rounding)
-        upto = (both.abs() * g.transpose(1, 2)).cumsum(-1)  # [s, j]: the gated writes up to j that share s's key
-        crowd = F.pad(upto[..., :-1], (1, 0)).clamp(min=1.0)                       # [s, t]: ... before token t
-        weigh = (2 * torch.sigmoid(wide(self.eta)) * g / crowd).transpose(1, 2).tril(-1)  # [t, s]: nothing from itself or from later
-        return weigh, wide(err), both
-
-    @exact
-    def inside(self, kq, z, v, g, back, keep=False, quick=None):
-        """`near`: one chunk's own writes as the tokens inside it can read them, prepared once for
-        every pass. kq (N, C, dk), z sparse codes (N, C, active), v (N, C, dv), g (N, C, 1): the
-        chunk's writes, as `consolidate` takes them; back (N, C, dv): what each write's key
-        returns from the overlay as the chunk finds it.
-        -> the write keys as a table (N, keys, C), a weight for each reader and write (N, C, C),
-        and what each write adds along its key (N, C, dv): for `nearby`. keep: and fourth the
-        writes' overlaps with one another (N, C, C), for pass 0's read (`nearby_first`), or None.
-
-        Why. The overlay is written when a chunk ends, so a fact told and asked for inside one
-        chunk of 128 tokens was not in it: the model answered "<load>", the call for an entry
-        that was never told (35% of such recalls right, against 70% for a fact told a chunk
-        earlier, in conversations of nothing else: 18 November). What the chunk will write is
-        known as soon as each token has had its first pass, so a token can read it then. With
-        the read, after 2,000 steps of training on it: 93%, and 91% a chunk earlier; the
-        tested model with the read only switched on: 81%. No weights.
-
-        What a token reads is what the overlay would return if the chunk had ended just
-        before it: `consolidate`'s step over the writes before the token, each divided by the
-        gated writes before the token that share its key. So nothing is read from a token
-        that comes later, the read is the same a token a call (`step`), and a chunk's last
-        token reads very nearly what the next chunk will find written.
-
-        With `fast_near` and `near_half` (21 November: a review's T4, part A1) the overlaps of the writes with one another,
-        `both` (N, C, C), are found for each write with the writes before it alone (`overlap` with `at`: half the pairs), the
-        rest by symmetry (k_s . k_t = k_t . k_s, the same products) and the diagonal as each code's sum of squares (a token's
-        keys are all different: a write shares each of its keys with itself once). The lower half is the number found before,
-        the products added in the same order; the upper half and the diagonal are the same products added in another order
-        (the card's index_add_ adds them in no fixed order anyway). The `.abs()` below stays although every overlap is >= 0
-        (a code's weights are: `code`): its gradient at an exact zero is 0, that of no `.abs()` 1, and an overlap is an exact
-        zero with a pair in it where a code's weight is 0 (a tie at the top-k cut, likelier in 16 bits)."""
-        idx, val = z
-        N, C, _ = idx.shape
-        if self.fast_near and self.near_half:
-            table = self.keyed(z)
-            own = torch.arange(N, device=idx.device).repeat_interleave(C)
-            lower = self.overlap(idx.flatten(0, 1), val.flatten(0, 1), own, table, torch.arange(C, device=idx.device).repeat(N)).view(N, C, C)
-            fn = quick if quick is not None else self._inside_tail
-            weigh, err, both = fn(kq, val, v, g, back, lower)
-            return (table, weigh, err, both if self.near_reuse else None) if keep else (table, weigh, err)
-        err = v - (kq @ self.M.T + back if self.slow else back)
-        g = wide(g)  # the sums in 32 bits, as `crowding` takes them
-        if self.fast_near:  # no table: the writes by key (`overlap`), which `nearby` takes in the table's place
-            table = self.keyed(z)
-            own = torch.arange(N, device=idx.device).repeat_interleave(C)
-            both = self.overlap(idx.flatten(0, 1), val.flatten(0, 1), own, table).view(N, C, C)
-        else:
-            table = val.new_zeros(N, len(self.R), C).scatter(1, idx.long().transpose(1, 2), val.transpose(1, 2))  # one column per write
-            both = wide(self.recall(z, table))
-        upto = (both.abs() * g.transpose(1, 2)).cumsum(-1)  # [s, j]: the gated writes up to j that share s's key
-        crowd = F.pad(upto[..., :-1], (1, 0)).clamp(min=1.0)                       # [s, t]: ... before token t
-        weigh = (2 * torch.sigmoid(wide(self.eta)) * g / crowd).transpose(1, 2).tril(-1)  # [t, s]: nothing from itself or from later
-        if keep:  # (`forward`'s pass 0, `nearby_first`: with `fast_near` and `near_reuse`, the overlaps; else None)
-            return table, weigh, wide(err), both if self.fast_near and self.near_reuse else None
-        return table, weigh, wide(err)
-
-    near_reuse = True  # with `fast_near`: pass 0 reads its chunk's writes from `inside`'s overlaps (`nearby_first`; train.py --no-near-reuse:
-                       # found again, as until 21 November)
-
-    @exact
-    def nearby_first(self, z, table, weigh, err, both):
-        """`nearby` at pass 0 of `forward` (`fast_near`), from `inside(keep=True)`'s overlaps of the writes with one another, both
-        (N, C, C). z: pass 0's codes (N, C, active), whose shift by one place the writes' keys are (`forward`: the write of
-        place t + 1 is keyed by token t's pass-0 code, the same numbers), so token t's overlap with write s is both[t + 1, s]:
-        found already for every token but the last of a chunk, whose overlaps (a token a chunk, the writes before it) are
-        found here (`overlap`). The writes at or after a token are left out (`tril`) as `nearby` leaves them. -> (N, C, dv).
-
-        `nearby` found every token's overlaps again, pass 0's `overlap` over every token of the batch (21 November: a review's
-        T4, part A2). The same numbers: both[t + 1, s] for s < t is the lower half of `inside`'s overlaps, the products of
-        token t + 1's keys with write s's added in the order of its keys, as `overlap` adds token t's (they are one code);
-        the gradient comes back through `inside`'s overlaps, the same sums in another order."""
-        (idx, val), (N, C) = z, weigh.shape[:2]
-        dev = idx.device
-        last = self.overlap(idx[:, -1], val[:, -1], torch.arange(N, device=dev), table, torch.full((N,), C - 1, dtype=torch.long, device=dev))
-        return (torch.cat((both[:, 1:], last[:, None]), 1).tril(-1) * weigh) @ err
-
-    @exact
-    def inside_now(self, buf, errs):
-        """`inside` for the token being read (`SLM.step`): the writes its chunk has so far, as the
-        state keeps them (keys, codes, values, gates, a token each), and their errors.
-        -> the table (B, keys, n), the weights (B, 1, n), the errors (B, n, dv)."""
-        join = lambda parts: torch.cat(parts, 1)
-        _, kz, _, g = zip(*buf)
-        idx, val = map(join, zip(*kz))
-        g = wide(join(g))
-        table = val.new_zeros(len(val), len(self.R), val.shape[1]).scatter(1, idx.long().transpose(1, 2), val.transpose(1, 2))
-        crowd = (wide(self.recall((idx, val), table)).abs() @ g).clamp(min=1.0)
-        return table, (2 * torch.sigmoid(wide(self.eta)) * g / crowd).transpose(1, 2), wide(join(errs))
-
-    def near_add(self, kept, z, g, err, C):
-        """`SLM.step`: one more write of the chunk being read, for the tokens after it to read (`near_now`). kept: None
-        at a chunk's first token, else what this returned before. z: the write's sparse code (B, 1, active); g (B, 1, 1):
-        its gate; err (B, 1, dv): what it adds along its key (`miss`). -> kept: the codes, gates and errors of the
-        chunk's writes so far in buffers a chunk long, the sum of the gated codes a key unit (B, keys), and how many.
-
-        `inside_now` laid the writes out again for every token as a (B, keys, n) table, 2 MB a stream late in a chunk
-        and half a gigabyte for the 256 streams of a closed-loop scoring, to take a few rows of it. (18 November: a
-        review, docs/reviews/2026-11-18-model-performance-gemini-neon.md, C2.)"""
-        idx, val = z
-        if kept is None:
-            B, _, A = idx.shape
-            kept = [idx.new_zeros(B, C, A), val.new_zeros(B, C, A), wide(g).new_zeros(B, C, 1), wide(err).new_zeros(B, C, err.shape[-1]),
-                    wide(val).new_zeros(B, len(self.R)), 0]
-        n = kept[5]
-        kept[0][:, n], kept[1][:, n], kept[2][:, n], kept[3][:, n] = idx[:, 0].to(kept[0].dtype), val[:, 0], wide(g[:, 0]), wide(err[:, 0])
-        kept[4].scatter_add_(1, idx[:, 0].long(), wide(val[:, 0]) * wide(g[:, 0]))
-        kept[5] = n + 1
-        return kept
-
-    @exact
-    def near_now(self, kept):
-        """`inside` for the token being read (`SLM.step`), from `near_add`'s buffers: -> the codes of the writes its chunk
-        has so far (B, n, active), their weights (B, 1, n) and their errors (B, n, dv), for `nearby_now`.
-        The gated writes that share a write's key are counted from the one sum a key unit (the weights of a code
-        are not negative, so a sum of overlaps is the overlap with the sum: `crowding`'s short form)."""
-        idx, val, g, err, bins, n = kept
-        idx, val = idx[:, :n], val[:, :n]
-        crowd = (bins.gather(1, idx.flatten(1).long()).view_as(val) * wide(val)).sum(-1, keepdim=True).clamp(min=1.0)
-        return (idx, val), (2 * torch.sigmoid(wide(self.eta)) * g[:, :n] / crowd).transpose(1, 2), err[:, :n]
-
-    @exact
-    def nearby_now(self, z, writes, weigh, err):
-        """`nearby` for the token being read: its pass's code z (B, 1, active) against the writes of `near_now`
-        -> (B, 1, dv). The code is written out over the key units once (16 KB a stream) and each write takes its
-        own units of it."""
-        (qi, qv), (idx, val) = z, writes
-        dense = wide(qv).new_zeros(len(qi), len(self.R)).scatter_(1, qi[:, 0].long(), wide(qv[:, 0]))
-        both = (dense.gather(1, idx.flatten(1).long()).view_as(val) * wide(val)).sum(-1)
-        return (both[:, None] * weigh) @ err
-
-    @exact
-    def nearby_now_heads(self, zs, writes, weigh, err):
-        """Fused multi-head `nearby_now`: zs (B, 1, H, active) -> (B, 1, H, dv). Uses bit-exact Triton `nearby_sdot_h2`
-        when eligible (eliminating dense `(B, H, K)` scatter + `(B, H, C*A)` gather + sum)."""
-        (qi, qv), (idx, val) = zs, writes
-        B, _, H, _ = qi.shape
-        n_w, A = idx.shape[1], idx.shape[2]
-        if TRITON and qi.is_cuda and H == 2 and A in (16, 32) and n_w > 0 and (n_w % 8 == 0) and err.dtype == torch.float32 and qv.dtype != torch.float64:
-            from .beyond_cg import can_nearby_sdot_h2, nearby_sdot_h2
-            qi0 = qi[:, 0] if qi.dtype == idx.dtype else qi[:, 0].to(idx.dtype)
-            if can_nearby_sdot_h2(qi0, idx):
-                bw = nearby_sdot_h2(qi0, wide(qv[:, 0]), idx, wide(val), wide(weigh[:, 0]))
-                return (bw @ err).unsqueeze(1)
-        dense = wide(qv).new_zeros(B, H, len(self.R)).scatter_(2, qi[:, 0].long(), wide(qv[:, 0]))
-        flat_w = idx.flatten(1).long()[:, None].expand(B, H, n_w * A)
-        both = (dense.gather(2, flat_w).view(B, H, n_w, A) * wide(val)[:, None]).sum(-1)
-        return ((both * weigh) @ err).unsqueeze(1)
-
-    def near_run(self, kept, z, g, err, C):
-        """`near_add` for a run of L writes a stream at once (`SLM.prefill`): z (B, L, active), g (B, L, 1), err (B, L, dv),
-        the writes of places n..n+L-1 of the chunk. -> kept, and the writes before the run and their sum a key unit (B, keys)
-        as the run found them, for `nearby_run`."""
-        idx, val = z
-        B, L, A = idx.shape
-        if kept is None:
-            kept = [idx.new_zeros(B, C, A), val.new_zeros(B, C, A), wide(g).new_zeros(B, C, 1), wide(err).new_zeros(B, C, err.shape[-1]),
-                    wide(val).new_zeros(B, len(self.R)), 0]
-        n, before = kept[5], kept[4].clone()
-        kept[0][:, n:n + L], kept[1][:, n:n + L], kept[2][:, n:n + L], kept[3][:, n:n + L] = idx.to(kept[0].dtype), val, wide(g), wide(err)
-        kept[4].scatter_add_(1, idx.flatten(1).long(), (wide(val) * wide(g)).flatten(1))  # (a token's keys are all different: `near_add`'s adds, in its order)
-        kept[5] = n + L
-        return kept, (n, before)
-
-    @exact
-    def nearby_run(self, z, kept, n0, before, most=1 << 22):
-        """`near_now` and `nearby_now` for a run of L tokens a stream (`SLM.prefill`): each reads the writes of its chunk
-        before it, those before the run (n0) and the run's own before it, each divided by the gated writes before the token
-        that share its key. z: the run's codes (B, L, active); kept: `near_run`'s, with the run's writes in it; before: the
-        sum a key unit as the run found it. -> (B, L, dv). The sums a key unit each token found are laid out for the run,
-        (L, keys) a stream, so the streams are taken a few at a time (at most `most` numbers a table)."""
-        (qi, qv), (idx, val, g, err, _, P) = z, kept
-        B, L, A = qi.shape
-        keys, mine = len(self.R), slice(n0, P - 1)
-        widx, wval, wg, werr = idx[:, :P].long(), wide(val[:, :P]), g[:, :P], err[:, :P]
-        seen = torch.arange(P, device=qi.device) < n0 + torch.arange(L, device=qi.device)[:, None]  # (L, P): the writes before each token
-        scale, out = 2 * torch.sigmoid(wide(self.eta)), wval.new_zeros(B, L, err.shape[-1])
-        each = max(1, most // (L * max(keys, P * A)))
-        for s in range(0, B, each):
-            e = slice(s, s + each)
-            b = len(widx[e])
-            adds = wval.new_zeros(b, L - 1, keys).scatter_add_(2, idx[e, mine].long(), wval[e, mine] * wg[e, mine])  # the run's writes, a token's a row
-            # (added, as `near_add` adds them: a code's keys are all different (`Overlay.code`'s topk), so this is the scatter's numbers)
-            bins = torch.cat((before[e, None], adds), 1).cumsum(1)  # (b, L, keys): the sum a key unit each token of the run found
-            at = widx[e].flatten(1)[:, None].expand(b, L, P * A)
-            crowd = (bins.gather(2, at).view(b, L, P, A) * wval[e, None]).sum(-1).clamp(min=1.0)
-            weigh = (scale * wg[e].transpose(1, 2) / crowd).masked_fill(~seen, 0)
-            dense = wval.new_zeros(b, L, keys).scatter_(2, qi[e].long(), wide(qv[e]))
-            both = (dense.gather(2, at).view(b, L, P, A) * wval[e, None]).sum(-1)
-            out[e] = (both * weigh) @ werr[e]
-        return out
-
-    @exact
-    def nearby_run_heads(self, zs, kept, n0, before, most=1 << 22):
-        """Fused multi-head `nearby_run` (`SLM.prefill`): computes write-side `bins`/`crowd`/`weigh` ONCE for all H heads.
-        zs (B, L, H, active) -> (B, L, H, dv)."""
-        (qi, qv), (idx, val, g, err, _, P) = zs, kept
-        B, L, H, _ = qi.shape
-        A = idx.shape[-1]
-        keys, mine = len(self.R), slice(n0, P - 1)
-        widx, wval, wg, werr = idx[:, :P].long(), wide(val[:, :P]), g[:, :P], err[:, :P]
-        seen = torch.arange(P, device=qi.device) < n0 + torch.arange(L, device=qi.device)[:, None]
-        scale, out = 2 * torch.sigmoid(wide(self.eta)), wval.new_zeros(B, L, H, err.shape[-1])
-        each = max(1, most // (L * max(keys, P * A)))
-        for s in range(0, B, each):
-            e = slice(s, s + each)
-            b = len(widx[e])
-            adds = wval.new_zeros(b, L - 1, keys).scatter_add_(2, idx[e, mine].long(), wval[e, mine] * wg[e, mine])
-            bins = torch.cat((before[e, None], adds), 1).cumsum(1)
-            at = widx[e].flatten(1)[:, None].expand(b, L, P * A)
-            crowd = (bins.gather(2, at).view(b, L, P, A) * wval[e, None]).sum(-1).clamp(min=1.0)
-            weigh = (scale * wg[e].transpose(1, 2) / crowd).masked_fill(~seen, 0)  # (b, L, P)
-            for hi in range(H):
-                dense = wval.new_zeros(b, L, keys).scatter_(2, qi[e, :, hi].long(), wide(qv[e, :, hi]))
-                both = (dense.gather(2, at).view(b, L, P, A) * wval[e, None]).sum(-1)
-                out[e, :, hi] = (both * weigh) @ werr[e]
-        return out
-
-    @exact
-    def miss(self, kq, z, v, dM):
-        """What a write adds along its key: its value less what the key returns already."""
-        back = self.recall(z, dM)
-        return v - ((kq.to(self.M.dtype) @ self.M.T).to(back.dtype) + back if self.slow else back)
-
-    @exact
-    def nearby(self, z, table, weigh, err, chunks=None):
-        """What tokens read on a pass from their chunk's own writes (`inside`).
-        z: the pass's codes (N, C, active) -> (N, C, dv), to go through `o` like any read.
-        chunks (N,): with `fast_near`, which of `inside`'s chunks these are (`weigh`, `err` sliced to them), where not all."""
-        if isinstance(table, tuple):  # `fast_near`: the writes by key, and of them the ones before each token (`weigh` is zero for the rest)
-            (idx, val), (N, C) = z, weigh.shape[:2]
-            own, at = (torch.arange(N, device=idx.device) if chunks is None else chunks).repeat_interleave(C), torch.arange(C, device=idx.device).repeat(N)
-            return (self.overlap(idx.flatten(0, 1), val.flatten(0, 1), own, table, at).view(N, C, C) * weigh) @ err
-        assert chunks is None, "the table of the writes is for a whole batch"
-        return (wide(self.recall(z, table)) * weigh) @ err
-
-    @exact
-    def nearby_heads(self, zs, table, weigh, err, chunks=None):
-        """Fused multi-head `nearby`: zs (N, C, H, active) -> (N, C, H, dv) in 1 `overlap` + 1 batched matmul."""
-        if isinstance(table, tuple):
-            (idx, val), (N, C) = zs, weigh.shape[:2]
-            H = idx.shape[2]
-            own = (torch.arange(N, device=idx.device) if chunks is None else chunks).repeat_interleave(C * H)
-            at = torch.arange(C, device=idx.device).repeat_interleave(H).repeat(N)
-            ov = self.overlap(idx.flatten(0, 2), val.flatten(0, 2), own, table, at).view(N, C, H, C)
-            return ((ov.transpose(1, 2) * weigh[:, None]) @ err[:, None]).transpose(1, 2)
-        assert chunks is None, "the table of the writes is for a whole batch"
-        ov = wide(self.recall_heads(zs, table))  # (N, C, H, C)
-        return ((ov.transpose(1, 2) * weigh[:, None]) @ err[:, None]).transpose(1, 2)
-
-    @exact
-    def nearby_at(self, z, table, weigh, err, own, at, sorted_unique=False):
-        """`nearby` for some tokens alone (`SLM._thin_read`): codes (K, active) of the tokens at place `at` (K,) of the chunks
-        `own` (K,), no two at one place -> (K, dv). On CUDA with Triton and sorted unique `(own, at)`, uses chunk-tiled
-        `slm::near_apply_fwd` with zero `(N, C, C)` expansion; otherwise scatters into `(N, C, C)`."""
-        idx, val = z
-        if isinstance(table, tuple):  # `fast_near`: the writes by key
-            both = self.overlap(idx, val, own, table, at)
-        else:
-            both = wide(self.picked(z, table, own))  # `recall`'s lookup of those tokens' rows in the table of the writes
-        if sorted_unique and on_triton(both):
-            b3 = both.unsqueeze(1)
-            ok = kernels()
-            if ok.can_triton_near_apply(b3, weigh, err):
-                return ok.near_apply_packed(b3, weigh, err, own, at, causal=True)[:, 0]
-        full = both.new_zeros(weigh.shape).index_put((own, at), both)
-        return ((full * weigh) @ err)[own, at]
-
-    @exact
-    def nearby_at_heads(self, zs, table, weigh, err, own, at, sorted_unique=False):
-        """Fused multi-head `nearby_at`: zs (K, H, active) -> (K, H, dv) in 1 `overlap` + chunk-tiled packed matmul (no dense `(N, H, C, C)`)."""
-        idx, val = zs
-        K, H, _ = idx.shape
-        if isinstance(table, tuple):
-            both = self.overlap(idx.flatten(0, 1), val.flatten(0, 1), own.repeat_interleave(H), table, at.repeat_interleave(H)).view(K, H, -1)
-        else:
-            both = wide(self.picked_heads(zs, table, own))  # (K, H, C)
-        if sorted_unique and on_triton(both):
-            ok = kernels()
-            if ok.can_triton_near_apply(both, weigh, err):
-                return ok.near_apply_packed(both, weigh, err, own, at, causal=True)
-        N, C, _ = weigh.shape
-        full = both.new_zeros(N, H, C, C).index_put((own[:, None], torch.arange(H, device=own.device)[None, :], at[:, None]), both)
-        return ((full * weigh[:, None]) @ err[:, None])[own, :, at]
-
-    @exact
-    def nearby_rows(self, z, table, weigh, err, own, at):
-        """`nearby` for single tokens: codes (K, active) of the tokens at place `at` (K,) of the
-        chunks `own` (K,) -> (K, dv)."""
-        idx, val = z
-        if isinstance(table, tuple):  # `fast_near`: the writes by key
-            return ((self.overlap(idx, val, own, table, at) * weigh[own, at])[:, None] @ err[own])[:, 0]
-        keys, C = table.shape[1:]
-        got = F.embedding_bag(idx + own[:, None] * keys, table.reshape(-1, C), per_sample_weights=val.to(table.dtype), mode="sum")
-        return ((wide(got) * weigh[own, at])[:, None] @ err[own])[:, 0]
-
-    @exact
     def record(self, h, valid):
         """What a token would write: its value, and a gate that is shut on padding."""
         return self.v(h), torch.sigmoid(wide(self.gate(h))) * valid[..., None]  # (in 32 bits: in 16 a logit of 6.5 was a gate of 1, with no gradient)
@@ -1070,19 +609,9 @@ class Overlay(nn.Module):
 
     @exact
     def consolidate(self, dM, q, z, v, g):
-        """One preconditioned delta-rule step on sum_t g_t |v_t - (M q_t + dM z_t)|^2, for the write
-        keys (q, z) of one chunk.
-
-        Writing the error rather than the value makes a new binding replace an old one for the same
-        key. `crowd` counts the gated writes sharing a key direction and divides the step between
-        them, which keeps the step from overshooting when keys are correlated.
-
-        Sparse codes are written sparsely: each token only adds to its `active` rows of dM, and
-        the overlaps between codes come from row lookups too. Same result as writing them out in
-        full, about a third faster on long conversations.
-        """
+        """One preconditioned delta-rule step on sum_t g_t |v_t - dM z_t|^2, for the write keys (q, z) of one chunk."""
         back = self.recall(z, dM)
-        err = v - ((q.to(self.M.dtype) @ self.M.T).to(back.dtype) + back if self.slow else back)
+        err = v - back
         if not isinstance(z, tuple):  # (the step's sums in 32 bits or more, as `crowding` takes them, and the step in z's type)
             crowd = (wide(z @ z.transpose(1, 2)).abs() @ wide(g)).clamp(min=1.0)
             return dM + z.transpose(1, 2).to(dM.dtype) @ (2 * torch.sigmoid(wide(self.eta)) * wide(g) / crowd * err).to(dM.dtype)
@@ -1108,24 +637,12 @@ class Overlay(nn.Module):
 
     @exact
     def plan(self, q, z, v, g, quick=None):
-        """`consolidate` for all the chunks of a conversation, the part that does not depend on
-        the overlay: what each key returns from M, how crowded its direction is, and so how
-        large its step is. Done once for every chunk together, it leaves `write` little to do
-        chunk after chunk, which is where a training step spent a third of its operations.
-        q (B, n, C, dk), z sparse codes (B, n, C, active), v (B, n, C, dv), g (B, n, C, 1)
-        -> for each chunk: its keys' rows and weights, what M returns, the values, the step sizes."""
+        """`consolidate` for all chunks of a conversation, precomputing crowding, step scale, and flat row offsets."""
         idx, val = z
         n = idx.shape[1]
         rows, scale = (quick if quick is not None else self._plan_core)(idx, val, g)
-        # Each chunk's slice a tensor of its own, contiguous and not a view: the same layout whatever n is and whichever the chunk.
-        # Cut along dim 1, a slice's strides held n, and the compiled `write` (`quick_write`) was compiled again for every number of
-        # chunks until PyTorch's limit, then ran as written (20 November, a review's part 1, item 1); cut from one stacked tensor,
-        # the slices were views at offsets, and it was compiled again for the first chunk's offset and for the stack's size (that
-        # evening: a review of the changes, finding 3). The gradients come back laid out as before (unbind's: stacked on dim 1), so
-        # every sum after them adds in the same order. Without M (`slow`) nothing is taken: None. Copied out two launches a
-        # tensor (`_Lay`), not a launch a chunk (a third review of the speed, item E).
         lay = _Lay.apply
-        return list(zip(*map(lay, (rows, val)), lay(q @ self.M.T) if self.slow else (None,) * n, *map(lay, (v, scale))))
+        return list(zip(*map(lay, (rows, val)), (None,) * n, *map(lay, (v, scale))))
 
     @exact
     def write(self, dM, rows, val, slow, v, scale, keep=False):
@@ -1215,56 +732,55 @@ class Overlay(nn.Module):
         dM.reshape(B * K, dv).index_add_(0, rows.flatten(), add)
         return dM
 
-    def written_back(self, backs, last, kz, seen, sets=None, shared=None, zero_first=False):
-        """`recall(kz, seen, shared)`, what the write keys of every chunk read from the overlay as their chunk finds it (`inside`'s
-        `back`), from the reads the chunks' writes made already (`SLM.back_reuse`, `forward` in training). backs: what each
-        chunk's write read (`write(keep=True)`), (B, C, dv) each, for every chunk but the last, which training does not
-        write; last: the overlay as the last chunk finds it (B, keys, dv); kz: the write keys (B, n, C, active); seen
-        (B, n, keys, dv): the overlay as each chunk finds it; sets: `Loaded` (training's), or None. -> (B, n, C, dv).
+def mark_dm_zero(st):
+    """Record `st['dM']` as known-zero at its current storage version (survives in-place `zero_()` in `reset_state`)."""
+    dM = st["dM"]
+    st["_dM_zero_ref"] = dM
+    st["_dM_zero_ver"] = dM._version
 
-        A write reads the overlay after the sets loaded in its chunk joined it (`Loaded.add_to`), `inside` before (it reads
-        them from the load on: `Loaded.loaded`), so in a row and chunk where a set joined, the read is made again from
-        `seen` (once for two sets in one chunk), and the last chunk's from `last`. Each number is the one `recall` gives: the
-        same products added in the same order where the write reads by embedding_bag (`write`, as written: the same sum a
-        token whatever else is read with it, as the CPU's adds them; tests/test_near_speed.py), to rounding where it reads by
-        a gather and a sum (`write_gathered`, training's compiled `quick_write`).
-        The gradients come back through the writes' reads, the same sums in another order. Until 21 November `forward` read
-        every token's key again (`recall` over the whole batch and a gradient as large as `seen`: a review's T4, part A3;
-        its form, the writes' reads of a chunk with sets taken apart, changed what the writes read, to rounding)."""
-        idx, val = kz
-        B, n, C, _ = idx.shape
-        keys, dv = seen.shape[-2:]
-        if zero_first and n == 1:
-            return seen.new_zeros(B, 1, C, dv)
-        got = torch.stack(list(backs) + [self.recall((idx[:, -1], val[:, -1]), last)], 1)
-        if sets is not None and len(sets.lb):
-            lb, ch = sets.lb, sets.chunk
-            mine = self.bag((idx[lb, ch] + ((lb * n + ch) * keys)[:, None, None]).flatten(0, 1), seen.reshape(-1, dv), val[lb, ch].flatten(0, 1),
-                            shared).view(len(lb), C, dv)  # `recall`'s read of those rows and chunks
-            at = torch.arange(len(lb), device=lb.device)
-            again = ((lb[:, None] == lb) & (ch[:, None] == ch) & (at[:, None] > at)).any(1)  # a set after another of its row in its chunk: counted once
-            fix = got.new_zeros(got.shape).index_put((lb, ch), mine * (~again).to(mine.dtype)[:, None, None], accumulate=True)
-            has = torch.zeros(B, n, dtype=torch.bool, device=lb.device).index_put((lb, ch), torch.ones((), dtype=torch.bool, device=lb.device))
-            got = torch.where(has[..., None, None], fix, got)
-        return got
+
+def clear_dm_zero(st):
+    st.pop("_dM_zero_ref", None)
+    st.pop("_dM_zero_ver", None)
+
+
+def is_dm_zero(st) -> bool:
+    dM = st.get("dM")
+    if dM is None or dM is not st.get("_dM_zero_ref"):
+        return False
+    return dM._version == st.get("_dM_zero_ver", 0)
+
+
+def mark_lex_zero(st):
+    """Record `st['lex_dM']` as known-zero at its current storage version (guards bias-free step-CG unification)."""
+    ldm = st.get("lex_dM")
+    if ldm is not None:
+        st["_lex_zero_ref"] = ldm
+        st["_lex_zero_ver"] = ldm._version
+
+
+def clear_lex_zero(st):
+    st.pop("_lex_zero_ref", None)
+    st.pop("_lex_zero_ver", None)
+
+
+def is_lex_zero(st) -> bool:
+    ldm = st.get("lex_dM")
+    if ldm is None or ldm is not st.get("_lex_zero_ref"):
+        return False
+    return ldm._version == st.get("_lex_zero_ver", 0)
 
 
 class Pending:
     """`SLM.step`'s memory for one call, one token a stream, kept in the state of `SLM.init_state` (its entries "dM", "key",
-    "buf" and "near" are this class's; `fresh` makes the first three): the overlay; the query and key code of each stream's
-    token before, to which this token's value is bound; the chunk's writes so far, folded into the overlay at its end
-    (`end`); and with `Config.near` what they would write, for a later token of the chunk to read (`Overlay.near_add`).
-    `SLM.step` keeps the order of the passes: `file` at pass 0, `read` or `pick` at a pass, `end` after a chunk's last
-    token. Moved out of `SLM.step` on 20 November: the same operations, in the same order."""
+    and "buf" are this class's): the overlay; the query and key code of each stream's token before, to which this token's
+    value is bound; and the chunk's writes so far, folded into the overlay at its end (`end`)."""
 
-    def __init__(self, mem, st, C, overlay, near):
-        """mem: the model's `Overlay`; st: the state; C: the chunk; overlay: whether the overlay is kept (False: nothing
-        is written, and nothing read inside the chunk); near: `Config.near`."""
+    def __init__(self, mem, st, C, overlay):
+        """mem: the model's `Overlay`; st: the state; C: the chunk; overlay: whether the overlay is kept."""
         self.mem, self.st, self.C, self.overlay = mem, st, C, overlay
-        self.inside = near and overlay  # this token reads what the chunk's tokens before it would write (`Overlay.inside`) ...
-        self.near = None                # ... as `Overlay.near_now` gives it, from pass 0 (`file`) on
         dM = st["dM"]
-        self.dm_zero = (dM is st.get("_dM_zero_ref") and dM._version == 0)
+        self.dm_zero = is_dm_zero(st)
         pos = st["pos"]
         self.rag = isinstance(pos, torch.Tensor)
         if self.rag:
@@ -1278,8 +794,7 @@ class Pending:
 
     @staticmethod
     def fresh(c, B, device, dtype, dm_dtype=None):
-        """The memory's entries of a new state of B streams (`SLM.init_state`), for a model of config c; "near" is added
-        at the first token that reads inside its chunk."""
+        """The memory's entries of a new state of B streams (`SLM.init_state`), for a model of config c."""
         kw = {"device": device, "dtype": dtype}
         dm_dt = dtype if dm_dtype is None else dm_dtype
         code = (torch.zeros(B, 1, c.active, dtype=torch.long, device=device), torch.zeros(B, 1, c.active, **kw)) if c.expand else torch.zeros(B, 1, c.dk, **kw)
@@ -1287,6 +802,7 @@ class Pending:
         out = {
             "dM": dM,  # the overlay
             "_dM_zero_ref": dM,  # exact object+version check (invalidates on ANY in-place write, rebind, or chunk end!)
+            "_dM_zero_ver": dM._version,
             "key": (torch.zeros(B, 1, c.dk, **kw), code),  # previous token's query and key code, in the form `Overlay.code` gives
             "buf": [],                                  # this chunk's pending writes: keys, values, gates, per token
         }
@@ -1327,25 +843,6 @@ class Pending:
         if self.rag:
             b_all, c_b, C = self.b_all, self.c_b, self.C
             kq_p, kz_p = new[0], new[1]
-            if self.inside:
-                kept = st.get("near")
-                if kept is not None and self.max_c > 0:
-                    mc = self.max_c
-                    idx_k, val_k, g_k, err_k, bins_k = kept[0][:, :mc], kept[1][:, :mc], kept[2][:, :mc], kept[3][:, :mc], kept[4]
-                    crowd = (bins_k.gather(1, idx_k.flatten(1).long()).view_as(val_k) * wide(val_k)).sum(-1, keepdim=True).clamp(min=1.0)
-                    self.near = ((idx_k, val_k), (2 * torch.sigmoid(wide(mem.eta)) * g_k / crowd).transpose(1, 2), err_k)
-                err = (v_f if (self.dm_zero and not mem.slow) else mem.miss(kq_p, kz_p, v_f, st["dM"]))
-                idx_n, val_n = kz_p
-                if kept is None:
-                    B, _, A = idx_n.shape
-                    kept = [idx_n.new_zeros(B, C, A), val_n.new_zeros(B, C, A), wide(g_f).new_zeros(B, C, 1),
-                            wide(err).new_zeros(B, C, err.shape[-1]), wide(val_n).new_zeros(B, len(mem.R)), None]
-                    st["near"] = kept
-                kept[0][b_all, c_b] = idx_n[:, 0].to(kept[0].dtype)
-                kept[1][b_all, c_b] = val_n[:, 0]
-                kept[2][b_all, c_b] = wide(g_f[:, 0])
-                kept[3][b_all, c_b] = wide(err[:, 0])
-                kept[4].scatter_add_(1, idx_n[:, 0].long(), wide(val_n[:, 0]) * wide(g_f[:, 0]))
             if self.overlay:
                 br = st.get("buf_rag")
                 if br is None:
@@ -1378,11 +875,6 @@ class Pending:
                     rb[2][b_all, c_b] = real[:, 0]
             self._set_key_inplace(mem, st, q, code)
             return
-        if self.inside:  # what the chunk's tokens so far would write, for this token to read (`Overlay.inside`)
-            kept_n = st.get("near")
-            self.near = mem.near_now(kept_n) if (kept_n is not None and kept_n[5]) else None
-            err = (new[2] if (self.dm_zero and not mem.slow) else mem.miss(new[0], new[1], new[2], st["dM"]))
-            st["near"] = mem.near_add(kept_n, new[1], new[3], err, self.C)
         # Write directly into static chunk ring buffer if already allocated (e.g. non-rag CUDA Graph state),
         # else clone prev key before in-place overwrite so `st['buf']` never aliases `st['key']`.
         br = st.get("buf_rag")
@@ -1412,37 +904,20 @@ class Pending:
         self._set_key_inplace(mem, st, q, code)  # keep `st['key']` buffer pointers stable for CUDA Graphs
 
     def read(self, q, code, h=None):
-        """A pass's read, every stream: the overlay, and with `inside` the chunk's earlier writes -> (B, 1, d)."""
+        """A pass's read, every stream: the overlay -> (B, 1, d)."""
         if self.mem.read_h > 1 and (code[0].ndim == 4 if isinstance(code, tuple) else code.ndim == 4):
             if self.dm_zero:
-                if self.near is None and not self.mem.slow:
-                    return q.new_zeros(q.shape[0], q.shape[1], self.mem.o.out_features, dtype=self.mem.o.weight.dtype)
-                parts = [self.mem.nearby_now_heads(code, *self.near)] if self.near is not None else [q.new_zeros(*q.shape[:-1], self.st["dM"].shape[-1], dtype=self.st["dM"].dtype)]
-                return self.mem.out_heads(q, parts)
-            parts = [self.mem.recall_heads(code, self.st["dM"])]
-            if self.near is not None:
-                parts.append(self.mem.nearby_now_heads(code, *self.near))
-            return self.mem.out_heads(q, parts)
-        if self.near is None:
-            if self.dm_zero and not self.mem.slow:
-                got = q.new_zeros(q.shape[0], q.shape[1], self.mem.o.out_features, dtype=self.mem.o.weight.dtype)
-            else:
-                got = self.mem.read(q, code, self.st["dM"])
+                return q.new_zeros(q.shape[0], q.shape[1], self.mem.o.out_features, dtype=self.mem.o.weight.dtype)
+            return self.mem.out_heads(q, [self.mem.recall_heads(code, self.st["dM"])])
+        if self.dm_zero:
+            got = q.new_zeros(q.shape[0], q.shape[1], self.mem.o.out_features, dtype=self.mem.o.weight.dtype)
         else:
-            if self.dm_zero:
-                got = self.mem.out(q, [self.mem.nearby_now(code, *self.near)])
-            else:
-                got = self.mem.out(q, [self.mem.recall(code, self.st["dM"]), self.mem.nearby_now(code, *self.near)])
-        if self.mem.read_h > 1:
+            got = self.mem.read(q, code, self.st["dM"])
+        if self.mem.read_h > 1 and not self.dm_zero:
             q_ex, p_ex = [], []
             for qe, ze in self.mem.query_extra(h):
-                pe = [] if self.dm_zero else [self.mem.recall(ze, self.st["dM"])]
-                if self.near is not None:
-                    pe.append(self.mem.nearby_now(ze, *self.near))
-                if not pe:
-                    pe.append(qe.new_zeros(*qe.shape[:-1], self.st["dM"].shape[-1], dtype=self.st["dM"].dtype))
                 q_ex.append(qe)
-                p_ex.append(pe)
+                p_ex.append([self.mem.recall(ze, self.st["dM"])])
             got = got + self.mem.out_extra(q_ex, p_ex)
         return got
 
@@ -1451,57 +926,27 @@ class Pending:
         mem = self.mem
         if mem.read_h > 1 and (code[0].ndim == 4 if isinstance(code, tuple) else code.ndim == 4):
             if self.dm_zero:
-                if self.near is None and not mem.slow:
-                    return q.new_zeros(q.shape[0], q.shape[1], mem.o.out_features, dtype=mem.o.weight.dtype)
-                if self.near is not None:
-                    writes, weigh, err = self.near
-                    parts = [mem.nearby_now_heads(code, mem.each(writes, lambda part: part.index_select(0, rows)), weigh.index_select(0, rows), err.index_select(0, rows))]
-                else:
-                    parts = [q.new_zeros(*q.shape[:-1], self.st["dM"].shape[-1], dtype=self.st["dM"].dtype)]
-                return mem.out_heads(q, parts)
-            parts = [mem.picked_heads(mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]]
-            if self.near is not None:
-                writes, weigh, err = self.near
-                parts.append(mem.nearby_now_heads(code, mem.each(writes, lambda part: part.index_select(0, rows)), weigh.index_select(0, rows), err.index_select(0, rows)))
-            return mem.out_heads(q, parts)
-        if self.near is None:
-            if self.dm_zero and not mem.slow:
-                got = q.new_zeros(q.shape[0], q.shape[1], mem.o.out_features, dtype=mem.o.weight.dtype)
-            else:
-                got = mem.pick(q[:, 0], mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]
+                return q.new_zeros(q.shape[0], q.shape[1], mem.o.out_features, dtype=mem.o.weight.dtype)
+            return mem.out_heads(q, [mem.picked_heads(mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]])
+        if self.dm_zero:
+            got = q.new_zeros(q.shape[0], q.shape[1], mem.o.out_features, dtype=mem.o.weight.dtype)
         else:
-            writes, weigh, err = self.near
-            w_r = mem.each(writes, lambda part: part.index_select(0, rows))
-            wg_r, er_r = weigh.index_select(0, rows), err.index_select(0, rows)
-            parts = ([] if self.dm_zero else [mem.picked(mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]]) + [
-                mem.nearby_now(code, w_r, wg_r, er_r),
-            ]
-            got = mem.out(q, parts)
-        if mem.read_h > 1:
+            got = mem.pick(q[:, 0], mem.each(code, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]
+        if mem.read_h > 1 and not self.dm_zero:
             q_ex, p_ex = [], []
             for qe, ze in mem.query_extra(h):
-                pe = [] if self.dm_zero else [mem.picked(mem.each(ze, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]]
-                if self.near is not None:
-                    pe.append(mem.nearby_now(ze, w_r, wg_r, er_r))
-                if not pe:
-                    pe.append(qe.new_zeros(*qe.shape[:-1], self.st["dM"].shape[-1], dtype=self.st["dM"].dtype))
                 q_ex.append(qe)
-                p_ex.append(pe)
+                p_ex.append([mem.picked(mem.each(ze, lambda part: part[:, 0]), self.st["dM"], rows)[:, None]])
             got = got + mem.out_extra(q_ex, p_ex)
         return got
 
     def file_run(self, h, q, code, real, pos=None):
-        """`file` for a run of L tokens a stream (`SLM.prefill`): h, q, code (B, L, .), real (B, L). Each token's write is bound
-        to the key of the token before it (the run's first to the state's), and the run's writes are kept as one entry of the
-        chunk's, which `end` joins by position as it joins a token's."""
+        """`file` for a run of L tokens a stream (`SLM.prefill`): h, q, code (B, L, .), real (B, L)."""
         mem, st = self.mem, self.st
         kq, kz = st["key"]
         shift = lambda was, now: torch.cat((was, now[:, :-1]), 1)
         v_f, g_f = mem.record(h, real)
         new = (shift(kq, q), tuple(map(shift, kz, code)) if isinstance(code, tuple) else shift(kz, code), v_f, g_f)
-        if self.inside:  # the run's writes for its own tokens and the chunk's after it to read (`Overlay.near_run`)
-            err = (new[2] if (self.dm_zero and not mem.slow) else mem.miss(new[0], new[1], new[2], st["dM"]))
-            st["near"], self.near = mem.near_run(st.get("near"), new[1], new[3], err, self.C)
         br = st.get("buf_rag")
         if br is not None and not st["buf"]:
             c0 = int(st["pos"]) % self.C
@@ -1530,38 +975,20 @@ class Pending:
         self._set_key_inplace(mem, st, q[:, -1:], mem.each(code, lambda part: part[:, -1:]))
 
     def read_run(self, q, code, h=None):
-        """`read` for `file_run`'s run: the overlay, and with `inside` each token's chunk's writes before it -> (B, L, d)."""
-        has_near = self.near is not None and self.st["near"][5] > 1  # (a chunk's first token alone reads nothing of it)
+        """`read` for `file_run`'s run: the overlay -> (B, L, d)."""
         if self.mem.read_h > 1 and (code[0].ndim == 4 if isinstance(code, tuple) else code.ndim == 4):
             if self.dm_zero:
-                if not has_near and not self.mem.slow:
-                    return q.new_zeros(q.shape[0], q.shape[1], self.mem.o.out_features, dtype=self.mem.o.weight.dtype)
-                parts = [self.mem.nearby_run_heads(code, self.st["near"], *self.near)] if has_near else [q.new_zeros(*q.shape[:-1], self.st["dM"].shape[-1], dtype=self.st["dM"].dtype)]
-                return self.mem.out_heads(q, parts)
-            parts = [self.mem.recall_heads(code, self.st["dM"])]
-            if has_near:
-                parts.append(self.mem.nearby_run_heads(code, self.st["near"], *self.near))
-            return self.mem.out_heads(q, parts)
-        if has_near:
-            if self.dm_zero:
-                got = self.mem.out(q, [self.mem.nearby_run(code, self.st["near"], *self.near)])
-            else:
-                got = self.mem.out(q, [self.mem.recall(code, self.st["dM"]), self.mem.nearby_run(code, self.st["near"], *self.near)])
+                return q.new_zeros(q.shape[0], q.shape[1], self.mem.o.out_features, dtype=self.mem.o.weight.dtype)
+            return self.mem.out_heads(q, [self.mem.recall_heads(code, self.st["dM"])])
+        if self.dm_zero:
+            got = q.new_zeros(q.shape[0], q.shape[1], self.mem.o.out_features, dtype=self.mem.o.weight.dtype)
         else:
-            if self.dm_zero and not self.mem.slow:
-                got = q.new_zeros(q.shape[0], q.shape[1], self.mem.o.out_features, dtype=self.mem.o.weight.dtype)
-            else:
-                got = self.mem.read(q, code, self.st["dM"])
-        if self.mem.read_h > 1:
+            got = self.mem.read(q, code, self.st["dM"])
+        if self.mem.read_h > 1 and not self.dm_zero:
             q_ex, p_ex = [], []
             for qe, ze in self.mem.query_extra(h):
-                pe = [] if self.dm_zero else [self.mem.recall(ze, self.st["dM"])]
-                if has_near:
-                    pe.append(self.mem.nearby_run(ze, self.st["near"], *self.near))
-                if not pe:
-                    pe.append(qe.new_zeros(*qe.shape[:-1], self.st["dM"].shape[-1], dtype=self.st["dM"].dtype))
                 q_ex.append(qe)
-                p_ex.append(pe)
+                p_ex.append([self.mem.recall(ze, self.st["dM"])])
             got = got + self.mem.out_extra(q_ex, p_ex)
         return got
 
@@ -1598,21 +1025,22 @@ class Pending:
                     st["dM"].mul_(self.mem.chunk_gamma)
                 else:
                     st["dM"] = st["dM"] * self.mem.chunk_gamma
-            new_dM = self.mem.consolidate(st["dM"], kq, kz, v, g)
-            if not st["dM"].requires_grad and new_dM.shape == st["dM"].shape and new_dM.device == st["dM"].device:
-                st["dM"].copy_(new_dM)
+            if (not torch.is_grad_enabled() and not st["dM"].requires_grad
+                    and st["dM"].is_cuda and st["dM"].dtype == torch.float32 and st["dM"].is_contiguous()
+                    and isinstance(kz, tuple)):
+                rows_p, scale_p = self.mem._plan_core(kz[0].unsqueeze(1), kz[1].unsqueeze(1), g.unsqueeze(1))
+                if self.dm_zero:
+                    self.mem.write_first_gathered_ng(st["dM"], rows_p[:, 0], kz[1], None, v, scale_p[:, 0])
+                else:
+                    self.mem.write_gathered_ng(st["dM"], rows_p[:, 0], kz[1], None, v, scale_p[:, 0])
             else:
-                st["dM"] = new_dM
-            st.pop("_dM_zero_ref", None)
+                new_dM = self.mem.consolidate(st["dM"], kq, kz, v, g)
+                if not st["dM"].requires_grad and new_dM.shape == st["dM"].shape and new_dM.device == st["dM"].device:
+                    st["dM"].copy_(new_dM)
+                else:
+                    st["dM"] = new_dM
+            clear_dm_zero(st)
         st["buf"] = []
-        near = st.get("near")
-        if near is not None:
-            if not any(t.requires_grad for t in near[:5]):
-                for j in range(5):
-                    near[j].zero_()
-                near[5] = 0
-            else:
-                st["near"] = None
         if self.mem.retro_d:
             st["retro_buf"] = []
             st["retro_pos"] = None
@@ -1677,11 +1105,7 @@ class Pending:
             if self.mem.chunk_gamma != 1.0:
                 dM_sub = dM_sub * self.mem.chunk_gamma
             st["dM"].index_copy_(0, done_t, self.mem.consolidate(dM_sub, kq, kz, v, g))
-            st.pop("_dM_zero_ref", None)
-        if st.get("near") is not None:
-            near = st["near"]
-            for j in range(5):
-                near[j][done_t] = 0
+            clear_dm_zero(st)
 
 
 def _dup_waves_spec(lb_list):
@@ -1820,7 +1244,7 @@ class Loaded:
 
     def loaded(self, mem, z, n):
         """`SLM._loaded`: what codes z (B, n, C, .) read from the sets loaded so far in their chunk -> (B, n, C, dv)."""
-        B, C = z[0].shape[0], self.C
+        B, C = (z[0].shape[0] if isinstance(z, tuple) else z.shape[0]), self.C
         got = mem.recall(mem.each(z, lambda t: t[self.lb, self.chunk]), self.compact, shared=self.shared)  # (L, C, dv)
         live = torch.arange(C, device=self.lb.device) >= (self.lat % C)[:, None]
         out = got.new_zeros(B, n, C, got.shape[-1])
@@ -1828,7 +1252,8 @@ class Loaded:
 
     def loaded_heads(self, mem, zs, n):
         """Fused multi-head `loaded`: zs (B, n, C, H, .) -> (B, n, C, H, dv) in 1 `embedding_bag`."""
-        B, C, H = zs[0].shape[0], self.C, zs[0].shape[3]
+        z0 = zs[0] if isinstance(zs, tuple) else zs
+        B, C, H = z0.shape[0], self.C, z0.shape[3]
         got = mem.recall_heads(mem.each(zs, lambda t: t[self.lb, self.chunk]), self.compact, shared=self.shared)  # (L, C, H, dv)
         live = torch.arange(C, device=self.lb.device) >= (self.lat % C)[:, None]
         out = got.new_zeros(B, n, C, H, got.shape[-1])
@@ -1859,7 +1284,11 @@ class Loaded:
         """`SLM._loaded_rows` for single tokens, whose sets `pairs` names: codes (K, active) -> (K, dv). Until 19 November
         every token read every set the batch loads and the sets not in its chunk were multiplied by zero: L * K lookups a
         pass, where a token reads none or one (build/es1: a review's T3)."""
-        (idx, val), (keys, dv), (k, l) = z, self.compact.shape[-2:], pairs
+        (keys, dv), (k, l) = self.compact.shape[-2:], pairs
+        if not isinstance(z, tuple):
+            got = (z[k].to(self.compact.dtype)[:, None] @ self.compact[l])[:, 0]
+            return got.new_zeros(K, dv).index_add(0, k, got)
+        idx, val = z
         idt = torch.int32 if (idx.dtype == torch.int32 and len(self.compact) * keys < (1 << 30)) else torch.int64
         rows = idx[k].to(idt) + l.to(idt)[:, None] * keys
         got = Overlay.bag(rows, self.compact.reshape(-1, dv), val[k].to(self.compact.dtype), self.shared)
@@ -1867,7 +1296,11 @@ class Loaded:
 
     def loaded_pairs_heads(self, zs, pairs, K):
         """Fused multi-head `loaded_pairs`: zs (K, H, active) -> (K, H, dv) in 1 `embedding_bag`."""
-        (idx, val), (keys, dv), (k, l) = zs, self.compact.shape[-2:], pairs
+        (keys, dv), (k, l) = self.compact.shape[-2:], pairs
+        if not isinstance(zs, tuple):
+            got = zs[k].to(self.compact.dtype) @ self.compact[l]
+            return got.new_zeros(K, zs.shape[1], dv).index_add(0, k, got)
+        idx, val = zs
         H = idx.shape[1]
         idt = torch.int32 if (idx.dtype == torch.int32 and len(self.compact) * keys < (1 << 30)) else torch.int64
         rows = (idx[k].to(idt) + l.to(idt)[:, None, None] * keys).flatten(0, 1)
@@ -1875,7 +1308,7 @@ class Loaded:
         return got.new_zeros(K, H, dv).index_add(0, k, got)
 
 
-def compact_sets(model, sheets, load_at, spent, used, loads=None):
+def compact_sets(model, sheets, load_at, spent, used, loads=None, sweeps=None):
     """The sets of a training batch as `Loaded`, or None where the batch loads none (a batch of stories).
     loads (L, 3): the row, slot and position of every sheet the batch loads (`slm.data.loads`). Training reads it from
     the batch while that is still on the CPU, as it does `used`; found here, it makes the host wait for the card."""
@@ -1899,63 +1332,20 @@ def compact_sets(model, sheets, load_at, spent, used, loads=None):
     multi_row = frozenset(wave_specs)
     dup_waves = _pack_dup_waves(wave_specs, sheets.device)
     lb, ls, lat = ((loads.long().pin_memory() if sheets.is_cuda else loads.long()).to(sheets.device, non_blocking=True)).unbind(1)  # one copy (until 19 November three)
-    sweeps = 1
-    if getattr(model, "multi_sweep", False) and model.training:
-        # Calibrate dM recall & abstention across BOTH 1-sweep (online) and multi-sweep (2/4, offline /ingest) with
-        # zero extra transformer passes (`write_set` reuses `plan` and only repeats the fast compiled `quick_write`).
-        # `write_sets` already chunks into bounded `32768 // (n*C)` groups, so no `len(loads) <= 32` cap needed.
-        cnt = getattr(model, "_sweep_ctr", 0)
-        model._sweep_ctr = cnt + 1
-        r_m = cnt % 8
-        sweeps = 4 if r_m == 7 else (2 if r_m == 3 else 1)  # 75% 1s, 12.5% 2s, 12.5% 4s: calibrates 4s without softening 1s
+    if sweeps is None:
+        sweeps = 1
+        if getattr(model, "multi_sweep", False) and model.training:
+            # Calibrate dM recall & abstention across BOTH 1-sweep (online) and multi-sweep (2/4, offline /ingest) with
+            # zero extra transformer passes (`write_set` reuses `plan` and only repeats the fast compiled `quick_write`).
+            # `write_sets` already chunks into bounded `32768 // (n*C)` groups, so no `len(loads) <= 32` cap needed.
+            cnt = getattr(model, "_sweep_ctr", 0)
+            model._sweep_ctr = cnt + 1
+            r_m = cnt % 8
+            sweeps = 4 if r_m == 7 else (2 if r_m == 3 else 1)  # 75% 1s, 12.5% 2s, 12.5% 4s: calibrates 4s without softening 1s
+    else:
+        sweeps = int(sweeps)
     compact = model.write_sets(sheets[lb, ls][:, None], sweeps=sweeps, spent=spent, used=None if used is None else [used[i] for i in keep])[:, 0]
     return Loaded(compact, lb, lat, C, chunks, multi_row=multi_row, dup_waves=dup_waves)
-
-
-def nearby_rows_scatter(mem, z, cut):
-    """`Overlay.nearby_rows` for single tokens (`SLM._rows_mem`), without `_Pairs`: each token's code written out over the key
-    units once (16 KB) and its chunk's writes each take their own units of it, (K, C, active) numbers. cut: `SLM._rows_ready`'s
-    slices of `inside` for these tokens, made once for all their passes: the weights of their chunk's writes for each (K, C),
-    the writes' errors (K, C, dv) and codes (K, C, active). The writes at or after a token are weighed by zero, as `weigh`
-    holds. (code-o1, 18 November: a review's C2, change 1, compared every key of a token with every key of every write of its
-    chunk, (K, active, C, active), and sliced `inside` again at every pass; 19 November, build/es1: a review's T3, part 2.)"""
-    (idx, val), (weigh, err, widx, wval) = z, cut
-    K, C, A = widx.shape
-    with torch.autocast("cuda", enabled=False):
-        v = wide(val)
-        dense = v.new_zeros(K, len(mem.R)).scatter(1, idx.long(), v)  # a token's keys are all different: nothing is added
-        both = (dense.gather(1, widx.flatten(1).long()).view(K, C, A) * wide(wval).to(v.dtype)).sum(-1)
-        return ((both * weigh)[:, None] @ err)[:, 0]
-
-
-_BEYOND_CG = None
-
-
-def _beyond_cg_mod():
-    global _BEYOND_CG
-    if _BEYOND_CG is None:
-        from . import beyond_cg as _bcg
-        _BEYOND_CG = _bcg
-    return _BEYOND_CG
-
-
-def nearby_rows_scatter_heads(mem, zs, cut):
-    """Fused multi-head `nearby_rows_scatter`: zs (K, H, active) -> (K, H, dv) in 1 direct Triton sparse-dot
-    (at H=2, A in {16, 32} on CUDA, avoiding the dense `(K, H, expand)` allocation) or scatter+gather, plus 1 batched bmm."""
-    (idx, val), (weigh, err, widx, wval) = zs, cut
-    K, H, _ = idx.shape
-    _, C, A = widx.shape
-    with torch.autocast("cuda", enabled=False):
-        if TRITON and idx.is_cuda and H == 2 and A in (16, 32) and err.dtype == torch.float32 and val.dtype != torch.float64:
-            bcg = _beyond_cg_mod()
-            idx_m = idx if idx.dtype == widx.dtype else idx.to(widx.dtype)
-            if bcg.can_nearby_sdot_h2(idx_m, widx):
-                return bcg.nearby_sdot_h2(idx_m, wide(val), widx, wide(wval), wide(weigh)) @ err
-        v = wide(val)
-        dense = v.new_zeros(K, H, len(mem.R)).scatter(2, idx.long(), v)
-        flat_w = widx.flatten(1).long()[:, None].expand(K, H, C * A)
-        both = (dense.gather(2, flat_w).view(K, H, C, A) * wide(wval).to(v.dtype)[:, None]).sum(-1)
-        return (both * weigh[:, None]) @ err
 
 
 class LexEntOverlay(nn.Module):
@@ -2071,7 +1461,13 @@ class LexEntOverlay(nn.Module):
         rows_off = (torch.arange(B, device=dM.device) * self.K).view(B, 1, 1)
         if self.gamma != 1.0:
             dM = dM * self.gamma
-        return self._fold_one(dM, li0 + rows_off, lv0, s0, v0, li1 + rows_off, lv1, s1, v1)
+        rows0, rows1 = li0 + rows_off, li1 + rows_off
+        if on_triton(dM) and dM.dtype == torch.float32 and not torch.compiler.is_compiling():
+            from .lex_kernel import can_triton_lex_fold, lex_fold_read_triton
+            if can_triton_lex_fold(dM, rows0):
+                dM_new, _ = lex_fold_read_triton(dM, rows0, lv0, s0, v0, rows1, lv1, s1, v1)
+                return dM_new
+        return self._fold_one(dM, rows0, lv0, s0, v0, rows1, lv1, s1, v1)
 
     def _fold_one(self, dM, rows0, lv0, s0, v0, rows1, lv1, s1, v1):
         """Exact-delta dual fold for one chunk using flattened row indices `rows = li + b*K` (0 extra args)."""
@@ -2197,8 +1593,11 @@ class LexEntOverlay(nn.Module):
     def fresh(self, B, device, dtype):
         """Streaming state entries for `SLM.init_state`."""
         acc = torch.float32 if torch.empty((), dtype=dtype).element_size() < 4 else dtype
+        ldm = torch.zeros(B, self.K, self.dv, device=device, dtype=acc)
         return {
-            "lex_dM": torch.zeros(B, self.K, self.dv, device=device, dtype=acc),
+            "lex_dM": ldm,
+            "_lex_zero_ref": ldm,
+            "_lex_zero_ver": ldm._version,
             "lex_prev": torch.full((B,), PAD, dtype=torch.long, device=device),
             "lex_buf": [],
             "lex_pend": None,
@@ -2299,6 +1698,7 @@ class LexEntOverlay(nn.Module):
                 )
             st["lex_has"].index_fill_(0, sub, True)
             st["_lex_has_any"] = True
+            clear_lex_zero(st)
         pend_has.index_fill_(0, done_t, True)
         p_id0.index_copy_(0, done_t, id0)
         p_id1.index_copy_(0, done_t, id1)
@@ -2334,4 +1734,5 @@ class LexEntOverlay(nn.Module):
             else:
                 st["lex_dM"] = new_lex
             st["lex_has"] = True
+            clear_lex_zero(st)
         st["lex_pend"] = cur

@@ -39,7 +39,9 @@ def _rows_sdpa_fwd_kernel(
     gi = tl.program_id(1)
     ki_64 = ki.to(tl.int64)
     gi_64 = gi.to(tl.int64)
-    t_lim = tl.load(tlim_ptr + ki)
+    t_raw = tl.load(tlim_ptr + ki)
+    t_start = t_raw >> 16
+    t_lim = t_raw & 0xFFFF
     cs = tl.load(bounds_ptr + ki)
     ce = tl.load(bounds_ptr + ki + 1)
 
@@ -53,7 +55,7 @@ def _rows_sdpa_fwd_kernel(
         l_i = tl.zeros((), dtype=tl.float32)
         acc = tl.zeros((HD,), dtype=tl.float32)
 
-        for start_n in range(0, t_lim + 1, BLOCK_N):
+        for start_n in range(t_start, t_lim + 1, BLOCK_N):
             offs_n = start_n + offs_n0
             mask_n = offs_n <= t_lim
             for e in range(cs, ce):
@@ -74,7 +76,7 @@ def _rows_sdpa_fwd_kernel(
 
         for e in range(cs, ce):
             wwe = tl.load(ww_ptr + e)
-            if wwe <= t_lim:
+            if (wwe >= t_start) & (wwe <= t_lim):
                 wje = tl.load(wj_ptr + e).to(tl.int64)
                 nb = new_ptr + wje * stride_nk + gi_64 * stride_ng
                 kn = tl.load(nb + di).to(tl.float32)
@@ -100,7 +102,7 @@ def _rows_sdpa_fwd_kernel(
         l_i = tl.zeros((G_MUL,), dtype=tl.float32)
         acc = tl.zeros((G_MUL, HD), dtype=tl.float32)
 
-        for start_n in range(0, t_lim + 1, BLOCK_N):
+        for start_n in range(t_start, t_lim + 1, BLOCK_N):
             offs_n = start_n + offs_n0
             mask_n = offs_n <= t_lim
             for e in range(cs, ce):
@@ -121,7 +123,7 @@ def _rows_sdpa_fwd_kernel(
 
         for e in range(cs, ce):
             wwe = tl.load(ww_ptr + e)
-            if wwe <= t_lim:
+            if (wwe >= t_start) & (wwe <= t_lim):
                 wje = tl.load(wj_ptr + e).to(tl.int64)
                 nb = new_ptr + wje * stride_nk + gi_64 * stride_ng
                 kn = tl.load(nb + di).to(tl.float32)
@@ -161,7 +163,9 @@ def _rows_sdpa_bwd_kernel(
     gi = tl.program_id(1)
     ki_64 = ki.to(tl.int64)
     gi_64 = gi.to(tl.int64)
-    t_lim = tl.load(tlim_ptr + ki)
+    t_raw = tl.load(tlim_ptr + ki)
+    t_start = t_raw >> 16
+    t_lim = t_raw & 0xFFFF
     cs = tl.load(bounds_ptr + ki)
     ce = tl.load(bounds_ptr + ki + 1)
 
@@ -181,8 +185,8 @@ def _rows_sdpa_bwd_kernel(
         for start_n in range(0, C2, BLOCK_N):
             offs_n = start_n + offs_n0
             offs_n64 = offs_n.to(tl.int64)
-            if start_n <= t_lim:
-                mask_n = offs_n <= t_lim
+            if (start_n <= t_lim) & (start_n + BLOCK_N > t_start):
+                mask_n = (offs_n >= t_start) & (offs_n <= t_lim)
                 for e in range(cs, ce):
                     wwe = tl.load(ww_ptr + e)
                     mask_n = mask_n & (offs_n != wwe)
@@ -205,7 +209,7 @@ def _rows_sdpa_bwd_kernel(
 
         for e in range(cs, ce):
             wwe = tl.load(ww_ptr + e)
-            if wwe <= t_lim:
+            if (wwe >= t_start) & (wwe <= t_lim):
                 wje = tl.load(wj_ptr + e).to(tl.int64)
                 nb = new_ptr + wje * stride_nk + gi_64 * stride_ng
                 kn = tl.load(nb + di).to(tl.float32)
@@ -239,8 +243,8 @@ def _rows_sdpa_bwd_kernel(
         for start_n in range(0, C2, BLOCK_N):
             offs_n = start_n + offs_n0
             offs_n64 = offs_n.to(tl.int64)
-            if start_n <= t_lim:
-                mask_n = offs_n <= t_lim
+            if (start_n <= t_lim) & (start_n + BLOCK_N > t_start):
+                mask_n = (offs_n >= t_start) & (offs_n <= t_lim)
                 for e in range(cs, ce):
                     wwe = tl.load(ww_ptr + e)
                     mask_n = mask_n & (offs_n != wwe)
@@ -263,7 +267,7 @@ def _rows_sdpa_bwd_kernel(
 
         for e in range(cs, ce):
             wwe = tl.load(ww_ptr + e)
-            if wwe <= t_lim:
+            if (wwe >= t_start) & (wwe <= t_lim):
                 wje = tl.load(wj_ptr + e).to(tl.int64)
                 nb = new_ptr + wje * stride_nk + gi_64 * stride_ng
                 kn = tl.load(nb + di).to(tl.float32)
@@ -301,7 +305,9 @@ def _rows_sdpa_idx_fwd_kernel(
     gi = tl.program_id(1)
     ki_64 = ki.to(tl.int64)
     gi_64 = gi.to(tl.int64)
-    t_lim = tl.load(tlim_ptr + ki)
+    t_raw = tl.load(tlim_ptr + ki)
+    t_start = t_raw >> 16
+    t_lim = t_raw & 0xFFFF
     cs = tl.load(bounds_ptr + ki)
     ce = tl.load(bounds_ptr + ki + 1)
 
@@ -316,7 +322,7 @@ def _rows_sdpa_idx_fwd_kernel(
         l_i = tl.zeros((), dtype=tl.float32)
         acc = tl.zeros((HD,), dtype=tl.float32)
 
-        for start_n in range(0, t_lim + 1, BLOCK_N):
+        for start_n in range(t_start, t_lim + 1, BLOCK_N):
             offs_n = start_n + offs_n0
             mask_n = offs_n <= t_lim
             for e in range(cs, ce):
@@ -337,7 +343,7 @@ def _rows_sdpa_idx_fwd_kernel(
 
         for e in range(cs, ce):
             wwe = tl.load(ww_ptr + e)
-            if wwe <= t_lim:
+            if (wwe >= t_start) & (wwe <= t_lim):
                 wje = tl.load(wj_ptr + e).to(tl.int64)
                 nb = new_ptr + wje * stride_nk + gi_64 * stride_ng
                 kn = tl.load(nb + di).to(tl.float32)
@@ -363,7 +369,7 @@ def _rows_sdpa_idx_fwd_kernel(
         l_i = tl.zeros((G_MUL,), dtype=tl.float32)
         acc = tl.zeros((G_MUL, HD), dtype=tl.float32)
 
-        for start_n in range(0, t_lim + 1, BLOCK_N):
+        for start_n in range(t_start, t_lim + 1, BLOCK_N):
             offs_n = start_n + offs_n0
             mask_n = offs_n <= t_lim
             for e in range(cs, ce):
@@ -384,7 +390,7 @@ def _rows_sdpa_idx_fwd_kernel(
 
         for e in range(cs, ce):
             wwe = tl.load(ww_ptr + e)
-            if wwe <= t_lim:
+            if (wwe >= t_start) & (wwe <= t_lim):
                 wje = tl.load(wj_ptr + e).to(tl.int64)
                 nb = new_ptr + wje * stride_nk + gi_64 * stride_ng
                 kn = tl.load(nb + di).to(tl.float32)
@@ -434,7 +440,9 @@ def _rows_sdpa_idx_bwd_kernel(
                 tl.store(dq_ptr + ki_64 * stride_dqk + gi_64 * stride_dqh + di, tl.zeros((HD,), dtype=dq_ptr.dtype.element_ty))
             return
 
-        t_lim = tl.load(tlim_ptr + ki)
+        t_raw = tl.load(tlim_ptr + ki)
+        t_start = t_raw >> 16
+        t_lim = t_raw & 0xFFFF
         cs = tl.load(bounds_ptr + ki)
         ce = tl.load(bounds_ptr + ki + 1)
         q = tl.load(q_ptr + ki_64 * stride_qk + gi_64 * stride_qh + di).to(tl.float32)
@@ -448,7 +456,7 @@ def _rows_sdpa_idx_bwd_kernel(
         b_base = back_ptr + ki_64 * stride_bk
         offs_n0 = tl.arange(0, BLOCK_N)
 
-        for start_n in range(0, t_lim + 1, BLOCK_N):
+        for start_n in range(t_start, t_lim + 1, BLOCK_N):
             offs_n = start_n + offs_n0
             mask_n = offs_n <= t_lim
             for e in range(cs, ce):
@@ -470,7 +478,7 @@ def _rows_sdpa_idx_bwd_kernel(
 
         for e in range(cs, ce):
             wwe = tl.load(ww_ptr + e)
-            if wwe <= t_lim:
+            if (wwe >= t_start) & (wwe <= t_lim):
                 wje = tl.load(wj_ptr + e).to(tl.int64)
                 nb = new_ptr + wje * stride_nk + gi_64 * stride_ng
                 kn = tl.load(nb + di).to(tl.float32)
@@ -498,7 +506,9 @@ def _rows_sdpa_idx_bwd_kernel(
                 tl.store(dq_ptr + ki_64 * stride_dqk + (h0 + mi[:, None]).to(tl.int64) * stride_dqh + di[None, :], tl.zeros((G_MUL, HD), dtype=dq_ptr.dtype.element_ty))
             return
 
-        t_lim = tl.load(tlim_ptr + ki)
+        t_raw = tl.load(tlim_ptr + ki)
+        t_start = t_raw >> 16
+        t_lim = t_raw & 0xFFFF
         cs = tl.load(bounds_ptr + ki)
         ce = tl.load(bounds_ptr + ki + 1)
         q = tl.load(q_ptr + ki_64 * stride_qk + (h0 + mi[:, None]).to(tl.int64) * stride_qh + di[None, :]).to(tl.float32)
@@ -512,7 +522,7 @@ def _rows_sdpa_idx_bwd_kernel(
         b_base = back_ptr + ki_64 * stride_bk
         offs_n0 = tl.arange(0, BLOCK_N)
 
-        for start_n in range(0, t_lim + 1, BLOCK_N):
+        for start_n in range(t_start, t_lim + 1, BLOCK_N):
             offs_n = start_n + offs_n0
             mask_n = offs_n <= t_lim
             for e in range(cs, ce):
@@ -534,7 +544,7 @@ def _rows_sdpa_idx_bwd_kernel(
 
         for e in range(cs, ce):
             wwe = tl.load(ww_ptr + e)
-            if wwe <= t_lim:
+            if (wwe >= t_start) & (wwe <= t_lim):
                 wje = tl.load(wj_ptr + e).to(tl.int64)
                 nb = new_ptr + wje * stride_nk + gi_64 * stride_ng
                 kn = tl.load(nb + di).to(tl.float32)
@@ -698,13 +708,15 @@ def _rows_sdpa_idx_tc_fwd_kernel(
     m_valid = mi < G_MUL
     di = tl.arange(0, HD)
 
-    t_lim = tl.load(tlim_ptr + ki)
+    t_raw = tl.load(tlim_ptr + ki)
+    t_start = t_raw >> 16
+    t_lim = t_raw & 0xFFFF
     split_len: tl.constexpr = C2 // SPLIT_N
     split_start = sn * split_len
     split_end = split_start + split_len
 
     if SPLIT_N > 1:
-        if (sn > 0) & (split_start > t_lim):
+        if (sn > 0) & ((split_start > t_lim) | (split_end <= t_start)):
             base_ml = (ki_64 * H + (h0 + mi).to(tl.int64)) * SPLIT_N + sn
             tl.store(part_m_ptr + base_ml, tl.full((16,), -1e30, dtype=tl.float32), mask=m_valid)
             tl.store(part_l_ptr + base_ml, tl.zeros((16,), dtype=tl.float32), mask=m_valid)
@@ -726,11 +738,12 @@ def _rows_sdpa_idx_tc_fwd_kernel(
     kv_base = kv_ptr + gi_64 * stride_kg
     b_base = back_ptr + ki_64 * stride_bk
     offs_n0 = tl.arange(0, BLOCK_N)
+    loop_start = tl.maximum(split_start, t_start)
     loop_end = tl.minimum(split_end, t_lim + 1)
 
-    for start_n in range(split_start, loop_end, BLOCK_N):
+    for start_n in range(loop_start, loop_end, BLOCK_N):
         offs_n = start_n + offs_n0
-        mask_n = offs_n <= t_lim
+        mask_n = (offs_n >= t_start) & (offs_n <= t_lim) & (offs_n < split_end)
         for e in range(cs, ce):
             wwe = tl.load(ww_ptr + e)
             mask_n = mask_n & (offs_n != wwe)
@@ -762,7 +775,7 @@ def _rows_sdpa_idx_tc_fwd_kernel(
     if sn == 0:
         for e in range(cs, ce):
             wwe = tl.load(ww_ptr + e)
-            if wwe <= t_lim:
+            if (wwe >= t_start) & (wwe <= t_lim):
                 wje = tl.load(wj_ptr + e).to(tl.int64)
                 nb = new_ptr + wje * stride_nk + gi_64 * stride_ng
                 kn = tl.load(nb + di).to(tl.float32)
@@ -859,12 +872,14 @@ def _rows_sdpa_idx_tc_bwd_kernel(
     m_valid = mi < G_MUL
     di = tl.arange(0, HD)
 
-    t_lim = tl.load(tlim_ptr + ki)
+    t_raw = tl.load(tlim_ptr + ki)
+    t_start = t_raw >> 16
+    t_lim = t_raw & 0xFFFF
     split_len: tl.constexpr = C2 // SPLIT_N
     split_start = sn * split_len
     split_end = split_start + split_len
     if SPLIT_N > 1:
-        if (sn > 0) & (split_start > t_lim):
+        if (sn > 0) & ((split_start > t_lim) | (split_end <= t_start)):
             return
 
     do_raw = tl.load(
@@ -902,11 +917,12 @@ def _rows_sdpa_idx_tc_bwd_kernel(
     dkv_base = dkv_ptr + gi_64 * stride_dkg
     b_base = back_ptr + ki_64 * stride_bk
     offs_n0 = tl.arange(0, BLOCK_N)
+    loop_start = tl.maximum(split_start, t_start)
     loop_end = tl.minimum(split_end, t_lim + 1)
 
-    for start_n in range(split_start, loop_end, BLOCK_N):
+    for start_n in range(loop_start, loop_end, BLOCK_N):
         offs_n = start_n + offs_n0
-        mask_n = offs_n <= t_lim
+        mask_n = (offs_n >= t_start) & (offs_n <= t_lim) & (offs_n < split_end)
         for e in range(cs, ce):
             wwe = tl.load(ww_ptr + e)
             mask_n = mask_n & (offs_n != wwe)
@@ -947,7 +963,7 @@ def _rows_sdpa_idx_tc_bwd_kernel(
     if sn == 0:
         for e in range(cs, ce):
             wwe = tl.load(ww_ptr + e)
-            if wwe <= t_lim:
+            if (wwe >= t_start) & (wwe <= t_lim):
                 wje = tl.load(wj_ptr + e).to(tl.int64)
                 nb = new_ptr + wje * stride_nk + gi_64 * stride_ng
                 kn = tl.load(nb + di).to(tl.float32)
@@ -1331,8 +1347,10 @@ def _rows_grp_prep_kernel(
         bm = tl.load(back_ptr + k * stride_bk + (C2 >> 1))
         be = tl.load(back_ptr + k * stride_bk + (C2 - 1))
         gs = k
-        max_t = tl.load(tlim_ptr + k)
+        t_raw0 = tl.load(tlim_ptr + k)
+        max_t = t_raw0 & 0xFFFF
         prev_t = max_t
+        prev_s = t_raw0 >> 16
         is_sorted = 1
         rep_k = k
         rep_cnt = tl.load(bounds_ptr + k + 1) - tl.load(bounds_ptr + k)
@@ -1343,8 +1361,10 @@ def _rows_grp_prep_kernel(
             nbm = tl.load(back_ptr + k * stride_bk + (C2 >> 1))
             nbe = tl.load(back_ptr + k * stride_bk + (C2 - 1))
             if (nb0 == b0) & (nbm == bm) & (nbe == be):
-                tk = tl.load(tlim_ptr + k)
-                if tk < prev_t:
+                t_raw_k = tl.load(tlim_ptr + k)
+                tk = t_raw_k & 0xFFFF
+                ts_k = t_raw_k >> 16
+                if (tk < prev_t) | (ts_k != prev_s):
                     is_sorted = 0
                 prev_t = tk
                 if tk > max_t:
@@ -1438,9 +1458,13 @@ def _rows_sdpa_grp_fwd_kernel(
 
     offs_m = qs + tl.arange(0, BLOCK_Q)
     m_mask = offs_m < qe
-    tlim_q = tl.load(tlim_ptr + offs_m, mask=m_mask, other=-1)
+    t_raw_q = tl.load(tlim_ptr + offs_m, mask=m_mask, other=0)
+    tlim_q = tl.where(m_mask, t_raw_q & 0xFFFF, -1)
+    tstart_q = tl.where(m_mask, t_raw_q >> 16, C2)
     max_t = tl.max(tlim_q, axis=0)
     min_t = tl.min(tl.where(m_mask, tlim_q, C2), axis=0)
+    min_start = tl.min(tstart_q, axis=0)
+    max_start = tl.max(tl.where(m_mask, t_raw_q >> 16, 0), axis=0)
 
     di = tl.arange(0, HD)
     q = tl.load(q_ptr + offs_m[:, None].to(tl.int64) * stride_qk + h.to(tl.int64) * stride_qh + di[None, :], mask=m_mask[:, None], other=0.0)
@@ -1457,7 +1481,8 @@ def _rows_sdpa_grp_fwd_kernel(
     l_i = tl.zeros((BLOCK_Q,), dtype=tl.float32)
     acc = tl.zeros((BLOCK_Q, HD), dtype=tl.float32)
 
-    for start_n in range(0, max_t + 1, BLOCK_N):
+    n_begin = (min_start // BLOCK_N) * BLOCK_N
+    for start_n in range(n_begin, max_t + 1, BLOCK_N):
         offs_n = start_n + offs_n0
         n_valid = offs_n <= max_t
         u_idx = tl.load(b_base + offs_n, mask=n_valid, other=0).to(tl.int64)
@@ -1475,13 +1500,15 @@ def _rows_sdpa_grp_fwd_kernel(
             qk = tl.dot(q, tl.trans(k.to(tl.bfloat16))) * sm_scale_log2
         else:
             qk = tl.dot(q, tl.trans(k), input_precision="ieee") * sm_scale_log2
-        if start_n + BLOCK_N - 1 > min_t:
-            qk = tl.where(offs_n[None, :] <= tlim_q[:, None], qk, -1e30)
+        need_mask = (start_n < max_start) | (start_n + BLOCK_N - 1 > min_t)
+        if need_mask:
+            vis_qm = (offs_n[None, :] >= tstart_q[:, None]) & (offs_n[None, :] <= tlim_q[:, None])
+            qk = tl.where(vis_qm, qk, -1e30)
         m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
         alpha = tl.math.exp2(m_i - m_ij)
         p = tl.math.exp2(qk - m_ij[:, None])
-        if start_n + BLOCK_N - 1 > min_t:
-            p = tl.where(offs_n[None, :] <= tlim_q[:, None], p, 0.0)
+        if need_mask:
+            p = tl.where((offs_n[None, :] >= tstart_q[:, None]) & (offs_n[None, :] <= tlim_q[:, None]), p, 0.0)
         l_i = l_i * alpha + tl.sum(p, axis=1)
         acc = acc * alpha[:, None]
         if USE_BF16:
@@ -1537,9 +1564,13 @@ def _rows_sdpa_grp_bwd_dq_kernel(
         tl.store(dq_ptr + offs_m[:, None].to(tl.int64) * stride_dqk + h.to(tl.int64) * stride_dqh + di[None, :], tl.zeros((BLOCK_Q, HD), dtype=dq_ptr.dtype.element_ty), mask=m_mask[:, None])
         return
 
-    tlim_q = tl.load(tlim_ptr + offs_m, mask=m_mask, other=-1)
+    t_raw_q = tl.load(tlim_ptr + offs_m, mask=m_mask, other=0)
+    tlim_q = tl.where(m_mask, t_raw_q & 0xFFFF, -1)
+    tstart_q = tl.where(m_mask, t_raw_q >> 16, C2)
     max_t = tl.max(tlim_q, axis=0)
     min_t = tl.min(tl.where(m_mask, tlim_q, C2), axis=0)
+    min_start = tl.min(tstart_q, axis=0)
+    max_start = tl.max(tl.where(m_mask, t_raw_q >> 16, 0), axis=0)
     q = tl.load(q_ptr + offs_m[:, None].to(tl.int64) * stride_qk + h.to(tl.int64) * stride_qh + di[None, :], mask=m_mask[:, None], other=0.0)
     lse = tl.load(lse_ptr + offs_m.to(tl.int64) * stride_lk + h.to(tl.int64) * stride_lh, mask=m_mask, other=0.0)
     if USE_BF16:
@@ -1553,7 +1584,8 @@ def _rows_sdpa_grp_bwd_dq_kernel(
     offs_n0 = tl.arange(0, BLOCK_N)
     dq = tl.zeros((BLOCK_Q, HD), dtype=tl.float32)
 
-    for start_n in range(0, max_t + 1, BLOCK_N):
+    n_begin = (min_start // BLOCK_N) * BLOCK_N
+    for start_n in range(n_begin, max_t + 1, BLOCK_N):
         offs_n = start_n + offs_n0
         n_valid = offs_n <= max_t
         u_idx = tl.load(b_base + offs_n, mask=n_valid, other=0).to(tl.int64)
@@ -1574,8 +1606,8 @@ def _rows_sdpa_grp_bwd_dq_kernel(
         else:
             qk = tl.dot(q, tl.trans(k), input_precision="ieee") * sm_scale_log2
             dp = tl.dot(do, tl.trans(v), input_precision="ieee")
-        if start_n + BLOCK_N - 1 > min_t:
-            p = tl.where(offs_n[None, :] <= tlim_q[:, None], tl.math.exp2(qk - lse[:, None]), 0.0)
+        if (start_n < max_start) | (start_n + BLOCK_N - 1 > min_t):
+            p = tl.where((offs_n[None, :] >= tstart_q[:, None]) & (offs_n[None, :] <= tlim_q[:, None]), tl.math.exp2(qk - lse[:, None]), 0.0)
         else:
             p = tl.math.exp2(qk - lse[:, None])
         ds = p * (dp - delta[:, None])
@@ -1647,8 +1679,10 @@ def _rows_sdpa_grp_bwd_dkv_kernel(
         for q0 in range(gs, ge, BLOCK_Q):
             offs_m = q0 + tl.arange(0, BLOCK_Q)
             m_mask = offs_m < ge
-            tlim_q = tl.load(tlim_ptr + offs_m, mask=m_mask, other=-1)
-            if tl.max(tlim_q, axis=0) >= start_n:
+            t_raw_q = tl.load(tlim_ptr + offs_m, mask=m_mask, other=0)
+            tlim_q = tl.where(m_mask, t_raw_q & 0xFFFF, -1)
+            tstart_q = tl.where(m_mask, t_raw_q >> 16, C2)
+            if (tl.max(tlim_q, axis=0) >= start_n) & (tl.min(tstart_q, axis=0) < start_n + BLOCK_N):
                 do = tl.load(do_ptr + offs_m[:, None].to(tl.int64) * stride_dok + h.to(tl.int64) * stride_doh + di[None, :], mask=m_mask[:, None], other=0.0)
                 if tl.sum((do != 0.0).to(tl.int32)) > 0:
                     q = tl.load(q_ptr + offs_m[:, None].to(tl.int64) * stride_qk + h.to(tl.int64) * stride_qh + di[None, :], mask=m_mask[:, None], other=0.0)
@@ -1662,7 +1696,7 @@ def _rows_sdpa_grp_bwd_dkv_kernel(
                     else:
                         qk = tl.dot(q, tl.trans(k), input_precision="ieee") * sm_scale_log2
                         dp = tl.dot(do, tl.trans(v), input_precision="ieee")
-                    mask_qm = m_mask[:, None] & (offs_n[None, :] <= tlim_q[:, None])
+                    mask_qm = m_mask[:, None] & (offs_n[None, :] >= tstart_q[:, None]) & (offs_n[None, :] <= tlim_q[:, None])
                     p = tl.where(mask_qm, tl.math.exp2(qk - lse[:, None]), 0.0)
                     ds = p * (dp - delta[:, None])
                     if USE_BF16:

@@ -35,11 +35,11 @@ def _mini_cfg(tok, spell_dim=0, spell_out=False, untied_vocab=True, id_dim=16):
     return Config(
         d=64, n_head=4, head=16, kv_heads=2, mlp=128, n_pre=1, n_loop=1, coda=1,
         coda_n_head=2, coda_kv_heads=1, coda_mlp=128, max_loops=3, chunk=16,
-        dk=32, dv=16, expand=64, active=8, no_m=True, small_emb=True,
+        dk=32, dv=16, expand=64, active=8, small_emb=True,
         words=len(tok), dw=64, in_proj=True, untied_vocab=untied_vocab,
         id_dim=id_dim, id_scale=1.0, qk_norm=True, relu2=True,
         fed_once=True, mem_gate=True, feed=True, point=16, ahead=True,
-        nowhere=True, after_spot=True, mem_pre_loop=True,
+        nowhere=True, after_spot=True,
         spell_dim=spell_dim, spell_out=spell_out,
     )
 
@@ -52,35 +52,42 @@ def test_exact_a7_param_counts_and_optimizer_routing():
     tok = Vocab.load_file(tok_path, use_cpp=False)
     cfg_path = str(Path(__file__).resolve().parents[1] / "configs/train.json")
 
-    a0 = tr.parse_args(["--config", cfg_path, "--spell-dim", "0", "--no-spell-out"])
+    a0 = tr.parse_args(["--config", cfg_path, "--spell-dim", "0", "--no-spell-out", "--spell-slots", "1"])
     c0 = tr.build_config(a0, tok)
     m0 = SLM(c0)
 
-    a1 = tr.parse_args(["--config", cfg_path, "--spell-dim", "128", "--no-spell-out"])
+    a1 = tr.parse_args(["--config", cfg_path, "--spell-dim", "128", "--no-spell-out", "--spell-slots", "1"])
     c1 = tr.build_config(a1, tok)
     m1 = SLM(c1)
 
-    a2 = tr.parse_args(["--config", cfg_path])
+    a2 = tr.parse_args(["--config", cfg_path, "--spell-slots", "1"])
     c2 = tr.build_config(a2, tok)
     m2 = SLM(c2)
 
-    assert c2.n_head == 8 and c2.head == 128 and c2.kv_heads == 4
-    assert c2.coda_n_head == 8 and c2.coda_kv_heads == 4
-    assert c2.spell_dim == 128 and c2.spell_out is True
+    a4 = tr.parse_args(["--config", cfg_path])
+    c4 = tr.build_config(a4, tok)
+    m4 = SLM(c4)
+
+    assert c4.n_head == 8 and c4.head == 128 and c4.kv_heads == 4
+    assert c4.coda_n_head == 8 and c4.coda_kv_heads == 4
+    assert c4.spell_dim == 128 and c4.spell_out is True and c4.spell_slots == 4
+    assert c4.sg_pre_norm is True and c4.moe_center_logits is True
     assert m1.n_params() - m0.n_params() == 94_561
     assert m2.n_params() - m0.n_params() == 252_258
+    assert m4.n_params() - m2.n_params() == 393_600
     assert m0.n_params() == 57_908_220
     assert m1.n_params() == 58_002_781
     assert m2.n_params() == 58_160_478
+    assert m4.n_params() == 58_554_078
     inact = sum((getattr(mod, "total_experts", mod.n_experts) - mod.top_k) * 2 * mod.d * mod.expert_dim
-                for mod in m2.modules() if isinstance(mod, MoEMLP))
-    assert m2.n_params() - inact == 29_848_926
+                for mod in m4.modules() if isinstance(mod, MoEMLP))
+    assert m4.n_params() - inact == 30_242_526
 
     # All spell.* parameters must go to AdamW (never Muon)
-    _, opt_names, _, _ = tr.build_optimizer(m2, a2, "cpu")
+    _, opt_names, _, _ = tr.build_optimizer(m4, a4, "cpu")
     muon_names = set(opt_names[1][0])
     adam_names = set(opt_names[0][0]) | set(opt_names[0][1])
-    spell_names = {n for n, _ in m2.named_parameters() if n.startswith("spell.")}
+    spell_names = {n for n, _ in m4.named_parameters() if n.startswith("spell.")}
     assert spell_names and not (spell_names & muon_names)
     assert spell_names <= adam_names
 

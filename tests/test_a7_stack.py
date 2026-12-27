@@ -21,8 +21,8 @@ def _tiny_a7_cfg(vocab, moe_experts=6):
         words=len(vocab), dw=64, id_dim=16, small_emb=True, in_proj=True, untied_vocab=True,
         d_out=96, out_bias=True,
         spell_dim=32, spell_out=True,
-        expand=64, active=8, dk=32, dv=48, no_m=True,
-        mem_pre_loop=True, mem_gate=True, fed_once=True,
+        expand=64, active=8, dk=32, dv=48,
+        mem_gate=True, fed_once=True,
         retro_bind=16, retro_heads=2, mem_read_heads=2,
         lex_ent=64, lex_eta_min=0.25,
         block_attn_res=True,
@@ -205,7 +205,7 @@ def test_triton_muon_bumps_version_and_refreshes_moe_cache():
     assert not torch.equal(m0._w_out_cast, cast_out_0), "BF16 w_out cache did not change!"
 
 
-def _tiny_a7_loop3_cfg(vocab, *, loop_mid_mlp_only=False, loop0_frozen_kv=False, loop_deep_experts=0, loop_deep_from=3):
+def _tiny_a7_loop3_cfg(vocab):
     return Config(
         d=64, n_head=2, head=32, kv_heads=1,
         coda=2, coda_n_head=2, coda_kv_heads=1,
@@ -214,9 +214,9 @@ def _tiny_a7_loop3_cfg(vocab, *, loop_mid_mlp_only=False, loop0_frozen_kv=False,
         words=len(vocab), dw=64, id_dim=16, small_emb=True, in_proj=True, untied_vocab=True,
         d_out=96, out_bias=True,
         spell_dim=32, spell_out=True,
-        expand=64, active=8, dk=32, dv=48, no_m=True,
-        mem_pre_loop=True, mem_gate=True, fed_once=True,
-        anchor=True, lanes=4, lane_k=2, simple_hc=True,
+        expand=64, active=8, dk=32, dv=48,
+        mem_gate=True, fed_once=True,
+        anchor=True, lanes=4, lane_k=2,
         pass_attn=16, pass_attn_heads=2, loopback=True,
         step_gate=16, step_gate_dx=True, attn_gate=True, v_res=True,
         loop_mid_kv=True, pre_canon=True,
@@ -225,10 +225,6 @@ def _tiny_a7_loop3_cfg(vocab, *, loop_mid_mlp_only=False, loop0_frozen_kv=False,
         block_attn_res=True,
         moe_experts=8, moe_top_k=2, moe_dim=64, moe_shared=64, moe_loop=True,
         loop_split_gates=16,
-        loop_mid_mlp_only=loop_mid_mlp_only,
-        loop0_frozen_kv=loop0_frozen_kv,
-        loop_deep_experts=loop_deep_experts,
-        loop_deep_from=loop_deep_from,
         slots=2, feed=True, point=16, ahead=True, nowhere=True,
     )
 
@@ -264,156 +260,11 @@ def test_idea1_kv_batch_factored_exact_parity():
     assert (dv_f - dv_r).abs().max().item() < 1e-5
 
 
-def test_idea2_loop_mid_mlp_only_parity_across_paths():
-    """Idea 2: loop[1] full Attn+MoE on pass 0, MLP-only on passes r >= 1; exact parity across
-    dense, thin_mlp, rows, beyond (r >= max_loops), step, prefill+step, and save/load."""
-    torch.manual_seed(23)
-    vocab = _alpha_vocab(32)
-    cfg = _tiny_a7_loop3_cfg(vocab, loop_mid_mlp_only=True)
-    m = SLM(cfg)
-    m.tok = vocab
-    assert m.loop[1].sg.mlp_only and not m.loop[0].sg.mlp_only and not m.loop[2].sg.mlp_only
-
-    B, T = 2, 32
-    idx = torch.randint(VOCAB, VOCAB + len(vocab), (B, T))
-    # Force multi-pass AND deep passes (r >= 3) during eval parity
-    with torch.no_grad():
-        m.halt.bias.fill_(-5.0)
-        m.says.bias.fill_(2.0)
-    m.eval()
-    with torch.no_grad():
-        # Dense reference (alone=0, thin_fed=False)
-        m.alone = m.alone_fed = 0.0
-        m.thin_fed = False
-        m.thin_mlp = False
-        lg_dense, _ = m(idx, overlay=True, thr=0.5)
-
-        # Thin + thin_mlp path
-        m.thin_fed = True
-        m.thin_mlp = True
-        lg_thin, _ = m(idx, overlay=True, thr=0.5)
-        assert (lg_thin - lg_dense).abs().max().item() < 1e-4
-
-        # Rows path (alone=1.0)
-        m.alone = 1.0
-        lg_rows, _ = m(idx, overlay=True, thr=0.5)
-        assert (lg_rows - lg_dense).abs().max().item() < 1e-4
-
-        # Step-by-step decode (runs r=0..5 including r >= max_loops deep overlay!)
-        m.alone = 1 / 32
-        st = m.init_state(B, idx.device)
-        lg_step = torch.stack([m.step(idx[:, t], st, overlay=True, thr=0.5, head=True) for t in range(T)], 1)
-        assert (lg_step - lg_dense).abs().max().item() < 1e-4
-
-        # Prefill + step parity: prompt tokens before <asst> run pass 0, then <asst> + reply run multi-pass!
-        from slm.tok import ASST, USER
-        idx_p = idx.clone()
-        idx_p[:, 0] = USER
-        idx_p[:, 15] = ASST
-        lg_ref_p, _ = m(idx_p, overlay=True, thr=0.5)
-        st2 = m.init_state(B, idx.device)
-        m.prefill(idx_p[:, :15], st2)
-        lg_p15 = m.step(idx_p[:, 15], st2, overlay=True, thr=0.5, head=True)
-        lg_p16 = m.step(idx_p[:, 16], st2, overlay=True, thr=0.5, head=True)
-        assert (lg_p15 - lg_ref_p[:, 15]).abs().max().item() < 1e-4
-        assert (lg_p16 - lg_ref_p[:, 16]).abs().max().item() < 1e-4
-
-        # Save/load round-trip
-        with tempfile.TemporaryDirectory() as td:
-            save(m, td)
-            m2 = load(str(Path(td) / "model.pt"))
-            assert m2.c.loop_mid_mlp_only is True
-            assert m2.n_params() == m.n_params()
-            lg_rt, _ = m2(idx, overlay=True, thr=0.5)
-            assert (lg_rt - lg_dense).abs().max().item() < 1e-5
-
-
-def test_idea3_loop_deep_experts_routing_grads_and_parity():
-    """Idea 3: 2 dedicated deep experts per loop layer activated from r >= loop_deep_from alongside shared
-    with learned 2-way mixing; 0 extra weights, zero deep grad when r < loop_deep_from, Muon coverage,
-    and exact forward == step parity."""
-    import train as tr
-    torch.manual_seed(31)
-    vocab = _alpha_vocab(32)
-    cfg_base = _tiny_a7_loop3_cfg(vocab, loop_deep_experts=0)
-    cfg_deep = _tiny_a7_loop3_cfg(vocab, loop_deep_experts=2, loop_deep_from=3)
-    m_base = SLM(cfg_base)
-    m_deep = SLM(cfg_deep)
-    m_deep.tok = vocab
-
-    # Exact zero extra base weights!
-    assert m_deep.n_params() == m_base.n_params()
-    for blk in m_deep.loop:
-        assert blk.moe.n_experts == 6 and blk.moe.deep_experts == 2 and blk.moe.router.out_features == 8
-        assert blk.moe.w_fc.shape == (6, cfg_deep.d, cfg_deep.moe_dim)
-        assert blk.moe.w_fc_deep.shape == (2, cfg_deep.d, cfg_deep.moe_dim)
-    for blk in (*m_deep.pre[1:], *m_deep.coda):
-        assert blk.moe.n_experts == 8 and blk.moe.deep_experts == 0
-
-    # MUON regex must match both general and deep 3D expert tensors
-    for name, p in m_deep.named_parameters():
-        if name.endswith(("moe.w_fc_deep", "moe.w_out_deep")):
-            assert tr.MUON.fullmatch(name), f"MUON regex missed {name}"
-
-    # 1. Shallow-only forward (cap=3, max r=2 < loop_deep_from=3): deep experts MUST receive grad=None
-    B, T = 2, 32
-    idx = torch.randint(VOCAB, VOCAB + len(vocab), (B, T))
-    mask = torch.zeros(B, T, dtype=torch.bool)
-    mask[:, T // 2:] = True
-    weight = torch.where(mask, 1.0, 0.1)
-    think = F.pad(mask[:, 1:], (0, 1))
-    m_deep.train()
-    m_deep.zero_grad(set_to_none=True)
-    loss_sh, _ = m_deep.loss(idx, weight, think, None, None, 1.0, 0.5, rest=True)
-    loss_sh.backward()
-    for li, blk in enumerate(m_deep.loop):
-        assert blk.moe.w_fc.grad is not None and blk.moe.w_fc.grad.abs().sum().item() > 0
-        assert blk.moe.w_fc_deep.grad is None, f"loop.{li}.moe.w_fc_deep got grad on shallow-only batch!"
-        assert blk.moe.w_out_deep.grad is None
-
-    # 2. Deep-chain forward (thoughts forcing passes r=3,4 >= loop_deep_from=3): deep experts & router[6:] MUST get grads
-    thoughts = torch.full((B, 5, cfg_deep.slots, T), -1, dtype=torch.long)
-    thoughts[0, :4, 0, T // 2 + 2] = VOCAB + 3
-    far = torch.tensor([[0, T // 2 + 2]], dtype=torch.long)
-    m_deep.zero_grad(set_to_none=True)
-    loss_dp, _ = m_deep.loss(idx, weight, think, None, None, 1.0, 0.5, thoughts=thoughts, far=far)
-    assert torch.isfinite(loss_dp)
-    loss_dp.backward()
-    for li, blk in enumerate(m_deep.loop):
-        assert blk.moe.w_fc_deep.grad is not None and blk.moe.w_fc_deep.grad.abs().sum().item() > 0, f"no deep grad on loop.{li}"
-        assert blk.moe.w_out_deep.grad is not None and blk.moe.w_out_deep.grad.abs().sum().item() > 0
-        assert blk.moe.router.weight.grad[6:].abs().sum().item() > 0, f"no deep mixing router grad on loop.{li}"
-
-    # Mixed E=8 (pre/coda) + E=6 (loop) bias update works cleanly
-    m_deep.update_moe_biases(rate=0.05)
-    for mod in m_deep.modules():
-        if isinstance(mod, MoEMLP):
-            assert abs(mod.router_bias.mean().item()) < 1e-6
-
-    # Eval forward == step-by-step parity across BOTH r < 3 and r >= 3
-    with torch.no_grad():
-        m_deep.halt.bias.fill_(-5.0)
-        m_deep.says.bias.fill_(2.0)
-    m_deep.eval()
-    with torch.no_grad():
-        lg_full, _ = m_deep(idx, overlay=True, thr=0.5)
-        st = m_deep.init_state(B, idx.device)
-        lg_step = torch.stack([m_deep.step(idx[:, t], st, overlay=True, thr=0.5, head=True) for t in range(T)], 1)
-        assert (lg_step - lg_full).abs().max().item() < 1e-4
-
-        with tempfile.TemporaryDirectory() as td:
-            save(m_deep, td)
-            m2 = load(str(Path(td) / "model.pt"))
-            assert m2.c.loop_deep_experts == 2 and m2.c.loop_deep_from == 3
-            lg_rt, _ = m2(idx, overlay=True, thr=0.5)
-            assert (lg_rt - lg_full).abs().max().item() < 1e-5
-
-
 def test_ideas4_5_and_all5_composed():
-    """Ideas 4+5 (unbiased 25% aux subsampling + sparse final coda[-1]) + all 5 ideas composed together."""
+    """Ideas 4+5 (unbiased 25% aux subsampling + sparse final coda[-1]) composed on loop-3 A7 stack."""
     torch.manual_seed(41)
     vocab = _alpha_vocab(32)
-    cfg = _tiny_a7_loop3_cfg(vocab, loop_mid_mlp_only=True, loop_deep_experts=2, loop_deep_from=3)
+    cfg = _tiny_a7_loop3_cfg(vocab)
     m = SLM(cfg)
     m.tok = vocab
 
@@ -427,7 +278,7 @@ def test_ideas4_5_and_all5_composed():
     thoughts[0, :4, 0, T - 4] = VOCAB + 5
     far = torch.tensor([[0, T - 4]], dtype=torch.long)
 
-    # Sparse coda exact parity vs dense coda (with Ideas 1+2+3 active!)
+    # Sparse coda exact parity vs dense coda
     m.train()
     torch.manual_seed(99)
     m.zero_grad(set_to_none=True)
@@ -637,148 +488,6 @@ def test_next3_split_coda_kv_sparse_fp64_parity(coda_ckpt):
         if a_g is not None:
             diff = (a_g - b_g).abs().max().item()
             assert diff < 1e-11, f"coda sparse grad mismatch idx={i}: {diff}"
-
-
-@pytest.mark.parametrize("loop_mid_mlp_only", [False, True])
-def test_next4_loop0_frozen_kv_full_fp64_parity(loop_mid_mlp_only):
-    """Next Test 4: Config.loop0_frozen_kv=True (+0w): exact FP64 parity across dense, thin_mlp, alone=1.0,
-    split_rows, step (staggered shallow+deep halts), prefill+step (sparse_mid=False/True), train fwd+bwd, and save/load."""
-    from slm.tok import ASST, USER
-
-    torch.manual_seed(81 + int(loop_mid_mlp_only))
-    vocab = _alpha_vocab(32)
-    cfg_base = _tiny_a7_loop3_cfg(vocab, loop_mid_mlp_only=loop_mid_mlp_only, loop0_frozen_kv=False)
-    cfg = _tiny_a7_loop3_cfg(vocab, loop_mid_mlp_only=loop_mid_mlp_only, loop0_frozen_kv=True)
-    m_base = SLM(cfg_base)
-    m = SLM(cfg).double()
-    m.tok = vocab
-    assert m.n_params() == m_base.n_params(), "loop0_frozen_kv must add 0 base weights"
-
-    # Multi-chunk T=48 = 3*C > 2*C=32; mixed halting via varied halt bias/weights so tokens stop at different passes
-    B, T = 2, 48
-    idx = torch.randint(VOCAB, VOCAB + len(vocab), (B, T))
-    idx[:, 0] = USER
-    idx[:, 18] = ASST
-    with torch.no_grad():
-        m.halt.bias.fill_(-0.3)
-        m.says.bias.fill_(0.5)
-
-    m.eval()
-    with torch.no_grad():
-        # Dense reference
-        m.alone = m.alone_fed = 0.0
-        m.thin_fed = False
-        m.thin_mlp = False
-        lg_dense, _ = m(idx, overlay=True, thr=0.5)
-
-        # Thin + thin_mlp
-        m.thin_fed = True
-        m.thin_mlp = True
-        lg_thin, _ = m(idx, overlay=True, thr=0.5)
-        assert (lg_thin - lg_dense).abs().max().item() < 1e-11
-
-        # Rows path (alone=1.0 -> exercises _rows_pass with kv_mid propagation!)
-        m.alone = 1.0
-        lg_rows, _ = m(idx, overlay=True, thr=0.5)
-        assert (lg_rows - lg_dense).abs().max().item() < 1e-11
-
-        # Step-by-step decode (both shallow halts & deep passes r >= D)
-        m.alone = 1 / 32
-        st = m.init_state(B, idx.device)
-        lg_step = torch.stack([m.step(idx[:, t], st, overlay=True, thr=0.5, head=True) for t in range(T)], dim=1)
-        assert (lg_step - lg_dense).abs().max().item() < 1e-11
-
-        # Prefill + step parity with sparse_mid=False AND sparse_mid=True
-        for sm in (False, True):
-            m.sparse_mid = sm
-            st2 = m.init_state(B, idx.device)
-            m.prefill(idx[:, :18], st2)
-            lg_tail = torch.stack([m.step(idx[:, t], st2, overlay=True, thr=0.5, head=True) for t in range(18, T)], dim=1)
-            assert (lg_tail - lg_dense[:, 18:]).abs().max().item() < 1e-11, f"prefill+step mismatch sparse_mid={sm}"
-        m.sparse_mid = False
-
-        # Save / load round-trip
-        with tempfile.TemporaryDirectory() as td:
-            save(m, td)
-            m2 = load(str(Path(td) / "model.pt")).double()
-            assert m2.c.loop0_frozen_kv is True
-            assert m2.n_params() == m.n_params()
-            lg_rt, _ = m2(idx, overlay=True, thr=0.5)
-            assert (lg_rt - lg_dense).abs().max().item() < 1e-12
-
-    # Training FP64 forward + backward parity: dense vs thin_mlp+thin_ckpt vs _rows_tail (story rest=True)
-    m.train()
-    T_tr = 32
-    idx_tr = torch.randint(VOCAB, VOCAB + len(vocab), (B, T_tr))
-    mask = torch.zeros(B, T_tr, dtype=torch.bool)
-    mask[:, T_tr - 8:] = True
-    weight = torch.where(mask, 1.0, 0.1).double()
-    think = F.pad(mask[:, 1:], (0, 1))
-    thoughts = torch.full((B, 5, cfg.slots, T_tr), -1, dtype=torch.long)
-    thoughts[0, :4, 0, T_tr - 5] = VOCAB + 3
-    far = torch.tensor([[0, T_tr - 5]], dtype=torch.long)
-
-    # 4a. TASK batch: dense vs thin_mlp (both thin_ckpt=False & True) + sparse_coda
-    def _run_task(thin_fed, thin_mlp, thin_ckpt):
-        m.alone = m.alone_fed = 0.0
-        m.thin_fed, m.thin_mlp, m.thin_ckpt = thin_fed, thin_mlp, thin_ckpt
-        torch.manual_seed(101)
-        m.zero_grad(set_to_none=True)
-        loss, _ = m.loss(idx_tr, weight, think, None, None, 1.0, 0.5, thoughts=thoughts, far=far, sparse_coda=True)
-        loss.backward()
-        return loss.item(), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
-
-    ld, gd = _run_task(False, False, False)
-    for tc in (False, True):
-        lt, gt = _run_task(True, True, tc)
-        assert abs(lt - ld) < 1e-12, f"TASK loss mismatch thin_ckpt={tc}: {lt} vs {ld}"
-        assert set(gt) == set(gd)
-        max_g = max((gt[k] - gd[k]).abs().max().item() for k in gd)
-        assert max_g < 1e-10, f"TASK grad mismatch thin_ckpt={tc}: {max_g}"
-
-    # 4b. TASK batch with split_rows=True (p_seq=0.5: mixed dense + _rows_pass via _split_pass!)
-    m.alone = m.alone_fed = 1.0
-    m.thin_fed = m.thin_mlp = False
-    m.split = False
-    torch.manual_seed(155)
-    m.zero_grad(set_to_none=True)
-    l_nosplit, _ = m.loss(idx_tr, weight, think, None, None, 0.5, 0.5, thoughts=thoughts, far=far)
-    l_nosplit.backward()
-    g_nosplit = {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
-
-    m.split = True
-    torch.manual_seed(155)
-    m.zero_grad(set_to_none=True)
-    l_split, _ = m.loss(idx_tr, weight, think, None, None, 0.5, 0.5, thoughts=thoughts, far=far)
-    l_split.backward()
-    g_split = {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
-    m.split = False
-    assert abs(l_split.item() - l_nosplit.item()) < 1e-12, f"split_rows loss mismatch: {l_split.item()} vs {l_nosplit.item()}"
-    assert set(g_split) == set(g_nosplit)
-    max_spg = max((g_split[k] - g_nosplit[k]).abs().max().item() for k in g_nosplit)
-    assert max_spg < 1e-10, f"split_rows grad mismatch: {max_spg}"
-
-    # 4c. STORY (rest=True) batch: dense vs _rows_tail (alone=1.0)
-    w_st = torch.ones(B, T_tr, dtype=torch.float64)
-    th_st = torch.zeros(B, T_tr, dtype=torch.bool)
-    calm_st = torch.ones(B, T_tr, dtype=torch.bool)
-
-    def _run_story(alone):
-        m.alone = m.alone_fed = alone
-        m.thin_fed = False
-        m.thin_mlp = False
-        torch.manual_seed(202)
-        m.zero_grad(set_to_none=True)
-        loss, _ = m.loss(idx_tr, w_st, th_st, None, None, 0.0, 0.0, calm=calm_st, rest=True)
-        loss.backward()
-        return loss.item(), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
-
-    ls_d, gs_d = _run_story(0.0)
-    ls_r, gs_r = _run_story(1.0)
-    assert abs(ls_r - ls_d) < 1e-12, f"STORY _rows_tail loss mismatch: {ls_r} vs {ls_d}"
-    assert set(gs_r) == set(gs_d)
-    max_sg = max((gs_r[k] - gs_d[k]).abs().max().item() for k in gs_d)
-    assert max_sg < 1e-10, f"STORY _rows_tail grad mismatch: {max_sg}"
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

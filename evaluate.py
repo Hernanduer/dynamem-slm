@@ -17,8 +17,9 @@ import re
 
 import torch
 
-from slm.data import as_tensor, fixed_convs, fixed_convs_mix
+from slm.data import as_tensor, chunks_used, fixed_convs, fixed_convs_mix, loads as data_loads
 from slm.harness import MemFS, Stream, run
+from slm.memory import compact_sets
 from slm.model import load
 import slm.tasks as tasks
 from slm.tasks import KINDS, TASKS, TRAIN, V2_NAMES, boosted, pack_sheets, task_name, unpack
@@ -148,21 +149,41 @@ def teacher_forced_many(model, data, columns, sweeps=1, mask_acks=True):
     conv, sheets, load_at = data
     columns = [dict(dict(overlay=True, thr=0.5, chains=False, after_think=False), **col) for col in columns]
     runs = list(dict.fromkeys((col["overlay"], col["thr"]) for col in columns))  # the passes to make, each scores its columns
-    score, passes, tokens = [Counter() for _ in columns], [0] * len(columns), [0] * len(columns)
+    score = [Counter() for _ in columns]
+    passes = [torch.zeros((), dtype=torch.long, device=dev) for _ in columns]
+    tokens = [torch.zeros((), dtype=torch.long, device=dev) for _ in columns]
     need_think_mask = any(col["after_think"] for col in columns)
+    need_overlay = any(overlay for overlay, _ in runs)
     batch = max(1, 32768 // conv.shape[-1])
     for s in range(0, len(conv), batch):
-        part = conv[s:s + batch].to(dev).long()
+        part_cpu = conv[s:s + batch]
+        idx_cpu, _, tid_cpu, turn_cpu = part_cpu[:, :4].unbind(1)
+        th_mask = _think_span_mask(idx_cpu, turn_cpu).to(dev, non_blocking=True) if need_think_mask else None
+        ack_mask = _ack_tail_mask(idx_cpu, turn_cpu, tid_cpu).to(dev, non_blocking=True) if mask_acks else None
+        key_cpu = (torch.arange(len(idx_cpu), dtype=torch.long)[:, None] * 32768 + turn_cpu.long())[:, 1:]
+        start_cpu = (turn_cpu[:, 1:] != turn_cpu[:, :-1]) & (turn_cpu[:, 1:] > 0)
+        turns = list(zip(key_cpu[start_cpu].tolist(), tid_cpu[:, 1:][start_cpu].tolist()))
+        part = part_cpu.to(dev, non_blocking=True).long()
         idx, mask, tid, turn = part[:, :4].unbind(1)
-        th_mask = _think_span_mask(idx, turn) if need_think_mask else None
-        ack_mask = _ack_tail_mask(idx, turn, tid) if mask_acks else None
-        sets = model.write_sets(sheets[s:s + batch].to(dev).long(), sweeps) if any(overlay for overlay, _ in runs) else None
+        key = (torch.arange(len(idx), device=dev)[:, None] * 32768 + turn)[:, 1:]  # one id per (row, turn)
+        la_cpu = load_at[s:s + batch]
+        la_dev = la_cpu.to(dev, non_blocking=True).long()
+        if need_overlay:
+            sh_cpu = sheets[s:s + batch]
+            ld = data_loads(la_cpu)
+            if len(ld):
+                used = chunks_used(sh_cpu, model.c.chunk)
+                sets = compact_sets(model, sh_cpu.to(dev, non_blocking=True).long(), la_dev, None, used, ld, sweeps=sweeps)
+            else:
+                sets = None
+        else:
+            sets = None
         for overlay, thr in runs:
             mine = [k for k, col in enumerate(columns) if (col["overlay"], col["thr"]) == (overlay, thr)]
             chains = any(columns[k]["chains"] for k in mine)
             said = [] if chains and model.c.feed else None
             aimed = [] if chains and model.c.feed and model.c.point else None
-            at, blocks, info = spoken(model, idx, mask, overlay=overlay, thr=thr, sets=sets if overlay else None, load_at=load_at[s:s + batch].to(dev).long(),
+            at, blocks, info = spoken(model, idx, mask, overlay=overlay, thr=thr, sets=sets if overlay else None, load_at=la_dev,
                                       said=said, aimed=aimed)
             got = torch.cat([b.argmax(-1) for b in blocks]) if len(at) else at.new_zeros(0)
             wrong = torch.zeros_like(mask[:, 1:], dtype=torch.bool).index_put((at[:, 0], at[:, 1]), got != idx[at[:, 0], at[:, 1] + 1])
@@ -173,11 +194,9 @@ def teacher_forced_many(model, data, columns, sweeps=1, mask_acks=True):
                 n = max(len(gold), len(did[0]))  # a model with a cap above its max_loops says as many passes of thoughts as its tokens ran, the data as many as its longest chain has
                 even = lambda t: None if t is None else torch.cat((t, t.new_full((n - len(t), *t.shape[1:]), -1)))
                 missed = wrong | chain_misses(even(gold), even(spot), *map(even, did))
-            key = (torch.arange(len(idx), device=dev)[:, None] * 32768 + turn)[:, 1:]  # one id per (row, turn)
-            start = (turn[:, 1:] != turn[:, :-1]) & (turn[:, 1:] > 0)
-            turns = list(zip(key[start].tolist(), tid[:, 1:][start].tolist()))
             for k in mine:
-                passes[k], tokens[k] = passes[k] + info["passes"].item(), tokens[k] + info["tokens"].item()
+                passes[k] = passes[k] + info["passes"]
+                tokens[k] = tokens[k] + info["tokens"]
                 w = missed if columns[k]["chains"] and missed is not None else wrong
                 if ack_mask is not None:
                     w = w & ~ack_mask
@@ -187,7 +206,7 @@ def teacher_forced_many(model, data, columns, sweeps=1, mask_acks=True):
                 for key_, t in turns:
                     score[k][t, 0] += not bad[key_]
                     score[k][t, 1] += 1
-    return [(score[k], passes[k] / tokens[k]) for k in range(len(columns))]
+    return [(score[k], passes[k].item() / tokens[k].item()) for k in range(len(columns))]
 
 
 def chain_misses(gold, spot, said, aimed=None):
@@ -374,6 +393,7 @@ def closed_loop(model, convs, overlay=True, thr=0.5, carry=False, sets=None, eac
     return score, (state["passes"] / state["tokens"]).item()
 
 
+@torch.no_grad()
 def memory_sets(model, convs, overlay=True):
     """Every entry of every conversation's library as a memory set, ingested up front (`closed_loop`): a dict a conversation.
     Without the overlay a loaded set is added times zero (`harness.run`), so none is written: a zero stands in for each,
@@ -446,6 +466,11 @@ def main():
                          "it still leaves out (slm.tasks.aside)")
     ap.add_argument("--gpu-gb", type=float, default=11.0,
                     help="CUDA memory cap in GB (default 11.0 for shared local 16 GB card; 0 = uncapped)")
+    dt_grp = ap.add_mutually_exclusive_group()
+    dt_grp.add_argument("--bf16", action="store_true",
+                        help="run model weights in native bf16 on CUDA (default when CUDA supports bf16; overlay dM/lex_dM stays fp32)")
+    dt_grp.add_argument("--fp32", action="store_true",
+                        help="run model weights in fp32 on CUDA instead of the default native bf16")
     a = ap.parse_args()
     tasks.SPLIT = a.split
     if a.reach > 0:
@@ -454,6 +479,19 @@ def main():
     if dev == "cuda" and a.gpu_gb > 0:  # the card is shared: fail at --gpu-gb rather than fill it
         torch.cuda.set_per_process_memory_fraction(min(1.0, a.gpu_gb * 2**30 / torch.cuda.get_device_properties(0).total_memory))
     model = load(a.ckpt, dev)
+    has_native_bf16 = (dev == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False))
+    if a.bf16:
+        if not has_native_bf16:
+            raise SystemExit("--bf16 requires a CUDA GPU with native bf16 support")
+        use_bf16 = True
+    elif a.fp32:
+        use_bf16 = False
+    else:
+        use_bf16 = has_native_bf16
+    if use_bf16:
+        model.bfloat16()
+        model.mem.half = False  # keep overlay dM/lex_dM fp32 (avoids slow bf16 atomic CAS scatter_add)
+    print(f"[eval] dev={dev} weights={'bf16' if use_bf16 else 'fp32'} dM={'bf16' if (use_bf16 and model.mem.half) else 'fp32'}", flush=True)
     if a.mix == "eval":
         convs = fixed_convs(a.n, a.len, model.c.chunk, a.seed, model.tok)
     elif a.mix == "train":

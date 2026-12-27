@@ -23,15 +23,15 @@ def _pre_cfg(**over):
     kw = dict(
         vocab=272, d=64, n_head=4, head=16, kv_heads=4, mlp=128, loop_mlp=128, coda_mlp=128,
         n_pre=2, n_loop=3, chunk=16, max_loops=4, cap=10, dk=32, dv=32, expand=128, active=8,
-        near=False, mem_pre_loop=True, coda=1, coda_n_head=4, coda_kv_heads=4,
+        coda=1, coda_n_head=4, coda_kv_heads=4,
         feed=True, slots=2, point=16, ahead=True, nowhere=True,
         point_mid=True, point_ctx=True, point_pos=True, point_pos_cap=1.5, point_span=True,
         point_span_mono=True, point_vis=True, aim_mlp=32,
         qk_norm=True, v_res=True, pre_canon=True, anchor=True,
-        lanes=4, lane_k=2, simple_hc=True, pass_attn=16, pass_attn_heads=2, loopback=True,
+        lanes=4, lane_k=2, pass_attn=16, pass_attn_heads=2, loopback=True,
         step_gate=16, step_gate_dx=True, halt_delta=True, mem_gate=True,
         loop_mid_kv=True, attn_gate=True, mem_read_heads=2, retro_bind=16, retro_heads=1,
-        lex_ent=64, set_decay=0.08, fed_once=True, no_m=True,
+        lex_ent=64, set_decay=0.08, fed_once=True,
     )
     kw.update(over)
     return Config(**kw)
@@ -321,15 +321,15 @@ def test_fed_rows_points_none_long_thoughts_no_index_error_cpu():
 
 
 def test_is_compiled_d293_guard_cpu():
-    """Verify `SLM.is_compiled(sig)` sees `quick_loop` under `mem_pre_loop=True` and invalidates on sig change."""
-    m = SLM(_pre_cfg(mem_pre_loop=True, near=False))
+    """Verify `SLM.is_compiled(sig)` sees `quick_loop` and invalidates on sig change."""
+    m = SLM(_pre_cfg())
     sig_a = (False, True, None, True, False, True)
     sig_b = (False, True, True, True, False, True)
     assert not m.is_compiled()
     assert not m.is_compiled(sig_a)
     m.quick_loop = object()
     m._compile_sig = sig_a
-    assert m.quick is None and m.conv is None
+    assert m.conv is None
     assert m.is_compiled()
     assert m.is_compiled(sig_a)
     assert not m.is_compiled(sig_b)

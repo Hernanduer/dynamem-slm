@@ -253,22 +253,23 @@ def test_adapt_excludes_training_only_think_tasks_and_keeps_v2():
     from train import ADAPT_EXCLUDE, _EVW0_ADAPT_NAMES, _adapt_extra_cum, remix
     from slm.tasks import TASKS, TRAIN, V2_NAMES
 
-    for nm in ("remember", "chat_mem", "think", "word_math", "mem_math",
+    for nm in ("remember", "chat_mem", "think", "word_math", "mem_math", "div",
+               "passage", "who", "color", "where",
                "rules_branch", "world_track", "grid_steps", "rel_compose", "story_pick"):
         assert nm in ADAPT_EXCLUDE, f"{nm} must be excluded from TF adapt"
         assert nm not in _EVW0_ADAPT_NAMES
-    for nm in tuple(V2_NAMES) + ("div",):
+    for nm in tuple(V2_NAMES):
         assert nm in _EVW0_ADAPT_NAMES, f"{nm} should remain actively adapted"
 
-    # Even if a caller feeds 0% TF for word_math/mem_math/world_track, remix pins them at 1.0x
+    # Even if a caller feeds 0% TF for word_math/mem_math/world_track/div, remix pins them at 1.0x
     names = [t[0] for t in TASKS]
     score = {}
-    for nm in ("word_math", "mem_math", "world_track", "igsm", "div"):
+    for nm in ("word_math", "mem_math", "world_track", "div", "igsm", "clrs_algo"):
         tid = KINDS.index(nm)
-        score[tid, 0] = 0 if nm != "div" else 18
+        score[tid, 0] = 0 if nm != "clrs_algo" else 18
         score[tid, 1] = 20
     _, times = remix(score, hi=5.0, base_weights=[TRAIN.get(n, 0) for n in names])
-    for nm in ("word_math", "mem_math", "world_track"):
+    for nm in ("word_math", "mem_math", "world_track", "div"):
         assert abs(float(times[names.index(nm)]) - 1.0) < 1e-6
     assert float(times[names.index("igsm")]) > 1.3
     assert _adapt_extra_cum(TRAIN) is not None

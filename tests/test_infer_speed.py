@@ -12,7 +12,7 @@ def _full_cfg(**kw):
     base = dict(
         d=32, n_head=4, kv_heads=2, mlp=64,
         n_pre=2, n_loop=2, coda=1, chunk=8, max_loops=3, cap=6,
-        dk=16, dv=16, expand=32, active=4, near=True,
+        dk=16, dv=16, expand=32, active=4,
         feed=True, slots=2, point=8, ahead=True, nowhere=True,
         point_mid=True, point_ctx=True, point_pos=True, point_pos_cap=3.0,
         point_span=True, point_vis=True, point_vis_cap=1.5,
@@ -201,7 +201,7 @@ def test_champion_cfg_fp64_parity():
     torch.manual_seed(53)
     cfg = _full_cfg(
         d=64, n_head=4, kv_heads=2, mlp=128,
-        lanes=8, lane_k=4, simple_hc=True,
+        lanes=8, lane_k=4,
         pass_attn=16, pass_attn_heads=4, loopback=True,
         step_gate=8, step_gate_dx=True, attn_gate=True,
         point=16,
@@ -381,7 +381,7 @@ def test_champion_full_step_cuda_vs_cpu_parity():
     torch.manual_seed(71)
     cfg = _full_cfg(
         d=128, n_head=4, kv_heads=2, mlp=256,
-        lanes=8, lane_k=4, simple_hc=True,
+        lanes=8, lane_k=4,
         pass_attn=16, pass_attn_heads=4, loopback=True,
         step_gate=8, step_gate_dx=True, attn_gate=True,
         point=16, chunk=16, cap=6,
@@ -425,7 +425,7 @@ def test_cuda_graph_multichunk_and_ragged_parity():
     torch.manual_seed(97)
     cfg = _full_cfg(
         d=128, n_head=4, kv_heads=2, mlp=256,
-        lanes=8, lane_k=4, simple_hc=True,
+        lanes=8, lane_k=4,
         pass_attn=16, pass_attn_heads=4, loopback=True,
         step_gate=8, step_gate_dx=True, attn_gate=True,
         point=16, chunk=16, cap=6,
@@ -457,6 +457,7 @@ def test_cuda_graph_multichunk_and_ragged_parity():
         # (b) Ragged aligned + compact + BF16 autocast
         prompts = ["hi", "hello world 123", "crossing chunk 16 boundary right here ok!", "test 4"]
         res_r = {}
+        ref_toks = []
         for tag, val in (("ref", "1"), ("cg", "0")):
             os.environ["SLM_NO_CUDA_GRAPH"] = val
             streams = [Stream(MemFS(), {}, m.tok) for _ in prompts]
@@ -470,7 +471,11 @@ def test_cuda_graph_multichunk_and_ragged_parity():
                 for step_i in range(10):
                     lg = m.step(t_in, st, overlay=True, thr=0.5, head=True)
                     lgs.append(lg.float())
-                    t_in = lg.argmax(-1)
+                    if tag == "ref":
+                        t_in = lg.argmax(-1)
+                        ref_toks.append(t_in.clone())
+                    else:
+                        t_in = ref_toks[step_i]
                     if step_i == 5:
                         from slm.harness import _compact_state
                         _compact_state(st, [0, 2], torch.device("cuda"))
@@ -497,7 +502,7 @@ def test_sparse_mid_kv_exact_fp64_parity():
     torch.manual_seed(301)
     cfg = _full_cfg(
         d=64, n_head=4, kv_heads=2, mlp=128, n_loop=3,
-        lanes=4, lane_k=2, simple_hc=True,
+        lanes=4, lane_k=2,
         pass_attn=16, pass_attn_heads=2, loopback=True,
         step_gate=8, step_gate_dx=True, attn_gate=True,
         point=16, chunk=4, max_loops=4, cap=7,
@@ -540,7 +545,7 @@ def test_cuda_kv_half_and_tensor_thr_cuda_graph():
     torch.manual_seed(302)
     cfg = _full_cfg(
         d=128, n_head=4, kv_heads=4, mlp=256, n_loop=3,
-        lanes=8, lane_k=4, simple_hc=True,
+        lanes=8, lane_k=4,
         pass_attn=16, pass_attn_heads=4, loopback=True,
         step_gate=8, step_gate_dx=True, attn_gate=True,
         point=16, chunk=16, max_loops=4, cap=6,
@@ -577,7 +582,7 @@ def test_state_buffer_ptrs_stable_across_turns_and_chunks():
     every CUDA-Graph-keyed buffer pointer stable across multi-turn prompts and chunk boundaries, while staying
     bit-exact (`<1e-10`) to `SLM.forward()` in fp64."""
     torch.manual_seed(303)
-    cfg = _full_cfg(chunk=8, max_loops=3, cap=6, lex_ent=32, near=True, pre_canon=True, fed_once=True)
+    cfg = _full_cfg(chunk=8, max_loops=3, cap=6, lex_ent=32, pre_canon=True, fed_once=True)
     m = SLM(cfg).double().eval()
     m.halt.bias.data.fill_(-0.1)
     m.says.bias.data.fill_(1.5)
@@ -597,7 +602,6 @@ def test_state_buffer_ptrs_stable_across_turns_and_chunks():
             "key_q": st["key"][0].data_ptr(),
             "key_i": st["key"][1][0].data_ptr(),
             "key_v": st["key"][1][1].data_ptr(),
-            "near": tuple(t.data_ptr() for t in st["near"][:5]),
             "lex_dM": st["lex_dM"].data_ptr(),
             "lex_prev": st["lex_prev"].data_ptr(),
             "turn": st["turn"].data_ptr(),
@@ -699,7 +703,7 @@ def test_cuda_graph_multiturn_zero_recapture():
     torch.manual_seed(305)
     cfg = _full_cfg(
         d=128, n_head=4, kv_heads=2, mlp=256,
-        lanes=8, lane_k=4, simple_hc=True,
+        lanes=8, lane_k=4,
         pass_attn=16, pass_attn_heads=4, loopback=True,
         step_gate=8, step_gate_dx=True, attn_gate=True,
         point=16, chunk=16, max_loops=4, cap=6, lex_ent=32,
@@ -763,8 +767,8 @@ def test_native_bf16_small_emb_prefill_step_and_cg_parity():
     cfg = _full_cfg(
         d=128, n_head=4, kv_heads=2, mlp=256, n_loop=3,
         words=64, dw=64, small_emb=True, in_proj=True, untied_vocab=True,
-        mem_read_heads=2, mem_pre_loop=True, near=False,
-        lanes=8, lane_k=4, simple_hc=True,
+        mem_read_heads=2,
+        lanes=8, lane_k=4,
         pass_attn=16, pass_attn_heads=4, loopback=True,
         step_gate=8, step_gate_dx=True, attn_gate=True,
         point=16, chunk=16, max_loops=4, cap=6, lex_ent=32, retro_bind=16,
@@ -802,22 +806,6 @@ def test_native_bf16_small_emb_prefill_step_and_cg_parity():
             dm_d = float((outs["ref"][3] - outs["cg"][3]).abs().max().item())
             assert outs["ref"][1] == outs["cg"][1] and outs["ref"][2] == outs["cg"][2], f"thr={thr} pass/tok mismatch"
             assert max_d < 2e-2 and dm_d < 5e-3, f"native bf16 CG mismatch thr={thr}: logit={max_d} dM={dm_d}"
-        # Also verify native bf16 with `mem_pre_loop=False, near=True`
-        cfg_near = _full_cfg(
-            d=128, n_head=4, kv_heads=2, mlp=256, n_loop=2,
-            words=64, dw=64, small_emb=True, in_proj=True, untied_vocab=True,
-            mem_read_heads=2, mem_pre_loop=False, near=True,
-            lanes=4, lane_k=2, simple_hc=True, pass_attn=16, pass_attn_heads=2, loopback=True,
-            step_gate=8, step_gate_dx=True, attn_gate=True, point=16, chunk=16, max_loops=3, cap=5, lex_ent=32,
-        )
-        m_n = SLM(cfg_near).bfloat16().to(dev).eval()
-        m_n.requires_grad_(False)
-        os.environ["SLM_NO_CUDA_GRAPH"] = "0"
-        st_n = m_n.init_state(1, dev)
-        m_n.prefill(seq[:, :6], st_n, overlay=True)
-        for t in range(6, 28):
-            lg_n = m_n.step(seq[:, t], st_n, overlay=True, thr=0.5, pad_thoughts=False)
-            assert lg_n.dtype == torch.bfloat16 and torch.isfinite(lg_n.float()).all()
     finally:
         if prev_env is None:
             os.environ.pop("SLM_NO_CUDA_GRAPH", None)
@@ -836,8 +824,8 @@ def test_multipass_cuda_graph_exact_parity_all_regimes():
     torch.manual_seed(307)
     cfg = _full_cfg(
         d=128, n_head=4, kv_heads=2, mlp=256, n_loop=3,
-        mem_read_heads=2, mem_pre_loop=True, near=False,
-        lanes=8, lane_k=4, simple_hc=True,
+        mem_read_heads=2,
+        lanes=8, lane_k=4,
         pass_attn=16, pass_attn_heads=4, loopback=True,
         step_gate=8, step_gate_dx=True, attn_gate=True,
         point=16, chunk=16, max_loops=4, cap=7, lex_ent=32, retro_bind=16,
@@ -933,7 +921,7 @@ def test_harness_single_sync_pick_and_ngram_cache_parity():
     torch.manual_seed(308)
     cfg = _full_cfg(
         d=128, n_head=4, kv_heads=2, mlp=256, n_loop=2,
-        lanes=4, lane_k=2, simple_hc=True,
+        lanes=4, lane_k=2,
         pass_attn=16, pass_attn_heads=2, loopback=True,
         step_gate=8, step_gate_dx=True, attn_gate=True,
         point=16, chunk=16, max_loops=4, cap=6, lex_ent=32, retro_bind=16,
@@ -1001,10 +989,10 @@ def test_partial_batch_multipass_and_mixed_thr_tuple_cg_parity():
     torch.manual_seed(309)
     cfg = _full_cfg(
         d=128, n_head=4, kv_heads=2, mlp=256, n_loop=2,
-        lanes=4, lane_k=2, simple_hc=True,
+        lanes=4, lane_k=2,
         pass_attn=16, pass_attn_heads=2, loopback=True,
         step_gate=8, step_gate_dx=True, attn_gate=True,
-        point=16, chunk=16, max_loops=4, cap=0, mem_pre_loop=True, near=False,
+        point=16, chunk=16, max_loops=4, cap=0,
         lex_ent=32, retro_bind=16,
     )
     m = SLM(cfg).float().to(dev).eval()

@@ -137,7 +137,7 @@ def test_n628_2_fastpaths_describe_config_thin_compact_kv():
     c = Config(
         vocab=64, d=64, n_head=4, head=16, kv_heads=2, mlp=128,
         n_pre=1, n_loop=3, coda=1, chunk=16, max_loops=4, cap=6,
-        expand=64, active=4, dv=32, mem_pre_loop=True, near=False,
+        expand=64, active=4, dv=32,
     )
     m = SLM(c)
     m.mem.one_back = True
@@ -162,9 +162,9 @@ def test_n628_tiny_slm_cpu_e2e_parity(kv_heads, thin_ckpt, l0_only):
         coda_n_head=4, coda_kv_heads=kv_heads,
         mlp=128, loop_mlp=128, coda_mlp=128, n_pre=1, n_loop=3, coda=1,
         chunk=16, max_loops=4, cap=6, expand=64, active=4, dk=32, dv=32,
-        mem_pre_loop=True, near=False, qk_norm=True, relu2=True,
+        qk_norm=True, relu2=True,
         attn_gate=True, v_res=True, loop_split_gates=16,
-        lanes=2, simple_hc=True, pass_attn=16, pass_attn_heads=2,
+        lanes=2, pass_attn=16, pass_attn_heads=2,
         step_gate=16, step_gate_dx=True, loop_mid_kv=True, fed_once=True,
     )
     m_base = SLM(c).train()

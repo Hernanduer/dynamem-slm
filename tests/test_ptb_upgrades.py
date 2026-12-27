@@ -16,9 +16,9 @@ def _tiny_cfg(**kw):
     base = dict(
         d=64, n_head=4, head=16, kv_heads=4, n_pre=3, n_loop=2, coda=2,
         mlp=128, loop_mlp=128, coda_mlp=128, chunk=32, max_loops=2, cap=2,
-        slots=1, feed=False, point=0, qk_norm=True, relu2=True, no_m=True,
+        slots=1, feed=False, point=0, qk_norm=True, relu2=True,
         fed_once=True, mem_gate=True, attn_gate=True, v_res=True, pre_canon=True,
-        mem_pre_loop=True, near=False, expand=64, dk=32, dv=32, lex_ent=64,
+        expand=64, dk=32, dv=32, lex_ent=64,
     )
     base.update(kw)
     return Config(**base)
@@ -176,10 +176,10 @@ def test_moe_loop_and_split_gates_parity_cpu():
     base_kw = dict(
         d=64, n_head=4, head=16, kv_heads=4, n_pre=2, n_loop=3, coda=2,
         mlp=128, loop_mlp=128, coda_mlp=128, chunk=32, max_loops=4, cap=6,
-        slots=1, feed=False, point=0, qk_norm=True, relu2=True, no_m=True,
+        slots=1, feed=False, point=0, qk_norm=True, relu2=True,
         fed_once=True, mem_gate=True, attn_gate=True, v_res=True, pre_canon=True,
-        mem_pre_loop=True, near=False, expand=64, dk=32, dv=32, lex_ent=64,
-        lanes=4, simple_hc=True, pass_attn=16, pass_attn_heads=2, loopback=True,
+        expand=64, dk=32, dv=32, lex_ent=64,
+        lanes=4, pass_attn=16, pass_attn_heads=2, loopback=True,
         anchor=True, step_gate=16, step_gate_dx=True, loop_mid_kv=True,
         block_attn_res=True, moe_experts=4, moe_top_k=2, moe_dim=64, moe_shared=64,
         moe_loop=True,
@@ -324,28 +324,13 @@ def test_moe_loop_and_split_gates_parity_cpu():
     loss_blk.backward()
     ms.zero_grad(set_to_none=True)
 
-    # 5. Also verify `mem_pre_loop=False` + `feed=True` + forced `beyond()` parity
-    c_post = Config(**{**base_kw, "mem_pre_loop": False, "feed": True, "loop_split_gates": 16})
-    mp = SLM(c_post).eval()
-    with torch.no_grad():
-        for blk in mp.loop:
-            for p in _sg_up_params(blk.sg):
-                p.normal_(0, 0.12)
-        mp.halt.weight.normal_(0, 0.4)
-        mp.halt.bias.fill_(0.0)
-        mp.says.bias.fill_(0.0)
-        lg_p_fwd, _ = mp(idx_p, thr=0.5)
-        st_p = mp.init_state(2, idx_p.device)
-        lg_p_step = torch.stack([mp.step(idx_p[:, t], st_p, thr=0.5) for t in range(64)], dim=1)
-    assert (lg_p_fwd - lg_p_step).abs().max().item() < 1e-4, f"post-loop forward vs step mismatch: {(lg_p_fwd - lg_p_step).abs().max().item()}"
-
 
 def test_split_gates_stability_and_halt_overflow_cpu():
     """Regression test for `SplitCondGates` + `ReLU^2` MoE multi-pass quadratic blowup and `_halt` fp32 overflow."""
     torch.manual_seed(17)
     c = _tiny_cfg(
         n_pre=2, n_loop=3, coda=2, max_loops=8, cap=8,
-        lanes=4, simple_hc=True, pass_attn=16, pass_attn_heads=2, loopback=True,
+        lanes=4, pass_attn=16, pass_attn_heads=2, loopback=True,
         anchor=True, step_gate=16, step_gate_dx=True, loop_mid_kv=True, halt_delta=True,
         block_attn_res=True, moe_experts=4, moe_top_k=2, moe_dim=64, moe_shared=64,
         moe_loop=True, loop_split_gates=16,
@@ -498,10 +483,10 @@ def test_cuda_moe_loop_split_gates_and_beyond_cg():
     c = Config(
         d=128, n_head=4, head=32, kv_heads=4, n_pre=2, n_loop=3, coda=2,
         mlp=256, loop_mlp=256, coda_mlp=256, chunk=64, max_loops=3, cap=6,
-        slots=1, feed=True, point=0, qk_norm=True, relu2=True, no_m=True,
+        slots=1, feed=True, point=0, qk_norm=True, relu2=True,
         fed_once=True, mem_gate=True, attn_gate=True, v_res=True, pre_canon=True,
-        mem_pre_loop=True, near=False, expand=128, dk=64, dv=64, lex_ent=128,
-        mem_read_heads=2, lanes=4, simple_hc=True, pass_attn=32, pass_attn_heads=2,
+        expand=128, dk=64, dv=64, lex_ent=128,
+        mem_read_heads=2, lanes=4, pass_attn=32, pass_attn_heads=2,
         loopback=True, anchor=True, step_gate=32, step_gate_dx=True, loop_mid_kv=True,
         block_attn_res=True, moe_experts=4, moe_top_k=2, moe_dim=128, moe_shared=128,
         moe_loop=True, loop_split_gates=32,

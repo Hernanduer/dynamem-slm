@@ -56,14 +56,14 @@ SUBTASKS = (
 )
 
 SUBTASK_WEIGHTS = {
-    "spell_out": 2.0,
-    "count_letter": 1.8,
-    "nth_letter": 1.3,
+    "spell_out": 2.6,
+    "count_letter": 1.6,
+    "nth_letter": 2.0,
     "length": 1.3,
-    "reverse": 1.8,
+    "reverse": 2.4,
     "join_letters": 1.8,
-    "typo_fix": 1.5,
-    "alpha_vowels": 1.2,
+    "typo_fix": 1.8,
+    "alpha_vowels": 1.8,
 }
 
 VOWELS = set("aeiou")
@@ -307,21 +307,22 @@ class WordBank:
         }
 
     def pick_word(self, r: random.Random, split: str, *, min_len: int = 3, prefer_tricky: bool = True) -> str:
-        # On train split, draw 18% multi-piece compositional words (never in held split) to train subword unpacking!
-        if split == "train" and self.train_compositional and r.random() < 0.18:
+        # On train split, draw 20% multi-piece compositional words (never in held split) to train subword unpacking!
+        if split == "train" and self.train_compositional and r.random() < 0.20:
             for _ in range(16):
                 cw = r.choice(self.train_compositional)
                 if len(cw) >= min_len:
                     return cw
         buckets = self.by_split[split]
         if prefer_tricky:
+            # Spread broadly across ALL ~18k non-held Unigram words (40% all, 35% tricky, 25% common)
             bucket = r.choices(
                 (buckets["common"], buckets["tricky"], buckets["all"]),
-                weights=(45, 35, 20),
+                weights=(25, 35, 40),
                 k=1,
             )[0]
         else:
-            bucket = r.choices((buckets["common"], buckets["all"]), weights=(65, 35), k=1)[0]
+            bucket = r.choices((buckets["common"], buckets["all"]), weights=(40, 60), k=1)[0]
         for _ in range(32):
             w = r.choice(bucket)
             if len(w) >= min_len:
@@ -341,8 +342,25 @@ def _numbered(w: str) -> str:
     return " ".join(f"{i+1}:{ch}" for i, ch in enumerate(w))
 
 
-def _gen_spell_out(r: random.Random, bank: WordBank, split: str, stage: int) -> dict:
-    w = bank.pick_word(r, split, min_len=3, prefer_tricky=(stage >= 2))
+_MORPH_PFX = ("inter", "under", "over", "trans", "super", "anti", "auto", "dis", "mis", "non", "pre", "sub", "un", "re", "in", "im", "co", "de")
+_MORPH_SFX = ("ation", "ition", "ment", "ness", "able", "ible", "less", "tion", "sion", "ing", "ful", "ous", "ive", "ist", "ism", "ity", "ers", "ed", "er", "ly", "al", "es")
+
+
+def _morph_hint(w: str) -> str:
+    """Optional morphological chunk hint (`talking` = `talk` + `ing`) to aid held-word spell_proj generalization."""
+    if len(w) < 6:
+        return ""
+    for pfx in _MORPH_PFX:
+        if w.startswith(pfx) and len(w) - len(pfx) >= 3:
+            return f'Parts: "{pfx}" + "{w[len(pfx):]}". '
+    for sfx in _MORPH_SFX:
+        if w.endswith(sfx) and len(w) - len(sfx) >= 3:
+            return f'Parts: "{w[:-len(sfx)]}" + "{sfx}". '
+    return ""
+
+
+def _gen_spell_out(r: random.Random, bank: WordBank, split: str, stage: int, forced_word: str | None = None) -> dict:
+    w = forced_word or bank.pick_word(r, split, min_len=3, prefer_tricky=(stage >= 2))
     use_hyphen = r.random() < 0.70
     ans = _hyphen(w) if use_hyphen else _spaced(w)
     sep_hint = "separated by hyphens" if use_hyphen else "separated by spaces"
@@ -350,22 +368,28 @@ def _gen_spell_out(r: random.Random, bank: WordBank, split: str, stage: int) -> 
         f'Spell the word "{w}" letter by letter ({sep_hint}).',
         f'How do you spell "{w}"? List the letters {sep_hint}.',
         f'Write out the letters of "{w}" ({sep_hint}).',
+        f'Break down the letters in "{w}" ({sep_hint}).',
+        f'Give every letter of "{w}" in order ({sep_hint}).',
     ))
     trivial = len(w) <= 4
-    if trivial and r.random() < 0.55:
+    if trivial and r.random() < 0.40:
         think = ""
     else:
         lead = r.choice((
-            f'Spell the word "{w}" letter by letter:',
-            f'Write out "{w}" letter by letter:',
-            f'List each letter of "{w}":',
+            f'Unpack "{w}" by position:',
+            f'Number each letter of "{w}":',
+            f'Spell "{w}" letter by letter:',
+            f'List the positions in "{w}":',
+            f'Break "{w}" into indexed letters:',
+            f'Index every character of "{w}":',
         ))
-        bits = [f"{lead} {_spaced(w)} ({len(w)} letters)."]
+        mh = _morph_hint(w) if r.random() < 0.45 else ""
+        bits = [f"{mh}{lead} {_numbered(w)} ({len(w)} letters)."]
         doubles = [w[i] for i in range(len(w) - 1) if w[i] == w[i + 1]]
         if doubles and r.random() < 0.45:
             bits.append(f"Note double {doubles[0]}{doubles[0]}.")
-        if r.random() < 0.30:
-            bits.append(f"Re-join check: {''.join(w)} = {w}.")
+        if r.random() < 0.45:
+            bits.append(f"Join back: {w}.")
         think = " ".join(bits)
     return dict(
         subkind="spell_out", word=w, prompt=prompt, think=think, answer=ans,
@@ -373,8 +397,8 @@ def _gen_spell_out(r: random.Random, bank: WordBank, split: str, stage: int) -> 
     )
 
 
-def _gen_count_letter(r: random.Random, bank: WordBank, split: str, stage: int) -> dict:
-    w = bank.pick_word(r, split, min_len=5, prefer_tricky=True)
+def _gen_count_letter(r: random.Random, bank: WordBank, split: str, stage: int, forced_word: str | None = None) -> dict:
+    w = forced_word or bank.pick_word(r, split, min_len=5, prefer_tricky=True)
     # 55% repeated letter (if any), 25% single-occurrence letter, 20% absent letter (0)
     counts = {ch: w.count(ch) for ch in set(w)}
     repeated = [ch for ch, c in counts.items() if c >= 2]
@@ -392,15 +416,18 @@ def _gen_count_letter(r: random.Random, bank: WordBank, split: str, stage: int) 
         f'How many times does the letter "{ch}" appear in "{w}"?',
         f'Count the letter "{ch}" in "{w}".',
         f'How many {ch}\'s are in the word "{w}"?',
+        f'Count occurrences of "{ch}" inside "{w}".',
     ))
     lead = r.choice((
-        f'Spell "{w}" out to count "{ch}":',
-        f'Unpack "{w}" letter by letter to count "{ch}":',
+        f'Unpack "{w}" by position to count "{ch}":',
+        f'Number each letter of "{w}" for "{ch}":',
         f'Check each letter of "{w}" for "{ch}":',
+        f'Scan "{w}" letter by letter for "{ch}":',
+        f'Index "{w}" and mark every "{ch}":',
     ))
     marked = " ".join(f"{i+1}:{c.upper() if c == ch else c}" for i, c in enumerate(w))
     if cnt == 0:
-        think = f'{lead} {_spaced(w)}. None of the letters match "{ch}", so count is 0.'
+        think = f'{lead} {_numbered(w)}. None match "{ch}", so count is 0.'
     else:
         pos_s = ", ".join(str(p) for p in positions)
         bits = [f"{lead} {marked}."]
@@ -417,24 +444,24 @@ def _gen_count_letter(r: random.Random, bank: WordBank, split: str, stage: int) 
     )
 
 
-def _gen_nth_letter(r: random.Random, bank: WordBank, split: str, stage: int) -> dict:
-    w = bank.pick_word(r, split, min_len=4, prefer_tricky=False)
+def _gen_nth_letter(r: random.Random, bank: WordBank, split: str, stage: int, forced_word: str | None = None) -> dict:
+    w = forced_word or bank.pick_word(r, split, min_len=4, prefer_tricky=False)
     mode = r.choices(("first", "last", "nth", "second_last"), weights=(15, 20, 50, 15 if stage >= 2 else 0))[0]
     if mode == "first":
         ans = w[0]
         prompt = r.choice((f'What is the first letter of "{w}"?', f'Which letter starts the word "{w}"?'))
         trivial = True
-        think = "" if r.random() < 0.65 else f'Spell "{w}": {_spaced(w)}. The first letter is {ans}.'
+        think = "" if r.random() < 0.55 else f'Unpack "{w}": {_numbered(w)}. Position 1 is {ans}.'
     elif mode == "last":
         ans = w[-1]
         prompt = r.choice((f'What is the last letter of "{w}"?', f'Which letter ends the word "{w}"?'))
         trivial = len(w) <= 4
-        think = "" if (trivial and r.random() < 0.50) else f'Spell "{w}": {_spaced(w)}. The final letter is {ans}.'
+        think = "" if (trivial and r.random() < 0.40) else f'Unpack "{w}": {_numbered(w)}. Last position {len(w)} is {ans}.'
     elif mode == "second_last":
         ans = w[-2]
         prompt = f'What is the second-to-last letter of "{w}"?'
         trivial = False
-        think = f'Spell "{w}": {_spaced(w)}. Last letter is {w[-1]}, and the letter just before it is {ans}.'
+        think = f'Unpack "{w}": {_numbered(w)}. Last is {len(w)}:{w[-1]}, so second-to-last ({len(w) - 1}) is {ans}.'
     else:
         pos = r.randint(2, len(w) - 1) if len(w) > 3 else 2
         ans = w[pos - 1]
@@ -442,31 +469,42 @@ def _gen_nth_letter(r: random.Random, bank: WordBank, split: str, stage: int) ->
         prompt = r.choice((
             f'What is the {ord_s} letter of "{w}"?',
             f'Give the {ord_s} letter in the word "{w}".',
+            f'Which letter sits at position {pos} in "{w}"?',
         ))
         trivial = False
-        think = f'Number each letter of "{w}": {_numbered(w)}. Position {pos} is {ans}.'
+        think = r.choice((
+            f'Unpack "{w}" by position: {_numbered(w)}. Position {pos} is {ans}.',
+            f'Number "{w}": {_numbered(w)}. Reading position {pos} gives {ans}.',
+            f'Index the letters of "{w}": {_numbered(w)}. The {ord_s} letter is {ans}.',
+        ))
     return dict(
         subkind="nth_letter", word=w, prompt=prompt, think=think, answer=ans,
         meta={"type": "char", "word": w, "trivial": trivial},
     )
 
 
-def _gen_length(r: random.Random, bank: WordBank, split: str, stage: int) -> dict:
-    w = bank.pick_word(r, split, min_len=4, prefer_tricky=(stage >= 2))
+def _gen_length(r: random.Random, bank: WordBank, split: str, stage: int, forced_word: str | None = None) -> dict:
+    w = forced_word or bank.pick_word(r, split, min_len=4, prefer_tricky=(stage >= 2))
     ans = str(len(w))
     prompt = r.choice((
         f'How many letters are in the word "{w}"?',
         f'What is the letter count of "{w}"?',
         f'Count the total number of letters in "{w}".',
+        f'How long is the word "{w}" in letters?',
     ))
     trivial = len(w) <= 4
-    if trivial and r.random() < 0.45:
+    if trivial and r.random() < 0.40:
         think = ""
     else:
-        bits = [f'Count each letter of "{w}": {_numbered(w)}.']
+        lead_len = r.choice((
+            f'Unpack "{w}" by position: {_numbered(w)}.',
+            f'Number every letter of "{w}": {_numbered(w)}.',
+            f'Index "{w}" from 1 to end: {_numbered(w)}.',
+        ))
+        bits = [lead_len]
         if len(w) >= 8 and r.random() < 0.12:
             bits.append(f"Recheck total: ends at {len(w)}, not {len(w) - 1}.")
-        bits.append(f'Total length of "{w}" is {len(w)}.')
+        bits.append(f'Total letter count of "{w}" is {len(w)} letters.')
         think = " ".join(bits)
     return dict(
         subkind="length", word=w, prompt=prompt, think=think, answer=ans,
@@ -474,37 +512,35 @@ def _gen_length(r: random.Random, bank: WordBank, split: str, stage: int) -> dic
     )
 
 
-def _gen_reverse(r: random.Random, bank: WordBank, split: str, stage: int) -> dict:
-    max_len = 10 if stage >= 2 else 7
-    w = bank.pick_word(r, split, min_len=4, prefer_tricky=False)
-    for _ in range(16):
-        if len(w) <= max_len:
-            break
-        w = bank.pick_word(r, split, min_len=4, prefer_tricky=False)
+def _gen_reverse(r: random.Random, bank: WordBank, split: str, stage: int, forced_word: str | None = None) -> dict:
+    max_len = 11 if stage >= 2 else 7
+    w = forced_word or bank.pick_word(r, split, min_len=4, prefer_tricky=False)
+    if forced_word is None:
+        for _ in range(16):
+            if len(w) <= max_len:
+                break
+            w = bank.pick_word(r, split, min_len=4, prefer_tricky=False)
     rev = w[::-1]
     prompt = r.choice((
         f'Spell "{w}" backwards.',
         f'Reverse the letters of the word "{w}".',
         f'Write "{w}" in reverse letter order.',
+        f'Read "{w}" backwards letter by letter.',
     ))
-    if r.random() < 0.50:
-        think = (
-            f'Unpack "{w}" with positions: {_numbered(w)}. '
-            f'Read from {len(w)} down to 1: {_spaced(rev)}, giving {rev}.'
-        )
-    else:
-        think = (
-            f'Reverse the letters of "{w}" ({_spaced(w)}) in backwards order: '
-            f'{_spaced(rev)}, giving {rev}.'
-        )
+    # Unified positional numbered unpacking + reverse readout across ALL reverse items!
+    think = r.choice((
+        f'Reverse "{w}" ({len(w)} letters): {_numbered(w)}. Read backwards from {len(w)} down to 1: {_spaced(rev)}, giving {rev}.',
+        f'Unpack "{w}" ({len(w)} letters): {_numbered(w)}. Flip order from {len(w)} to 1: {_spaced(rev)}, giving {rev}.',
+        f'Index "{w}": {_numbered(w)}. Reversing positions {len(w)}..1 gives {_spaced(rev)}, spelling {rev}.',
+    ))
     return dict(
         subkind="reverse", word=w, prompt=prompt, think=think, answer=rev,
         meta={"type": "word", "word": w, "trivial": False},
     )
 
 
-def _gen_join_letters(r: random.Random, bank: WordBank, split: str, stage: int) -> dict:
-    w = bank.pick_word(r, split, min_len=4, prefer_tricky=True)
+def _gen_join_letters(r: random.Random, bank: WordBank, split: str, stage: int, forced_word: str | None = None) -> dict:
+    w = forced_word or bank.pick_word(r, split, min_len=4, prefer_tricky=True)
     spelled = _hyphen(w) if r.random() < 0.65 else _spaced(w)
     prompt = r.choice((
         f'What word do the letters {spelled} spell?',
@@ -512,10 +548,10 @@ def _gen_join_letters(r: random.Random, bank: WordBank, split: str, stage: int) 
         f'Put the letters {spelled} together to form a word.',
     ))
     trivial = len(w) <= 4
-    if trivial and r.random() < 0.50:
+    if trivial and r.random() < 0.40:
         think = ""
     else:
-        think = f'Join the letters {spelled} in order ({len(w)} letters): {w}.'
+        think = f'Number the letters: {_numbered(w)} ({len(w)} letters). Joining them in order spells {w}. Check: "{w}" unpacks to {_spaced(w)}.'
     return dict(
         subkind="join_letters", word=w, prompt=prompt, think=think, answer=w,
         meta={"type": "word", "word": w, "trivial": trivial},
@@ -587,8 +623,8 @@ def _gen_typo_fix(r: random.Random, bank: WordBank, split: str, stage: int) -> d
             f'Pick the correctly spelled word: "{a}" or "{b}".',
         ))
         think = r.choice((
-            f'Compare "{a}" and "{b}". "{wrong}" is misspelled ({hint}); the correct letters are {_spaced(corr)}, spelling "{corr}".',
-            f'User is asking which spelling is right between "{a}" and "{b}". "{wrong}" has an error ({hint}), so the correct word is {_spaced(corr)}, giving "{corr}".',
+            f'Compare "{a}" and "{b}". "{wrong}" is misspelled ({hint}); the correct letters are {_numbered(corr)}, spelling "{corr}".',
+            f'Between "{a}" and "{b}", "{wrong}" has an error ({hint}), so the correct word is {_numbered(corr)}, giving "{corr}".',
         ))
     else:
         prompt = r.choice((
@@ -597,8 +633,8 @@ def _gen_typo_fix(r: random.Random, bank: WordBank, split: str, stage: int) -> d
             f'What is the correct spelling of "{wrong}"?',
         ))
         think = r.choice((
-            f'User is asking to fix the misspelled word "{wrong}". Fix ({hint}) gives correct letters: {_spaced(corr)}, spelling {corr}.',
-            f'Check spelling of "{wrong}": {hint}. Correct letters: {_spaced(corr)}, giving {corr}.',
+            f'Fix the misspelled word "{wrong}" ({hint}): {_numbered(corr)}, spelling {corr}.',
+            f'Check spelling of "{wrong}": {hint}. Correct letters: {_numbered(corr)}, giving {corr}.',
         ))
     return dict(
         subkind="typo_fix", word=corr, prompt=prompt, think=think, answer=corr,
@@ -616,12 +652,12 @@ def _gen_alpha_vowels(r: random.Random, bank: WordBank, split: str, stage: int) 
             f'How many vowels (a, e, i, o, u) are in "{w}"?',
             f'Count the vowels (a, e, i, o, u) in the word "{w}".',
         ))
-        marked = " ".join(ch.upper() if ch in VOWELS else ch for ch in w)
+        marked = " ".join(f"{i+1}:{ch.upper() if ch in VOWELS else ch}" for i, ch in enumerate(w))
         if cnt == 0:
-            think = f'Check letters of "{w}": {_spaced(w)}. None are in a, e, i, o, u, so count is 0.'
+            think = f'Unpack "{w}": {_numbered(w)}. None are in a, e, i, o, u, so count is 0.'
         else:
             think = (
-                f'Spell "{w}" and mark vowels (a, e, i, o, u): {marked}. '
+                f'Unpack "{w}" and mark vowels (a, e, i, o, u): {marked}. '
                 f'Vowels found: {", ".join(vs)}, giving {cnt}.'
             )
         return dict(
@@ -650,15 +686,15 @@ def _gen_alpha_vowels(r: random.Random, bank: WordBank, split: str, stage: int) 
     if i == len(w1) or i == len(w2):
         shorter = w1 if len(w1) < len(w2) else w2
         think = (
-            f'Compare "{w1}" and "{w2}" letter by letter: "{shorter}" is a prefix of the other, '
-            f'so "{shorter}" comes first. The word that comes {which} is {ans}.'
+            f'Unpack "{w1}": {_spaced(w1)}; "{w2}": {_spaced(w2)}. '
+            f'"{shorter}" is a prefix of the other, so "{shorter}" comes first. The word that comes {which} is {ans}.'
         )
     else:
         rel = "<" if w1[i] < w2[i] else ">"
         shared = f'first {i} letter{"s" if i > 1 else ""} "{w1[:i]}" match; ' if i > 0 else ""
         think = (
-            f'Compare "{w1}" and "{w2}": {shared}'
-            f'at position {i + 1}, "{w1[i]}" {rel} "{w2[i]}". '
+            f'Unpack "{w1}": {_spaced(w1)}; "{w2}": {_spaced(w2)}. '
+            f'Compare: {shared}at position {i + 1}, "{w1[i]}" {rel} "{w2[i]}". '
             f'So "{ans}" comes {which}.'
         )
     return dict(
@@ -752,13 +788,30 @@ def sample_spelling(
     stage: int = 2,
     subkind: str | None = None,
     multi_turn_rate: float = 0.0,
+    forced_word: str | None = None,
 ) -> dict:
     """Sample one verified spelling record respecting the disjoint train/held word split."""
     names = list(SUBTASKS)
     weights = [SUBTASK_WEIGHTS[k] for k in names]
     sk = subkind or r.choices(names, weights=weights, k=1)[0]
-    rec = _GENS[sk](r, bank, split, stage)
+    if forced_word is not None and sk in ("spell_out", "count_letter", "nth_letter", "length", "reverse", "join_letters"):
+        rec = _GENS[sk](r, bank, split, stage, forced_word=forced_word)  # type: ignore[call-arg]
+    else:
+        rec = _GENS[sk](r, bank, split, stage)
     assert verify_spelling_answer(rec["answer"], rec["answer"], rec["meta"]), f"self-verify failed: {rec}"
+    # M24-16 + M25-04 + M26-06: Quote-style diversity (`'word'`, bare word) + 18% Title-Case prompt diversity in training!
+    if split == "train" and '"' in rec["prompt"]:
+        if sk in ("spell_out", "count_letter", "nth_letter", "length", "reverse") and rec["think"] and r.random() < 0.18:
+            w0 = rec["word"]
+            w_cap = w0.capitalize()
+            if f'"{w0}"' in rec["prompt"]:
+                rec["prompt"] = rec["prompt"].replace(f'"{w0}"', f'"{w_cap}"', 1)
+                rec["think"] = f'Lowercase "{w_cap}" to "{w0}". ' + rec["think"]
+        q_roll = r.random()
+        if q_roll < 0.30:
+            rec["prompt"] = re.sub(r'"([A-Za-z]+)"', r"'\1'", rec["prompt"])
+        elif q_roll < 0.42 and sk not in ("count_letter",):
+            rec["prompt"] = re.sub(r'"([A-Za-z]+)"', r"\1", rec["prompt"])
     turns = _maybe_followup(r, rec) if (multi_turn_rate > 0 and r.random() < multi_turn_rate) else [
         {"prompt": rec["prompt"], "think": rec["think"], "answer": rec["answer"]}
     ]
@@ -778,13 +831,39 @@ def generate_dataset(
     multi_turn_rate: float = 0.20,
     subkind: str | None = None,
     unigram_path: Path | None = None,
+    cover_all_train: bool = False,
 ) -> list[dict]:
     bank = WordBank(unigram_path)
     r = random.Random(seed)
-    return [
-        sample_spelling(r, bank, split=split, stage=stage, subkind=subkind, multi_turn_rate=multi_turn_rate)
-        for _ in range(n)
-    ]
+    out: list[dict] = []
+    if cover_all_train and split == "train" and subkind is None:
+        # Ensure every single non-held Unigram word gets explicit positional spelling supervision,
+        # plus an extra dedicated pass over ALL long (>=8 letter) words to feed SpellEncoder spell_slots=4!
+        all_tr = list(bank.by_split["train"]["all"])
+        r.shuffle(all_tr)
+        letter_tasks = ("spell_out", "count_letter", "nth_letter", "length", "reverse", "join_letters")
+        letter_w = (30, 22, 14, 10, 14, 10)
+        for w in all_tr[:n]:
+            sk = r.choices(letter_tasks, weights=letter_w, k=1)[0]
+            if len(w) < 4:
+                sk = "spell_out"
+            out.append(sample_spelling(r, bank, split=split, stage=stage, subkind=sk,
+                                       multi_turn_rate=multi_turn_rate, forced_word=w))
+        long_tr = [w for w in all_tr if len(w) >= 8]
+        r.shuffle(long_tr)
+        long_tasks = ("spell_out", "reverse", "nth_letter", "count_letter")
+        long_w = (40, 28, 18, 14)
+        for w in long_tr:
+            if len(out) >= n:
+                break
+            sk = r.choices(long_tasks, weights=long_w, k=1)[0]
+            out.append(sample_spelling(r, bank, split=split, stage=stage, subkind=sk,
+                                       multi_turn_rate=multi_turn_rate, forced_word=w))
+    while len(out) < n:
+        out.append(sample_spelling(r, bank, split=split, stage=stage, subkind=subkind, multi_turn_rate=multi_turn_rate))
+    if cover_all_train and split == "train" and subkind is None:
+        r.shuffle(out)
+    return out
 
 
 def _run_lint(records: list[dict]) -> dict:

@@ -8,13 +8,13 @@ from slm.model import Config, SLM, load, save
 from slm.tok import ASST, BOS, END, EOT, PAD, RES, USER, VOCAB
 
 
-def _make_model(expand=64, retro_bind=16, retro_heads=1, near=True, no_m=True, fed_once=True, lex_ent=64, dtype=torch.float64):
+def _make_model(expand=64, retro_bind=16, retro_heads=1, fed_once=True, lex_ent=64, dtype=torch.float64):
     torch.manual_seed(7)
     cfg = Config(
         d=32, n_head=4, head=8, kv_heads=2, mlp=64, n_pre=2, n_loop=2, coda=1,
         max_loops=4, cap=8, chunk=16, dk=24, dv=16, expand=expand, active=4,
         point=8, ahead=True, nowhere=True, feed=True, slots=2,
-        no_m=no_m, near=near, qk_norm=True, fed_once=fed_once, mem_gate=True,
+        qk_norm=True, fed_once=fed_once, mem_gate=True,
         relu2=True, anchor=True, lex_ent=lex_ent, retro_bind=retro_bind, retro_heads=retro_heads,
     )
     m = SLM(cfg).to(dtype).eval()
@@ -41,7 +41,7 @@ def _sample_conv(B, T, seed=11):
 
 def test_retro_bind_forward_step_prefill_parity_sparse():
     """Bit-exact (fp64) parity across `forward`, `step`, and mixed `prefill`+`step` over 3 chunks."""
-    m = _make_model(expand=64, retro_bind=16, near=True, fed_once=True, lex_ent=64)
+    m = _make_model(expand=64, retro_bind=16, fed_once=True, lex_ent=64)
     # Open retro_g weights so retrospective writes have substantial magnitude in dM
     with torch.no_grad():
         m.mem.retro_g.weight.normal_(0, 0.5)
@@ -81,7 +81,7 @@ def test_retro_bind_forward_step_prefill_parity_sparse():
 def test_retro_bind_forward_step_parity_dense_and_loaded_sets():
     """Exact fp64 parity for dense (expand=0) dM and for `write_set` loaded mid-conversation."""
     for expand in (0, 64):
-        m = _make_model(expand=expand, retro_bind=16, near=bool(expand), no_m=False, fed_once=False, lex_ent=0)
+        m = _make_model(expand=expand, retro_bind=16, fed_once=False, lex_ent=0)
         with torch.no_grad():
             m.mem.retro_g.weight.normal_(0, 0.5)
             m.mem.retro_g.bias.fill_(0.0)
@@ -115,19 +115,15 @@ def test_retro_bind_forward_step_parity_dense_and_loaded_sets():
 
 
 def test_retro_bind_fast_paths_and_gradients():
-    """Verify fast_crowd / fast_near / back_reuse parity and full gradient flow into all mem.retro_* params."""
-    m_ref = _make_model(expand=64, retro_bind=16, near=True, lex_ent=0, dtype=torch.float32).train()
+    """Verify fast_crowd / one_back parity and full gradient flow into all mem.retro_* params."""
+    m_ref = _make_model(expand=64, retro_bind=16, lex_ent=0, dtype=torch.float32).train()
     with torch.no_grad():
         m_ref.mem.retro_g.weight.normal_(0, 0.3)
         m_ref.mem.retro_g.bias.fill_(-1.0)
-    m_fast = _make_model(expand=64, retro_bind=16, near=True, lex_ent=0, dtype=torch.float32).train()
+    m_fast = _make_model(expand=64, retro_bind=16, lex_ent=0, dtype=torch.float32).train()
     m_fast.load_state_dict(m_ref.state_dict())
     m_fast.mem.fast_crowd = True
-    m_fast.mem.fast_near = True
-    m_fast.mem.near_half = True
-    m_fast.mem.near_reuse = True
     m_fast.mem.one_back = True
-    m_fast.back_reuse = True
 
     B, C = 2, m_ref.c.chunk
     idx = _sample_conv(B, 3 * C, seed=23)
@@ -156,14 +152,14 @@ def test_retro_bind_save_load_and_param_count():
     m0 = SLM(Config(d=192, n_head=6, head=32, kv_heads=2, mlp=768, loop_mlp=1024, coda_mlp=768,
                     n_pre=2, n_loop=2, coda=1, chunk=256, dk=160, dv=64, expand=4096, active=32,
                     words=64, dw=80, in_proj=True, id_dim=32,
-                    point=64, ahead=True, nowhere=True, feed=True, slots=4, no_m=True, small_emb=True,
-                    after_spot=True, near=True, qk_norm=True, fed_once=True, mem_gate=True, relu2=True,
+                    point=64, ahead=True, nowhere=True, feed=True, slots=4, small_emb=True,
+                    after_spot=True, qk_norm=True, fed_once=True, mem_gate=True, relu2=True,
                     lex_ent=1024, retro_bind=0))
     m1 = SLM(Config(d=192, n_head=6, head=32, kv_heads=2, mlp=768, loop_mlp=1024, coda_mlp=768,
                     n_pre=2, n_loop=2, coda=1, chunk=256, dk=160, dv=64, expand=4096, active=32,
                     words=64, dw=80, in_proj=True, id_dim=32,
-                    point=64, ahead=True, nowhere=True, feed=True, slots=4, no_m=True, small_emb=True,
-                    after_spot=True, near=True, qk_norm=True, fed_once=True, mem_gate=True, relu2=True,
+                    point=64, ahead=True, nowhere=True, feed=True, slots=4, small_emb=True,
+                    after_spot=True, qk_norm=True, fed_once=True, mem_gate=True, relu2=True,
                     lex_ent=1024, retro_bind=64))
     assert m1.n_params() - m0.n_params() == 55_617, f"unexpected delta {m1.n_params() - m0.n_params()}"
 
@@ -186,19 +182,19 @@ def test_retro_heads_2_parity_grads_and_param_count():
     m1 = SLM(Config(d=192, n_head=6, head=32, kv_heads=2, mlp=768, loop_mlp=1024, coda_mlp=768,
                     n_pre=2, n_loop=2, coda=1, chunk=256, dk=160, dv=64, expand=4096, active=32,
                     words=64, dw=80, in_proj=True, id_dim=32,
-                    point=64, ahead=True, nowhere=True, feed=True, slots=4, no_m=True, small_emb=True,
-                    after_spot=True, near=True, qk_norm=True, fed_once=True, mem_gate=True, relu2=True,
+                    point=64, ahead=True, nowhere=True, feed=True, slots=4, small_emb=True,
+                    after_spot=True, qk_norm=True, fed_once=True, mem_gate=True, relu2=True,
                     lex_ent=1024, retro_bind=64, retro_heads=1))
     m2 = SLM(Config(d=192, n_head=6, head=32, kv_heads=2, mlp=768, loop_mlp=1024, coda_mlp=768,
                     n_pre=2, n_loop=2, coda=1, chunk=256, dk=160, dv=64, expand=4096, active=32,
                     words=64, dw=80, in_proj=True, id_dim=32,
-                    point=64, ahead=True, nowhere=True, feed=True, slots=4, no_m=True, small_emb=True,
-                    after_spot=True, near=True, qk_norm=True, fed_once=True, mem_gate=True, relu2=True,
+                    point=64, ahead=True, nowhere=True, feed=True, slots=4, small_emb=True,
+                    after_spot=True, qk_norm=True, fed_once=True, mem_gate=True, relu2=True,
                     lex_ent=1024, retro_bind=64, retro_heads=2))
     assert m2.n_params() - m1.n_params() == 55_617, f"unexpected delta {m2.n_params() - m1.n_params()}"
 
     # 1. fp64 forward == step == prefill+step == write_set parity with retro_heads=2
-    m = _make_model(expand=64, retro_bind=16, retro_heads=2, near=True, fed_once=True, lex_ent=64)
+    m = _make_model(expand=64, retro_bind=16, retro_heads=2, fed_once=True, lex_ent=64)
     with torch.no_grad():
         m.mem.retro_g.weight.normal_(0, 0.5)
         m.mem.retro_g.bias.copy_(torch.tensor([0.3, -0.2], dtype=torch.float64))
@@ -232,13 +228,13 @@ def test_retro_heads_2_parity_grads_and_param_count():
         assert torch.allclose(m.write_set(sh, sweeps=1), m(sh)[1]["dM"], atol=1e-9)
 
     # 2. Fast-path loss & full gradients across both heads
-    mr = _make_model(expand=64, retro_bind=16, retro_heads=2, near=True, lex_ent=0, dtype=torch.float32).train()
+    mr = _make_model(expand=64, retro_bind=16, retro_heads=2, lex_ent=0, dtype=torch.float32).train()
     with torch.no_grad():
         mr.mem.retro_g.weight.normal_(0, 0.3)
         mr.mem.retro_g.bias.copy_(torch.tensor([-0.5, -0.8]))
-    mf = _make_model(expand=64, retro_bind=16, retro_heads=2, near=True, lex_ent=0, dtype=torch.float32).train()
+    mf = _make_model(expand=64, retro_bind=16, retro_heads=2, lex_ent=0, dtype=torch.float32).train()
     mf.load_state_dict(mr.state_dict())
-    mf.mem.fast_crowd = mf.mem.fast_near = mf.mem.near_half = mf.mem.near_reuse = mf.mem.one_back = mf.back_reuse = True
+    mf.mem.fast_crowd = mf.mem.one_back = True
     B, C = 2, mr.c.chunk
     idx3 = _sample_conv(B, 3 * C, seed=31)
     sh3 = torch.randint(32, 120, (B, 1, 2 * C))
@@ -288,8 +284,8 @@ def test_retro_heads_2_parity_grads_and_param_count():
 
 def test_dv_128_retro_128_parity_and_param_count():
     """Verify widened dv=128 + retro_bind=128 (retro_heads=1): exact param delta and fp64 parity."""
-    c64 = Config(d=192, dk=160, dv=64, expand=4096, active=32, no_m=True, lex_ent=1024, retro_bind=64, retro_heads=1)
-    c128 = Config(d=192, dk=160, dv=128, expand=4096, active=32, no_m=True, lex_ent=1024, retro_bind=128, retro_heads=1)
+    c64 = Config(d=192, dk=160, dv=64, expand=4096, active=32, lex_ent=1024, retro_bind=64, retro_heads=1)
+    c128 = Config(d=192, dk=160, dv=128, expand=4096, active=32, lex_ent=1024, retro_bind=128, retro_heads=1)
     # +64 dims on mem.v, mem.o, lex.v_self, lex.v_sh1, lex.o_ent, retro_qp, retro_kp (7*192*64=86,016) + 2*64 gains = 86,144
     assert SLM(c128).n_params() - SLM(c64).n_params() == 86_144
 
@@ -299,7 +295,7 @@ def test_dv_128_retro_128_parity_and_param_count():
         d=32, n_head=4, head=8, kv_heads=2, mlp=64, n_pre=2, n_loop=2, coda=1,
         max_loops=4, cap=8, chunk=16, dk=24, dv=32, expand=64, active=4,
         point=8, ahead=True, nowhere=True, feed=True, slots=2,
-        no_m=True, near=True, qk_norm=True, fed_once=True, mem_gate=True,
+        qk_norm=True, fed_once=True, mem_gate=True,
         relu2=True, anchor=True, lex_ent=64, retro_bind=32, retro_heads=1,
     )
     m = SLM(cfg).to(torch.float64).eval()
