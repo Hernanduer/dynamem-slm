@@ -1948,6 +1948,8 @@ class RolloutPool:
             for blk in grp:
                 if blk.agate is not None:
                     blk._qkva_weight()
+        if self.model.c.loop_regimes >= 3 and self.model.c.loop_mid_kv and len(self.model.loop) > 1:
+            self.model._refresh_stacked_mid_kv_cache()
         if self.model.c.loopback:
             self.model._loopback_bias(torch.float32)
             if self.model.emb.weight.dtype != torch.float32:

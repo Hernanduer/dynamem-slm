@@ -146,7 +146,7 @@ if HAS_TRITON:
         )
 
 BUCKETS = (15, 31, 63, 127)
-BUCKET_E = {15: 64, 31: 128, 63: 256, 127: 512}
+BUCKET_E = {15: 128, 31: 512, 63: 1024, 127: 4096}
 K_MAX = max(BUCKETS) + 1  # +1 dummy sink row at index K_b -> kp in (16, 32, 64, 128), 16-aligned for Blackwell cuBLASLt
 E_MAX = max(BUCKET_E.values())
 P_MAX = 512  # max (k, set) loaded-set pairs handled directly in-graph by `_bag_*_ptr_kernel`

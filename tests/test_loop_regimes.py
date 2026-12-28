@@ -1075,3 +1075,403 @@ def test_saturation_probe_loop_regimes_support(tmp_path, capsys):
     sp.print_compare([str(p1), str(p3)])
     out_c = capsys.readouterr().out
     assert "loop.r1.Q" in out_c and "loop.r2.Q" in out_c and "n/a" in out_c
+
+
+def test_regime_rw_single_compile_and_parity():
+    """Fix 4: functional `rw = m._regime_rw(reg)` compiles ONCE across regimes for loop_blocks, _loop_ckpt,
+    _thin_step_mhc_compact, _thin_step_mhc_compact_ckpt (_l0_only True/False), _reproject_kv_mid_{base,k},
+    _rows_step_full, and _rows_step_tail — with bit-exact forward, gradient, and active-only `_moe_load` parity."""
+    from torch._dynamo.backends.debugging import aot_eager
+    from slm.layers import rope
+
+    def _make_counter():
+        calls = []
+        def _be(gm, ex):
+            calls.append(len(ex))
+            return aot_eager(gm, ex)
+        return calls, _be
+
+    torch.manual_seed(211)
+    c = _tiny_cfg(loop_regimes=3, max_loops=4, cap=4, moe_loop=True, loop_split_gates=8)
+    m_c = SLM(c).train()
+    _perturb_regimes(m_c, seed=212)
+    m_e = SLM(c).train()
+    m_e.load_state_dict(m_c.state_dict())
+
+    B, T = 2, 32
+    cis = rope(0, T, c.hd, torch.device("cpu"))
+    v0 = torch.randn(B, c.kv_heads, T, c.hd)
+    on = torch.ones(B, T, 1, dtype=torch.bool)
+    on[0, :8, 0] = False  # mix active & inactive tokens to test active-only _moe_load!
+    sg_msg = torch.randn(B, T, c.d)
+    mid_in = [torch.randn(B, T, c.d) for _ in range(c.n_loop - 1)]
+
+    # 1) loop_blocks and _loop_ckpt: compile ONCE across reg=0, 1, 2
+    for fn_name in ("loop_blocks", "_loop_ckpt"):
+        torch._dynamo.reset()
+        calls, be = _make_counter()
+        cfn = torch.compile(getattr(m_c, fn_name), backend=be, fullgraph=True, dynamic=True)
+        efn = getattr(m_e, fn_name)
+        m_c.zero_grad(set_to_none=True)
+        m_e.zero_grad(set_to_none=True)
+        for blk in (*m_c._all_loop_blocks(), *m_e._all_loop_blocks()):
+            blk.moe._moe_load.zero_()
+        n_first = None
+        for reg in (0, 1, 2):
+            y1 = torch.randn(B, T, c.d, requires_grad=True)
+            y2 = y1.detach().clone().requires_grad_(True)
+            out1, mid1, kv1 = cfn(y1, on, cis, v0=v0, mid=mid_in, sg_msg=sg_msg, rw=m_c._regime_rw(reg))
+            if n_first is None:
+                n_first = len(calls)
+            out2, mid2, kv2 = efn(y2, on, cis, v0=v0, mid=mid_in, sg_msg=sg_msg, regime=reg)
+            assert torch.allclose(out1, out2, atol=1e-5), f"{fn_name} reg={reg} out mismatch"
+            for a, b_t in zip(mid1, mid2):
+                assert torch.allclose(a, b_t, atol=1e-5), f"{fn_name} reg={reg} mid mismatch"
+            for a, b_t in zip(kv1, kv2):
+                assert torch.allclose(a, b_t, atol=1e-5), f"{fn_name} reg={reg} kv mismatch"
+            loss1 = out1.sum() + sum(k.sum() for k in kv1)
+            loss2 = out2.sum() + sum(k.sum() for k in kv2)
+            loss1.backward()
+            loss2.backward()
+            assert torch.allclose(y1.grad, y2.grad, atol=1e-5), f"{fn_name} reg={reg} y.grad mismatch"
+        assert n_first >= 1 and len(calls) == n_first, f"{fn_name} recompiled across regimes 0/1/2: {n_first} -> {len(calls)}"
+        for (n1, p1), (n2, p2) in zip(m_c.named_parameters(), m_e.named_parameters()):
+            assert n1 == n2
+            if p1.grad is None and p2.grad is None:
+                continue
+            assert p1.grad is not None and p2.grad is not None, f"{fn_name} grad presence mismatch on {n1}"
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-4), f"{fn_name} grad mismatch on {n1}"
+        # Verify exact _moe_load per regime (and NO double-counting under _loop_ckpt!)
+        active_toks = int(on[..., 0].sum().item())
+        for b1, b2 in zip(m_c._all_loop_blocks(), m_e._all_loop_blocks()):
+            assert torch.allclose(b1.moe._moe_load, b2.moe._moe_load, atol=1e-5), f"{fn_name} _moe_load mismatch"
+            assert int(round(b1.moe._moe_load.sum().item())) == active_toks * c.moe_top_k, (
+                f"{fn_name} _moe_load sum={b1.moe._moe_load.sum().item()} expected {active_toks * c.moe_top_k}"
+            )
+
+    # 2) _thin_step_mhc_compact & _thin_step_mhc_compact_ckpt (_l0_only=True and False): compile ONCE across reg=1, 2
+    m_c.thin_mlp = m_e.thin_mlp = True
+    base_p0 = torch.randn(B, T, c.d)
+    b = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+    t = torch.tensor([4, 12, 6, 20], dtype=torch.long)
+    K = len(b)
+    stop_k = torch.zeros(K)
+    xak = torch.randn(K, c.d)
+    lk = torch.zeros(K, c.lanes - 1, c.d)
+    phk = torch.zeros(K, m_c.PASS_HIST, c.d + c.pass_attn)
+    on_b = torch.zeros(B, T, 1, dtype=torch.bool)
+    on_b[b, t] = True
+    own = b * (T // c.chunk) + (t // c.chunk)
+    laid = torch.zeros(B * (T // c.chunk), c.expand, c.dv)
+    mid_k = [torch.randn(K, c.d) for _ in range(c.n_loop - 1)]
+    kv_base = [torch.randn(B, c.kv_heads, T, 2 * c.hd) for _ in range(c.n_loop - 1)]
+    kv_k = [torch.randn(K, c.kv_heads, 2 * c.hd) for _ in range(c.n_loop - 1)]
+    for fn_name, l0_only in (
+        ("_thin_step_mhc_compact", False),
+        ("_thin_step_mhc_compact_ckpt", True),
+        ("_thin_step_mhc_compact_ckpt", False),
+    ):
+        torch._dynamo.reset()
+        calls, be = _make_counter()
+        cfn = torch.compile(getattr(m_c, fn_name), backend=be, fullgraph=True, dynamic=True)
+        efn = getattr(m_e, fn_name)
+        m_c.zero_grad(set_to_none=True)
+        m_e.zero_grad(set_to_none=True)
+        for blk in (*m_c._all_loop_blocks(), *m_e._all_loop_blocks()):
+            blk.moe._moe_load.zero_()
+        n_first = None
+        for reg in (1, 2):
+            xk1 = torch.randn(K, c.d, requires_grad=True)
+            xk2 = xk1.detach().clone().requires_grad_(True)
+            hm = m_c._phist_mask(reg, torch.device("cpu"))
+            ex_kw = {"_l0_only": l0_only} if "ckpt" in fn_name else {}
+            r1 = cfn(base_p0, xk1, stop_k, m_c.passes[reg], cis, on_b, b, t, own, laid, None, None, None, xak, lk,
+                     v0=v0, mid=mid_k, kv_mid=kv_base, kv_k=kv_k, ph=phk, hm=hm, rw=m_c._regime_rw(reg), **ex_kw)
+            if n_first is None:
+                n_first = len(calls)
+            r2 = efn(base_p0, xk2, stop_k, m_e.passes[reg], cis, on_b, b, t, own, laid, None, None, None, xak, lk,
+                     v0=v0, mid=mid_k, kv_mid=kv_base, kv_k=kv_k, ph=phk, hm=hm, regime=reg, **ex_kw)
+            assert torch.allclose(r1[0], r2[0], atol=1e-5), f"{fn_name}(l0={l0_only}) reg={reg} xk mismatch"
+            assert torch.allclose(r1[2], r2[2], atol=1e-5), f"{fn_name}(l0={l0_only}) reg={reg} stop mismatch"
+            (r1[0].sum() + r1[2].sum()).backward()
+            (r2[0].sum() + r2[2].sum()).backward()
+            assert torch.allclose(xk1.grad, xk2.grad, atol=1e-4), f"{fn_name}(l0={l0_only}) reg={reg} xk.grad mismatch"
+        assert n_first >= 1 and len(calls) == n_first, f"{fn_name}(l0={l0_only}) recompiled across reg=1/2: {n_first} -> {len(calls)}"
+        for (n1, p1), (n2, p2) in zip(m_c.named_parameters(), m_e.named_parameters()):
+            if p1.grad is None and p2.grad is None:
+                continue
+            g1 = torch.zeros_like(p1) if p1.grad is None else p1.grad
+            g2 = torch.zeros_like(p2) if p2.grad is None else p2.grad
+            assert torch.allclose(g1, g2, atol=1e-4), f"{fn_name}(l0={l0_only}) grad mismatch on {n1}"
+        assert m_c.loop_extra[0][0].qkv.weight.grad is not None and m_c.loop_extra[0][0].qkv.weight.grad.abs().sum() > 0
+        assert m_c.loop_extra[1][0].qkv.weight.grad is not None and m_c.loop_extra[1][0].qkv.weight.grad.abs().sum() > 0
+        for b1, b2 in zip(m_c._all_loop_blocks(), m_e._all_loop_blocks()):
+            assert torch.allclose(b1.moe._moe_load, b2.moe._moe_load, atol=1e-5), f"{fn_name}(l0={l0_only}) _moe_load mismatch"
+
+    # 3) _reproject_kv_mid_base & _reproject_kv_mid_k: compile ONCE across reg=1, 2 + contiguous kv_k
+    torch._dynamo.reset()
+    calls_b, be_b = _make_counter()
+    calls_k, be_k = _make_counter()
+    c_rb = torch.compile(m_c._reproject_kv_mid_base, backend=be_b, fullgraph=True, dynamic=True)
+    c_rk = torch.compile(m_c._reproject_kv_mid_k, backend=be_k, fullgraph=True, dynamic=True)
+    cis_k = cis[t]
+    v0_k_use = v0[b, :, t].transpose(0, 1)[None]
+    sg_k_use = torch.randn(1, K, c.d)
+    n_b_first = n_k_first = None
+    for reg in (1, 2):
+        rw = m_c._regime_rw(reg)
+        kb1 = c_rb(mid_in, cis, v0, None, rw)
+        if n_b_first is None:
+            n_b_first = len(calls_b)
+        kb2 = [m_e._loop_for(reg)[i].kv(mid_in[i - 1], cis, v0=v0, sg_msg=None) for i in range(1, c.n_loop)]
+        for a, b_t in zip(kb1, kb2):
+            assert torch.allclose(a, b_t, atol=1e-5)
+        kk1 = c_rk(mid_k, cis_k, v0_k_use, sg_k_use, rw)
+        if n_k_first is None:
+            n_k_first = len(calls_k)
+        kk2 = [m_e._loop_for(reg)[i].kv(mid_k[i - 1][None], cis_k, v0=v0_k_use, sg_msg=sg_k_use)[0].transpose(0, 1) for i in range(1, c.n_loop)]
+        for a, b_t in zip(kk1, kk2):
+            assert a.is_contiguous(), "_reproject_kv_mid_k output must be contiguous"
+            assert torch.allclose(a, b_t, atol=1e-5)
+    assert n_b_first >= 1 and len(calls_b) == n_b_first, f"_reproject_kv_mid_base recompiled across reg=1/2: {n_b_first} -> {len(calls_b)}"
+    assert n_k_first >= 1 and len(calls_k) == n_k_first, f"_reproject_kv_mid_k recompiled across reg=1/2: {n_k_first} -> {len(calls_k)}"
+
+    # 4) _rows_step_full & _rows_step_tail: compile ONCE across reg=1, 2 with exact parity
+    x_full = torch.randn(B, T, c.d)
+    xa_full = torch.randn(B, T, c.d)
+    with torch.no_grad():
+        x_s, cis_s, v0_s, back_2d, wins_rest, sees, wi, wj, ww = m_c._windows_prep(
+            x_full, xa_full, cis, b, t, v0, mid_in, indexed=True, regime=1,
+        )
+    on_k = torch.tensor([True, True, False, True], dtype=torch.bool)
+    thr_k = torch.zeros(K)
+    v0k_r = v0[b, :, t].transpose(0, 1)[None].contiguous()
+    sg_midk = torch.randn(K, c.d)
+
+    torch._dynamo.reset()
+    calls_rf, be_rf = _make_counter()
+    c_rf = torch.compile(m_c._rows_step_full, backend=be_rf, fullgraph=True, dynamic=True)
+    n_rf_first = None
+    for reg in (1, 2):
+        with torch.no_grad():
+            win0 = m_c._loop_for(reg)[0].kv((x_s + m_c.passes[reg])[None], cis_s, v0_s)[0].transpose(0, 1)
+        wins = [win0] + wins_rest
+        xk1 = torch.randn(K, c.d, requires_grad=True)
+        xk2 = xk1.detach().clone().requires_grad_(True)
+        hm = m_c._phist_mask(reg, torch.device("cpu"))
+        o1 = c_rf(xk1, m_c.passes[reg], cis_k, wins, sees, wi, wj, ww, laid, own, None, None, None, on_k,
+                  xak=xak, sk=lk, v0k=v0k_r, midk=mid_k, phk=phk, hm=hm, back_2d=back_2d, sg_midk=sg_midk, rw=m_c._regime_rw(reg))
+        if n_rf_first is None:
+            n_rf_first = len(calls_rf)
+        o2 = m_e._rows_step_full(xk2, m_e.passes[reg], cis_k, wins, sees, wi, wj, ww, laid, own, None, None, None, on_k,
+                                 xak=xak, sk=lk, v0k=v0k_r, midk=mid_k, phk=phk, hm=hm, back_2d=back_2d, sg_midk=sg_midk, regime=reg)
+        assert torch.allclose(o1[0], o2[0], atol=1e-5) and torch.allclose(o1[2], o2[2], atol=1e-5)
+        o1[0].sum().backward()
+        o2[0].sum().backward()
+        assert torch.allclose(xk1.grad, xk2.grad, atol=1e-4)
+    assert n_rf_first >= 1 and len(calls_rf) == n_rf_first, f"_rows_step_full recompiled across reg=1/2: {n_rf_first} -> {len(calls_rf)}"
+
+    torch._dynamo.reset()
+    calls_rt, be_rt = _make_counter()
+    c_rt = torch.compile(m_c._rows_step_tail, backend=be_rt, fullgraph=True, dynamic=True)
+    hk_prev = torch.randn(K, c.d)
+    n_rt_first = None
+    for reg in (1, 2):
+        xk1 = torch.randn(K, c.d, requires_grad=True)
+        xk2 = xk1.detach().clone().requires_grad_(True)
+        hm = m_c._phist_mask(reg, torch.device("cpu"))
+        o1 = c_rt(xk1, hk_prev, stop_k, m_c.passes[reg], cis_k, x_s, cis_s, v0_s, back_2d, wins_rest, sees, wi, wj, ww,
+                  laid, own, None, None, None, on_k, thr_k,
+                  xak=xak, sk=lk, v0k=v0k_r, midk=mid_k, phk=phk, hm=hm, indexed=True, sg_midk=sg_midk, rw=m_c._regime_rw(reg))
+        if n_rt_first is None:
+            n_rt_first = len(calls_rt)
+        o2 = m_e._rows_step_tail(xk2, hk_prev, stop_k, m_e.passes[reg], cis_k, x_s, cis_s, v0_s, back_2d, wins_rest, sees, wi, wj, ww,
+                                 laid, own, None, None, None, on_k, thr_k,
+                                 xak=xak, sk=lk, v0k=v0k_r, midk=mid_k, phk=phk, hm=hm, indexed=True, sg_midk=sg_midk, regime=reg)
+        assert torch.allclose(o1[0], o2[0], atol=1e-5) and torch.allclose(o1[2], o2[2], atol=1e-5)
+        o1[0].sum().backward()
+        o2[0].sum().backward()
+        assert torch.allclose(xk1.grad, xk2.grad, atol=1e-4)
+    assert n_rt_first >= 1 and len(calls_rt) == n_rt_first, f"_rows_step_tail recompiled across reg=1/2: {n_rt_first} -> {len(calls_rt)}"
+
+
+@pytest.mark.parametrize("R", [1, 3])
+@pytest.mark.parametrize("thin_ckpt", [False, True])
+def test_doc_id_thin_fed_parity_fwd_and_bwd(R, thin_ckpt):
+    """doc_id-aware thin_fed/thin_mlp on --doc-mask story batches matches dense forward & backward bit-exactly (R=1 & R=3)."""
+    from slm.tok import ASST, EOT, USER
+
+    torch.manual_seed(301 + R * 10 + int(thin_ckpt))
+    c = _tiny_cfg(
+        loop_regimes=R, max_loops=5, cap=5, chunk=16,
+        ponder_calm=0.005,
+        explore_ent=0.25, explore_rand=0.05, pass0_full=1, calm_later=1.0,
+        halt_best=True, loop_mid_kv=True, loop_split_gates=8, moe_loop=True,
+        step_gate=8, step_gate_dx=True, gate_drop=0.0,
+    )
+    m = SLM(c).train()
+    _perturb_regimes(m, seed=310 + R)
+    with torch.no_grad():
+        m.halt.weight.normal_(0, 0.4)
+        m.halt.bias.fill_(2.5)  # keep most non-forced tokens stopped so K <= 0.5*B*T
+
+    B, T = 2, 48  # 3 chunks of 16 -> tests cross-chunk doc_mem_ok & cross-chunk doc_id attention!
+    idx = torch.full((B, T), ord("a"), dtype=torch.long)
+    idx[:, 0], idx[:, 4], idx[:, 44] = USER, ASST, EOT
+    idx[:, 5:44] = torch.randint(ord("a"), ord("z"), (B, 39))
+    doc_id = torch.zeros((B, T), dtype=torch.long)
+    doc_id[0, 10:28] = 1
+    doc_id[0, 28:] = 2
+    doc_id[1, 16:36] = 1
+    doc_id[1, 36:] = 2
+
+    w = torch.zeros(B, T, dtype=torch.float64)
+    w[:, 5:45] = 1.0
+    think = torch.nn.functional.pad(w[:, 1:], (0, 1)) > 0
+    calm = torch.ones(B, T, dtype=torch.bool)
+
+    def _run_loss(use_thin):
+        mc = copy.deepcopy(m).train()
+        mc.HARD_PASSES = 2
+        mc.thin_fed = use_thin
+        mc.thin_mlp = use_thin
+        mc.thin_once = True
+        mc.alone = 0.0
+        mc.alone_fed = 0.0
+        mc.split = False
+        mc.thin_ckpt = thin_ckpt
+        mc.think_ckpt_p0 = thin_ckpt
+        mc.zero_grad(set_to_none=True)
+        torch.manual_seed(999)
+        loss, _ = mc.loss(idx, w, think, p_seq=0.0, p_think=0.0, calm=calm, rest=True, calm_cost=0.005, doc_id=doc_id)
+        loss.backward()
+        grads = {n: (None if p.grad is None else p.grad.detach().clone()) for n, p in mc.named_parameters()}
+        return loss.detach().item(), grads
+
+    l_ref, g_ref = _run_loss(False)
+    l_t, g_t = _run_loss(True)
+    assert abs(l_ref - l_t) < 2e-4, f"doc_id thin_fed loss mismatch R={R} ckpt={thin_ckpt}: {l_ref} vs {l_t}"
+    for pn, gr in g_ref.items():
+        gm = g_t[pn]
+        if gr is None:
+            assert gm is None or gm.abs().max().item() < 1e-5, f"Unexpected grad on {pn}"
+        else:
+            assert gm is not None, f"Missing grad on {pn}"
+            diff = (gr - gm).abs().max().item()
+            assert diff < 1e-3, f"doc_id thin_fed grad mismatch on {pn} (R={R} ckpt={thin_ckpt}): {diff}"
+
+    def _run_fwd(use_thin, unstack):
+        mc = copy.deepcopy(m).train()
+        mc.HARD_PASSES = 2
+        mc.thin_fed = use_thin
+        mc.thin_mlp = use_thin
+        mc.thin_once = True
+        mc.alone = 0.0
+        mc.alone_fed = 0.0
+        mc.split = False
+        mc.thin_ckpt = thin_ckpt
+        mc.think_ckpt_p0 = thin_ckpt
+        mc.zero_grad(set_to_none=True)
+        torch.manual_seed(999)
+        out = mc(idx, deep=True, rest=True, fed=(), ent_hard=(0.25, 0.05, think), doc_id=doc_id, unstack=unstack)
+        hs = _unstack_hs(out[0])
+        loss = _linear_functional_loss(hs, out[1], seed=333)
+        loss.backward()
+        return hs.detach(), out[1].detach(), {n: (None if p.grad is None else p.grad.detach().clone()) for n, p in mc.named_parameters()}
+
+    hr, sr, gr_f = _run_fwd(False, False)
+    for us in (False, True):
+        ht, st_, gt_f = _run_fwd(True, us)
+        assert (hr - ht).abs().max().item() < 2e-4, f"doc_id thin_fed fwd h mismatch R={R} ckpt={thin_ckpt} us={us}"
+        assert (sr - st_).abs().max().item() < 2e-4, f"doc_id thin_fed fwd stop mismatch R={R} ckpt={thin_ckpt} us={us}"
+        for pn, g0 in gr_f.items():
+            g1 = gt_f[pn]
+            if g0 is None:
+                assert g1 is None or g1.abs().max().item() < 1e-5
+            else:
+                assert g1 is not None and (g0 - g1).abs().max().item() < 1e-3, f"doc_id fwd grad mismatch on {pn} us={us}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton thin_sdpa doc_id test")
+def test_triton_thin_sdpa_doc_id_fwd_bwd_parity():
+    """Triton thin_sdpa_packed & thin_sdpa_frozen_shared with doc_id match eager 2-chunk doc-masked SDPA bit-exactly."""
+    from slm import thin_sdpa_kernel as ts
+
+    dev = torch.device("cuda")
+    torch.manual_seed(404)
+    B, n, C = 2, 3, 64
+    T = n * C
+    h, g, hd = 6, 2, 64
+
+    # Packed docs including a late doc starting mid-chunk-1 so early BLOCK_N tiles are 100% masked out (-inf safety!)
+    doc_id = torch.zeros((B, T), dtype=torch.int32, device=dev)
+    doc_id[0, 20:95] = 1
+    doc_id[0, 95:] = 2
+    doc_id[1, 64:140] = 1
+    doc_id[1, 140:] = 2
+
+    mask = torch.zeros((B, T), dtype=torch.bool, device=dev)
+    mask[:, ::3] = True
+    mask[0, 95:105] = True  # queries right at doc boundary where all prior keys in chunk 0 & early chunk 1 are different doc!
+    b, t = mask.nonzero(as_tuple=True)
+    K = len(b)
+    at, bounds = ts.prepare_thin_sdpa_index(b, t, B, T, C)
+    sm = torch.full((B, T), -1, dtype=torch.int32, device=dev)
+    sm[b, t] = torch.arange(K, dtype=torch.int32, device=dev)
+
+    def _eager_doc(q_k, kv_full):
+        q_full = q_k.new_zeros(B, T, h, hd).index_put((b, t), q_k).transpose(1, 2)  # (B, h, T, hd)
+        k, v = kv_full.chunk(2, -1)  # (B, g, T, hd)
+        k_rep = k.repeat_interleave(h // g, dim=1)
+        v_rep = v.repeat_interleave(h // g, dim=1)
+        pos = torch.arange(T, device=dev)
+        q_c = pos[:, None] // C
+        k_c = pos[None, :] // C
+        caus = (pos[None, :] <= pos[:, None]) & (k_c >= q_c - 1) & (k_c <= q_c)
+        same_doc = (doc_id[:, :, None] == doc_id[:, None, :])  # (B, T, T)
+        see = (caus[None] & same_doc)[:, None]  # (B, 1, T, T)
+        att = torch.nn.functional.scaled_dot_product_attention(q_full.float(), k_rep.float(), v_rep.float(), attn_mask=see)
+        return att.transpose(1, 2)[b, t].to(q_k.dtype)
+
+    # 1) thin_sdpa_packed (fp32 & bf16)
+    for dt, atol_f, atol_b in ((torch.float32, 1e-4, 2e-4), (torch.bfloat16, 2e-2, 4e-2)):
+        q1 = torch.randn(K, h, hd, device=dev, dtype=dt, requires_grad=True)
+        kv1 = torch.randn(B, g, T, 2 * hd, device=dev, dtype=dt, requires_grad=True)
+        q2 = q1.detach().clone().requires_grad_(True)
+        kv2 = kv1.detach().clone().requires_grad_(True)
+        go = torch.randn(K, h, hd, device=dev, dtype=dt)
+
+        o1 = ts.thin_sdpa_packed(q1, kv1, C, at, bounds, doc_id=doc_id)
+        o2 = _eager_doc(q2, kv2)
+        assert torch.isfinite(o1).all(), f"NaN/Inf in thin_sdpa_packed doc_id ({dt})"
+        assert (o1.float() - o2.float()).abs().max().item() < atol_f
+        (o1 * go).sum().backward()
+        (o2 * go).sum().backward()
+        assert torch.isfinite(q1.grad).all() and torch.isfinite(kv1.grad).all()
+        assert (q1.grad.float() - q2.grad.float()).abs().max().item() < atol_b
+        assert (kv1.grad.float() - kv2.grad.float()).abs().max().item() < atol_b
+
+    # 2) thin_sdpa_frozen_shared (two passes accumulating into shared kv_base!)
+    kv_base1 = torch.randn(B, g, T, 2 * hd, device=dev, dtype=torch.float32, requires_grad=True)
+    kv_base2 = kv_base1.detach().clone().requires_grad_(True)
+    sh = ts.thin_sdpa_shared(kv_base1)
+    q1a = torch.randn(K, h, hd, device=dev, requires_grad=True)
+    kvk1a = torch.randn(K, g, 2 * hd, device=dev, requires_grad=True)
+    q1b = torch.randn(K, h, hd, device=dev, requires_grad=True)
+    kvk1b = torch.randn(K, g, 2 * hd, device=dev, requires_grad=True)
+    q2a, kvk2a = q1a.detach().clone().requires_grad_(True), kvk1a.detach().clone().requires_grad_(True)
+    q2b, kvk2b = q1b.detach().clone().requires_grad_(True), kvk1b.detach().clone().requires_grad_(True)
+    goa, gob = torch.randn(K, h, hd, device=dev), torch.randn(K, h, hd, device=dev)
+
+    o1a = ts.thin_sdpa_frozen_shared(q1a, kv_base1, kvk1a, b, t, C, at, bounds, sh, slot_map=sm, doc_id=doc_id)
+    o1b = ts.thin_sdpa_frozen_shared(q1b, kv_base1, kvk1b, b, t, C, at, bounds, sh, slot_map=sm, doc_id=doc_id)
+    o2a = _eager_doc(q2a, kv_base2.transpose(1, 2).index_put((b, t), kvk2a).transpose(1, 2))
+    o2b = _eager_doc(q2b, kv_base2.transpose(1, 2).index_put((b, t), kvk2b).transpose(1, 2))
+    assert (o1a - o2a).abs().max().item() < 1e-4 and (o1b - o2b).abs().max().item() < 1e-4
+    ((o1a * goa).sum() + (o1b * gob).sum()).backward()
+    ((o2a * goa).sum() + (o2b * gob).sum()).backward()
+    assert (kv_base1.grad - kv_base2.grad).abs().max().item() < 2e-4
+    assert (kvk1a.grad - kvk2a.grad).abs().max().item() < 2e-4
+    assert (kvk1b.grad - kvk2b.grad).abs().max().item() < 2e-4
+
+

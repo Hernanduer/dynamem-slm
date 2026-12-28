@@ -685,6 +685,23 @@ class DecodeMixin:
                     max_reg = self._loop_regime(P - 1)
                     if src_reg == max_reg:
                         sk_step.kv_copy_pass0_step(kv_blk, n_g, src_p=last_r, dst_start=p_start)
+                    elif (sg_mid_src is None and max_reg - src_reg >= 2
+                          and sk_step is not None and sk_step.can_triton_step(y_mid_src[i - 1], self.loop[i].hd)
+                          and y_mid_src[i - 1].shape[1] == 1 and not torch.is_grad_enabled() and y_mid_src[i - 1].is_cuda):
+                        y_in = y_mid_src[i - 1]
+                        y_norm = F.rms_norm(y_in, (y_in.shape[-1],), eps=1e-6)
+                        w_fused = self._stacked_mid_kv_weight(i, src_reg, max_reg, y_norm.dtype)
+                        kv_all = F.linear(y_norm, w_fused)
+                        n_reg = max_reg - src_reg
+                        kv_slices = kv_all.chunk(n_reg, dim=-1)
+                        for k_off, reg in enumerate(range(src_reg + 1, max_reg + 1)):
+                            blk_r = self._loop_for(reg)[i]
+                            kv_r = sk_step.kv_rope_v_step(
+                                kv_slices[k_off], cis_g, blk_r.gk if blk_r.qk else None, v0_f, blk_r.v_lam, blk_r.g, blk_r.hd,
+                            )
+                            sk_step.kv_write_step(kv_blk[:, reg], kv_r, n_g)
+                            if reg == max_reg and reg + 1 < P:
+                                sk_step.kv_copy_pass0_step(kv_blk, n_g, src_p=reg, dst_start=reg + 1)
                     else:
                         for reg in range(src_reg + 1, max_reg + 1):
                             kv_r = self._loop_for(reg)[i].kv(y_mid_src[i - 1], cis_g, v0=v0_f, sg_msg=sg_mid_src)
@@ -697,10 +714,16 @@ class DecodeMixin:
                         while cur < p_hi:
                             reg = self._loop_regime(cur)
                             pe_r = p_hi if reg == c.loop_regimes - 1 else min(p_hi, reg + 1)
-                            lifts_r = self.passes[_m()._arange(cur, pe_r, dev)]
-                            kv_u = self._loop_for(reg)[i].kv_passes_factored(base_x, lifts_r, cis_g, v0=v0_f)
                             copy_d_r = (P > D) and (pe_r == D) and (self._loop_regime(D) == reg)
-                            sk_step.kv_fill_1pass_step(kv_blk, kv_u, n_g, copy_d=copy_d_r, p_start=cur)
+                            if pe_r - cur == 1:
+                                kv_1 = self._loop_for(reg)[i].kv(base_x + self.passes[cur], cis_g, v0=v0_f)
+                                sk_step.kv_write_step(kv_blk[:, cur], kv_1, n_g)
+                                if copy_d_r:
+                                    sk_step.kv_copy_pass0_step(kv_blk, n_g, src_p=cur, dst_start=D)
+                            else:
+                                lifts_r = self.passes[_m()._arange(cur, pe_r, dev)]
+                                kv_u = self._loop_for(reg)[i].kv_passes_factored(base_x, lifts_r, cis_g, v0=v0_f)
+                                sk_step.kv_fill_1pass_step(kv_blk, kv_u, n_g, copy_d=copy_d_r, p_start=cur)
                             cur = pe_r
                     if P > D:
                         copied_d = (p_start < p_hi) and (self._loop_regime(D) == self._loop_regime(D - 1))

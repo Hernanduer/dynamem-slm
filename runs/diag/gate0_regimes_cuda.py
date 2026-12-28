@@ -351,23 +351,52 @@ def gate0a_3_inductor_fullgraph():
             m.zero_grad(set_to_none=True)
         print(f"  Inductor MoEMLP ({dt_name}) N in [63,64,65,255,256,257] fullgraph=True OK", flush=True)
 
-    # 2) loop_blocks across regimes 0, 1, 2 + _thin_step_mhc_compact across variable K=16, 48, 96
+    # 2) loop_blocks, _loop_ckpt, _thin_step_mhc_compact_ckpt, and _reproject_kv_mid_base:
+    #    prove fullgraph=True, dynamic=True AND ZERO extra Inductor compilations across regimes via `rw = m._regime_rw(reg)`!
     torch._dynamo.reset()
     c_loop = torch.compile(m.loop_blocks, backend="inductor", fullgraph=True, dynamic=True)
+    c_loop_ckpt = torch.compile(m._loop_ckpt, backend="inductor", fullgraph=True, dynamic=True)
     c_thin = torch.compile(m._thin_step_mhc_compact, backend="inductor", fullgraph=True, dynamic=True)
+    c_thin_ckpt = torch.compile(m._thin_step_mhc_compact_ckpt, backend="inductor", fullgraph=True, dynamic=True)
+    c_reproj_b = torch.compile(m._reproject_kv_mid_base, backend="inductor", fullgraph=True, dynamic=True)
     m.thin_mlp = True
     B, T = 2, 128
     cis = rope(0, T, c.hd, dev)
     v0 = torch.randn(B, c.kv_heads, T, c.hd, device=dev)
     y = torch.randn(B, T, c.d, device=dev, requires_grad=True)
     on = torch.ones(B, T, 1, dtype=torch.bool, device=dev)
+    mid_init = [torch.randn(B, T, c.d, device=dev) for _ in range(c.n_loop - 1)]
     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-        o0, mid0, _ = c_loop(y, on, cis, v0=v0, regime=0)
-        o1, mid1, _ = c_loop(o0, on, cis, v0=v0, mid=mid0, regime=1)
-        o2, _, _ = c_loop(o1, on, cis, v0=v0, mid=mid1, regime=2)
+        o0, mid0, _ = c_loop(y, on, cis, v0=v0, mid=mid_init, rw=m._regime_rw(0))
+        f_loop_0 = torch._dynamo.utils.counters["frames"]["ok"]
+        o1, mid1, _ = c_loop(o0, on, cis, v0=v0, mid=mid0, rw=m._regime_rw(1))
+        o2, _, _ = c_loop(o1, on, cis, v0=v0, mid=mid1, rw=m._regime_rw(2))
+        f_loop_2 = torch._dynamo.utils.counters["frames"]["ok"]
+    assert f_loop_2 == f_loop_0, f"c_loop recompiled across regimes: {f_loop_0} -> {f_loop_2}"
     o2.float().sum().backward()
     assert m.loop[0].qkv.weight.grad is not None and m.loop_extra[0][0].qkv.weight.grad is not None and m.loop_extra[1][0].qkv.weight.grad is not None
     m.zero_grad(set_to_none=True)
+
+    # _loop_ckpt single-compile across regimes 0, 1, 2
+    y_ck = torch.randn(B, T, c.d, device=dev, requires_grad=True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        c0, cm0, _ = c_loop_ckpt(y_ck, on, cis, v0=v0, mid=mid_init, rw=m._regime_rw(0))
+        f_ck_0 = torch._dynamo.utils.counters["frames"]["ok"]
+        c1, cm1, _ = c_loop_ckpt(c0, on, cis, v0=v0, mid=cm0, rw=m._regime_rw(1))
+        c2, _, _ = c_loop_ckpt(c1, on, cis, v0=v0, mid=cm1, rw=m._regime_rw(2))
+        f_ck_2 = torch._dynamo.utils.counters["frames"]["ok"]
+    assert f_ck_2 == f_ck_0, f"c_loop_ckpt recompiled across regimes: {f_ck_0} -> {f_ck_2}"
+    c2.float().sum().backward()
+    assert m.loop[0].qkv.weight.grad is not None and m.loop_extra[0][0].qkv.weight.grad is not None and m.loop_extra[1][0].qkv.weight.grad is not None
+    m.zero_grad(set_to_none=True)
+
+    # _reproject_kv_mid_base single-compile across reg=1, 2
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        _ = c_reproj_b(mid_init, cis, v0, None, m._regime_rw(1))
+        f_rb_1 = torch._dynamo.utils.counters["frames"]["ok"]
+        _ = c_reproj_b(mid_init, cis, v0, None, m._regime_rw(2))
+        f_rb_2 = torch._dynamo.utils.counters["frames"]["ok"]
+    assert f_rb_2 == f_rb_1, f"c_reproj_b recompiled across regimes 1->2: {f_rb_1} -> {f_rb_2}"
 
     base_p0 = torch.randn(B, T, c.d, device=dev)
     laid = torch.zeros(B * (T // c.chunk), c.expand, c.dv, device=dev)
@@ -388,13 +417,32 @@ def gate0a_3_inductor_fullgraph():
         kv_k = [torch.randn(K, c.kv_heads, 2 * c.hd, device=dev, dtype=torch.bfloat16) for _ in range(c.n_loop - 1)]
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             r1 = c_thin(base_p0, xk, stop_k, m.passes[1], cis, on_b, b, t, own, laid, None, None, None, xak, lk,
-                        v0=v0, mid=mid_k, kv_mid=kv_base, kv_k=kv_k, ph=phk, hm=m._phist_mask(1, dev), regime=1)
+                        v0=v0, mid=mid_k, kv_mid=kv_base, kv_k=kv_k, ph=phk, hm=m._phist_mask(1, dev), rw=m._regime_rw(1))
+            f_th_1 = torch._dynamo.utils.counters["frames"]["ok"]
             r2 = c_thin(base_p0, r1[0], r1[2], m.passes[2], cis, on_b, b, t, own, laid, None, None, None, xak, r1[4],
-                        v0=v0, mid=r1[6], kv_mid=kv_base, kv_k=r1[7], ph=r1[5], hm=m._phist_mask(2, dev), regime=2)
+                        v0=v0, mid=r1[6], kv_mid=kv_base, kv_k=r1[7], ph=r1[5], hm=m._phist_mask(2, dev), rw=m._regime_rw(2))
+            f_th_2 = torch._dynamo.utils.counters["frames"]["ok"]
+        assert f_th_2 == f_th_1, f"c_thin recompiled across regimes 1->2 at K={K}: {f_th_1} -> {f_th_2}"
         r2[0].float().sum().backward()
         assert torch.isfinite(xk.grad).all()
         m.zero_grad(set_to_none=True)
-    print("  Inductor loop_blocks(0/1/2) & _thin_step_mhc_compact(K=16,48,96) fullgraph=True OK", flush=True)
+
+        # Also check _thin_step_mhc_compact_ckpt (_l0_only=True) single-compile across regimes 1->2
+        xk_ck = torch.randn(K, c.d, device=dev, requires_grad=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            rc1 = c_thin_ckpt(base_p0, xk_ck, stop_k, m.passes[1], cis, on_b, b, t, own, laid, None, None, None, xak, lk,
+                              v0=v0, mid=mid_k, kv_mid=kv_base, kv_k=kv_k, ph=phk, hm=m._phist_mask(1, dev),
+                              _l0_only=True, rw=m._regime_rw(1))
+            f_tck_1 = torch._dynamo.utils.counters["frames"]["ok"]
+            rc2 = c_thin_ckpt(base_p0, rc1[0], rc1[2], m.passes[2], cis, on_b, b, t, own, laid, None, None, None, xak, rc1[4],
+                              v0=v0, mid=rc1[6], kv_mid=kv_base, kv_k=rc1[7], ph=rc1[5], hm=m._phist_mask(2, dev),
+                              _l0_only=True, rw=m._regime_rw(2))
+            f_tck_2 = torch._dynamo.utils.counters["frames"]["ok"]
+        assert f_tck_2 == f_tck_1, f"c_thin_ckpt recompiled across regimes 1->2 at K={K}: {f_tck_1} -> {f_tck_2}"
+        rc2[0].float().sum().backward()
+        assert torch.isfinite(xk_ck.grad).all()
+        m.zero_grad(set_to_none=True)
+    print("  Inductor loop_blocks/ckpt & _thin_step_mhc_compact/ckpt & _reproj_kv_mid_base: 1x compile across regimes OK", flush=True)
     torch._dynamo.reset()
     del m
     _cleanup()
@@ -731,6 +779,10 @@ def gate0b_cuda_decode_parity():
             pool.sync_from(m)
             with torch.no_grad():
                 q_ptrs0 = [blk._qkva_weight().data_ptr() for blk in pool.model._all_loop_blocks() if blk.agate is not None]
+                mid_ptrs0 = [
+                    pool.model._stacked_mid_kv_weight(li, 0, pool.model.c.loop_regimes - 1, pool.model.emb.weight.dtype).data_ptr()
+                    for li in range(1, len(pool.model.loop))
+                ]
                 st_r = pool.model.init_state(1, dev)
                 st_e = pool.model.init_state(1, dev)
                 for t in range(8):
@@ -751,7 +803,12 @@ def gate0b_cuda_decode_parity():
                         blk.agate.weight.add_(0.05)
                 pool.sync_from(m)
                 q_ptrs1 = [blk._qkva_weight().data_ptr() for blk in pool.model._all_loop_blocks() if blk.agate is not None]
+                mid_ptrs1 = [
+                    pool.model._stacked_mid_kv_weight(li, 0, pool.model.c.loop_regimes - 1, pool.model.emb.weight.dtype).data_ptr()
+                    for li in range(1, len(pool.model.loop))
+                ]
                 assert q_ptrs1 == q_ptrs0, "Gate0B RolloutPool.sync_from reallocated _qkva_weight!"
+                assert mid_ptrs1 == mid_ptrs0, "Gate0B RolloutPool.sync_from reallocated _stacked_mid_kv_weight!"
                 assert st_r.get("_cg") is cg_before, "Gate0B RolloutPool.sync_from invalidated st_r._cg!"
                 lg_r_cg, lg_r_e = [], []
                 for t in range(8, 16):

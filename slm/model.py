@@ -49,7 +49,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _torch_ckpt
 
 from . import layers as _layers
-from .layers import MoEMLP, RMSNorm, SplitCondGates, _kv_pack_kernels, _mlp_kernels, _moe_kernels, _thin_sdpa_kernels, block_mask_2chunk, block_mask_2chunk_doc, varlen_mask_2chunk, varlen_mask_2chunk_doc, wide
+from .layers import MoEMLP, RMSNorm, SplitCondGates, _kv_pack_kernels, _mlp_kernels, _moe_kernels, _rw_diff_tensors, _rw_rebuild, _thin_sdpa_kernels, block_mask_2chunk, block_mask_2chunk_doc, varlen_mask_2chunk, varlen_mask_2chunk_doc, wide
 
 
 def _grad_ckpt(fn, *args, **kwargs):
@@ -879,6 +879,13 @@ class SLM(DecodeMixin, nn.Module):
     def _loop_for(self, regime: int):
         """Return the ModuleList of loop blocks for `regime` (0 = self.loop, 1..R-1 = self.loop_extra[regime-1])."""
         return self.loop if (regime <= 0 or self.loop_extra is None) else self.loop_extra[min(regime, self.c.loop_regimes - 1) - 1]
+
+    def _regime_rw(self, regime: int):
+        """Per-regime private weight/buffer tuple across `self.loop` when `loop_regimes > 1`, else `None`.
+        Passing `rw` instead of `regime: int` lets `torch.compile` share ONE FX/Inductor graph across all regimes."""
+        if self.loop_extra is None:
+            return None
+        return tuple(blk._priv_weights() for blk in self._loop_for(regime))
 
     def _all_loop_blocks(self):
         """Tuple of every loop Block across regime 0 and all extra regimes."""
@@ -1940,6 +1947,9 @@ class SLM(DecodeMixin, nn.Module):
     rows_tail_cg = True      # reuse BeyondCGPool split CUDA graphs for story _rows_tail (r >= PASS_HIST - 1)
     rows_sdpa_indexed = True  # zero-copy unique-spot indexed Triton SDPA in _rows_tail / _rows_pass / beyond
     quick_win_kv0_batch = None
+    quick_reproj_kv_base = None
+    quick_reproj_kv_k = None
+    _mid_kv_w_cache = None
 
     def write_sets(self, sheets, sweeps=1, spent=None, used=None):
         """Memory sets for sheets (B, S, n * chunk), padded to a common length; an all-padding
@@ -2250,27 +2260,94 @@ class SLM(DecodeMixin, nn.Module):
                     kv_sh = sh
         return kv_mid, kv_k, kv_sh, ("thin", b, t, kv_mid, kv_k, kv_sh)
 
+    def _stacked_mid_kv_weight(self, blk_idx: int, src_reg: int, max_reg: int, dtype: torch.dtype):
+        """Cached stacked `[W_kv * n1.w]` across extra regimes `src_reg+1 .. max_reg` for single-GEMM decode KV fill.
+        Updates in-place on version changes so CUDA-Graph `data_ptr()` stays invariant across `RolloutPool.sync_from()`."""
+        blks = [self._loop_for(reg)[blk_idx] for reg in range(src_reg + 1, max_reg + 1)]
+        dev = blks[0].qkv.weight.device
+        stamp = tuple(
+            (b.qkv.weight._version, b.qkv.weight.data_ptr(), b.n1.w._version, b.n1.w.data_ptr())
+            for b in blks
+        )
+        key = (blk_idx, src_reg, max_reg, dtype, dev)
+        cache = self._mid_kv_w_cache
+        if cache is None:
+            cache = self._mid_kv_w_cache = {}
+        entry = cache.get(key)
+        if entry is None or entry[0] != stamp:
+            parts = [(b.qkv.weight[b.h * b.hd:].float() * b.n1.w.float()).to(dtype) for b in blks]
+            w = torch.cat(parts, dim=0)
+            if entry is not None and entry[1].shape == w.shape and entry[1].dtype == w.dtype and entry[1].device == w.device:
+                entry[1].copy_(w)
+                cache[key] = (stamp, entry[1])
+                return entry[1]
+            cache[key] = (stamp, w)
+            return w
+        return entry[1]
+
+    def _refresh_stacked_mid_kv_cache(self):
+        """Refresh every cached `_mid_kv_w_cache` entry in-place (preserving CUDA-Graph `data_ptr()`)."""
+        if not self._mid_kv_w_cache:
+            return
+        for blk_idx, src_reg, max_reg, dtype, _ in list(self._mid_kv_w_cache.keys()):
+            self._stacked_mid_kv_weight(blk_idx, src_reg, max_reg, dtype)
+
+    def _reproject_kv_mid_base(self, mid_base, cis, v0, sg_mid, rw):
+        return [self.loop[i].kv(mid_base[i - 1], cis, v0=v0, sg_msg=sg_mid, rw=rw[i]) for i in range(1, len(self.loop))]
+
+    def _reproject_kv_mid_k(self, mid_k, cis_k, v0_k_use, sg_k_use, rw):
+        return [self.loop[i].kv(mid_k[i - 1][None], cis_k, v0=v0_k_use, sg_msg=sg_k_use, rw=rw[i])[0].transpose(0, 1).contiguous() for i in range(1, len(self.loop))]
+
     def _reproject_kv_mid(self, mid, cis, v0, sg_mid, regime: int, b=None, t=None, v0_k=None, sg_mid_k=None):
         """Reproject frozen `loop[1:]` `kv_mid` when crossing a `loop_regimes` boundary (`kv_mid_reg != regime`).
         Preserves compact `("thin", b, t, kv_base, kv_k, None)` representation when `mid` is already compact on `(b, t)`."""
         blks = self._loop_for(regime)
         if len(blks) <= 1:
             return []
+        rw = self._regime_rw(regime)
+        if rw is None:
+            rw = tuple(blk._priv_weights() for blk in blks)
+        use_c_base = self.quick_reproj_kv_base is not None and not torch.compiler.is_compiling() and cis.is_cuda
         if isinstance(mid, tuple) and mid[0] == "thin" and b is not None and t is not None and mid[1] is b and mid[2] is t:
             _, mb, mt, mid_base, mid_k, _ = mid
             cis_k = cis[mt]
             v0_k_use = None if v0 is None else (v0[mb, :, mt].transpose(0, 1)[None] if v0_k is None else v0_k.transpose(0, 1)[None])
             sg_k_val = sg_mid_k if sg_mid_k is not None else (None if sg_mid is None else sg_mid[mb, mt])
             sg_k_use = None if sg_k_val is None else sg_k_val[None]
-            kv_base = []
-            kv_k = []
-            for i in range(1, len(blks)):
-                blk = blks[i]
-                kv_base.append(blk.kv(mid_base[i - 1], cis, v0=v0, sg_msg=sg_mid))
-                kv_k.append(blk.kv(mid_k[i - 1][None], cis_k, v0=v0_k_use, sg_msg=sg_k_use)[0].transpose(0, 1))
+            if use_c_base:
+                for m_t in mid_base:
+                    torch._dynamo.maybe_mark_dynamic(m_t, (0, 1))
+                torch._dynamo.maybe_mark_dynamic(cis, 0)
+                if v0 is not None:
+                    torch._dynamo.maybe_mark_dynamic(v0, (0, 2))
+                if sg_mid is not None:
+                    torch._dynamo.maybe_mark_dynamic(sg_mid, (0, 1))
+                kv_base = self.quick_reproj_kv_base(mid_base, cis, v0, sg_mid, rw)
+            else:
+                kv_base = self._reproject_kv_mid_base(mid_base, cis, v0, sg_mid, rw)
+            if self.quick_reproj_kv_k is not None and not torch.compiler.is_compiling() and len(mb) > 1 and cis_k.is_cuda:
+                for m_t in mid_k:
+                    torch._dynamo.maybe_mark_dynamic(m_t, 0)
+                torch._dynamo.maybe_mark_dynamic(cis_k, 0)
+                if v0_k_use is not None:
+                    torch._dynamo.maybe_mark_dynamic(v0_k_use, 2)
+                if sg_k_use is not None:
+                    torch._dynamo.maybe_mark_dynamic(sg_k_use, 1)
+                kv_k = self.quick_reproj_kv_k(mid_k, cis_k, v0_k_use, sg_k_use, rw)
+            else:
+                kv_k = self._reproject_kv_mid_k(mid_k, cis_k, v0_k_use, sg_k_use, rw)
             return ("thin", mb, mt, kv_base, kv_k, None)
         mid_d = self._mid_dense(mid)
-        return [blks[i].kv(mid_d[i - 1], cis, v0=v0, sg_msg=sg_mid) for i in range(1, len(blks))]
+        if use_c_base:
+            for m_t in mid_d:
+                torch._dynamo.maybe_mark_dynamic(m_t, (0, 1))
+            torch._dynamo.maybe_mark_dynamic(cis, 0)
+            if v0 is not None:
+                torch._dynamo.maybe_mark_dynamic(v0, (0, 2))
+            if sg_mid is not None:
+                torch._dynamo.maybe_mark_dynamic(sg_mid, (0, 1))
+            return self.quick_reproj_kv_base(mid_d, cis, v0, sg_mid, rw)
+        return self._reproject_kv_mid_base(mid_d, cis, v0, sg_mid, rw)
 
     @staticmethod
     def _kv_mid_put(kv_state, kv_k_new):
@@ -3528,7 +3605,7 @@ class SLM(DecodeMixin, nn.Module):
                         break  # (until 19 November scoring looked at padding too, which could keep a pass running)
                     if r < D and len(b) <= self._alone_cap(self.alone, B * T, C):
                         few = (b, t)
-                    elif r < D and deep and doc_id is None and forced_ent is not None and self.thin_fed and c.expand and (c.n_loop < 3 or len(b) * 2 <= B * T):
+                    elif r < D and deep and (doc_id is None or self.thin_mlp) and forced_ent is not None and self.thin_fed and c.expand and (c.n_loop < 3 or len(b) * 2 <= B * T):
                         thin, thin_sets = (b, t), sets.pairs(b, t) if isinstance(sets, Loaded) else None
                         spots = (b * n + torch.div(t, C, rounding_mode="floor"), t % C)
                         v0_k = None if v0 is None else v0[b, :, t]
@@ -3543,7 +3620,7 @@ class SLM(DecodeMixin, nn.Module):
                     b, t = active.nonzero(as_tuple=True)  # (padding is fed: it stopped with the prompt)
                     if len(b) and len(b) <= self._alone_cap(self.alone_fed, B * T, C):  # (none running, which p_think's draw makes rare: the pass over everything, as before)
                         few = (b, t)
-                    elif len(b) and doc_id is None and self.thin_fed and c.expand and (c.n_loop < 3 or len(b) * 2 <= B * T):
+                    elif len(b) and (doc_id is None or self.thin_mlp) and self.thin_fed and c.expand and (c.n_loop < 3 or len(b) * 2 <= B * T):
                         thin, thin_sets = (b, t), sets.pairs(b, t) if isinstance(sets, Loaded) else None  # (a look at the card, with the one above)
                         spots = (b * n + torch.div(t, C, rounding_mode="floor"), t % C)  # their overlays and places in their chunks (`_thin_go`)
                         v0_k = None if v0 is None else v0[b, :, t]
@@ -3606,16 +3683,7 @@ class SLM(DecodeMixin, nn.Module):
                         kv0_sh = None
                         if len(self.loop) and self.loop[0].canon is None and self.thin_mlp:
                             if self.loop_extra is not None:
-                                kv0_base = {}
-                                kp_c = _kv_pack_kernels() if (self.n628_shared_kv0 and base_p0.is_cuda and torch.is_grad_enabled() and not torch.compiler.is_compiling()) else None
-                                for reg_i in range(1, min(D, c.loop_regimes)):
-                                    blk0_r = self._loop_for(reg_i)[0]
-                                    p_end = D if reg_i == c.loop_regimes - 1 else (reg_i + 1)
-                                    kb_r = blk0_r.kv_precompute_base(base_p0, passes=self.passes[reg_i:p_end] + tie)
-                                    sh_r = None
-                                    if kp_c is not None and (p_end - reg_i) >= 2 and kp_c.USE_SHARED_DKV0 and kp_c.can_triton_kv_pack(kb_r[0], blk0_r.g, blk0_r.hd):
-                                        sh_r = kp_c.kv0_pack_shared(kb_r[0])
-                                    kv0_base[reg_i] = (kb_r, sh_r, reg_i)
+                                kv0_base = {}  # populated lazily per regime on entry (releases finished regimes -> lower peak VRAM)
                             else:
                                 kv0_base = self.loop[0].kv_precompute_base(base_p0, passes=self.passes[:D] + tie)
                                 if (self.n628_shared_kv0 and base_p0.is_cuda
@@ -3633,6 +3701,17 @@ class SLM(DecodeMixin, nn.Module):
                             if ts_c is not None and ts_c.can_triton_thin_sdpa_cfg(base_p0, blk0_c.qkv.weight.dtype, C, blk0_c.h, blk0_c.g, blk0_c.hd):
                                 thin_idx_c = ts_c.prepare_thin_sdpa_index(tb, tt, B, T, C)
                         thin_xh = [x, h, base_p0, x[tb, tt], h[tb, tt], stop[tb, tt], None if xa is None else xa[tb, tt], tb, tt, sm_t, kv0_base, thin_idx_c, kv0_sh]
+                    if isinstance(thin_xh[10], dict) and reg > 0 and reg not in thin_xh[10]:
+                        thin_xh[10].clear()
+                        blk0_r = self._loop_for(reg)[0]
+                        p_end = D if reg == c.loop_regimes - 1 else (reg + 1)
+                        kb_r = blk0_r.kv_precompute_base(thin_xh[2], passes=self.passes[reg:p_end] + tie)
+                        sh_r = None
+                        if self.n628_shared_kv0 and thin_xh[2].is_cuda and torch.is_grad_enabled() and not torch.compiler.is_compiling():
+                            kp_c = _kv_pack_kernels()
+                            if kp_c is not None and kp_c.USE_SHARED_DKV0 and kp_c.can_triton_kv_pack(kb_r[0], blk0_r.g, blk0_r.hd):
+                                sh_r = kp_c.kv0_pack_shared(kb_r[0])
+                        thin_xh[10][reg] = (kb_r, sh_r, reg)
                     if thin_moe_sh is None and deep and c.moe_experts > 0 and c.moe_loop and torch.is_grad_enabled() and x.is_cuda and not torch.compiler.is_compiling():
                         _mm_dt = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else thin_xh[3].dtype
                         _mk_m = _moe_kernels() if _mm_dt in (torch.bfloat16, torch.float16) else None
@@ -3641,12 +3720,13 @@ class SLM(DecodeMixin, nn.Module):
                                         and blk.moe.act is relu2 for blk in self.loop)):
                             thin_moe_sh = [_mk_m.moe_dw_shared(blk.moe.w_fc, blk.moe.w_out) for blk in self.loop]
                     if kv_mid is not None and mid is not None and kv_mid_reg != reg:
+                        kv_mid = None
                         kv_mid = self._reproject_kv_mid(mid, cis, v0, sg_mid, reg, b=tb, t=tt, v0_k=v0_k, sg_mid_k=sg_mid_k)
                         kv_mid_reg = reg
                     stop, lanes, mid, phist, kv_mid, sg_k_out = self._thin_go_compact(
                         thin_xh, stop, lift, cis, on, thin, spots, seen, shared, sets, load_at, thin_sets, deep,
                         lanes, v0, mid, phist, hm, kv_mid, v0_k=v0_k, moe_shared=thin_moe_sh,
-                        pass_idx=min(r, D - 1), regime=reg,
+                        pass_idx=min(r, D - 1), regime=reg, doc_id=doc_id, doc_mem_ok=doc_mem_ok,
                     )
                     if sg_k_out is not None:
                         onk_sg = on[tb, tt]
@@ -3681,7 +3761,7 @@ class SLM(DecodeMixin, nn.Module):
                         sg_base = x.new_zeros(x.shape) if sg_mid is None else sg_mid
                         sg_prev_k = sg_base[tb, tt]
                         sg_mid = sg_base.index_put((tb, tt), torch.where(onk_sg, sg_k_now, sg_prev_k).to(x.dtype))
-                    x, h, stop, lanes, mid, phist, kv_mid = self._thin_go(x, h, stop, lift, cis, on, thin, spots, seen, shared, sets, load_at, thin_sets, deep, xa, lanes, v0, mid, phist, hm, kv_mid, v0_k=v0_k, regime=reg, sg_mid=None if self.thin_mlp else sg_mid)
+                    x, h, stop, lanes, mid, phist, kv_mid = self._thin_go(x, h, stop, lift, cis, on, thin, spots, seen, shared, sets, load_at, thin_sets, deep, xa, lanes, v0, mid, phist, hm, kv_mid, v0_k=v0_k, regime=reg, sg_mid=None if self.thin_mlp else sg_mid, doc_id=doc_id, doc_mem_ok=doc_mem_ok)
                     kv_mid_reg = reg if kv_mid is not None else -1
             elif r > 0 and deep and c.n_loop >= 3 and torch.is_grad_enabled() and not torch.compiler.is_compiling():
                 hit_dense = True
@@ -3888,18 +3968,26 @@ class SLM(DecodeMixin, nn.Module):
                     sgkw["sg_msg"] = sg_msg
                     if sg_mid is not None and sg_mid is not sg_msg:
                         sgkw["sg_mid"] = sg_mid
-                if reg:
-                    sgkw["regime"] = reg
                 if do_think_ckpt:
                     if bm_doc is not None:
                         l_ckpt = self.quick_loop_ckpt_doc if self.quick_loop_ckpt_doc is not None else self._loop_ckpt
+                        if self.quick_loop_ckpt_doc is not None and self.loop_extra is not None:
+                            sgkw["rw"] = self._regime_rw(reg)
+                        elif reg:
+                            sgkw["regime"] = reg
                         out_l = l_ckpt(y_mem, on, cis, v0=v0, mid=mid, bm=bm_doc, **sgkw)
                     else:
                         bm_t = varlen_mask_2chunk(B, T, C, dev) if self.quick_loop_ckpt is not None else None
                         if self.quick_loop_ckpt is not None:
                             l_ckpt = (self.quick_loop_ckpt_vl or self.quick_loop_ckpt) if bm_t is not None else self.quick_loop_ckpt
+                            if self.loop_extra is not None:
+                                sgkw["rw"] = self._regime_rw(reg)
+                            elif reg:
+                                sgkw["regime"] = reg
                         else:
                             l_ckpt = self._loop_ckpt
+                            if reg:
+                                sgkw["regime"] = reg
                         out_l = l_ckpt(y_mem, on, cis, v0=v0, mid=mid, bm=bm_t, **sgkw) if bm_t is not None else l_ckpt(y_mem, on, cis, v0=v0, mid=mid, **sgkw)
                 else:
                     lkw = {} if v0 is None else {"v0": v0}
@@ -3908,7 +3996,12 @@ class SLM(DecodeMixin, nn.Module):
                     lkw.update(sgkw)
                     if bm_doc is not None:
                         lkw["bm"] = bm_doc
-                        lfn = self.quick_loop_doc if (deep and self.quick_loop_doc is not None and loop_is_compiled) else self.loop_blocks
+                        use_doc_c = bool(deep and self.quick_loop_doc is not None and loop_is_compiled)
+                        lfn = self.quick_loop_doc if use_doc_c else self.loop_blocks
+                        if use_doc_c and self.loop_extra is not None:
+                            lkw["rw"] = self._regime_rw(reg)
+                        elif reg:
+                            lkw["regime"] = reg
                         out_l = lfn(y_mem, on, cis, **lkw)
                     else:
                         lfn = loop_fn
@@ -3917,6 +4010,10 @@ class SLM(DecodeMixin, nn.Module):
                             if bm_l is not None:
                                 lkw["bm"] = bm_l
                                 lfn = self.quick_loop_vl or loop_fn
+                        if loop_is_compiled and self.loop_extra is not None:
+                            lkw["rw"] = self._regime_rw(reg)
+                        elif reg:
+                            lkw["regime"] = reg
                         out_l = lfn(y_mem, on, cis, **lkw)
                 if c.loop_mid_kv and len(self.loop) > 1:
                     x_new, mid, kv_mid = out_l
@@ -4286,7 +4383,7 @@ class SLM(DecodeMixin, nn.Module):
         pairs = sets.pairs(b, t) if isinstance(sets, Loaded) else None
         return own, pairs
 
-    def _rows_blocks(self, xk, lift, ck, wins, sees, wi, wj, ww, on=None, v0k=None, midk=None, r_meta=None, back_2d=None, win_shared=None, sg_msg=None, sg_midk=None, moe_shared=None, load_valid=None, regime: int = 0):
+    def _rows_blocks(self, xk, lift, ck, wins, sees, wi, wj, ww, on=None, v0k=None, midk=None, r_meta=None, back_2d=None, win_shared=None, sg_msg=None, sg_midk=None, moe_shared=None, load_valid=None, regime: int = 0, rw=None):
         """A pass's blocks for tokens run by themselves: states xk (K, d), rotary phases ck (K, ...), their windows
         (`_windows`), each token's keys laid over its place in the windows it stands in; on (K,): those still running
         (None: all). -> the states after the blocks (and updated midk when midk is not None)."""
@@ -4294,19 +4391,20 @@ class SLM(DecodeMixin, nn.Module):
         new_midk = [] if midk is not None else None
         K_r = len(xk)
         rk = _rows_sdpa_kernels() if (xk.is_cuda and on_triton(xk)) else None
-        blks = self._loop_for(regime)
+        blks = self.loop if rw is not None else self._loop_for(regime)
         lv = on if load_valid is None else (load_valid & on if on is not None else load_valid)
         for i, blk in enumerate(blks):
+            rw_i = None if rw is None else rw[i]
             msh_i = None if moe_shared is None else moe_shared[i]
             win = wins[i]
             skv = None if win_shared is None else win_shared[i]
             sg_i = sg_midk if (i > 0 and sg_midk is not None) else sg_msg
             if blk.sg is not None and sg_i is not None:
-                sg_qkv, sg_m = blk.sg.all_deltas(sg_i)
+                sg_qkv, sg_m = blk.sg.all_deltas(sg_i, rw=None if rw_i is None else rw_i[9])
                 sg_q, sg_f = sg_qkv[None], sg_m[:, None]
             else:
                 sg_q = sg_f = None
-            q, new, gate = blk.qkv_gate(y[None], ck, v0k, sg_qkv=sg_q)  # the K tokens as one row: (1, h, K, hd) and (1, g, K, 2 * hd)
+            q, new, gate = blk.qkv_gate(y[None], ck, v0k, sg_qkv=sg_q, rw=rw_i)  # the K tokens as one row: (1, h, K, hd) and (1, g, K, 2 * hd)
             q_k = q[0].transpose(0, 1)
             new_k = new[0].transpose(0, 1).to(win.dtype)
             if back_2d is not None:
@@ -4343,7 +4441,7 @@ class SLM(DecodeMixin, nn.Module):
                 sc = wide(torch.matmul(qg, k.transpose(-1, -2)) / math.sqrt(blk.hd)).masked_fill(~sees, -1e9)
                 att = torch.matmul(torch.softmax(sc, dim=-1).to(v.dtype), v).view(K_r, blk.h, 1, blk.hd)
             out = blk.finish(y[:, None], att, None if gate is None else gate[0].transpose(0, 1)[:, :, None], sg_m=sg_f,
-                             moe_dw_shared=msh_i, load_valid=lv)[:, 0]
+                             moe_dw_shared=msh_i, load_valid=lv, rw=rw_i)[:, 0]
             if midk is not None and i < len(self.loop) - 1:
                 y = out if on is None else torch.where(on[:, None], out, midk[i])
                 new_midk.append(y)
@@ -4410,13 +4508,13 @@ class SLM(DecodeMixin, nn.Module):
             got = got * gate
         return got, counts
 
-    def _rows_step(self, xk, lift, ck, wins, sees, wi, wj, ww, laid, own, compact, pk, pl, on=None, gated=False, v0k=None, midk=None, back_2d=None, sg_msg=None, sg_midk=None, mem_ok=None, regime: int = 0):
+    def _rows_step(self, xk, lift, ck, wins, sees, wi, wj, ww, laid, own, compact, pk, pl, on=None, gated=False, v0k=None, midk=None, back_2d=None, sg_msg=None, sg_midk=None, mem_ok=None, regime: int = 0, rw=None):
         """`_rows_mem_step` and `_rows_blocks` for training's sets (`Loaded`: compact (L, keys, dv), pairs pk, pl) or none, in
         tensors alone, so that it can be compiled (`compile_conv(rows=True)`: `quick_rows`, one graph for any number of
         tokens). -> the states after the pass, (K, d) (those not `on` as they were)."""
         got, counts = self._rows_mem_step(xk + lift, laid, own, compact, pk, pl, on, gated, mem_ok=mem_ok)
         xk_mem = xk + (got if on is None else torch.where(on[:, None], got, 0)).to(xk.dtype)
-        out_b = self._rows_blocks(xk_mem, lift, ck, wins, sees, wi, wj, ww, on, v0k, midk, back_2d=back_2d, sg_msg=sg_msg, sg_midk=sg_midk, regime=regime)
+        out_b = self._rows_blocks(xk_mem, lift, ck, wins, sees, wi, wj, ww, on, v0k, midk, back_2d=back_2d, sg_msg=sg_msg, sg_midk=sg_midk, regime=regime, rw=rw)
         new, new_midk = out_b if midk is not None else (out_b, None)
         new = new if on is None else torch.where(on[:, None], new, xk)
         if midk is not None:
@@ -4449,8 +4547,9 @@ class SLM(DecodeMixin, nn.Module):
                 vkw["sg_midk"] = sg_midk
             if mem_ok is not None:
                 vkw["mem_ok"] = mem_ok
-            if regime:
-                vkw["regime"] = regime
+            rw_reg = self._regime_rw(regime)
+            if rw_reg is not None:
+                vkw["rw"] = rw_reg
             if self.c.mem_gate:  # (E2's gate: in training, inside the compiled step)
                 out_r = self.quick_rows(xk, lift, ck, wins, sees, wi, wj, ww, laid, own, None if pk is None else sets.compact, pk, pl, on, True, **vkw)
                 new, counts = out_r[:2]
@@ -4530,7 +4629,8 @@ class SLM(DecodeMixin, nn.Module):
         return compact, pk, pl, shared_sets, padded
 
     def _thin_go_compact(self, thin_xh, stop, lift, cis, on, thin, spots, seen, shared, sets, load_at, pairs, deep,
-                         lanes, v0, mid, phist, hm, kv_mid, v0_k=None, moe_shared=None, pass_idx=None, regime: int = 0):
+                         lanes, v0, mid, phist, hm, kv_mid, v0_k=None, moe_shared=None, pass_idx=None, regime: int = 0,
+                         doc_id=None, doc_mem_ok=None):
         """Compact `thin_once` pass: keeps `xk, hk, stop_k` in `(K, d)` and reuses
         `base_p0 = x_base + xa` across all passes `r = 1..D-1`, eliminating 20x 12 MB clones/scatters and 6x `x + xa`."""
         x_base, _, base_p0, xk, _, stop_k, xak, _, _, sm_t = thin_xh[:10]
@@ -4612,31 +4712,47 @@ class SLM(DecodeMixin, nn.Module):
                 kw["inv_rms"] = kv0_base[3][pass_idx]
             if self.n628_shared_kv0 and kv0_sh is not None:
                 kw["kv0_shared"] = kv0_sh
-        if regime:
-            kw["regime"] = regime
         if self.n628_slot_map and sm_t is not None:
             if quick:
                 torch._dynamo.maybe_mark_dynamic(sm_t, (0, 1))
             kw["slot_map"] = sm_t
         if thin_idx_c is not None:
             kw["thin_idx"] = thin_idx_c
+        has_doc = doc_id is not None
+        if has_doc:
+            doc_i32 = doc_id if (doc_id.dtype == torch.int32 and doc_id.is_contiguous()) else doc_id.to(torch.int32).contiguous()
+            dmok_k = doc_mem_ok[b, t, None] if doc_mem_ok is not None else torch.ones((len(b), 1), dtype=torch.bool, device=b.device)
+            if quick:
+                torch._dynamo.maybe_mark_dynamic(doc_i32, (0, 1))
+                torch._dynamo.maybe_mark_dynamic(dmok_k, 0)
+            kw["doc_id"] = doc_i32
+            kw["doc_mem_ok_k"] = dmok_k
         has_sets = pk is not None
         if do_thin_ckpt:
-            if has_sets:
+            if has_doc:
+                qtc = None if has_sets else (self.quick_thin_mhc_compact_ckpt_doc or self.quick_thin_mhc_compact_doc)
+            elif has_sets:
                 qtc = ((self.quick_thin_mhc_compact_ckpt_sets_n1 or self.quick_thin_mhc_compact_ckpt_sets)
                        if laid is None else self.quick_thin_mhc_compact_ckpt_sets) or self.quick_thin_mhc_compact_ckpt or self.quick_thin_mhc_compact
             else:
                 qtc = self.quick_thin_mhc_compact_ckpt or self.quick_thin_mhc_compact
             kw["_l0_only"] = l0_only
         else:
-            if has_sets:
+            if has_doc:
+                qtc = None if has_sets else self.quick_thin_mhc_compact_doc
+            elif has_sets:
                 qtc = ((self.quick_thin_mhc_compact_sets_n1 or self.quick_thin_mhc_compact_sets)
                        if laid is None else self.quick_thin_mhc_compact_sets) or self.quick_thin_mhc_compact
             else:
                 qtc = self.quick_thin_mhc_compact
         if quick and qtc is not None:
+            rw_reg = self._regime_rw(regime)
+            if rw_reg is not None:
+                kw["rw"] = rw_reg
             out_m = qtc(base_p0, xk, stop_k, lift, cis, on, b, t, own, laid, compact, pk, pl, xak, lk, **kw)
         else:
+            if regime:
+                kw["regime"] = regime
             fn = self._thin_step_mhc_compact_ckpt if do_thin_ckpt else self._thin_step_mhc_compact
             out_m = fn(base_p0, xk, stop_k, lift, cis, on, b, t, own, laid, compact, pk, pl, xak, lk, **kw)
         new_xk, new_hk, sk_stop, counts = out_m[:4]
@@ -4661,7 +4777,7 @@ class SLM(DecodeMixin, nn.Module):
         stop = stop.index_put((b, t), sk_stop)
         return stop, lanes, mid, phist, kv_mid, sg_k_out
 
-    def _thin_go(self, x, h, stop, lift, cis, on, thin, spots, seen, shared, sets, load_at, pairs, deep, xa=None, lanes=None, v0=None, mid=None, phist=None, hm=None, kv_mid=None, v0_k=None, regime: int = 0, sg_mid=None):
+    def _thin_go(self, x, h, stop, lift, cis, on, thin, spots, seen, shared, sets, load_at, pairs, deep, xa=None, lanes=None, v0=None, mid=None, phist=None, hm=None, kv_mid=None, v0_k=None, regime: int = 0, sg_mid=None, doc_id=None, doc_mem_ok=None):
         """A pass after the first with `thin_fed`: the blocks over everything, and for its rows (b, t) (K,) alone the memory's
         query, read, norm and stop logit. Supports compiled-safe `shared` (`Overlay.one_back`) via `slm::bag_hook` and frozen `kv_mid`."""
         (b, t), (own, _) = thin, spots
@@ -4716,10 +4832,18 @@ class SLM(DecodeMixin, nn.Module):
             kw["shared"] = shared
         if shared_sets is not None:
             kw["shared_sets"] = shared_sets
-        if regime:
-            kw["regime"] = regime
         if sg_mid is not None:
             kw["sg_mid"] = sg_mid
+        has_doc = doc_id is not None
+        dmok_k = None
+        if has_doc:
+            doc_i32 = doc_id if (doc_id.dtype == torch.int32 and doc_id.is_contiguous()) else doc_id.to(torch.int32).contiguous()
+            dmok_k = doc_mem_ok[b, t, None] if doc_mem_ok is not None else torch.ones((len(b), 1), dtype=torch.bool, device=b.device)
+            if quick:
+                torch._dynamo.maybe_mark_dynamic(doc_i32, (0, 1))
+                torch._dynamo.maybe_mark_dynamic(dmok_k, 0)
+            kw["doc_id"] = doc_i32
+            kw["doc_mem_ok_k"] = dmok_k
         if lanes is not None or phist is not None:
             lk, lanes, idx_k = self._lanes_pick(lanes, b, t, x.shape[0], x.shape[1]) if lanes is not None else (None, None, None)
             phk, phist, p_idx = self._phist_pick(phist, b, t, x.shape[0], x.shape[1]) if phist is not None else (None, None, None)
@@ -4727,18 +4851,25 @@ class SLM(DecodeMixin, nn.Module):
                 kw["ph"], kw["hm"] = phk, hm
             has_sets = pk is not None
             if do_thin_ckpt:
-                if has_sets:
+                if has_doc:
+                    qtm = None if has_sets else (self.quick_thin_mhc_ckpt_doc or self.quick_thin_mhc_doc)
+                elif has_sets:
                     qtm = ((self.quick_thin_mhc_ckpt_sets_n1 or self.quick_thin_mhc_ckpt_sets)
                            if laid is None else self.quick_thin_mhc_ckpt_sets) or self.quick_thin_mhc_ckpt or self.quick_thin_mhc
                 else:
                     qtm = self.quick_thin_mhc_ckpt or self.quick_thin_mhc
             else:
-                if has_sets:
+                if has_doc:
+                    qtm = None if has_sets else self.quick_thin_mhc_doc
+                elif has_sets:
                     qtm = ((self.quick_thin_mhc_sets_n1 or self.quick_thin_mhc_sets)
                            if laid is None else self.quick_thin_mhc_sets) or self.quick_thin_mhc
                 else:
                     qtm = self.quick_thin_mhc
             if quick and qtm is not None:
+                rw_reg = self._regime_rw(regime)
+                if rw_reg is not None:
+                    kw["rw"] = rw_reg
                 out_m = qtm(x, h, stop, lift, cis, on, b, t, own, laid, compact, pk, pl, xa, lk, **({**kw, "_l0_only": l0_only} if do_thin_ckpt else kw))
                 x, h, stop, counts = out_m[:4]
                 po = 4
@@ -4752,8 +4883,10 @@ class SLM(DecodeMixin, nn.Module):
                 if use_kvm:
                     kv_mid = self._kv_mid_put(kv_state, out_m[po]) if kv_state is not None else out_m[po]
             else:
+                if regime:
+                    kw["regime"] = regime
                 begin, bk, hnk = self._thin_begin_mhc(x, on, b, t, xa, lk, phk, hm)
-                pkw = {k: v for k, v in kw.items() if k not in ("gd", "shared", "shared_sets", "ph", "hm")}
+                pkw = {k: v for k, v in kw.items() if k not in ("gd", "shared", "shared_sets", "ph", "hm", "doc_mem_ok_k")}
                 if self.c.loop_split_gates:
                     pkw["sg_k"] = self._sg_msg(hnk, bk, x[b, t], lift, on[b, t])
                 onk = on[b, t]
@@ -4765,7 +4898,7 @@ class SLM(DecodeMixin, nn.Module):
                         more.append(torch.stack([self._loaded_rows(self.mem.each(z, lambda part: part[:, hi]), sets, load_at, b, t) for hi in range(self.mem.read_h)], -2))
                     else:
                         more.append(self._loaded_rows(z, sets, load_at, b, t))
-                got, counts = self._thin_mem_read(yk_in, hk_m, q, z, b, onk, own, laid, compact, pk, pl, more, shared, shared_sets=shared_sets)
+                got, counts = self._thin_mem_read(yk_in, hk_m, q, z, b, onk, own, laid, compact, pk, pl, more, shared, shared_sets=shared_sets, doc_mem_ok_k=dmok_k)
                 begin_m = begin.index_put((b, t), bk + torch.where(onk, got, 0).to(x.dtype))
                 bfn = self._thin_blocks_ckpt if do_thin_ckpt else self._thin_blocks
                 out_b = bfn(begin_m, lift, cis, on, b, t, **({**pkw, "_l0_only": l0_only} if do_thin_ckpt else pkw))
@@ -4787,8 +4920,14 @@ class SLM(DecodeMixin, nn.Module):
                 phist = self._phist_put(phist, phk, b, t, p_idx)
         else:
             begin = x if xa is None else x + xa
-            qts = self.quick_thin_step_ckpt if (do_thin_ckpt and self.quick_thin_step_ckpt is not None) else self.quick_thin_step
+            if has_doc:
+                qts = None if pk is not None else (self.quick_thin_step_ckpt_doc if (do_thin_ckpt and self.quick_thin_step_ckpt_doc is not None) else self.quick_thin_step_doc)
+            else:
+                qts = self.quick_thin_step_ckpt if (do_thin_ckpt and self.quick_thin_step_ckpt is not None) else self.quick_thin_step
             if quick and qts is not None:
+                rw_reg = self._regime_rw(regime)
+                if rw_reg is not None:
+                    kw["rw"] = rw_reg
                 args = (x, h, stop, lift, cis, on, b, t, own, laid, compact, pk, pl) + (() if begin is x else (begin,))
                 out_s = qts(*args, **({**kw, "_l0_only": l0_only} if do_thin_ckpt else kw))
                 x, h, stop, counts = out_s[:4]
@@ -4797,7 +4936,9 @@ class SLM(DecodeMixin, nn.Module):
                 if use_kvm:
                     kv_mid = self._kv_mid_put(kv_state, out_s[5]) if kv_state is not None else out_s[5]
             else:
-                pkw = {k: v for k, v in kw.items() if k not in ("gd", "shared", "shared_sets")}
+                if regime:
+                    kw["regime"] = regime
+                pkw = {k: v for k, v in kw.items() if k not in ("gd", "shared", "shared_sets", "doc_mem_ok_k")}
                 if self.c.loop_split_gates:
                     pkw["sg_k"] = self._sg_msg(self.norm(x[b, t]), begin[b, t], x[b, t], lift, on[b, t])
                 onk = on[b, t]
@@ -4810,7 +4951,7 @@ class SLM(DecodeMixin, nn.Module):
                         more.append(torch.stack([self._loaded_rows(self.mem.each(z, lambda part: part[:, hi]), sets, load_at, b, t) for hi in range(self.mem.read_h)], -2))
                     else:
                         more.append(self._loaded_rows(z, sets, load_at, b, t))
-                got, counts = self._thin_mem_read(yk_in, hk_m, q, z, b, onk, own, laid, compact, pk, pl, more, shared, shared_sets=shared_sets)
+                got, counts = self._thin_mem_read(yk_in, hk_m, q, z, b, onk, own, laid, compact, pk, pl, more, shared, shared_sets=shared_sets, doc_mem_ok_k=dmok_k)
                 begin_m = begin.index_put((b, t), bk + torch.where(onk, got, 0).to(x.dtype))
                 bfn = self._thin_blocks_ckpt if do_thin_ckpt else self._thin_blocks
                 out_b = bfn(begin_m, lift, cis, on, b, t, **({**pkw, "_l0_only": l0_only} if do_thin_ckpt else pkw))
@@ -4847,7 +4988,7 @@ class SLM(DecodeMixin, nn.Module):
         compact = torch.cat((compact, compact.new_zeros(1, *compact.shape[1:]))).unflatten(0, (L + 1, 1))[:, 0]
         return compact, pk, pl
 
-    def _thin_mem_read(self, yk, hk, q, z, b, onk, own, laid, compact, pk, pl, more=(), shared=None, shared_sets=None):
+    def _thin_mem_read(self, yk, hk, q, z, b, onk, own, laid, compact, pk, pl, more=(), shared=None, shared_sets=None, doc_mem_ok_k=None):
         """Memory recall + loaded sets + optional `mem_gate` for K thin rows -> `(got, counts)`."""
         if self.mem.read_h > 1:
             parts = [] if laid is None else [self.mem.picked_heads(z, laid, own, shared)]
@@ -4872,6 +5013,8 @@ class SLM(DecodeMixin, nn.Module):
                 got = self.mem.bag(rows_s, compact.reshape(-1, dv), val[pk].to(compact.dtype), shared_sets)
                 parts.append(got.new_zeros(len(b), dv).index_add(0, pk, got))
             got, counts = self.mem.out(q, parts + list(more)), None
+        if doc_mem_ok_k is not None:
+            got = got * doc_mem_ok_k.to(got.dtype)
         if self.c.mem_gate:  # (E2) the read counts where the token's gate opens
             gate, counts = self._read_gate_parts(yk, onk, hk)
             got = got * gate
@@ -4910,10 +5053,10 @@ class SLM(DecodeMixin, nn.Module):
     kv_half = True     # store inference `Window` KV cache in bf16 on CUDA (2x less VRAM & SDPA BW, exact fp64/CPU)
     sparse_mid = False # optional sparse `loop[1:]` KV overlay (another 2.1x less VRAM for huge B>=128 evals)
 
-    def _batch_loop_sg(self, sg_k, regime: int = 0):
+    def _batch_loop_sg(self, sg_k, regime: int = 0, rw=None):
         if not (self.n628_batch_sg and sg_k is not None):
             return None
-        blks = self._loop_for(regime)
+        blks = self.loop if rw is not None else self._loop_for(regime)
         full_idx = [i for i, blk in enumerate(blks) if blk.sg is not None]
         if len(full_idx) < 2:
             return None
@@ -4925,11 +5068,12 @@ class SLM(DecodeMixin, nn.Module):
             for sg in sgs[1:]
         ):
             return None
-        return dict(zip(full_idx, SplitCondGates.batch_all_deltas(sgs, sg_k)))
+        sg_rws = [rw[i][9] for i in full_idx] if rw is not None else None
+        return dict(zip(full_idx, SplitCondGates.batch_all_deltas(sgs, sg_k, rws=sg_rws)))
 
-    def _thin_blocks(self, x, lift, cis, on, b, t, v0=None, mid=None, kv_mid=None, kv_k=None, kv_shared=None, v0_k=None, bk_m=None, sg_k=None, moe_shared=None, kv0_lin=None, x0_sq=None, kv_lift=None, inv_rms=None, thin_idx=None, slot_map=None, kv0_shared=None, regime: int = 0, sg_mid=None):
+    def _thin_blocks(self, x, lift, cis, on, b, t, v0=None, mid=None, kv_mid=None, kv_k=None, kv_shared=None, v0_k=None, bk_m=None, sg_k=None, moe_shared=None, kv0_lin=None, x0_sq=None, kv_lift=None, inv_rms=None, thin_idx=None, slot_map=None, kv0_shared=None, regime: int = 0, sg_mid=None, doc_id=None, rw=None):
         """Run `blocks_rows` (with `thin_mlp`) or `blocks` alone (no `_thin_query`), returning `yk` (or `(yk, ...)`)."""
-        blks = self._loop_for(regime)
+        blks = self.loop if rw is not None else self._loop_for(regime)
         use_kvm = self.thin_mlp and kv_mid is not None and mid is not None
         use_fkv0 = self.thin_mlp and kv0_lin is not None and (inv_rms is not None or x0_sq is not None) and len(blks) > 0 and blks[0].canon is None and (len(blks) == 1 or use_kvm)
         if bk_m is not None and not use_fkv0:
@@ -4944,11 +5088,11 @@ class SLM(DecodeMixin, nn.Module):
                 bk_m=bk_m if use_fkv0 else None,
                 thin_idx=thin_idx,
                 slot_map=slot_map, kv0_shared=(kv0_shared if use_fkv0 else None),
-                regime=regime,
+                regime=regime, doc_id=doc_id, rw=rw,
             )
         else:
             sg_full = None if sg_k is None else x.new_zeros(x.shape).index_put((b, t), sg_k.to(x.dtype))
-            out_b = self.blocks(x, lift, on, cis, v0=v0, mid=mid, sg_msg=sg_full, sg_mid=sg_mid, regime=regime)
+            out_b = self.blocks(x, lift, on, cis, v0=v0, mid=mid, sg_msg=sg_full, sg_mid=sg_mid, regime=regime, rw=rw)
         if mid is not None:
             if use_kvm:
                 return out_b
@@ -4958,20 +5102,21 @@ class SLM(DecodeMixin, nn.Module):
             return yk, new_mid
         return out_b if self.thin_mlp else out_b[b, t]
 
-    def _thin_blocks_ckpt(self, x, lift, cis, on, b, t, v0=None, mid=None, kv_mid=None, kv_k=None, kv_shared=None, v0_k=None, bk_m=None, sg_k=None, _l0_only=False, moe_shared=None, kv0_lin=None, x0_sq=None, kv_lift=None, inv_rms=None, thin_idx=None, slot_map=None, kv0_shared=None, regime: int = 0, sg_mid=None):
+    def _thin_blocks_ckpt(self, x, lift, cis, on, b, t, v0=None, mid=None, kv_mid=None, kv_k=None, kv_shared=None, v0_k=None, bk_m=None, sg_k=None, _l0_only=False, moe_shared=None, kv0_lin=None, x0_sq=None, kv_lift=None, inv_rms=None, thin_idx=None, slot_map=None, kv0_shared=None, regime: int = 0, sg_mid=None, doc_id=None, rw=None):
         """Compiled-safe activation-checkpointed `_thin_blocks` for `n_loop >= 3` thin passes (r >= 1).
         When `_l0_only` is True (steady-state `K <= min(4096, B*T//4)`) and compact `kv_mid`/`mid` are active,
         checkpoints ONLY the full-sequence `loop[0]` (`~2.1 GB` saved) while running K-token `loop[1:]`
         un-checkpointed (eliminates 2/3 of thin-pass recompute; bursts automatically fall back to full ckpt)."""
-        blks = self._loop_for(regime)
+        blks = self.loop if rw is not None else self._loop_for(regime)
         use_kvm = self.thin_mlp and kv_mid is not None and mid is not None
         if _l0_only and use_kvm and len(blks) >= 2 and len(mid) > 0 and mid[0].ndim == 2:
             if thin_idx is None and x.is_cuda:
                 ts = _thin_sdpa_kernels()
                 blk0 = blks[0]
-                if ts is not None and ts.can_triton_thin_sdpa_cfg(x, blk0.qkv.weight.dtype, self.c.chunk, blk0.h, blk0.g, blk0.hd):
+                qkv_dt0 = blk0.qkv.weight.dtype if rw is None else rw[0][2].dtype
+                if ts is not None and ts.can_triton_thin_sdpa_cfg(x, qkv_dt0, self.c.chunk, blk0.h, blk0.g, blk0.hd):
                     thin_idx = ts.prepare_thin_sdpa_index(b, t, x.shape[0], x.shape[1], self.c.chunk)
-            sg_batched = self._batch_loop_sg(sg_k, regime=regime)
+            sg_batched = self._batch_loop_sg(sg_k, regime=regime, rw=rw)
             has_sg0_pre = sg_batched is not None and 0 in sg_batched
             has_v0 = v0 is not None
             has_bkm = bk_m is not None
@@ -4984,6 +5129,9 @@ class SLM(DecodeMixin, nn.Module):
             has_sm = slot_map is not None
             has_kv0sh = has_fkv0 and kv0_shared is not None
             kv0sh_bid = kv0_shared[1] if has_kv0sh else None
+            has_doc = doc_id is not None
+            has_rw0 = rw is not None
+            rw0_tmpl = rw[0] if has_rw0 else None
             keep = on[b, t]
             def _run_l0(x_, lift_, cis_, b_, t_, keep_, mid0_, *ex):
                 p = 0
@@ -4996,23 +5144,28 @@ class SLM(DecodeMixin, nn.Module):
                 kv0l_, x0s_ = (ex[p], ex[p + 1]) if has_fkv0 else (None, None); p += 2 * int(has_fkv0)
                 kvl_, irms_ = (ex[p], ex[p + 1]) if has_kvl else (None, None); p += 2 * int(has_kvl)
                 sm_ = ex[p] if has_sm else None; p += int(has_sm)
-                kv0sh_ = (ex[p], kv0sh_bid) if has_kv0sh else None
+                kv0sh_ = (ex[p], kv0sh_bid) if has_kv0sh else None; p += int(has_kv0sh)
+                doc_ = ex[p] if has_doc else None; p += int(has_doc)
+                if has_rw0:
+                    rw0_, p = _rw_rebuild(rw0_tmpl, ex, p)
+                else:
+                    rw0_ = None
                 blk0 = blks[0]
                 if has_sg0_pre:
                     sg_qkv, sg_m = sg_qkv_0, sg_m_0
                 else:
-                    sg_qkv, sg_m = blk0.sg.all_deltas(sgk_) if (blk0.sg is not None and sgk_ is not None) else (None, None)
+                    sg_qkv, sg_m = blk0.sg.all_deltas(sgk_, rw=None if rw0_ is None else rw0_[9]) if (blk0.sg is not None and sgk_ is not None) else (None, None)
                 if has_fkv0:
                     att0 = blk0.attn_thin_tail(
                         x_, cis_, self.c.chunk, b_, t_, v0=v0_, thin_idx=tidx_, sg_qkv=sg_qkv,
                         kv0_lin=kv0l_, x0_sq=x0s_, lift=lift_, bk_m=bkm_, kv_lift=kvl_, inv_rms=irms_,
-                        slot_map=sm_, kv0_shared=kv0sh_, bijective_act=True,
+                        slot_map=sm_, kv0_shared=kv0sh_, bijective_act=True, doc_id=doc_, rw=rw0_,
                     )
                 else:
                     if bkm_ is not None:
                         x_ = x_.index_put((b_, t_), bkm_.to(x_.dtype))
-                    att0 = blk0.attn_thin_tail(x_ + lift_, cis_, self.c.chunk, b_, t_, v0=v0_, thin_idx=tidx_, sg_qkv=sg_qkv, slot_map=sm_)
-                out0 = blk0.mlp(att0, sg_m=sg_m, moe_dw_shared=m0_sh, load_valid=keep_[:, 0])
+                    att0 = blk0.attn_thin_tail(x_ + lift_, cis_, self.c.chunk, b_, t_, v0=v0_, thin_idx=tidx_, sg_qkv=sg_qkv, slot_map=sm_, doc_id=doc_, rw=rw0_)
+                out0 = blk0.mlp(att0, sg_m=sg_m, moe_dw_shared=m0_sh, load_valid=keep_[:, 0], rw=rw0_)
                 return torch.where(keep_, out0, mid0_)
             l0_ex = (
                 ((v0,) if has_v0 else ())
@@ -5025,26 +5178,29 @@ class SLM(DecodeMixin, nn.Module):
                 + ((kv_lift, inv_rms) if has_kvl else ())
                 + ((slot_map,) if has_sm else ())
                 + ((kv0_shared[0],) if has_kv0sh else ())
+                + ((doc_id,) if has_doc else ())
+                + (_rw_diff_tensors(rw[0]) if has_rw0 else ())
             )
             new = _grad_ckpt(_run_l0, x, lift, cis, b, t, keep, mid[0], *l0_ex, use_reentrant=False)
             new_mid = [new]
             new_kv_mid = []
             for i in range(1, len(blks)):
                 blk = blks[i]
+                rw_i = None if rw is None else rw[i]
                 pre_i = new
                 msh_i = None if moe_shared is None else moe_shared[i]
                 if sg_batched is not None and i in sg_batched:
                     sg_qkv, sg_m = sg_batched[i]
                 else:
-                    sg_qkv, sg_m = blk.sg.all_deltas(sg_k) if (blk.sg is not None and sg_k is not None) else (None, None)
+                    sg_qkv, sg_m = blk.sg.all_deltas(sg_k, rw=None if rw_i is None else rw_i[9]) if (blk.sg is not None and sg_k is not None) else (None, None)
                 att_k, kvi = blk.attn_thin_frozen_kv(
                     pre_i, kv_mid[i - 1], cis, self.c.chunk, b, t, keep=keep,
                     v0=(v0 if v0_k is None else v0_k), thin_idx=thin_idx,
                     kv_prev=(None if kv_k is None else kv_k[i - 1]),
                     shared_kv=(None if kv_shared is None else kv_shared[i - 1]),
-                    sg_qkv=sg_qkv, slot_map=slot_map,
+                    sg_qkv=sg_qkv, slot_map=slot_map, doc_id=doc_id, rw=rw_i,
                 )
-                new = blk.mlp(att_k, sg_m=sg_m, moe_dw_shared=msh_i, load_valid=keep[:, 0])
+                new = blk.mlp(att_k, sg_m=sg_m, moe_dw_shared=msh_i, load_valid=keep[:, 0], rw=rw_i)
                 new_kv_mid.append(kvi)
                 if i < len(blks) - 1:
                     new = torch.where(keep, new, mid[i])
@@ -5062,6 +5218,7 @@ class SLM(DecodeMixin, nn.Module):
         has_sm = slot_map is not None
         has_kv0sh = has_fkv0 and kv0_shared is not None
         kv0sh_bid = kv0_shared[1] if has_kv0sh else None
+        has_doc = doc_id is not None
         n_mid = 0 if mid is None else len(mid)
         n_kv = 0 if kv_mid is None else len(kv_mid)
         has_kvk = kv_k is not None
@@ -5070,6 +5227,7 @@ class SLM(DecodeMixin, nn.Module):
         has_msh = moe_shared is not None
         n_msh = len(moe_shared) if has_msh else 0
         msh_bids = tuple(s[1] for s in moe_shared) if has_msh else ()
+        has_rw = rw is not None
         def _inner(x_, lift_, cis_, on_, b_, t_, *extra):
             p = 0
             ew = {}
@@ -5102,6 +5260,9 @@ class SLM(DecodeMixin, nn.Module):
             if has_kv0sh:
                 ew["kv0_shared"] = (extra[p], kv0sh_bid)
                 p += 1
+            if has_doc:
+                ew["doc_id"] = extra[p]
+                p += 1
             if n_mid:
                 ew["mid"] = list(extra[p:p + n_mid])
                 p += n_mid
@@ -5117,7 +5278,14 @@ class SLM(DecodeMixin, nn.Module):
             if has_msh:
                 ew["moe_shared"] = [(extra[p + i], msh_bids[i]) for i in range(n_msh)]
                 p += n_msh
+            if has_rw:
+                rw_list = []
+                for rw_t in rw:
+                    rw_i, p = _rw_rebuild(rw_t, extra, p)
+                    rw_list.append(rw_i)
+                ew["rw"] = tuple(rw_list)
             return self._thin_blocks(x_, lift_, cis_, on_, b_, t_, regime=regime, **ew)
+        rw_flat = tuple(t_ for rw_t in rw for t_ in _rw_diff_tensors(rw_t)) if has_rw else ()
         extra = (
             ((v0,) if has_v0 else ())
             + ((v0_k,) if has_v0k else ())
@@ -5128,11 +5296,13 @@ class SLM(DecodeMixin, nn.Module):
             + ((kv_lift, inv_rms) if has_kvl else ())
             + ((slot_map,) if has_sm else ())
             + ((kv0_shared[0],) if has_kv0sh else ())
+            + ((doc_id,) if has_doc else ())
             + (tuple(mid) if n_mid else ())
             + (tuple(kv_mid) if n_kv else ())
             + (tuple(kv_k) if has_kvk else ())
             + (tuple(s[0] for s in kv_shared) if has_kvsh else ())
             + (tuple(s[0] for s in moe_shared) if has_msh else ())
+            + rw_flat
         )
         return _grad_ckpt(_inner, x, lift, cis, on, b, t, *extra, use_reentrant=False)
 
@@ -5150,7 +5320,7 @@ class SLM(DecodeMixin, nn.Module):
         base = x if xa is None else x + xa
         return base, bk, hnk
 
-    def _thin_step_mhc_compact(self, base_p0, xk, stop_k, lift, cis, on, b, t, own, laid, compact, pk, pl, xak, lk, v0=None, mid=None, kv_mid=None, gd=None, shared=None, ph=None, hm=None, kv_k=None, _ckpt=False, shared_sets=None, kv_shared=None, v0_k=None, _l0_only=False, moe_shared=None, kv0_lin=None, x0_sq=None, kv_lift=None, inv_rms=None, thin_idx=None, slot_map=None, kv0_shared=None, regime: int = 0):
+    def _thin_step_mhc_compact(self, base_p0, xk, stop_k, lift, cis, on, b, t, own, laid, compact, pk, pl, xak, lk, v0=None, mid=None, kv_mid=None, gd=None, shared=None, ph=None, hm=None, kv_k=None, _ckpt=False, shared_sets=None, kv_shared=None, v0_k=None, _l0_only=False, moe_shared=None, kv0_lin=None, x0_sq=None, kv_lift=None, inv_rms=None, thin_idx=None, slot_map=None, kv0_shared=None, regime: int = 0, doc_id=None, doc_mem_ok_k=None, rw=None):
         """Compact compiled graph for thin passes: zero `x+xa` recompute and zero dense `x`/`h`/`stop` `index_put`."""
         onk = on[b, t]
         hnk = self.norm(xk)
@@ -5161,11 +5331,11 @@ class SLM(DecodeMixin, nn.Module):
             bk = bk + torch.where(onk, self._ares_read_2d(hnk, ph, hm), 0).to(xk.dtype)
         yk_in = bk + lift
         hk_m, q, z = self._thin_query(yk_in)
-        got, counts = self._thin_mem_read(yk_in, hk_m, q, z, b, onk, own, laid, compact, pk, pl, (), shared, shared_sets=shared_sets)
+        got, counts = self._thin_mem_read(yk_in, hk_m, q, z, b, onk, own, laid, compact, pk, pl, (), shared, shared_sets=shared_sets, doc_mem_ok_k=doc_mem_ok_k)
         bk_m = (bk + torch.where(onk, got, 0).to(xk.dtype)).to(base_p0.dtype)
         sg_k = self._sg_msg(hnk, bk, xk, lift, onk) if self.c.loop_split_gates else None
-        out_b = (self._thin_blocks_ckpt(base_p0, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k, bk_m=bk_m, sg_k=sg_k, _l0_only=_l0_only, moe_shared=moe_shared, kv0_lin=kv0_lin, x0_sq=x0_sq, kv_lift=kv_lift, inv_rms=inv_rms, thin_idx=thin_idx, slot_map=slot_map, kv0_shared=kv0_shared, regime=regime)
-                 if _ckpt else self._thin_blocks(base_p0, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k, bk_m=bk_m, sg_k=sg_k, moe_shared=moe_shared, kv0_lin=kv0_lin, x0_sq=x0_sq, kv_lift=kv_lift, inv_rms=inv_rms, thin_idx=thin_idx, slot_map=slot_map, kv0_shared=kv0_shared, regime=regime))
+        out_b = (self._thin_blocks_ckpt(base_p0, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k, bk_m=bk_m, sg_k=sg_k, _l0_only=_l0_only, moe_shared=moe_shared, kv0_lin=kv0_lin, x0_sq=x0_sq, kv_lift=kv_lift, inv_rms=inv_rms, thin_idx=thin_idx, slot_map=slot_map, kv0_shared=kv0_shared, regime=regime, doc_id=doc_id, rw=rw)
+                 if _ckpt else self._thin_blocks(base_p0, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k, bk_m=bk_m, sg_k=sg_k, moe_shared=moe_shared, kv0_lin=kv0_lin, x0_sq=x0_sq, kv_lift=kv_lift, inv_rms=inv_rms, thin_idx=thin_idx, slot_map=slot_map, kv0_shared=kv0_shared, regime=regime, doc_id=doc_id, rw=rw))
         yk = out_b[0] if mid is not None else out_b
         cand = yk
         if self.c.step_gate:
@@ -5189,8 +5359,16 @@ class SLM(DecodeMixin, nn.Module):
             out = (*out, sg_k)
         return out
 
-    def _thin_step_mhc_compact_ckpt(self, base_p0, xk, stop_k, lift, cis, on, b, t, own, laid, compact, pk, pl, xak, lk, v0=None, mid=None, kv_mid=None, gd=None, shared=None, ph=None, hm=None, kv_k=None, shared_sets=None, kv_shared=None, v0_k=None, _l0_only=False, moe_shared=None, kv0_lin=None, x0_sq=None, kv_lift=None, inv_rms=None, thin_idx=None, slot_map=None, kv0_shared=None, regime: int = 0):
-        return self._thin_step_mhc_compact(base_p0, xk, stop_k, lift, cis, on, b, t, own, laid, compact, pk, pl, xak, lk, v0=v0, mid=mid, kv_mid=kv_mid, gd=gd, shared=shared, ph=ph, hm=hm, kv_k=kv_k, _ckpt=True, shared_sets=shared_sets, kv_shared=kv_shared, v0_k=v0_k, _l0_only=_l0_only, moe_shared=moe_shared, kv0_lin=kv0_lin, x0_sq=x0_sq, kv_lift=kv_lift, inv_rms=inv_rms, thin_idx=thin_idx, slot_map=slot_map, kv0_shared=kv0_shared, regime=regime)
+    def _thin_step_mhc_compact_ckpt(self, base_p0, xk, stop_k, lift, cis, on, b, t, own, laid, compact, pk, pl, xak, lk, v0=None, mid=None, kv_mid=None, gd=None, shared=None, ph=None, hm=None, kv_k=None, shared_sets=None, kv_shared=None, v0_k=None, _l0_only=False, moe_shared=None, kv0_lin=None, x0_sq=None, kv_lift=None, inv_rms=None, thin_idx=None, slot_map=None, kv0_shared=None, regime: int = 0, doc_id=None, doc_mem_ok_k=None, rw=None):
+        return self._thin_step_mhc_compact(base_p0, xk, stop_k, lift, cis, on, b, t, own, laid, compact, pk, pl, xak, lk, v0=v0, mid=mid, kv_mid=kv_mid, gd=gd, shared=shared, ph=ph, hm=hm, kv_k=kv_k, _ckpt=True, shared_sets=shared_sets, kv_shared=kv_shared, v0_k=v0_k, _l0_only=_l0_only, moe_shared=moe_shared, kv0_lin=kv0_lin, x0_sq=x0_sq, kv_lift=kv_lift, inv_rms=inv_rms, thin_idx=thin_idx, slot_map=slot_map, kv0_shared=kv0_shared, regime=regime, doc_id=doc_id, doc_mem_ok_k=doc_mem_ok_k, rw=rw)
+
+    def _thin_step_mhc_compact_doc(self, *args, **kwargs):
+        """Distinct Dynamo bucket for `_thin_step_mhc_compact` with `--doc-mask` (`doc_id` + `doc_mem_ok_k`)."""
+        return self._thin_step_mhc_compact(*args, **kwargs)
+
+    def _thin_step_mhc_compact_ckpt_doc(self, *args, **kwargs):
+        """Distinct Dynamo bucket for `_thin_step_mhc_compact_ckpt` with `--doc-mask` (`doc_id` + `doc_mem_ok_k`)."""
+        return self._thin_step_mhc_compact_ckpt(*args, **kwargs)
 
     def _thin_step_mhc_compact_sets(self, *args, **kwargs):
         """Distinct Dynamo bucket for `_thin_step_mhc_compact` when loaded sheets (`pk is not None`) are present."""
@@ -5208,23 +5386,29 @@ class SLM(DecodeMixin, nn.Module):
         """Distinct Dynamo bucket for `_thin_step_mhc_compact_ckpt` with loaded sheets and `laid is None` (`n == 1`)."""
         return self._thin_step_mhc_compact_ckpt(*args, **kwargs)
 
-    def _thin_step_mhc(self, x, h, stop, lift, cis, on, b, t, own, laid, compact, pk, pl, xa, lk, v0=None, mid=None, kv_mid=None, gd=None, shared=None, ph=None, hm=None, kv_k=None, _ckpt=False, shared_sets=None, kv_shared=None, v0_k=None, _l0_only=False, regime: int = 0, sg_mid=None):
+    def _thin_step_mhc(self, x, h, stop, lift, cis, on, b, t, own, laid, compact, pk, pl, xa, lk, v0=None, mid=None, kv_mid=None, gd=None, shared=None, ph=None, hm=None, kv_k=None, _ckpt=False, shared_sets=None, kv_shared=None, v0_k=None, _l0_only=False, regime: int = 0, sg_mid=None, doc_id=None, doc_mem_ok_k=None, rw=None):
         """One compiled graph for a `thin_fed` pass with SimpleHC and/or Pass-AttnRes."""
         begin, bk, hnk = self._thin_begin_mhc(x, on, b, t, xa, lk, ph, hm)
         onk = on[b, t]
         sg_k = self._sg_msg(hnk, bk, x[b, t], lift, onk) if self.c.loop_split_gates else None
         yk_in = bk + lift
         hk_m, q, z = self._thin_query(yk_in)
-        got, counts = self._thin_mem_read(yk_in, hk_m, q, z, b, onk, own, laid, compact, pk, pl, (), shared, shared_sets=shared_sets)
+        got, counts = self._thin_mem_read(yk_in, hk_m, q, z, b, onk, own, laid, compact, pk, pl, (), shared, shared_sets=shared_sets, doc_mem_ok_k=doc_mem_ok_k)
         bk_m = bk + torch.where(onk, got, 0).to(x.dtype)
-        out_b = (self._thin_blocks_ckpt(begin, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k, bk_m=bk_m, sg_k=sg_k, _l0_only=_l0_only, regime=regime, sg_mid=sg_mid)
-                 if _ckpt else self._thin_blocks(begin, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k, bk_m=bk_m, sg_k=sg_k, regime=regime, sg_mid=sg_mid))
+        out_b = (self._thin_blocks_ckpt(begin, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k, bk_m=bk_m, sg_k=sg_k, _l0_only=_l0_only, regime=regime, sg_mid=sg_mid, doc_id=doc_id, rw=rw)
+                 if _ckpt else self._thin_blocks(begin, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k, bk_m=bk_m, sg_k=sg_k, regime=regime, sg_mid=sg_mid, doc_id=doc_id, rw=rw))
         yk = out_b[0] if mid is not None else out_b
         out_r = self._thin_finish(x, h, stop, yk, counts, b, t, onk, bk=bk, lk=lk, hnk=hnk, gd=gd, ph=ph)
         return (*out_r, *out_b[1:]) if mid is not None else out_r
 
-    def _thin_step_mhc_ckpt(self, x, h, stop, lift, cis, on, b, t, own, laid, compact, pk, pl, xa, lk, v0=None, mid=None, kv_mid=None, gd=None, shared=None, ph=None, hm=None, kv_k=None, shared_sets=None, kv_shared=None, v0_k=None, _l0_only=False, regime: int = 0, sg_mid=None):
-        return self._thin_step_mhc(x, h, stop, lift, cis, on, b, t, own, laid, compact, pk, pl, xa, lk, v0=v0, mid=mid, kv_mid=kv_mid, gd=gd, shared=shared, ph=ph, hm=hm, kv_k=kv_k, _ckpt=True, shared_sets=shared_sets, kv_shared=kv_shared, v0_k=v0_k, _l0_only=_l0_only, regime=regime, sg_mid=sg_mid)
+    def _thin_step_mhc_ckpt(self, x, h, stop, lift, cis, on, b, t, own, laid, compact, pk, pl, xa, lk, v0=None, mid=None, kv_mid=None, gd=None, shared=None, ph=None, hm=None, kv_k=None, shared_sets=None, kv_shared=None, v0_k=None, _l0_only=False, regime: int = 0, sg_mid=None, doc_id=None, doc_mem_ok_k=None, rw=None):
+        return self._thin_step_mhc(x, h, stop, lift, cis, on, b, t, own, laid, compact, pk, pl, xa, lk, v0=v0, mid=mid, kv_mid=kv_mid, gd=gd, shared=shared, ph=ph, hm=hm, kv_k=kv_k, _ckpt=True, shared_sets=shared_sets, kv_shared=kv_shared, v0_k=v0_k, _l0_only=_l0_only, regime=regime, sg_mid=sg_mid, doc_id=doc_id, doc_mem_ok_k=doc_mem_ok_k, rw=rw)
+
+    def _thin_step_mhc_doc(self, *args, **kwargs):
+        return self._thin_step_mhc(*args, **kwargs)
+
+    def _thin_step_mhc_ckpt_doc(self, *args, **kwargs):
+        return self._thin_step_mhc_ckpt(*args, **kwargs)
 
     def _thin_step_mhc_sets(self, *args, **kwargs):
         """Distinct Dynamo bucket for `_thin_step_mhc` when loaded sheets (`pk is not None`) are present."""
@@ -5242,7 +5426,7 @@ class SLM(DecodeMixin, nn.Module):
         """Distinct Dynamo bucket for `_thin_step_mhc_ckpt` with loaded sheets and `laid is None` (`n == 1`)."""
         return self._thin_step_mhc_ckpt(*args, **kwargs)
 
-    def _thin_step(self, x, h, stop, lift, cis, on, b, t, own, laid, compact, pk, pl, begin=None, v0=None, mid=None, kv_mid=None, gd=None, shared=None, kv_k=None, _ckpt=False, shared_sets=None, kv_shared=None, v0_k=None, _l0_only=False, regime: int = 0, sg_mid=None):
+    def _thin_step(self, x, h, stop, lift, cis, on, b, t, own, laid, compact, pk, pl, begin=None, v0=None, mid=None, kv_mid=None, gd=None, shared=None, kv_k=None, _ckpt=False, shared_sets=None, kv_shared=None, v0_k=None, _l0_only=False, regime: int = 0, sg_mid=None, doc_id=None, doc_mem_ok_k=None, rw=None):
         """Pre-loop memory read + `_thin_blocks` + `_thin_finish` in one compiled graph for a `thin_fed` pass."""
         beg = x if begin is None else begin
         onk = on[b, t]
@@ -5250,26 +5434,32 @@ class SLM(DecodeMixin, nn.Module):
         bk = beg[b, t]
         yk_in = bk + lift
         hk_m, q, z = self._thin_query(yk_in)
-        got, counts = self._thin_mem_read(yk_in, hk_m, q, z, b, onk, own, laid, compact, pk, pl, (), shared, shared_sets=shared_sets)
+        got, counts = self._thin_mem_read(yk_in, hk_m, q, z, b, onk, own, laid, compact, pk, pl, (), shared, shared_sets=shared_sets, doc_mem_ok_k=doc_mem_ok_k)
         bk_m = bk + torch.where(onk, got, 0).to(x.dtype)
-        out_b = (self._thin_blocks_ckpt(beg, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k, bk_m=bk_m, sg_k=sg_k, _l0_only=_l0_only, regime=regime, sg_mid=sg_mid)
-                 if _ckpt else self._thin_blocks(beg, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k, bk_m=bk_m, sg_k=sg_k, regime=regime, sg_mid=sg_mid))
+        out_b = (self._thin_blocks_ckpt(beg, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k, bk_m=bk_m, sg_k=sg_k, _l0_only=_l0_only, regime=regime, sg_mid=sg_mid, doc_id=doc_id, rw=rw)
+                 if _ckpt else self._thin_blocks(beg, lift, cis, on, b, t, v0=v0, mid=mid, kv_mid=kv_mid, kv_k=kv_k, kv_shared=kv_shared, v0_k=v0_k, bk_m=bk_m, sg_k=sg_k, regime=regime, sg_mid=sg_mid, doc_id=doc_id, rw=rw))
         yk = out_b[0] if mid is not None else out_b
         out_r = self._thin_finish(x, h, stop, yk, counts, b, t, onk, gd=gd)
         return (*out_r, *out_b[1:]) if mid is not None else out_r
 
-    def _thin_step_ckpt(self, x, h, stop, lift, cis, on, b, t, own, laid, compact, pk, pl, begin=None, v0=None, mid=None, kv_mid=None, gd=None, shared=None, kv_k=None, shared_sets=None, kv_shared=None, v0_k=None, _l0_only=False, regime: int = 0, sg_mid=None):
-        return self._thin_step(x, h, stop, lift, cis, on, b, t, own, laid, compact, pk, pl, begin=begin, v0=v0, mid=mid, kv_mid=kv_mid, gd=gd, shared=shared, kv_k=kv_k, _ckpt=True, shared_sets=shared_sets, kv_shared=kv_shared, v0_k=v0_k, _l0_only=_l0_only, regime=regime, sg_mid=sg_mid)
+    def _thin_step_ckpt(self, x, h, stop, lift, cis, on, b, t, own, laid, compact, pk, pl, begin=None, v0=None, mid=None, kv_mid=None, gd=None, shared=None, kv_k=None, shared_sets=None, kv_shared=None, v0_k=None, _l0_only=False, regime: int = 0, sg_mid=None, doc_id=None, doc_mem_ok_k=None, rw=None):
+        return self._thin_step(x, h, stop, lift, cis, on, b, t, own, laid, compact, pk, pl, begin=begin, v0=v0, mid=mid, kv_mid=kv_mid, gd=gd, shared=shared, kv_k=kv_k, _ckpt=True, shared_sets=shared_sets, kv_shared=kv_shared, v0_k=v0_k, _l0_only=_l0_only, regime=regime, sg_mid=sg_mid, doc_id=doc_id, doc_mem_ok_k=doc_mem_ok_k, rw=rw)
 
-    def blocks(self, x, lift, on, cis, v0=None, mid=None, sg_msg=None, sg_mid=None, regime: int = 0, load_valid=None):
+    def _thin_step_doc(self, *args, **kwargs):
+        return self._thin_step(*args, **kwargs)
+
+    def _thin_step_ckpt_doc(self, *args, **kwargs):
+        return self._thin_step_ckpt(*args, **kwargs)
+
+    def blocks(self, x, lift, on, cis, v0=None, mid=None, sg_msg=None, sg_mid=None, regime: int = 0, load_valid=None, rw=None):
         """A pass's loop blocks (always `r >= 1`, `thin_fed` without `thin_mlp`). -> the states after them (and updated mid)."""
         y = x + lift
         new_mid = [] if mid is not None else None
-        blks = self._loop_for(regime)
+        blks = self.loop if rw is not None else self._loop_for(regime)
         lv = on[..., 0] if load_valid is None else load_valid
         for i, blk in enumerate(blks):
             sg_i = sg_mid if (i > 0 and sg_mid is not None) else sg_msg
-            out = blk(y, cis, self.c.chunk, v0=v0, sg_msg=sg_i, load_valid=lv)
+            out = blk(y, cis, self.c.chunk, v0=v0, sg_msg=sg_i, load_valid=lv, rw=None if rw is None else rw[i])
             if mid is not None and i < len(blks) - 1:
                 y = torch.where(on, out, mid[i])
                 new_mid.append(y)
@@ -5279,36 +5469,38 @@ class SLM(DecodeMixin, nn.Module):
 
     thin_mlp = False  # with `thin_fed`: the MLPs too run for the running tokens alone (`blocks_rows`; train.py --thin-mlp); the same numbers
 
-    def blocks_rows(self, x, lift, cis, b, t, on=None, v0=None, mid=None, kv_mid=None, sorted_unique=False, kv_k=None, kv_shared=None, v0_k=None, sg_k=None, moe_shared=None, kv0_lin=None, x0_sq=None, kv_lift=None, inv_rms=None, bk_m=None, thin_idx=None, slot_map=None, kv0_shared=None, regime: int = 0, doc_id=None):
+    def blocks_rows(self, x, lift, cis, b, t, on=None, v0=None, mid=None, kv_mid=None, sorted_unique=False, kv_k=None, kv_shared=None, v0_k=None, sg_k=None, moe_shared=None, kv0_lin=None, x0_sq=None, kv_lift=None, inv_rms=None, bk_m=None, thin_idx=None, slot_map=None, kv0_shared=None, regime: int = 0, doc_id=None, rw=None):
         """`blocks` for the running tokens (b, t) (K,): `loop[0]` runs `attn_thin_tail`; when `kv_mid` is supplied, `loop[1:]` reuse pass-0's frozen KV."""
-        blks = self._loop_for(regime)
+        blks = self.loop if rw is not None else self._loop_for(regime)
         use_fkv0 = kv0_lin is not None and (inv_rms is not None or x0_sq is not None) and len(blks) > 0 and blks[0].canon is None and (len(blks) == 1 or (kv_mid is not None and mid is not None))
         y = None if use_fkv0 else (x + lift)
         keep = None if on is None else on[b, t]
         lv_k = None if keep is None else keep[:, 0]
-        if thin_idx is None and doc_id is None and sorted_unique and len(blks) and x.is_cuda:
+        if thin_idx is None and sorted_unique and len(blks) and x.is_cuda:
             ts = _thin_sdpa_kernels()
             blk0 = blks[0]
-            if ts is not None and ts.can_triton_thin_sdpa_cfg(x, blk0.qkv.weight.dtype, self.c.chunk, blk0.h, blk0.g, blk0.hd):
+            qkv_dt0 = blk0.qkv.weight.dtype if rw is None else rw[0][2].dtype
+            if ts is not None and ts.can_triton_thin_sdpa_cfg(x, qkv_dt0, self.c.chunk, blk0.h, blk0.g, blk0.hd):
                 thin_idx = ts.prepare_thin_sdpa_index(b, t, x.shape[0], x.shape[1], self.c.chunk)
         compact_mid = mid is not None and len(mid) > 0 and mid[0].ndim == 2
         new = (x + lift)[b, t] if not len(blks) else None  # (no blocks in the loop: the states as they come, as `blocks` leaves them)
         new_mid = [] if mid is not None else None
         new_kv_mid = [] if kv_mid is not None else None
-        sg_batched = self._batch_loop_sg(sg_k, regime=regime)
+        sg_batched = self._batch_loop_sg(sg_k, regime=regime, rw=rw)
         for i, blk in enumerate(blks):
+            rw_i = None if rw is None else rw[i]
             msh_i = None if moe_shared is None else moe_shared[i]
             if sg_batched is not None and i in sg_batched:
                 sg_qkv, sg_m = sg_batched[i]
             else:
-                sg_qkv, sg_m = blk.sg.all_deltas(sg_k) if (blk.sg is not None and sg_k is not None) else (None, None)
+                sg_qkv, sg_m = blk.sg.all_deltas(sg_k, rw=None if rw_i is None else rw_i[9]) if (blk.sg is not None and sg_k is not None) else (None, None)
             if kv_mid is not None and i > 0:
                 pre_i = new
                 att_k, kvi = blk.attn_thin_frozen_kv(pre_i, kv_mid[i - 1], cis, self.c.chunk, b, t, keep=keep, v0=v0 if v0_k is None else v0_k, thin_idx=thin_idx,
                                                      kv_prev=None if kv_k is None else kv_k[i - 1],
                                                      shared_kv=None if kv_shared is None else kv_shared[i - 1],
-                                                     sg_qkv=sg_qkv, slot_map=slot_map, doc_id=doc_id)
-                new = blk.mlp(att_k, sg_m=sg_m, moe_dw_shared=msh_i, load_valid=lv_k)
+                                                     sg_qkv=sg_qkv, slot_map=slot_map, doc_id=doc_id, rw=rw_i)
+                new = blk.mlp(att_k, sg_m=sg_m, moe_dw_shared=msh_i, load_valid=lv_k, rw=rw_i)
                 new_kv_mid.append(kvi)
                 if i < len(self.loop) - 1:
                     if compact_mid:
@@ -5325,11 +5517,11 @@ class SLM(DecodeMixin, nn.Module):
                     att0 = blk.attn_thin_tail(
                         x, cis, self.c.chunk, b, t, v0=v0, thin_idx=thin_idx, sg_qkv=sg_qkv,
                         kv0_lin=kv0_lin, x0_sq=x0_sq, lift=lift, bk_m=bk_m, kv_lift=kv_lift, inv_rms=inv_rms,
-                        slot_map=slot_map, kv0_shared=kv0_shared, bijective_act=sorted_unique, doc_id=doc_id,
+                        slot_map=slot_map, kv0_shared=kv0_shared, bijective_act=sorted_unique, doc_id=doc_id, rw=rw_i,
                     )
                 else:
-                    att0 = blk.attn_thin_tail(y, cis, self.c.chunk, b, t, v0=v0, thin_idx=thin_idx, sg_qkv=sg_qkv, slot_map=slot_map, doc_id=doc_id)
-                new = blk.mlp(att0, sg_m=sg_m, moe_dw_shared=msh_i, load_valid=lv_k)
+                    att0 = blk.attn_thin_tail(y, cis, self.c.chunk, b, t, v0=v0, thin_idx=thin_idx, sg_qkv=sg_qkv, slot_map=slot_map, doc_id=doc_id, rw=rw_i)
+                new = blk.mlp(att0, sg_m=sg_m, moe_dw_shared=msh_i, load_valid=lv_k, rw=rw_i)
                 if i < len(self.loop) - 1:
                     if mid is not None:
                         if compact_mid and kv_mid is not None:
@@ -5352,13 +5544,19 @@ class SLM(DecodeMixin, nn.Module):
 
     quick_thin_step = None  # set by `compile_conv()`: `_thin_step`, compiled (open sizes)
     quick_thin_step_ckpt = None
+    quick_thin_step_doc = None
+    quick_thin_step_ckpt_doc = None
     quick_thin_mhc_ckpt = None
+    quick_thin_mhc_doc = None
+    quick_thin_mhc_ckpt_doc = None
     quick_thin_mhc_sets = None
     quick_thin_mhc_ckpt_sets = None
     quick_thin_mhc_sets_n1 = None
     quick_thin_mhc_ckpt_sets_n1 = None
     quick_thin_mhc_compact = None
     quick_thin_mhc_compact_ckpt = None
+    quick_thin_mhc_compact_doc = None
+    quick_thin_mhc_compact_ckpt_doc = None
     quick_thin_mhc_compact_sets = None
     quick_thin_mhc_compact_ckpt_sets = None
     quick_thin_mhc_compact_sets_n1 = None
@@ -5395,7 +5593,7 @@ class SLM(DecodeMixin, nn.Module):
     def _rows_step_full(self, xk, lift, ck, wins, sees, wi, wj, ww, laid, own, compact, pk, pl, on,
                         xak=None, sk=None, v0k=None, midk=None, gd=None,
                         given=None, aim=None, place=None, b=None, feeds=None, shared=None, place_cs=None, phk=None, hm=None, t=None, go_next=None,
-                        back_2d=None, shared_sets=None, win_shared=None, shared_feeds=None, regime: int = 0, sg_midk=None, mem_ok=None):
+                        back_2d=None, shared_sets=None, win_shared=None, shared_feeds=None, regime: int = 0, sg_midk=None, mem_ok=None, rw=None):
         """One unified compiled graph for a single pass of K rows run by themselves (used by BOTH `beyond()` and
         story `_rows_tail`): fuses SimpleHC/Pass-AttnRes read + anchor + pre-loop memory query/recall/loaded +
         `mem_gate` + `_rows_blocks` + `step_gate` (sharing `norm(xk)`) + `norm` + `_halt(halt_delta)` + lane/phist update + optional `_rows_after`."""
@@ -5411,7 +5609,7 @@ class SLM(DecodeMixin, nn.Module):
             new_sg_midk = sg_msg if sg_midk is None else torch.where(on[:, None], sg_msg, sg_midk)
         got, counts = self._rows_mem_step(xk_in + lift, laid, own, compact, pk, pl, on, self.c.mem_gate, shared=shared, shared_sets=shared_sets, mem_ok=mem_ok)
         xk_mem = xk_in + torch.where(on[:, None], got, 0).to(xk.dtype)
-        out_b = self._rows_blocks(xk_mem, lift, ck, wins, sees, wi, wj, ww, on, v0k, midk, back_2d=back_2d, win_shared=win_shared, sg_msg=sg_msg, sg_midk=new_sg_midk, regime=regime)
+        out_b = self._rows_blocks(xk_mem, lift, ck, wins, sees, wi, wj, ww, on, v0k, midk, back_2d=back_2d, win_shared=win_shared, sg_msg=sg_msg, sg_midk=new_sg_midk, regime=regime, rw=rw)
         cand, new_midk = out_b if midk is not None else (out_b, None)
         if self.c.step_gate:
             dx = cand - xk
@@ -5439,27 +5637,27 @@ class SLM(DecodeMixin, nn.Module):
 
     def _rows_step_tail(self, xk, hk_prev, stop_prev, lift, ck, x_s, cis_s, v0_s, back, wins_rest, sees, wi, wj, ww,
                         laid, own, compact, pk, pl, on, thr_k,
-                        xak=None, sk=None, v0k=None, midk=None, gd=None, shared=None, phk=None, hm=None, indexed=False, shared_sets=None, win_shared=None, regime: int = 0, sg_midk=None, mem_ok=None):
+                        xak=None, sk=None, v0k=None, midk=None, gd=None, shared=None, phk=None, hm=None, indexed=False, shared_sets=None, win_shared=None, regime: int = 0, sg_midk=None, mem_ok=None, rw=None):
         """Lean fused compiled step for story `_rows_tail`: computes `loop[0]` window KV inline (when `midk` is present),
         runs the single-pass row step, preserves stopped rows' previous `h/stop`, and computes `next_on` & `on.sum()`."""
-        blks = self._loop_for(regime)
+        blks = self.loop if rw is not None else self._loop_for(regime)
         if indexed:
             if midk is not None:
-                win0 = blks[0].kv((x_s + lift)[None], cis_s, v0_s)[0].transpose(0, 1)
+                win0 = blks[0].kv((x_s + lift)[None], cis_s, v0_s, rw=None if rw is None else rw[0])[0].transpose(0, 1)
                 wins = [win0] + wins_rest
             else:
-                wins = [blk.kv((x_s + lift)[None], cis_s, v0_s)[0].transpose(0, 1) for blk in blks]
+                wins = [blk.kv((x_s + lift)[None], cis_s, v0_s, rw=None if rw is None else rw[i])[0].transpose(0, 1) for i, blk in enumerate(blks)]
             back_2d = back
         else:
             if midk is not None:
-                win0 = blks[0].kv((x_s + lift)[None], cis_s, v0_s)[0].transpose(0, 1)[back].unflatten(0, (len(xk), 2 * self.c.chunk))
+                win0 = blks[0].kv((x_s + lift)[None], cis_s, v0_s, rw=None if rw is None else rw[0])[0].transpose(0, 1)[back].unflatten(0, (len(xk), 2 * self.c.chunk))
                 wins = [win0] + wins_rest
             else:
-                wins = [blk.kv((x_s + lift)[None], cis_s, v0_s)[0].transpose(0, 1)[back].unflatten(0, (len(xk), 2 * self.c.chunk)) for blk in blks]
+                wins = [blk.kv((x_s + lift)[None], cis_s, v0_s, rw=None if rw is None else rw[i])[0].transpose(0, 1)[back].unflatten(0, (len(xk), 2 * self.c.chunk)) for i, blk in enumerate(blks)]
             back_2d = None
         new, hk, sk_stop, counts, sk, new_midk, _, _, phk, new_sg_midk = self._rows_step_full(
             xk, lift, ck, wins, sees, wi, wj, ww, laid, own, compact, pk, pl, on,
-            xak=xak, sk=sk, v0k=v0k, midk=midk, gd=gd, shared=shared, phk=phk, hm=hm, back_2d=back_2d, shared_sets=shared_sets, win_shared=win_shared, regime=regime, sg_midk=sg_midk, mem_ok=mem_ok,
+            xak=xak, sk=sk, v0k=v0k, midk=midk, gd=gd, shared=shared, phk=phk, hm=hm, back_2d=back_2d, shared_sets=shared_sets, win_shared=win_shared, regime=regime, sg_midk=sg_midk, mem_ok=mem_ok, rw=rw,
         )
         hk_cur = torch.where(on[:, None], hk, hk_prev)
         stop_cur = torch.where(on, sk_stop, stop_prev)
@@ -5505,7 +5703,8 @@ class SLM(DecodeMixin, nn.Module):
                 for w in wins_rest:
                     torch._dynamo.mark_static(w, 1)
             torch._dynamo.mark_static(sees, 3)
-        rkw = {"regime": regime} if regime else {}
+        rw_reg = self._regime_rw(regime) if compiled else None
+        rkw = {"rw": rw_reg} if rw_reg is not None else ({"regime": regime} if regime else {})
         if sg_midk is not None:
             rkw["sg_midk"] = sg_midk
         if mem_ok is not None:
@@ -5584,7 +5783,8 @@ class SLM(DecodeMixin, nn.Module):
                         torch._dynamo.maybe_mark_dynamic(td, 0)
             else:
                 self._mark_rows_invariant(laid, wins, sees, wi, wj, ww, place, compact, pk, pl, back_2d=back_2d)
-        rkw = {"regime": regime} if regime else {}
+        rw_reg = self._regime_rw(regime) if compiled else None
+        rkw = {"rw": rw_reg} if rw_reg is not None else ({"regime": regime} if regime else {})
         if sg_midk is not None:
             rkw["sg_midk"] = sg_midk
         if mem_ok is not None:
@@ -5804,7 +6004,10 @@ class SLM(DecodeMixin, nn.Module):
                     lfn = self.quick_loop_vl or lfn
             else:
                 lfn = self.loop_blocks
-            if reg:
+            rw_reg = self._regime_rw(reg) if lfn != self.loop_blocks else None
+            if rw_reg is not None:
+                vkw["rw"] = rw_reg
+            elif reg:
                 vkw["regime"] = reg
             if real is not None:
                 vkw["load_valid"] = on[..., 0] & real.index_select(0, dense)
@@ -6186,20 +6389,21 @@ class SLM(DecodeMixin, nn.Module):
             return xk, h, stop, went, xn, sk, phk
         return xk, h, stop, went, xn, sk
 
-    def loop_blocks(self, y, on, cis, v0=None, mid=None, bm=None, sg_msg=None, sg_mid=None, regime: int = 0, load_valid=None):
+    def loop_blocks(self, y, on, cis, v0=None, mid=None, bm=None, sg_msg=None, sg_mid=None, regime: int = 0, load_valid=None, rw=None):
         """Loop body: Overlay read runs before `loop[0]` and feeds `y = begin + lift + got` into `self._loop_for(regime)`."""
-        blks = self._loop_for(regime)
+        blks = self.loop if rw is not None else self._loop_for(regime)
         want_mid = self.c.loop_mid_kv and len(blks) > 1
         new_mid = [] if want_mid else None
         kv_mids = [] if want_mid else None
         lv = on[..., 0] if load_valid is None else load_valid
         for i, blk in enumerate(blks):
+            rw_i = None if rw is None else rw[i]
             sg_i = sg_mid if (i > 0 and sg_mid is not None) else sg_msg
             if want_mid and i > 0:
-                out, kvi = blk(y, cis, self.c.chunk, keep=True, v0=v0, bm=bm, sg_msg=sg_i, load_valid=lv)
+                out, kvi = blk(y, cis, self.c.chunk, keep=True, v0=v0, bm=bm, sg_msg=sg_i, load_valid=lv, rw=rw_i)
                 kv_mids.append(kvi)
             else:
-                out = blk(y, cis, self.c.chunk, v0=v0, bm=bm, sg_msg=sg_i, load_valid=lv)
+                out = blk(y, cis, self.c.chunk, v0=v0, bm=bm, sg_msg=sg_i, load_valid=lv, rw=rw_i)
             if want_mid and i < len(blks) - 1:
                 y = torch.where(on, out, y if mid is None else mid[i])
                 new_mid.append(y)
@@ -6207,14 +6411,15 @@ class SLM(DecodeMixin, nn.Module):
                 y = torch.where(on, out, y)
         return (y, new_mid, kv_mids) if want_mid else y
 
-    def _loop_ckpt(self, y, on, cis, v0=None, mid=None, bm=None, sg_msg=None, sg_mid=None, regime: int = 0, load_valid=None):
+    def _loop_ckpt(self, y, on, cis, v0=None, mid=None, bm=None, sg_msg=None, sg_mid=None, regime: int = 0, load_valid=None, rw=None):
         """Compiled-safe activation-checkpointed `loop_blocks` for dense `n_loop >= 3` passes.
         When `moe_loop` is enabled, checkpoints each MoE block individually (matching `_prelude` / `_coda_kv_ckpt`)
         so only one block's routed intermediates live during backward recompute."""
         if not torch.is_grad_enabled():
-            return self.loop_blocks(y, on, cis, v0=v0, mid=mid, bm=bm, sg_msg=sg_msg, sg_mid=sg_mid, regime=regime, load_valid=load_valid)
-        blks = self._loop_for(regime)
+            return self.loop_blocks(y, on, cis, v0=v0, mid=mid, bm=bm, sg_msg=sg_msg, sg_mid=sg_mid, regime=regime, load_valid=load_valid, rw=rw)
+        blks = self.loop if rw is not None else self._loop_for(regime)
         lv = on[..., 0] if load_valid is None else load_valid
+        has_rw = rw is not None
         if self.c.moe_loop and self.c.moe_experts:
             want_mid = self.c.loop_mid_kv and len(blks) > 1
             new_mid = [] if want_mid else None
@@ -6224,13 +6429,23 @@ class SLM(DecodeMixin, nn.Module):
                 keep_i = bool(want_mid and i > 0)
                 has_v0 = v0 is not None
                 has_sg = sg_i is not None
-                def _one(y_, c_, lv_, *ex, _b=blk, _k=keep_i, _hv=has_v0, _hs=has_sg):
+                rw_tmpl = rw[i] if has_rw else None
+                def _one(y_, c_, lv_, *ex, _b=blk, _k=keep_i, _hv=has_v0, _hs=has_sg, _rwt=rw_tmpl):
                     p = 0
                     v_ = ex[p] if _hv else None
                     if _hv: p += 1
                     s_ = ex[p] if _hs else None
-                    return _b(y_, c_, self.c.chunk, keep=_k, v0=v_, bm=bm, sg_msg=s_, load_valid=lv_)
-                ex_in = ((v0,) if has_v0 else ()) + ((sg_i,) if has_sg else ())
+                    if _hs: p += 1
+                    if _rwt is not None:
+                        rw_i_, p = _rw_rebuild(_rwt, ex, p)
+                    else:
+                        rw_i_ = None
+                    return _b(y_, c_, self.c.chunk, keep=_k, v0=v_, bm=bm, sg_msg=s_, load_valid=lv_, rw=rw_i_)
+                ex_in = (
+                    ((v0,) if has_v0 else ())
+                    + ((sg_i,) if has_sg else ())
+                    + (_rw_diff_tensors(rw_tmpl) if has_rw else ())
+                )
                 res = _grad_ckpt(_one, y, cis, lv, *ex_in, use_reentrant=False)
                 if keep_i:
                     out, kvi = res
@@ -6247,10 +6462,11 @@ class SLM(DecodeMixin, nn.Module):
         has_sg = sg_msg is not None
         has_sgm = sg_mid is not None
         has_mid = mid is not None
+        n_mid = len(mid) if has_mid else 0
         has_lv = load_valid is not None
         def _inner(yx_, ox_, cx_, *extra):
             ew = {"bm": bm}
-            if regime:
+            if regime and not has_rw:
                 ew["regime"] = regime
             p = 0
             if has_v0:
@@ -6266,14 +6482,23 @@ class SLM(DecodeMixin, nn.Module):
                 ew["load_valid"] = extra[p]
                 p += 1
             if has_mid:
-                ew["mid"] = list(extra[p:])
+                ew["mid"] = list(extra[p:p + n_mid])
+                p += n_mid
+            if has_rw:
+                rw_list = []
+                for rw_t in rw:
+                    rw_i, p = _rw_rebuild(rw_t, extra, p)
+                    rw_list.append(rw_i)
+                ew["rw"] = tuple(rw_list)
             return self.loop_blocks(yx_, ox_, cx_, **ew)
+        rw_flat = tuple(t_ for rw_t in rw for t_ in _rw_diff_tensors(rw_t)) if has_rw else ()
         extra = (
             ((v0,) if has_v0 else ())
             + ((sg_msg,) if has_sg else ())
             + ((sg_mid,) if has_sgm else ())
             + ((load_valid,) if has_lv else ())
             + (tuple(mid) if has_mid else ())
+            + rw_flat
         )
         return _grad_ckpt(_inner, y, on, cis, *extra, use_reentrant=False)
 
@@ -6321,6 +6546,8 @@ class SLM(DecodeMixin, nn.Module):
                 bm_l = varlen_mask_2chunk(x.shape[0], T, C, dev) if loop_is_compiled else None
                 loop_fn_use = (self.quick_loop_vl or loop_fn) if bm_l is not None else loop_fn
         fold = lambda t_: t_.unflatten(1, (n, C))
+        rw_reg = self._regime_rw(regime) if loop_fn_use not in (self.loop_blocks, self._loop_ckpt) else None
+        has_rw = rw_reg is not None
 
         def _inner(x_, lift_, on_, cis_, stop_, *extra):
             p = 0
@@ -6343,6 +6570,15 @@ class SLM(DecodeMixin, nn.Module):
             seen_arg_ = extra[p]
             p += 1
             sets_arg_ = extra[p] if sets_kind is not None else None
+            if sets_kind is not None: p += 1
+            if has_rw:
+                rw_list = []
+                for rw_t in rw_reg:
+                    rw_i, p = _rw_rebuild(rw_t, extra, p)
+                    rw_list.append(rw_i)
+                rw_in = tuple(rw_list)
+            else:
+                rw_in = None
 
             x_prev = x_
             begin = x_ if xa_ is None else x_ + xa_
@@ -6396,7 +6632,9 @@ class SLM(DecodeMixin, nn.Module):
                 lkw["sg_msg"] = sg_msg
                 if sgm_next is not None and sgm_next is not sg_msg:
                     lkw["sg_mid"] = sgm_next
-            if regime:
+            if has_rw:
+                lkw["rw"] = rw_in
+            elif regime:
                 lkw["regime"] = regime
             if lv_ is not None:
                 lkw["load_valid"] = lv_
@@ -6429,6 +6667,7 @@ class SLM(DecodeMixin, nn.Module):
                 res.append(sgm_next)
             return tuple(res)
 
+        rw_flat = tuple(t_ for rw_t in rw_reg for t_ in _rw_diff_tensors(rw_t)) if has_rw else ()
         extra = (
             ((xa,) if has_xa else ())
             + ((dl,) if has_dl else ())
@@ -6440,6 +6679,7 @@ class SLM(DecodeMixin, nn.Module):
             + ((gd,) if has_gd else ())
             + ((shared[0],) if has_shared else (seen,))
             + (() if sets_kind is None else ((sets.shared[0],) if sets_kind == "loaded_sh" else ((sets.compact,) if sets_kind == "loaded" else (sets,))))
+            + rw_flat
         )
         out = _grad_ckpt(_inner, x, lift, on, cis, stop, *extra, use_reentrant=False)
         x_out, h_out, stop_out = out[0], out[1], out[2]
@@ -6545,8 +6785,13 @@ class SLM(DecodeMixin, nn.Module):
                 self.quick_loop_ckpt_vl = torch.compile(self._loop_ckpt_vl, fullgraph=True, dynamic=dyn)
             self.quick_loop_sets = torch.compile(self.loop_blocks, fullgraph=True, dynamic=dyn) if graphs else None
             self.quick_thin_step = torch.compile(self._thin_step, fullgraph=True, dynamic=True)
+            self.quick_thin_step_doc = torch.compile(self._thin_step_doc, fullgraph=True, dynamic=True)
             if self.c.n_loop >= 3:
                 self.quick_thin_step_ckpt = torch.compile(self._thin_step_ckpt, fullgraph=True, dynamic=True)
+                self.quick_thin_step_ckpt_doc = torch.compile(self._thin_step_ckpt_doc, fullgraph=True, dynamic=True)
+            if self.c.loop_regimes > 1 and self.c.loop_mid_kv and self.c.n_loop > 1:
+                self.quick_reproj_kv_base = torch.compile(self._reproject_kv_mid_base, fullgraph=True, dynamic=True)
+                self.quick_reproj_kv_k = torch.compile(self._reproject_kv_mid_k, fullgraph=True, dynamic=True)
             # pass 0's chunk writes (build/es1/es2), open sizes from the start: one graph for every batch and number of chunks, one
             # for a batch of one
             self.quick_write = torch.compile(self.mem.write_gathered, dynamic=True)
@@ -6576,16 +6821,20 @@ class SLM(DecodeMixin, nn.Module):
                 if self.c.pass_attn:
                     self.quick_ares_read = torch.compile(self._ares_read_2d, fullgraph=True, dynamic=True)
                 self.quick_thin_mhc = torch.compile(self._thin_step_mhc, fullgraph=True, dynamic=True)
+                self.quick_thin_mhc_doc = torch.compile(self._thin_step_mhc_doc, fullgraph=True, dynamic=True)
                 self.quick_thin_mhc_sets = torch.compile(self._thin_step_mhc_sets, fullgraph=True, dynamic=True)
                 self.quick_thin_mhc_sets_n1 = torch.compile(self._thin_step_mhc_sets_n1, fullgraph=True, dynamic=True)
                 self.quick_thin_mhc_compact = torch.compile(self._thin_step_mhc_compact, fullgraph=True, dynamic=True)
+                self.quick_thin_mhc_compact_doc = torch.compile(self._thin_step_mhc_compact_doc, fullgraph=True, dynamic=True)
                 self.quick_thin_mhc_compact_sets = torch.compile(self._thin_step_mhc_compact_sets, fullgraph=True, dynamic=True)
                 self.quick_thin_mhc_compact_sets_n1 = torch.compile(self._thin_step_mhc_compact_sets_n1, fullgraph=True, dynamic=True)
                 if self.c.n_loop >= 3:
                     self.quick_thin_mhc_ckpt = torch.compile(self._thin_step_mhc_ckpt, fullgraph=True, dynamic=True)
+                    self.quick_thin_mhc_ckpt_doc = torch.compile(self._thin_step_mhc_ckpt_doc, fullgraph=True, dynamic=True)
                     self.quick_thin_mhc_ckpt_sets = torch.compile(self._thin_step_mhc_ckpt_sets, fullgraph=True, dynamic=True)
                     self.quick_thin_mhc_ckpt_sets_n1 = torch.compile(self._thin_step_mhc_ckpt_sets_n1, fullgraph=True, dynamic=True)
                     self.quick_thin_mhc_compact_ckpt = torch.compile(self._thin_step_mhc_compact_ckpt, fullgraph=True, dynamic=True)
+                    self.quick_thin_mhc_compact_ckpt_doc = torch.compile(self._thin_step_mhc_compact_ckpt_doc, fullgraph=True, dynamic=True)
                     self.quick_thin_mhc_compact_ckpt_sets = torch.compile(self._thin_step_mhc_compact_ckpt_sets, fullgraph=True, dynamic=True)
                     self.quick_thin_mhc_compact_ckpt_sets_n1 = torch.compile(self._thin_step_mhc_compact_ckpt_sets_n1, fullgraph=True, dynamic=True)
                 self.quick_beyond_in = torch.compile(self._beyond_in_mhc, fullgraph=True, dynamic=True)
