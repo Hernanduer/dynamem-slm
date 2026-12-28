@@ -160,7 +160,7 @@ Dynamic per-token loop depth usually destroys GPU utilization. `dynamem-slm` kee
 flowchart LR
     subgraph TRN["Training Fast-Paths (117k-138k tok/s @ 32k ctx, 39.2 GB Peak)"]
         TA["Sparse Loop Attention: thin_sdpa_kernel (HAS_DOC Packed Gather-Q) + rows_sdpa_kernel (Sparse KV Overlay)"]
-        TC["CUDA Graphs: PreLoopBeyondCGPool + rows_tail_cg (Zero Cross-Regime Recompiles)"]
+        TC["CUDA Graphs: PreLoopBeyondCGPool + Bucketed Graph Replay"]
         TM["Compute & Memory: moe_kernel (Persistent Grouped GEMM) + kv_pack_kernel + topk/write/lex/block_ar/span/aim/head"]
         TO["Optimizer: muon_kernel (Batched Newton-Schulz / NorMuon on 67 Matrices)"]
         TA --> TC --> TM --> TO
@@ -241,7 +241,7 @@ The 16 protocol tokens are `<pad>`, `<bos>`, `<user>`, `<asst>`, `<eot>`, `<read
 | **Pointer, Head & Aux** | `aim_kernel`, `span_kernel`, `head_kernel`, `p2_kernel`, `spell_kernel` | Fused pointer scoring & span-mean readback, online tiled cross-entropy, 1-pass runner-up `p_(2)` uncertainty, atomic-free `SpellEncoder` CSR backward |
 | **Optimizer** | `muon_kernel` | Batched Newton-Schulz / Polar Express & `NorMuon` orthogonalization across 67 hidden matrices |
 
-Combined with `PreLoopBeyondCGPool` CUDA graphs and the `f39f7d5` speed fixes (zero cross-regime Dynamo recompiles, decode regime buffer pre-allocation, `R3` peak VRAM cut `44.2 → 38.0 GB`, `rows_tail_cg` on `STORY`, and `doc_id`-aware `thin_fed` lifting multi-pass `--doc-mask` stories by **`+53.5%`** from `71k → 109k tok/s`), canonical `R1` 32k training runs at **`117k–138k tok/s`** (`39.2 GB` peak) and `DEC128` batched decode hits **`73.3k tok/s`** (`1.75 ms/step`, `21.8 GB` VRAM) on a single Blackwell GPU.
+Combined with bucketed CUDA-graph pools (`PreLoopBeyondCGPool`, `DecodeMixin`) and `doc_id`-aware sparse compaction (`thin_fed`), 32k-context training runs at **`117k–138k tok/s`** (`39.2 GB` peak VRAM) and `DEC128` batched decode hits **`73.3k tok/s`** (`1.75 ms/step`, `21.8 GB` VRAM) on a single Blackwell GPU.
 
 ---
 
